@@ -113,6 +113,7 @@ known at submit time, carried as a process variable and stored on the DB row.
 │      ├── addressed  → <adversarial pass due? (#844)>                                             │
 │      │  (or waiting)    ├── pass due (addressed, or first push; budget unspent)                  │
 │      │                  │      → [Adversarial review] (service task, taskType: senior:adversarial-review) │
+│      │                  │          → [Triage findings by severity] (pr.adversarial-triage, #1361) │
 │      │                  │          → <findings?> ── findings → re-dispatch [Review round] (round unchanged) │
 │      │                  │                          └── clean → [Record round]                    │
 │      │                  └── disabled / budget spent → [Record round]                             │
@@ -159,6 +160,20 @@ before this app's poller solicits the Copilot review (the only `waiting_review` 
 clean result records the round and proceeds to `[Check progress]`. The pass budget is
 `MAX_ADVERSARIAL_PASSES` (default 1,
 `NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage).
+
+**Adversarial severity gate, budget and metrics (issue #1361).** The agent reports
+`adversarialFindings` (blocking) and `adversarialMinor`, each line tagged `(blocking)` or
+`(minor)`. A `[Triage findings by severity]` step (`pr.adversarial-triage`, the one canonical
+split in `app/adversarialTriage.ts`) runs after every pass: it keeps only **blocking**
+findings (correctness, security, data loss, a broken contract; an untagged line counts as
+blocking) in `adversarialFindings` — so only those re-dispatch `[Review round]` — drops
+findings on generated files (`*.gen.*`, `nano-generated/`, `generated/`), posts the minor
+findings as **one PR note**, and records `{round, pass, findingsBlocking, findingsMinor,
+durationMs}` on `adversarial_passes` (the Velocity page's `adversarial_hit_rate` grid shows
+the per-day hit rate next to rounds-to-merge). The stage also has a per-PR budget: it runs
+only in rounds `1..advRounds` (`NANO_PR_ADVERSARIAL_ROUNDS`, default 2; 0 disables it), on
+top of the per-round pass cap. From round 3 on the prompt confines the pass to this round's
+diff and skips the "whole class" hunt.
 
 **Durable adjudication auto-resume (issue #806).** A human's answer to a `wait-answer`
 is remembered durably, keyed by `(PR, canonical question fingerprint)` — the
@@ -318,6 +333,24 @@ Notes:
     the PR body was later reworded to `Part of #N`. Such a PR — body `Part of #N`,
     a commit body still `Closes #N`, part of #N undelivered and untracked — is a
     genuine under-delivery the gate blocks (naming the offending commit to reword).
+  - **Canonical operator scope ruling (issue #1704, `app/scopeRuling.ts`).** A
+    closing-scope question is never asked as free text: the review-round agent (or
+    the classifier) returns the typed request `scopeRulingIssue` /
+    `scopeRulingRemainder` / `scopeRulingEvidence`, and `pr.persist-escalation`
+    renders it as the canonical `Scope integrity:` escalation (PR, affected issue,
+    remainder, material evidence, plus a hidden material marker) with
+    `scopePending = true`, so `record-answer` sets `scopeAnswer`/`scopeAnsweredBy`
+    from the completion's auth identity. The durable adjudication store keys such a
+    question by its **material** scope (issue + normalised evidence items), not its
+    wording: an operator ruling auto-replays onto a materially equivalent re-raise,
+    while a changed remainder/evidence or a different issue reopens it. The key is
+    also bound to the PR (its diff carries the closing keyword) and to the fixed
+    decision question (issue #1786, marker `v=3`), and the normaliser keeps
+    material tokens (operators, symbols, digit-grouped numbers, dotfiles, an
+    unanchored trailing `pending`/`to`) so distinct scopes never collide. Only human
+    rulings replay (`mayAutoReplayAdjudication`); agent/steward answers never carry
+    authority, forged markers in untrusted text are stripped, and the steward
+    receives the PR's recorded operator rulings as `scopeRuling` context.
 - **No-progress guard + husk classification (issue #786).** Before the review
   wait, an `addressed` round passes through `pr.progress-check`
   (`workers/progress-check/worker.ts`, mirrored by `app/roundProgress.ts`): it
@@ -372,40 +405,46 @@ Notes:
   poller does not solicit a spurious review against the still-running round. The
   round cap and the review-wait timeout remain the outer safety nets.
 
-- **Non-converging same-surface churn guard (issue #870).** The no-progress guard
-  above catches a round that pushed NOTHING. Churn is the opposite failure mode: a
-  loop where EVERY round pushes a commit (so the head advances and the round
+- **Non-converging same-surface churn guard (issues #870, #1869).** The no-progress
+  guard above catches a round that pushed NOTHING. Churn is the opposite failure
+  mode: a loop where EVERY round pushes a commit (so the head advances and the round
   legitimately "progresses") yet never reaches a fixed point — a contested surface
-  (e.g. a fail-closed analyzer whose bypass forms are unbounded) keeps producing new
-  findings in the SAME file round after round, and the loop runs to `maxRounds`
-  without a human ever being asked to make the scope call. So on a head-advancing
-  `addressed` round, BEFORE parking for the next review, `pr.progress-check` reads
-  the PR's durable `rounds` history (`app/roundChurn.ts` `detectChurn`, the single
-  canonical detector) and escalates when the trailing run of CONSECUTIVE `addressed`
-  rounds is at least `CHURN_WINDOW` (4) long AND some single file appears in EVERY
-  round of that window. Requiring the SAME file across the whole window keeps normal
-  convergence — findings that move between areas and trend down — from escalating
-  early. The file names are mined from each round's free-text `summary` (URL spans
-  stripped, so a cited link is never mistaken for a repo path). When it fires, the
-  round routes to the SAME human escalation path the no-advance guard uses (`gw-husk`
-  → `persist-escalation-noprogress`) carrying a `noProgressReason:"churn"` SCOPE
-  question — it never parks at `waiting_review`. Two invariants keep the signal
-  honest across runs and resumes:
-    - **Run-scoped history.** The history read is filtered by the job's
-      `process_instance_key` (the `rounds` table is run-scoped — migration 102), so a
-      prior run's retained rows never leak into this run's window. A legacy NULL-key
-      row is dropped (fail-OPEN: dropping a row only ever reduces the churn signal).
+  (e.g. a fail-closed analyzer whose bypass forms are unbounded) keeps drawing new
+  review findings in the SAME file, and the loop runs to `maxRounds` without a human
+  ever being asked to make the scope call. So on a head-advancing `addressed` round,
+  BEFORE parking for the next review, `pr.progress-check` reads the PR's inline
+  review comments from GitHub (`fetchReviewFindingHistory`) and runs
+  `app/roundChurn.ts` `detectChurn`, the single canonical detector:
+    - **Signal = review findings, not round summaries (#1869).** Each
+      thread-opening inline comment not authored by the PR author is a finding,
+      attributed to the head it was made on (`original_commit_id`) and its file.
+      Resolved and outdated threads count (a churning loop resolves every thread);
+      replies and the PR author's own comments don't.
+    - **Window over reviewed heads, not rounds.** A round that only waits for a
+      review adds no head, so it neither counts toward nor resets the streak.
+      Churn = some single file drew findings on EVERY one of the last
+      `CHURN_WINDOW` (4) reviewed heads. Requiring the same file across the whole
+      window keeps normal convergence — findings that move between areas — from
+      escalating early.
+  When it fires, the round routes to the SAME human escalation path the no-advance
+  guard uses (`gw-husk` → `persist-escalation-noprogress`) carrying a
+  `noProgressReason:"churn"` SCOPE question that states how many findings the file
+  received over how many heads — it never parks at `waiting_review`.
     - **Churn-reset watermark.** A churn escalation writes no `blocked` round
       (`recordRound=false`) and the human-answer resume re-enters the SAME numeric
-      round (the counter only advances at the review-wait gateway), so the escalating
-      round number is persisted as `pull_requests.churn_escalated_round`
-      (migration 117, cleared on re-open with the rest of the per-run state).
-      `detectChurn` drops every round at or before that watermark, so the human's
-      scope decision restarts the churn clock: churn can only fire again after a
-      fresh `CHURN_WINDOW` of same-file rounds accumulates past the decision, exactly
-      as a recorded `needs_input`/`blocked` round would restart it.
-    A head that cannot be read, and a history read that throws, both fail OPEN (no
-    churn escalation) — a transient GitHub/datasource hiccup never fabricates one.
+      round, so the escalating round number is persisted as
+      `pull_requests.churn_escalated_round` (migration 117, cleared on re-open).
+      The worker reads this run's `rounds` rows (scoped by `process_instance_key`,
+      migration 102) to time that round, and `detectChurn` ignores every finding at
+      or before it: churn can only fire again after a fresh window of same-file
+      heads accumulates past the human's decision. The window also starts no earlier
+      than the end of the latest EARLIER run's last round (rows with another
+      `process_instance_key`; `started_at` is stamped after a round's agent finishes,
+      so it is no run start) and after any human answer to an escalation raised in
+      this run.
+    A head that cannot be read, an unreadable GitHub comment history, a failed
+    `rounds`/`escalations` read, and a reset round that cannot be timed all fail
+    OPEN (no churn escalation).
 
 - **Stale-output reset on round entry (issue #822).** `pr.capture-head` — the
   single task every entry into `review-round` routes through first (from `Start`,
@@ -882,6 +921,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   the owning merge-loop instance as `handoffFrom`) and the merge loop ends — the fresh
   convergence run fixes, pushes, re-reviews and starts a new merge loop on convergence.
   An *unreadable* review/head still fails closed to a human (#927).
+  **Clean-rebase carry (#1497):** before returning `review-pending`, the backstop compares
+  the last-reviewed head's PR-side diff with the new head's (the canonical `headDiffCarry`).
+  When the reviewed verdict was clean, the diff is byte-identical (git applied every hunk
+  unchanged) and no new PR commit was added, the verdict carries — no new review round,
+  the PR lands (required CI is already green: `attempt-merge` is only reached on a `ready`
+  head). When the rebase changed the PR's own diff (conflicts resolved by hand), the review
+  round runs scoped to the conflict-resolution files. Either path is recorded once per head
+  as a `merges` audit row (`review-carried` / `review-scoped`) plus a PR comment.
 
 - **Discovered dependency** — a `senior:fix-ci` or `senior:rebase` agent may find that
   the PR cannot land because **another PR must merge first** (a required linked-issue
@@ -898,7 +945,16 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   time** by a `fix-ci`/`rebase` agent (`status: "waiting-on-pr"`, above). `merge-loop`
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
-- **Automatic overlap detection** (issue #1134, always on, no flag) — a fourth way a
+- **Automatic overlap detection** (issue #1134) — **ordering is off by default**
+  (issue #1496). Overlaps are always detected and recorded as `informational` (shown in
+  `/status` and the PR body), but they add **no** `pr_dependencies` edge and no
+  *wait: deps merged*: the merge queue and the rebase agent handle the conflicts. Only an
+  explicit `Depends-on:` / `dependsOn` blocks. A repo opts back into the ordering below in
+  its merge-protocol descriptor: `"overlap": { "serialize": true, "minSharedFiles": N }`
+  (a pair sharing fewer than N significant files, default 1, stays informational).
+  Migration 211 dropped every existing `source = 'overlap'` edge; the poller's dependency
+  pass then publishes `deps-cleared` for each `waiting_deps` PR left with none. With
+  `serialize` on, overlap detection is a fourth way a
   dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
   changed files with every other in-flight tracked PR in the same repo (lockfiles and
   `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).
@@ -972,6 +1028,19 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   measured from the first probe that saw the head's checks pending), and escalates
   naming the pending checks and how long they've been pending. Both the stall
   rounds and the pending clock reset whenever the PR head moves (#1215).
+- **Rebase failure classification (#1700)** — every failed or SLA-expired
+  `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies
+  the failure from worker evidence (`never-activated`, `missing-workspace`,
+  `transient`, `superseded`, `content-conflict`, `unknown`) and keys a ledger
+  (`rebaseFailureLedger`) by PR, head SHA, base SHA, category and a normalised
+  evidence fingerprint (conflict paths, agent text). A transient failure is retried
+  in place (at most `TRANSIENT_RETRY_MAX` times for one key); a missing repository
+  envelope on a legacy merge loop is rebuilt once from the PR head when the loop can
+  push to it; everything else escalates. The escalation question
+  (`rebaseFailureQuestion`) names the category, head/base, conflicting paths, the
+  worker and its outcome, and says when the failure is unchanged across attempts. A
+  new head, base or evidence resets the count. Suspected duplicates are never
+  closed automatically.
 - **Merge** — `pr.merge` attempts the merge (`NANO_PR_MERGE_METHOD`, default
   `squash`). GitHub auto-enqueues on merge-queue-required branches → the process
   waits for `merge-landed` (poller detects the landed PR). Every attempt is
@@ -1054,7 +1123,8 @@ durable, in-process backstop — no external watchdog.
   shorter than the human-decision escalation SLA (`NANO_ESCALATION_SLA_TIMEOUT`, PT24H) so a stuck
   agent surfaces quickly without interrupting a legitimately long task.
 - **Bounded today:** the implement-cell (`implement-task`), the merge-cell's trial-merge
-  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, and retro's `conformance` / `synthesize`.
+  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, retro's `conformance` / `synthesize`, the
+  escalation-steward's `steward-agent`, and the friction-sweep's `analyse`.
   The implement-cell is reached by **both** parents — a standalone `feature` run and a plan-fanout
   wave slice — and each parent's callActivity maps `agentSlaTimeout` into the child explicitly.
 - **Activation-anchored (implement-cell, issue #1159).** A plain timer boundary starts at task ENTRY
@@ -1066,7 +1136,20 @@ durable, in-process backstop — no external watchdog.
   text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
   limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
   activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
-  escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
+  escalates.
+- **Every bounded agent task is activation-anchored (issue #1161).** The same pattern wraps each
+  other bounded agent task in a `<x>-work` subProcess entered through a `<x>-sla-arm` throw event
+  (which resets `<x>SlaExpired`/`<x>SlaStarved` to `false`, so a rerun gets a fresh budget) and
+  bounded by an interrupting conditional boundary on `=<x>SlaExpired = true`: merge-cell
+  `trial-work`/`be_trial_agent_sla` (`trialMerge*`), merge-loop `fixci-work`/`be_fixci_sla`
+  (`fixCi*`) and `rebase-work`/`be_rebase_sla` (`rebase*`), retro `conformance-work`/
+  `be_conformance_sla` and `synthesize-work`/`be_synthesize_sla`, escalation-steward
+  `steward-work`/`be_steward_sla`, friction-sweep `analyst-work`/`be_analyst_sla`. Each check passes
+  its agent's `jobType` and `watchedElement`, so the activation ledger (`AGENT_SLA_JOB_TYPES`, which
+  now includes `senior:friction-analyst`) anchors it. The boundaries keep their ids and escalation
+  targets, so the recorders, their `agentSlaJobType` pins and the merge-loop's shared-sink scrubbing
+  are unchanged. Flow coverage: `app/mergeLoopBehaviour.test.ts`, `app/activationAnchoredAgentSla.test.ts`,
+  `e2e/agent-sla-boundary.e2e.ts`.
 - **Per-run override (issue #1160).** A start door (`startFeature`, `startConvergenceLoop`, the
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
@@ -1483,6 +1566,22 @@ the subject row) is ever touched; everything else is fail-closed out.
   false `resolved`). Human-only / irreversible kinds (`merge-approval`, `acp-permission`,
   readiness gates, `feature-blocked`, `conformance-`/`empty-plan-`escalation) are refused before the
   agent is even dispatched.
+- **Closer-look gates (issue #1358, ADR 0007).** A Copilot "Needs a closer look" assessment
+  (`wait-answer`/`wait-merge-answer` parked by issue #1037) is steward-eligible on opted-in work. The
+  agent returns an `assessment` (`accept` + follow-up issues per residual finding, or `fix` + concrete
+  instructions and a test); the record step applies the ONE policy in `app/closerLookSteward.ts`:
+  **abstain** when the verdict or assessment touches security/credentials/secrets/auth, data loss, a
+  breaking API/wire change, or a design/scope question; a **per-PR round cap**
+  (`NANO_CLOSER_LOOK_MAX_ROUNDS`, default 3) after which it **accepts with deferred follow-ups by
+  default**; and a loop guard that abstains when the PR escalates again after that. An accept posts
+  `nano-assessment: accept <sha7> — reason` with AGENT attribution (`<!-- nano-agent -->` plus
+  `<!-- nano-steward-assessment task=<key> -->`, naming the user task) after every host guard has
+  passed, then completes the task as the steward. The marker is public text and grants nothing alone:
+  gates count it ONLY when the named task is a steward-claimed closer-look gate of THIS PR/head with an
+  unreverted steward `accept` completion in the ledger (`loadStewardGrants`), report it as
+  `escalation-steward` (never
+  resumed as a human decision), and the completer admits an automated closer-look answer only from
+  the steward record step. Merge audit rows for a steward decision use method `steward-assessment`.
 - **The reviewable record.** Every final decision (`resolved`/`abstained`) is listed in
   Auto-resolutions, attributed to the steward agent, where an operator can **Dismiss** (reviewed, no
   action) or **Intervene** (stepped in) with a note — a record is never a hidden machine decision.
@@ -1523,6 +1622,14 @@ deduplicated, actionable friction findings to `NANO_FRICTION_REPO`.
   (Tasks kind "Friction summary") links every issue opened or updated and closes itself after 24h.
 - **Friction page** (`pages/friction.page.json`): per-sweep window, runs, per-kind counts and
   filed issues, plus the redacted signals, so the trend is visible as fixes land.
+- **Real times, outages, fix checks (issue #1382).** Signals carry `occurred_at` (null when the
+  source has no time); bodies and recurrence comments print the real time range. Each issue records
+  the signal fingerprints it covers (`friction_issue_signals`), and recurrence also matches on their
+  overlap. Operator-declared outage windows (`POST /actions/friction/outage`) exclude the signals
+  inside them from thresholds, recurrence, reopening and regressions. `POST /actions/friction/fixed`
+  records "fixed in <version>, deployed at T"; every successful collect step (including a clean no-op sweep) then runs `checkFixes`: a covered signal
+  after T reopens the issue with evidence, and `NANO_FRICTION_VERIFY_RUNS` distinct clean agent runs that STARTED after T (engine `creationDate`; a run started before T or with an unknown start never counts)
+  close it as verified; each fix-check comment carries a revision marker, so a retried/recovered check updates it rather than duplicating it; a verified fix is still watched and reopens on a later covered signal. Signals at or before T never reopen a fixed issue.
 
 ## 13.6 Issue triage (`issue-triage.bpmn`) — issue #1157
 

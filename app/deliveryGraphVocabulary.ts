@@ -204,22 +204,29 @@ const WAIT_PROBE_DETAIL: Record<string, Omit<WaitProbeEntry, "kind">> = {
   },
   capability: {
     target: "a package/context handle",
-    matchFields: ["capabilityRef", "package", "verifyCommand"],
+    matchFields: ["capabilityRef", "package", "verifyCommand", "includePrereleases"],
     observes:
       "the publish-provenance substrate: which published `package` version first carries the `capabilityRef` " +
       "issue/PR — an optional `verifyCommand` runs once at the poll-budget boundary as a gated empirical fallback.",
-    ready: "a published version of `match.package` carries `match.capabilityRef` in its provenance.",
+    ready:
+      "a published version of `match.package` carries `match.capabilityRef` in its provenance. Prerelease " +
+      "versions (`pkg@1.2.0-beta.1`) are ignored unless `match.includePrereleases` is true (default false); " +
+      "when opted in they are ordered by SemVer precedence.",
     binds: ["resolvedArtifact"],
   },
   pr: {
     target: "an `owner/repo#N` PR (or a `<node>.pr` fact reference the compiler late-binds at dispatch)",
-    matchFields: ["prState"],
+    matchFields: ["prState", "package", "includePrereleases"],
     conditions: [...PR_CONDITIONS],
     observes:
       "the live GitHub state of a single in-flight PR. The ACTION (landing it) stays in a connector/merge " +
       "node body; this kind only OBSERVES, so it is level-triggered (no missed edge).",
-    ready: "the PR reaches `match.prState` (default `merged`; one of the pr conditions).",
-    binds: ["mergedSha"],
+    ready:
+      "the PR reaches `match.prState` (default `merged`; one of the pr conditions). `released` also needs " +
+      "`match.package`: the newest release of that package in the PR's repo must contain the merge commit " +
+      "(prerelease tags are ignored unless `match.includePrereleases` is true, default false) — " +
+      "bind it to the upstream node's emitted `<node>.pr`, never to whatever closed an issue (a hand-closed issue has no closing PR).",
+    binds: ["mergedSha", "releasedTag"],
   },
   epic: {
     target:

@@ -10,8 +10,9 @@
 //   • Copilot still reviewing    → `reviewExtend` (bounded) → re-arm the wait;
 //   • otherwise                  → escalate as before.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { reviewTimeoutExtension } from "../../app/reviewWait.ts";
-import { defaultReviewTimeoutReads, type ReviewTimeoutReads, reconcileReviewTimeout } from "../../app/service.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { defaultReviewTimeoutReads, type ReviewTimeoutReads, reconcileReviewTimeout } from "../../app/reviewStage.ts";
+import { REVIEW_WAIT_MAX_EXTENSIONS, reviewTimeoutExtension } from "../../app/reviewWait.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.review-timeout-reconcile"];
@@ -19,8 +20,15 @@ type Out = WorkerOutputs["pr.review-timeout-reconcile"];
 
 export function makeHandler(deps: { reads: () => ReviewTimeoutReads }): AppJobHandler<In, Out> {
   return async (job, app) => {
-    const { prKey, reviewWaitExtensions } = job.variables;
-    const verdict = await reconcileReviewTimeout(app.data, prKey, deps.reads(), { processInstanceKey: job.processInstanceKey ?? null });
+    const { prKey, reviewWaitExtensions, readinessWaitKey } = job.variables;
+    const verdict = await reconcileReviewTimeout(app.data, prKey, deps.reads(), {
+      processInstanceKey: job.processInstanceKey ?? null,
+      // The wait THIS timer arm belongs to (#1593 review): a delayed duplicate of an older timeout job
+      // must never bind to — and consume/clear — a newer wait the same instance armed since.
+      ...(typeof readinessWaitKey === "string" && readinessWaitKey !== "" ? { waitKey: readinessWaitKey } : {}),
+      // Only re-request a missing review when the wait can still be re-armed (issue #1470 review).
+      canExtend: (typeof reviewWaitExtensions === "number" && reviewWaitExtensions > 0 ? reviewWaitExtensions : 0) < REVIEW_WAIT_MAX_EXTENSIONS,
+    });
     const ext = reviewTimeoutExtension(!verdict.reviewFound && verdict.reviewPending, reviewWaitExtensions);
     app.log.info("review-wait timeout reconciled", { prKey, ...verdict, ...ext });
     return {
@@ -34,4 +42,4 @@ export function makeHandler(deps: { reads: () => ReviewTimeoutReads }): AppJobHa
   };
 }
 
-export default makeHandler({ reads: () => defaultReviewTimeoutReads(process.env.GITHUB_TOKEN ?? "") });
+export default retryingGithubWorker(makeHandler({ reads: () => defaultReviewTimeoutReads(process.env.GITHUB_TOKEN ?? "") }));

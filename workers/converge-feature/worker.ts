@@ -12,7 +12,10 @@
 // instanceTracking reconciler does not mark it `abandoned` when feature.bpmn completes.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { featureRuns } from "../../app/feature.ts";
-import { MAX_ROUNDS, parsePr, submitPr } from "../../app/service.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`ConvergeFeatureIn` in feature.bpmn) — ADR 0040.
@@ -73,4 +76,4 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

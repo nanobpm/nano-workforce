@@ -34,11 +34,12 @@
 // own output — a same-task output-clear would clobber the agent's real verdict — mirroring the merge
 // loop's `arm-merge`, which clears `status` on entry before its agent runs.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { classifyPrHead, forkRefusal, workspaceRepoFor } from "../../app/forkPr.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
-import { classifyGithubError, describeGithubFailure, isoSeconds, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
+import { classifyGithubError, describeGithubFailure, isoSeconds, retryingGithubWorker, transientRetryDelaySeconds } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_NS, flattenAgentTaskEnvelope, repoEnvelopeVars } from "../../app/repoEnvelope.ts";
-import { parsePr } from "../../app/service.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 
@@ -54,12 +55,25 @@ const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBran
 export type PrRefsReader = (
   repo: string,
   number: number,
-) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null } | null>;
+) => Promise<{ headRef: string | null; baseRef: string | null; headRepo: string | null; headDefaultBranch?: string | null; maintainerCanModify?: boolean } | null>;
 
 const defaultReadRefs: PrRefsReader = async (repo, number) => {
-  const pr = await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? "");
-  return pr ? { headRef: pr.headRef, baseRef: pr.baseRef, headRepo: pr.headRepo } : null;
+  return projectPrRefs(await fetchPrHead(repo, number, process.env.GITHUB_TOKEN ?? ""));
 };
+
+/** Projects a `fetchPrHead` result onto the refs `classifyPrHead` needs. It MUST carry every field the
+ * classifier reads — dropping `headDefaultBranch` turned every pushable fork into `fork-unresolvable`. */
+export function projectPrRefs(pr: Awaited<ReturnType<typeof fetchPrHead>>): Awaited<ReturnType<PrRefsReader>> {
+  return pr
+    ? {
+        headRef: pr.headRef,
+        baseRef: pr.baseRef,
+        headRepo: pr.headRepo,
+        headDefaultBranch: pr.headDefaultBranch,
+        maintainerCanModify: pr.maintainerCanModify === true,
+      }
+    : null;
+}
 
 /** Issue #1118: re-derive the agent-task repository envelope EVERY round, as FLAT dotted
  * `io.nanobpm.agentTask.*` result variables (the channel the harness deep-merges over the whole-object
@@ -76,8 +90,9 @@ export function agentTaskEnvelopeVars(
   repo: string,
   headRef: string | null,
   baseRef: string | null,
+  cloneRepo: string | null = null,
 ): Record<string, string> {
-  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef)[AGENT_TASK_NS];
+  const env = repoEnvelopeVars(repo, headRef, baseRef, null, headRef, cloneRepo)[AGENT_TASK_NS];
   if (env === null || typeof env !== "object" || Array.isArray(env)) return {};
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(Object.fromEntries(Object.entries(env))))) {
@@ -126,14 +141,30 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
       refsError = e;
       return null;
     });
-    // Fork PRs: the head branch lives in another repository, so a base-repo envelope would clone a
-    // nonexistent (or same-named, unrelated) branch. Fork workspaces are unsupported — reject explicitly.
-    if (refs?.headRef && refs.headRepo?.toLowerCase() !== ghRepo.toLowerCase()) {
-      throw new Error(
-        `[capture-head] ${ghRepo}#${ghNumber} head branch lives in ${refs.headRepo ?? "an unresolvable fork"} — cross-repo (fork) PR workspaces are unsupported`,
-      );
+    // Fork PRs (issue #1441): the head branch lives in the contributor's repository, so the workspace
+    // clones THAT repository on the head branch and the round's fixes push back to it. A fork whose
+    // author disallowed maintainer edits can't take our pushes — escalate; a vanished fork throws.
+    const cls = classifyPrHead(ghRepo, refs);
+    const refusal = forkRefusal(ghRepo, ghNumber, cls, "converged");
+    if (refusal !== null) {
+      if ((cls.kind === "fork-readonly" || cls.kind === "fork-same-branch") && job.variables.captureRetryCapable === true) {
+        return {
+          roundEntryHead,
+          captureTransient: false,
+          captureEscalate: true,
+          captureRetryRound: 0,
+          captureEscalateReason:
+            cls.kind === "fork-readonly"
+              ? `Convergence paused: ${refusal}. Reply once the author has enabled maintainer edits to resume the loop.`
+              : `Convergence paused: ${refusal}. Resuming cannot fix a branch name and re-raises this escalation — once the author reopens the change from a topic branch on their fork, start a new run for that PR.`,
+        };
+      }
+      throw new Error(`[capture-head] ${refusal}`);
     }
-    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null);
+    // ONE workspace-repo derivation feeds BOTH envelope channels (dotted keys and the whole object /
+    // mapped `roundAgentTask`), so a fork's clone URL can never drift back to the base repo on one.
+    const workspaceRepo = workspaceRepoFor(ghRepo, cls);
+    const envelope = agentTaskEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, workspaceRepo);
     if (Object.keys(envelope).length === 0 && refsError !== null) {
       // TRANSIENT READ FAILURE (issue #1252): a rate-limit window lasts up to an hour, but the job's
       // immediate-retry budget burns in seconds — throwing parked every loop on an incident. Within the
@@ -172,9 +203,25 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
         }`,
       );
     }
-    return { roundEntryHead, ...NO_RETRY, ...envelope };
+    // Issue #1548: ALSO re-emit the WHOLE-object envelope, rebuilt from the one canonical builder, so a
+    // loop started before an upgrade (whose stored seed lacks e.g. `cloneTimeoutMs` / `baseRef`) has its
+    // stale seed REPLACED on the next round — whichever channel (whole object or dotted keys) the harness
+    // reads. The dotted keys still carry the cleared `sha` pin, which deep-merges over the whole object.
+    const whole = repoEnvelopeVars(ghRepo, refs?.headRef ?? null, refs?.baseRef ?? null, null, refs?.headRef ?? null, workspaceRepo);
+    // Issue #1548: capture-head declares `<zeebe:output>` mappings, so under Zeebe output scope (#1045)
+    // its unmapped results — the whole/dotted envelope keys above — stay LOCAL and never reach the next
+    // job. The merged envelope therefore also rides the mapped, scalar `roundAgentTask` (JSON), which the
+    // output-mapping-free `pr.liveness-check` right before each agent dispatch re-publishes under the
+    // reserved names (see `agentTaskVarsFromJson`).
+    const wholeEnv = whole[AGENT_TASK_NS];
+    const roundAgentTask = JSON.stringify(
+      wholeEnv !== null && typeof wholeEnv === "object" && !Array.isArray(wholeEnv) && "repository" in wholeEnv
+        ? { ...wholeEnv, repository: { ...Object(wholeEnv.repository), sha: "" } }
+        : {},
+    );
+    return { roundEntryHead, ...NO_RETRY, ...whole, ...envelope, roundAgentTask };
   };
 }
 
 const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs });
-export default handler;
+export default retryingGithubWorker(handler);

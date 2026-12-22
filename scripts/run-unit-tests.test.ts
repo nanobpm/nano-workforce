@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import {
@@ -318,4 +319,150 @@ test("mergeTap nests per-file TAP documents under ONE outer plan", () => {
   assert.ok(lines.includes("    ok 1 - x"));
   assert.equal(tapOnStdout(["--test-reporter=tap"]), true);
   assert.equal(tapOnStdout(["--test-reporter=tap", "--test-reporter-destination=r.tap"]), false);
+});
+
+// ---- issue #1325: reporter resolution, spawn-error visibility, stderr aggregation edge cases ----
+
+test("resolveReporters: relative paths (./, ../, file: URL) resolve against cwd; a missing one names the path", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-rel-"));
+  try {
+    const sub = join(dir, "sub");
+    mkdirSync(join(dir, "reporters"), { recursive: true });
+    mkdirSync(sub, { recursive: true });
+    const rep = join(dir, "reporters", "rep.mjs");
+    writeFileSync(rep, "export default async function* (s) { for await (const _ of s) yield ''; }\n");
+    assert.equal(resolveReporters(["--test-reporter=./reporters/rep.mjs"], dir).get("./reporters/rep.mjs"), rep);
+    assert.equal(resolveReporters(["--test-reporter", "../reporters/rep.mjs"], sub).get("../reporters/rep.mjs"), rep);
+    assert.equal(resolveReporters([`--test-reporter=${rep}`], sub).get(rep), rep);
+    const url = pathToFileURL(rep).href;
+    assert.equal(resolveReporters([`--test-reporter=${url}`], sub).get(url), rep);
+    assert.throws(() => resolveReporters(["--test-reporter=../reporters/gone.mjs"], sub), (e: unknown) => {
+      assert.ok(e instanceof Error);
+      assert.match(e.message, /module not found/);
+      assert.ok(e.message.includes(join(dir, "reporters", "gone.mjs")), e.message);
+      return true;
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveReporters: package names (CJS main, scoped, subpath) resolve from an ancestor node_modules", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "run-unit-tests-pkg-")));
+  try {
+    const cjs = join(dir, "node_modules", "cjs-rep");
+    mkdirSync(cjs, { recursive: true });
+    writeFileSync(join(cjs, "package.json"), JSON.stringify({ name: "cjs-rep", main: "main.js" }));
+    writeFileSync(join(cjs, "main.js"), "module.exports = async function* (s) { for await (const _ of s) yield ''; };\n");
+    const scoped = join(dir, "node_modules", "@acme", "rep");
+    mkdirSync(join(scoped, "lib"), { recursive: true });
+    writeFileSync(join(scoped, "package.json"), JSON.stringify({ name: "@acme/rep", main: "index.js" }));
+    writeFileSync(join(scoped, "index.js"), "module.exports = () => {};\n");
+    writeFileSync(join(scoped, "lib", "tap.js"), "module.exports = () => {};\n");
+    const sub = join(dir, "x", "y");
+    mkdirSync(sub, { recursive: true });
+    const got = resolveReporters(["--test-reporter=cjs-rep", "--test-reporter=@acme/rep", "--test-reporter=@acme/rep/lib/tap.js"], sub);
+    assert.equal(got.get("cjs-rep"), join(cjs, "main.js"));
+    assert.equal(got.get("@acme/rep"), join(scoped, "index.js"));
+    assert.equal(got.get("@acme/rep/lib/tap.js"), join(scoped, "lib", "tap.js"));
+    assert.throws(() => resolveReporters(["--test-reporter=@acme/missing"], sub), /"@acme\/missing": cannot resolve reporter module/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a relative-path reporter is actually used by every child (end to end through the runner)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-rel-e2e-"));
+  try {
+    writeFileSync(
+      join(dir, "rep.mjs"),
+      "export default async function* (s) { for await (const e of s) if (e.type === 'test:pass') yield `CUSTOM-PASS ${e.data.name}\\n`; }\n",
+    );
+    writeFileSync(join(dir, "a.test.ts"), 'import { test } from "node:test";\ntest("alpha", () => {});\n');
+    writeFileSync(join(dir, "b.test.ts"), 'import { test } from "node:test";\ntest("beta", () => {});\n');
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", join(import.meta.dirname, "run-unit-tests.ts"), "--test-reporter=./rep.mjs", "a.test.ts", "b.test.ts"], {
+      cwd: dir,
+      encoding: "utf8",
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))),
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /CUSTOM-PASS alpha/u);
+    assert.match(r.stdout, /CUSTOM-PASS beta/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a spawn failure with ENOENT is a failed file carrying the error text", async () => {
+  const r = await runFile("x.test.ts", 5000, "/nonexistent/node-binary");
+  assert.equal(r.timedOut, false);
+  assert.equal(r.code, 1);
+  assert.match(r.output, /spawn error: .*ENOENT/u);
+  assert.match(r.output, /\/nonexistent\/node-binary/u);
+  assert.equal(activeChildren.size, 0);
+});
+
+test("a spawn failure with EACCES (non-executable binary) is a failed file carrying the error text", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("EACCES is not raised on Windows or for root");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-eacces-"));
+  try {
+    const bin = join(dir, "not-executable");
+    writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+    chmodSync(bin, 0o644);
+    const r = await runFile("x.test.ts", 5000, bin);
+    assert.equal(r.timedOut, false);
+    assert.equal(r.code, 1);
+    assert.match(r.output, /spawn error: .*EACCES/u);
+    assert.equal(activeChildren.size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stderr reports from several concurrent workers are aggregated per file, never interleaved", () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-stderr-"));
+  try {
+    const files = ["a", "b", "c", "d"].map((n) => {
+      const body = Array.from({ length: 40 }, (_, k) => `test("${n}-case-${k}", async () => { await new Promise((r) => setTimeout(r, ${k % 3})); });`).join("\n");
+      writeFileSync(join(dir, `${n}.test.ts`), `import { test } from "node:test";\n${body}\n`);
+      return `${n}.test.ts`;
+    });
+    const r = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", join(import.meta.dirname, "run-unit-tests.ts"), "--test-concurrency=4", "--test-reporter=tap", "--test-reporter-destination=stderr", ...files],
+      { cwd: dir, encoding: "utf8", env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NODE_TEST_"))) },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const names = [...r.stderr.matchAll(/^ok \d+ - ([a-d])-case-(\d+)$/gmu)].map((m) => `${m[1]}-${m[2]}`);
+    assert.equal(names.length, 160, r.stderr);
+    for (const n of ["a", "b", "c", "d"]) {
+      const idx = names.flatMap((x, i) => (x.startsWith(`${n}-`) ? [i] : []));
+      assert.equal(idx.length, 40, `${n}: every report line present exactly once`);
+      assert.equal((idx.at(-1) ?? 0) - (idx[0] ?? 0), 39, `${n}: report is one contiguous block`);
+      const ids = idx.map((i) => names[i]).sort();
+      const expected = Array.from({ length: 40 }, (_, k) => `${n}-${k}`).sort();
+      assert.deepEqual(ids, expected, `${n}: every case id 0..39 reported exactly once`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runFile forces the in-process GitHub client off even when the parent env enables it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
+  const prev = process.env.NANO_PR_GITHUB_HTTP_CLIENT;
+  try {
+    const file = join(dir, "env.test.ts");
+    writeFileSync(file, 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("env", () => assert.equal(process.env.NANO_PR_GITHUB_HTTP_CLIENT, "off"));\n');
+    process.env.NANO_PR_GITHUB_HTTP_CLIENT = "on";
+    const r = await runFile(file, 60000);
+    assert.equal(r.code, 0, r.output);
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_GITHUB_HTTP_CLIENT;
+    else process.env.NANO_PR_GITHUB_HTTP_CLIENT = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

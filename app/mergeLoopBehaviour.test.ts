@@ -30,6 +30,7 @@
 import { after, test } from "node:test";
 import type { PrState } from "./github.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
+import { makeHandler as makeRebaseFailure } from "../workers/rebase-failure/worker.ts";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
@@ -43,7 +44,10 @@ import {
 
 const MODEL = readFileSync("resources/processes/merge-loop.bpmn", "utf8");
 
-const AGENT_SLA_MS = 30 * 60 * 1000; // matches the PT30M we start instances with
+// Issue #1161: the fix-ci / rebase agent SLA is activation-anchored — a serial PT5M timer drives the
+// `pr.agent-sla-check` verdict (the real worker's ledger arithmetic is covered in
+// app/deliveryNodeSla.test.ts and e2e/agent-sla-boundary.e2e.ts). Here the model is driven by the check's verdict.
+const SLA_CHECK_MS = 5 * 60 * 1000;
 const LANDED_WAIT_MS = 30 * 60 * 1000; // matches the PT30M landedWaitTimeout we start instances with
 const MERGEABLE_WAIT_MS = 30 * 60 * 1000; // matches the PT30M mergeableWaitTimeout we start instances with
 const MERGEABLE_REPOLL_MS = 2 * 60 * 1000;
@@ -64,8 +68,11 @@ const ALL_JOB_TYPES = [
   "pr.answer-escalation",
   "pr.record-dependency",
   "pr.deps-timeout",
+  "pr.deps-check",
   "pr.request-review",
   "pr.reconverge",
+  "pr.rebase-failure",
+  "pr.agent-sla-check",
 ] as const;
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
@@ -73,12 +80,27 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.mark-merged": {},
   "pr.record-dependency": {},
   "pr.deps-timeout": { depsTimeoutVerdict: "escalate" },
+  // Most tests drive the dependency wait explicitly (`deps-cleared`), so default to a pending dependency.
+  "pr.deps-check": { depsPending: true, depsBlockedOn: "acme/app#99" },
   "pr.answer-escalation": {},
   "pr.persist-escalation": { escalated: true },
   "pr.landed-probe": { landedVerdict: "waiting" },
   "pr.request-review": { reviewRequest: "requested" },
   "pr.reconverge": {},
+  // Issue #1700: by default the classifier escalates with no question of its own, so the merge
+  // escalation keeps its generic wording; the #1700 tests below drive the real handler.
+  "pr.rebase-failure": { rebaseFailureAction: "escalate", rebaseFailureQuestion: null },
+  // The work-SLA check reports "within budget" unless a test says otherwise.
+  "pr.agent-sla-check": { agentSlaExpired: false, agentSlaReason: "" },
 };
+
+/** A `pr.agent-sla-check` responder that reports the work SLA expired for `jobType` only, recording each check it saw. */
+function slaExpiredFor(jobType: string, seen: Record<string, unknown>[] = []): Responder {
+  return (job) => {
+    seen.push(job.variables);
+    return { agentSlaExpired: job.variables.jobType === jobType, agentSlaReason: "" };
+  };
+}
 
 // Every FEEL expression in the model references these; start them defined (null,
 // or a typed zero where the model compares/arithmetics the value, e.g.
@@ -316,6 +338,63 @@ test("a landing timeout on a PR that LEFT the Mergify queue escalates quoting Me
   await engine.advanceTime(LANDED_WAIT_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertStringIncludes(String(escalation(engine).question ?? ""), "Left the queue · `formal (tlc)` failed");
+});
+
+test("#1230: a slow merge queue (> 30 min, several landing timeouts) stays queued until it lands — no escalation, no orphan", async () => {
+  // Mergify can take well over 30 min. Each timeout re-reads ground truth; while the PR is still
+  // queued the wait is re-armed, and when it finally lands the loop completes via mark-merged.
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.landed-probe": [
+        { landedVerdict: "queued", landedDetail: "Entered the queue" },
+        { landedVerdict: "queued", landedDetail: "Entered the queue" },
+        { landedVerdict: "landed", landedDetail: "landed" },
+      ],
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  for (let i = 0; i < 2; i++) {
+    await engine.advanceTime(LANDED_WAIT_MS + 1);
+    assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("eg-landed");
+    assert(!completedElementIds(engine).has("mark-merged"), "a still-queued PR must not be marked merged");
+  }
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("mark-merged");
+  assert(!completedElementIds(engine).has("merge-esc-landed"), "a slow-but-landing queue must never escalate");
+});
+
+test("#1230: a PR dequeued while its merge is being confirmed re-arms the merge poller — never marked merged", async () => {
+  const engine = await boot({ responses: { "pr.merge": { mergeStatus: "queued" } } });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("eg-landed");
+  await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("gw-merge-wait");
+  assert(!completedElementIds(engine).has("mark-merged"), "a dequeued PR must not be marked merged");
+  assert(!completedElementIds(engine).has("merge-esc-landed"), "a dequeued PR re-arms rather than escalating");
+});
+
+test("#1230: a landing timeout escalates exactly ONCE, naming the PR URL", async () => {
+  let escalations = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.persist-escalation": () => {
+        escalations++;
+        return { escalated: true };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  // Time passing while the human has not answered must not re-escalate.
+  await engine.advanceTime(4 * LANDED_WAIT_MS);
+  assertEquals(escalations, 1, "the landing timeout must escalate exactly once");
+  assertStringIncludes(String(escalation(engine).question ?? ""), DEFAULT_VARS.prUrl as string, "the escalation must carry the PR URL");
 });
 
 test("answering the landing-timeout escalation re-arms the merge poller (#556)", async () => {
@@ -1041,7 +1120,8 @@ test("an eviction reports the truthful mergeStatus (dequeued:<reason>), never a 
   assertEquals(instanceVars(engine).mergeStatus, "queued");
   await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1", variables: { mergeStatus: "dequeued:failed_checks" } });
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
-  assertEquals(instanceVars(engine).mergeStatus, "dequeued:failed_checks");
+  // The re-arm (arm-merge) clears the attempt's status (#1853), so the stale `queued` never survives.
+  assertEquals(instanceVars(engine).mergeStatus === "queued", false);
 });
 
 // ---------------------------------------------------------------------------
@@ -1083,6 +1163,48 @@ test("a worker-supplied block question (review backstop #923) reaches the human 
   assertStringIncludes(q, "no head-current Copilot review", "the backstop's recovery instructions must reach the human");
   assert(!q.includes("Investigate why GitHub refused"), "must not be overwritten by the generic refusal text");
 });
+
+// Issue #898: each blocked source's worker question reaches the escalation verbatim; the generic
+// "investigate why GitHub refused" text appears only when the worker supplied no question.
+const BASE_GUARD_Q =
+  "This PR targets 'feat/x', which has already merged into 'main'. Merging now would land into a dead-end branch and never reach 'main'. Retarget it (gh pr edit 1 --repo acme/widgets --base main), then reply to retry.";
+const REFUSAL_Q = "Automated merge was blocked: Required status check \"build\" is expected. Resolve it on GitHub, then reply to retry.";
+for (const [source, out, expected] of [
+  ["dead-end-base guard", { mergeBlockMethod: "base-guard", question: BASE_GUARD_Q }, BASE_GUARD_Q],
+  ["GitHub refusal", { mergeBlockMethod: "github-refusal", question: REFUSAL_Q }, REFUSAL_Q],
+] as const) {
+  test(`a blocked merge from the ${source} escalates with the worker's question verbatim (#898)`, async () => {
+    const engine = await boot({ responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", ...out } } });
+    await driveToAttempt(engine);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    const q = String(escalation(engine).question ?? "");
+    assertStringIncludes(q, expected);
+    assert(!q.includes("Investigate why GitHub refused"), "the worker's question must not be overwritten");
+    assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("mergeBlockMethod", out.mergeBlockMethod);
+  });
+}
+
+test("a blocked attempt that names no cause never inherits a prior attempt's mergeBlockMethod (#898)", async () => {
+  // A previous attempt's cause is already in process scope; this attempt blocks without naming one.
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", question: "Merge held." } },
+    vars: { mergeBlockMethod: "base-guard" },
+  });
+  await driveToAttempt(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("mergeBlockMethod", null);
+});
+
+for (const [label, question] of [["absent", undefined], ["blank", ""]] as const) {
+  test(`the generic refusal text appears only when the worker's question is ${label} (#898)`, async () => {
+    const engine = await boot({
+      responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", ...(question === undefined ? {} : { question }) } },
+    });
+    await driveToAttempt(engine);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assertStringIncludes(String(escalation(engine).question ?? ""), "Investigate why GitHub refused");
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Head-current review after a loop-authored head move (issue #939)
@@ -1309,11 +1431,26 @@ test("CI-fix budget exhaustion escalates as not-mergeable without running the ag
   assert(!completedElementIds(engine).has("fix-ci"), "budget exhaustion must not run the fix-ci agent");
 });
 
+test("the fix-ci agent work SLA (measured from activation) is within budget: the agent keeps running (#1161)", async () => {
+  const checks: Record<string, unknown>[] = [];
+  const engine = await boot({ responses: { "senior:fix-ci": null, "pr.agent-sla-check": slaExpiredFor("none", checks) } });
+  await driveToCiFix(engine);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("fix-ci");
+  assert(checks.length >= 2, "the serial check loop re-runs while the agent works");
+  assertEquals(checks[0].jobType, "senior:fix-ci");
+  assertEquals(checks[0].watchedElement, "fix-ci");
+  assertEquals(checks[0].nodeTimeout, "PT30M");
+  assertEquals(checks[0].starved, false);
+});
+
 test("the fix-ci agent SLA interrupts the sub-process and escalates", async () => {
-  const engine = await boot({ responses: { "senior:fix-ci": null } }); // park on the agent so the SLA fires
+  // park on the agent; the work-SLA check reports the budget spent since activation
+  const engine = await boot({ responses: { "senior:fix-ci": null, "pr.agent-sla-check": slaExpiredFor("senior:fix-ci") } });
   await driveToCiFix(engine);
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("fix-ci");
-  await engine.advanceTime(AGENT_SLA_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-attempt");
   assertStringIncludes(String(escalation(engine).question ?? ""), "time budget (SLA)", "the SLA escalation must name the SLA trigger");
@@ -1454,11 +1591,22 @@ test("rebase budget exhaustion escalates as not-mergeable without running the ag
   assert(!completedElementIds(engine).has("rebase"), "budget exhaustion must not run the rebase agent");
 });
 
+test("a never-activated rebase job is marked queue-starved after 2× the SLA (#1161)", async () => {
+  const checks: Record<string, unknown>[] = [];
+  const engine = await boot({ responses: { "senior:rebase": null, "pr.agent-sla-check": slaExpiredFor("none", checks) } });
+  await driveToRebase(engine);
+  await engine.advanceTime(30 * 60 * 1000 + 1);
+  await engine.advanceTime(30 * 60 * 1000 + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
+  assertEquals(checks.at(-1)?.starved, true, "past 2× the SLA the check runs in starved (fail-closed) mode");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("rebase");
+});
+
 test("the rebase agent SLA interrupts the sub-process and escalates as not-mergeable", async () => {
-  const engine = await boot({ responses: { "senior:rebase": null } });
+  const engine = await boot({ responses: { "senior:rebase": null, "pr.agent-sla-check": slaExpiredFor("senior:rebase") } });
   await driveToRebase(engine);
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("rebase");
-  await engine.advanceTime(AGENT_SLA_MS + 1);
+  await engine.advanceTime(SLA_CHECK_MS + 1);
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-conflict");
   // #879 regression: the trusted rebase SLA arm must deliver its job-type marker to the shared sink.
@@ -1738,6 +1886,175 @@ test("an operator fix answer resets a stale ciBlockedReconciled so a blocked att
 });
 
 // ---------------------------------------------------------------------------
+// Guidance answers to failing-check / queue escalations reach a fix agent (#1852)
+// ---------------------------------------------------------------------------
+
+/** Escalate on FAILING required checks with the automatic CI-fix budget already exhausted. */
+async function bootFailingChecksEscalation(responses: Record<string, Responder | null> = {}): Promise<WasmEngineClient> {
+  const engine = await boot({
+    vars: { ciFixMax: 0 },
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "upgrade-harness: https://example.test/run/1" },
+      ...responses,
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  return engine;
+}
+
+test("a guidance answer to a failing-checks escalation dispatches a fix-ci round with the guidance and failing checks, then re-checks (#1852)", async () => {
+  const fixJobs: Record<string, unknown>[] = [];
+  let arms = 0;
+  const engine = await bootFailingChecksEscalation({
+    "senior:fix-ci": (job) => {
+      fixJobs.push(job.variables);
+      return { status: "fixed" };
+    },
+    "pr.arm-merge": () => {
+      arms++;
+      return {};
+    },
+  });
+  const armsBefore = arms;
+  const answer = "rebase, root-cause the server test, fix, re-queue";
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+  assertEquals(fixJobs.length, 1, "guidance must start exactly one fix-ci agent round");
+  assertStringIncludes(String(fixJobs[0].appendPrompt), answer);
+  assertStringIncludes(String(fixJobs[0].appendPrompt), "upgrade-harness: https://example.test/run/1");
+  assertEquals(arms, armsBefore + 1, "the loop re-checks only after the fix job reports");
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("gw-merge-wait")
+    .hasCompletedElements("record-merge-answer", "fix-ci", "arm-merge");
+  assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null, "the guidance is one-shot");
+});
+
+test("a fix agent that cannot fix the failure reconciles before the loop re-checks (#1852)", async () => {
+  const engine = await bootFailingChecksEscalation({
+    "senior:fix-ci": () => ({ status: "blocked", pushed: false }),
+  });
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the flaky-looking server test leaks a port; close it" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("fix-ci", "ci-reconcile");
+});
+
+for (const pushed of [true, false]) {
+  test(`guidance after an unsuccessful automatic CI fix (pushed=${pushed}) dispatches another fix-ci round (#1852)`, async () => {
+    // pushed=false reconciles once first, so its SECOND blocked result is the one that escalates.
+    const blockedRuns = pushed ? 1 : 2;
+    let fixRuns = 0;
+    const engine = await boot({
+      vars: { ciFixMax: blockedRuns },
+      responses: {
+        "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "server-test: https://example.test/run/2" },
+        "senior:fix-ci": () => {
+          fixRuns++;
+          return fixRuns <= blockedRuns ? { status: "blocked", pushed } : { status: "fixed" };
+        },
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+    if (!pushed) await engine.advanceTime(MERGEABLE_WAIT_MS + 1); // the reconcile re-check waits again
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assert(completedElementIds(engine).has("merge-esc-attempt"), "the blocked automatic fix escalates via merge-esc-attempt");
+    const before = fixRuns;
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the server test leaks a port; close it" });
+    assertEquals(fixRuns, before + 1, "guidance after a blocked automatic fix must start another fix-ci round");
+  });
+}
+
+for (const answer of ["retry", "Retry.", "accept", "  "]) {
+  test(`a plain ${JSON.stringify(answer)} answer to a failing-checks escalation re-arms without an agent (#1852)`, async () => {
+    let fixRuns = 0;
+    const engine = await bootFailingChecksEscalation({
+      "senior:fix-ci": () => {
+        fixRuns++;
+        return { status: "fixed" };
+      },
+    });
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer });
+    assertEquals(fixRuns, 0);
+    assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("record-merge-answer", "arm-merge");
+  });
+}
+
+test("a guidance answer to a merge-queue landing timeout dispatches a fix-ci round (#1852)", async () => {
+  const fixJobs: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.landed-probe": { landedVerdict: "stalled" },
+      "senior:fix-ci": (job) => {
+        fixJobs.push(job.variables);
+        return { status: "fixed" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assert(completedElementIds(engine).has("merge-esc-landed"));
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the queue CI fails on the server test; fix it and re-queue" });
+  assertEquals(fixJobs.length, 1);
+  assertStringIncludes(String(fixJobs[0].appendPrompt), "fix it and re-queue");
+});
+
+test("re-arming after an eviction clears the stale queued/checks markers so later guidance is not misrouted to fix-ci (#1852)", async () => {
+  const clock = { ms: Date.parse("2026-12-14T00:00:00Z") };
+  let fixRuns = 0;
+  const engine = await boot({
+    vars: { checksPendingTimeout: "PT20M" },
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.merge-stall-probe": realProbe(clock, () => pendingState("h1", ["build"])),
+      "senior:fix-ci": () => {
+        fixRuns++;
+        return { status: "fixed" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.publishMessage({ name: "merge-evicted", correlationKey: "pr-1" });
+  assertEquals(instanceVars(engine).mergeStatus ?? null, null, "re-arm clears the previous attempt's mergeStatus");
+  assertEquals(instanceVars(engine).blockedByChecks ?? false, false, "re-arm clears the previous attempt's blockedByChecks");
+  await stepMinutes(engine, clock, 31);
+  await stepMinutes(engine, clock, 24);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "CI runner was stuck; I re-ran it" });
+  assertEquals(fixRuns, 0, "pending-checks guidance after an eviction must not start a fix-ci agent");
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("record-merge-answer", "arm-merge");
+});
+
+for (const [label, stale] of [
+  ["mergeState blocked", { mergeState: "blocked" }],
+  ["mergeStatus queued", { mergeStatus: "queued" }],
+  ["blockedByChecks", { blockedByChecks: true }],
+] as const) {
+  test(`guidance to a dependency-timeout escalation ignores a stale ${label} marker — routing follows the escalation kind (#1852)`, async () => {
+    let fixRuns = 0;
+    const engine = await boot({
+      vars: { depsWaitTimeout: "PT1H", ...stale },
+      responses: {
+        "senior:fix-ci": () => {
+          fixRuns++;
+          return { status: "fixed" };
+        },
+      },
+    });
+    await engine.advanceTime(60 * 60 * 1000 + 1);
+    await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+    assert(completedElementIds(engine).has("merge-esc-deps"));
+    await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "the dependency merged by hand; carry on" });
+    assertEquals(fixRuns, 0, "non-checks guidance must never start a fix-ci agent");
+    assertEquals(instanceVars(engine).mergeFixInstructions ?? null, null);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Dependency wait is bounded (issue #1134 human review): every wait escalates
 // ---------------------------------------------------------------------------
 
@@ -1764,6 +2081,13 @@ test("a dependency-wait timeout held only by overlap ordering re-waits instead o
   // The released wait then clears normally.
   await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
   assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasCompletedElements("arm-merge");
+});
+
+test("an IGNORED (stale/superseded) dependency-wait timeout ends the instance instead of re-arming wait-deps (#1139)", async () => {
+  const engine = await boot({ vars: { depsWaitTimeout: "PT1H" }, responses: { "pr.deps-timeout": { depsTimeoutVerdict: "ignored" } } });
+  await engine.advanceTime(60 * 60 * 1000 + 1);
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("deps-timeout-recheck", "MergeDepsTimerStale");
+  assertEquals((await engine.searchUserTasks({})).length, 0, "a stale timer never escalates");
 });
 
 test("a land-time deps-pending result re-parks at the bounded dependency wait (#1134)", async () => {
@@ -1941,6 +2265,7 @@ function realProbe(clock: { ms: number }, read: () => PrState): Responder {
     readState: () => Promise.resolve(read()),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => clock.ms,
   });
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
@@ -2111,4 +2436,414 @@ test("consumed merge-escalation guidance is not re-injected into a later, unrela
   for (const later of seen.slice(2)) {
     assert(!String(later.appendPrompt ?? "").includes("skip the flaky lint job"), "stale guidance must not be re-injected");
   }
+});
+
+// Issue #901: a merge REFUSED at land time on a head with failing checks is a CI problem — it enters
+// fix-ci within `ciFixMax` instead of escalating "the merge did not land".
+test("a post-attempt blocked with failing checks enters fix-ci before escalating (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "rustfmt\ncommitlint" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasCompletedElements("attempt-merge", "fix-ci")
+    .hasVariable("ciFixRound", 1);
+  assert(!completedElementIds(engine).has("merge-esc-attempt"), "must not escalate while the CI-fix budget remains");
+});
+
+test("a post-attempt blocked WITHOUT failing checks still escalates (#901)", async () => {
+  const engine = await boot({
+    responses: { "pr.merge": { mergeStatus: "blocked", status: "blocked", blockedByChecks: false, question: "perms" } },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 3, failingChecksList: "stale" } });
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "a non-check block escalates");
+  assert(!completedElementIds(engine).has("fix-ci"), "a stale pre-attempt failingChecks must not route to fix-ci");
+});
+
+test("a CI block followed by a non-CI block that omits blockedByChecks escalates, not fix-ci again (#901)", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": [
+        { mergeStatus: "blocked", status: "blocked", blockedByChecks: true, attemptFailingChecks: 2, attemptFailingChecksList: "a\nb" },
+        { mergeStatus: "blocked", status: "blocked", question: "operator hold" },
+      ],
+      "senior:fix-ci": { status: "fixed" },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready", failingChecks: 0, failingChecksList: "" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("ciFixRound", 1);
+  assert(completedElementIds(engine).has("merge-esc-attempt"), "the non-CI block escalates");
+});
+
+test("the per-repo conflict strategy reaches the rebase job's variables and prompt (#1537)", async () => {
+  // The strategy is seeded by `startMerge` (conflictStrategyVars) and must reach the `senior:rebase`
+  // job both as `conflictStrategy` and inside its `appendPrompt`, so the agent never chooses it.
+  let seen: Record<string, unknown> = {};
+  const engine = await boot({
+    vars: { conflictStrategy: "merge", conflictStrategyBrief: "\n\n## Conflict strategy (authoritative): `merge`" },
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assertEquals(seen.conflictStrategy, "merge");
+  assertStringIncludes(String(seen.appendPrompt), "Conflict strategy (authoritative): `merge`");
+});
+
+test("a merge loop seeded without a conflict strategy still dispatches the rebase job (#1537)", async () => {
+  // In-flight instances started before #1537 carry no `conflictStrategyBrief`; the FEEL guard must
+  // treat it as empty rather than raise an incident.
+  let seen: Record<string, unknown> | null = null;
+  const engine = await boot({
+    responses: {
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "senior:rebase": (job) => {
+        seen = job.variables;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  assert(seen !== null, "rebase job dispatched");
+  assert(!String((seen as Record<string, unknown>).appendPrompt).includes("Conflict strategy"));
+});
+
+// Issue #1537 review: an agent completion is merged into process scope unfiltered, so a
+// `senior:fix-ci`/`senior:rebase` result echoing `conflictStrategy`/`conflictStrategyBrief` must not
+// replace the authoritative policy (or break later prompt concatenation with a non-string brief).
+const STRATEGY_BRIEF = "\n\n## Conflict strategy (authoritative): `rebase`";
+for (const [jobType, mergeState, failingChecks, failingChecksList, status] of [
+  ["senior:fix-ci", "blocked", 1, "build", "fixed"],
+  ["senior:rebase", "conflict", 0, "", "rebased"],
+] as const) {
+  test(`${jobType} completion echoing conflictStrategy/conflictStrategyBrief cannot override the policy (#1537)`, async () => {
+    const engine = await boot({
+      vars: { conflictStrategy: "rebase", conflictStrategyBrief: STRATEGY_BRIEF },
+      responses: {
+        "pr.merge-stall-probe": { mergeState, failingChecks, failingChecksList },
+        [jobType]: () => ({ status, conflictStrategy: "merge", conflictStrategyBrief: 42 }),
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+    assertThatInstance(engine, byProcessId("merge-loop"))
+      .isActive()
+      .hasNoIncident()
+      .hasVariable("conflictStrategy", "rebase")
+      .hasVariable("conflictStrategyBrief", STRATEGY_BRIEF);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #1700 — classify a failed rebase and stop retrying an unchanged unrecoverable failure
+// ---------------------------------------------------------------------------
+// The real `pr.rebase-failure` handler runs against stubbed GitHub/ledger reads, so these drive the
+// committed model and the classifier together.
+
+function rebaseFailureWorker(opts: { baseShas?: string[]; headSha?: string } = {}) {
+  const bases = [...(opts.baseShas ?? ["base-1"])];
+  const handler = makeRebaseFailure({
+    fetchHead: async () => ({ headRef: "feat/x", headSha: opts.headSha ?? "head-1", baseRef: "main", headRepo: "acme/app", headDefaultBranch: "main", maintainerCanModify: true }),
+    fetchBaseSha: async () => (bases.length > 1 ? bases.shift() ?? null : bases[0] ?? null),
+    activation: async () => ({ activated: true, activatedAt: null }),
+    lastWorker: async () => "worker-a",
+    now: () => 0,
+  });
+  return (job: { variables: Record<string, unknown> }): Output =>
+    // The testkit awaits a promised result.
+    handler(
+      { variables: job.variables, processInstanceKey: "1" } as unknown as Parameters<typeof handler>[0],
+      {} as unknown as Parameters<typeof handler>[1],
+    ) as unknown as Output;
+}
+
+/** A current merge loop carries its repository envelope from the seed (startMerge). */
+const ENVELOPE_VARS = { "io.nanobpm.agentTask": { repository: { provider: "github", url: "https://github.com/acme/app.git", ref: "feat/x" } } };
+
+const CONFLICT_SUMMARY = "Could not resolve.\nCONFLICT (content): Merge conflict in app/x.ts";
+
+async function conflictAgain(engine: WasmEngineClient): Promise<void> {
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+}
+
+test("an unchanged content conflict escalates with its paths and says a retry will repeat it (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: CONFLICT_SUMMARY },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  let q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "Rebase failed: content-conflict");
+  assertStringIncludes(q, "Conflicting paths: app/x.ts");
+  assertStringIncludes(q, "worker outcome: reported blocked on worker worker-a");
+  assertStringIncludes(q, "first attempt with this head, base and evidence");
+  await conflictAgain(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "unchanged across 2 attempts");
+  assertEquals((await engine.searchIncidents()).length, 0);
+});
+
+test("a changed base resets the unchanged-failure count (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: CONFLICT_SUMMARY },
+      "pr.rebase-failure": rebaseFailureWorker({ baseShas: ["base-1", "base-2"] }),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  await conflictAgain(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "first attempt with this head, base and evidence");
+  assertStringIncludes(q, "at base-2");
+});
+
+test("a transient failure is retried automatically and recovers without a human (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": [{ status: "blocked", summary: "git fetch failed: 502 Bad Gateway" }, { status: "rebased" }],
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait").hasVariable("rebaseRound", 2);
+  assert(!completedElementIds(engine).has("merge-esc-attempt"), "a transient failure must retry, not escalate");
+});
+
+test("a persistent transient failure stops after the bounded retries and escalates (#1700)", async () => {
+  const engine = await boot({
+    responses: {
+      "senior:rebase": { status: "blocked", summary: "git fetch failed: 502 Bad Gateway" },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+    vars: ENVELOPE_VARS,
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 3);
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Rebase failed: transient");
+});
+
+test("a legacy merge loop with no repository envelope rebuilds it once, then escalates (#1700)", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const engine = await boot({
+    responses: {
+      "senior:rebase": (job) => {
+        seen.push(job.variables);
+        return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset" };
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertEquals(seen.length, 2, "one retry after rebuilding the settings, then stop");
+  assertEquals(seen[0]?.["io.nanobpm.agentTask"], undefined);
+  const env = seen[1]?.["io.nanobpm.agentTask"] as { repository?: { url?: string; ref?: string } } | undefined;
+  assertEquals(env?.repository?.url, "https://github.com/acme/app.git");
+  assertEquals(env?.repository?.ref, "feat/x");
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Rebase failed: missing-workspace");
+});
+
+test("an operator-directed rebase resets the budget once: a persistent transient failure runs at most rebaseMax times (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseRound: 2, rebaseMax: 2 },
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return { status: "blocked", summary: "git fetch failed: 502 Bad Gateway" };
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertEquals(runs, 0, "precondition: the exhausted budget escalated without an attempt");
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "keep main's API" });
+  assertEquals(runs, 2, "the instructed round plus automatic retries must stay within rebaseMax");
+  assertThatInstance(engine, byProcessId("merge-loop")).hasVariable("rebaseRound", 2);
+});
+
+test("an automatic retry that returns no verdict does not inherit the previous blocked status (#1700)", async () => {
+  let runs = 0;
+  const engine = await boot({
+    vars: ENVELOPE_VARS,
+    responses: {
+      "senior:rebase": () => {
+        runs++;
+        return runs === 1 ? { status: "blocked", summary: "git fetch failed: 502 Bad Gateway", question: "network?" } : {};
+      },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  assertEquals(runs, 2);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait").hasCompletedElements("arm-merge");
+  const vars = instanceVars(engine);
+  assertEquals(vars.rebaseLastStatus ?? null, null, "the verdict-less retry must not carry the stale status");
+  assertEquals(vars.rebaseLastQuestion ?? null, null, "the verdict-less retry must not carry the stale question");
+});
+
+test("budget exhaustion after a successful rebase reports the budget, not a stale failure (#1700)", async () => {
+  const engine = await boot({
+    vars: { ...ENVELOPE_VARS, rebaseMax: 1 },
+    responses: {
+      "senior:rebase": { status: "rebased", summary: "Rebased onto main cleanly" },
+      "pr.rebase-failure": rebaseFailureWorker(),
+    },
+  });
+  await driveToRebase(engine);
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "conflict" } });
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  const q = String(escalation(engine).question ?? "");
+  assertStringIncludes(q, "Rebase budget exhausted");
+  assert(!q.includes("Rebase failed"), `stale success classified as a failure: ${q}`);
+});
+
+// ---------------------------------------------------------------------------
+// Dependency pre-check (issue #1367): no dependencies → never park at gw-deps-wait
+// ---------------------------------------------------------------------------
+
+test("with no pending dependency the merge loop skips gw-deps-wait and reaches the mergeability wait (#1367)", async () => {
+  const engine = await boot({ responses: { "pr.deps-check": { depsPending: false, depsBlockedOn: null } } });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasNoIncident().hasActiveElement("gw-merge-wait").hasCompletedElements("deps-check", "arm-merge");
+  assert(!completedElementIds(engine).has("gw-deps-wait"), "gw-deps-wait must not be entered without a pending dependency");
+});
+
+test("a pending dependency parks at gw-deps-wait and names the blocker on the instance (#1367)", async () => {
+  const engine = await boot();
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-deps-wait");
+  assertEquals(instanceVars(engine).depsBlockedOn, "acme/app#99");
+});
+
+test("a PR closed and reopened during the merge loop still merges without any deps-cleared message (#1367)", async () => {
+  // Routing-level test: no dependency → no deps-cleared is needed; the mergeability wait's timer+probe
+  // keeps re-polling while the probe reports `waiting`, and merges once it reports `ready`. (What the
+  // real probe/merge worker do with a human-CLOSED PR — abandon it — is pre-existing merge-stage policy
+  // this change does not alter; it is covered by those workers' own tests.)
+  const engine = await boot({
+    responses: {
+      "pr.deps-check": { depsPending: false, depsBlockedOn: null },
+      "pr.merge-stall-probe": [
+        { mergeState: "waiting", failingChecks: 0, failingChecksList: "" },
+        { mergeState: "ready", failingChecks: 0, failingChecksList: "" },
+      ],
+      "pr.merge": { mergeStatus: "merged" },
+    },
+  });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  for (let i = 0; i < 6 && completedElementIds(engine).has("mark-merged") === false; i++) {
+    await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  }
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("attempt-merge", "mark-merged");
+});
+
+// ---------------------------------------------------------------------------
+// Dead-end base auto-retarget (issue #899)
+// ---------------------------------------------------------------------------
+
+test("#899: a dead-end base landed by merge commit is retargeted and re-armed — no human, no replay", async () => {
+  let rebases = 0;
+  const engine = await boot({
+    responses: {
+      "pr.merge": [{ mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: "feat/x", deadEndRebaseBrief: null }, { mergeStatus: "merged" }],
+      "senior:rebase": () => {
+        rebases++;
+        return { status: "rebased" };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  assertEquals(rebases, 0, "a merge-commit-landed base needs no replay");
+  assertEquals((await engine.searchUserTasks({})).filter((t) => t.elementId === "wait-merge-answer").length, 0);
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasCompletedElements("mark-merged");
+});
+
+test("#899: a squash-merged dead-end base replays only the PR's own commits, then re-arms", async () => {
+  const prompts: string[] = [];
+  const brief = "## Dead-end base: replay only this PR's own commits\n\ngit rebase --onto origin/main origin/feat/x";
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: brief },
+      "senior:rebase": (job) => {
+        prompts.push(String(job.variables.appendPrompt ?? ""));
+        return { status: "rebased" };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertEquals(prompts.length, 1, "the dead end must dispatch exactly one replay");
+  assertStringIncludes(prompts[0], "git rebase --onto origin/main origin/feat/x");
+  assertThatInstance(engine, byProcessId("merge-loop"))
+    .isActive()
+    .hasActiveElement("gw-merge-wait")
+    .hasVariable("deadEndRebaseBrief", null);
+  assertEquals((await engine.searchUserTasks({})).filter((t) => t.elementId === "wait-merge-answer").length, 0);
+});
+
+test("#899: a dead-end replay honours the rebase budget — exhausted, it classifies with the dead-end context and dispatches no agent", async () => {
+  let dispatched = 0;
+  let classifiedBase: unknown = null;
+  const engine = await boot({
+    vars: { rebaseMax: 0 },
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: "replay" },
+      "senior:rebase": () => {
+        dispatched += 1;
+        return { status: "rebased" };
+      },
+      "pr.rebase-failure": (job) => {
+        classifiedBase = job.variables.deadEndBase;
+        return { rebaseFailureAction: "escalate", rebaseFailureQuestion: "Dead-end base: budget exhausted." };
+      },
+    },
+  });
+  await driveToAttempt(engine);
+  assertEquals(dispatched, 0);
+  assertEquals(classifiedBase, "feat/x");
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+});
+
+test("#899: a failed dead-end replay escalates with the dead-end question", async () => {
+  const engine = await boot({
+    responses: {
+      "pr.merge": { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: "feat/x", deadEndRebaseBrief: "replay" },
+      "senior:rebase": { status: "blocked" },
+      "pr.rebase-failure": (job) => ({
+        rebaseFailureAction: "escalate",
+        rebaseFailureQuestion: `Dead-end base: '${String(job.variables.deadEndBase)}' replay failed.`,
+      }),
+    },
+  });
+  await driveToAttempt(engine);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertStringIncludes(String(escalation(engine).question ?? ""), "Dead-end base: 'feat/x' replay failed.");
 });

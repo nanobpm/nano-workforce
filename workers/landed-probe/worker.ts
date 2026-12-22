@@ -14,10 +14,12 @@
 // and the poll pass can never drift. An unreadable PR reads as `waiting` (escalate — conservative).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { isMergeGroupPending, type MERGE_GROUP_PENDING } from "../../app/mergeGroupSkew.ts";
 import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
+import { applyEvictionEffects, classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, RemovalReasonUnreadableError, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
-import { applyEvictionEffects, classifyMergeGroupEviction, queuedVerdict, RemovalReasonUnreadableError } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];
@@ -40,9 +42,44 @@ interface Out extends Record<string, unknown> {
 }
 
 type PrState = NonNullable<Awaited<ReturnType<typeof fetchPrState>>>;
+/** A recorded departure: its classification (null: nothing classified) and the `dequeued:<reason>` status. */
+export interface RecordedEviction {
+  classification: unknown;
+  mergeStatus: string | null;
+}
 /** Records a queue drop into the merge-group eviction ledger (issue #1391) and applies the poller's
- *  shared eviction effects (issue #1465), returning the `mergeStatus` to report (null: unknown). */
-export type EvictionRecorder = (st: PrState) => Promise<string | null>;
+ *  shared eviction effects (issue #1465); the pending sentinel defers a still-running group (#1433). */
+export type EvictionRecorder = (st: PrState) => Promise<RecordedEviction | typeof MERGE_GROUP_PENDING | null>;
+
+/** The shared missing-entry recovery budget (issue #1474): `exhausted` reads it, `charge` spends one. */
+export interface RecoveryBudget {
+  /** True when THIS job already recorded its charge (a redelivery after a failed completion). */
+  chargedByThisJob: () => Promise<boolean>;
+  exhausted: () => Promise<boolean>;
+  charge: (detail: string) => Promise<void>;
+}
+
+interface MergesTable {
+  find: (where: { pr_key: string }) => Promise<readonly Record<string, unknown>[]>;
+  insert: (row: Record<string, unknown>) => Promise<unknown>;
+}
+
+const chargeTag = (jobKey: string): string => `[job ${jobKey}] `;
+
+/** The job-keyed recovery budget (issue #1474 review): each charge is tagged with the probe's
+ *  `jobKey`, so a redelivered job replays its own recorded recovery instead of counting its own
+ *  charge as exhaustion and escalating. */
+export function recoveryBudget(merges: MergesTable, prKey: string, jobKey: string): RecoveryBudget {
+  const tag = chargeTag(jobKey);
+  return {
+    chargedByThisJob: async () =>
+      (await merges.find({ pr_key: prKey })).some((r) => r.outcome === NO_ENTRY_EVICTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(tag)),
+    exhausted: async () => noEntryEvictionsExhausted(await merges.find({ pr_key: prKey })),
+    charge: async (detail) => {
+      await merges.insert({ pr_key: prKey, outcome: NO_ENTRY_EVICTED_OUTCOME, method: "queue", detail: `${tag}${detail}`, at: new Date().toISOString() });
+    },
+  };
+}
 
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
@@ -60,8 +97,9 @@ export async function probeLanded(
   readComments: CommentsReader = listIssueComments,
   priorExtensions = 0,
   recordEviction: EvictionRecorder | null = null,
+  budget: RecoveryBudget | null = null,
 ): Promise<Out> {
-  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction);
+  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget);
   if (r.landedVerdict !== "queued") return { ...r, landedExtensions: 0 };
   const n = (Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0) + 1;
   if (n > MAX_LANDED_EXTENSIONS) {
@@ -81,6 +119,7 @@ async function verdict(
   fetch: typeof fetchPrState,
   readComments: CommentsReader,
   recordEviction: EvictionRecorder | null,
+  budget: RecoveryBudget | null,
 ): Promise<Verdict> {
   const st = await fetch(repo, prNumber, token, { withMergeQueue: true }).catch(() => null);
   if (st === null) return { landedVerdict: "waiting", landedDetail: "the PR state could not be read" };
@@ -92,14 +131,35 @@ async function verdict(
   // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
   // Every confirmed departure is classified (a person may dequeue a conflicting PR too; issue #1465).
   if (v === "evicted" && recordEviction !== null) {
-    let mergeStatus: string | null = null;
+    let recorded: RecordedEviction | typeof MERGE_GROUP_PENDING | null = null;
     try {
-      mergeStatus = await recordEviction(st);
+      recorded = await recordEviction(st);
     } catch (err) {
       // Unknown removal reason: a person may have dequeued it — escalate, never re-arm (issue #1465).
       if (err instanceof RemovalReasonUnreadableError) return { landedVerdict: "waiting", landedDetail: err.message };
     }
-    if (mergeStatus !== null) return { landedVerdict: v, landedDetail: v, mergeStatus };
+    // Issue #1433 review: the failed group is still running — defer (keep waiting in the queue
+    // window) rather than re-arm, so its eventual failure is counted against THIS enqueue.
+    if (isMergeGroupPending(recorded)) return { landedVerdict: "queued", landedDetail: "merge group still running; attribution pending" };
+    // Issue #1474 review: an unexplained confirmed absence shares the poller's bounded recovery
+    // budget — once spent, escalate instead of re-arming (and restarting the landing timer) again.
+    // A redelivery replays the recovery this same job already charged (never re-checks exhaustion).
+    // An unreadable history propagates (the job fails and is retried): treating it as "not charged"
+    // would double-charge this job or escalate a redelivery that should replay.
+    const replay = budget !== null && (await budget.chargedByThisJob());
+    if (budget !== null && !replay && unexplainedQueueAbsence(st, recorded?.classification ?? null)) {
+      if (await budget.exhausted().catch(() => true)) {
+        return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted" };
+      }
+      await budget.charge("no merge-queue entry (landing timeout)");
+    }
+    if (recorded !== null && recorded.mergeStatus !== null) return { landedVerdict: v, landedDetail: v, mergeStatus: recorded.mergeStatus };
+  }
+  // Issue #1474 review: a redelivery whose membership probe now reads indeterminate (null) replays the
+  // recovery this same job already charged (the first delivery saw a confirmed absence) instead of
+  // escalating. Terminal states were decided above (closed → evicted, merged → landed via queuedVerdict).
+  if (v === "waiting" && st.mergeQueueEntry === null && !st.merged && budget !== null && (await budget.chargedByThisJob())) {
+    return { landedVerdict: "evicted", landedDetail: "replaying this job's recorded recovery (queue membership now indeterminate)" };
   }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
   // Still open and not merged: ask Mergify's (edited-in-place) status comment whether the PR is
@@ -121,11 +181,13 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       if (err instanceof RemovalReasonUnreadableError) throw err;
       return null;
     });
-    return dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs);
+    if (isMergeGroupPending(skew)) return skew;
+    return { classification: skew, mergeStatus: dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs) };
   };
-  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record);
+  const budget = recoveryBudget(app.data.table("merges", "id"), prKey, String(job.jobKey));
+  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record, budget);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

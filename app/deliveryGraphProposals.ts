@@ -194,7 +194,7 @@ export interface StageOutcome {
 * upsert, every
  * OTHER `staged` proposal sharing this `logical_key` is flipped to `superseded` — so the cockpit shows
  * exactly one live proposal per logical graph (the latest digest the operator would dispatch). The
- * supersede RECONCILES to the globally-newest staged row (`updated_at`, `digest`-tie-broken) rather than
+ * supersede RECONCILES to the globally-newest staged row (by the monotonic `stage_seq`, issue #795) rather than
  * flipping only rows older than the just-written one, so concurrent stages of two different digests
  * converge to EXACTLY ONE live proposal — never zero, and never two — regardless of arrival order.
  *
@@ -254,8 +254,9 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
       [row.digest, row.logical_key, row.title, row.graph, row.preview, row.node_count, row.human_node_count, row.side_effect_count, row.side_effecting, row.status, row.created_at, at, row.expires_at, at, at, at, at, atExpiry],
     );
     // Reconcile to EXACTLY ONE live proposal per logical graph: supersede every `staged` row for this
-    // `logical_key` that has a strictly-NEWER staged sibling (by `updated_at`, with a deterministic
-    // `stage_seq` tie-breaker), leaving only the globally-newest live. This is ORDER-INDEPENDENT
+    // `logical_key` that has a strictly-NEWER staged sibling (by the monotonic `stage_seq` ALONE — never
+    // the wall-clock `updated_at`, which can step backwards between two stages and invert the order,
+    // issue #795), leaving only the globally-newest live. This is ORDER-INDEPENDENT
     // — it never references the just-written digest, so it converges to a single live row regardless of the
     // interleaving of concurrent stages. A supersede pass keyed to "only flip rows older than the one *I*
     // just wrote" leaves TWO live proposals when an OLDER stage's pass runs AFTER a newer stage already
@@ -263,14 +264,14 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
     // existed) — and an unordered supersede-all leaves ZERO. Anchoring on the newest staged sibling avoids
     // both: the newest row is never superseded (no newer sibling), so it stays staged throughout the
     // statement and every older row's `EXISTS` is satisfied by it. Idempotent: a no-op once one row remains.
-    // The tie-break is the monotonic `stage_seq` (atomically assigned in the write above), NOT the content
+    // The order is the monotonic `stage_seq` (atomically assigned in the write above), NOT the content
     // `digest` NOR the frozen `rowid`: two stages landing in the SAME millisecond tie on `updated_at`, and a
     // `digest`-string tie-break is arbitrary w.r.t. submission order while `rowid` does not advance on a
     // re-stage UPDATE — so either could pick the LATER-submitted graph as the one superseded, inverting
     // "the latest stage wins". `stage_seq` advances on every stage (insert AND re-stage alike), so the
     // most-recently-written row deterministically wins the tie.
     await t.exec(
-      `UPDATE "delivery_graph_proposals" SET "status" = 'superseded', "updated_at" = ? WHERE "logical_key" = ? AND "status" = 'staged' AND EXISTS (SELECT 1 FROM "delivery_graph_proposals" AS "newer" WHERE "newer"."logical_key" = "delivery_graph_proposals"."logical_key" AND "newer"."status" = 'staged' AND ("newer"."updated_at" > "delivery_graph_proposals"."updated_at" OR ("newer"."updated_at" = "delivery_graph_proposals"."updated_at" AND "newer"."stage_seq" > "delivery_graph_proposals"."stage_seq")))`,
+      `UPDATE "delivery_graph_proposals" SET "status" = 'superseded', "updated_at" = ? WHERE "logical_key" = ? AND "status" = 'staged' AND EXISTS (SELECT 1 FROM "delivery_graph_proposals" AS "newer" WHERE "newer"."logical_key" = "delivery_graph_proposals"."logical_key" AND "newer"."status" = 'staged' AND "newer"."stage_seq" > "delivery_graph_proposals"."stage_seq")`,
       [now(), row.logical_key],
     );
   });

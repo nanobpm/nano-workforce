@@ -22,6 +22,8 @@ export const RECOGNIZED_IMPLEMENT_STATUSES: ReadonlySet<string> = new Set([
   "blocked",
   "skipped",
   "escalated",
+  // Issue #1384: the subject exists only on an unmerged PR (`blockedOnPr`) — the cell parks on it.
+  "waiting",
 ]);
 
 /** The AFFIRMATIVE-completion aliases an agent reports off-vocabulary when it believes it SUCCEEDED

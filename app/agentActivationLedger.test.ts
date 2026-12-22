@@ -10,11 +10,11 @@ import {
   recordAgentJobObservation,
 } from "./agentActivationLedger.ts";
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
-import { agentActivationLedgerKey } from "./service.ts";
+import { agentActivationLedgerKey } from "./activationPasses.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 function ledger() {
-  return memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]).data;
+  return memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql", "234_agent_job_attempts_worker_changed.sql"]).data;
 }
 
 test("first observation of a queued job records first_seen_at, no activation", async () => {
@@ -208,4 +208,17 @@ test("migration 174 backfills agent_job_attempts from the activation ledger on u
   // A live job then observed by the poller keeps its backfilled age.
   await recordAgentJobObservation(data, { processInstanceKey: "PI-Q", jobType: "senior:feature", worker: "agent-b", jobKey: "JQ", now: "t-later" });
   assertEquals((await agentJobAttempts(data).get("JQ"))?.first_seen_at, "t-queued");
+});
+
+test("a job re-leased to a different worker keeps the first worker and records the change", async () => {
+  const data = ledger();
+  const base = { processInstanceKey: "PI-RL", jobType: "senior:feature", jobKey: "JK-RL" };
+  await recordAgentJobObservation(data, { ...base, worker: "agent-a", now: "t1" });
+  await recordAgentJobObservation(data, { ...base, worker: "agent-a", now: "t2" });
+  assertEquals((await agentJobAttempts(data).get("JK-RL"))?.worker_changed_at ?? null, null);
+  await recordAgentJobObservation(data, { ...base, worker: "agent-b", now: "t3" });
+  await recordAgentJobObservation(data, { ...base, worker: "agent-c", now: "t4" });
+  const row = await agentJobAttempts(data).get("JK-RL");
+  assertEquals(row?.worker, "agent-a");
+  assertEquals(row?.worker_changed_at, "t3");
 });

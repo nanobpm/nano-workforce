@@ -16,17 +16,26 @@
 // could not read fails OPEN — the round cap and the review-wait timeout stay the safety nets so a
 // transient GitHub hiccup can never fabricate a no-progress escalation.
 import type { AgentInstanceSummary, AppApi, AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
   compareCommits,
+  type FirstPushDraftPromotion,
   fetchBranchHead,
   fetchPrHead,
   fetchPrState,
+  fetchReviewFindingHistory,
   type PrState,
+  promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
-import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { processInstanceActive } from "../../app/instanceLiveness.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { abandonClosedPr } from "../../app/prTermination.ts";
+import { readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
+import { CHURN_WINDOW, detectChurn, type ReviewFindingHistory } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
   CONVERGE_CI_FIX_MAX,
@@ -35,7 +44,7 @@ import {
   isAddressedStatus,
   redCiRoute,
 } from "../../app/roundProgress.ts";
-import { abandonClosedPr, parsePr } from "../../app/service.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { WorldStore } from "../../app/world/index.ts";
 import { attemptNoAdvanceSelfHeal, type SelfHealResult } from "../../app/world/selfHeal.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
@@ -254,52 +263,143 @@ export type PrStateReader = (repo: string, prNumber: number) => Promise<PrState 
 const defaultReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true });
 
-/** Reads a PR's durable round history (its `rounds` rows) projected to the fields {@link detectChurn}
- * consumes, SCOPED to one convergence run. Injectable so churn tests never touch the datasource; the
- * default binds the app's `rounds` table and filters by the calling job's `processInstanceKey`. */
+/** The CLOSED confirmation re-read bypasses the snapshot cache (PR #1791 review), so it cannot reuse the
+ * initial read's snapshot. An injected reader is used as-is. */
+const confirmReadPrState: PrStateReader = (repo, prNumber) =>
+  fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true, fresh: true });
+
+/** One recorded round, projected to what the churn-reset watermark needs: its number and when it ended
+ * (else started). The churn signal itself comes from GitHub review findings (#1869), not rounds. */
+export interface ChurnRound {
+  readonly roundNo: number;
+  readonly at: string | null;
+  /** True for a round of an EARLIER convergence run of this PR. Such rows never feed the watermark;
+   * the latest of their times marks where THIS run begins (#1869 review: `started_at` is stamped when a
+   * round is persisted, after the agent finishes, so this run's own earliest round is no stable start). */
+  readonly priorRun?: boolean;
+}
+
+/** One escalation on the PR, projected to the times the churn cutoff needs. */
+export interface ChurnEscalation {
+  readonly askedAt: string | null;
+  readonly answeredAt: string | null;
+}
+
+/** Reads a PR's escalations (any kind). Used to restart the churn window after a human answer. */
+export type EscalationsReader = (prKey: string) => Promise<ChurnEscalation[]>;
+
+/** Reads a PR's durable round history SCOPED to one convergence run. Used only to turn the run's
+ * churn-reset watermark (`churn_escalated_round`) into a time. Injectable for tests. */
 export type RoundsReader = (prKey: string, processInstanceKey: string | null | undefined) => Promise<ChurnRound[]>;
 
-/** Project raw `rounds` rows to the {@link ChurnRound} shape {@link detectChurn} consumes, SCOPED to
- * one convergence run. Pure and exported so the run-scoping rule can be tested directly (with
- * current-run, prior-run, and legacy NULL-key rows) without a datasource — the injectable reader in
- * {@link detectChurn}'s tests returns a canned array and so never exercises this filter.
- *
- * When `processInstanceKey` is known, keep ONLY rows stamped with it; a legacy NULL-key row (pre-`102`
- * history) or any OTHER run's row is dropped — a fail-OPEN policy, since dropping a row only ever
- * REDUCES the churn signal (it can never fabricate one). When the key is absent (a testkit/synthetic
- * job that persisted no key), fall back to the whole history, matching `persist-round`'s own null-key
- * fallback. */
+/** Reads the PR's inline review-finding history (#1869). `null` = unreadable → churn fails open. */
+export type FindingsReader = (repo: string, prNumber: number) => Promise<ReviewFindingHistory | null>;
+
+const defaultReadFindings: FindingsReader = (repo, prNumber) =>
+  fetchReviewFindingHistory(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+
+/** Project raw `rounds` rows to {@link ChurnRound}, SCOPED to one convergence run. Pure and exported so
+ * the run-scoping rule can be tested directly. When `processInstanceKey` is known, every row not stamped
+ * with it (another run's, or a legacy NULL-key row) is flagged `priorRun` — it marks where this run begins
+ * but never feeds the watermark; when absent the whole history counts as this run. */
 export function projectRunScopedRounds(
-  rows: ReadonlyArray<{ round_no: number; status: string; summary?: string | null; process_instance_key?: string | null }>,
+  rows: ReadonlyArray<{
+    round_no: number;
+    started_at?: string | null;
+    ended_at?: string | null;
+    process_instance_key?: string | null;
+  }>,
   processInstanceKey: string | null | undefined,
 ): ChurnRound[] {
   const key = processInstanceKey != null ? String(processInstanceKey) : null;
-  const scoped = key === null ? rows : rows.filter((r) => r.process_instance_key === key);
-  return scoped.map((r) => ({ roundNo: r.round_no, status: r.status, summary: r.summary ?? null }));
+  return rows.map((r) => ({
+    roundNo: r.round_no,
+    at: r.ended_at ?? r.started_at ?? null,
+    ...(key !== null && r.process_instance_key !== key ? { priorRun: true } : {}),
+  }));
 }
 
-/** Default round-history reader — the canonical `rounds` table over `app.data`, SCOPED to the current
- * convergence run via {@link projectRunScopedRounds}. `rounds` history is retained across resubmissions
- * (`submitPr` re-opens a PR at `current_round = 1` in a NEW process instance WITHOUT deleting prior-run
- * rows — `migration 102`, `workers/persist-round/worker.ts`), so a bare `pr_key` read mixes runs: a
- * prior run's higher-numbered `converged`/`blocked` row could permanently break the trailing run, and a
- * prior run's trailing `addressed` streak could fabricate an early churn escalation. The projection
- * drops every row not stamped with the caller's `processInstanceKey` (and falls back to the whole
- * history when the key is absent). Any read failure surfaces as a rejected promise the caller `.catch`es
- * to an empty history (churn then never fires, failing OPEN exactly like the head read). */
+/** The churn window's lower bound: only findings created after it count (#1869). It is the latest of
+ * (a) the start of this convergence run (the end of the latest earlier run's last round), so a resubmission never
+ * counts findings from an earlier run, (b) the churn-reset watermark time, and (c) the latest human
+ * answer to any escalation raised during this run, so an answered `needs_input`/`blocked` hold also
+ * restarts the window. `null` when a watermark is set but its time cannot be found (fail OPEN). Pure. */
+export function churnCutoffMs(
+  rounds: readonly ChurnRound[],
+  watermarkRound: number,
+  escalations: readonly ChurnEscalation[],
+): number | null {
+  const reset = churnResetAfterMs(rounds, watermarkRound);
+  if (reset === null) return null;
+  // This run begins where the latest earlier run's last round ended; with no earlier run every finding
+  // on the PR belongs to this run (including those reviewed before its first round was persisted).
+  let runStart: number | null = null;
+  for (const r of rounds) {
+    if (!r.priorRun) continue;
+    const t = Date.parse(r.at ?? "");
+    if (!Number.isNaN(t) && (runStart === null || t > runStart)) runStart = t;
+  }
+  let cutoff = Math.max(reset, runStart ?? 0);
+  for (const e of escalations) {
+    const asked = Date.parse(e.askedAt ?? "");
+    const answered = Date.parse(e.answeredAt ?? "");
+    if (Number.isNaN(answered)) continue;
+    // Only an escalation raised in THIS run; with an unknown run start every answer counts.
+    if (runStart !== null && (Number.isNaN(asked) || asked < runStart)) continue;
+    if (answered > cutoff) cutoff = answered;
+  }
+  return cutoff;
+}
+
+function defaultReadEscalations(app: AppApi): EscalationsReader {
+  return async (prKey) => {
+    const tbl = app.data.table<{ pr_key: string; asked_at?: string | null; answered_at?: string | null }>("escalations", "id");
+    const rows = await tbl.find({ pr_key: prKey });
+    return rows.map((r) => ({ askedAt: r.asked_at ?? null, answeredAt: r.answered_at ?? null }));
+  };
+}
+
+/** The churn-reset time: the latest recorded time of any round at or before the watermark round (the
+ * round the answered churn escalation fired on). 0 when there is no watermark. `null` when a watermark
+ * exists but no matching round time can be found — the caller then fails OPEN (no churn). Pure. */
+export function churnResetAfterMs(rounds: readonly ChurnRound[], watermarkRound: number): number | null {
+  if (watermarkRound <= 0) return 0;
+  let max: number | null = null;
+  for (const r of rounds) {
+    if (r.priorRun || r.roundNo > watermarkRound) continue;
+    const t = Date.parse(r.at ?? "");
+    if (!Number.isNaN(t) && (max === null || t > max)) max = t;
+  }
+  return max;
+}
+
+/** Default round-history reader over the canonical `rounds` table, scoped via {@link projectRunScopedRounds}. */
 function defaultReadRounds(app: AppApi): RoundsReader {
   return async (prKey, processInstanceKey) => {
     const tbl = app.data.table<{
       pr_key: string;
       round_no: number;
-      status: string;
-      summary?: string;
+      started_at?: string | null;
+      ended_at?: string | null;
       process_instance_key?: string | null;
     }>("rounds", "id");
     const rows = await tbl.find({ pr_key: prKey });
     return projectRunScopedRounds(rows, processInstanceKey);
   };
 }
+
+/** Promotes the implement agent's first-push draft PR to ready for review (issue #846) when the round
+ * parks on `waiting_review` — i.e. AFTER the first-push local adversarial pass, so a repo whose Copilot
+ * ruleset auto-reviews non-draft PRs on open only sees the hardened head. A no-op for any PR that is not
+ * an nwf first-push draft. Injectable so tests never touch GitHub. */
+export type DraftPromoter = (
+  repo: string,
+  prNumber: number,
+  stillOwns: () => Promise<boolean>,
+) => Promise<FirstPushDraftPromotion>;
+
+const defaultPromoteDraft: DraftPromoter = (repo, prNumber, stillOwns) =>
+  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
 
 /** Build the handler with injectable readers (see {@link HeadReader} / {@link AgentWorkReader}). The
  * default export binds the real GitHub reader; the agent-work reader defaults to the engine's
@@ -309,7 +409,10 @@ export function makeHandler(deps: {
   readAgentWork?: AgentWorkReader;
   selfHeal?: SelfHealFn;
   readRounds?: RoundsReader;
+  readFindings?: FindingsReader;
+  readEscalations?: EscalationsReader;
   readPrState?: PrStateReader;
+  promoteDraft?: DraftPromoter;
 }): AppJobHandler<In, Out> {
   return async (job, app) => {
     const { prKey, status, repo, prNumber, round, huskRetries, roundEntryHead, reviewWaitCutoff, ciFixRound } =
@@ -327,7 +430,11 @@ export function makeHandler(deps: {
       last_progress_agent_watermark: string | null;
       churn_escalated_round: number | null;
     }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
+    // Read through the process-wide write queue (#1593 review): a plain read on the shared connection
+    // could observe another handler's UNCOMMITTED park (its idempotency stamp) and replay a wait key
+    // that a rollback then never arms. Inside `serialSection` no `serialTx` is open, so this sees
+    // only committed state.
+    const row = await serialSection(() => prs.get(prKey));
 
     // REDELIVERY REPLAY GUARD (Copilot #789 / engine at-least-once delivery). A job whose
     // side-effects landed but whose completion-ack was lost is redelivered with the SAME job key.
@@ -390,7 +497,11 @@ export function makeHandler(deps: {
     ): Promise<Out> => {
       // Always emit the #988 route flags so a prior round's `ciRed`/`prGone` can never linger in
       // process scope and mis-route this round at `gw-progress`/`gw-husk`.
-      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut };
+      // Issue #1407: a park arms a per-wait `readiness-ready` correlation key, deterministic in this
+      // job so a redelivery (or a replay of this recorded result) re-arms the same one. The wait's
+      // release clears it again (`consumeReview` / the assessment release, and the catch events).
+      const waitKey = opts.status === "waiting_review" && jobKey ? readinessWaitKeyFor(prKey, jobKey) : "";
+      const out: Out = { ciRed: false, convergedHead: false, prGone: "", ...rawOut, ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}) };
       const ts = new Date().toISOString();
       // Re-check ownership immediately before the write and drop it when this job no longer owns the
       // row — acking without persisting is correct (the straggler's token is in a terminated instance).
@@ -418,7 +529,13 @@ export function makeHandler(deps: {
       if (superseded) {
         return out;
       }
-      await prs.update(prKey, {
+      // Park the row AND arm its wait in ONE owner-fenced transaction (#1593 review): a cancel/resubmit
+      // that replaced the owner after the check above must never have its armed key overwritten by
+      // this stale job — the fence re-checks ownership atomically with both writes.
+      const parked = await transitionWithReadinessWait(app.data, prKey, {
+        owner: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+        ...(jobKey ? { stamp: { jobKey: String(jobKey) } } : {}),
+      }, waitKey !== "" ? waitKey : undefined, {
         // Only overwrite the baseline when we actually read a head, so a null (unreadable) head
         // never clobbers a good `last_round_head`.
         ...(opts.head ? { last_round_head: opts.head } : {}),
@@ -439,6 +556,31 @@ export function makeHandler(deps: {
         ...(jobKey ? { last_progress_job_key: jobKey, last_progress_result: JSON.stringify(out) } : {}),
         updated_at: ts,
       });
+      if (!parked) {
+        // A concurrent delivery of the SAME job may have committed a different outcome first, and the
+        // generation fence then rejected this one (#1593 review). Returning our own un-persisted
+        // outcome could hand the engine a `readinessWaitKey` that was never armed while the row rests
+        // elsewhere — so replay the committed result of this job when there is one.
+        const committed = jobKey ? await serialSection(() => prs.get(prKey)) : null;
+        if (jobKey && committed?.last_progress_job_key === jobKey && typeof committed.last_progress_result === "string") {
+          app.log.info("progress-check decision replayed after a concurrent delivery won the park", { prKey, jobKey });
+          // biome-ignore lint/plugin: replay a worker outcome persisted as JSON in the idempotency stamp.
+          return JSON.parse(committed.last_progress_result) as Out;
+        }
+        return out;
+      }
+      // Issue #846: the park is the point where the first-push adversarial pass is done (clean or out
+      // of passes) and the poller starts soliciting Copilot — un-draft the implement agent's
+      // first-push draft now. Best-effort: a failure never blocks the park.
+      if (opts.status === "waiting_review") {
+        const target = parsePr(prKey);
+        const pRepo = repo ?? target?.repo;
+        const pNumber = typeof prNumber === "number" ? prNumber : target?.number;
+        if (pRepo && typeof pNumber === "number") {
+          const promoted = await (deps.promoteDraft ?? defaultPromoteDraft)(pRepo, pNumber, async () => !(await isSuperseded()) && (await processInstanceActive(app.engine, job.processInstanceKey))).catch((): FirstPushDraftPromotion => "failed");
+          if (promoted !== "not-applicable") app.log.info("progress-check first-push draft promotion", { prKey, promoted });
+        }
+      }
       return out;
     };
 
@@ -475,14 +617,32 @@ export function makeHandler(deps: {
     const prState = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
     diag.headRead = currentHead ? "ok" : "failed";
     diag.prStateRead = prState ? "ok" : "failed";
-    const liveness = classifyPrLiveness(prState);
+    const readLiveness = classifyPrLiveness(prState);
+    // PR #1791 review: a CLOSED read is terminal only through the ONE close-intent gate — nwf's own
+    // close+reopen nudge (an intent present), or a PR reopened since the read, must not end the run and
+    // block its recovery. An intent-read failure propagates (job retried), never abandons.
+    // The confirming re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED ends as merged.
+    let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
+    const closedGone =
+      readLiveness === "closed" &&
+      (await closedPrIsGone(app.data, prKey, async () => {
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        return refreshed === "closed";
+      }, String(job.processInstanceKey)));
+    const liveness = readLiveness !== "closed" || closedGone ? readLiveness : refreshed === "merged" ? "merged" : "open";
     if (liveness === "merged" || liveness === "closed") {
       app.log.info(`PR ${liveness} mid-round — ending the convergence loop without escalating (#988)`, {
         prKey,
         round,
       });
       if (liveness === "closed" && !(await isSuperseded())) {
-        await abandonClosedPr(app.data, prKey, "PR closed without merging during a convergence round").catch(() => {});
+        // OWNER-bound (PR #1791 review): a resubmission landing after `isSuperseded` must not be abandoned.
+        await abandonClosedPr(
+          app.data,
+          prKey,
+          "PR closed without merging during a convergence round",
+          job.processInstanceKey != null ? { expectedOwner: String(job.processInstanceKey) } : {},
+        ).catch(() => {});
       }
       return commit(
         { progressed: true, huskRetries: 0, prGone: liveness },
@@ -590,16 +750,24 @@ export function makeHandler(deps: {
       // Only on an addressed round with a readable head (a GitHub outage fails OPEN like everywhere
       // else — never fabricate a churn escalation); the round-history read fails open to no-churn too.
       if (currentHead && isAddressedStatus(status)) {
-        const history: ChurnRound[] = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(
-          () => [],
-        );
-        const churn = detectChurn(history, CHURN_WINDOW, row?.churn_escalated_round ?? 0);
+        // The signal is the PR's review findings per reviewed head (#1869); the round history is read
+        // only to time the post-answer reset. Every read fails OPEN to no-churn.
+        const watermark = row?.churn_escalated_round ?? 0;
+        // A failed metadata read is NOT an empty result: it would drop the run / answered-hold boundary
+        // and admit stale findings, so either failure skips churn detection (fails OPEN, #1869 review).
+        const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => null);
+        const escalations = await (deps.readEscalations ?? defaultReadEscalations(app))(prKey).catch(() => null);
+        const resetAfterMs = rounds === null || escalations === null ? null : churnCutoffMs(rounds, watermark, escalations);
+        const history =
+          resetAfterMs === null ? null : await (deps.readFindings ?? defaultReadFindings)(ghRepo, ghNumber).catch(() => null);
+        const churn = detectChurn(history, CHURN_WINDOW, resetAfterMs ?? 0);
         if (churn.churning && churn.question) {
           app.log.info("non-converging churn detected — escalating for a human scope decision (#870)", {
             prKey,
             round: roundNo,
             file: churn.file,
-            rounds: churn.rounds,
+            heads: churn.heads,
+            findings: churn.findings,
           });
           // Route to the SAME human escalation path the no-advance guard uses (gw-husk → default →
           // persist-escalation-noprogress, which renders `noProgressQuestion`): progressed:false with
@@ -728,4 +896,4 @@ export function makeHandler(deps: {
 }
 
 const handler = makeHandler({ readHead: defaultReadHead });
-export default handler;
+export default retryingGithubWorker(handler);

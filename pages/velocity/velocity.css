@@ -14,7 +14,8 @@
   margin: 0 0 8px;
 }
 
-.velocity .err {
+.velocity .err,
+.velocity [data-part="stale"] {
   color: #ff6b6b;
 }
 
@@ -183,4 +184,19 @@
 .quota-table td {
   padding: 2px 12px 2px 0;
   text-align: left;
+}
+/* The stale live region is mounted empty with the view (issue #1327); collapse its margins until it has text but keep it in the accessibility tree. */
+.velocity [data-part="stale"]:empty {
+  margin: 0;
+}
+
+/* Screen-reader-only live region (compute-usage.js announces freshness through it). */
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* Test economics (issue #1707): wide tables scroll inside the panel on narrow viewports. */
+.test-economics .quota-table { overflow-x: auto; max-width: 100%; }
+.test-economics .candidates li { margin: 2px 0; }
+@media (max-width: 640px) {
+  .test-economics .quota-table th,
+  .test-economics .quota-table td { padding-right: 6px; }
 }

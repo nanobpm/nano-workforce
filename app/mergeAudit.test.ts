@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, recordMergedOnce, recordUnlessRepeat, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
+import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, queueObservationGeneration, recordDequeued, recordMergedOnce, recordUnlessRepeat, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -104,7 +104,7 @@ test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding unti
       { id: 2, outcome: "dequeued" },
       { id: 3, outcome: "enqueue-posted", at: "2026-12-02T00:00:00Z" },
     ]),
-    { since: "2026-12-02T00:00:00Z" },
+    { since: "2026-12-02T00:00:00Z", generation: 3 },
   );
   // A later summary `queued` row stamped with the (earlier) invocation start keeps the
   // write-ahead enqueue time as the anchor.
@@ -113,8 +113,63 @@ test("queueEntryOutstanding PR #1137 review: a queued row stays outstanding unti
       { id: 1, outcome: "enqueue-posted", at: "2026-12-02T00:00:05Z" },
       { id: 2, outcome: "queued", at: "2026-12-02T00:00:00Z" },
     ]),
-    { since: "2026-12-02T00:00:05Z" },
+    { since: "2026-12-02T00:00:05Z", generation: 2 },
   );
+});
+
+// Issue #1246: a withdrawal is scoped to the enqueue generation it observed. A slow queue
+// observation that records `dequeued` AFTER a timer re-armed and re-enqueued (new `queued` row)
+// must not clear that newer, live entry.
+test("generation-scoped dequeued row never clears a later re-enqueue", async () => {
+  const stale = [
+    { id: 1, outcome: "queued", at: "2026-12-01T00:00:00Z" },
+    { id: 2, outcome: "queued", at: "2026-12-01T00:05:00Z" }, // re-enqueue during the slow observation
+    { id: 3, outcome: "dequeued", detail: "withdrawn: dependency x open [gen 1]" },
+  ];
+  assertEquals(outstandingQueueEntry(stale), { since: "2026-12-01T00:05:00Z", generation: 2 });
+  // The same withdrawal observing the newest generation clears it.
+  assertEquals(queueEntryOutstanding([...stale.slice(0, 2), { id: 3, outcome: "dequeued", detail: "x [gen 2]" }]), false);
+  // Legacy untagged rows keep their positional semantics.
+  assertEquals(queueEntryOutstanding([...stale.slice(0, 2), { id: 3, outcome: "dequeued", detail: "x" }]), false);
+  assertEquals(dequeuedGeneration("evicted: conflict [gen 17]"), 17);
+  assertEquals(dequeuedGeneration("evicted: conflict"), null);
+  // A raw check name carrying a tag-like substring must not shadow the trailing authoritative tag.
+  assertEquals(dequeuedGeneration("evicted: failing checks: build [gen 2] [gen 1]"), 1);
+  assertEquals(dequeuedGeneration("evicted: failing checks: build [gen 2]x"), null);
+  // recordDequeued tags the row so the ledger read honours the scope end to end.
+  const { data } = fakeData();
+  const merges = data.table("merges", "id");
+  await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:00:00Z" });
+  const gen = queueObservationGeneration(await merges.find({ pr_key: "o/r#1" }));
+  await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" });
+  await recordDequeued(data, "o/r#1", "withdrawn", "2026-12-01T00:06:00Z", gen);
+  assertEquals(await hasOutstandingQueueEntry(data, "o/r#1"), { since: "2026-12-01T00:05:00Z", generation: 2 });
+});
+
+// Issue #1246 review: an observation that found NO outstanding entry (e.g. a withdrawal already
+// recorded whose wake-up publish failed) must still scope its withdrawal — to an empty-generation
+// sentinel — so a re-enqueue racing it is never cleared by legacy unscoped semantics.
+test("empty-generation sentinel: a withdrawal observing no entry never clears a racing re-enqueue", async () => {
+  assertEquals(queueObservationGeneration([]), 0);
+  const settled = [
+    { id: 1, outcome: "queued", at: "2026-12-01T00:00:00Z" },
+    { id: 2, outcome: "dequeued", detail: "x [gen 1]" },
+  ];
+  assertEquals(queueObservationGeneration(settled), 2);
+  for (const seed of [[], settled]) {
+    const { data } = fakeData();
+    const merges = data.table("merges", "id");
+    for (const r of seed) await merges.insert({ pr_key: "o/r#1", ...r });
+    const gen = queueObservationGeneration(await merges.find({ pr_key: "o/r#1" }));
+    await merges.insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" }); // timer re-enqueue
+    await recordDequeued(data, "o/r#1", "evicted: stale", "2026-12-01T00:06:00Z", gen);
+    assertEquals((await hasOutstandingQueueEntry(data, "o/r#1"))?.since, "2026-12-01T00:05:00Z");
+  }
+  // A non-finite generation fails safe (clears nothing), never unscoped.
+  const { data } = fakeData();
+  await data.table("merges", "id").insert({ pr_key: "o/r#1", outcome: "queued", at: "2026-12-01T00:05:00Z" });
+  await recordDequeued(data, "o/r#1", "x", "2026-12-01T00:06:00Z", Number.NaN);
+  assertEquals((await hasOutstandingQueueEntry(data, "o/r#1")) !== null, true);
 });
 
 // PR #1314 review (human): a native merge reservation is a lease — released by a withdrawal, and

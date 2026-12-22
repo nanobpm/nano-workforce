@@ -8,18 +8,9 @@ import { memBlackboardSource } from "../test/blackboardDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { deriveFeatureDelivery } from "./feature.ts";
 import { fetchPrHead } from "./github.ts";
-import {
-  classifyMissingPrError,
-  derivePlanDelivery,
-  classifyPrLookup,
-  lookupMissingPr,
-  defaultAdoptHeadReader,
-  ADOPT_HEAD_TIMEOUT_MS,
-  pollFeatureDelivery,
-  MISSING_PR_GRACE_MS,
-  MISSING_PR_RECHECK_MS, type MissingPrLookup,
-  reconcileMissingPrRows,
-} from "./service.ts";
+import { derivePlanDelivery, pollFeatureDelivery } from "./deliveryPasses.ts";
+import { classifyMissingPrError, classifyPrLookup, lookupMissingPr, MISSING_PR_GRACE_MS, MISSING_PR_RECHECK_MS, type MissingPrLookup, reconcileMissingPrRows } from "./missingPr.ts";
+import { defaultAdoptHeadReader, ADOPT_HEAD_TIMEOUT_MS } from "./unmanagedPrPass.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};
@@ -50,8 +41,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       async delete() {},
     };
   }
-  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues.
+  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues (plus
+  // an in-flight submitPr's lock admission).
   const exec = async (sql: string, args: any[]) => {
+    if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's pre-create lock admission (PR #1778 review)
     if (!/^UPDATE "feature_runs"/.test(sql)) throw new Error(`unexpected sql: ${sql}`);
     if (/"process_key" IS NULL/.test(sql)) {
       const [st, lb, ts, fk, prKey, exp, seenAt] = args;
@@ -293,7 +286,7 @@ test("a terminal write racing an in-flight submitPr enrollment waits for it (no 
     searchProcessInstances: async () => [],
     setVariables: async () => {},
   } as any;
-  const { submitPr } = await import("./service.ts");
+  const { submitPr } = await import("./prSubmit.ts");
   const prev = process.env.NANO_PR_GITHUB_TRANSPORT;
   const prevFetch = globalThis.fetch;
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";

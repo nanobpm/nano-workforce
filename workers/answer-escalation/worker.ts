@@ -21,7 +21,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { runGh, useGh } from "../../app/github.ts";
-import { githubFetch, githubHttpError } from "../../app/githubTransient.ts";
+import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
 import { serialTx } from "../../app/serialTx.ts";
@@ -399,4 +399,4 @@ function completionAnswer(variablesJson: unknown): string | undefined {
   }
 }
 
-export default makeAnswerEscalationHandler();
+export default retryingGithubWorker(makeAnswerEscalationHandler());

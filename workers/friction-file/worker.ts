@@ -8,16 +8,21 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import {
   captureFrictionFromJob,
   fileFindings,
+  fixFor,
   frictionConfig,
   frictionGithub,
   frictionSweeps,
+  issuesCoveringSignals,
   leaseHeldBy,
   markFailed,
   observedSignalCounts,
   parseFindings,
   recordFiled,
+  recordIssueSignals,
   signalRunUrls,
+  signalTimeRange,
 } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   /** `filed` (the summary task follows) or `failed` (the sweep releases its lease and ends). */
@@ -37,13 +42,23 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const windowStart = typeof v.windowStart === "string" ? v.windowStart : "";
   const windowEnd = typeof v.windowEnd === "string" ? v.windowEnd : "";
   const { findings, malformed } = parseFindings(v.findings);
+  const github = frictionGithub(process.env.GITHUB_TOKEN ?? "");
+  const config = frictionConfig();
   let res: Awaited<ReturnType<typeof fileFindings>>;
+  const leaseHeld = () => leaseHeldBy(app.data, sweepKey, new Date());
   try {
     res = await fileFindings(
-      { github: frictionGithub(process.env.GITHUB_TOKEN ?? ""), config: frictionConfig(), window: { start: windowStart, end: windowEnd },
+      {
+        github,
+        config,
+        window: { start: windowStart, end: windowEnd },
         observed: (fps) => observedSignalCounts(app.data, sweepKey, fps),
-        leaseHeld: () => leaseHeldBy(app.data, sweepKey, new Date()),
+        leaseHeld,
         evidenceLinks: (fps) => signalRunUrls(app.data, sweepKey, fps),
+        occurredRange: (fps) => signalTimeRange(app.data, sweepKey, fps),
+        issuesForSignals: (fps) => issuesCoveringSignals(app.data, config.repo, fps),
+        recordIssueSignals: (n, fps, created) => recordIssueSignals(app.data, config.repo, n, fps, () => new Date(), created ? undefined : sweepKey),
+        hasFix: (n) => fixFor(app.data, config.repo, n) !== null,
         sweepKey,
       },
       findings,
@@ -55,7 +70,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
     // before the error carries its fingerprint and per-sweep markers, so a replay of this job reconciles
     // rather than re-posts (issue #1077) and the next sweep comments rather than re-files.
     app.log.warn("friction file failed", { sweepKey, error: String(err) });
-    if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date());
+    if (sweepKey !== "") await markFailed(app.data, sweepKey, String(err), new Date(), findings);
     return { fileStatus: "failed", createdIssues: [], updatedIssues: [], createdCount: 0, updatedCount: 0, skippedCount: 0 };
   }
   const at = new Date().toISOString();
@@ -71,4 +86,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

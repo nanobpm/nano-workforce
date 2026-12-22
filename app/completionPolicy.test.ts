@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { completionPolicyErrors, exclusiveSplitNodes, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraph, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
@@ -180,8 +181,8 @@ describe("completion policy — the compile+stage door (#553)", () => {
   let app: TestApp;
   let dir: string;
   before(async () => {
-    dir = mkdtempSync(join(tmpdir(), "nwf-completion-policy-"));
-    app = await bootTestApp(APP_ROOT, {
+    dir = testTmpDir("nwf-completion-policy-");
+    app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(dir, "app.db")}` },
     });
   });

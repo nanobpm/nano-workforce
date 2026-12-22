@@ -40,46 +40,25 @@
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/prTermination.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
-import { commitRunCancellation, recordRunCancellation, removeRunCancellation } from "../app/runTerminal.ts";
-import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/service.ts";
+import {
+  cancelKeyLocks,
+  commitRunCancellation,
+  recordRunCancellation,
+  removeRunCancellation,
+  resetCancelKeyLocks,
+  withCancelKeyLock,
+} from "../app/runTerminal.ts";
 import { envVar } from "../app/version.ts";
 import type { CancelInstanceResponse } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
-/** Serialize the whole record → engine-cancel → commit/rollback sequence PER PROCESS KEY (PR #996
- * review): two overlapping cancel requests for the same run used to interleave their provisional
- * record write / engine cancel / rollback so a failed request could delete a successful request's
- * provenance. A process-wide keyed mutex makes the sequence atomic per run without any cross-process
- * locking (different keys still cancel concurrently). Exported for the race regression test. */
-export const cancelKeyLocks = new Map<string, Promise<void>>();
-
-/** Test-only: drop every queued/acquired per-key lock so each test starts with a clean mutex map. */
-export function resetCancelKeyLocks(): void {
-  cancelKeyLocks.clear();
-}
-
-async function withCancelKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prior = cancelKeyLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const mine = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  // Store and compare the SAME queued promise: comparing against `mine` (never the stored value) left
-  // every key in the map forever (unbounded growth; PR #996 review). A newer waiter replaces the entry,
-  // so the identity check also preserves its chain.
-  const queued = prior.then(() => mine);
-  cancelKeyLocks.set(key, queued);
-  await prior;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (cancelKeyLocks.get(key) === queued) cancelKeyLocks.delete(key);
-  }
-}
+// The per-run cancel mutex lives in app/runTerminal.ts (issue #1366 review) so `pr.finalize` serialises
+// its merge handoff with the same lock; re-exported for the race regression tests.
+export { cancelKeyLocks, resetCancelKeyLocks };
 
 /** Engine truth for "is this instance still running": true = ACTIVE, false = positively not running
  * (TERMINATED / COMPLETED / gone), null = the probe failed (caller falls back to its record snapshot). */

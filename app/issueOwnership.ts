@@ -188,3 +188,26 @@ export async function isLiveDeliveryOwner(key: string, r: DeliveryOwnerReaders):
   }
   return r.runActive.includes(run.derived_status) && keyed(run);
 }
+
+/** Does a LIVE delivery unit own the (parent) issue `key` (#1254, #1326)? Owned when the issue itself
+ *  has a live plan/run, or any of its sub-issues does. `subIssueKeys` returns `null` on a read failure.
+ *  `null` (unknown) whenever no live owner was found but some answer — the sub-issue list or a
+ *  converging run's PR — could not be read, so the poller never flips a warning on a guess. A parent
+ *  with no plan/run and no sub-issues is unowned (`false`). */
+export async function parentLiveOwner(
+  key: string,
+  readers: DeliveryOwnerReaders,
+  subIssueKeys: () => Promise<readonly string[] | null>,
+): Promise<boolean | null> {
+  let unknown = false;
+  const live = async (k: string): Promise<boolean> => {
+    const v = await isLiveDeliveryOwner(k, readers);
+    if (v === null) unknown = true;
+    return v === true;
+  };
+  if (await live(key)) return true;
+  const subs = await subIssueKeys();
+  if (subs === null) return null;
+  for (const k of subs) if (await live(k)) return true;
+  return unknown ? null : false;
+}

@@ -22,7 +22,15 @@
 //     ever written for a submission that never happened.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { getAgentJobActivation } from "../../app/agentActivationLedger.ts";
-import { completeEscalationAsAgent, escalationFormSelectKeys, priorAgentCompletion, snapshotEscalationFormOptions } from "../../app/agentCompletion.ts";
+import { completeEscalationAsAgent, escalationFormSelectKeys, isEscalationTaskCanceled, isEscalationTaskCompleted, isEscalationTaskOpen, priorAgentCompletion, recompleteFromLedger, snapshotEscalationFormOptions, taskCompletions } from "../../app/agentCompletion.ts";
+import {
+  type CloserLookAssessment,
+  closerLookMaxRounds,
+  countCloserLookRounds,
+  decideCloserLook,
+  isCloserLookRow,
+  stewardAssessmentComment,
+} from "../../app/closerLookSteward.ts";
 import {
   countSubjectResolutions,
   ESCALATION_STEWARD_JOB_TYPE,
@@ -34,7 +42,16 @@ import {
   recordResolution,
   renewClaim,
 } from "../../app/escalationSteward.ts";
-import { captureFrictionFromJob } from "../../app/friction.ts";
+import { captureFrictionFromJob, frictionGithub } from "../../app/friction.ts";
+import { fetchLatestCopilotReview } from "../../app/github.ts";
+import {
+	classifyGithubError,
+	describeGithubFailure,
+	retryingGithubWorker,
+} from "../../app/githubTransient.ts";
+import { assessmentHeadFromQuestion } from "../../app/humanAssessment.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { PR_WAIT_ANSWER_ELEMENT } from "../../app/userTasks.ts";
 
 interface In extends Record<string, unknown> {
   stewardInstanceKey?: string;
@@ -53,6 +70,52 @@ interface StewardDecision {
   rationale?: string;
   evidence?: string;
   options?: unknown[];
+  /** Issue #1358: the agent's assessment of a "Needs a closer look" gate (closer-look claims only). */
+  assessment?: CloserLookAssessment;
+}
+
+/** The GitHub side effect a steward closer-look ACCEPT needs (injectable for tests). */
+export interface StewardRecordDeps {
+  /** Post the agent-attributed acceptance comment on the PR. Throws on failure (⇒ abstain). */
+  postPrComment(repo: string, number: number, body: string): Promise<void>;
+  /** Issue #1523: the FULL body of the latest Copilot review on the PR plus the commit it reviewed, so
+   * the host veto screens every paragraph — not only the 600-char verdict excerpt in `claim.question`.
+   * `null` = unverifiable (no transport). Throws on a transport failure (⇒ abstain). */
+  fetchLatestReview(repo: string, number: number): Promise<{ body: string; commitId: string | null } | null>;
+  /** The closer-look round cap (default: `NANO_CLOSER_LOOK_MAX_ROUNDS`). */
+  maxRounds?: number;
+}
+
+export const defaultStewardRecordDeps = (): StewardRecordDeps => ({
+  postPrComment: async (repo, number, body) => {
+    await frictionGithub(process.env.GITHUB_TOKEN ?? "").comment(repo, number, body);
+  },
+  fetchLatestReview: (repo, number) => fetchLatestCopilotReview(repo, number, process.env.GITHUB_TOKEN ?? ""),
+});
+
+/** Pure: the full review body to screen iff it was submitted against the claimed `head` (SHA prefix
+ * match either way, ≥7 chars); `null` when the review is missing or for another head (unverifiable). */
+export function headReviewBody(review: { body: string; commitId: string | null } | null, head: string): string | null {
+  if (review == null || review.commitId == null || review.body.trim() === "") return null;
+  const a = review.commitId.trim().toLowerCase();
+  const b = head.trim().toLowerCase();
+  return a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a)) ? review.body : null;
+}
+
+/** Pure: narrow the agent's optional `assessment` field (a type guard, never an `as` cast). */
+function readAssessment(v: unknown): CloserLookAssessment | null {
+  if (!isPlainObject(v)) return null;
+  const action = v.action;
+  if (action !== "accept" && action !== "fix") return null;
+  // Fail closed (review): a supplied prose/follow-up field of the wrong type is REJECTED (⇒ abstain),
+  // never silently dropped — dropping `findings: ["<secret leak>"]` would bypass the abstain categories.
+  const optStr = (x: unknown) => x === undefined || x === null || typeof x === "string";
+  if (!optStr(v.reason) || !optStr(v.instructions) || !optStr(v.findings)) return null;
+  const fu = v.followUps;
+  if (fu !== undefined && fu !== null && !(Array.isArray(fu) && fu.every((f) => typeof f === "string"))) return null;
+  const str = (x: unknown) => (typeof x === "string" ? x : undefined);
+  const followUps = Array.isArray(fu) ? fu.filter((f): f is string => typeof f === "string") : undefined;
+  return { action, reason: str(v.reason), instructions: str(v.instructions), findings: str(v.findings), followUps };
 }
 
 /** True only for a non-null, non-array plain object — the shape `variables`/`decisions` entries must
@@ -88,6 +151,7 @@ export const SELECTED_VALUE_KEYS = [
   "directive",
   "mergeDecision",
   "reviewDecision",
+  "releaseDecision",
 ] as const;
 
 /** Escalation-form FREE-TEXT field keys (`textarea`/`textfield`) whose value is prose, not a discrete
@@ -190,7 +254,8 @@ function claimOptions(claim: EscalationAutoResolution): string[] | null {
   return claim.element_id != null ? snapshotEscalationFormOptions(claim.element_id) : null;
 }
 
-const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
+export function createRecordHandler(deps: StewardRecordDeps = defaultStewardRecordDeps()): AppJobHandler<In, Record<string, never>> {
+  return async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   const raw = typeof job.variables.resolutions === "string" ? job.variables.resolutions : "";
@@ -272,7 +337,119 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
     // a first-nonblank sweep across every recognized key — a foreign safe key must not shadow a
     // destructive own-form key). Computed ONCE here so the destructive guard and the persisted
     // `selected_option` review column read the SAME value (issue #889 review).
-    const sel = selectedOption(d, claim.element_id ?? null);
+    let sel = selectedOption(d, claim.element_id ?? null);
+
+    // CLOSER-LOOK ASSESSMENT (issue #1358): a "Needs a closer look" gate on opted-in work. The host
+    // owns the variables (never the agent's) and enforces the ONE closer-look policy — loop guard,
+    // abstain categories, round cap (default accept) — before anything is posted or completed. An
+    // accept posts the agent-attributed `nano-assessment: accept` comment after every other guard and
+    // just before the completion (a failed post ⇒ abstain), so the gate the resumed token re-checks sees
+    // it; the gate honours it only against this completion's ledger row (`loadStewardGrants`).
+    const closerLook = isCloserLookRow(claim);
+    let stewardAssessment = false;
+    let pendingAccept: { repo: string; number: number; body: string } | null = null;
+    if (closerLook && outcome === "resolved") {
+      const head = assessmentHeadFromQuestion(claim.question) ?? "";
+      const pr = claim.subject_type === "pr" ? parsePr(claim.subject_key) : null;
+      if (!pr || head === "") {
+        outcome = "abstained";
+        rationale = "abstained: closer-look claim has no PR subject/head — left for a human";
+      } else if (d.rationale != null && typeof d.rationale !== "string") {
+        // A malformed rationale may carry sensitive findings; never drop it and accept (review r4963916151).
+        outcome = "abstained";
+        rationale = "abstained: closer-look assessment carried a non-string rationale — left for a human";
+      } else if (typeof d.evidence !== "string" || d.evidence.trim() === "") {
+        // Checked BEFORE anything is posted, so an unauditable decision never leaves an acceptance behind.
+        outcome = "abstained";
+        rationale = "abstained: closer-look assessment carried no evidence — left for a human";
+      } else {
+        // Issue #1523: the question carries only a 600-char verdict excerpt, so screen the FULL head
+        // review too — a sensitive finding later in the review must still trip the abstain veto. Abstain
+        // (fail closed) when the full review for the claimed head cannot be fetched/verified. Only a
+        // retry whose earlier completion the ENGINE confirms landed (task COMPLETED) skips the guard: that
+        // decision was screened when made and must reach the prior-completion recovery (with its
+        // competing-actor checks) below (review r4987041152). A ledger row alone proves nothing — it is
+        // written BEFORE the engine completion — so a row for a not-yet-completed task is screened like a
+        // fresh decision before any replay (review r4987108007).
+        const priorRow = await priorAgentCompletion(app.data, key, agentId);
+        const landed = priorRow !== undefined && (await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null));
+        // An unlanded prior row must have a RESOLVED lifecycle before it may be abstained over or
+        // deleted: "not COMPLETED" is inconclusive while the task projection lags, and the completion may
+        // in fact have landed. Positively CANCELED ⇒ safe to abstain and drop the row; positively still
+        // OPEN ⇒ screen it like a fresh decision; NEITHER ⇒ keep the row and retry (review r4987204937).
+        const pik = claim.process_instance_key ?? null;
+        const priorCanceled = priorRow !== undefined && !landed && (await isEscalationTaskCanceled(app.engine, key, pik));
+        const priorOpen = priorRow !== undefined && !landed && !priorCanceled && (await isEscalationTaskOpen(app.data, app.engine, key, pik));
+        if (priorRow !== undefined && !landed && !priorCanceled && !priorOpen) {
+          throw new Error(`escalation-steward record: lifecycle of ${key} is unresolved (projection lag: neither COMPLETED, CANCELED nor open) — keeping its ledger row and retrying`);
+        }
+        let reviewReadFailure = "";
+        const fullReview = landed ? "" : headReviewBody(
+              await deps.fetchLatestReview(pr.repo, pr.number).catch((err: unknown) => {
+                reviewReadFailure = describeGithubFailure(classifyGithubError(err));
+                return null;
+              }),
+              head,
+            );
+        // A positively CANCELED task is never replayed, so it needs no verified review: let it abstain
+        // and drop its stale row instead of retrying forever (review r4987204946).
+        if (fullReview === null && priorRow !== undefined && !priorCanceled) {
+          // Unverifiable review with an unconfirmed prior row: retain the row and retry the job rather
+          // than abstain (which would strand the row) or replay it unscreened.
+          throw new Error(`escalation-steward record: cannot verify the full review for ${pr.repo}#${pr.number} before replaying the prior completion of ${key}${reviewReadFailure ? ` (${reviewReadFailure})` : ""} — retrying`);
+        }
+        if (fullReview === null) {
+          outcome = "abstained";
+          rationale = "abstained: could not verify the full Copilot review for the claimed head — left for a human";
+        }
+        const priorRounds = await countCloserLookRounds(app.data, `${pr.repo}#${pr.number}`);
+        const decision = decideCloserLook({
+          head,
+          question: claim.question,
+          assessment: readAssessment(d.assessment),
+          priorRounds,
+          maxRounds: deps.maxRounds ?? closerLookMaxRounds(),
+          // ALL decision prose reaches the sensitive-surface check (review r4961732964).
+          decisionTexts: [d.evidence, typeof d.rationale === "string" ? d.rationale : null],
+          // Reviewer prose: category screen ONLY, never the agent-uncertainty veto (review r4987041180).
+          reviewTexts: [fullReview],
+        });
+        if (fullReview === null) {
+          // already abstained above
+        } else if (decision.kind === "abstain") {
+          outcome = "abstained";
+          rationale = decision.reason;
+        } else if (decision.kind === "fix") {
+          d.variables = { answer: decision.answer };
+          rationale = rationale?.trim() ? rationale : decision.answer;
+          stewardAssessment = true;
+        } else {
+          // Do NOT post yet: every remaining host guard runs first, and the comment is posted only just
+          // before the completion (below). Even then it grants nothing on its own — the gates honour it
+          // only against the steward's completed, unreverted ledger row (`loadStewardGrants`).
+          d.variables = claim.element_id === PR_WAIT_ANSWER_ELEMENT ? { answer: "accept", assessmentResume: true } : { answer: "accept" };
+          rationale = decision.capDefault ? decision.reason : rationale?.trim() ? rationale : decision.reason;
+          stewardAssessment = true;
+          pendingAccept = { repo: pr.repo, number: pr.number, body: stewardAssessmentComment({ head, reason: decision.reason, followUps: decision.followUps, taskKey: key }) };
+        }
+        // The host rewrote `variables` from its own decision (e.g. the cap turned a send-back into
+        // `accept`), so the agent's optional `choice` hint no longer describes what is submitted: drop
+        // it and derive the recorded selection from the host-generated variables (review r4958641321).
+        sel = selectedOption({ ...d, choice: undefined }, claim.element_id ?? null);
+        if (outcome === "abstained" && priorRow !== undefined && !landed) {
+          // The screen vetoes a decision whose earlier attempt left a ledger row. Only a POSITIVELY
+          // CANCELED task proves the completion never applied: drop that row so it can never be replayed
+          // or honoured as a grant (review r4987108007). An OPEN read is not authoritative — the task
+          // projection can lag a landed completion — so neither delete the (possibly winning) row nor
+          // record the applied decision as abstained: keep both and retry until the engine reports a
+          // terminal lifecycle (review r4987262738).
+          if (!priorCanceled) {
+            throw new Error(`escalation-steward record: screening vetoes the prior completion of ${key} but its non-application is not authoritatively established (task reads OPEN, not CANCELED) — keeping its ledger row and retrying`);
+          }
+          await taskCompletions(app.data).delete(priorRow.id);
+        }
+      }
+    }
     const selected = sel.value;
 
     // Conflicting-selection fence (fail-closed): the decision carries TWO OR MORE DISTINCT recognized
@@ -296,8 +473,8 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
       }
     }
 
-    if (outcome === "resolved") {
-      // Loop guard: look up the subject from the OWNED claim row and refuse to keep re-answering a
+    if (outcome === "resolved" && !closerLook) {
+      // Loop guard (closer-look gates use their own round-cap loop guard above): look up the subject from the OWNED claim row and refuse to keep re-answering a
       // subject that has already been auto-resolved LOOP_GUARD_MAX_RESOLUTIONS times. Count by BOTH
       // `subject_type` AND `subject_key` (issue #889 review): a bare `subject_key` collides across
       // subject types (a plan `o/r#1` and a PR `o/r#1` share the key), so an unscoped count would let
@@ -336,7 +513,72 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
     }
 
     let submitted: Record<string, unknown> | null = null;
-    if (outcome === "resolved" && vars !== null) {
+    // A retried record job whose completion already landed (the finalise failed) must recover THAT
+    // decision BEFORE any further GitHub write: re-posting could fail and wrongly abstain an applied one.
+    // Both closer-look outcomes (accept AND fix) get the same engine-completion + competing-actor proof:
+    // a crashed `fix` attempt on a since-canceled run must not be recorded `resolved` (review r4961413914).
+    let priorDone = outcome === "resolved" && vars !== null && stewardAssessment ? await priorAgentCompletion(app.data, key, agentId) : undefined;
+    // A ledger read failure PROPAGATES (the job retries): treating it as "no prior completion" would
+    // bypass the stale-row cleanup below and leave a second unreverted accept row (review r4960667352).
+    // The ledger row is written BEFORE the engine completion (completeUserTaskAttributed), so a crash
+    // between the two leaves a row for a STILL-OPEN task. Trust the row only once the engine confirms
+    // the task is no longer open; otherwise drop the stale row and retry the completion — without
+    // re-posting the acceptance comment the earlier attempt already posted (review r4959332433).
+    // An unreadable engine or a failed row deletion PROPAGATES (the job retries): treating a read
+    // failure as "open" would delete a valid completion row, and a failed delete followed by a fresh
+    // completion would leave two unreverted accept grants (review r4960106882 / r4960106995).
+    // Task reads are EVENTUALLY CONSISTENT (zero-wait search), so "still open" / "not COMPLETED" may be
+    // projection lag after a completion that DID land. Never delete the ledger row on such an inconclusive
+    // read (review r4962125974): an open read re-drives the engine completion FROM the existing row (the
+    // engine command is authoritative — it throws if the task already completed, and the job retries);
+    // only a positive CANCELED read drops the row; neither terminal state propagates for a retry.
+    if (priorDone) {
+      const stillOpen = await isEscalationTaskOpen(app.data, app.engine, key, claim.process_instance_key ?? null);
+      if (stillOpen) {
+        app.log.warn("escalation-steward record: a prior steward completion row exists but the task reads open — re-driving the completion from that row", { userTaskKey: key, completionId: priorDone.id });
+        await recompleteFromLedger(app.engine, priorDone);
+      } else if (!(await isEscalationTaskCompleted(app.engine, key, claim.process_instance_key ?? null))) {
+        if (!(await isEscalationTaskCanceled(app.engine, key, claim.process_instance_key ?? null))) {
+          throw new Error(`escalation-steward record: task ${key} is neither open, COMPLETED nor CANCELED yet (projection lag) — retrying`);
+        }
+        // Positively CANCELED (the run was torn down after a crash between the ledger write and the
+        // engine completion): the acceptance was never applied, so it must never become a grant.
+        await taskCompletions(app.data).delete(priorDone.id);
+        priorDone = undefined;
+        outcome = "abstained";
+        rationale = "abstained: the task closed without the steward's completion being applied (canceled) — no closer-look decision recorded";
+      } else {
+        // The task is closed, but our row only proves the steward TRIED. If any other actor's live
+        // completion row exists for this task (e.g. a human answered after a crash), the steward's
+        // completion did not win: revert our stale row and abstain (review r4960667234).
+        const rows = await taskCompletions(app.data).find({ user_task_key: key });
+        if (rows.some((r) => r.id !== priorDone?.id && r.reverted !== 1 && !(r.actor_kind === "agent" && r.actor_id === agentId))) {
+          await taskCompletions(app.data).delete(priorDone.id);
+          priorDone = undefined;
+          outcome = "abstained";
+          rationale = "abstained: the task was completed by another actor after an interrupted steward attempt — the steward's completion did not win";
+        }
+      }
+    }
+    if (outcome === "resolved" && vars !== null && pendingAccept !== null && !priorDone) {
+      try {
+        await deps.postPrComment(pendingAccept.repo, pendingAccept.number, pendingAccept.body);
+      } catch (err) {
+        outcome = "abstained";
+        rationale = `abstained: could not post the steward acceptance comment (${err instanceof Error ? err.message : String(err)}) — left for a human`;
+      }
+    }
+    if (outcome === "resolved" && vars !== null && priorDone) {
+      let recovered: Record<string, unknown> | null = null;
+      try {
+        const parsedVars: unknown = JSON.parse(priorDone.variables_json);
+        if (isPlainObject(parsedVars)) recovered = parsedVars;
+      } catch {
+        // Malformed stored variables_json — fall back to this attempt's variables.
+      }
+      submitted = recovered ?? vars;
+      app.log.info("escalation-steward record: recovered a prior steward completion on retry — finalising it without re-posting", { userTaskKey: key, completionId: priorDone.id });
+    } else if (outcome === "resolved" && vars !== null) {
       try {
         // The ONE canonical attributed door: resolves the open task against ESCALATION_TASK_ELEMENTS,
         // validates its real form contract, and completes with AGENT attribution (ADR 0046). Pass the
@@ -348,6 +590,7 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
           variables: vars,
           agentId,
           processInstanceKey: claim.process_instance_key ?? null,
+          stewardAssessment,
         });
         if (result.ok) {
           submitted = vars;
@@ -427,6 +670,7 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   }
   app.log.info("escalation-steward record", { processed: decisions.length });
   return {};
-};
+  };
+}
 
-export default handler;
+export default retryingGithubWorker(createRecordHandler());

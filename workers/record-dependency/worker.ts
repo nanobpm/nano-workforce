@@ -12,7 +12,9 @@
 // duplicates, and insert missing edges idempotently — a worker retry never double-inserts, and an
 // already-recorded edge is a no-op.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { ensurePr, parsePr, unionDependencies } from "../../app/service.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { ensurePr, unionDependencies } from "../../app/prSubmit.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordDepIn` in merge-loop.bpmn) — ADR 0040. The
@@ -87,7 +89,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // the canonical `owner/repo#N` prKey since the RecordDepIn envelope carries only prKey/dependsOn.
   const parsed = parsePr(prKey);
   if (parsed) {
-    await ensurePr(app.data, { prKey, repo: parsed.repo, number: parsed.number, url: parsed.url });
+    await ensurePr(app.data, {
+      prKey,
+      repo: parsed.repo,
+      number: parsed.number,
+      url: parsed.url,
+      processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+    });
   }
 
   // Park the PR back in the merge-stage dependency wait so `pollMerges` block 1 watches it.
@@ -105,4 +113,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

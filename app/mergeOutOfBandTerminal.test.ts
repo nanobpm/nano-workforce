@@ -16,7 +16,10 @@ import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges, withDependencyLock } from "./service.ts";
+import { advanceIfTerminalOutOfBand, pollMerges } from "./mergeStage.ts";
+import { withDependencyLock } from "./overlapOrdering.ts";
+import { classifyWaveTarget } from "./prTermination.ts";
+import { closeIntentDb } from "../test/closeIntentDb.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -52,10 +55,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The waiting_deps pass reads repo-lock state (issue #1316); no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The waiting_deps pass parks/takes back a PR run's repo-lock hold (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
         return res;
@@ -571,4 +578,75 @@ test("waiting_deps: a subscription closed by a deps timeout after the outer chec
   assert(searches >= 2, "the subscription is re-checked inside the dependency lock");
   assertEquals(messages.length, 0, "no deps-cleared into a closed subscription");
   assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+});
+
+// Issues #1257, #1782: the close intent is read FRESH (never from the scan row), and the wave gate must not
+// abandon a closed PR a live owner is still waiting to reopen.
+// A confirmed close carries its close evidence (PR #1780) unless `since` is null.
+function intentData(state: string | null, status = "waiting_merge", since: number | null = state === "closed-observed" ? 1000 : null) {
+  const d = closeIntentDb([{ pr_key: "o/r#7", process_key: "p1", status }]);
+  if (state) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms) VALUES ('o/r#7', ?, 'h1', 't', 't', ?)`).run(state, since);
+  return d;
+}
+const scanRow = { pr_key: "o/r#7", repo: "o/r", number: 7, status: "waiting_merge" };
+
+for (const [state, since] of [[null, null], ["close-requested", null], ["closed-observed", null]] as const) {
+  test(`advanceIfTerminalOutOfBand: no confirmed close intent with evidence (${state}) never reopens the PR`, async () => {
+    const { engine } = recordingEngine();
+    let reopened = 0;
+    await advanceIfTerminalOutOfBand(intentData(state, "waiting_merge", since).data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+      reopened++;
+      return true;
+    }).catch(() => {});
+    assertEquals(reopened, 0);
+  });
+}
+
+test("advanceIfTerminalOutOfBand: a confirmed close intent reopens the PR and settles the intent", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const d = intentData("closed-observed");
+  const advanced = await advanceIfTerminalOutOfBand(d.data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  });
+  assertEquals([advanced, reopened], [true, 1]);
+  assertEquals(d.intent("o/r#7"), undefined);
+  assertEquals(d.pr("o/r#7")?.fresh_head_run_head, "h1");
+});
+
+test("advanceIfTerminalOutOfBand: a terminal owner never reopens on a confirmed close intent", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  await advanceIfTerminalOutOfBand(intentData("closed-observed", "abandoned").data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  }).catch(() => {});
+  assertEquals(reopened, 0);
+});
+
+for (const state of ["closed-observed", "close-requested"]) {
+  test(`classifyWaveTarget: a closed PR whose live owner has a ${state} intent stays pending`, async () => {
+    const res = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(state).data, "o/r#7", "t"));
+    assertEquals(res, "pending");
+  });
+}
+
+test("classifyWaveTarget: a closed PR with no intent (or a terminal owner) is closed", async () => {
+  const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  const terminal = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData("closed-observed", "converged").data, "o/r#7", "t"));
+  assert(plain === "closed" && terminal === "closed");
+});
+
+// PR #1791 review: recovery can reopen the PR and settle its intent between the CLOSED read and the intent
+// lookup; the wave must not release a member whose fresh re-read is no longer CLOSED.
+test("classifyWaveTarget: a PR reopened after the CLOSED read stays pending", async () => {
+  let reads = 0;
+  const flipping = new (class extends Map<number, Live> {
+    override get(_n: number): Live {
+      return reads++ === 0 ? "closed" : "open";
+    }
+  })();
+  const r = await withGithub(flipping, () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  assert(r === "pending", r);
 });

@@ -5,10 +5,22 @@
     "variant": "bar",
     "title": "Nano Workforce",
     "items": [
-      { "label": "Overview", "page": "overview" },
-      { "label": "Connect over MCP", "page": "mcp" },
-      { "label": "Lineage", "page": "lineage" },
-      { "label": "Convergence", "page": "home" },
+      {
+        "label": "Overview",
+        "page": "overview"
+      },
+      {
+        "label": "Connect over MCP",
+        "page": "mcp"
+      },
+      {
+        "label": "Lineage",
+        "page": "lineage"
+      },
+      {
+        "label": "Convergence",
+        "page": "home"
+      },
       {
         "label": "Unmanaged PRs",
         "page": "unmanaged-prs",
@@ -21,15 +33,26 @@
           "hideWhenZero": true
         }
       },
-      { "label": "Epics", "page": "epic" },
-      { "label": "Feature", "page": "feature" },
+      {
+        "label": "Epics",
+        "page": "epic"
+      },
+      {
+        "label": "Feature",
+        "page": "feature"
+      },
       {
         "label": "Delivery Graphs",
         "page": "delivery-graphs",
         "badge": {
           "source": "app",
           "table": "delivery_graph_proposals",
-          "filter": [{ "field": "status", "eq": "staged" }],
+          "filter": [
+            {
+              "field": "status",
+              "eq": "staged"
+            }
+          ],
           "tone": "ok",
           "refreshMs": 5000,
           "hideWhenZero": true
@@ -48,22 +71,76 @@
         }
       },
       {
+        "label": "Follow-ups",
+        "page": "followups",
+        "badge": {
+          "source": "app",
+          "table": "followups",
+          "filter": [
+            {
+              "field": "status",
+              "eq": "review"
+            }
+          ],
+          "tone": "warn",
+          "refreshMs": 30000,
+          "hideWhenZero": true
+        }
+      },
+      {
         "label": "Auto-resolutions",
         "page": "auto-resolutions",
         "badge": {
           "source": "app",
           "table": "escalation_auto_resolutions__read_model",
-          "filter": [{ "field": "review_state", "eq": "pending" }],
+          "filter": [
+            {
+              "field": "review_state",
+              "eq": "pending"
+            }
+          ],
           "tone": "warn",
           "refreshMs": 5000,
           "hideWhenZero": true
         }
       },
-      { "label": "Cockpit", "page": "cockpit" },
-      { "label": "Board", "page": "board" },
-      { "label": "Velocity", "page": "velocity" },
-      { "label": "Friction", "page": "friction" },
-      { "label": "Triage", "page": "triage" }
+      {
+        "label": "Cockpit",
+        "page": "cockpit"
+      },
+      {
+        "label": "Board",
+        "page": "board"
+      },
+      {
+        "label": "Velocity",
+        "page": "velocity"
+      },
+      {
+        "label": "Deferred",
+        "page": "deferred",
+        "badge": {
+          "source": "app",
+          "table": "deferred_followups",
+          "filter": [
+            {
+              "field": "state",
+              "eq": "open"
+            }
+          ],
+          "tone": "warn",
+          "refreshMs": 30000,
+          "hideWhenZero": true
+        }
+      },
+      {
+        "label": "Friction",
+        "page": "friction"
+      },
+      {
+        "label": "Triage",
+        "page": "triage"
+      }
     ],
     "sticky": true
   }

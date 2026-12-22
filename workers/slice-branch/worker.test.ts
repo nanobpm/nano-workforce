@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
 import { strict as assert } from "node:assert";
-import { makeHandler, PROBE_ATTEMPTS, PROBE_TIMEOUT_MS, probeSliceBranchAbsent, SLICE_BRANCH_ABSENT_VAR } from "./worker.ts";
+import { makeHandler, PROBE_ATTEMPTS, PROBE_TIMEOUT_MS, probeSliceBranchAbsent, SLICE_BRANCH_ABSENT_VAR, sliceClaimsOf } from "./worker.ts";
 
 const handler = makeHandler(async () => null);
 
@@ -84,4 +84,14 @@ test("slice-branch (#1198 review): the default probe budget is bounded", () => {
   // The total retry budget must fit well inside the default 60s job lock (no redelivery mid-probe).
   assert.ok(PROBE_TIMEOUT_MS * PROBE_ATTEMPTS < 60_000);
   assert.ok(PROBE_ATTEMPTS >= 2);
+});
+
+test("sliceClaimsOf: an epic slice claims every issue its brief closes, never the parent epic (issue #1795)", () => {
+  const task = { id: "issue-8", prompt: "Deliver the full stated scope of #8. Closes #8. Also closes o/r#7 and fixes x/y#9." };
+  assert.deepEqual(sliceClaimsOf({ task, repo: "o/r", issue: "o/r#7" }), [
+    { repo: "o/r", issueNumber: 8, issue: "o/r#8" },
+    { repo: "x/y", issueNumber: 9, issue: "x/y#9" },
+  ]);
+  assert.deepEqual(sliceClaimsOf({ task, repo: "o/r", issue: "o/r#7", claimIssue: true }), [], "a single-issue feature run already claimed its issue");
+  assert.deepEqual(sliceClaimsOf({ task: { id: "t", prompt: "Part of #8" }, repo: "o/r" }), [], "no close, no claim");
 });

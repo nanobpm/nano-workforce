@@ -16,6 +16,21 @@ function memData() {
   return {
     tables,
     data: {
+      // The atomic steward-opt-in CAS writes (PR #1371 review), applied with their SQL guards.
+      open: () => ({
+        exec: (sql: string, params: any[]) => {
+          if (!/^UPDATE "admitted_epics" SET /.test(sql)) throw new Error(`unhandled sql: ${sql}`);
+          const row = rowsOf("admitted_epics").find((r) => r.plan_key === params[0]);
+          if (!row) return Promise.resolve({ changed: 0 });
+          const src = row.auto_resolve_escalations_source ?? "explicit";
+          if (/"auto_resolve_escalations" <> 1/.test(sql) && row.auto_resolve_escalations === 1) return Promise.resolve({ changed: 0 });
+          if (/"auto_resolve_escalations" = 0 AND/.test(sql) && row.auto_resolve_escalations !== 0) return Promise.resolve({ changed: 0 });
+          if (/"auto_resolve_escalations_source" = 'default'$/.test(sql) && src !== "default") return Promise.resolve({ changed: 0 });
+          if (/SET "auto_resolve_escalations" = 1/.test(sql)) row.auto_resolve_escalations = 1;
+          if (/SET .*"auto_resolve_escalations_source" = 'explicit'.* WHERE/.test(sql)) row.auto_resolve_escalations_source = "explicit";
+          return Promise.resolve({ changed: 1 });
+        },
+      }),
       table: (name: string, key: string) => {
         const rows = rowsOf(name);
         return {
@@ -78,7 +93,7 @@ test("recordAdmittedEpic widens the staged escalation opt-in monotonically on an
   assertEquals(first.auto_resolve_escalations, 0, "an omitted opt-in stages as 0 (opted out)");
   // Retry the SAME admission now opting in: the staged row must WIDEN to opted-in (issue #889 review),
   // not stay opted out — otherwise the epic starts opted out despite the caller's opt-in.
-  const retried = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   assertEquals(tables.get("admitted_epics")!.length, 1, "still one staged row (idempotent)");
   assertEquals(retried.auto_resolve_escalations, 1, "the retry widened the staged opt-in to 1");
   assertEquals(retried.created_at, first.created_at, "the original staged row is preserved");
@@ -87,10 +102,10 @@ test("recordAdmittedEpic widens the staged escalation opt-in monotonically on an
 
 test("recordAdmittedEpic never narrows an opted-in staged row back to opted-out", async () => {
   const { data, tables } = memData();
-  await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   // A retry that omits (or explicitly clears) the flag must NOT narrow the staged opt-in back to 0 —
   // the flag is monotonic (mirrors submitPr's live-loop adoption, service.ts).
-  const retried = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 0 });
+  const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false });
   assertEquals(retried.auto_resolve_escalations, 1, "an opted-in staged row is never narrowed to 0");
   assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 1);
 });
@@ -103,7 +118,7 @@ test("recordAdmittedEpic applies the monotonic widening on the concurrent-insert
   // returning the raced row, or the opt-in is silently lost.
   const { data, tables } = memData();
   // The winning racer commits its opted-out row directly (as its own successful insert).
-  await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 0 });
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false });
   assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0, "the racer staged opted-out");
 
   // Force the opted-in caller's FIRST `get` to miss (the race window: it read before the racer's
@@ -120,7 +135,7 @@ test("recordAdmittedEpic applies the monotonic widening on the concurrent-insert
   };
 
   // The opted-in caller: get misses → insert collides (mock enforces PK uniqueness) → catch path.
-  const raced = await recordAdmittedEpic(data, { ...EPIC, auto_resolve_escalations: 1 });
+  const raced = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true });
   assertEquals(raced.auto_resolve_escalations, 1, "the catch path widens the raced opted-out row to 1");
   assertEquals(
     tables.get("admitted_epics")!.find((r) => r.plan_key === EPIC.plan_key)!.auto_resolve_escalations,
@@ -167,3 +182,86 @@ test("recordAdmittedPlanDep rejects a self-edge", async () => {
   );
   assertEquals(tables.get("admitted_plan_deps") ?? [], []);
 });
+
+test("recordAdmittedEpic: an explicit opt-out survives a resubmission that takes the project default (issue #1357)", async () => {
+  const { data, tables } = memData();
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "explicit" });
+  const row = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true, auto_resolve_escalations_source: "default" });
+  assertEquals(row.auto_resolve_escalations, 0);
+  assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0);
+});
+
+// PR #1371 review: a same-value explicit request on a default-derived staged row records explicit
+// provenance, so a later omitted-field retry with the default enabled cannot override the opt-out.
+test("recordAdmittedEpic promotes a default-derived staged row to explicit on a same-value explicit retry", async () => {
+  const { data, tables } = memData();
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "default" });
+  const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "explicit" });
+  assertEquals(retried.auto_resolve_escalations_source, "explicit");
+  assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations_source, "explicit");
+  // A later default-derived opt-in no longer widens the explicit opt-out.
+  const later = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true, auto_resolve_escalations_source: "default" });
+  assertEquals(later.auto_resolve_escalations, 0);
+});
+
+// PR #1371 review: concurrent admissions of one epic both read a staged 0/default row. Each write
+// re-checks its preconditions atomically, so a stale default-on request cannot overwrite an explicit
+// opt-out recorded in between, nor relabel an explicit opt-in as `default`.
+test("recordAdmittedEpic: a stale default-on admission cannot override a concurrent explicit opt-out", async () => {
+  const { data, tables } = memData();
+  await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "default" });
+  // Interleave: the default-on request's read returns 0/default, then the explicit-false request commits.
+  const racing: any = {
+    ...data,
+    table: (name: string, key: string) => {
+      const t = data.table(name, key);
+      let first = true;
+      return {
+        ...t,
+        get: async (k: any) => {
+          const r = await t.get(k);
+          if (first) {
+            first = false;
+            await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "explicit" });
+          }
+          return r;
+        },
+      };
+    },
+  };
+  const row = await recordAdmittedEpic(racing, { ...EPIC, autoResolveEscalations: true, auto_resolve_escalations_source: "default" });
+  assertEquals(row.auto_resolve_escalations, 0);
+  assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0);
+  assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations_source, "explicit");
+});
+
+test("recordAdmittedEpic: concurrent explicit-true and default-on admissions keep explicit provenance in either order", async () => {
+  for (const order of ["explicit-first", "default-first"]) {
+    const { data, tables } = memData();
+    await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: false, auto_resolve_escalations_source: "default" });
+    const explicit = () => recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true, auto_resolve_escalations_source: "explicit" });
+    const deflt = () => recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: true, auto_resolve_escalations_source: "default" });
+    if (order === "explicit-first") {
+      await explicit();
+      await deflt();
+    } else {
+      await deflt();
+      await explicit();
+    }
+    assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 1, order);
+    assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations_source, "explicit", order);
+  }
+});
+
+// Issue #895 regression (review): the encoder must be a STRICT `=== true` check, not truthiness. A
+// runtime non-boolean (an untyped JSON caller) must stage 0 on insert and never widen an opted-out row.
+for (const bogus of [1, 2, "true", Number.NaN, {}, "1"]) {
+  test(`recordAdmittedEpic fails closed on non-boolean opt-in ${JSON.stringify(bogus)}`, async () => {
+    const { data, tables } = memData();
+    const inserted = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(inserted.auto_resolve_escalations, 0, "a non-boolean opt-in stages 0 on insert");
+    const retried = await recordAdmittedEpic(data, { ...EPIC, autoResolveEscalations: bogus } as any);
+    assertEquals(retried.auto_resolve_escalations, 0, "a non-boolean retry cannot widen an opted-out row");
+    assertEquals(tables.get("admitted_epics")![0].auto_resolve_escalations, 0);
+  });
+}

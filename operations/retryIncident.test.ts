@@ -40,7 +40,7 @@ interface EngineCall {
 function engineFetch(
   byInstance: Record<string, unknown[]>,
   calls: EngineCall[],
-  opts: { failPatch?: boolean; failResolve?: boolean } = {},
+  opts: { failPatch?: boolean; failResolve?: boolean; waitProbeChildren?: Record<string, string[]> } = {},
 ) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
@@ -48,6 +48,13 @@ function engineFetch(
       status === 204
         ? new Response(null, { status: 204 })
         : new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (u.endsWith("/process-instances/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { filter?: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string } };
+      calls.push({ method: "POST", url: u, body });
+      const f = body.filter ?? {};
+      const kids = f.processDefinitionId === "wait-probe" && f.state === "ACTIVE" ? (opts.waitProbeChildren?.[f.parentProcessInstanceKey ?? ""] ?? []) : [];
+      return Promise.resolve(json({ items: kids.map((k) => ({ processInstanceKey: k })) }));
+    }
     if (u.endsWith("/incidents/search")) {
       const body = JSON.parse(String(init?.body ?? "{}")) as { filter?: { processInstanceKey?: string } };
       calls.push({ method: "POST", url: u, body });
@@ -277,4 +284,34 @@ test("a delivery-graph run's incident retries through the same door", async () =
   }
   assertEquals(run.incident_key, null);
   assertEquals(run.incident_since, null);
+});
+
+// PR #1839 review: a wait node's probe jobs run in a CHILD `wait-probe` instance, so a failed last attempt
+// parks its incident on the CHILD. The delivery run's Retry door must find and retry it, not 409.
+test("a delivery run's wait-probe CHILD incident retries through the run's door", async () => {
+  const calls: EngineCall[] = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = engineFetch({ "PI-DG-1": [], "PI-PROBE-1": [ACTIVE_INCIDENT] }, calls, {
+    waitProbeChildren: { "PI-DG-1": ["PI-PROBE-1"] },
+  }) as typeof fetch;
+  const run = {
+    run_key: "dg-1",
+    status: "running",
+    process_key: "PI-DG-1",
+    incident_key: "598235",
+    incident_type: "JOB_NO_RETRIES",
+    incident_message: "probe exhausted retries",
+    incident_since: "2026-11-09T03:00:00.000Z",
+    updated_at: "t0",
+  };
+  const app = memApp({ delivery_graph_runs: { rows: [run], key: "run_key" } });
+  try {
+    const res = await call(app, { processInstanceKey: "PI-DG-1" });
+    assertEquals(res.status, 200);
+    assertEquals(res.body.ok, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(calls.some((c) => c.method === "PATCH"), true);
+  assertEquals(run.incident_key, null);
 });

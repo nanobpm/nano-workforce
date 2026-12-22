@@ -613,6 +613,11 @@ test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config
     nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "target", type: "string" }] }],
   });
   assertEquals(hasCode(connectorTarget, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting its OWN config 'target' is rejected");
+  // PR #1788 review: the compiled connector seeds `handoffLocks`, so an emit by that name would be nulled on Retry.
+  const connectorHandoff = validateDeliveryGraph({
+    nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "handoffLocks", type: "string" }] }],
+  });
+  assertEquals(hasCode(connectorHandoff, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting 'handoffLocks' is rejected");
 });
 
 test("invalid-fact-name does NOT apply a config restriction to wait/human emits, whose source is a fixed intermediate (r4181322008)", () => {
@@ -3475,6 +3480,14 @@ test("#1031 an edge from a `merge: true` agent straight to a consumer is rejecte
 
 test("#1031 a `merge: true` agent gated through `wait[pr, merged]` validates", () => {
   assertEquals(validateDeliveryGraph(mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }])), []);
+});
+
+test("#1495 review: a `merge: true` agent gated through `wait[pr, released]` validates (released implies merged)", () => {
+  const g = mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }]);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" } } };
+  assertEquals(validateDeliveryGraph(g), []);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" }, onTimeout: "continue" } };
+  hasCode(validateDeliveryGraph(g), "merge-edge-unguarded");
 });
 
 test("#1031 a `wait[pr]` gate that is NOT a merged match does not satisfy the rule", () => {

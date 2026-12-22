@@ -24,20 +24,20 @@
 
 // MUST be the FIRST import: pins `NANO_PR_AGENT_SLA_TIMEOUT` before `app/agentSla.ts` freezes its
 // import-time `AGENT_SLA_TIMEOUT` const, so the suite is isolated from ambient config (see module).
-import { PAST_AGENT_SLA_MS, PINNED_AGENT_SLA_MS, PINNED_FEATURE_AGENT_SLA_MS, UNDER_AGENT_SLA_MS } from "./support/pin-agent-sla.ts";
+import { PAST_AGENT_SLA_MS, PINNED_AGENT_SLA_MS, PINNED_FEATURE_AGENT_SLA_MS } from "./support/pin-agent-sla.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import type { TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { featureEscalations } from "../app/feature.ts";
 import { DEFAULT_ESCALATION_SLA_TIMEOUT } from "../app/escalationSla.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
-import { advancePastTimer, settleFully } from "./support/time.ts";
+import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -49,9 +49,8 @@ const GITHUB_ENV_OVERRIDES: Record<string, string> = {
 // The agent SLA is pinned to a fixed duration (PT2H) for this suite via ./support/pin-agent-sla.ts,
 // so `AGENT_SLA_TIMEOUT` is deterministic regardless of the ambient `NANO_PR_AGENT_SLA_TIMEOUT`.
 // `PAST_AGENT_SLA_MS` (1.5×) advances just past it so the AGENT boundary fires while the downstream
-// human-escalation SLA (PT24H) stays dormant — isolating the agent-SLA arm; `UNDER_AGENT_SLA_MS`
-// (0.25×) proves the boundary is genuinely armed on the seeded duration, not firing spuriously.
-// Both thresholds derive from the SAME pinned duration, so they cannot drift from the seeded SLA.
+// human-escalation SLA (PT24H) stays dormant — isolating the agent-SLA arm. Every agent SLA here is
+// activation-anchored (#1159/#1161), so time moves via `stepTime` and multiples of the pinned SLA.
 
 interface TakenFlow {
   from: string;
@@ -82,17 +81,22 @@ async function stepTime(app: TestApp, ms: number): Promise<void> {
 
 const slaFired = (app: TestApp): boolean => takenFlows(app).includes("be_implement_sla->record-escalation-sla");
 
-/** Play the poller: record the parked `senior:feature` job (queued, or leased by `worker`) on the ledger. */
-async function observeImplementJob(app: TestApp, rootKey: string, worker: string | null): Promise<void> {
-  const jobs = (await app.engine.searchJobs({})).filter((j) => j.type === "senior:feature" && (j.state === "CREATED" || j.state === "ACTIVATED"));
-  assert.equal(jobs.length, 1, `expected one parked senior:feature job under ${rootKey}: ${JSON.stringify(jobs)}`);
+/** Play the poller: record the parked `jobType` job (queued, or leased by `worker`) on the ledger. */
+async function observeAgentJob(app: TestApp, jobType: string, worker: string | null): Promise<void> {
+  const jobs = (await app.engine.searchJobs({})).filter((j) => j.type === jobType && (j.state === "CREATED" || j.state === "ACTIVATED"));
+  assert.equal(jobs.length, 1, `expected one parked ${jobType} job: ${JSON.stringify(jobs)}`);
   await recordAgentJobObservation(app.db, {
     processInstanceKey: String(jobs[0].processInstanceKey),
-    jobType: "senior:feature",
+    jobType,
     worker,
     jobKey: jobs[0].jobKey,
     now: new Date(app.now()).toISOString(),
   });
+}
+
+/** Play the poller for the implement cell's parked `senior:feature` job. */
+async function observeImplementJob(app: TestApp, _rootKey: string, worker: string | null): Promise<void> {
+  await observeAgentJob(app, "senior:feature", worker);
 }
 
 async function latestQuestion(app: TestApp): Promise<string> {
@@ -144,8 +148,8 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
     body: (ctx: { app: TestApp; processKey: string }) => Promise<void>,
     start: (app: TestApp) => Promise<string>,
   ): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const dbDir = testTmpDir("nwf-849sla-");
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {
@@ -355,8 +359,8 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
   });
 
   async function bootApp(): Promise<{ app: TestApp; dbDir: string }> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-849sla2-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const dbDir = testTmpDir("nwf-849sla2-");
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     return { app, dbDir };
@@ -400,8 +404,10 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       });
       const processKey = String(processInstanceKey);
 
-      // Under the SLA the agent is still parked: boundary not fired, no decision task yet.
-      await advancePastTimer(app, UNDER_AGENT_SLA_MS);
+      // Issue #1161: the SLA is activation-anchored. No activation is ever recorded for this attempt,
+      // so the check fails closed only at the queue-starvation limit (2× the SLA). Before it the agent
+      // is still parked: boundary not fired, no decision task yet.
+      await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
       let flows = takenFlows(app);
       assert.ok(
         !flows.includes("be_trial_agent_sla->record-trial-merge-sla"),
@@ -412,9 +418,9 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
         "no trial-merge decision task before the SLA elapses",
       );
 
-      // Past the SLA the interrupting boundary cancels the hung agent and routes through the
-      // dedicated SLA recorder (record-trial-merge-sla) — NOT the shared normal-path recorder.
-      await advancePastTimer(app, PAST_AGENT_SLA_MS);
+      // Past the starvation limit the interrupting boundary cancels the hung agent and routes through
+      // the dedicated SLA recorder (record-trial-merge-sla) — NOT the shared normal-path recorder.
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.5);
       flows = takenFlows(app);
       assert.ok(
         flows.includes("be_trial_agent_sla->record-trial-merge-sla"),
@@ -490,7 +496,7 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       // (proving the dedicated SLA recorder's literals do NOT clobber the normal path).
       let flows = takenFlows(app);
       assert.ok(
-        flows.includes("trial-merge->record-trial-merge") && flows.includes("gw-trial->trial-merge-decision"),
+        flows.includes("trial-work->record-trial-merge") && flows.includes("gw-trial->trial-merge-decision"),
         `a suite-failed first attempt records normally and escalates (flows: ${flows.join(", ")})`,
       );
       const auditsAfterFirst = await app.db
@@ -511,25 +517,21 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       await settleFully(app);
       flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-trial-answer->trial-merge"),
+        flows.includes("gw-trial-answer->trial-sla-arm"),
         `the rebase answer reran the trial-merge agent (flows: ${flows.join(", ")})`,
       );
 
       // The second agent hangs; the SLA fires. The DEDICATED SLA recorder must pin the TIMEOUT verdict.
-      // Seed an ACTIVATED activation-ledger fixture for THIS attempt (issue #881 review) so the recorder
-      // reads the ledger and produces the activation-aware "started but hung" reason — exercising the
+      // Record THIS attempt's activation on the ledger (issue #881 review; #1161 the SLA is measured from
+      // it) so the recorder produces the activation-aware "started but hung" reason — exercising the
       // builder's activated branch end-to-end through record-trial-merge-sla, not just the pure builder.
-      await app.db.table("agent_job_activations", "id").insert({
-        id: `${processKey}:senior:trial-merge`,
-        process_instance_key: processKey,
-        job_type: "senior:trial-merge",
-        first_seen_at: "2024-01-01T00:00:00Z",
-        activated_at: "2024-01-01T00:05:00Z",
-        worker: "agent-stuck",
-        job_key: "rerun-attempt",
-        updated_at: "2024-01-01T00:05:00Z",
-      });
-      await advancePastTimer(app, PAST_AGENT_SLA_MS);
+      await observeAgentJob(app, "senior:trial-merge", "agent-stuck");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.9);
+      assert.ok(
+        !takenFlows(app).includes("be_trial_agent_sla->record-trial-merge-sla"),
+        "within the work budget since this attempt's activation the SLA does not fire",
+      );
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.2);
       flows = takenFlows(app);
       assert.ok(
         flows.includes("be_trial_agent_sla->record-trial-merge-sla"),
@@ -585,7 +587,9 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       // Let `gather` (pr.retro-gather) complete and the conformance agent park before arming the clock.
       await settleFully(app);
 
-      await advancePastTimer(app, UNDER_AGENT_SLA_MS);
+      // Issue #1161: activation-anchored. The agent is observed leased, so the SLA runs from activation.
+      await observeAgentJob(app, "senior:conformance", "e2e-worker");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.9);
       let flows = takenFlows(app);
       assert.ok(
         !flows.includes("be_conformance_sla->record-conformance-sla"),
@@ -596,7 +600,7 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
         "no conformance-escalation task before the SLA elapses",
       );
 
-      await advancePastTimer(app, PAST_AGENT_SLA_MS);
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.2);
       flows = takenFlows(app);
       assert.ok(
         flows.includes("be_conformance_sla->record-conformance-sla"),
@@ -634,10 +638,11 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       // Let gather + conformance + record-conformance run and the synthesize agent park before arming.
       await settleFully(app);
 
-      await advancePastTimer(app, UNDER_AGENT_SLA_MS);
+      // Issue #1161: no activation is recorded, so the synthesize SLA fails closed at 2× the SLA.
+      await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
       let flows = takenFlows(app);
       assert.ok(
-        flows.includes("gw-deviations->synthesize"),
+        flows.includes("gw-deviations->synthesize-sla-arm"),
         `a clean conformance run reaches synthesize (flows: ${flows.join(", ")})`,
       );
       assert.ok(
@@ -645,7 +650,7 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
         "under the SLA the synthesize agent boundary has NOT fired",
       );
 
-      await advancePastTimer(app, PAST_AGENT_SLA_MS);
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.5);
       flows = takenFlows(app);
       assert.ok(
         flows.includes("be_synthesize_sla->record-synthesize-sla"),
@@ -704,21 +709,12 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       assert.equal(filed?.status, "filed", "the conformance verdict was filed before synthesize");
       assert.equal(filed?.slices_met, 3);
 
-      // Fire the synthesize SLA. Seed a QUEUED (never-activated) activation-ledger fixture for the
-      // synthesize (senior:retro) attempt (issue #881 review) so the recorder reads it and APPENDS the
-      // activation-aware never-observed-activated reason — exercising the builder's queued branch
-      // end-to-end through conformance-record, not just the pure builder.
-      await app.db.table("agent_job_activations", "id").insert({
-        id: `${processKey}:senior:retro`,
-        process_instance_key: processKey,
-        job_type: "senior:retro",
-        first_seen_at: "2024-01-01T00:00:00Z",
-        activated_at: null,
-        worker: null,
-        job_key: "synthesize-attempt",
-        updated_at: "2024-01-01T00:00:00Z",
-      });
-      await advancePastTimer(app, PAST_AGENT_SLA_MS);
+      // Fire the synthesize SLA. Record the synthesize (senior:retro) job as QUEUED, never activated
+      // (issue #881 review), so it fails closed at the queue-starvation limit (#1161) and the recorder
+      // APPENDS the activation-aware never-observed-activated reason — exercising the builder's queued
+      // branch end-to-end through conformance-record, not just the pure builder.
+      await observeAgentJob(app, "senior:retro", null);
+      await stepTime(app, PINNED_AGENT_SLA_MS * 2.25);
       const flows = takenFlows(app);
       assert.ok(
         flows.includes("be_synthesize_sla->record-synthesize-sla"),

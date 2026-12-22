@@ -84,7 +84,7 @@ test("nodeInputs seeds the exact per-kind fields each node's subProcess ioMappin
   // Every agent node's appendPrompt is prefixed with the idempotency preflight (#551), then the
   // authored prompt, then the (emit-less) producer completion contract (#760) — this node declares no
   // emits, so the emit contract adds nothing but the status block still applies.
-  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT1350S" });
+  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT1350S", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false } });
 
   const wait = byField((v) => "gateKey" in v);
   assertEquals(wait?.gateKey, "run-7:n3");
@@ -944,4 +944,40 @@ test("#1028 the producer contract mirrors the gate's skip exemption for pr", asy
   assert(aware.includes("ONLY when your `status` is `skipped`"), "the exception is scoped to the skipped status");
   const blind = await promptOf({ id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } });
   assert(blind.includes(renderProducerContract(pr)) && !blind.includes("ONLY when your `status` is `skipped`"), "a skip-blind consumer: pr is required non-null even when skipped");
+});
+
+test("producer contract skip routing (#1402): a skipped producer is told to populate exactly the routing facts the gate requires on a skip", async () => {
+  // The compiled gate requires a no-default split's guard facts non-null even on `status: "skipped"`
+  // (a null guard strands the run). The prompt must name exactly those — derived from the same
+  // `producerGuardFacts` source — or a skipping agent is parked on a producer-contract escalation.
+  const graph: DeliveryGraph = {
+    name: "guarded skip producer",
+    nodes: [
+      { id: "classify", kind: "agent", agent: { jobType: "senior:feature", prompt: "classify it" }, emits: [{ name: "verdict", type: "boolean" }, { name: "note", type: "string" }] },
+      { id: "migrate", kind: "connector", connector: { target: "npm:install", dedupeKey: "m-1" } },
+      { id: "release", kind: "connector", connector: { target: "npm:publish", dedupeKey: "r-1" } },
+    ],
+    edges: [
+      { from: "classify", to: "migrate", when: "classify.verdict", equals: true },
+      { from: "classify", to: "release", when: "classify.verdict", equals: false },
+    ],
+  };
+  const p = await prepareOk(graph);
+  const classify = Object.values(p.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown> | undefined;
+  assert(classify, "the classify agent node is seeded");
+  const prompt = String(classify!.appendPrompt);
+  // Literal assertions, independent of the renderer under test (PR #1438 review).
+  const marker = "When your `status` is `skipped`, you MUST still populate these routing facts non-null";
+  const at = prompt.indexOf(marker);
+  assert(at >= 0, "the skip-routing instruction is rendered");
+  const block = prompt.slice(at).split("\n\n").slice(0, 2).join("\n\n");
+  assert(block.includes("\n- `verdict`"), "the skip-required routing fact is listed in the skip-routing block");
+  assert(!block.includes("`note`"), "a non-routing emit is not listed in the skip-routing block");
+  assert(!prompt.includes("- `note`\n"), "a non-routing optional emit is not demanded on skip");
+
+  // With a default edge the gate leaves the routing fact optional on a skip, so no such block renders.
+  const withDefault: DeliveryGraph = { ...graph, edges: [graph.edges[0]!, { from: "classify", to: "release", default: true }] };
+  const q = await prepareOk(withDefault);
+  const prompt2 = String(Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) !== undefined ? (Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown>).appendPrompt : "");
+  assert(!prompt2.includes("you MUST still populate these routing facts") && !prompt2.includes("routing facts non-null"), "no skip-routing block when the split has a default");
 });

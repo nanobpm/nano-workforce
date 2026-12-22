@@ -203,12 +203,13 @@ test("gw-escalated waits only when an escalation was opened, else re-enters roun
   assertStringIncludes(wait, "escalated = true");
 
   // The default (no-escalation) arm carries no condition and re-enters round processing
-  // (persist-round → check-progress → the round-cap gate), so a non-escalation early return can
-  // never wedge on wait-answer.
+  // via the canonical adversarial gate (gw-adv-due → [pass →] persist-round → check-progress →
+  // the round-cap gate; #846 review), so a non-escalation early return can never wedge on wait-answer.
   const reenter = flowElement("f_escReenter");
   assert(reenter, "f_escReenter flow missing");
   assertStringIncludes(reenter, 'sourceRef="gw-escalated"');
-  assertStringIncludes(reenter, 'targetRef="persist-round"');
+  assertStringIncludes(reenter, 'targetRef="gw-adv-due"');
+  assertStringIncludes(flowElement("f_advSkip") ?? "", 'targetRef="persist-round"');
   assert(
     !/conditionExpression/.test(reenter),
     "f_escReenter is the default arm and must not carry a conditionExpression",

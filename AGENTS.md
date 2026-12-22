@@ -417,7 +417,12 @@ npm run check:agent-definitions                       # every senior:* agent tas
 npm run check:migrations                              # migration prefixes + immutability (no rename/delete/edit of a merged migration)
 npm run check:contracts                               # contract registry (no synonyms / undeclared env keys)
 npm test                                              # unit tests (node --test)
+NWF_GATEWAY_BIN=/path/to/gateway npm run e2e:gateway  # real released nano gateway → real app (remote /agentic)
 ```
+
+`e2e:gateway` (`e2e/gateway/`) is not hermetic: it runs a released gateway binary that supervises
+this repo as a project. CI pins the release by version and sha256 (`gateway-e2e` job); locally it
+skips unless `NWF_GATEWAY_BIN` points at a binary from the `nanobpmn-v*` releases of the plugin repo.
 
 CI (`.github/workflows/ci.yml`) gates lint, typecheck, `urban check`, `layout:check`,
 the prompt check, the agent-definition check, the migration-prefix check, the
@@ -453,6 +458,15 @@ A fresh clone/agent workspace has no `node_modules`, so run **`npm ci`** before
 `allow-remote=root` so the remote-tarball dependency `bpmn-auto-layout` installs
 even where the host npm config sets `allow-remote=none` (otherwise `npm ci` fails
 with `EALLOWREMOTE`, issue #1148) — no extra flags needed. Don't delete it.
+
+### Boot the app with `bootPreMigrated`, not `bootTestApp`
+
+Tests that boot the app use `bootPreMigrated` from `#test-boot` (`test/bootApp.ts`), a drop-in for
+the testkit's `bootTestApp` (issue #1468). It copies a migrated template DB (built once per
+migration-set hash) into the test's `NANO_APP_DB_URL` file, and defers the testkit's
+per-registration drains during the boot (upstream: https://github.com/nanobpm/nano-ide/issues/720).
+This cut the slowest test files by 3–6× and the full suite from ~12 to ~6.5 min. A guard in
+`test/bootApp.test.ts` fails if a test imports `bootTestApp` directly.
 
 ### Generated facades are gitignored — regenerate before running a single test file
 
@@ -490,7 +504,12 @@ agents:
   `feat:`. The `PR title lint` workflow (`.github/workflows/pr-title-lint.yml`)
   enforces this; if a non-releasing title ever slips through, push one empty
   releasable commit (`git commit --allow-empty -s -m "feat(scope): …"`) to release
-  the accumulated changes.
+  the accumulated changes. The title grammar has ONE source, `app/prTitle.ts`:
+  the workflow runs `scripts/check-pr-title.ts` over it, and the runtime heals a
+  non-conventional slice-PR title at the observe seam (`healPrTitle` in `submitPr`)
+  and normalizes titles at PR birth (`createPullRequest`) — never restate the type
+  list elsewhere. Slice numbers go inside the subject (`feat: port x (S5)`), never
+  as a type-less `S5 ·` prefix (issue #363).
 - **Feature work in a worktree** off `origin/main`, one branch per change; open a
   PR and reference the closing issue (`Closes #NN`).
 - **Never `git push --force` on `main`;** use `--force-with-lease` on feature

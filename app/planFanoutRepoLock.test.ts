@@ -20,16 +20,27 @@ const taskType = (id: string) => new RegExp(`<bpmn:serviceTask id="${id}"[\\s\\S
 
 test("plan-fanout acquires the repo lock before ensure-base-branch, from both readiness exits", () => {
   assertEquals(taskType("lock-acquire"), "lock.acquire");
-  assertEquals(into("lock-acquire"), ["gw-readiness", "lock-recheck", "readiness-preflight", "wait-lock"]);
-  assertEquals(into("ensure-base-branch"), ["gw-lock"]);
+  assertEquals(into("gw-lock-join"), ["gw-lock-drain", "gw-plan-claim"]);
+  // Issue #1668: both readiness exits first take the issue claim.
+  assertEquals(into("issue-claim-call"), ["gw-readiness", "readiness-preflight"]);
+  assertEquals(into("lock-wait"), ["gw-lock-join"]);
+  assertEquals(into("lock-acquire"), ["lock-recheck", "lock-wait-start", "wait-lock"]);
+  assertEquals(into("ensure-base-branch"), ["lock-wait"]);
+  assertEquals(into("lock-wait-end"), ["gw-lock"]);
   assertEquals(into("gw-wait-lock"), ["gw-lock"]);
 });
 
 test("every top-level end event of the started plan is reached only through lock.release", () => {
   const ends = [...proc.matchAll(/<bpmn:endEvent id="([^"]+)"/g)].map((m) => m[1]);
-  for (const end of ["End", "EndTasklessDone"]) {
+  for (const end of ["End", "EndTasklessDone", "EndLockAbandoned"]) {
     assertEquals(ends.includes(end), true);
-    for (const src of into(end)) assertEquals(taskType(src), "lock.release", `${end} via ${src}`);
+    for (let src of into(end)) {
+      // The lock-abandon edge records the abandonment AFTER releasing the lock (PR #1504 review).
+      if (taskType(src) === "pr.record-plan-abandoned") [src] = into(src);
+      // Issue #1668: the plan's issue claim is released right after the lock.
+      if (taskType(src) === "pr.issue-claim-release") [src] = into(src);
+      assertEquals(taskType(src), "lock.release", `${end} via ${src}`);
+    }
   }
 });
 

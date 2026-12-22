@@ -11,15 +11,15 @@
 //   • PREFLIGHT: a node whose runner-seeded `nodeInputs` config is missing (lost root variables) raises
 //     an incident naming the cause instead of running blind; restoring the variables and resolving the
 //     incident lets the node proceed.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 import { userTasks } from "../app/userTasks.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
@@ -53,9 +53,9 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   async function boot(): Promise<TestApp> {
-    const dir = mkdtempSync(join(tmpdir(), "nwf-node-scope-e2e-"));
+    const dir = testTmpDir("nwf-node-scope-e2e-");
     dirs.push(dir);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
     apps.push(app);
     return app;
   }

@@ -20,7 +20,7 @@ import {
   skewRouteOverride,
 } from "./mergeGroupSkew.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, normaliseRemovalReason } from "./mergeQueueRemoval.ts";
-import { requeueComment } from "./service.ts";
+import { requeueComment } from "./mergeStage.ts";
 
 const HEAD = "a".repeat(40);
 const ev = (reason: string, actorLogin = "", actorType = "", createdAt = "2026-12-01T00:04:00Z") => ({ reason, actorLogin, actorType, createdAt });
@@ -149,7 +149,7 @@ test("manual: a person's removal records a `manual` decision once, escalates, an
 });
 
 test("applyEvictionEffects: one shared effect set — a fresh re-queue comments once, a replay does not (#1465 review)", async () => {
-  const { applyEvictionEffects } = await import("./service.ts");
+  const { applyEvictionEffects } = await import("./mergeStage.ts");
   const posted: string[] = [];
   const post = async (_r: string, _n: number | string, _t: string, body: string) => {
     posted.push(body);
@@ -165,7 +165,7 @@ test("applyEvictionEffects: one shared effect set — a fresh re-queue comments 
 });
 
 test("applyEvictionEffects: a stalled re-queue comment POST is bounded and never blocks the eviction handoff (#1465 review)", async () => {
-  const { applyEvictionEffects } = await import("./service.ts");
+  const { applyEvictionEffects } = await import("./mergeStage.ts");
   const record = { head: "a", checks: ["ci"], attribution: "unattributed" as const, decision: "transient" as const, excerpt: "" };
   const skew = { decision: "transient" as const, record, fresh: true, failures: [{ name: "ci", excerpt: "" }], removal: "failed_checks" as const };
   const hang = () => new Promise<unknown>(() => {});
@@ -178,7 +178,7 @@ test("applyEvictionEffects: a stalled re-queue comment POST is bounded and never
 });
 
 test("applyEvictionEffects: a known removal reason with no recorded eviction keeps its reason (issue #1465 review)", async () => {
-  const { applyEvictionEffects } = await import("./service.ts");
+  const { applyEvictionEffects } = await import("./mergeStage.ts");
   const post = async () => undefined;
   assertEquals((await applyEvictionEffects("o/r", 1, "", {}, { decision: null, removal: "base_changed" }, post)).dequeuedAs, "base_changed");
 });

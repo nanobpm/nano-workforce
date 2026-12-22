@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "#test-migrations";
-import { workforceOwnedProcessKeys } from "./service.ts";
+import { workforceOwnedProcessKeys } from "./prProjection.ts";
 
 const NOW = "2026-01-01T00:00:00Z";
 
@@ -22,6 +22,8 @@ test("workforceOwnedProcessKeys: includes live feature runs and excludes settled
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON;");
   applyMigrationSet(db, readMigrationSetFromDisk());
+  // Stand-in for the managed `release_gates__tracking` derived VIEW urban provisions at mount.
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
   const ins = db.prepare(
     "INSERT INTO feature_runs(feature_key,repo,issue_number,issue_url,base_branch,status,process_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
   );
@@ -30,4 +32,20 @@ test("workforceOwnedProcessKeys: includes live feature runs and excludes settled
   const keys = workforceOwnedProcessKeys(fakeData(db));
   assertEquals(keys.includes("feat-live"), true, "a running feature run's instance is owned");
   assertEquals(keys.includes("feat-done"), false, "a settled feature run is not scanned");
+});
+
+test("workforceOwnedProcessKeys: includes live release gates (by derived status) so a collect incident is revivable", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON;");
+  applyMigrationSet(db, readMigrationSetFromDisk());
+  // Stand-in for the managed `release_gates__tracking` derived VIEW urban provisions at mount.
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
+  const ins = db.prepare("INSERT INTO release_gates(gate_key,repo,mode,status,process_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
+  ins.run("o/r@1", "o/r", "approval", "collecting", "gate-collecting", NOW, NOW);
+  ins.run("o/r@2", "o/r", "approval", "awaiting_approval", "gate-awaiting", NOW, NOW);
+  ins.run("o/r@3", "o/r", "approval", "clear", "gate-clear", NOW, NOW);
+  const keys = workforceOwnedProcessKeys(fakeData(db));
+  assertEquals(keys.includes("gate-collecting"), true, "a gate stuck at collecting is owned (revivable)");
+  assertEquals(keys.includes("gate-awaiting"), true);
+  assertEquals(keys.includes("gate-clear"), false, "a settled gate is not scanned");
 });

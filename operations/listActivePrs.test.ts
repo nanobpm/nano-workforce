@@ -6,7 +6,8 @@ import { assert, assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import handler from "./listActivePrs.ts";
+import handler, { activePrsBody } from "./listActivePrs.ts";
+import { parseStatusFilter } from "../app/listFilters.ts";
 
 // #972: /status is ONE Camunda `items` list discriminated by `kind`; these split it back per kind.
 // biome-ignore lint/suspicious/noExplicitAny: test projection over an untyped response body
@@ -215,7 +216,7 @@ test("#972: the Camunda items/page list (one list over both kinds, discriminated
   const res = (await handler(input(), app)) as any;
   assertEquals(res.status, 200);
   // The legacy prs/deliveries/count and processKey are gone (#972 step 4).
-  assertEquals(Object.keys(res.body).sort(), ["items", "page", "version"]);
+  assertEquals(Object.keys(res.body).sort(), ["friction", "items", "page", "version"]);
   assertEquals(prsOf(res.body)[0].processInstanceKey, "9");
   assert(!("processKey" in prsOf(res.body)[0]));
   assertEquals(deliveriesOf(res.body)[0].processInstanceKey, "pk-live");
@@ -652,7 +653,7 @@ test("issue #947: a legacy row whose engine read fails degrades to the default, 
 
 // ── PR #950 review: the legacy fallback is BOUNDED and SELF-HEALING ───────────────────────────────
 test("PR #950 review: truncated pages bound legacy per-instance probes, regardless of legacy row count", async () => {
-  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/service.ts");
+  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/prProjection.ts");
   const N = 20; // an upgraded install: every row unstamped
   const rows = Array.from({ length: N }, (_, i) => prRow936(i + 1));
   // Every engine-wide page is truncated to nothing, so every legacy instance would need probes.
@@ -722,7 +723,7 @@ test("PR #950 review: hydration never overwrites a concurrently stamped approval
 });
 
 test("PR #950 review: the bounded probe window rotates so unhydratable leading rows cannot starve later rows", async () => {
-  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/service.ts");
+  const { MAX_PROBED_LEGACY_INSTANCES } = await import("../app/prProjection.ts");
   const N = MAX_PROBED_LEGACY_INSTANCES * 3;
   const rows = Array.from({ length: N }, (_, i) => prRow936(i + 1));
   const probed = new Set<string>();
@@ -795,4 +796,35 @@ test("rejects unknown /status filter values with 400 (issue #1060)", async () =>
     assertEquals(res.status, 400, JSON.stringify(query));
     assert(typeof res.body.error === "string" && res.body.error.length > 0);
   }
+});
+
+test("review #1392 r12: parked follow-ups are kind:parked items in the ONE list; filters and totals cover them", () => {
+  const parked = [
+    { subjectKey: "o/r#1", waitsOnPr: "x/y#9", processInstanceKey: "h1", runKey: "root1", since: "2026-01-01" },
+    { subjectKey: "a/b#2", waitsOnPr: "o/r#3", processInstanceKey: "h2", runKey: null, since: "2026-01-02" },
+    { subjectKey: "garbage", waitsOnPr: "o/r#4", processInstanceKey: null, runKey: null, since: "2026-01-03" },
+  ];
+  const v = { version: "x", gitSha: "y" };
+  // Only parked work → the canonical list still shows it (no empty items / zero total).
+  const all = activePrsBody([], [], v, undefined, parked);
+  assertEquals(all.page, { totalItems: 3 });
+  assertEquals(all.items.map((i) => [i.kind, i.status, i.repo]), [
+    ["parked", "parked", "o/r"],
+    ["parked", "parked", "a/b"],
+    ["parked", "parked", null],
+  ]);
+  const run = (q: Record<string, unknown>) => {
+    const f = parseStatusFilter(q);
+    assert(f.ok);
+    return activePrsBody([], [], v, f.filter, parked);
+  };
+  // repo keys on the SUBJECT's repo; an underivable repo fails closed.
+  assertEquals(run({ repo: "o/r" }).items.map((i) => i.subjectKey), ["o/r#1"]);
+  assertEquals(run({ repo: "o/r" }).page, { totalItems: 1 });
+  assertEquals(run({ kind: "parked" }).page, { totalItems: 3 });
+  assertEquals(run({ kind: "pr" }).page, { totalItems: 0 });
+  assertEquals(run({ key: "a/b#2" }).items.map((i) => i.subjectKey), ["a/b#2"]);
+  assertEquals(run({ status: "parked" }).page, { totalItems: 3 });
+  assertEquals(run({ hasEscalation: "true" }).page, { totalItems: 0 });
+  assertEquals(run({ updatedSince: "2026-01-02T00:00:00Z" }).page, { totalItems: 2 });
 });

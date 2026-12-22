@@ -76,7 +76,39 @@ the worker fence says held), and do not bother writing a result.
    body — add its `#N` to the set of closed issues you judge below (and if the slice is
    partial, tell the human to reword the title to a non-closing form).
 
-   **Then scan the PR's commit messages for the same closing keywords.** Use the
+   **First check whether commit bodies can reach the base branch at all.** Read the
+   repo's merge settings:
+   `gh api repos/<owner>/<repo> --jq '{squash_merge_commit_title, squash_merge_commit_message, allow_merge_commit, allow_rebase_merge}'`.
+   Commit bodies only matter when they survive the merge:
+   - `squash_merge_commit_message` is `COMMIT_MESSAGES` → scan every commit's **full
+     message — subject AND body** (below): the squash commit's body concatenates each
+     original commit's subject and body, so a `Closes #N` in **any** commit subject closes
+     #N on merge, even on a multi-commit PR.
+   - `squash_merge_commit_message` is `PR_BODY` or `BLANK` → the squash commit does
+     not carry the commit bodies, so a commit-body `Closes #N` **cannot** close
+     anything via a squash merge. **Skip the commit-body scan** — unless
+     `allow_merge_commit` or `allow_rebase_merge` is true (those land the original
+     commits, so scan them). Never block on, or ask for a reword/force-push of,
+     commit bodies that cannot reach the base branch.
+   - The settings cannot be read → scan commit bodies (fail safe).
+   - **Commit SUBJECTS are a separate decision from the body scan.** When
+     `squash_merge_commit_title` is `COMMIT_OR_PR_TITLE`, a **single-commit** PR's squash
+     subject is that commit's subject, not the PR title — so even when you skip the
+     commit-body scan, for a single-commit PR still check that commit **subject** for closing
+     keywords (cheap: `git log --format='%H %s' origin/<base>..<head>`) and treat a hit like
+     one in the PR body. A **multi-commit** PR's squash subject is the PR title (already
+     checked above); when `squash_merge_commit_message` is `PR_BODY` or `BLANK` **and**
+     neither `allow_merge_commit` nor `allow_rebase_merge` is true, its commit subjects
+     cannot reach the base branch — do **not** block on them or ask for a history rewrite.
+     This exemption does **not** apply under `COMMIT_MESSAGES` (the squash body carries
+     every subject). Check every commit subject when `squash_merge_commit_message` is
+     `COMMIT_MESSAGES`, when `allow_merge_commit` or `allow_rebase_merge` is true (the
+     original commits land), or when the settings are unreadable (fail safe). When `squash_merge_commit_title` is
+     `PR_TITLE`, commit subjects can be ignored **only** when `squash_merge_commit_message`
+     is also `PR_BODY` or `BLANK` and no merge/rebase merge is allowed (under
+     `COMMIT_MESSAGES` the subjects ride in the squash body, so check them).
+
+   **Then, when the rules above call for it, scan the PR's commit messages for the same closing keywords.** Use the
    **full commit history** — fetch base and head, then
    `git log --format='%H%n%B' origin/<base>..<head>` (or `git log origin/<base>..<head>`).
    **Do NOT rely on `gh pr view <prNumber> --repo <repo> --json commits` for this:**
@@ -86,8 +118,8 @@ the worker fence says held), and do not bother writing a result.
    page it explicitly (`gh api --paginate .../pulls/<prNumber>/commits`) rather than
    the capped `--json commits`. Likewise do **not** use `gh pr diff` here — it returns
    only the patch, not the commit subjects/bodies, so it cannot detect a closing
-   keyword and would incorrectly clear the PR. This matters because this repo
-   family **squash-merges with `COMMIT_MESSAGES`**: the squash commit concatenates
+   keyword and would incorrectly clear the PR. This matters when the repo
+   **squash-merges with `COMMIT_MESSAGES`**: the squash commit concatenates
    every commit body, so a `Closes #N` left in **any commit body closes #N on
    merge** even when the PR body was later corrected to `Part of #N`. Treat a
    closing keyword found in a commit body **exactly** like one in the PR body — add
@@ -100,7 +132,7 @@ the worker fence says held), and do not bother writing a result.
    broader-scoped parent to under-deliver. Return **`scopeBlocked: false`** and stop.
 
 3. **For each closed issue, read its stated scope.**
-   `gh issue view <N> --repo <repo> --json title,body`. Read its acceptance
+   `gh issue view <N> --repo <repo> --json title,body,comments`. Read its acceptance
    criteria / definition of done. If the issue lives in another repo
    (`owner/repo#N`), pass that repo.
 
@@ -142,6 +174,11 @@ the worker fence says held), and do not bother writing a result.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
    someone answered a scope escalation you raised. Check `scopeAnsweredBy`:
+   - The answer is followed by a **"Ruling context"** block: the exact scope question it
+     decided (affected issue, undelivered remainder, material evidence). The ruling applies
+     **only** to that issue and that material scope. If the PR now closes a different issue,
+     or the remainder/evidence has materially changed, the ruling does **not** cover it —
+     escalate again with the typed request (step 6).
    - **`operator`** — the operator ruled. Treat their decision as authoritative (e.g.
      "close it, the rest is a non-goal" is honoured): return **`scopeBlocked: false`**
      and record in `scopeBlockReason`/summary that you deferred to the operator, unless
@@ -155,6 +192,15 @@ the worker fence says held), and do not bother writing a result.
      not fully delivered: block (with `scopeRewordable: true` when rewording is the only
      fix) if a closing keyword remains. The loop posts a visible "scope reduced by agent
      decision" note on the PR and issue.
+
+6. **Name the material scope when you escalate (issue #1704).** When you block or
+   are unsure, also return the typed request — `scopeRulingIssue` (the affected issue
+   number; plus `scopeRulingRepo` as `owner/name` when the issue is in another
+   repository), `scopeRulingRemainder` (the undelivered remainder), and
+   `scopeRulingEvidence` (the unmet acceptance criteria, one per line). The operator's
+   ruling is then keyed by that material scope, not by your wording, so it is reused
+   on later rounds that raise the same remainder and reopened only when the remainder,
+   the evidence, or the issue changes. List evidence as stable criteria, not prose.
 
 ## Verdict (job result variables)
 

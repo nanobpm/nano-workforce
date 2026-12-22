@@ -16,12 +16,12 @@
 // We assert on the cumulative taken sequence flows (the WASM engine folds completed variables away),
 // exactly like the sibling plan-fanout e2es.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
@@ -78,14 +78,16 @@ function planVars(overrides: Record<string, unknown>): Record<string, unknown> {
 // A never-green probe: `false` is never ready. The worker's local poll budget is the seeded
 // `probeTimeout` (in real time), so a SHORT `probeTimeout` (PT2S below) makes the worker exhaust its
 // budget quickly and settle NOT-ready — the gateway's default `pf_repark` arm then re-enters the probe
-// loop, keeping the gate parked (issue #1147) until the probe goes green.
+// loop, keeping the gate parked (issue #1147) until the probe goes green. An omitted `onTimeout`
+// defaults to "escalate" (parseProbe / PR #1739), so these park-without-escalating scenarios pin a
+// non-escalating policy explicitly.
 function redProbe(): Record<string, unknown> {
-  return { kind: "command", target: "false", poll: { everyMs: 5, backoff: "fixed" } };
+  return { kind: "command", target: "false", onTimeout: "fail", poll: { everyMs: 5, backoff: "fixed" } };
 }
 
 async function boot(): Promise<{ app: TestApp; dbDir: string }> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-s5-interepic-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+  const dbDir = testTmpDir("nwf-s5-interepic-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
   return { app, dbDir };
 }
 
@@ -141,7 +143,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       assert.ok(!flows.includes("pf_gw->pf_end"), "a never-green probe never releases the gate as ready");
       // …and CRUCIALLY it never fanned out: the head of the fan-out was never reached.
       assert.ok(
-        !flows.includes("readiness-preflight->lock-acquire"),
+        !flows.includes("readiness-preflight->issue-claim-call"),
         "the gate HOLDS wave 0 — a parked dependent never reaches the fan-out head",
       );
       await app.advanceTime(2_100);
@@ -151,7 +153,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       assert.equal(tasks.length, 0, "the held gate parks without escalating");
       assert.ok(takenFlows(app).includes("pf_gw->preflight-probe-loop"), "a not-ready bound re-parks into the probe loop");
       assert.ok(
-        !takenFlows(app).includes("readiness-preflight->lock-acquire"),
+        !takenFlows(app).includes("readiness-preflight->issue-claim-call"),
         "still held after the probe bound",
       );
     } finally {
@@ -172,7 +174,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       const { processInstanceKey } = await app.engine.createInstance({
         processDefinitionId: "plan-fanout",
         variables: planVars({
-          readinessProbes: [{ kind: "command", target: "producer-published", poll: { everyMs: 5, backoff: "fixed" } }],
+          readinessProbes: [{ kind: "command", target: "producer-published", onTimeout: "fail", poll: { everyMs: 5, backoff: "fixed" } }],
           probeTimeout: "PT2S",
           probePollEvery: "PT1S",
           gateKey: "preflight:owner/repo#2",
@@ -182,7 +184,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       for (let i = 0; i < 6; i++) await app.advanceTime(1_100);
       await app.settle();
       assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "no escalation across repeated bounds");
-      assert.ok(!takenFlows(app).includes("readiness-preflight->lock-acquire"), "held while the producer is unpublished");
+      assert.ok(!takenFlows(app).includes("readiness-preflight->issue-claim-call"), "held while the producer is unpublished");
 
       published = true;
       await app.advanceTime(1_100);
@@ -190,7 +192,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
       await app.settle();
       const flows = takenFlows(app);
       assert.ok(flows.includes("pf_gw->pf_end"), `the gate releases green once the producer publishes (flows: ${flows.join(", ")})`);
-      assert.ok(flows.includes("readiness-preflight->lock-acquire"), "the released gate proceeds to the fan-out head");
+      assert.ok(flows.includes("readiness-preflight->issue-claim-call"), "the released gate proceeds to the fan-out head");
     } finally {
       await app.stop();
       __setProbeExecForTest(previousExec);
@@ -218,7 +220,7 @@ describe("inter-epic capability gate — adversarial (plan-fanout.bpmn, issue #2
 
       const after = takenFlows(app);
       assert.ok(
-        !after.includes("readiness-preflight->lock-acquire") && !after.includes("pf_gw->pf_end"),
+        !after.includes("readiness-preflight->issue-claim-call") && !after.includes("pf_gw->pf_end"),
         `an unmet gate never releases, however long it waits (flows: ${after.join(", ")})`,
       );
       assert.equal((await app.engine.searchUserTasks({ processInstanceKey })).length, 0, "and it never escalates");

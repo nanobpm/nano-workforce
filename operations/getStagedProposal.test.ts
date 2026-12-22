@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const GITHUB_ENV: Record<string, string> = { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "" };
@@ -50,9 +51,9 @@ describe("getStagedProposal — per-step summary of a staged graph", () => {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-show-staged-"));
+    const d = testTmpDir("nwf-show-staged-");
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };

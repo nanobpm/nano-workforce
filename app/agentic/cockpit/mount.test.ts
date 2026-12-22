@@ -9,7 +9,7 @@ import { mock, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { encodeFrame } from "@nanobpm/agentic/protocol";
 import { parseHTML } from "linkedom";
-import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "../transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
 
 function envChunk(kind: string, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({ [TRANSCRIPT_EVENT_MARKER]: TRANSCRIPT_EVENT_VERSION, kind, ...extra });

@@ -16,6 +16,7 @@
 // immediately (the same 0-task path the flat fan-out already relied on).
 import type { AppJobHandler } from "@nanobpm/urban";
 import type { CapabilityNeed } from "../../app/capabilityNeed.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { plans, planTaskDeps, planTaskNeeds, planTasks } from "../../app/plan.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -131,4 +132,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { waveTasks };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

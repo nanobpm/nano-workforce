@@ -14,15 +14,19 @@
 
 import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import {
+  ADOPTED_FEATURE_AUTO_RESOLVE_WARNING,
   ALREADY_RUNNING_WARNING,
   customInstructionsWarnings,
 } from "../app/effectiveSettings.ts";
-import { startFeature } from "../app/feature.ts";
+import { FeatureStartRefusedError, precheckFeatureRefusal, type StartFeatureResult, startFeature } from "../app/feature.ts";
 import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags } from "../app/featureFlags.ts";
-import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureReadiness } from "../app/featureReadiness.ts";
-import { BaseBranchMustExistError, fetchDefaultBranch } from "../app/github.ts";
+import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
+import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
+import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
+import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
   DefaultBaseNotConfirmedError,
@@ -31,9 +35,44 @@ import {
   parseIssue,
   SharedBaseError,
 } from "../app/plan.ts";
+import { newStartTimings, startTimingFields, timePhase } from "../app/startTimings.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startFeature", async ({ body }, app) => {
+type StartFeatureHandler = Parameters<typeof defineOperation<"startFeature">>[1];
+type StartFeatureInput = Parameters<StartFeatureHandler>[0];
+type StartFeatureApp = Parameters<StartFeatureHandler>[1];
+type StartFeatureOutcome = Awaited<ReturnType<StartFeatureHandler>>;
+
+/** In-flight identical start requests (issue #1731), keyed by the canonical body fingerprint and
+ *  SCOPED to the app's data layer: two independent app instances in one process never join each
+ *  other's start (each must start in its own engine). */
+const inFlightStartsByApp = new WeakMap<object, Map<string, Promise<StartFeatureOutcome>>>();
+const unscopedInFlight = new Map<string, Promise<StartFeatureOutcome>>();
+function inFlightFor(app: StartFeatureApp): Map<string, Promise<StartFeatureOutcome>> {
+  const scope: unknown = app.data;
+  if (!scope || typeof scope !== "object") return unscopedInFlight;
+  let m = inFlightStartsByApp.get(scope);
+  if (!m) {
+    m = new Map();
+    inFlightStartsByApp.set(scope, m);
+  }
+  return m;
+}
+
+// Issue #1731: one `d8ctl nwf start feature` was seen logging SIX intake lines — a client/proxy
+// replaying the same request while the first was still running. A byte-identical body that arrives
+// while an earlier one is still in flight JOINS it (same response, ONE intake line, ONE start) instead
+// of re-running admission. This is the server-side guard; it holds for every client (CLI, MCP, page,
+// batch). A replay that arrives after the first finished is already idempotent (`already-active`).
+export default defineOperation("startFeature", async (input, app) => {
+  const { value, joined } = await coalesceInFlight(inFlightFor(app), requestFingerprint(input.body), () =>
+    startFeatureOnce(input, app),
+  );
+  if (joined) app.log.info("feature run intake replay coalesced", { featureKey: startFeatureKey(input.body) });
+  return value;
+});
+
+async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -66,17 +105,26 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // `fetchDefaultBranch` THROWS on any GitHub error (a non-ok fetch for an unknown/private repo, a
   // GitHub outage, or a gh/JSON.parse failure on the gh path). Catch → null so the failure degrades
   // into admitPlan's MissingBaseBranchError → the 400 below, instead of escaping as an unhandled 500.
-  let resolvedDefault: string | null = null;
-  if (omittedBase) {
-    try {
-      resolvedDefault = await fetchDefaultBranch(parsed.repo, token);
-    } catch (err) {
-      app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
-        repo: parsed.repo,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
+  // Issue #1723: every read-only GitHub read of the start runs HERE, before any lock, in parallel —
+  // the default-branch lookup and ONE issue read (title + body + labels) that replaces the three
+  // separate reads (body for declared dependencies, labels + title under the per-repo lock).
+  const timings = newStartTimings();
+  // Issue #1736: the issue read starts NOW (in parallel with the default-branch lookup and the
+  // admission check) but is only AWAITED once admission succeeds, so an invalid base branch fails
+  // fast instead of waiting up to the issue read's timeout. `fetchIssueMeta` never rejects (any
+  // failure → null), so leaving it un-awaited on the error path cannot raise an unhandled rejection.
+  const issueMetaRead = fetchIssueMeta(parsed.repo, parsed.number, token);
+  const resolvedDefault = await timePhase(timings, "githubReads", () =>
+    omittedBase
+      ? fetchDefaultBranch(parsed.repo, token).catch((err: unknown) => {
+          app.log.warn("start-feature: default branch lookup failed — treating as unresolvable", {
+            repo: parsed.repo,
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        })
+      : Promise.resolve(null),
+  );
   const rawBase = omittedBase ? resolvedDefault : explicitBase;
   const confirmDefaultBase = omittedBase || ("confirmDefaultBase" in body && body.confirmDefaultBase === true);
   let normalizedBase: string;
@@ -85,10 +133,14 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     // own plan to exclude from the shared-base guard (rule 4). Passing `parsed.planKey` here would
     // exclude an ACTIVE EPIC sharing the same `owner/repo#N` key, silently bypassing shared-base
     // protection. Feature-run idempotency is enforced separately by `startFeature` on `feature_runs`.
-    normalizedBase = await admitPlan(app.data, parsed.repo, rawBase, token, {
-      allowSharedBase,
-      confirmDefaultBase,
-    });
+    // admitPlan's canonical branch reads (base-branch head, cold default-branch lookup) are GitHub
+    // reads too — attribute them so a slow base check is not hidden in totalMs (issue #1723 review).
+    normalizedBase = await timePhase(timings, "githubReads", () =>
+      admitPlan(app.data, parsed.repo, rawBase, token, {
+        allowSharedBase,
+        confirmDefaultBase,
+      }),
+    );
   } catch (err) {
     if (err instanceof MissingBaseBranchError) {
       app.log.warn("start-feature rejected: missing base branch");
@@ -143,6 +195,7 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     }
     throw err;
   }
+  const issueMeta = await timePhase(timings, "githubReads", () => issueMetaRead);
   // A PRESENT-but-non-boolean flag (e.g. the string "true") is a 400 (issue #916): it used to read
   // as silently false (`=== true`), so a mistyped merge request ran review-only with no signal.
   // An explicitly present `null`/`undefined` is rejected too (the request schema is non-nullable).
@@ -179,7 +232,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   const { converge, autoMerge, humanApproval } = flags;
   // Opt-in escalation steward (issue #889): only when explicitly requested does this run's
   // escalations become eligible for steward auto-resolution. Default off.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Repo-lock mode (issue #1315): `exclusive: true` waits for every other run in the repo to finish and
   // holds the repo alone; the default (absent/false) is a shared lock. A non-boolean is a 400.
   const exclusive = parseExclusive(body);
@@ -207,7 +261,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   const blockedOn = await blockedOnWithIssueDependencies(
     "blockedOn" in body ? body.blockedOn : undefined,
     parsed,
-    process.env.GITHUB_TOKEN ?? "",
+    token,
+    async () => issueMeta?.body ?? null,
   );
   let readiness: FeatureReadiness;
   try {
@@ -215,8 +270,13 @@ export default defineOperation("startFeature", async ({ body }, app) => {
       readiness: "readiness" in body ? body.readiness : undefined,
       blockedOn,
       consumerPackage: "consumerPackage" in body ? body.consumerPackage : undefined,
+      probeTimeout: "probeTimeout" in body ? body.probeTimeout : undefined,
     });
   } catch (err) {
+    if (err instanceof InvalidProbeTimeoutError) {
+      app.log.warn("start-feature rejected: invalid probeTimeout", { message: err.message });
+      return { status: 400, body: { error: err.message, field: err.field } };
+    }
     const message = err instanceof Error ? err.message : "invalid readiness gate";
     app.log.warn("start-feature rejected: invalid readiness gate", { message });
     return { status: 400, body: { error: message } };
@@ -262,15 +322,42 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
   // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
   const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  // Per-run merged-PR follow-up policy (issue #1259): task | dispatch | off; omitted = repo default.
+  const rawFollowUps = Reflect.get(body, "followUps");
+  const followUps = parseFollowUpPolicy(rawFollowUps);
+  if (rawFollowUps !== undefined && rawFollowUps !== null && followUps === undefined) {
+    app.log.warn("start-feature rejected: invalid followUps");
+    return { status: 400, body: { error: "followUps must be one of task, dispatch, off" } };
+  }
   if ("error" in autoAccept) {
     app.log.warn("start-feature rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
   }
   // Policy init/cleanup is serialized with admission per feature (issue #1133 review): a concurrent
   // omitted-field request's post-admission clear must not erase another request's explicit opt-out.
-  const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
-  if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.planKey, autoAccept.value);
-  const r = await startFeature(
+  // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new run,
+  // kept for an adopted live run.
+  // A refused start (its PR run still in flight / being handed off) created nothing: 409 Conflict, not a
+  // 500 server failure (issue #1666).
+  let result: StartFeatureResult;
+  try {
+  // A request that changes no policy (no autoAcceptAfterRounds / followUps) can be refused or answered
+  // `already-active` by the shared read-only pre-check BEFORE the per-feature policy lock, so it never
+  // queues behind a policy-writing sibling that is itself waiting on the repo lock (issue #1666 review).
+  const lockFree =
+    autoAccept.value === undefined && followUps === undefined
+      ? await precheckFeatureRefusal(app.data, parsed, autoResolveEscalations)
+      : null;
+  const policyQueuedAt = Date.now();
+  result = lockFree ?? await withKeyLock(autoAcceptPolicyLockKey(parsed.planKey), async () => {
+  // The policy lock's queue-to-acquisition time is lock contention too (issue #1723 review).
+  timings.phases.lockWait = (timings.phases.lockWait ?? 0) + (Date.now() - policyQueuedAt);
+  const { result: r } = await admitWithAutoAcceptPolicyHeld(
+    app.data,
+    parsed.planKey,
+    autoAccept.value,
+    () =>
+      startFeature(
     app.data,
     app.engine,
     parsed,
@@ -283,12 +370,25 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     autoResolveEscalations,
     agentSlaTimeout,
     exclusive,
+    // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
+    // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings },
+  ),
+    (r) => r.outcome === "started",
   );
-  // A NEW run admitted without the field starts with no per-run override (the repo default applies) —
-  // it must not inherit a settled previous run's threshold. An adopted live run keeps its own.
-  if (autoAccept.value === undefined && r.outcome === "started") await clearAutoAcceptPolicy(app.data, parsed.planKey);
+  // Follow-up override: written only after validation, inside serialized admission, and AFTER the
+  // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
+  if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
+  if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
   return r;
   });
+  } catch (err) {
+    if (err instanceof FeatureStartRefusedError) {
+      app.log.warn("start-feature refused", { featureKey: parsed.planKey, message: err.message });
+      return { status: 409, body: { error: err.message } };
+    }
+    throw err;
+  }
   app.log.info("feature run intake", {
     featureKey: parsed.planKey,
     requestedBaseBranch: normalizedBase,
@@ -302,6 +402,8 @@ export default defineOperation("startFeature", async ({ body }, app) => {
     blockedOn: Array.isArray(blockedOn) ? blockedOn : null,
     outcome: result.outcome,
     alreadyRunning: result.alreadyRunning,
+    // Per-phase start latency (issue #1723): ONE line per start carries every phase timing.
+    ...startTimingFields(timings),
   });
   // Discriminated intake outcome (issue #704): a `noop-terminal` means the engine accepted the start
   // but returned no instance key, so NOTHING was dispatched. That is not a success — surface it as a
@@ -323,14 +425,23 @@ export default defineOperation("startFeature", async ({ body }, app) => {
   // for a run this request actually started. On `already-active` the request's flags were NOT applied
   // (the live run keeps its own), so echoing them would misreport e.g. autoMerge:true on a review-only
   // run — the very silent drop #1041 fixes. Omit them there.
+  // The one exception is an explicit autoResolveEscalations opt-in, which IS adopted onto the live run
+  // (issue #1357): report it as applied rather than claiming nothing was.
   if (result.outcome === "already-active") {
-    return { status: 202, body: { ...withProcessInstanceKey(result), warnings: [ALREADY_RUNNING_WARNING] } };
+    const { autoResolveEscalationsAdopted, ...rest } = result;
+    if (autoResolveEscalationsAdopted === true) {
+      return {
+        status: 202,
+        body: { ...withProcessInstanceKey(rest), autoResolveEscalations: true, warnings: [ADOPTED_FEATURE_AUTO_RESOLVE_WARNING] },
+      };
+    }
+    return { status: 202, body: { ...withProcessInstanceKey(rest), warnings: [ALREADY_RUNNING_WARNING] } };
   }
   return {
     status: 202,
     body: { ...withProcessInstanceKey(result), converge, autoMerge, humanApproval, warnings: featureWarnings(body, flags, omittedBase, normalizedBase) },
   };
-});
+}
 
 /** What the feature door adjusted or ignored from the request (issue #1059). */
 function featureWarnings(body: object, flags: FeatureFlags, omittedBase: boolean, base: string): string[] {
@@ -350,4 +461,18 @@ export function parseExclusive(body: object): boolean | null {
   const raw: unknown = body.exclusive;
   if (raw === undefined || raw === null) return false;
   return typeof raw === "boolean" ? raw : null;
+}
+
+/** The `issue`/`url` a start body names (for logs and batch outcomes); null when absent. */
+/** The CANONICAL feature key (`owner/repo#N`) a start body targets, or null when unparseable — what
+ *  logs and batch results carry, never the raw URL (its query/fragment is not part of the key). */
+export function startFeatureKey(body: unknown): string | null {
+  const t = startTarget(body);
+  return t === null ? null : (parseIssue(t.trim())?.planKey ?? null);
+}
+
+export function startTarget(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const t: unknown = Reflect.get(body, "issue") ?? Reflect.get(body, "url");
+  return typeof t === "string" ? t : null;
 }

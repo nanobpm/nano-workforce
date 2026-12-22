@@ -11,9 +11,11 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { scopeRulingQuestion } from "./scopeRuling.ts";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion, matchAdjudication, prAdjudications, type PrAdjudicationRow, recordAdjudication, resetAdjudications } from "./adjudications.ts";
 import { revertAgentCompletion, taskCompletions } from "./agentCompletion.ts";
+import { CAP_QUESTION_PREFIX } from "./capReconcile.ts";
 import { questionFingerprint } from "./github.ts";
 
 function row(over: Partial<PrAdjudicationRow>): PrAdjudicationRow {
@@ -65,8 +67,8 @@ const APP_ROOT = resolve(import.meta.dirname, "..");
 async function withData(
   fn: (data: DataLayer, seedPr: (prKey: string, processKey?: string | null) => Promise<void>) => Promise<void>,
 ): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-adj-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-adj-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const seedPr = async (prKey: string, processKey: string | null = null) => {
       const ts = new Date().toISOString();
@@ -107,6 +109,19 @@ test("recordAdjudication: persists one settled row keyed by the canonical finger
   });
 });
 
+test("recordAdjudication: a non-human answer never occupies a canonical scope ruling key (#1704)", async () => {
+  await withData(async (data, seedPr) => {
+    await seedPr("o/r#1");
+    const question = scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue: 12, remainder: "CLI deferred", evidence: [] } });
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Close it.", adjudicatedBy: "bot", adjudicatedKind: "agent" });
+    assertEquals((await findAdj(data, "o/r#1")).length, 0, "an agent answer is not stored as a scope ruling");
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Keep it open.", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    const rows = await findAdj(data, "o/r#1");
+    assertEquals(rows.length, 1);
+    assertEquals(rows[0].answer, "Keep it open.", "the operator ruling is stored");
+  });
+});
+
 test("recordAdjudication: INSERT-if-absent — a second answer to the identical question keeps the first", async () => {
   await withData(async (data, seedPr) => {
     await seedPr("o/r#1");
@@ -125,6 +140,16 @@ test("recordAdjudication: a blank answer is not a decision and is not recorded",
   await withData(async (data, seedPr) => {
     await seedPr("o/r#1");
     await recordAdjudication(data, { prKey: "o/r#1", question: "Which retry cap?", answer: "   ", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    assertEquals((await findAdj(data, "o/r#1")).length, 0);
+  });
+});
+
+test("recordAdjudication: a round-cap answer is never persisted, so it cannot disable the cap (#1860)", async () => {
+  await withData(async (data, seedPr) => {
+    await seedPr("o/r#1");
+    const question = `${CAP_QUESTION_PREFIX}20 rounds. Continue?`;
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Continue.", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    await recordAdjudication(data, { prKey: "o/r#1", question: `  ${question}`, answer: "Continue.", adjudicatedBy: "alice", adjudicatedKind: "human" });
     assertEquals((await findAdj(data, "o/r#1")).length, 0);
   });
 });
@@ -732,4 +757,9 @@ test("healBlankProvenance: an uncorrelated heal (no completion id) preserves an 
     assertEquals(healed[0].adjudicated_by, "alice", "the row is promoted");
     assertEquals(healed[0].source_completion_id, 7, "an uncorrelated heal preserves the original completion link");
   });
+});
+
+test("matchAdjudication: a round-cap question is never matched, even against a stored row (#1860)", () => {
+  const q = "Not converged after 10 rounds. A human must decide how to proceed.";
+  assertEquals(matchAdjudication([row({ question_fingerprint: questionFingerprint(q), answer: "retry" })], q), undefined);
 });

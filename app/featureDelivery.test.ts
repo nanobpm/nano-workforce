@@ -8,7 +8,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { deriveFeatureCompletion, deriveFeatureDelivery, foldCompletedFeatureRun } from "./feature.ts";
-import { pollFeatureDelivery } from "./service.ts";
+import { pollFeatureDelivery } from "./deliveryPasses.ts";
 
 // Pin the GitHub transport to `token` with an EMPTY token so the edge (1) re-enroll tests — which now
 // reach the real `submitPr` for a converging run whose PR row is missing (PR #809 review) — never shell
@@ -71,6 +71,7 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   // CAS predicate (same feature_key + process_key + status = the observed transient, now a bound param).
   (data as any).open = () => ({
     async exec(sql: string, params: any[]) {
+      if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's lock admission (PR #1778 review)
       // The re-enrol edge (1) heals a partially-enrolled PR via `submitPr`, which — on an existing row —
       // atomically wipes that PR's durable adjudication memory (`resetAdjudications` →
       // `DELETE FROM "pr_adjudications" WHERE "pr_key" = ?`, issue #806). Model it against the in-memory
@@ -161,6 +162,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             (stores.pr_dependencies ??= []).push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
             return { changed: 1 };
           }
+          // submitPr fences lock reconciliation across a reopen (PR #1331); these fakes hold no lock rows.
+          if (/^UPDATE "repo_locks" SET "rev"/.test(sql)) return { changed: 0 };
           throw new Error(`memData mock: unhandled tx sql: ${sql}`);
         },
       });

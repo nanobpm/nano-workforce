@@ -19,12 +19,12 @@
 // Run with `npm run e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { before, after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
 
@@ -89,6 +89,7 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       autoResolveEscalations: opt("boolean"),
       customInstructions: opt("string"),
       agentSlaTimeout: opt("string"),
+      autoAcceptAfterRounds: opt("integer"),
     },
   },
   {
@@ -111,6 +112,8 @@ const TOOL_STARTS: readonly ToolStartSpec[] = [
       consumerPackage: opt("string"),
       agentSlaTimeout: opt("string"),
       exclusive: opt("boolean"),
+      probeTimeout: opt("string"),
+      autoAcceptAfterRounds: opt("integer"),
     },
   },
   {
@@ -215,8 +218,8 @@ describe("MCP process tools — message-started runs (issue #976)", () => {
   });
 
   async function withApp(body: (app: TestApp) => Promise<void>): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-mcp-tools-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const dbDir = testTmpDir("nwf-mcp-tools-");
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {

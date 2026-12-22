@@ -21,10 +21,12 @@ import type { DataLayer } from "@nanobpm/urban";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscalationRow } from "./feature.ts";
+import { FOLLOWUP_REVIEW_ELEMENT } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGateIds.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
@@ -136,6 +138,37 @@ export const READINESS_ESCALATION_PF_ELEMENT = "readiness-escalation-pf";
  *  Same `readiness-escalation` `.form`, same HUMAN-only policy as `READINESS_ESCALATION_PF_ELEMENT`
  *  (issue #674). */
 export const READINESS_ESCALATION_ELEMENT = "readiness-escalation";
+
+/** The repo-lock drain escalation user task (issue #1318): a feature or plan-fanout run waited for its
+ *  per-repo lock longer than `lockDrainTimeout`, so the interrupting timer boundary on the `lock-wait`
+ *  subprocess fired. A human decides: keep waiting (re-arms the drain timeout, keeping the queue
+ *  position) or abandon (releases the queue entry and ends the run). HUMAN-only — abandoning a run is
+ *  irreversible, so an agent must never answer it. */
+export const LOCK_DRAIN_ESCALATION_ELEMENT = "lock-drain-escalation";
+
+/** Pure: the question line for a {@link LOCK_DRAIN_ESCALATION_ELEMENT} task. */
+export function lockDrainEscalationQuestion(repo?: string | null): string {
+  const r = typeof repo === "string" && repo.trim() ? repo.trim() : "its repository";
+  return `This run timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon the run.`;
+}
+
+/** The issue-claim lock-warning escalation (issue #1349): a feature run's issue is assigned only to
+ *  other GitHub logins — another nwf instance or a person claimed it — so no agent work starts. A human
+ *  decides: take over (add us and continue), wait (re-check until unassigned, bounded by a timer that
+ *  asks again), or cancel (end the run). HUMAN-only — taking over another's work is a human call. */
+export const ISSUE_CLAIM_ESCALATION_ELEMENT = "issue-claim-escalation";
+
+/** Pure: the question line for an {@link ISSUE_CLAIM_ESCALATION_ELEMENT} task, naming the issue, its
+ *  current holder(s) and the run. */
+export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null, blocker?: string | null): string {
+  const i = typeof issue === "string" && issue.trim() ? issue.trim() : "This run's issue";
+  const h = typeof holders === "string" && holders.trim() ? holders.trim() : "other GitHub logins";
+  const r = typeof run === "string" && run.trim() ? ` (run ${run.trim()})` : "";
+  // A PR held by one of its closing issues (issue #1667): name that issue as the claim, not the PR.
+  const b = typeof blocker === "string" && blocker.trim() ? blocker.trim() : "";
+  if (b) return `${i} closes ${b}, which is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
+  return `${i} is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
+}
 
 /** One row per currently-open native user-task escalation, denormalised for the Tasks page. Keyed on
  *  the completable `user_task_key` (a task is open at most once). Present iff the engine reports the
@@ -254,6 +287,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [CONFORMANCE_ESCALATION_ELEMENT]: "Conformance review",
   [READINESS_ESCALATION_PF_ELEMENT]: "Upstream readiness stalled",
   [READINESS_ESCALATION_ELEMENT]: "Readiness escalation",
+  [LOCK_DRAIN_ESCALATION_ELEMENT]: "Repo lock wait timed out",
+  [ISSUE_CLAIM_ESCALATION_ELEMENT]: "Issue claimed elsewhere",
   [DELIVERY_HUMAN_ELEMENT]: "Delivery: human step",
   [ACP_PERMISSION_ELEMENT]: "Agent permission",
   // Informational operator summary of a friction sweep (issue #1073) — acknowledge-only, auto-closed
@@ -262,6 +297,10 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   // Human review of an issue-triage before-video (issue #1157): approve posts it, reject re-records.
   [TRIAGE_REVIEW_ELEMENT]: "Triage video review",
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
+  // One review per merged PR that deferred follow-up issues (issue #1259): Dispatch / Hold / Close each.
+  [FOLLOWUP_REVIEW_ELEMENT]: "Follow-up review",
+  // Human release approval over open deferred-from-review follow-ups (issue #1359).
+  [RELEASE_APPROVAL_ELEMENT]: "Release approval",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a
@@ -424,13 +463,43 @@ export function latestTrialMergeQuestion(audits: readonly TrialMergeAuditRow[]):
  *  on `feature_runs.delivery_label`. Prefer whichever the subject supplies; fall back to a static
  *  readiness-stalled line so the Tasks grid never renders a blank question for a parked gate.
  *  Always returns a non-empty string — the static fallback guarantees a question is never blank. */
-export function readinessEscalationQuestion(label?: string | null): string {
-  const t = typeof label === "string" ? label.trim() : "";
-  return (
-    t ||
-    "The readiness preflight timed out before its ReadinessProbe went green. Proceed against the (now-published) upstream, or abandon the gate."
-  );
+/** The minimum quiet re-check window an ACKNOWLEDGED feature readiness gate waits before it re-escalates
+ *  (issue #1350). A probe whose own timeout is longer keeps that longer bound (issue #1393), so an
+ *  acknowledgement never makes a run re-escalate sooner than it would have unacknowledged — mirrors the `be_pf_reescalate` FEEL in `resources/processes/feature.bpmn`. */
+export const READINESS_ACK_RECHECK_CAP = "P1D";
+
+export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "readiness-gate" = "feature-preflight"): string {
+  const t = typeof label === "string" ? label.trim().replace(/[.\s]+$/, "") : "";
+  // Issue #1350: never claim the upstream is published — the gate only escalates because the probe
+  // has NOT gone green. Name the blocker when the subject supplies it, but never assert its current
+  // state (the label is configuration, not an observation), and spell out what each answer does.
+  // A plan-level readiness-gate label is the projected gate STATUS (`plans.wait_gate_label`, e.g.
+  // "escalated · still waiting on …"): quote it intact as the gate status, never re-prefixed.
+  if (gate === "readiness-gate") {
+    const gateWhat = t
+      ? `The readiness gate timed out before it could confirm readiness (gate status: ${t}); the blocker's current state is not verified here.`
+      : "The readiness gate timed out without confirming that the upstream is ready.";
+    return `${gateWhat} ${READINESS_GATE_ESCALATION_CHOICES}`;
+  }
+  const what = t
+    ? `The readiness preflight timed out before it could confirm readiness (${/^(waiting on|configured prerequisites:) /i.test(t) ? t : `waiting: ${t}`}); the blocker's current state is not verified here.`
+    : "The readiness check timed out without confirming that the upstream is ready.";
+  return `${what} ${READINESS_ESCALATION_CHOICES}`;
 }
+
+/** The answer semantics for a plan-level `readiness-escalation` task. That element id is shared by the
+ *  standalone wait-gate (acknowledge releases the gate) and the capability readiness-gate (acknowledge
+ *  closes the task while the plan keeps waiting for a matching release), and the inbox cannot tell them
+ *  apart, so the wording promises neither a bypass nor a re-check. */
+export const READINESS_GATE_ESCALATION_CHOICES =
+  "Acknowledge = record the decision: a standalone wait-gate proceeds without the upstream, while a capability readiness-gate keeps waiting for a matching release. Abandon = fail the gate.";
+
+/** The answer semantics appended to every feature-preflight readiness escalation question (issue #1350).
+ *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
+ *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
+export const READINESS_ESCALATION_CHOICES =
+  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer, or at once if its upstream issue/PR closes without a matching release, while its last-attempt verification keeps running on its own configured timeout (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. On runs started on the current feature definition, while this task is open the prerequisite is re-checked every 10 minutes: if it goes green, this task closes by itself and the run continues to wait for any other prerequisites (runs on an older definition never re-check, so answer them). Abandon = end the run.`;
+
 export interface PrEscalationRow {
   id: number;
   pr_key: string;

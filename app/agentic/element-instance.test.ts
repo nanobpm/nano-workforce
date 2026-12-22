@@ -7,12 +7,15 @@
 // fake wait-state reader and assert each jobKey resolves to its own occupancy's `elementInstanceKey`.
 import { test } from "node:test";
 import type { ElementInstanceWaitState, ElementInstanceWaitStateFilter } from "@nanobpm/urban";
-import { assertEquals } from "#test-assert";
+import { assertEquals, assertRejects } from "#test-assert";
 import {
   type ElementInstanceWaitStateReader,
+  firstProcessInstanceOf,
+  jobProcessInstanceFromEngine,
   makeElementInstanceResolver,
   resolveElementInstanceKey,
   resolveJobPlacement,
+  UnscopedJobLookupError,
 } from "./element-instance.ts";
 
 /** A fake engine wait-state read model: returns the configured parks, honouring the filter. */
@@ -56,7 +59,7 @@ function jobPark(over: {
 
 test("resolves the element instance whose JOB park carries the matching jobKey", async () => {
   const reader = fakeReader([jobPark({ elementInstanceKey: "ei-100", jobKey: "job-abc" })]);
-  assertEquals(await resolveElementInstanceKey(reader, "job-abc"), "ei-100");
+  assertEquals(await resolveElementInstanceKey(reader, "job-abc", { processInstanceKey: "pi-1" }), "ei-100");
 });
 
 test("looping/retried job: same elementId across iterations resolves each jobKey to its own instance", async () => {
@@ -69,9 +72,9 @@ test("looping/retried job: same elementId across iterations resolves each jobKey
   ]);
 
   // Keying on elementId would be ambiguous (all three share `agent`); keying on jobKey is exact.
-  assertEquals(await resolveElementInstanceKey(reader, "job-iter-1"), "ei-1");
-  assertEquals(await resolveElementInstanceKey(reader, "job-iter-2"), "ei-2");
-  assertEquals(await resolveElementInstanceKey(reader, "job-iter-3"), "ei-3");
+  assertEquals(await resolveElementInstanceKey(reader, "job-iter-1", { processInstanceKey: "pi-1" }), "ei-1");
+  assertEquals(await resolveElementInstanceKey(reader, "job-iter-2", { processInstanceKey: "pi-1" }), "ei-2");
+  assertEquals(await resolveElementInstanceKey(reader, "job-iter-3", { processInstanceKey: "pi-1" }), "ei-3");
 });
 
 test("scopes the engine search to JOB parks, and to the process instance when known", async () => {
@@ -85,19 +88,17 @@ test("scopes the engine search to JOB parks, and to the process instance when kn
   assertEquals(reader.calls[0].processInstanceKey, "pi-2");
 });
 
-test("unscoped resolution still matches on jobKey across process instances", async () => {
-  const reader = fakeReader([
-    jobPark({ elementInstanceKey: "ei-a", jobKey: "job-a", processInstanceKey: "pi-1" }),
-    jobPark({ elementInstanceKey: "ei-b", jobKey: "job-b", processInstanceKey: "pi-2" }),
-  ]);
-  assertEquals(await resolveElementInstanceKey(reader, "job-b"), "ei-b");
-  assertEquals(reader.calls[0].processInstanceKey, undefined);
+test("#1509 a lookup with no process instance is REFUSED — never an unscoped wait-state search", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-b", jobKey: "job-b", processInstanceKey: "pi-2" })]);
+  await assertRejects(() => resolveElementInstanceKey(reader, "job-b", { processInstanceKey: "" }), UnscopedJobLookupError);
+  await assertRejects(() => resolveJobPlacement(reader, "job-b", { processInstanceKey: "  " }), UnscopedJobLookupError);
+  assertEquals(reader.calls.length, 0, "no engine search was made");
 });
 
 test("returns undefined when the job is not parked (completed / released) or jobKey is empty", async () => {
   const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-live" })]);
-  assertEquals(await resolveElementInstanceKey(reader, "job-gone"), undefined);
-  assertEquals(await resolveElementInstanceKey(reader, ""), undefined);
+  assertEquals(await resolveElementInstanceKey(reader, "job-gone", { processInstanceKey: "pi-1" }), undefined);
+  assertEquals(await resolveElementInstanceKey(reader, "", { processInstanceKey: "pi-1" }), undefined);
 });
 
 test("ignores a non-JOB park that happens to share the process instance", async () => {
@@ -109,7 +110,7 @@ test("ignores a non-JOB park that happens to share the process instance", async 
   const reader: ElementInstanceWaitStateReader = {
     searchElementInstanceWaitStates: () => Promise.resolve(parks),
   };
-  assertEquals(await resolveElementInstanceKey(reader, "job-x"), "ei-job");
+  assertEquals(await resolveElementInstanceKey(reader, "job-x", { processInstanceKey: "pi-1" }), "ei-job");
 });
 
 // ── #948: the full job placement (process instance + element + root) ────────────────────────────
@@ -118,12 +119,12 @@ test("#948 resolveJobPlacement returns the park's process instance and element a
   const reader = fakeReader([
     jobPark({ elementInstanceKey: "ei-9", jobKey: "job-9", processInstanceKey: "pi-child", elementId: "implement" }),
   ]);
-  assertEquals(await resolveJobPlacement(reader, "job-9"), {
+  assertEquals(await resolveJobPlacement(reader, "job-9", { processInstanceKey: "pi-child" }), {
     elementInstanceKey: "ei-9",
     processInstanceKey: "pi-child",
     elementId: "implement",
   });
-  assertEquals(await resolveJobPlacement(reader, "job-gone"), undefined);
+  assertEquals(await resolveJobPlacement(reader, "job-gone", { processInstanceKey: "pi-child" }), undefined);
 });
 
 test("#948 resolveJobPlacement resolves the ROOT process instance of a callActivity child via the engine", async () => {
@@ -138,7 +139,7 @@ test("#948 resolveJobPlacement resolves the ROOT process instance of a callActiv
       ] as never);
     },
   };
-  const placement = await resolveJobPlacement(reader, "job-9");
+  const placement = await resolveJobPlacement(reader, "job-9", { processInstanceKey: "pi-child" });
   assertEquals(placement?.rootProcessInstanceKey, "pi-root");
   assertEquals(placement?.processInstanceKey, "pi-child");
   assertEquals(seen, [{ processInstanceKeys: ["pi-child"] }]);
@@ -149,7 +150,7 @@ test("#948 a failing root lookup is advisory — the placement still resolves wi
     ...fakeReader([jobPark({ elementInstanceKey: "ei-9", jobKey: "job-9", processInstanceKey: "pi-child" })]),
     searchProcessInstances: () => Promise.reject(new Error("engine down")),
   };
-  const placement = await resolveJobPlacement(reader, "job-9");
+  const placement = await resolveJobPlacement(reader, "job-9", { processInstanceKey: "pi-child" });
   assertEquals(placement?.processInstanceKey, "pi-child");
   assertEquals(placement?.rootProcessInstanceKey, undefined);
 });
@@ -158,7 +159,7 @@ test("#948 makeElementInstanceResolver yields the placement", async () => {
   const resolve = makeElementInstanceResolver(
     fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1", processInstanceKey: "pi-1", elementId: "agent" })]),
   );
-  assertEquals(await resolve("job-1"), { elementInstanceKey: "ei-1", processInstanceKey: "pi-1", elementId: "agent" });
+  assertEquals(await resolve("job-1", { processInstanceKey: "pi-1" }), { elementInstanceKey: "ei-1", processInstanceKey: "pi-1", elementId: "agent" });
 });
 
 test("#948 the bound resolver caches an instance's (immutable) root — one engine read per process instance", async () => {
@@ -171,7 +172,89 @@ test("#948 the bound resolver caches an instance's (immutable) root — one engi
     },
   };
   const resolve = makeElementInstanceResolver(reader);
-  assertEquals((await resolve("job-1"))?.rootProcessInstanceKey, "pi-root");
-  assertEquals((await resolve("job-1"))?.rootProcessInstanceKey, "pi-root");
+  assertEquals((await resolve("job-1", { processInstanceKey: "pi-child" }))?.rootProcessInstanceKey, "pi-root");
+  assertEquals((await resolve("job-1", { processInstanceKey: "pi-child" }))?.rootProcessInstanceKey, "pi-root");
   assertEquals(reads, 1);
+});
+
+// ── #1509: every lookup is scoped; a known element instance short-circuits ───────────────────────
+
+test("#1509 a known element instance + element id short-circuits the engine search", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1", processInstanceKey: "pi-1" })]);
+  assertEquals(await resolveElementInstanceKey(reader, "job-1", { processInstanceKey: "pi-1", elementInstanceKey: "ei-known" }), "ei-known");
+  const resolve = makeElementInstanceResolver(reader);
+  assertEquals(await resolve("job-1", { processInstanceKey: "pi-1", elementInstanceKey: "ei-known", elementId: "agent" }), {
+    elementInstanceKey: "ei-known",
+    processInstanceKey: "pi-1",
+    elementId: "agent",
+  });
+  assertEquals(reader.calls.length, 0, "no wait-state search when the job's placement is already known");
+});
+
+test("#1509 the bound resolver derives an unknown process instance from processInstanceOf, then searches SCOPED", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1", processInstanceKey: "pi-7" })]);
+  const looked: string[] = [];
+  const resolve = makeElementInstanceResolver(reader, {
+    processInstanceOf: (jobKey) => {
+      looked.push(jobKey);
+      return Promise.resolve("pi-7");
+    },
+  });
+  assertEquals((await resolve("job-1", { processInstanceKey: undefined }))?.elementInstanceKey, "ei-1");
+  assertEquals(looked, ["job-1"]);
+  assertEquals(reader.calls, [{ waitStateType: "JOB", processInstanceKey: "pi-7" }]);
+});
+
+test("#1509 every resolver call is scoped: an underivable process instance rejects without searching", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1" })]);
+  const resolve = makeElementInstanceResolver(reader, { processInstanceOf: () => Promise.resolve(undefined) });
+  await assertRejects(() => resolve("job-1", { processInstanceKey: undefined }), UnscopedJobLookupError);
+  await assertRejects(() => makeElementInstanceResolver(reader)("job-1", { processInstanceKey: "" }), UnscopedJobLookupError);
+  assertEquals(reader.calls.length, 0);
+});
+
+test("#1874 firstProcessInstanceOf: a ledger miss falls through to the next source; the first non-blank wins", async () => {
+  const seen: string[] = [];
+  const of = firstProcessInstanceOf(
+    async (k) => {
+      seen.push(`ledger:${k}`);
+      return k === "ledgered" ? "pi-ledger" : null;
+    },
+    async (k) => {
+      seen.push(`engine:${k}`);
+      return " pi-engine ";
+    },
+  );
+  assertEquals(await of("ledgered"), "pi-ledger");
+  assertEquals(await of("fresh"), "pi-engine");
+  assertEquals(seen, ["ledger:ledgered", "ledger:fresh", "engine:fresh"], "the engine is consulted only on a ledger miss");
+});
+
+test("#1874 jobProcessInstanceFromEngine is a KEYED jobs search by jobKey (never an unscoped wait-state scan)", async () => {
+  const bodies: unknown[] = [];
+  const urls: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    urls.push(String(url));
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ items: [{ jobKey: "j-1", processInstanceKey: "pi-7", state: "COMPLETED" }] }));
+  };
+  const lookup = jobProcessInstanceFromEngine({ restAddress: "http://localhost:8080/v2/" }, fetchImpl);
+  assertEquals(await lookup("j-1"), "pi-7", "a completed job still resolves its process instance");
+  assertEquals(urls, ["http://localhost:8080/v2/jobs/search"]);
+  assertEquals(bodies, [{ filter: { jobKey: "j-1" }, page: { limit: 1 } }]);
+  assertEquals(await lookup("other"), undefined, "a row for a different job is never trusted");
+  const failing = jobProcessInstanceFromEngine({ restAddress: "http://localhost:8080/v2" }, async () => new Response("", { status: 503 }));
+  await assertRejects(() => failing("j-1"), Error);
+});
+
+test("#1874 a stream registered before its ledger row resolves SCOPED through the jobKey lookup", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1", processInstanceKey: "pi-1" })]);
+  const resolve = makeElementInstanceResolver(reader, {
+    processInstanceOf: firstProcessInstanceOf(
+      async () => undefined,
+      async () => "pi-1",
+    ),
+  });
+  assertEquals((await resolve("job-1", { processInstanceKey: undefined }))?.elementInstanceKey, "ei-1");
+  assertEquals(reader.calls, [{ waitStateType: "JOB", processInstanceKey: "pi-1" }]);
 });

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_followup_review" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="followup-review" name="Follow-up review" isExecutable="true">
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="FollowUpReviewStartIn" name="Follow-up review — start (seeded by the pollFollowUps pass)">
+          <nano:extend name="followupPrKey" type="string" />
+          <nano:extend name="followupPrUrl" type="string" />
+          <nano:extend name="followupReviewClaim" type="string" />
+          <nano:extend name="question" type="string" />
+          <nano:extend name="dispatch" type="string" />
+          <nano:extend name="hold" type="string" />
+          <nano:extend name="close" type="string" />
+        </nano:shape>
+        <nano:shape id="FollowUpApplyIn" name="Apply follow-up decisions — input">
+          <nano:extend name="followupPrKey" type="string" />
+          <nano:extend name="followupReviewClaim" type="string" optional="true" />
+          <nano:extend name="dispatch" type="string" optional="true" />
+          <nano:extend name="hold" type="string" optional="true" />
+          <nano:extend name="close" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="FollowUpApplyOut" name="Apply follow-up decisions — output">
+          <nano:extend name="approvedCount" type="integer" />
+          <nano:extend name="heldCount" type="integer" />
+          <nano:extend name="closeCount" type="integer" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="start" name="PR merged with follow-ups">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="FollowUpReviewStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>fr_toReview</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:userTask id="followup-review-task" name="Review follow-ups">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="followup-review" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>fr_toReview</bpmn:incoming>
+      <bpmn:outgoing>fr_toApply</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:serviceTask id="apply" name="Apply follow-up decisions">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.followups-apply" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="FollowUpApplyIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="FollowUpApplyOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>fr_toApply</bpmn:incoming>
+      <bpmn:outgoing>fr_done</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="done" name="Follow-ups decided">
+      <bpmn:incoming>fr_done</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="fr_toReview" sourceRef="start" targetRef="followup-review-task" />
+    <bpmn:sequenceFlow id="fr_toApply" sourceRef="followup-review-task" targetRef="apply" />
+    <bpmn:sequenceFlow id="fr_done" sourceRef="apply" targetRef="done" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_followup-review">
+    <bpmndi:BPMNPlane id="BPMNPlane_followup-review" bpmnElement="followup-review">
+      <bpmndi:BPMNShape id="BPMNShape_start" bpmnElement="start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="60" y="143" width="77" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_followup-review-task" bpmnElement="followup-review-task">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_apply" bpmnElement="apply">
+        <dc:Bounds x="416" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_done" bpmnElement="done">
+        <dc:Bounds x="616" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="595" y="143" width="79" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_fr_toReview" bpmnElement="fr_toReview">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fr_toApply" bpmnElement="fr_toApply">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fr_done" bpmnElement="fr_done">
+        <di:waypoint x="516" y="120" />
+        <di:waypoint x="616" y="120" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

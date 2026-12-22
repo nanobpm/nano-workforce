@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { promoteDraftUnlessHeld } from "./service.ts";
+import { promoteDraftUnlessHeld } from "./mergeStage.ts";
 
 function greenDraft(overrides: Partial<PrState> = {}): PrState {
   return {
@@ -65,4 +65,32 @@ test("promoteDraftUnlessHeld: an unheld but unvalidated (red) draft is not marke
   const red = greenDraft({ failingChecks: 1, failingCheckNames: ["ci"] });
   assertEquals(await promoteDraftUnlessHeld("o/r", 1, red, undefined, d.deps), "unpromoted");
   assertEquals(d.calls, ["hold"]);
+});
+
+// PR #1480 review: a same-head app-owned pending toggle is reconciled BEFORE the hold guard, so the
+// app's own ConvertToDraftEvent (which reads as a hold) cannot strand the PR in draft.
+test("promoteDraftUnlessHeld: a reconciled pending toggle promotes before the hold is consulted", async () => {
+  const d = deps(true);
+  const out = await promoteDraftUnlessHeld("o/r", 1, greenDraft(), undefined, {
+    ...d.deps,
+    reconcilePendingToggle: async () => {
+      d.calls.push("reconcile");
+      return true;
+    },
+  });
+  assertEquals(out, "promoted");
+  assertEquals(d.calls, ["reconcile"]);
+});
+
+test("promoteDraftUnlessHeld: no pending toggle keeps the human hold guard", async () => {
+  const d = deps(true);
+  const out = await promoteDraftUnlessHeld("o/r", 1, greenDraft(), undefined, {
+    ...d.deps,
+    reconcilePendingToggle: async () => {
+      d.calls.push("reconcile");
+      return false;
+    },
+  });
+  assertEquals(out, "held");
+  assertEquals(d.calls, ["reconcile", "hold"]);
 });

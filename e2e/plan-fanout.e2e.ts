@@ -14,13 +14,13 @@
 // Run with `npm run e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { assertThatDb, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { recoverBranchCreate } from "../app/repoEnvelope.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { advancePastTimer, settleFully } from "./support/time.ts";
@@ -85,8 +85,8 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
     stubs: Record<string, Stub>,
     body: (ctx: { app: TestApp; planKey: string; processKey: string }) => Promise<void>,
   ): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-u2-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const dbDir = testTmpDir("nwf-u2-");
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {
@@ -679,7 +679,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("wait-caps-resolved->implement-cell-call") && flows.includes("slice-branch->implement-sla-arm"),
+          flows.includes("wait-caps-resolved->implement-cell-call") && flows.includes("ic_entry_gw->implement-sla-arm"),
           `caps-resolved released the barrier into the implement cell (flows: ${flows.join(", ")})`,
         );
         assert.equal(
@@ -765,7 +765,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         assert.ok(
           answered.includes("w_gw_answer->record-task-implementing") &&
             answered.includes("record-task-implementing->implement-cell-call") &&
-            answered.includes("slice-branch->implement-sla-arm"),
+            answered.includes("ic_entry_gw->implement-sla-arm"),
           `answering the caps escalation reset the stale question and released the barrier into the implement cell (flows: ${answered.join(", ")})`,
         );
         assert.equal(featureRan, true, "the agent was dispatched once the operator answered the caps escalation");
@@ -819,7 +819,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
         assert.ok(
           entered.includes("w_gw_answer->record-task-implementing") &&
             entered.includes("record-task-implementing->implement-cell-call") &&
-            entered.includes("slice-branch->implement-sla-arm"),
+            entered.includes("ic_entry_gw->implement-sla-arm"),
           `answering the caps escalation reset the stale question and released the barrier into the implement cell (flows: ${entered.join(", ")})`,
         );
 

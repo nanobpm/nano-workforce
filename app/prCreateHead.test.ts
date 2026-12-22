@@ -38,3 +38,20 @@ test("the app's own createPullRequest passes --head to gh pr create (#1175)", ()
   const body = src.slice(start, src.indexOf("\n}\n", start));
   assert(body.includes('"--head"'), "createPullRequest must pass --head");
 });
+
+test("every `gh pr create` the implement agent is handed opens a first-push draft with the marker (#846)", async () => {
+  const { FIRST_PUSH_DRAFT_MARKER } = await import("./github.ts");
+  // implement-cell appends the base-branch brief and the retry nudge AFTER feature.md, so a
+  // ready-PR recipe in either would let Copilot review the head before the adversarial pass.
+  const sources: [string, string][] = [
+    ["feature.md", readFileSync(new URL("../resources/prompts/feature.md", import.meta.url), "utf8")],
+    ["plan.ts baseBranchBrief", renderBaseBranchBrief("epic/x")],
+    ["implementReconcile retryNudgeFor", retryNudgeFor("done")],
+  ];
+  for (const [name, text] of sources) {
+    const invs = createInvocations(text);
+    assert(invs.length > 0, `${name}: expected a gh pr create instruction`);
+    for (const inv of invs) assert(inv.includes("--draft"), `${name}: ${inv} must pass --draft`);
+    assert(text.includes(FIRST_PUSH_DRAFT_MARKER), `${name}: must name the first-push draft marker`);
+  }
+});

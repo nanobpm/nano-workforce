@@ -75,6 +75,23 @@
             }
           },
           {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Auto-resolutions",
             "page": "auto-resolutions",
             "badge": {
@@ -104,6 +121,23 @@
             "page": "velocity"
           },
           {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Friction",
             "page": "friction"
           },
@@ -118,7 +152,19 @@
     {
       "type": "text",
       "id": "title",
-      "props": { "text": "Velocity", "variant": "heading" }
+      "props": {
+        "text": "Velocity",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "pipeline",
+      "props": {
+        "title": "Delivery pipeline",
+        "embed": "./velocity/pipeline.html",
+        "height": "content"
+      }
     },
     {
       "type": "text",
@@ -133,14 +179,15 @@
       "id": "merges-per-day",
       "props": {
         "title": "PRs merged per day",
-        "embed": "./velocity/embed.html"
+        "embed": "./velocity/embed.html",
+        "height": "content"
       }
     },
     {
       "type": "text",
       "id": "capacity-subtitle",
       "props": {
-        "text": "Capacity \u2014 worker idle capacity and agent-job queue depth over time. Idle while queued is time when workers sat idle while this kind of work waited.",
+        "text": "Capacity — worker idle capacity and agent-job queue depth over time. Idle while queued is time when workers sat idle while this kind of work waited.",
         "variant": "sub"
       }
     },
@@ -149,7 +196,17 @@
       "id": "capacity",
       "props": {
         "title": "Worker capacity and queue depth",
-        "embed": "./velocity/capacity.html"
+        "embed": "./velocity/capacity.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "host-memory",
+      "props": {
+        "title": "Host memory, concurrent worker memory and swap",
+        "embed": "./velocity/host-memory.html",
+        "height": "content"
       }
     },
     {
@@ -165,7 +222,160 @@
       "id": "github-quota",
       "props": {
         "title": "GitHub quota spend",
-        "embed": "./velocity/github-quota.html"
+        "embed": "./velocity/github-quota.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
+      "id": "compute-subtitle",
+      "props": {
+        "text": "Compute \u2014 measured CPU of foreground agent commands, attributed once per delivery: CPU per merged PR and per completed feature with their denominators, and a delivery panel by stage, command purpose, attempt status, round and host. Unmeasured is unknown, not zero.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "compute",
+      "props": {
+        "title": "Compute by delivery",
+        "embed": "./velocity/compute.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
+      "id": "compute-usage-subtitle",
+      "props": {
+        "text": "Compute usage \u2014 CPU hours, P95 per-command peak memory (RSS; one command's own peak, not host memory use), how many commands carried a measurement, how fresh the data is, and CPU spent per hour, with a sortable breakdown, and test economics: test CPU by repository and verification scope, its drill-down and advisory candidates. Unmeasured commands are unknown, not zero.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "appView",
+      "id": "compute-usage",
+      "props": {
+        "title": "Compute usage",
+        "embed": "./velocity/compute-usage.html",
+        "height": "content"
+      }
+    },
+    {
+      "type": "text",
+      "id": "adversarial-subtitle",
+      "props": {
+        "text": "Adversarial review — per-day hit rate of the local adversarial-review stage (passes whose blocking findings re-dispatched the review round), its finding counts and mean pass duration, next to the mean rounds-to-merge of the PRs merged that day.",
+        "variant": "sub"
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "adversarial-hit-rate",
+      "props": {
+        "title": "Adversarial review hit rate",
+        "rowKey": "day",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "adversarial_hit_rate",
+          "orderBy": {
+            "field": "day",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "day",
+            "header": "Day"
+          },
+          {
+            "field": "passes",
+            "header": "Passes"
+          },
+          {
+            "field": "blocking_passes",
+            "header": "Hits"
+          },
+          {
+            "field": "hit_rate_pct",
+            "header": "Hit rate %"
+          },
+          {
+            "field": "findings_blocking",
+            "header": "Blocking"
+          },
+          {
+            "field": "findings_minor",
+            "header": "Minor"
+          },
+          {
+            "field": "avg_duration_s",
+            "header": "Avg pass (s)"
+          },
+          {
+            "field": "merged",
+            "header": "Merged"
+          },
+          {
+            "field": "avg_rounds_to_merge",
+            "header": "Rounds to merge"
+          }
+        ]
+      }
+    },
+    {
+      "type": "text",
+      "id": "hotspots-subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Conflict hot spots \u2014 files ranked by merge-loop rebase conflicts over the last 7 days, with the PRs those conflicts delayed. Rebase conflicts should drive refactoring, not merge serialisation: once a file reaches NANO_CONFLICT_HOTSPOT_THRESHOLD conflicts (default 5) a split issue is filed in its repo, once. Also available as `nwf hotspots`."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "conflict-hotspots",
+      "props": {
+        "title": "Conflict hot spots (last 7 days)",
+        "rowKey": "hotspot_key",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "conflict_hotspots__read_model",
+          "orderBy": {
+            "field": "conflicts",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "repo",
+            "header": "Repo"
+          },
+          {
+            "field": "file",
+            "header": "File"
+          },
+          {
+            "field": "conflicts",
+            "header": "Conflicts"
+          },
+          {
+            "field": "prs",
+            "header": "PRs delayed"
+          },
+          {
+            "field": "last_conflict_at",
+            "header": "Last conflict",
+            "format": "datetime"
+          },
+          {
+            "field": "split_issue_number",
+            "header": "Split issue",
+            "linkField": "split_issue_url"
+          }
+        ]
       }
     }
   ]

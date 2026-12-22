@@ -8,7 +8,7 @@ import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import { noopLog } from "../../test/log.ts";
-import { accountStall, makeHandler } from "./worker.ts";
+import { accountStall, makeHandler, readStallProtocol } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
@@ -40,6 +40,7 @@ async function run(st: PrState, protocol: MergeProtocol | null, isUpdatePending 
     readState: () => Promise.resolve(st),
     readProtocol: () => Promise.resolve(protocol),
     isUpdatePending: () => isUpdatePending,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -52,6 +53,7 @@ async function runNullRead(isUpdatePending = false): Promise<Record<string, unkn
     readState: () => Promise.reject(new Error("GitHub unreachable")),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => isUpdatePending,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -176,6 +178,7 @@ test("merge-stall-probe: an unreadable merge policy keeps the pending clock on a
     readState: () => Promise.resolve(state({ presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 })),
     readProtocol: () => Promise.resolve(null),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, stallHead: "abc", checksPendingSince: "2026-12-13T23:00:00Z" } };
@@ -214,6 +217,97 @@ test("loadMergeProtocolChecked: a failed refresh returns the last good policy, n
   _clearMergeProtocolCache();
 });
 
+// PR #1396 review: a transient policy-read failure must not reset the pending-check budget. The
+// GitHub-required-checks completion used to turn an unreadable (null) protocol into the default one,
+// which hid the read failure from `accountStall` and restarted the pending clock.
+test("an unreadable policy between pending probes keeps the original pending deadline", async () => {
+  let fetched = false;
+  const read = (load: () => Promise<MergeProtocol | null>) =>
+    readStallProtocol("o/r", "", load, async () => {
+      fetched = true;
+      return [{ name: "rustfmt" }];
+    });
+  assertEquals(await read(async () => null), null);
+  assertEquals(fetched, false);
+  const ok = await read(async () => DEFAULT_MERGE_PROTOCOL);
+  assertEquals(ok?.githubRequiredChecks, [{ name: "rustfmt" }]);
+
+  const since = "2026-01-01T00:00:00.000Z";
+  const base = { rounds: 0, max: 3, prevHead: "h", head: "h", mergeState: "waiting", pendingNames: ["ci"], timeout: "PT30M" };
+  // first probe: pending, clock already started; then a failing policy read in between; then pending again.
+  const mid = accountStall({ ...base, prevPendingSince: since, pendingNames: [], unreadable: (await read(async () => null)) === null, nowMs: Date.parse(since) + 10 * 60_000 });
+  assertEquals(mid.checksPendingSince, since);
+  const after = accountStall({ ...base, prevPendingSince: mid.checksPendingSince, nowMs: Date.parse(since) + 31 * 60_000 });
+  assertEquals(after.pendingTimedOut, true);
+});
+
+test("merge-stall-probe: a PR whose parked repo-lock hold is not yet back waits — no merge work dispatched (#1316 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const probe = (held: boolean) =>
+    makeHandler({
+      readState: () => Promise.resolve(blocked),
+      readProtocol: () => Promise.resolve(MERGIFY),
+      isUpdatePending: () => false,
+      now: () => 0,
+      reacquireLock: async () => held,
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: job/app doubles
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: job/app doubles
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) }, engine: null };
+  const waiting = (await probe(false)(job, app)) as Record<string, unknown>;
+  assertEquals(waiting.mergeState, "waiting");
+  assertEquals(waiting.updatePending, true, "re-polls past the stall cap while waiting on the lock");
+  assertEquals(((await probe(true)(job, app)) as Record<string, unknown>).mergeState, "blocked");
+});
+
+test("merge-stall-probe: a repo-lock wait does not spend the stall budget; a head change still resets it (#1364 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const probe = makeHandler({
+    readState: () => Promise.resolve(blocked),
+    readProtocol: () => Promise.resolve(MERGIFY),
+    isUpdatePending: () => false,
+    now: () => 0,
+    reacquireLock: async () => false,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: app double
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) }, engine: null };
+  const vars = { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 2, stallHead: blocked.headRefOid };
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const same = (await probe({ variables: vars } as any, app)) as Record<string, unknown>;
+  assertEquals(same.mergeState, "waiting");
+  assertEquals(same.stallRoundsNext, 2, "a lock wait carries the round count unchanged");
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const moved = (await probe({ variables: { ...vars, stallHead: "old-head" } } as any, app)) as Record<string, unknown>;
+  assertEquals(moved.stallRoundsNext, 0, "a head change still resets the budget");
+});
+
+test("merge-stall-probe: a work verdict whose claim is refused (lane / lock) waits without spending the budget (#1364 review)", async () => {
+  const blocked = state({ failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  const seen: string[] = [];
+  const probe = (ok: boolean) =>
+    makeHandler({
+      readState: () => Promise.resolve(blocked),
+      readProtocol: () => Promise.resolve(MERGIFY),
+      isUpdatePending: () => false,
+      now: () => 0,
+      reacquireLock: async () => true,
+      commitWork: async (_d, _e, _k, verdict) => {
+        seen.push(verdict);
+        return ok;
+      },
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: app double
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) }, engine: null };
+  // biome-ignore lint/suspicious/noExplicitAny: job double
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 1, stallHead: blocked.headRefOid } };
+  const refused = (await probe(false)(job, app)) as Record<string, unknown>;
+  assertEquals(refused.mergeState, "waiting");
+  assertEquals(refused.stallRoundsNext, 1);
+  assertEquals(((await probe(true)(job, app)) as Record<string, unknown>).mergeState, "blocked");
+  assertEquals(seen, ["blocked", "blocked"]);
+});
+
 test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix-ci, never `ready` (#1391 review)", async () => {
   const rec = (id: number, decision: string) => ({
     id,
@@ -225,6 +319,7 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
     readState: () => Promise.resolve(state({ mergeStateStatus: "CLEAN" })),
     readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
     isUpdatePending: () => false,
+    recordConflict: () => {},
     now: () => 0,
   });
   const job: any = { jobKey: "11", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
@@ -302,4 +397,105 @@ test("merge-stall-probe: a confirmed own failure on a `blocked` head consumes it
   const out = (await handler(job, app)) as Record<string, unknown>;
   assertEquals(out.mergeState, "blocked");
   assertEquals(rows.length, 2);
+});
+
+test("loadMergeProtocolChecked: a MALFORMED descriptor is unreadable (null), never the default-on policy (PR #1457)", async () => {
+  _clearMergeProtocolCache();
+  const good = "```merge-protocol\n{\"closerLookAssessor\": false}\n```";
+  const ok = await loadMergeProtocolChecked("o/mal", "", (_r, p) => Promise.resolve(p === "AGENTS.md" ? good : null));
+  assertEquals(ok?.closerLookAssessor, false);
+  _clearMergeProtocolCache();
+  for (const bad of ["{ not json", "[1,2]", "42"]) {
+    const out = await loadMergeProtocolChecked("o/mal", "", (_r, p) => Promise.resolve(p === ".github/merge-protocol.json" ? bad : null));
+    assertEquals(out, null, bad);
+  }
+  _clearMergeProtocolCache();
+});
+
+async function runWithMarker(st: PrState, marker: string | null): Promise<Record<string, unknown>> {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(st),
+    readProtocol: () => Promise.resolve(MERGIFY),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, mergeStallRounds: 0, mergeStallMax: 3 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: () => Promise.resolve(marker === null ? [] : [{ pr_key: "o/r#1", fresh_head_run_head: marker }]) }) },
+  };
+  return (await handler(job, app)) as Record<string, unknown>;
+}
+
+test("merge-stall-probe: a draft that is a pending app-owned toggle on this head defers as `waiting` (PR #1480 review)", async () => {
+  for (const marker of ["toggle-converted:abc@2", "toggle-pending:abc@2"]) {
+    const out = await runWithMarker(state({ isDraft: true, mergeStateStatus: "DRAFT" }), marker);
+    assertEquals(out.mergeState, "waiting");
+    // Still charged a stall round, so the deferral is bounded by mergeStallMax.
+    assertEquals(out.stallRoundsNext, 1);
+  }
+});
+
+test("merge-stall-probe: a draft with no toggle marker (or one for another head) still escalates as `draft`", async () => {
+  for (const marker of [null, "abc", "toggle-converted:old@2"]) {
+    const out = await runWithMarker(state({ isDraft: true, mergeStateStatus: "DRAFT" }), marker);
+    assertEquals(out.mergeState, "draft");
+  }
+});
+
+test("merge-stall-probe: a toggle deferral with a required check ABSENT still charges the stall budget, not the pending-CI clock (PR #1480 review)", async () => {
+  const st = state({ isDraft: true, mergeStateStatus: "DRAFT", presentCheckNames: [], checkGateConclusions: {}, totalChecks: 0 });
+  const out = await runWithMarker(st, "toggle-converted:abc@2");
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(out.stallRoundsNext, 1);
+  assertEquals(out.pendingHold, false);
+  assertEquals(out.pendingChecksList, "");
+});
+
+test("a conflict the probe routes straight to rebase is recorded for the hot-spot tracker (PR #1506 review)", async () => {
+  const calls: unknown[][] = [];
+  const mk = (st: PrState, protocol: MergeProtocol | null = null) =>
+    makeHandler({
+      readState: () => Promise.resolve(st),
+      readProtocol: () => Promise.resolve(protocol),
+      isUpdatePending: () => false,
+      recordConflict: (_d, repo, n, sha) => {
+        calls.push([repo, n, sha]);
+      },
+      now: () => 0,
+    });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) } };
+  const out = (await mk(state({ mergeStateStatus: "DIRTY", headRefOid: "h1" }))(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "conflict");
+  assertEquals(calls, [["o/r", 1, "h1"]]);
+  await mk(state({ mergeStateStatus: "CLEAN" }))(job, app);
+  assertEquals(calls.length, 1);
+  // A DIRTY head that also has a failing check classifies as `blocked`, but it is still a genuine
+  // conflict episode: recording keys on GitHub's DIRTY state, not on the remediation verdict.
+  await mk(
+    state({ mergeStateStatus: "DIRTY", headRefOid: "h2", failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } }),
+    MERGIFY,
+  )(job, app);
+  assertEquals(calls[1], ["o/r", 1, "h2"]);
+});
+
+test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506 review)", async () => {
+  const calls: unknown[][] = [];
+  const probe = makeHandler({
+    readState: () => Promise.resolve(state({ mergeStateStatus: "DIRTY", headRefOid: "h9" })),
+    readProtocol: () => Promise.resolve(null),
+    isUpdatePending: () => false,
+    recordConflict: (_d, repo, n, sha) => {
+      calls.push([repo, n, sha]);
+    },
+    now: () => 0,
+    reacquireLock: async () => false,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
+  const out = (await probe({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, { log: noopLog(), data: {}, engine: null } as any)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(calls, [["o/r", 1, "h9"]]);
 });

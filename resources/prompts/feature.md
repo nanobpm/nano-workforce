@@ -10,8 +10,9 @@ The job payload (stdin JSON) carries:
 - `variables.task` — your slice: `{ id, title, prompt }`. **`task.prompt` is your
   primary instruction.**
 - `variables.issue` — the parent issue reference, e.g. `owner/repo#123`, for
-  context (`gh issue view <n> -R <repo> --comments` — always pass `--comments`:
-  without it, the command shows only a comment COUNT, and operator comments carry scope).
+  context (`gh issue view <n> -R <repo> --json title,body,state,labels,comments` — this reads the
+  title, body AND every comment; a plain issue view shows only a comment COUNT, and
+  `--comments` without a TTY prints only the comments, dropping the body. Operator comments carry scope).
 - `variables.repo` — `owner/repo`.
 - `variables.answer` — **present only when you are resuming after an escalation**
   (see below): the human's answer to the question you asked. It is null/empty on a
@@ -81,7 +82,7 @@ Branch off — and open your PR against — the repository's **default branch**,
 UNLESS your appended task context carries a **"Base branch (authoritative)"**
 note pinning an epic integration branch. When it does, that branch wins
 everywhere below: branch off `origin/<that branch>`, read the epic's latest
-landed state there, and pass `gh pr create --base <that branch> --head feat/<task.id>`. A PR opened
+landed state there, and pass `gh pr create --draft --base <that branch> --head feat/<task.id>`. A PR opened
 against the wrong base will not be merged into the epic.
 
 ## What to do
@@ -99,9 +100,15 @@ against the wrong base will not be merged into the epic.
 5. Run the last operator-feedback checkpoint (**before-pr-open**). If it surfaces
    feedback that requires code changes, make those changes, commit (`git commit
    -s`), and push again before continuing.
-6. Open a pull request with `gh pr create --head feat/<task.id>` (**always pass
-   `--head`** — without it `gh` infers the head from local state and can report
-   the branch as not pushed) describing the slice and linking the
+6. Open a pull request **as a draft** with `gh pr create --draft --head feat/<task.id>`
+   (**always pass `--head`** — without it `gh` infers the head from local state and can report
+   the branch as not pushed), and end the PR body with the marker line
+   `<!-- nwf:first-push-draft -->` on its own line. Always open it as a draft, even when
+   the work is complete: the app runs a local adversarial review on your first push and
+   then marks the PR ready for review itself, so a repository whose Copilot reviews
+   every non-draft PR on open reviews the hardened head. Never run `gh pr ready` yourself.
+   The marker tells the app that it opened the draft, not a person holding it back.
+   Describe the slice and link the
    parent issue with a **non-blocking** ref — `Refs #N` / `Part of #N`,
    or `Closes #N` when you delivered its full scope (but read the scope-split rule
    below before you reach for `Closes`). **Never link a parent issue with
@@ -111,6 +118,12 @@ against the wrong base will not be merged into the epic.
    for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
    until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
    pointing at an issue).
+   **The PR title MUST be a Conventional Commits header** — `type(scope?): subject`,
+   `type` one of `feat`, `fix`, `perf`, `build`, `chore`, `ci`, `docs`, `refactor`,
+   `revert`, `style`, `test`, subject starting lowercase (the grammar lives in
+   `app/prTitle.ts` of nano-workforce). The title becomes the squash commit subject
+   that drives releases. Put any slice/sequence number INSIDE the subject, never as a
+   type-less prefix: `feat: port models to defineFlow (S5)`, not `S5 · port models …`.
    **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
    `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
    round), do **not** escalate and do not retry the push: complete with `status: "opened"` and
@@ -223,9 +236,22 @@ you on the right side of it:
 So: deliver the whole thing → `Closes #N`. Split it → `Refs #N`, file the
 remainder, and link it with `Deferred-to: #<new-issue>`.
 
+**Follow-up provenance (issue #1259).** Every follow-up issue you file (a deferred remainder, a residual
+finding, an out-of-scope bug you found) MUST carry this hidden marker as the LAST line of its body, so
+the app harvests it when your PR merges even if you forget to link it:
 
-> **Do not request the Copilot review yourself.** When you open a *ready* PR the
-> app enrolls it into the review-convergence loop and requests the initial
+```
+<!-- nwf:followup parent=<variables.issue> branch=feat/<task.id> run=<task.id> -->
+```
+
+Once your PR exists you may name it instead of the branch (`pr=owner/repo#<n>`). Still link each one in
+the PR body with `Deferred-to:` / `Tracked-in:` / `Follow-up:` — the marker is the safety net, not a
+substitute. On merge the app lists every harvested follow-up and, per the run's `followUps` policy,
+opens one review task (default) or dispatches them itself.
+
+
+> **Do not request the Copilot review yourself.** When you report your draft PR as
+> `opened`, the app enrolls it into the review-convergence loop and requests the initial
 > Copilot review for you. In particular, **never escalate because Copilot is
 > absent from `suggestedReviewers` / `suggestedActors`** — those lists resolve
 > Users, so the Copilot bot is expected to be missing from them even where it
@@ -238,7 +264,8 @@ choice you can't make alone, a blocking external dependency), **do not** silentl
 give up. Instead:
 
 1. **Preserve your work first.** Commit what you have (`git commit -s`), push
-   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`) if one does
+   `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`, with the
+   same `<!-- nwf:first-push-draft -->` marker line in its body as in step 6) if one does
    not exist yet (if the PR cannot be created because the branch is not pushed yet, skip it — your
    commit is pushed by the supervisor after the round). This is what lets a resumed agent (possibly on a different
    machine) pick up exactly where you left off — your context lives in git, not in
@@ -247,6 +274,25 @@ give up. Instead:
    `question`. Do **not** block waiting for the answer — the process parks and
    waits for a human; you will be re-dispatched (with `variables.answer` set) once
    they respond, and you continue on the same branch.
+
+## Your subject exists only on an unmerged PR — report `waiting`, don't ask "wait or stack?"
+
+If the code this issue builds on exists only on another **open, unmerged** pull request
+(the follow-up's parent), do **not** escalate "wait or stack?". Complete immediately with
+`status: "waiting"` and `blockedOnPr: "owner/repo#N"` (the parent PR), plus a one-line `summary`.
+The app records the edge, parks this run (visible in `nwf status`), and re-dispatches you
+automatically from the latest base branch once the parent **merges**; if the parent is closed
+unmerged, it escalates to a human once. Do not commit speculative work for a parked run.
+
+**Exception — epic (plan-fanout) slices.** When this prompt runs as a slice of a plan-fanout epic,
+the process does not park: reporting `waiting` there routes to a **human escalation** instead (no
+edge is recorded and nothing resumes automatically on merge). Report `waiting` the same way; a human
+then decides how the slice proceeds. When the parent PR belongs to a **sibling slice of the same wave**
+(its branch is `feat/<sibling task id>`), no human is asked: the plan is re-levelled so your slice
+depends on the sibling and re-runs in a later wave, after the sibling has merged.
+
+**Stacking is an explicit operator override, not the default.** Build on the parent's branch only
+when `variables.answer` or the operator custom instructions tell you to stack.
 
 ## Output contract
 
@@ -263,10 +309,11 @@ Write a JSON object of **result variables** to the file named by the
 
 Rules:
 
-- `status` — one of EXACTLY these four tokens (any other value — e.g.
+- `status` — one of EXACTLY these five tokens (any other value — e.g.
   `completed`, `done`, `success` — is **off-vocabulary**: the app cannot route on
   it and will treat your slice as **not delivered**, so never invent one):
-  - `opened` — a PR was created (ready for review). Set `pr`. If you could not create it only
+  - `opened` — a PR was created (as a draft with the first-push marker; the app marks it
+    ready for review). Set `pr`. If you could not create it only
     because the branch is not on the remote yet (see step 6), omit `pr`: the app opens it from
     your pushed branch after the supervisor's push.
   - `escalated` — you need a human decision; set `question`, and set `pr` to the
@@ -274,14 +321,17 @@ Rules:
   - `blocked` — you could not proceed and are **giving up** (no human can help);
     explain in `summary`. Prefer `escalated` whenever a human answer would unblock
     you.
+  - `waiting` — your subject code exists only on an unmerged parent PR; set `blockedOnPr`
+    (see above). Never use it for anything else.
   - `skipped` — nothing to do. If you skip because the scope is **already delivered**, put the
     merged PR's URL in `summary` (e.g. `already delivered by https://github.com/o/r/pull/123`): the
     app verifies it (merged, and closes/references this issue) and closes the issue with that
     evidence instead of escalating. An unverifiable claim is escalated to an operator.
 - `pr` — the PR as `owner/repo#<number>` (or its URL). For `opened` it is the
-  ready PR the app enrolls into the review-convergence loop automatically; for
+  PR the app enrolls into the review-convergence loop automatically; for
   `escalated` it is the draft PR preserving your work. Omit / null it for
   `blocked` / `skipped`.
+- `blockedOnPr` — required when `status` is `waiting`: the unmerged parent PR as `owner/repo#N`.
 - `question` — required when `status` is `escalated`: the specific decision you
   need from a human.
 - `summary` — a short human-readable result.

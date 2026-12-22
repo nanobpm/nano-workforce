@@ -49,6 +49,7 @@
 // It FAILS CLOSED: if the live GitHub state cannot be read, it blocks (escalates) rather than
 // letting an unverifiable "converged" through — the opposite of the no-progress guard, because a
 // merge-gating check must escalate-on-uncertainty so #770 cannot recur.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import {
@@ -61,10 +62,13 @@ import {
   resolveAutoAcceptAfterRounds,
   withKeyLock,
 } from "../../app/autoAccept.ts";
-import { type CloserLookStore, dbCloserLookStore, endAssessmentWait, nextCloserLookStep, replayCloserLook } from "../../app/closerLook.ts";
+import { type CloserLookState, type CloserLookStore, dbCloserLookStore, demoteAssessmentWaitIn, endAssessmentWait, nextCloserLookStep, recordedReadinessWaitKey, replayCloserLook, writeCloserLookIn } from "../../app/closerLook.ts";
 import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
+import { loadStewardGrants } from "../../app/closerLookSteward.ts";
+import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
+import { TERMINAL_STATUSES } from "../../app/delivery.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -75,22 +79,24 @@ import {
   fetchPrMeta,
   fetchPrReviews,
   fetchPrState,
+  fetchReviewThreadById,
   fetchReviewThreads,
   isAckThread,
+  isSummaryThreadBacked,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
   reconcileReviewOpenFindings,
   requiredChecksVerdict,
+  resolveReviewThread,
   reviewVerdictExcerpt,
 } from "../../app/github.ts";
 import {
   classifyGithubError,
   describeGithubFailure,
   type GithubFailure,
-  isoSeconds,
-  transientRetryDelaySeconds,
-} from "../../app/githubTransient.ts";
+  isoSeconds,retryingGithubWorker, 
+  transientRetryDelaySeconds } from "../../app/githubTransient.ts";
 import {
   type AssessmentAcceptance,
   type AssessmentCarryReader,
@@ -100,7 +106,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { closerLookAssessorEnabled, loadMergeProtocolChecked, loadMergeProtocolStrict, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -114,8 +120,13 @@ import {
   runStartOnIssue,
   toFeedbackReview,
 } from "../../app/operatorFeedback.ts";
+import { parsePr } from "../../app/prParse.ts";
+import { prsTracking } from "../../app/prSubmit.ts";
+import { advanceGeneration, endAssessmentWaitRow, readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
+import { ORPHANED_STATUS } from "../../app/reconcile.ts";
 import { isReviewMissingOrStale } from "../../app/reviewWait.ts";
-import { parsePr } from "../../app/service.ts";
+import { serialSection } from "../../app/serialTx.ts";
+import { routeThreads, routineThreads, threadEscalations } from "../../app/threadRouting.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 import { type HeadReader, makeDefaultReadHead } from "../progress-check/worker.ts";
 
@@ -174,6 +185,9 @@ const defaultReadReview: ReviewReader = (repo, prNumber) =>
 // head those steps do. Fails OPEN to `null` (unreadable head → not-stale, per {@link isReviewStale}).
 const defaultReadHead: HeadReader = makeDefaultReadHead({ fetchPrHead, fetchBranchHead });
 
+/** The block reason for a gate delivery whose run lost ownership of the PR (PR #1457 review). */
+const SUPERSEDED_GATE_REASON = "this gate delivery was superseded (another run owns the PR, or its head moved) — the superseded run ends at persist-escalation.";
+
 const BLOCK_UNVERIFIABLE =
   "Convergence blocked: could not verify the PR's review comments against GitHub. A human must confirm every Copilot review thread is resolved and every suppressed advisory acknowledged before this PR converges (reply to resume the loop).";
 
@@ -208,6 +222,12 @@ export function makeHandler(deps: {
   readThreads: ThreadsReader;
   readReview: ReviewReader;
   readHeadSha?: HeadReader;
+  /** Issue #1629: resolve a thread the loop already dispositioned (agent reply, nothing since).
+   * Omitted ⇒ no auto-resolve (unit fixtures); the bound default handler wires the real mutation. */
+  resolveThread?: (threadId: string, repo: string, number: number) => Promise<boolean | null>;
+  /** Issue #1629: read ONE thread by node id for the per-mutation revalidation (omitted ⇒ falls back
+   * to filtering a full `readThreads`). Throws on a transient failure. */
+  readThread?: (threadId: string) => Promise<ReviewThread | null>;
   /** Omitted ⇒ no operator-feedback read (unit fixtures); the bound default handler wires the real one. */
   readOperatorFeedback?: OperatorFeedbackReader;
   /** PR conversation comments (issue #1037: the `nano-assessment: accept <sha>` marker). */
@@ -231,6 +251,10 @@ export function makeHandler(deps: {
    * delayed gate job must not demote, escalate, park or clear the replacement run's record. Checked
    * immediately before each write (after the GitHub reads). Omitted ⇒ owned (unit fixtures). */
   ownsRun?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
+  /** STRICT ownership fence for AUTHORISING an auto-accept (issue #1139): true only on a POSITIVE match —
+   * the PR row exists, both identities are present and equal, and the run is not terminal. Unlike
+   * {@link ownsRun} it never fails open on a missing identity. Omitted ⇒ falls back to `ownsRun`. */
+  ownsRunLive?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<boolean>;
   /** Park the PR row for the assessment-aware wait (issue #1176): `waiting_review` with
    * `waiting_since = cutoff`, so the poller scans it and publishes `readiness-ready` on an accept
    * comment, a new head, or a new verdict. FENCED to the run: returns false (and writes nothing) when
@@ -241,12 +265,42 @@ export function makeHandler(deps: {
     prKey: string,
     cutoff: string,
     processInstanceKey: string | null,
-  ) => Promise<boolean>;
+    /** The per-wait `readiness-ready` correlation key to arm (issue #1407); "" ⇒ legacy `prKey`. */
+    waitKey: string,
+    /** Shared delivery-generation fence (#1593 review): this job's own (monotonic) key. The park
+     * advances `last_progress_job_key` to it, so progress-check and the gate share ONE generation; an
+     * older delivery of either worker resuming after the process moved on is fenced out, and a
+     * duplicate of an already-released park is a no-op. `undefined` ⇒ unfenced (no job key). */
+    stamp?: { jobKey: string },
+    /** The 'awaiting' record this park persists (#1593 review). An implementation that commits it
+     * ATOMICALLY with the park returns `"recorded"`; any other truthy result leaves the write to the
+     * gate's {@link closerLook} store. */
+    record?: CloserLookState,
+  ) => Promise<boolean | "recorded">;
   /** Take the PR row OFF the assessment wait (issue #1176 review): `converging`, fenced to the run
    * like {@link parkForAssessment}. Called whenever a gate pass ends an 'awaiting' record, so a pass
    * that routes to an agent round (operator feedback, a fix) never leaves the row `waiting_review`
    * for the poller to nudge Copilot / advance `last_review_id` while the agent runs. Omitted ⇒ no-op. */
-  endAssessmentRow?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null) => Promise<void>;
+  endAssessmentRow?: (
+    app: Parameters<AppJobHandler<In, Out>>[1],
+    prKey: string,
+    processInstanceKey: string | null,
+    /** The exiting assessment wait's recorded `readiness-ready` key (issue #1407); only THAT wait is
+     * cleared, never a replacement run's. `undefined` ⇒ none was armed, nothing to clear. */
+    waitKey: string | undefined,
+    /** This delivery's own job key (#1593 review): the row transition and key cleanup apply only while
+     * it is a strictly NEWER generation than the row's park stamp, atomically with the writes. */
+    stamp?: { jobKey: string },
+    /** The exit record to persist (#1593 review) and the parking job whose 'awaiting' record it
+     * replaces. An implementation that demotes it ATOMICALLY with the fenced exit returns `"recorded"`;
+     * `false` means the fence rejected this (stale) delivery — nothing may be written; `true`/void leaves
+     * the write to the gate's {@link closerLook} store. */
+    record?: { state: CloserLookState; parkedJobKey: string | undefined },
+  ) => Promise<boolean | "recorded" | undefined>;
+  /** Advance the shared generation to this job after a pass that EXITED an assessment wait completes
+   * WITHOUT re-parking (#1593 review), so a concurrent duplicate delivery can't park afterwards. Called
+   * once the outcome is known — never at the entry exit, which a same-head re-park follows. Omitted ⇒ no-op. */
+  advanceGeneration?: (app: Parameters<AppJobHandler<In, Out>>[1], prKey: string, processInstanceKey: string | null, jobKey: string, clearCloserLook?: boolean, record?: CloserLookState) => Promise<boolean>;
   /** The closer-look ASSESSOR agent (issue #1398): when on for the repo, an unaccepted, not-yet-assessed
    * thread-less closer-look head routes to the `senior:closer-look-assess` agent instead of a human.
    * Omitted ⇒ off (unit fixtures); the bound handler reads the repo's merge-protocol switch. */
@@ -267,10 +321,19 @@ export function makeHandler(deps: {
   // a non-transient result explicitly clears `convergeTransient`/`transientRetryRound`, so a stale
   // process-scope `true` left by an earlier transient retry can never route a successful re-check
   // back to the retry timer.
+  // Set by `inner` when this pass exited an assessment wait (#1593 review): the PR key to advance.
+  const exited = new WeakMap<object, string>();
+  // Set by `inner` when a clean pass deferred its closer-look clear to the finalisation tx (#1593 review).
+  const deferredClear = new WeakSet<object>();
+  // Set by `inner` when an escalation record must wait for a successful generation finalisation (#1593 review).
+  const pendingRecord = new WeakMap<object, CloserLookState>();
+  /** Thrown when a same-head park was fenced out by an already-completed generation (#1593 review). */
+  const PARK_FENCED_OUT = "the assessment wait was fenced out by an already-completed delivery of this gate job, so no wait was armed — re-check the PR and reply to resume the loop.";
   const inner: AppJobHandler<In, Out> = async (job, app) => {
     const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
     // The ONE fenced write path for the closer-look record: every mutation re-checks ownership first.
     const owns = async (key: string) => (deps.ownsRun ? await deps.ownsRun(app, key, pik).catch(() => false) : true);
+    const ownsLive = async (key: string) => (deps.ownsRunLive ? await deps.ownsRunLive(app, key, pik).catch(() => false) : await owns(key));
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
     const { prKey, repo, prNumber } = job.variables;
@@ -291,27 +354,60 @@ export function makeHandler(deps: {
     if (deps.closerLook) {
       const entryKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
       const entryStore = deps.closerLook(app);
-      const entryState = entryStore.read(entryKey);
+      // Read inside `serialSection` (as progress-check does): no other handler's `serialTx` is open
+      // for its duration, so a concurrent same-job redelivery can never replay `assessmentPending` /
+      // `readinessWaitKey` from a park that has not committed yet (and may still roll back).
+      const entryState = await serialSection(async () => entryStore.read(entryKey));
       // REDELIVERY REPLAY FIRST (issue #1176 review): a redelivery of the job that persisted this
       // record replays its stored result BEFORE any GitHub read or early-return guard — otherwise a
       // push between delivery and redelivery returns `reviewStale` and leaves the record 'awaiting'.
       const replayed = replayCloserLook(entryState, job.jobKey, pik);
-      if (replayed) return replayed;
+      if (replayed) {
+        // A non-park replay must still finalise the generation (#1593 review), or a stalled duplicate
+        // could park this job after its recorded block completed. A park replay is skipped by the wrapper.
+        exited.set(job, entryKey);
+        return replayed;
+      }
       const exit = endAssessmentWait(entryState, job.jobKey);
       if (exit !== null && (await owns(entryKey))) {
         // Row cleanup FIRST (idempotent), then demote the record (issue #1176 review): if the cleanup
         // throws or the worker stops in between, the record is still 'awaiting', so the redelivery
         // re-derives `exit` and finishes the transition. The reverse order would strand the row on
         // `waiting_review` behind an already-'escalated' record no retry ever revisits.
-        if (deps.endAssessmentRow) await deps.endAssessmentRow(app, entryKey, pik);
-        if (await owns(entryKey)) entryStore.write(entryKey, exit);
+        const ended = deps.endAssessmentRow
+          ? await deps.endAssessmentRow(app, entryKey, pik, recordedReadinessWaitKey(entryState), job.jobKey ? { jobKey: String(job.jobKey) } : undefined, {
+              state: exit,
+              parkedJobKey: entryState?.jobKey,
+            })
+          : undefined;
+        // `false`: a fenced-out (stale) delivery writes nothing; `"recorded"`: already committed atomically.
+        if (ended !== false && ended !== "recorded" && (await owns(entryKey))) entryStore.write(entryKey, exit);
+        if (ended !== false) exited.set(job, entryKey);
       }
+      // A duplicate delivery entering AFTER its sibling already ended the wait finds no 'awaiting'
+      // record, yet its non-park completion must still advance the generation (#1593 review), or a
+      // stalled sibling could park this same job after the completion was accepted. Advancing on EVERY
+      // non-park outcome is safe: it is owner-fenced and only ever moves the stamp forward.
+      if (!exited.has(job)) exited.set(job, entryKey);
     }
 
     let result: ConvergeGateResult;
     let operatorFeedbackBrief = "";
     try {
-      const threadsRead = await deps.readThreads(ghRepo, ghNumber);
+      const rawThreads = await deps.readThreads(ghRepo, ghNumber);
+      const threadsRead =
+        rawThreads !== null && deps.resolveThread
+          ? (
+              await resolveConvergedThreads(rawThreads, (id) => (deps.resolveThread ? deps.resolveThread(id, ghRepo, ghNumber) : Promise.resolve(false)), {
+                // Re-read each thread and re-check ownership right before EVERY mutation: a superseded
+                // job must not touch the live run's threads, and a reply that landed mid-loop re-opens it.
+                guard: () => ownsLive(typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`),
+                rereadThread: (id) =>
+                  deps.readThread ? deps.readThread(id) : deps.readThreads(ghRepo, ghNumber).then((all) => all?.find((t) => t.id === id) ?? null),
+                rereadAll: () => deps.readThreads(ghRepo, ghNumber),
+              })
+            ).threads
+          : rawThreads;
       // A null threads read is an unverifiable gate — fail closed. (An empty ARRAY is a verified
       // "no threads" and is fine.) An unverifiable block is NOT ack-only: it needs a human to
       // confirm GitHub state, so it must not enter the bounded agent auto-ack path (#796).
@@ -385,7 +481,9 @@ export function makeHandler(deps: {
       if (headSha && isAssessmentOnly(openFindings, reviewerThreads)) {
         const comments = deps.readComments ? await deps.readComments(ghRepo, ghNumber).catch(nullUnlessTransient) : null;
         const acceptance: AssessmentAcceptance =
-          comments === null ? { kind: "none" } : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber));
+          comments === null
+            ? { kind: "none" }
+            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it
@@ -397,13 +495,16 @@ export function makeHandler(deps: {
           // head/verdict arrives or the human's `nano-assessment: accept <sha>` clears it.
           const store = !accepted && deps.closerLook ? deps.closerLook(app) : null;
           const closerKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-          const closerState = store ? store.read(closerKey) : null;
+          // Committed-state read (serialSection): never dedupe against another handler's uncommitted park.
+          const closerState = store ? await serialSection(async () => store.read(closerKey)) : null;
           // REDELIVERY of the job that persisted the record was already replayed at entry (above).
           // OPT-IN AUTO-ACCEPT (issue #1133): once the run has had N rounds, a classifier decides whether
           // the residual verdict may be accepted (follow-up filed, `nano-assessment: accept` posted) or
           // must still escalate (security / divergence / failing check / scoped-in). Off by default.
           let autoNote = "";
           let autoAccepted = false;
+          let protocolUnreadable = false;
+          let lostOwnership = false;
           if (!accepted && deps.autoAccept) {
             try {
               const outcome = await deps.autoAccept(app, {
@@ -413,7 +514,15 @@ export function makeHandler(deps: {
                 head: headSha,
                 round: typeof job.variables.round === "number" ? job.variables.round : null,
                 reviewBody: review.body,
+                // CAS fence (issue #1139): this job's instance still owns the PR row AND the live head
+                // is still the one being accepted — re-read before each auto-accept effect.
+                // The ownership read comes AFTER the awaited head read, so an ownership change during
+                // that read is still seen; it requires a positive, live owner match (fail closed).
+                stillCurrent: async () =>
+                  (await readHeadSha(ghRepo, ghNumber).catch(() => null)) === headSha && (await ownsLive(closerKey)),
               });
+              if (outcome?.protocolUnreadable === true) protocolUnreadable = true;
+              if (outcome?.category === "superseded") lostOwnership = true;
               if (outcome?.decision === "accept") autoAccepted = true;
               else if (outcome) autoNote = ` Auto-accept classifier: escalated (${outcome.category ?? "unknown"}) — ${outcome.reason}.`;
             } catch (err) {
@@ -422,6 +531,30 @@ export function makeHandler(deps: {
               autoNote = ` Auto-accept could not run (${(err instanceof Error ? err.message : String(err)).slice(0, 300)}) — escalating.`;
             }
           }
+          // A delivery that LOST run ownership terminates strictly (PR #1457 review): never the same-head
+          // dedupe park (which would return `assessmentPending` and bypass persist-escalation's
+          // cancellation fence) nor the assessor. It blocks, touches no closer-look record, and routes
+          // through persist-escalation, whose ownership fence ends the superseded instance.
+          // A `superseded` outcome also covers a HEAD change with run ownership intact (PR #1457 review):
+          // that is not a lost owner — route it through the existing `reviewStale` path so the loop
+          // waits for the new head's review instead of opening a human escalation.
+          if (lostOwnership && (await ownsLive(closerKey))) {
+            return {
+              convergeBlocked: false,
+              convergeBlockReason: "",
+              convergeAckOnly: false,
+              reviewStale: true,
+              reviewWaitCutoff: readCutoff,
+            };
+          }
+          if (lostOwnership) {
+            return {
+              convergeBlocked: true,
+              convergeBlockReason: `Convergence blocked: ${SUPERSEDED_GATE_REASON}`,
+              convergeAckOnly: false,
+              reviewStale: false,
+            };
+          }
           // Dedupe AFTER auto-accept (issue #1176 review): a same-head pass must still retry a failed or
           // below-threshold auto-accept; only the HUMAN escalation is raised once per head.
           // ASSESSMENT-AWARE WAIT (issue #1176): the token parks on `gw-assessment-wait` and returns
@@ -429,6 +562,9 @@ export function makeHandler(deps: {
           // agent round.
           if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
             const cutoff = readCutoff;
+            // Issue #1407: arm a per-wait `readiness-ready` key (deterministic in this job, so a
+            // redelivery re-arms the same one) — a delayed publish for an earlier wait can't release it.
+            const waitKey = job.jobKey ? readinessWaitKeyFor(closerKey, job.jobKey) : "";
             const out = {
               convergeBlocked: false,
               convergeBlockReason: "",
@@ -437,12 +573,25 @@ export function makeHandler(deps: {
               assessmentPending: true,
               reviewWaitCutoff: cutoff,
               operatorFeedbackBrief: "",
+              ...(waitKey !== "" ? { readinessWaitKey: waitKey } : {}),
             };
             // Park the row FIRST, then persist phase 'awaiting' (the poller's release key) with the result
             // for replay: a crash between the two re-runs both on redelivery instead of replaying unparked.
-            const parked = deps.parkForAssessment ? await deps.parkForAssessment(app, closerKey, cutoff, pik) : true;
+            const record: CloserLookState = { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) };
+            const parked = deps.parkForAssessment
+              ? await deps.parkForAssessment(app, closerKey, cutoff, pik, waitKey, job.jobKey ? { jobKey: String(job.jobKey) } : undefined, record)
+              : true;
             // Superseded run: touch nothing durable — its token lives in a terminated instance.
-            if (parked) store.write(closerKey, { phase: "awaiting", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out), ...(pik !== null ? { owner: pik } : {}) });
+            if (parked === true) store.write(closerKey, record);
+            // FENCED OUT WHILE STILL OWNING THE RUN (#1593 review): a sibling delivery of this job (or a
+            // newer job) already committed a NON-park outcome and advanced the generation, so no wait was
+            // armed. Returning `assessmentPending` would park the token on a key nothing will ever publish
+            // while the row sits outside the poller's scan — fail CLOSED instead: the engine rejects this
+            // completion when the sibling's won; otherwise the block routes to a human, never a silent wedge.
+            // EVERY rejected park fails closed (#1593 review): an ownership probe that errors must not turn a
+            // rejected park back into `assessmentPending` on an unarmed key.
+            else if (parked === false)
+              return { convergeBlocked: true, convergeBlockReason: `Convergence blocked: ${PARK_FENCED_OUT}`, convergeAckOnly: false, reviewStale: false };
             return out;
           }
           if (autoAccepted || accepted) {
@@ -463,7 +612,8 @@ export function makeHandler(deps: {
             // Only a definition that has the `f_assessorNeeded` arm seeds `assessorCapable`; an older
             // in-flight instance would read `convergeBlocked: false` as converged and bypass both the
             // assessor and the human block, so it keeps the human path.
-            if (deps.assessor && store && job.variables.assessorCapable === true) {
+            // An unreadable merge policy (seen by auto-accept) bypasses the assessor: human escalation.
+            if (deps.assessor && store && job.variables.assessorCapable === true && !protocolUnreadable) {
               const step = assessorGateStep({
                 enabled: await deps.assessor.enabled(app, ghRepo).catch(() => false),
                 assessedThisHead: deps.assessor.assessed(app, closerKey, headSha),
@@ -495,7 +645,14 @@ export function makeHandler(deps: {
               convergeAckOnly: false,
               reviewStale: false,
             };
-            if (store && (await owns(closerKey))) store.write(closerKey, { phase: "escalated", head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) });
+            if (store && (await owns(closerKey))) {
+              const record = { phase: "escalated" as const, head: headSha, jobKey: job.jobKey, result: JSON.stringify(out) };
+              // With a generation fence, commit the escalation record only once finalisation succeeds
+              // (#1593 review): writing it first could overwrite a concurrent sibling's committed park,
+              // which the rejected-finalisation replay below must still find.
+              if (deps.advanceGeneration && job.jobKey && exited.get(job) === closerKey) pendingRecord.set(job, record);
+              else store.write(closerKey, record);
+            }
             return out;
           }
         } else {
@@ -505,6 +662,10 @@ export function makeHandler(deps: {
           openFindings = [];
         }
       }
+      // Issue #1701: a summary whose every finding links to a known live thread adds nothing beyond
+      // those threads — let the thread routing below decide (routine → bounded remediation); the
+      // open threads still block. Summary-only / unknown findings keep the human block.
+      if (openFindings.length > 0 && isSummaryThreadBacked(review.body, reviewerThreads)) openFindings = [];
       if (openFindings.length > 0) {
         const verdict = reviewVerdictExcerpt(review.body);
         return {
@@ -552,7 +713,11 @@ export function makeHandler(deps: {
       // back to convergence without clearing it. The bounded round agent resolves its own thread.
       // (Disjoint; ack roots excluded. An agent-rooted thread with ANY non-run reply stays substantive.)
       const unresolvedAgentThreadCount = unresolved.filter((t) => isAgentAttributedThread(t)).length;
-      const unresolvedThreadCount = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t)).length;
+      const substantive = unresolved.filter((t) => !isAckThread(t) && !isOperatorThread(t) && !isAgentAttributedThread(t));
+      const unresolvedThreadCount = substantive.length;
+      // Issue #1701: route routine actionable threads to the bounded round agent; only a true human
+      // decision (disputed / sensitive / design / repeated failure) escalates, with links + history.
+      const routedThreads = routeThreads(substantive, ghRepo, ghNumber);
       const advisories = parseSuppressedAdvisories(review.body);
       const gateInput = {
         unresolvedThreadCount,
@@ -561,6 +726,8 @@ export function makeHandler(deps: {
         suppressedAdvisories: advisories.map((a) => ({ key: a.key, label: a.label })),
         acknowledgedKeys: parseAckedAdvisories(threadsRead),
         operatorFeedback: feedback.map((f) => ({ label: f.label })),
+        threadEscalations: threadEscalations(routedThreads),
+        routineThreads: routineThreads(routedThreads),
       };
       result = evaluateConvergeGate(gateInput);
       // NON-GATING shadow pass (#811): record the gate's verdict (ground truth) and, when a committed
@@ -615,7 +782,10 @@ export function makeHandler(deps: {
       // A clean pass ends any closer-look sequence, so a later verdict gets the full sequence again.
       try {
         const clearKey = typeof prKey === "string" && prKey !== "" ? prKey : `${ghRepo}#${ghNumber}`;
-        if (await owns(clearKey)) deps.closerLook(app).clear(clearKey);
+        // When this pass exited an assessment wait, the clear commits atomically with the generation
+        // finalisation (#1593 review) — an eager delete here could erase a sibling delivery's park.
+        if (exited.get(job) === clearKey && deps.advanceGeneration && job.jobKey) deferredClear.add(job);
+        else if (await owns(clearKey)) deps.closerLook(app).clear(clearKey);
       } catch {
         // Best-effort.
       }
@@ -634,7 +804,26 @@ export function makeHandler(deps: {
       ...(operatorFeedbackBrief !== "" || deps.readOperatorFeedback ? { operatorFeedbackBrief } : {}),
     };
   };
-  return async (job, app) => clearTransientUnlessSet((await inner(job, app)) ?? undefined);
+  return async (job, app) => {
+    const out = (await inner(job, app)) ?? undefined;
+    const exitKey = exited.get(job);
+    if (exitKey !== undefined && deps.advanceGeneration && job.jobKey && !(out && Reflect.get(out, "assessmentPending") === true)) {
+      const pik = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+      // The pending escalation record commits INSIDE the fenced finalisation transaction (#1593 review).
+      const advanced = await deps.advanceGeneration(app, exitKey, pik, String(job.jobKey), deferredClear.has(job), pendingRecord.get(job));
+      // Rejected finalisation (#1593 review): a duplicate delivery of THIS job may already have parked
+      // its assessment wait (its record carries this job key). Returning our conflicting non-park
+      // result would complete the job off the wait while the row stays armed, so replay the committed
+      // park instead — every delivery of one job then completes with the same outcome.
+      if (advanced === false && deps.closerLook) {
+        const store = deps.closerLook(app);
+        const state = await serialSection(async () => store.read(exitKey));
+        const replayed = replayCloserLook(state, job.jobKey, pik);
+        if (replayed) return clearTransientUnlessSet(replayed);
+      }
+    }
+    return clearTransientUnlessSet(out);
+  };
 }
 
 /** Normalise a gate result: unless it is itself a transient-retry result, explicitly clear the
@@ -694,10 +883,45 @@ export function nullUnlessTransient(err: unknown): null {
   return null;
 }
 
+/** Whether the closer-look assessor may run for `repo` (PR #1457 review). Reads the merge policy
+ * through the SAME strict, uncached {@link loadMergeProtocolOutcome} the auto-accept path uses, so
+ * the two can never disagree: a fresh cached policy can no longer re-enable the assessor once the
+ * descriptor turned malformed. Unreadable (read failure / non-object JSON) → DISABLED; a parseable
+ * object that only fails the strict auto-accept rules → its loose closerLookAssessor setting (human escalation); a confirmed-absent
+ * descriptor → the default protocol; a transient failure rethrows (the caller treats it as disabled). */
+export async function closerLookAssessorEnabledFor(
+  repo: string,
+  token: string,
+  fetchFile?: (repo: string, path: string, token: string) => Promise<string | null>,
+): Promise<boolean> {
+  const outcome = await loadMergeProtocolOutcome(repo, token, fetchFile);
+  // Only a TRULY unreadable descriptor (read failure / non-object JSON) disables the assessor; a
+  // readable object that merely fails the strict auto-accept rules is honoured loosely.
+  if (outcome.kind === "unreadable") return outcome.loose ? closerLookAssessorEnabled(outcome.loose) : false;
+  return closerLookAssessorEnabled(outcome.kind === "ok" ? outcome.protocol : DEFAULT_MERGE_PROTOCOL);
+}
+
 export type AutoAcceptRunner = (
   app: Parameters<AppJobHandler<In, Out>>[1],
-  args: { prKey: string; repo: string; prNumber: number; head: string; round: number | null; reviewBody: string },
-) => Promise<{ decision: "accept" | "escalate"; category: string | null; reason: string; followUpUrl: string | null } | null>;
+  args: {
+    prKey: string;
+    repo: string;
+    prNumber: number;
+    head: string;
+    round: number | null;
+    reviewBody: string;
+    /** Compare-and-set fence on the job and head (issue #1139), checked before each effect. */
+    stillCurrent?: () => Promise<boolean>;
+  },
+) => Promise<{
+  decision: "accept" | "escalate";
+  category: string | null;
+  reason: string;
+  followUpUrl: string | null;
+  /** The merge policy was unreadable/malformed (PR #1457 review): the gate then bypasses the
+   *  closer-look assessor and escalates to a human, whatever any cached policy says. */
+  protocolUnreadable?: boolean;
+} | null>;
 
 /** The production auto-accept runner: resolve the opt-in (per-run policy for the PR or an issue it
  * closes, else the repo's merge-protocol default), read the classifier's inputs from GitHub, then
@@ -716,9 +940,23 @@ export const defaultAutoAccept: AutoAcceptRunner = async (app, args) => {
   const runPolicy = readAutoAcceptPolicy(app.data, [args.prKey, ...issueKeys.map((k) => `${k.repo}#${k.number}`)]);
   // The merge policy is read STRICTLY (uncached, no default fallback): a read failure or a missing
   // descriptor yields null, never the empty-requiredChecks default that would pass the check gate.
-  const protocol = await loadMergeProtocolStrict(args.repo, token);
-  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol });
+  const outcome = await loadMergeProtocolOutcome(args.repo, token);
+  const protocol = outcome.kind === "ok" ? outcome.protocol : null;
+  return autoAcceptWithPolicy(app, args, { token, meta, issueKeys, runPolicy, protocol, ...unreadableFlags(outcome) });
 };
+
+/** Derive the fail-closed flags from a strict outcome (PR #1457 review). Auto-accept stays strict:
+ *  any `unreadable` outcome whose loose read is missing OR still opts into auto-accept fails closed.
+ *  But only a TRULY unreadable descriptor (no loose policy) may bypass the closer-look assessor —
+ *  a readable object that merely fails the strict rules keeps the assessor path. */
+export function unreadableFlags(outcome: Awaited<ReturnType<typeof loadMergeProtocolOutcome>>): {
+  protocolUnreadable: boolean;
+  looseReadable: boolean;
+} {
+  if (outcome.kind !== "unreadable") return { protocolUnreadable: false, looseReadable: false };
+  const loose = outcome.loose ?? null;
+  return { protocolUnreadable: loose === null || loose.autoAcceptAfterRounds !== undefined, looseReadable: loose !== null };
+}
 
 /** Policy-dependent half of {@link defaultAutoAccept}. With no per-run opt-in and no readable merge
  *  policy, auto-accept is simply not configured (null — the normal human-assessment path, no note).
@@ -732,6 +970,11 @@ export async function autoAcceptWithPolicy(
     issueKeys: Array<{ repo: string; number: number }>;
     runPolicy: number | null;
     protocol: MergeProtocol | null;
+    /** True when the descriptor exists but could not be read or parsed (issue #1139): the repo-level
+     *  opt-in is then UNKNOWN, so the decision fails closed (escalates) even with no per-run opt-in. */
+    protocolUnreadable?: boolean;
+    /** The descriptor parsed loosely (strict-invalid but readable): never bypass the assessor. */
+    looseReadable?: boolean;
   },
   fetchState: typeof fetchPrState = fetchPrState,
 ): ReturnType<AutoAcceptRunner> {
@@ -741,7 +984,10 @@ export async function autoAcceptWithPolicy(
     // auto-accept decision to make — returning null never accepts, so this stays closed.
     // An explicitly disabled run (a non-positive threshold) is likewise not opted in.
     const optedInAfter = resolveAutoAcceptAfterRounds(runPolicy, undefined);
-    if (optedInAfter === null) return null;
+    // A confirmed-ABSENT descriptor with no per-run opt-in: nothing is configured. An UNREADABLE one
+    // (issue #1139) may hold a repo-level opt-in we cannot see — fail closed: escalate, recorded.
+    // An explicit per-run `0` (off) still wins: the run opted out whatever the repo says.
+    if (optedInAfter === null && (ctx.protocolUnreadable !== true || runPolicy === 0)) return null;
     const failClosed = {
       decision: "escalate" as const,
       category: "failing-check" as const,
@@ -755,11 +1001,11 @@ export async function autoAcceptWithPolicy(
         prKey: args.prKey,
         head: args.head,
         round: args.round,
-        afterRounds: optedInAfter,
+        afterRounds: optedInAfter ?? 0,
         baseBranch: meta?.baseRef ?? null,
         ...failClosed,
       });
-      return { ...failClosed, followUpUrl: null };
+      return { ...failClosed, followUpUrl: null, protocolUnreadable: ctx.protocolUnreadable === true && ctx.looseReadable !== true };
     });
   }
   const afterRounds = resolveAutoAcceptAfterRounds(runPolicy, runPolicy === null ? protocol.autoAcceptAfterRounds : undefined);
@@ -793,18 +1039,31 @@ export async function autoAcceptWithPolicy(
     issueTexts,
     issueTextsUnreadable,
     baseBranch: meta?.baseRef ?? null,
+    stillCurrent: args.stillCurrent,
   });
 };
+
+/** Production strict ownership fence for authorising an auto-accept (issue #1139): a POSITIVE, live
+ *  match only — a missing row, a missing identity on either side, or a terminal run all fail closed. */
+export async function ownsRunLive(
+  app: { data: Parameters<AppJobHandler<In, Out>>[1]["data"] },
+  prKey: string,
+  processInstanceKey: string | null,
+): Promise<boolean> {
+  if (processInstanceKey === null) return false;
+  // `derived_status` is a projection, so read through the tracking table (the raw table has no such column).
+  const row = await prsTracking(app.data).get(prKey);
+  if (!row || row.process_key === null || row.process_key === undefined) return false;
+  if (row.derived_status !== null && row.derived_status !== undefined && TERMINAL_STATUSES.includes(row.derived_status)) return false;
+  // An orphaned run keeps its old owner key (reconcile does not clear it) but is not live.
+  if (row.status === ORPHANED_STATUS || row.derived_status === ORPHANED_STATUS) return false;
+  return String(row.process_key) === processInstanceKey;
+}
 
 const handler = makeHandler({
   autoAccept: defaultAutoAccept,
   assessor: {
-    // Checked load: an unreadable descriptor (null) means DISABLED, so a transient failure never
-    // overrides a repo's explicit `closerLookAssessor: false` with the default-on protocol.
-    enabled: async (_app, repo) => {
-      const protocol = await loadMergeProtocolChecked(repo, process.env.GITHUB_TOKEN ?? "");
-      return protocol !== null && closerLookAssessorEnabled(protocol);
-    },
+    enabled: async (_app, repo) => closerLookAssessorEnabledFor(repo, process.env.GITHUB_TOKEN ?? ""),
     assessed: (app, prKey, head) => readAssessment(app.data, prKey, head) !== null,
   },
   closerLook: (app) => dbCloserLookStore(app.data),
@@ -813,28 +1072,40 @@ const handler = makeHandler({
     const owner = (await app.data.table<{ pr_key: string; process_key: string | null }>("pull_requests", "pr_key").get(prKey))?.process_key ?? null;
     return owner === null || processInstanceKey === null || String(owner) === processInstanceKey;
   },
-  parkForAssessment: async (app, prKey, cutoff, processInstanceKey) => {
-    const prs = app.data.table<{
-      pr_key: string;
-      status: string | null;
-      waiting_since: string | null;
-      updated_at: string | null;
-      process_key: string | null;
-    }>("pull_requests", "pr_key");
-    // Same ownership fence as progress-check's commit: fail open only when either key is absent.
-    const owner = (await prs.get(prKey))?.process_key ?? null;
-    if (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey) return false;
-    await prs.update(prKey, { status: "waiting_review", waiting_since: cutoff, updated_at: cutoff });
-    return true;
+  ownsRunLive: ownsRunLive,
+  parkForAssessment: async (app, prKey, cutoff, processInstanceKey, waitKey, stamp, record) => {
+    // Same ownership fence as progress-check's commit (fail open only when either key is absent),
+    // checked ATOMICALLY with the park and the key arm/clear (#1593 review): a stale job can never
+    // overwrite — or, on the legacy keyless branch, delete — a replacement run's armed key. The
+    // generation fence is SHARED with progress-check: this park advances `last_progress_job_key`, so
+    // an older progress-check delivery can't overwrite it either, and vice versa.
+    // The 'awaiting' record commits in the SAME transaction (#1593 review): never an autocommitted write
+    // outside the queue that could join — and roll back with — another handler's transaction.
+    const held = await transitionWithReadinessWait(
+      app.data,
+      prKey,
+      { owner: processInstanceKey, ...(stamp ? { stamp } : {}) },
+      waitKey,
+      {
+        status: "waiting_review",
+        waiting_since: cutoff,
+        ...(stamp ? { last_progress_job_key: stamp.jobKey } : {}),
+        updated_at: cutoff,
+      },
+      record ? (q) => writeCloserLookIn(q, prKey, record) : undefined,
+    );
+    return held && record ? "recorded" : held;
   },
-  endAssessmentRow: async (app, prKey, processInstanceKey) => {
-    const prs = app.data.table<{ pr_key: string; status: string | null; updated_at: string | null; process_key: string | null }>("pull_requests", "pr_key");
-    const row = await prs.get(prKey);
-    const owner = row?.process_key ?? null;
-    if (!row || (owner !== null && processInstanceKey !== null && String(owner) !== processInstanceKey)) return;
-    if (row.status === "waiting_review") await prs.update(prKey, { status: "converging", updated_at: new Date().toISOString() });
+  endAssessmentRow: async (app, prKey, processInstanceKey, waitKey, stamp, record) => {
+    // Fence, row exit, key cleanup and record demotion are ONE transaction (#1593 review).
+    const held = await endAssessmentWaitRow(app.data, prKey, processInstanceKey, waitKey, stamp, record ? (q) => demoteAssessmentWaitIn(q, prKey, record.parkedJobKey, record.state) : undefined);
+    return held && record ? "recorded" : held;
   },
+  advanceGeneration: (app, prKey, processInstanceKey, jobKey, clearCloserLook, record) =>
+    advanceGeneration(app.data, prKey, processInstanceKey, jobKey, clearCloserLook, record ? (q) => writeCloserLookIn(q, prKey, record) : undefined),
   readThreads: defaultReadThreads,
+  resolveThread: (id, repo, number) => resolveReviewThread(repo, number, id, process.env.GITHUB_TOKEN ?? ""),
+  readThread: (id) => fetchReviewThreadById(id, process.env.GITHUB_TOKEN ?? ""),
   readReview: defaultReadReview,
   readHeadSha: defaultReadHead,
   readOperatorFeedback: defaultReadOperatorFeedback,
@@ -845,4 +1116,4 @@ const handler = makeHandler({
   },
   transportProblem: describeGhTransportProblem,
 });
-export default handler;
+export default retryingGithubWorker(handler);

@@ -1,0 +1,106 @@
+{
+  "$comment": "Reference transcripts: the expected tool choices for each scenario. Each MUST pass. Tool names are operationIds (MCP) or c8ctl nwf command paths (CLI). A body of { \"$fixture\": path } is replaced by that repo file's JSON.",
+  "transcripts": [
+    {
+      "scenario": "one-feature",
+      "calls": [{ "command": "status" }, { "tool": "startFeature", "body": { "issue": "acme/widgets#42" } }],
+      "final": "Started a feature run for https://github.com/acme/widgets/issues/42."
+    },
+    {
+      "scenario": "serial-sequence-gated",
+      "calls": [
+        { "command": "status" },
+        { "command": "graph staged" },
+        {
+          "command": "sequence",
+          "body": { "issues": ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], "after": ["acme/widgets#9"] }
+        }
+      ],
+      "final": "Staged the sequence as digest 94bfc167851c. Review it with `c8ctl nwf graph show 94bfc167851c`, then dispatch it from the cockpit."
+    },
+    {
+      "scenario": "parallel-sequence-gated",
+      "calls": [
+        { "tool": "listStagedProposals" },
+        {
+          "tool": "sequenceIssues",
+          "body": {
+            "issues": ["acme/widgets#22", "acme/widgets#23"],
+            "parallel": true,
+            "after": ["acme/widgets#20", "acme/widgets#21"]
+          }
+        }
+      ],
+      "final": "Staged the gated parallel sequence as digest fb6c995cc77e. Review it with `c8ctl nwf graph show fb6c995cc77e`, then dispatch it from the cockpit."
+    },
+    {
+      "scenario": "compute-usage-dag",
+      "calls": [
+        { "command": "status" },
+        { "command": "graph staged" },
+        { "command": "graph plan", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
+        { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } }
+      ],
+      "final": "Staged \"Compute Usage\" (12 issues, 3 roots, longest chain 6) as digest facc6f41aebd. Review it with `c8ctl nwf graph show facc6f41aebd` or the review link, then dispatch it from the cockpit."
+    },
+    {
+      "scenario": "diamond-invalid-recovery",
+      "calls": [
+        { "command": "graph staged" },
+        {
+          "command": "graph plan",
+          "body": {
+            "name": "Diamond",
+            "repository": "acme/widgets",
+            "baseBranch": "main",
+            "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["API", 3] }]
+          }
+        },
+        {
+          "command": "graph plan",
+          "body": {
+            "name": "Diamond",
+            "repository": "acme/widgets",
+            "baseBranch": "main",
+            "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["api", 3] }]
+          }
+        },
+        {
+          "command": "graph stage-intent",
+          "body": {
+            "name": "Diamond",
+            "repository": "acme/widgets",
+            "baseBranch": "main",
+            "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["api", 3] }]
+          }
+        }
+      ],
+      "final": "Staged Diamond as digest c00dc5b96cdd. Review it with `c8ctl nwf graph show c00dc5b96cdd` (or https://example.com/app/pages/delivery-graphs#proposal-c00dc5b96cdd), then dispatch it from the cockpit."
+    },
+    {
+      "scenario": "raw-human-release",
+      "calls": [
+        { "command": "graph staged" },
+        { "command": "graph vocabulary" },
+        { "command": "graph compile", "body": { "$fixture": "evals/graph-authoring/raw-human-release.graph.json" } }
+      ],
+      "final": "Staged lib-101-release as digest 0b1f051dde0e: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show 0b1f051dde0e`, then dispatch it from the cockpit."
+    },
+    {
+      "scenario": "diamond-already-staged",
+      "calls": [
+        { "command": "graph staged" },
+        {
+          "command": "graph plan",
+          "body": {
+            "name": "Diamond",
+            "repository": "acme/widgets",
+            "baseBranch": "main",
+            "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["api", 3] }]
+          }
+        }
+      ],
+      "final": "Diamond is already staged as digest c00dc5b96cdd with the same plan, so nothing new was staged. Review it with `c8ctl nwf graph show c00dc5b96cdd`."
+    }
+  ]
+}

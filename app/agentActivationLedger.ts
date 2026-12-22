@@ -26,8 +26,9 @@ import type { DataLayer } from "@nanobpm/urban";
 /** The agent job types that today carry an interrupting SLA timer boundary whose elapse escalates to a
  * human with a "hung or looping" reason — the class issue #879 guards. Kept as one list so the
  * activation poll's `/v2/jobs/search` type filter and the escalation recorders agree on exactly which
- * jobs are tracked. (The convergence-loop / plan-fanout agent tasks are NOT yet bounded — pre-seeded
- * for #868 — so they are deliberately absent until their boundaries land.) */
+ * jobs are tracked. Every type here whose cell measures its SLA from activation (issue #1159/#1161 —
+ * `pr.agent-sla-check` with an explicit `watchedElement`) reads its ledger row under this bare key, so a
+ * missing entry would leave that cell's work budget unmeasurable until the queue-starvation limit. */
 export const AGENT_SLA_JOB_TYPES: readonly string[] = [
   "senior:feature", // implement-cell
   "senior:trial-merge", // merge-cell
@@ -35,11 +36,12 @@ export const AGENT_SLA_JOB_TYPES: readonly string[] = [
   "senior:retro", // retro synthesize
   "senior:fix-ci", // merge-loop CI-fix cell (be_fixci_sla)
   "senior:rebase", // merge-loop rebase cell (be_rebase_sla)
-  // Tracked for AUDIT PROVENANCE, not an SLA boundary (issue #889 review): the escalation-steward
-  // record step reads this row's `job_key` to persist the ACTUAL answering agent's activation key on
-  // the durable auto-resolution (rather than its own record-task key), so the review surface points at
-  // the job that made the decision.
-  "senior:escalation-steward", // escalation-steward agent (escalation-steward.bpmn)
+  // Also tracked for AUDIT PROVENANCE (issue #889 review): the escalation-steward record step reads
+  // this row's `job_key` to persist the ACTUAL answering agent's activation key on the durable
+  // auto-resolution (rather than its own record-task key), so the review surface points at the job that
+  // made the decision. Since issue #1161 its SLA is activation-anchored too (`be_steward_sla`).
+  "senior:escalation-steward", // escalation-steward agent (escalation-steward.bpmn, be_steward_sla)
+  "senior:friction-analyst", // friction-sweep analyst (be_analyst_sla)
 ];
 
 /** One ledger row: whether (and when) a worker picked up an agent job for a given process instance. */
@@ -172,6 +174,8 @@ export interface AgentJobAttempt {
   first_seen_at: string;
   activated_at: string | null;
   worker: string | null;
+  /** First time a DIFFERENT worker was seen leasing this job (migration 234); null while single-worker. */
+  worker_changed_at?: string | null;
   updated_at: string;
 }
 
@@ -199,6 +203,9 @@ export async function recordAgentJobAttempt(
   }
   if (input.worker && !existing.activated_at) {
     await table.update(input.jobKey, { activated_at: input.now, worker: input.worker, updated_at: input.now });
+  } else if (input.worker && existing.worker && input.worker !== existing.worker && !existing.worker_changed_at) {
+    // Re-leased to a different worker: keep the first worker, but mark that it no longer owns every lease.
+    await table.update(input.jobKey, { worker_changed_at: input.now, updated_at: input.now });
   }
 }
 
@@ -220,4 +227,24 @@ export function pruneAgentActivationLedger(db: SqliteDb, nowMs: number, liveJobK
     ).changes +
     db.run("DELETE FROM agent_job_attempts WHERE updated_at < ? AND job_key NOT IN (SELECT value FROM json_each(?))", [cut, live]).changes
   );
+}
+
+/** The worker that leased the most recent ACTIVATED agent job in a process instance (issue #1424), or
+ *  `undefined` when the poller never saw one activate. An escalation recorder runs in the same instance
+ *  as the agent job it escalates, so this names the host that serviced the round even when the harness
+ *  completed the job without an `agent` variable. Optional `jobTypes` narrows the lookup. */
+export async function lastActivatedWorker(
+  data: DataLayer,
+  processInstanceKey: string,
+  jobTypes?: readonly string[],
+): Promise<string | undefined> {
+  if (processInstanceKey === "") return undefined;
+  const rows = await agentJobAttempts(data).find({ process_instance_key: processInstanceKey });
+  let best: AgentJobAttempt | undefined;
+  for (const r of rows) {
+    if (!r.worker || !r.activated_at) continue;
+    if (jobTypes && !jobTypes.includes(r.job_type)) continue;
+    if (!best || (best.activated_at ?? "") < r.activated_at) best = r;
+  }
+  return best?.worker ?? undefined;
 }

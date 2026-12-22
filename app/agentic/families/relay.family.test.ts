@@ -28,7 +28,14 @@ import { composeStreamId } from "@nanobpm/agentic/emit";
 import { noopLog } from "../../../test/log.ts";
 import { CorrelationRegistry, jobStream } from "../correlation.ts";
 import { AgenticCorrelationStore } from "../correlation-store.ts";
-import type { ElementInstanceResolver, JobPlacement } from "../element-instance.ts";
+import {
+  type ElementInstanceResolver,
+  firstProcessInstanceOf,
+  type JobPlacement,
+  makeElementInstanceResolver,
+  UnscopedJobLookupError,
+} from "../element-instance.ts";
+import { createLogger } from "@nanobpm/urban/runtime";
 import { createPresenceStore, PresenceRegistry } from "./presence.family.ts";
 import {
   type CorrelationLink,
@@ -40,6 +47,7 @@ import {
   RELAY_FAMILY_NAME,
   RelayTranscriptService,
   sweepIntervalMs,
+  UNSCOPED_RECONCILE_GRACE_MS,
 } from "./relay.family.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1574,4 +1582,127 @@ test("drift guard: migration 024 mirrors the canonical transcript DDL byte-for-b
   );
   assert(ddl.includes("agentic_transcript_stream"));
   assert(ddl.includes("agentic_transcript_chunk"));
+});
+
+test("#1208: env-declared and caller-provided secrets are redacted from the persisted transcript", () => {
+  const registry = new ConnectionRegistry();
+  const db = memoryDb();
+  const hub = capturingHub();
+  const envSecret = "opaque-env-value-q7Zr1xK";
+  const callerSecret = "opaque-caller-value-p3Wm9vL";
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db,
+    log: noopLog(),
+    env: { NANO_AGENTIC_SECRET: envSecret },
+    transcript: { secrets: [callerSecret] },
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce("job-s", 1, `env=${envSecret}`), p.conn);
+  hub.handler?.(produce("job-s", 1, `caller=${callerSecret}`), p.conn);
+  assertEquals(service.completeStream("job-s"), 2);
+  const stored = JSON.stringify(service.reattach("job-s", 0)?.entries ?? []);
+  assert(stored.includes("env="), "the transcript was persisted");
+  assert(!stored.includes(envSecret), "env secret must be redacted");
+  assert(!stored.includes(callerSecret), "caller-provided secret must be redacted");
+  service.teardown();
+});
+
+/** A capturing `Logger` (issue #1874): records each `(level, msg)` the sink receives. */
+function capturingLog(): { log: ReturnType<typeof noopLog>; records: Array<{ level: string; msg: string }> } {
+  const records: Array<{ level: string; msg: string }> = [];
+  return { log: createLogger((level: string, msg: string) => records.push({ level, msg })), records };
+}
+
+test("#1874 a produce frame carrying processInstanceKey scopes the reconcile from the first pass", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  const scopes: Array<string | undefined> = [];
+  const resolveElementInstance: ElementInstanceResolver = (_jobKey, scope) => {
+    scopes.push(scope.processInstanceKey);
+    return Promise.resolve(undefined);
+  };
+  const { service, hub } = mkCorrelatedService(registry, memoryDb(), correlation, byConnection, { resolveElementInstance });
+  const p = connect("prod", registry);
+  const frame = produce(composeStreamId("worker-A", "k1"), 1, "line");
+  hub.handler?.({ ...frame, payload: { ...frame.payload, processInstanceKey: "pi-9" } }, p.conn);
+  await tick();
+  await service.reconcileEngineCorrelations();
+  assertEquals(scopes, ["pi-9", "pi-9"], "link-time and reconcile lookups are scoped by the registration-carried key");
+  service.teardown();
+});
+
+test("#1874 leak case: a job that never reached the ledger and missed its terminal event is released via the keyed lookup", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let parked = true;
+  const reader = {
+    searchElementInstanceWaitStates: (filter?: { processInstanceKey?: string }) =>
+      Promise.resolve(
+        parked && filter?.processInstanceKey === "pi-1"
+          ? [{ elementInstanceKey: "ei-1", processInstanceKey: "pi-1", elementId: "task", waitStateType: "JOB" as const, jobType: "senior:pr-review", jobKey: "k1" }]
+          : [],
+      ),
+  };
+  const resolveElementInstance = makeElementInstanceResolver(reader, {
+    processInstanceOf: firstProcessInstanceOf(
+      async () => undefined, // the attempt ledger never saw this short job
+      async (jobKey) => (jobKey === "k1" ? "pi-1" : undefined), // the keyed engine job lookup
+    ),
+  });
+  const { log, records } = capturingLog();
+  const hub = capturingHub();
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: memoryDb(),
+    log,
+    correlation: () => correlation,
+    instanceForConnection: (id) => byConnection.get(id),
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "line"), p.conn);
+  await tick();
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.count(), 1, "a still-parked job stays live");
+  parked = false; // completed — and its terminal lifecycle event was missed
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.count(), 0, "the safety-net pass releases the stream");
+  assertEquals(records.filter((r) => r.level === "warn").length, 0, "no warn for an ordinary fresh job");
+  service.teardown();
+});
+
+test("#1874 an unscoped reconcile rejection is debug inside the grace window and warn after it", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+  const { log, records } = capturingLog();
+  const hub = capturingHub();
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: memoryDb(),
+    log,
+    correlation: () => correlation,
+    instanceForConnection: (id) => byConnection.get(id),
+    resolveElementInstance: () => Promise.reject(new UnscopedJobLookupError("job k1: no process instance known")),
+    now: () => new Date(nowMs).toISOString(),
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "line"), p.conn);
+  await tick();
+  const reconcileLogs = () => records.filter((r) => r.msg.startsWith("agentic relay engine-reconcile read failed"));
+  nowMs += UNSCOPED_RECONCILE_GRACE_MS - 1_000;
+  await service.reconcileEngineCorrelations();
+  assertEquals(reconcileLogs().map((r) => r.level), ["debug"], "young stream: expected ledger lag → debug");
+  nowMs += 2_000;
+  await service.reconcileEngineCorrelations();
+  assertEquals(reconcileLogs().map((r) => r.level), ["debug", "warn"], "past the grace window: a stuck stream → warn");
+  assertEquals(correlation.count(), 1, "a rejection never releases the stream");
+  service.teardown();
 });

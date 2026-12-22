@@ -26,6 +26,7 @@
 // in app/service.ts). Only the DERIVE-ONLY terminals (`abandoned`/`failed`/`reviewed`) must route
 // through the derived accessor. Writers (`data.table(<table>).update({ status: … })`) are unaffected —
 // they still write the base column.
+import { SERVICE_PASS_MODULES } from "../test/serviceModules.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -51,10 +52,10 @@ function stripComments(src: string): string {
  *  classification. */
 function classifiedExprs(code: string, setName: string): string[] {
   const exprs: string[] = [];
-  for (const m of code.matchAll(new RegExp(`${setName}\\.includes\\(([^)]*)\\)`, "g"))) {
+  for (const m of code.matchAll(new RegExp(`\\b${setName}\\.includes\\(([^)]*)\\)`, "g"))) {
     exprs.push(m[1]);
   }
-  for (const m of code.matchAll(new RegExp(`${setName}\\.some\\(\\(\\s*(\\w+)\\s*\\)\\s*=>\\s*([^)]*)\\)`, "g"))) {
+  for (const m of code.matchAll(new RegExp(`\\b${setName}\\.some\\(\\(\\s*(\\w+)\\s*\\)\\s*=>\\s*([^)]*)\\)`, "g"))) {
     const param = m[1]; // the arrow parameter, e.g. `s`
     const body = m[2]; // `s === <expr>` or the mirrored `<expr> === s`
     const sides = body.split("===").map((x) => x.trim());
@@ -73,16 +74,16 @@ function classifiedExprs(code: string, setName: string): string[] {
  * ONE registry drives the whole guard so adding a fourth derive-only admission reader is a one-line
  * change, never a copy-pasted test. */
 const DERIVE_ONLY_READERS = [
-  { table: "pull_requests", file: "service.ts", set: "TERMINAL_STATUSES" },
-  { table: "plans", file: "plan.ts", set: "PLAN_TERMINAL_STATUSES" },
-  { table: "feature_runs", file: "feature.ts", set: "FEATURE_TERMINAL_STATUSES" },
+  { table: "pull_requests", file: SERVICE_PASS_MODULES, set: "TERMINAL_STATUSES" },
+  { table: "plans", file: ["plan.ts"], set: "PLAN_TERMINAL_STATUSES" },
+  { table: "feature_runs", file: ["feature.ts"], set: "FEATURE_TERMINAL_STATUSES" },
 ] as const;
 
 for (const { table, file, set } of DERIVE_ONLY_READERS) {
   test(`class guard: every ${set} classification (${table} admission/idempotency) reads derived_status, not base status`, () => {
-    const code = stripComments(SRC(file));
+    const code = file.map((f) => stripComments(SRC(f))).join("\n");
     const exprs = classifiedExprs(code, set);
-    assert(exprs.length > 0, `expected ${set} classifications in ${file}`);
+    assert(exprs.length > 0, `expected ${set} classifications in ${file.join(", ")}`);
     for (const expr of exprs) {
       assert(
         /\.derived_status\b/.test(expr),
@@ -98,8 +99,8 @@ for (const { table, file, set } of DERIVE_ONLY_READERS) {
   });
 }
 
-test("class guard: no base `.status === ABANDONED_STATUS` / `.status === \"abandoned\"` read classification in service.ts", () => {
-  const code = stripComments(SRC("service.ts"));
+test("class guard: no base `.status === ABANDONED_STATUS` / `.status === \"abandoned\"` read classification in the service pass modules", () => {
+  const code = SERVICE_PASS_MODULES.map((f) => stripComments(SRC(f))).join("\n");
   // A READ classification against the derive-only `abandoned` terminal must use `.derived_status`. A
   // base `.status === ABANDONED_STATUS`/`"abandoned"` would miss a derive-only-terminated PR. (Writers
   // use the object-literal form `{ status: ABANDONED_STATUS }`, which this pattern never matches.)

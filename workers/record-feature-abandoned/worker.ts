@@ -11,12 +11,30 @@
 // idempotent (the second write matches zero rows).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { foldCompletedFeatureRun } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { WAITING_LOCK_STATUS } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.record-feature-abandoned"];
 
 /** The `delivery_label` an abandoned-readiness run carries. */
 export const READINESS_ABANDONED_LABEL = "upstream never ready (abandoned)";
+
+/** The `delivery_label` a run carries when a human abandons it after its repo-lock wait timed out
+ *  (feature.bpmn `lock-drain-escalation`, issue #1318). */
+export const LOCK_ABANDONED_LABEL = "repo lock never drained (abandoned)";
+
+/** The `delivery_label` a run carries when a human cancels it because its issue is claimed by another
+ *  login (feature.bpmn `issue-claim-escalation`, issue #1349). */
+export const CLAIM_CANCELLED_LABEL = "issue claimed elsewhere (cancelled)";
+
+/** The label for an abandon edge's `abandonReason` (`"lock"` from the lock-drain edge, `"claim"` from the
+ *  issue-claim cancel edge; absent on the readiness edge). */
+export function abandonedLabelFor(reason: string | null | undefined): string {
+  if (reason === "lock") return LOCK_ABANDONED_LABEL;
+  if (reason === "claim") return CLAIM_CANCELLED_LABEL;
+  return READINESS_ABANDONED_LABEL;
+}
 
 const handler: AppJobHandler<In> = async (job, app) => {
   const featureKey = job.variables.featureKey;
@@ -26,9 +44,16 @@ const handler: AppJobHandler<In> = async (job, app) => {
   if (job.processInstanceKey == null) {
     throw new Error("record-feature-abandoned: job has no processInstanceKey — cannot guard the incarnation");
   }
-  const changed = await foldCompletedFeatureRun(app.data, featureKey, String(job.processInstanceKey), "abandoned", READINESS_ABANDONED_LABEL);
+  const processKey = String(job.processInstanceKey);
+  const label = abandonedLabelFor(job.variables.abandonReason);
+  // A run abandoned at the lock-drain escalation is parked as `waiting_lock` (lock.acquire flips it),
+  // not `running`; fold that incarnation too, still guarded on the exact status + process key.
+  let changed = await foldCompletedFeatureRun(app.data, featureKey, processKey, "abandoned", label);
+  if (!changed && job.variables.abandonReason === "lock") {
+    changed = await foldCompletedFeatureRun(app.data, featureKey, processKey, "abandoned", label, WAITING_LOCK_STATUS);
+  }
   app.log.info("record-feature-abandoned", { featureKey, changed });
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

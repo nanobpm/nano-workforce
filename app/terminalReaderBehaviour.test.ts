@@ -17,7 +17,11 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { findActivePlansByBase, startPlan } from "./plan.ts";
-import { activePrs, mergeLaneDecisionForPr, pollIncidentsImpl, pollWaveGatesImpl, submitPr } from "./service.ts";
+import { pollIncidentsImpl } from "./activationPasses.ts";
+import { pollWaveGatesImpl } from "./gatePasses.ts";
+import { mergeLaneDecisionForPr } from "./mergeStage.ts";
+import { activePrs } from "./prProjection.ts";
+import { submitPr } from "./prSubmit.ts";
 
 function memTable(rows: any[], key: string) {
   return {
@@ -69,6 +73,7 @@ function memData(stores: Stores) {
           }
           return { changed };
         }
+        if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // pre-create lock admission (PR #1778 review)
         throw new Error(`unexpected exec sql: ${sql}`);
       },
       // submitPr's registerDependencies runs its DELETE+INSERTs through `tx` since the round-3
@@ -93,6 +98,8 @@ function memData(stores: Stores) {
               stores.pr_dependencies?.rows.push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            // submitPr fences lock reconciliation across a reopen (PR #1331); these fakes hold no lock rows.
+            if (/^UPDATE "repo_locks" SET "rev"/.test(sql)) return { changed: 0 };
             throw new Error(`unexpected tx exec sql: ${sql}`);
           },
         }),
@@ -250,6 +257,40 @@ test("mergeLaneDecisionForPr treats a derive-only-abandoned lane member as compl
   const decision = await mergeLaneDecisionForPr(memData(stores), "o/r#2");
   // With `a` counted complete, `b` is free to land — NOT held behind the dead member.
   assertEquals(decision?.isHeld, false);
+});
+
+// Issue #1246: overlap cycle checks run against the PROSPECTIVE lane order. A member mid-
+// (re)enrollment still derives `abandoned` until its atomic reopen, but the order it rejoins must
+// already be the one the cycle-check edges are derived from — otherwise (lane A then B, explicit
+// C -> B) re-enrolling A can add A -> C, and the reopen restores B -> A: a three-way deadlock.
+test("mergeLaneDecisionForPr: a rejoining member is in the prospective landing order", async () => {
+  const PLAN_KEY = "o/r#100";
+  const stores: Stores = {
+    plan_tasks: {
+      rows: [
+        { id: 1, plan_key: PLAN_KEY, task_id: "a", pr_key: "o/r#1" },
+        { id: 2, plan_key: PLAN_KEY, task_id: "b", pr_key: "o/r#2" },
+      ],
+      key: "id",
+    },
+    plan_merge_exclusions: {
+      rows: [{ id: 1, plan_key: PLAN_KEY, task_a: "a", task_b: "b", files: JSON.stringify(["shared.ts"]), source: "file-overlap" }],
+      key: "id",
+    },
+    plan_task_deps: { rows: [], key: "plan_key" },
+    pull_requests: {
+      rows: [
+        { pr_key: "o/r#1", repo: "o/r", number: 1, status: "converging", derived_status: "abandoned" },
+        { pr_key: "o/r#2", repo: "o/r", number: 2, status: "converging", derived_status: "converging" },
+      ],
+      key: "pr_key",
+    },
+  };
+  const current = await mergeLaneDecisionForPr(memData(stores), "o/r#2");
+  assertEquals(current?.laneOrderPrKeys, ["o/r#2"]);
+  const prospective = await mergeLaneDecisionForPr(memData(stores), "o/r#2", (k) => k === "o/r#1");
+  assertEquals(prospective?.laneOrderPrKeys, ["o/r#1", "o/r#2"]);
+  assertEquals(prospective?.isHeld, true);
 });
 
 // #503: `classifyWaveTarget` classifies a wave member on the derived terminal edge, so a

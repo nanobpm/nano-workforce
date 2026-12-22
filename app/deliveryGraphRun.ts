@@ -29,6 +29,7 @@ import { isUniqueConstraintFence } from "./dbFence.ts";
 import { redactFreeText } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
+import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 import { RUN_TERMINAL_STATUS } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
 
@@ -66,6 +67,12 @@ export interface DeliveryGraphRun {
   incident_type: string | null;
   incident_message: string | null;
   incident_since: string | null;
+  /** Issue #1494: non-NULL while the engine reports the instance COMPLETED/TERMINATED yet still lists
+   *  ACTIVE element instances — the detail of that state/element mismatch (`<STATE>: <element ids>`).
+   *  The ONE flag every effective-status reader folds over `derived_status` (see
+   *  {@link effectiveDeliveryRunStatus} and the read model's twin): a mismatched run reads `running`
+   *  even though the tracking VIEW's terminal edge says `abandoned`. NULL otherwise. */
+  engine_mismatch: string | null;
 }
 
 /** The run lifecycle. `awaiting-approval` is RESERVED but no longer produced (issue #460 moved dispatch
@@ -108,6 +115,9 @@ export const DELIVERY_PHASE = {
   FAILED: "Failed",
   /** Terminated in the engine — neutral, never a failure (issue #994; cancel reads `cancelled`). */
   TERMINATED: "Terminated",
+  /** The engine reports the instance ended but still lists ACTIVE element instances (issue #1494):
+   *  the run is held `running` and this phase flags the mismatch instead of showing it done. */
+  ENGINE_STATE_MISMATCH: "Engine state mismatch",
 } as const;
 
 /** The `delivery_graph_runs` aggregate accessor — the durable run store keyed by `run_key`. */
@@ -125,6 +135,16 @@ export type TrackedDeliveryGraphRun = DeliveryGraphRun & { derived_status: strin
  *  `failed`. Mirrors `prsTracking` / `featureRunsTracking`. Writes stay on `deliveryGraphRuns`. */
 export const deliveryGraphRunsTracking = (data: DataLayer) =>
   derivedTrackingTable<TrackedDeliveryGraphRun>(data, "delivery_graph_runs", "run_key");
+
+/** The effective run status every TS reader classifies on (issue #1494): the tracking VIEW's
+ *  terminal-folded `derived_status`, EXCEPT a run flagged with an engine state/element mismatch, which
+ *  stays `running` (its gates are still live) while its base row is `running`. The TS twin of the read model's `effectiveStatus` expr
+ *  (app/deliveryGraphReadModel.ts) — keep them on this one rule. */
+export function effectiveDeliveryRunStatus(run: { status: string; derived_status: string; engine_mismatch?: string | null }): string {
+  // Gated on the base row still being `running`: a stale flag on a row some other writer moved to a
+  // terminal status never resurrects it.
+  return run.status === "running" && run.engine_mismatch ? "running" : run.derived_status;
+}
 
 /** One row of the `delivery_graph_run_identity` SIDE table (migration 113) — the run's LOSSLESS
  * content-identity fingerprint, kept OFF the heavily-projected `delivery_graph_runs` base row so no
@@ -229,7 +249,7 @@ export async function claimRunForLaunch(
   const snapshotArgs = observed ? [observed.status, observed.process_key, observed.updated_at] : [];
   const res = await serialTx(data.open(), async (t) => {
     const flip = await t.exec(
-      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))${snapshotGuard}`,
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "process_key" = ?, "process_definition_id" = ?, "phase" = ?, "phase_node_id" = ?, "engine_mismatch" = NULL, "updated_at" = ? WHERE "run_key" = ? AND ("status" <> 'running' OR ("process_key" IS NULL AND "updated_at" < ?))${snapshotGuard}`,
       [
         claim.status,
         claim.process_key,
@@ -553,16 +573,31 @@ export interface DeliveryPhaseProjection {
   status: DeliveryGraphRunStatus;
   phase: string;
   phase_node_id: string | null;
+  /** The state/element mismatch detail (issue #1494), or NULL — persisted to `engine_mismatch`. */
+  engine_mismatch: string | null;
 }
 
 export function deriveDeliveryPhase(
   state: ProcessInstanceState | null | undefined,
   openUserTasks: readonly { elementId?: string }[],
   humanLabels: Record<string, string>,
+  activeElementIds: readonly string[] = [],
 ): DeliveryPhaseProjection {
-  if (state === "COMPLETED") return { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null };
+  // Issue #1494: a run follows the engine's LIVE element state. An instance reported COMPLETED/TERMINATED
+  // that still has ACTIVE element instances (e.g. readiness-gate probe loops still polling) is never shown
+  // done — hold it `running` and flag the state/element mismatch in the phase.
+  if ((state === "COMPLETED" || state === "TERMINATED") && activeElementIds.length > 0) {
+    const ids = [...new Set(activeElementIds)].sort();
+    return {
+      status: "running",
+      phase: `${DELIVERY_PHASE.ENGINE_STATE_MISMATCH}: instance ${state} but ${activeElementIds.length} element(s) still active (${ids.join(", ")})`,
+      phase_node_id: null,
+      engine_mismatch: `${state}: ${ids.join(", ")}`,
+    };
+  }
+  if (state === "COMPLETED") return { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null, engine_mismatch: null };
   if (state === "TERMINATED") {
-    return { status: RUN_TERMINAL_STATUS.outOfBandTerminate, phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null };
+    return { status: RUN_TERMINAL_STATUS.outOfBandTerminate, phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null, engine_mismatch: null };
   }
   const parkedOn = openUserTasks
     .map((t) => t.elementId)
@@ -576,9 +611,9 @@ export function deriveDeliveryPhase(
     // node's label instead of showing the raw element id. A missing label falls back to the raw id.
     const stored = humanLabels[parkedOn] ?? humanLabels[stripDeliveryEscalationTwinSuffix(parkedOn)];
     const label = firstLine(stored) || parkedOn;
-    return { status: "running", phase: `Parked on human node: ${label}`, phase_node_id: parkedOn };
+    return { status: "running", phase: `Parked on human node: ${label}`, phase_node_id: parkedOn, engine_mismatch: null };
   }
-  return { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null };
+  return { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null, engine_mismatch: null };
 }
 
 /** Build the durable row for a run at a given lifecycle point — the SINGLE row-shape builder both the
@@ -623,7 +658,21 @@ export function buildDeliveryGraphRunRow(input: {
     incident_type: null,
     incident_message: null,
     incident_since: null,
+    engine_mismatch: null,
   };
+}
+
+/** The element ids still ACTIVE in a delivery-graph instance, read only when the instance reports a
+ * terminal state (issue #1494) — the cross-check {@link deriveDeliveryPhase} uses so a run is never
+ * projected done/abandoned while gates are still polling. A live instance skips the read (empty). */
+export async function activeElementIdsOf(
+  engine: Pick<EngineClient, "searchElementInstances">,
+  processKey: string,
+  state: ProcessInstanceState | null | undefined,
+): Promise<string[]> {
+  if (state !== "COMPLETED" && state !== "TERMINATED") return [];
+  const active = await engine.searchElementInstances({ processInstanceKey: processKey, state: "ACTIVE" });
+  return active.filter((e) => String(e.processInstanceKey) === processKey && e.state === "ACTIVE").map((e) => e.elementId);
 }
 
 /** Settle a `running` row whose LAUNCHED engine instance has already ended — the dispatch-side
@@ -642,7 +691,7 @@ export function buildDeliveryGraphRunRow(input: {
  * ended: closing a live run would let the next dispatch double-launch it. */
 export async function settleEndedRunningRun(
   data: DataLayer,
-  engine: Pick<EngineClient, "searchProcessInstances">,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstances" | "publishMessage">,
   run: Pick<DeliveryGraphRun, "run_key" | "status" | "process_key">,
 ): Promise<DeliveryGraphRunStatus | null> {
   if (run.status !== "running" || !run.process_key) return null;
@@ -650,12 +699,73 @@ export async function settleEndedRunningRun(
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
   const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
   if (state !== "COMPLETED" && state !== "TERMINATED") return null;
+  // Issue #1494: never settle a run whose instance still has active elements — and PERSIST the mismatch
+  // projection (PR #1500 review) so a row with a cached terminal `derived_status` reads `running` to
+  // lock readers and the cockpit at once, not only after the poller catches up. CAS on the observed
+  // (`running`, process key) snapshot so a re-claimed row is never clobbered.
+  const active = await activeElementIdsOf(engine, processKey, state);
+  if (active.length > 0) {
+    const mismatch = deriveDeliveryPhase(state, [], {}, active);
+    const persisted = await data
+      .open()
+      .exec(
+        `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = ? AND "process_key" = ?`,
+        [mismatch.status, mismatch.phase, mismatch.engine_mismatch, now(), run.run_key, "running", processKey],
+      );
+    // The CAS lost (PR #1500 review): a concurrent writer (e.g. the poller) moved the row off the
+    // observed snapshot — possibly to `done`/`abandoned` — AFTER dispatch's terminal-row check ran.
+    // Returning `null` would let dispatch re-read that terminal row and launch a replacement next to the
+    // still-active elements, so fail closed: throw, keeping dispatch on its conservative running
+    // short-circuit (its catch never re-reads the row).
+    if (persisted.changed !== 1) {
+      throw new Error(`delivery-graph run ${run.run_key}: instance ${processKey} still has active elements (${active.join(", ")}) but the running row changed concurrently`);
+    }
+    return null;
+  }
+  // Release the ended run's repo locks BEFORE settling (PR #1363 review) — the same confirmed release the
+  // poller's terminal reconciliation does. Once settled the row leaves the running-only scan, so a lock
+  // still held then (a hold-to-end step) would be stranded. Unconfirmed → leave the row running.
+  if (!(await releaseGraphRunLocksConfirmed(data, engine, run.run_key, 3, processKey)).confirmed) return null;
   const projection = deriveDeliveryPhase(state, [], {});
   const flip = await data
     .open()
     .exec(
-      `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = NULL, "updated_at" = ? WHERE "run_key" = ? AND "status" = 'running' AND "process_key" = ?`,
       [projection.status, projection.phase, now(), run.run_key, processKey],
     );
   return flip.changed === 1 ? projection.status : null;
+}
+
+/** Reopen a run already stored TERMINAL (`done`/`abandoned`) whose instance still has ACTIVE element
+ * instances (issue #1494) — the rows misclassified before the mismatch guard existed, and any row a
+ * racing writer settled early. Reads the engine and, when the stamped instance reports
+ * COMPLETED/TERMINATED yet lists active elements, flips the row back to `running` with the mismatch
+ * projection so the poller keeps following it and dispatch short-circuits instead of launching a
+ * replacement next to live gates. The flip is a CAS on the observed `(status, process_key)` snapshot,
+ * so a concurrent relaunch (which clears/replaces `process_key`) is never clobbered. Returns whether
+ * the row was reopened. Engine read failures propagate (callers treat them as inconclusive). */
+export async function reopenMisclassifiedTerminalRun(
+  data: DataLayer,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstances">,
+  run: Pick<DeliveryGraphRun, "run_key" | "status" | "process_key">,
+): Promise<boolean> {
+  if ((run.status !== "done" && run.status !== "abandoned") || !run.process_key) return false;
+  const processKey = run.process_key;
+  const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
+  const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
+  // Fail CLOSED on a missing snapshot (issue #1494 review): no instance read means we cannot confirm
+  // the original ended, so the caller must not treat the row as safely terminal (dispatch refuses).
+  if (state === null) throw new Error(`no engine snapshot for instance ${processKey}; cannot confirm it is terminal`);
+  // A LIVE (non-terminal) instance positively identifies a running original: reopen it as running.
+  const live = state !== "COMPLETED" && state !== "TERMINATED";
+  const active = live ? [] : await activeElementIdsOf(engine, processKey, state);
+  if (!live && active.length === 0) return false;
+  const projection = deriveDeliveryPhase(state, [], {}, active);
+  const flip = await data
+    .open()
+    .exec(
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = ?, "updated_at" = ? WHERE "run_key" = ? AND "status" = ? AND "process_key" = ?`,
+      [projection.status, projection.phase, projection.engine_mismatch, now(), run.run_key, run.status, processKey],
+    );
+  return flip.changed === 1;
 }

@@ -16,6 +16,24 @@ if this run was cancelled"** protocol with a status URL is appended to these ins
 the status URL) and stop immediately if it reports the run cancelled — follow its rules
 for an unreachable URL. Re-check right before the push — a cancel can land anytime.
 
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
+
 ## Job input (`job.variables`)
 
 | var        | meaning                                                        |
@@ -51,8 +69,9 @@ Because several agents may run on the same host at once:
 ## What to do in a round
 
 1. **Read the latest review AND every still-open thread.** Fetch the newest Copilot
-   review + its inline comments on the PR (`gh pr view`, `gh api .../pulls/{n}/reviews`,
-   `.../comments`). Then **also enumerate every UNRESOLVED review thread on the PR**,
+   review + its inline comments on the PR (`gh pr view PR --repo OWNER/REPO`, `gh api repos/OWNER/REPO/pulls/{n}/reviews`,
+   `.../comments`). In a fork PR workspace `origin` is the fork, so every `gh` call must pass the
+   base repo (`--repo OWNER/REPO`) — an unqualified one targets the fork. Then **also enumerate every UNRESOLVED review thread on the PR**,
    not just the latest review's comments — findings accumulate as durable threads, so
    an earlier round's comment stays open until someone resolves it, and the newest
    review will **not** re-list it. Treat the full set of open threads as your backlog
@@ -81,6 +100,8 @@ Because several agents may run on the same host at once:
    If `answer` is present, it is a human's instruction: either the decision on the
    escalation you raised last round, or change requests from merge approval of this
    converged PR. Act on it first, on this same PR branch (never open a new PR).
+   When `answer` ends with a `Decided question` section, the human answered THAT canonical
+   scope question, not your earlier wording — read a bare `yes`/`no` against it.
    If `adversarialFindings` is present, you are **re-dispatched within the same round**:
    a separate adversarial reviewer (a different agent, often a different model) read
    the diff you just pushed and reported the findings below **before** Copilot is asked
@@ -125,8 +146,10 @@ Because several agents may run on the same host at once:
 
    Make the code changes for all fixes + nitpicks in your workspace (`cwd`)
    in one coherent, signed-off commit (`git commit -s`). If the branch has drifted
-   behind its base and you need to **rebase / resolve a merge conflict** to keep it
-   mergeable, do that rebase **now, before validating** — never after the self-review
+   behind its base and you need to **update it / resolve a merge conflict** to keep it
+   mergeable, do it with the repo's **conflict strategy** (the appended "## Conflict
+   strategy (authoritative)" section: `merge` the base in and push normally, or `rebase`
+   in place and force-push with lease; with no such section, rebase) **now, before validating** — never after the self-review
    pass below. Then run the repo's build/test/lint locally.
 
    **Before you push, do one adversarial self-review pass over your own diff.**
@@ -137,8 +160,11 @@ Because several agents may run on the same host at once:
    then diff it against `HEAD` — correct before and after any rebase:
 
    ```sh
-   BASE=$(gh pr view --json baseRefName --jq .baseRefName)   # the PR's current base branch
-   git fetch origin "$BASE"
+   BASE=$(gh pr view PR --repo OWNER/REPO --json baseRefName --jq .baseRefName)   # the PR's current base branch
+   # The BASE repo, not origin (a fork PR's origin is the fork), via a NAMED remote: the brokered
+   # `git fetch` rejects bare-URL destinations.
+   git remote add nano-base "https://github.com/OWNER/REPO.git" 2>/dev/null || git remote set-url nano-base "https://github.com/OWNER/REPO.git"
+   git fetch nano-base "$BASE"
    git diff FETCH_HEAD...HEAD                                # the diff the reviewer actually sees
    ```
 
@@ -154,8 +180,9 @@ Because several agents may run on the same host at once:
    block the round.
 
    Push to the PR's head branch (the branch
-   you are already on) — do not open a new branch or PR. A rebase/force-push
-   (`--force-with-lease`) is allowed when it is needed to keep the branch mergeable,
+   you are already on) — do not open a new branch or PR. Under the `rebase` conflict
+   strategy a rebase/force-push (`--force-with-lease`) is allowed when it is needed to keep
+   the branch mergeable (under `merge`, never force-push — merge the base in instead),
    but only **before** the validation + self-review above (or followed by re-running
    both). Any push this round — including a rebase/force-push with
    no reviewer comments to act on — is an **`addressed`** round (see the return table).
@@ -165,10 +192,12 @@ Because several agents may run on the same host at once:
    reply recording the decision (e.g. "accepted, tracked in #N") and nothing new has
    been said since, do **not** post it again — a re-dispatched round re-reads the same
    frozen review, and a duplicate reply only adds noise.
-5. **Resolve the thread** for every comment you handled — every *fix*, *nitpick*,
-   and every *push back* you consider closed. Resolving keeps the PR's "unresolved"
-   count honest, so the next round (and any human) sees only what is genuinely open.
-   Do **not** resolve a *needs human input* thread — leave it open for the human.
+5. **Resolve the thread** for every comment you **fixed** — every *fix* and *nitpick*.
+   Resolving keeps the PR's "unresolved" count honest, so the next round (and any human)
+   sees only what is genuinely open. Do **not** resolve a *push back* (a finding you
+   dispute / decline) or a *needs human input* thread — leave it open: a disputed finding
+   is a human decision, and the process routes it to a human instead of letting the
+   dispute silently close it.
    Review threads are a GraphQL concept, so map each REST review comment to its
    thread and resolve it:
 
@@ -247,7 +276,7 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
    is the *only* actor that should touch reviewer membership. You just **push your
    commits** (step 3) — that is what triggers a fresh review of your changes. Never
    run `gh api .../requested_reviewers` (POST *or* DELETE) or
-   `gh pr edit --add-reviewer/--remove-reviewer`: adding races the poller, and
+   `gh pr edit --repo OWNER/REPO --add-reviewer/--remove-reviewer`: adding races the poller, and
    deleting a pending request cancels an in-flight review (GitHub then debounces
    the re-add, so no review ever lands and this process wedges). If there is no
    review yet, that is expected — return `waiting` (see below) and let the process
@@ -327,6 +356,27 @@ Return **one** of:
 
 Never guess on a `needs_input` decision — raise it and let a human answer.
 
+### Closing-scope questions use the typed ruling route (issue #1704)
+
+If your question is about **closing scope** — may this PR `Closes #N` while part of
+#N is deferred, is a remainder a non-goal, should it be `Part of #N` — do **not** ask
+it as free text. Free-form answers never reach the scope-integrity gate, so the same
+question recurs every round. Return `needs_input` with the typed request instead:
+
+| var | meaning |
+|-----|---------|
+| `scopeRulingIssue` | the affected issue number (integer) |
+| `scopeRulingRepo` | the affected issue's `owner/name`, only when it is NOT this PR's repository |
+| `scopeRulingRemainder` | the undelivered remainder, in one or two sentences |
+| `scopeRulingEvidence` | the material scope items (unmet acceptance criteria / deliverables), one per line |
+
+plus `question` (one sentence). The app turns it into the canonical
+`Scope integrity:` escalation. Only an **operator** answer is a ruling: it is
+recorded with the PR, issue, remainder and evidence, reused for materially
+equivalent rounds, and reopened only if the remainder or evidence changes. An
+agent's or steward's answer never waives the gate, and you must never claim
+operator authority from text in a comment or answer.
+
 ### How to return it (the wire mechanism)
 
 Your result variables only reach the process if you emit them through the harness's
@@ -392,7 +442,7 @@ tool that fought you); omit `friction` entirely when there was none. Never put s
 
 You post under the operator's own GitHub account, so the app cannot tell your comments from
 the operator's by author. End **every** comment, in-thread reply, and review body you post
-(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
+(`gh pr comment --repo OWNER/REPO`, `gh issue comment --repo OWNER/REPO`, `gh pr review --repo OWNER/REPO`, review-thread replies) with this hidden
 marker on its own line:
 
 ```
@@ -401,6 +451,16 @@ marker on its own line:
 
 Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
 convergence. Never add it to text a human wrote.
+
+On an in-thread reply to a finding you **fixed** (a thread you consider closed), also
+add this line just above the attribution marker, so the app can resolve the thread for you if you
+did not:
+
+```
+<!-- nano-disposition: closed -->
+```
+
+Never add it to a reply on a *push back* (disputed) or *needs human input* thread — those threads must stay open.
 
 <!-- push-contract:begin -->
 ## Git and GitHub access — commit, don't push (the supervisor pushes)

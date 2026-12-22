@@ -75,6 +75,23 @@
             }
           },
           {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Auto-resolutions",
             "page": "auto-resolutions",
             "badge": {
@@ -102,6 +119,23 @@
           {
             "label": "Velocity",
             "page": "velocity"
+          },
+          {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
           },
           {
             "label": "Friction",
@@ -135,7 +169,9 @@
         "title": "Staged proposals",
         "embed": "./delivery-graphs/staged-embed.html",
         "standalone": "./delivery-graphs/staged-standalone.html",
-        "fill": true
+        "height": "content",
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
@@ -145,7 +181,9 @@
         "title": "Compose \u2192 preview \u2192 stage",
         "embed": "./delivery-graphs/embed.html",
         "standalone": "./delivery-graphs/standalone.html",
-        "fill": true
+        "fill": true,
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
@@ -155,7 +193,9 @@
         "title": "Library",
         "embed": "./delivery-graphs/library-embed.html",
         "standalone": "./delivery-graphs/library-standalone.html",
-        "fill": true
+        "height": "content",
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {

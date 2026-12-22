@@ -10,7 +10,8 @@ import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
-import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS, pollMerges } from "./service.ts";
+import { pollMerges } from "./mergeStage.ts";
+import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS } from "./reviewStage.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};
@@ -46,10 +47,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The repo-lock reads (issue #1316) find no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const cas = memStatusCas(stores, sql, params);
         if (cas) return cas;
         throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
@@ -72,6 +77,10 @@ function githubFetch(fx: {
   postStatus?: number;
   deletes?: string[];
   timeline?: { event: string; created_at: string; user?: { login: string } }[];
+  /** PR #1502: PR-side patch per sha (compare main...sha) — enables the rebase-carry decision. */
+  patches?: Record<string, string>;
+  comments?: string[];
+  commentPostStatus?: number;
 }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
@@ -94,6 +103,23 @@ function githubFetch(fx: {
       return json({ users: fx.pendingCopilot ? [{ login: "Copilot" }] : [] });
     }
     if (/\/issues\/\d+\/timeline$/.test(u.pathname)) return json(fx.timeline ?? []);
+    const cmp = /\/compare\/([^/.]+)\.\.\.([^/]+)$/.exec(u.pathname);
+    if (cmp && fx.patches) {
+      if (cmp[1] !== "main") return json({ status: "diverged", commits: [] });
+      const patch = fx.patches[cmp[2]];
+      return patch === undefined
+        ? json({}, 404)
+        : json({ merge_base_commit: { sha: "c".repeat(40) }, files: [{ filename: "a.ts", status: "modified", patch }] });
+    }
+    if (/\/git\/trees\//.test(u.pathname) && fx.patches) return json({ truncated: false, tree: [{ path: "a.ts", mode: "100644" }] });
+    if (/\/issues\/\d+\/comments$/.test(u.pathname) && fx.comments) {
+      if (init?.method === "POST") {
+        if (fx.commentPostStatus) return json({}, fx.commentPostStatus);
+        fx.comments.push(String(JSON.parse(String(init.body)).body));
+        return json({ id: fx.comments.length }, 201);
+      }
+      return json(fx.comments.map((body, i) => ({ id: i + 1, body, user: { login: "x" }, created_at: "2026-11-23T16:00:00Z" })));
+    }
     if (/\/pulls\/\d+\/reviews$/.test(u.pathname)) {
       if (fx.reviewsStatus) return json({}, fx.reviewsStatus);
       return json(
@@ -320,4 +346,31 @@ test("#1043 review: copilotReviewInFlight — started after the last Copilot rev
     true,
     "a human review does not end Copilot's",
   );
+});
+
+test("PR #1502 review: the poller RECORDS a scoped rebase decision before asking for the review (shared recorder)", async () => {
+  const { data, stores } = setup();
+  const posts: string[] = [];
+  const comments: string[] = [];
+  const patches = { [OLD_HEAD]: "@@ -1 +1 @@\n-x\n+y", [NEW_HEAD]: "@@ -1 +1 @@\n-x\n+z" };
+  const t0 = Date.parse("2026-11-23T16:00:00Z");
+  await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, deletes: [], timeline: [], patches, comments }, async () => {
+    assertEquals(await ensureHeadReviewRequested(data, "o/r#1856", "o/r", 1856, "tok", t0), "requested");
+  });
+  assertEquals(stores["merges"].filter((r) => r.outcome === "review-scoped").length, 1);
+  assertEquals(comments.length, 1);
+  assertEquals(comments[0].startsWith("nano-review: scoped 39f5f15 from 8a65a9a"), true);
+  assertEquals(posts.length, 1);
+});
+
+test("PR #1502 review: an UNRECORDED scoped decision (comment POST fails) defers the review ask to the next pass", async () => {
+  const { data, stores } = setup();
+  const posts: string[] = [];
+  const patches = { [OLD_HEAD]: "@@ -1 +1 @@\n-x\n+y", [NEW_HEAD]: "@@ -1 +1 @@\n-x\n+z" };
+  const t0 = Date.parse("2026-11-23T16:00:00Z");
+  await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, deletes: [], timeline: [], patches, comments: [], commentPostStatus: 422 }, async () => {
+    assertEquals(await ensureHeadReviewRequested(data, "o/r#1856", "o/r", 1856, "tok", t0), "skipped");
+  });
+  assertEquals((stores["merges"] ?? []).some((r) => r.outcome === "review-scoped"), false);
+  assertEquals(posts.length, 0);
 });

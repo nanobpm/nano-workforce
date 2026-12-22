@@ -2,8 +2,11 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../../app/readiness.ts";
-import { ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
-import handler, { __setProbeExecForTest, assertWellFormedTarget, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withLineage } from "./worker.ts";
+import { capabilityUpstream, capabilityUpstreamState, MAX_EVERY_MS, nextPollEvery, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
+import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, acknowledgedVerify, withLineage } from "./worker.ts";
+import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
+import { issueStateCommand } from "../../app/readiness.ts";
+import { READINESS_WAKE_MESSAGE } from "../../app/readinessWake.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -501,4 +504,320 @@ test("PR #1302 review: a malformed bound target fails the bind with a clear erro
   assertWellFormedTarget(null);
   assertWellFormedTarget(undefined);
   assertWellFormedTarget("https://github.com/o/r/pull/1");
+});
+
+test("#1509 withDependencyStates wires the shared batcher, and withLineage keeps it", async () => {
+  const runs: string[] = [];
+  const base: ProbeExec = {
+    httpGet: () => Promise.reject(new Error("no http")),
+    run: (command) => {
+      runs.push(command);
+      return Promise.resolve({ code: 0, stdout: "closed", stderr: "" });
+    },
+  };
+  let posts = 0;
+  const batcher = new DependencyStateBatcher(
+    () => {
+      posts++;
+      return Promise.resolve({ data: { r0: { n5: { __typename: "Issue", state: "CLOSED" } } } });
+    },
+    { windowMs: 1 },
+  );
+  const exec = withLineage(withDependencyStates(base, batcher), {} as never);
+  assertEquals(await exec.readDependencyState?.("o/a", 5), "closed");
+  assertEquals(posts, 1);
+  assertEquals(runs, []);
+  const own: ProbeExec = { ...base, readDependencyState: () => Promise.resolve("pending") };
+  assertEquals(withDependencyStates(own, batcher), own, "an executor with its own read keeps it");
+});
+
+test("#1495 review: an unresolved/blank target on a non-skipped `pr` wait raises ProbeUnobservableError (never waits out the timeout)", async () => {
+  for (const target of [null, undefined, "  "]) {
+    const job = { variables: { probe: { kind: "pr", target, match: { prState: "released", package: "p" } }, gateKey: "g1", probeTimeout: "PT30M" } };
+    const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() { throw new Error("must never publish"); } } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await assertRejects(() => handler(job as any, app as any), ProbeUnobservableError);
+  }
+  // A SKIPPED producer is still satisfied, not raised.
+  const published: string[] = [];
+  const skippedJob = { variables: { probe: { kind: "pr", target: null, skipped: true }, gateKey: "g1", probeTimeout: "PT30M" } };
+  const app = { log: { info() {}, warn() {} }, engine: { async publishMessage(m: { name: string }) { published.push(m.name); } } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(skippedJob as any, app as any);
+  assertEquals(out.ready, true);
+  assertEquals(published, [READINESS_READY_MESSAGE]);
+});
+
+test("proofProbeExec: a proof-of-readiness attempt never consults the shared dependency cache (review r4991061591)", async () => {
+  const base: ProbeExec = { httpGet: () => Promise.reject(new Error("unused")), run: () => Promise.reject(new Error("unused")) };
+  const exec = proofProbeExec(undefined, () => base);
+  assertEquals(exec.readDependencyState, undefined);
+  // A batcher holding a stale `closed` (never expires) must not be wired in.
+  const stale = new DependencyStateBatcher(() => Promise.resolve({}));
+  assert(withDependencyStates(base, stale).readDependencyState !== undefined);
+  assertEquals(proofProbeExec(undefined, () => base), base);
+});
+
+// Issue #1376: the acknowledged preflight's upstream-closure signal.
+
+const capability = (capabilityRef: string): ReadinessProbe =>
+  parseProbe({ kind: "capability", target: "github-releases:octo/up", match: { package: "@octo/pkg", capabilityRef } });
+
+function stateExec(stdout: string, code = 0, seen: string[] = []): ProbeExec {
+  return {
+    httpGet: () => Promise.reject(new Error("no http")),
+    run: (command) => {
+      seen.push(command);
+      return Promise.resolve({ code, stdout, stderr: "" });
+    },
+  };
+}
+
+test("#1376 capabilityUpstream: a full ref names its repo; a bare ref lives in the provenance repo", () => {
+  assertEquals(capabilityUpstream(capability("other/repo#12")), { repo: "other/repo", number: 12 });
+  assertEquals(capabilityUpstream(capability("#7")), { repo: "octo/up", number: 7 });
+  assertEquals(capabilityUpstream(parseProbe({ kind: "command", target: "true" })), null);
+});
+
+test("#1376 capabilityUpstreamState: open/closed only on a readable state, unknown otherwise", async () => {
+  const seen: string[] = [];
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("closed\n", 0, seen), {}), "closed");
+  assertEquals(seen[0], "gh api 'repos/octo/up/issues/7' --jq .state");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("open"), {}), "open");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("closed", 1), {}), "", "a failed read is unknown, never a reopening");
+  assertEquals(await capabilityUpstreamState(capability("#7"), stateExec("weird"), {}), "", "an unrecognised answer is unknown");
+  assertEquals(await capabilityUpstreamState(parseProbe({ kind: "command", target: "true" }), stateExec("open"), {}), "");
+});
+
+test("#1376 probeResultVars: upstreamState is always emitted (unknown unless read)", () => {
+  assertEquals(probeResultVars({ ready: false, detail: "d" }).upstreamState, "");
+  assertEquals(probeResultVars({ ready: false, detail: "d", upstreamState: "closed" }).upstreamState, "closed");
+});
+
+test("#1376 watchesUpstream: reads upstream state when acknowledged OR on the escalating last attempt, never when ready", () => {
+  assertEquals(watchesUpstream(false, { readinessResolution: "acknowledge" }), true);
+  assertEquals(watchesUpstream(false, { lastAttempt: true }), true, "the escalating probe captures a fresh baseline");
+  assertEquals(watchesUpstream(false, {}), false, "an ordinary pre-ack poll pays no extra read");
+  assertEquals(watchesUpstream(true, { readinessResolution: "acknowledge", lastAttempt: true }), false);
+});
+
+test("#1376 closer-look: an acknowledged verify-at-bound run logs at info and never claims to escalate", async () => {
+  const exec: ProbeExec = {
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("unused");
+    },
+    async run(): Promise<CommandResult> {
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  };
+  for (const verifyAtBound of [true, false]) {
+    const warns: string[] = [];
+    const infos: string[] = [];
+    const res = await probeSingleShot({
+      probe: httpProbe(),
+      exec,
+      env: {},
+      lastAttempt: true,
+      verifyAtBound,
+      publish: async () => {
+        throw new Error("must never publish");
+      },
+      log: (m) => infos.push(m),
+      warn: (m) => warns.push(m),
+    });
+    assertEquals(res.ready, false);
+    if (verifyAtBound) {
+      assertEquals(warns.length, 0, "the acknowledged verify run must not WARN an escalation");
+      assert(!infos.some((m) => m.includes("gate escalating")), "no info line claims an escalation either");
+      assert(infos.some((m) => m.includes("verify-at-bound")), "the verify run is logged at info");
+    } else {
+      assertEquals(warns.length, 1, "the real (unacknowledged / re-escalation) boundary still WARNs");
+      assert(warns[0].includes("escalating"));
+    }
+  }
+  // The handler's unresolved-target park honours the same marker.
+  const warnings: string[] = [];
+  const app = {
+    log: { info() {}, warn(m: string) { warnings.push(m); } },
+    engine: { async publishMessage() { throw new Error("must never publish"); } },
+  };
+  const job = { variables: { probe: { kind: "command", target: null }, gateKey: "g1", probeTimeout: "PT30M", lastAttempt: true, verifyAtBound: true, readinessResolution: "acknowledge" } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  await handler(job as any, app as any);
+  assertEquals(warnings.length, 0, "an acknowledged verify-at-bound unresolved park does not WARN");
+  // The initial, UNACKNOWLEDGED timeout runs the same task: a marker without the acknowledgement still WARNs.
+  for (const readinessResolution of [undefined, "", "escalate"]) {
+    warnings.length = 0;
+    const unacked = { variables: { ...job.variables, readinessResolution } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await handler(unacked as any, app as any);
+    assertEquals(warnings.length, 1, `unacknowledged (${String(readinessResolution)}) boundary still WARNs`);
+  }
+});
+
+test("#1376 acknowledgedVerify fails closed without an acknowledgement", () => {
+  assertEquals(acknowledgedVerify({ verifyAtBound: true, readinessResolution: "acknowledge" }), true);
+  assertEquals(acknowledgedVerify({ verifyAtBound: true }), false);
+  assertEquals(acknowledgedVerify({ verifyAtBound: true, readinessResolution: "escalate" }), false);
+  assertEquals(acknowledgedVerify({ verifyAtBound: false, readinessResolution: "acknowledge" }), false);
+});
+
+test("#1754 acknowledgedVerify: a fresh closure the ack saw open is a re-escalation (WARN), not a verify", () => {
+  const acked = { verifyAtBound: true, readinessResolution: "acknowledge" };
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, "closed"), false);
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: true }, "closed"), true, "closed at ack already");
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, "open"), true);
+  assertEquals(acknowledgedVerify({ ...acked, upstreamClosedAtAck: false }, ""), true, "unknown read keeps the snapshot");
+  assertEquals(acknowledgedVerify({ ...acked }, "closed"), true, "no baseline: the model does not re-escalate");
+});
+
+test("#1754 handler: the boundary log level derives from the FRESH upstream read (one read, shared)", async () => {
+  for (const [fresh, closedAtAck, expectWarn] of [
+    ["closed", false, true],
+    ["open", false, false],
+    ["closed", true, false],
+  ] as const) {
+    const seen: string[] = [];
+    const restore = __setProbeExecForTest(stateExec(fresh, 0, seen));
+    const warnings: string[] = [];
+    try {
+      const app = {
+        log: { info() {}, warn(m: string) { warnings.push(m); } },
+        engine: { async publishMessage() { throw new Error("must never publish"); } },
+        data: undefined,
+      };
+      const job = {
+        variables: {
+          probe: { kind: "capability", target: "github-releases:octo/up", match: { package: "@octo/pkg", capabilityRef: "#7" } },
+          gateKey: "g1",
+          probeTimeout: "PT30M",
+          lastAttempt: true,
+          verifyAtBound: true,
+          readinessResolution: "acknowledge",
+          upstreamClosedAtAck: closedAtAck,
+        },
+      };
+      // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+      const out = await handler(job as any, app as any);
+      assertEquals(out.ready, false);
+      assertEquals(out.upstreamState, fresh);
+    } finally {
+      __setProbeExecForTest(restore);
+    }
+    assertEquals(warnings.some((m) => m.includes("gate escalating")), expectWarn, `fresh=${fresh} closedAtAck=${closedAtAck}`);
+    assertEquals(seen.filter((c) => c.includes("issues/7")).length, 1, "the upstream state is read exactly once");
+  }
+});
+
+test("#1808 nextPollEvery: a fixed backoff preserves the configured cadence verbatim, even above the cap", () => {
+  assertEquals(nextPollEvery("PT10M", "fixed"), "PT600S", "a seeded 10-minute cadence is never shortened to the cap");
+  assertEquals(nextPollEvery("PT15S", "fixed"), "PT15S");
+  assertEquals(nextPollEvery("PT10M"), `PT${MAX_EVERY_MS / 1000}S`, "the exponential arm still clamps to the cap");
+});
+
+test("#1808 nextPollEvery: doubles the engine poll cadence per not-ready poll, capped at MAX_EVERY_MS", () => {
+  assertEquals(nextPollEvery("PT15S"), "PT30S");
+  assertEquals(nextPollEvery("PT2M"), "PT240S");
+  assertEquals(nextPollEvery("PT240S"), `PT${MAX_EVERY_MS / 1000}S`, "a doubling past the cap clamps to it");
+  assertEquals(nextPollEvery(`PT${MAX_EVERY_MS / 1000}S`), `PT${MAX_EVERY_MS / 1000}S`, "the cap is a fixed point");
+  assertEquals(nextPollEvery(undefined), "PT30S", "an unseeded cadence backs off from the built-in default");
+  assertEquals(nextPollEvery("garbage"), "PT30S", "an unparsable cadence backs off from the built-in default");
+  // From the 15s default, the ramp reaches the cap in 5 polls (~7.5 min), so a long-blocked run probes
+  // ~12×/h instead of ~240×/h (issue #1808: 82 blocked runs made 95% of all engine jobs).
+  let every = "PT15S";
+  const ramp: string[] = [];
+  for (let i = 0; i < 6; i++) ramp.push((every = nextPollEvery(every)));
+  assertEquals(ramp, ["PT30S", "PT60S", "PT120S", "PT240S", "PT300S", "PT300S"]);
+});
+
+test("#1808 handler: a not-ready poll backs off the loop's cadence; a ready poll leaves it alone", async () => {
+  const outcomes = [1, 0];
+  const exec: ProbeExec = {
+    async run(): Promise<CommandResult> {
+      return { code: outcomes.shift() ?? 1, stdout: "", stderr: "" };
+    },
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("not an http probe");
+    },
+  };
+  const restore = __setProbeExecForTest(exec);
+  try {
+    const job = { variables: { probe: { kind: "command", target: "check.sh" }, gateKey: "g1", probeTimeout: "PT30M", probePollEvery: "PT15S" } };
+    const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() {} } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const notReady = await handler(job as any, app as any);
+    assertEquals(notReady.ready, false);
+    assertEquals(notReady.probePollEvery, "PT30S", "the next wait-poll timer (=probePollEvery) is twice as long");
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const ready = await handler(job as any, app as any);
+    assertEquals(ready.ready, true);
+    assertEquals("probePollEvery" in ready, false, "a ready poll ends the loop and never rewrites the cadence");
+  } finally {
+    __setProbeExecForTest(restore);
+  }
+  // The parked (unresolved-target) path polls the same loop, so it backs off too.
+  const parked = { variables: { probe: { kind: "command", target: null }, gateKey: "g1", probeTimeout: "PT30M", probePollEvery: "PT60S" } };
+  const app = { log: { info() {}, warn() {} }, engine: { async publishMessage() { throw new Error("must never publish"); } } };
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+  const out = await handler(parked as any, app as any);
+  assertEquals(out.probePollEvery, "PT120S");
+  // PR #1811 review: a `fixed` policy holds on the unresolved path too (it cannot parseProbe).
+  for (const backoff of ["fixed", " fixed "]) {
+    const fixed = { variables: { ...parked.variables, probe: { kind: "command", target: null, poll: { backoff } } } };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const held = await handler(fixed as any, app as any);
+    assertEquals(held.probePollEvery, "PT60S", `backoff ${JSON.stringify(backoff)} keeps the cadence constant`);
+  }
+});
+
+test("#1808: every poll returns the loop's wake key; a green read publishes only its gate, never a wake (no wake loop)", async () => {
+  let closed = false;
+  const exec: ProbeExec = {
+    async run(): Promise<CommandResult> {
+      return { code: 0, stdout: closed ? "closed\n" : "pending\n", stderr: "" };
+    },
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("not an http probe");
+    },
+    async readDependencyState() {
+      return closed ? "closed" : "pending";
+    },
+  };
+  const restore = __setProbeExecForTest(exec);
+  const published: { name: string; correlationKey?: string }[] = [];
+  try {
+    const job = {
+      variables: {
+        probe: { kind: "command", target: issueStateCommand("octo/cat", 7), match: { stdoutIncludes: "closed" } },
+        gateKey: "g1",
+        probeTimeout: "PT30M",
+        probePollEvery: "PT15S",
+      },
+    };
+    const app = {
+      log: { info() {}, warn() {} },
+      engine: {
+        async publishMessage(msg: { name: string; correlationKey?: string }) {
+          published.push({ name: msg.name, correlationKey: msg.correlationKey });
+        },
+      },
+    };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const pending = await handler(job as any, app as any);
+    assertEquals([pending.ready, pending.wakeKey], [false, "dependency:octo/cat#7"]);
+    assertEquals(published, [], "a pending poll wakes nobody");
+    closed = true;
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const ready = await handler(job as any, app as any);
+    assertEquals([ready.ready, ready.wakeKey], [true, "dependency:octo/cat#7"]);
+    assertEquals(published, [
+      { name: READINESS_READY_MESSAGE, correlationKey: "g1" },
+    ]);
+    // A re-run (a wait that keeps polling after ready) must not wake its siblings either.
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await handler(job as any, app as any);
+    assertEquals(published.filter((m) => m.name === READINESS_WAKE_MESSAGE), []);
+  } finally {
+    __setProbeExecForTest(restore);
+  }
 });

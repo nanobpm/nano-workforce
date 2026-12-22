@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { classifyMergeGroupEviction, RemovalReasonUnreadableError } from "./service.ts";
+import { classifyMergeGroupEviction, RemovalReasonUnreadableError } from "./mergeStage.ts";
 
 const st = { headRefOid: "abc", mergeStateStatus: "BLOCKED", failingCheckNames: [], failingChecks: 0 } as unknown as PrState;
 

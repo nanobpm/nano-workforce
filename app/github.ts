@@ -14,7 +14,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { GithubReadError, githubFetch, githubHttpErrorFrom, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -23,10 +24,13 @@ export { isConfirmedMerged };
 // Type-only import (erased at runtime, so no runtime cycle with mergeProtocol.ts, which imports
 // `fetchRepoFile` from here): `classifyMergeability` reads a repo's declared required checks to gate
 // a merge independently of GitHub branch protection.
-import type { MergeProtocol } from "./mergeProtocol.ts";
+import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import type { QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
+import { normalizePrTitle } from "./prTitle.ts";
+import type { ReviewFinding, ReviewFindingHistory } from "./roundChurn.ts";
+import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
 export interface GhReview {
@@ -37,6 +41,8 @@ export interface GhReview {
    * review that predates the PR's current HEAD — a STALE review whose advisories are about code the
    * head has since moved past (issue #799). Absent on data GitHub did not carry a `commit_id` for. */
   commit_id?: string | null;
+  /** The review's author (GitHub's `user`), used to tell Copilot reviews from human ones. */
+  user?: { login?: string } | null;
 }
 
 export type GithubTransport = "gh" | "token" | "auto";
@@ -52,6 +58,12 @@ export function githubTransport(): GithubTransport {
  * non-zero exit with stderr as the message. Exported so sibling host-glue modules (e.g.
  * app/issuePrLink.ts) ride the ONE gh transport instead of re-deriving it. */
 export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
+  // A read-only gh verb is retried on a transient failure inside a worker's read-retry scope (#1633).
+  // An explicit `timeoutMs` bounds the whole invocation (all attempts + backoff), not each attempt.
+  return await scopedReadRetry(isReadOnlyGhCommand(args), (left) => runGhOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }), undefined, opts?.signal, opts?.timeoutMs);
+}
+
+async function runGhOnce(args: string[], opts: GhCallOpts): Promise<string> {
   const site = requireSite(opts?.site);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
@@ -60,13 +72,14 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
       "gh",
       args,
       // `timeout` (0 = none) kills a hung `gh` so a bounded caller's deadline is actually enforced.
-      { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 },
+      // `signal` (issue #1246) kills the child when a bounded caller abandons the read.
+      { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal(opts.signal) },
       (err, stdout, stderr) => {
         recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
         // A GithubReadError carries the timeout signal (issue #1183) so the shared classifier can
         // tell a killed/hung gh (transient) from a permanent failure.
         if (err) {
-          const killed = "killed" in err && err.killed === true && (opts.timeoutMs ?? 0) > 0;
+          const killed = "killed" in err && err.killed === true;
           reject(new GithubReadError(String(stderr || "").trim() || err.message, { timedOut: killed }));
         }
         else resolve(String(stdout));
@@ -80,6 +93,8 @@ export async function runGh(args: string[], opts: GhCallOpts): Promise<string> {
 export interface GhCallOpts {
   readonly site: string;
   readonly timeoutMs?: number;
+  /** Kills the child when a bounded caller abandons the read (issue #1246). */
+  readonly signal?: AbortSignal;
 }
 
 /** Record one `gh` call for quota attribution (issue #1345). The cost comes from a GraphQL response's
@@ -107,15 +122,35 @@ export function ghGraphqlCost(args: readonly string[], stdout: string): number |
   return graphqlCostOfText(included ? parseGhIncludeOutput(stdout).body : stdout);
 }
 
+/** The fetch `signal` for a bounded read: a timeout, a caller's abort, both (`AbortSignal.any`), or none. */
+function fetchSignal(timeoutMs: number, signal?: AbortSignal): { signal?: AbortSignal } {
+  const parts = [...(timeoutMs > 0 ? [AbortSignal.timeout(timeoutMs)] : []), ...(signal ? [signal] : [])];
+  if (parts.length === 0) return {};
+  return { signal: parts.length === 1 ? parts[0] : AbortSignal.any(parts) };
+}
+
 /** Run gh keeping BOTH streams on failure (an `api -i` call prints the response headers to stdout). */
-async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runGhIncluding(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
+  return await scopedReadRetry(
+    isReadOnlyGhCommand(args),
+    (left) => runGhIncludingOnce(args, left === undefined ? opts : { ...opts, timeoutMs: left }),
+    (r) => (r.ok ? null : new GithubReadError(r.stderr, { timedOut: r.timedOut })),
+    opts?.signal,
+    opts?.timeoutMs,
+  );
+}
+
+async function runGhIncludingOnce(args: string[], opts: GhCallOpts): Promise<{ ok: boolean; stdout: string; stderr: string; timedOut: boolean }> {
   const site = requireSite(opts?.site);
+  const timeoutMs = githubDeadlineMs(opts.timeoutMs);
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise((resolve) => {
-    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, signal: githubCancelSignal(opts.signal) }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
-      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")) });
+      // Carry the kill signal (a deadline hit) so ghIncludeError classifies it as a transient timeout.
+      const timedOut = err !== null && "killed" in err && err.killed === true;
+      resolve({ ok: !err, stdout: String(stdout ?? ""), stderr: String(stderr || (err ? err.message : "")), timedOut });
     });
   });
 }
@@ -137,7 +172,7 @@ export function parseGhIncludeOutput(out: string): { status: number | null; head
 }
 
 /** The structured error for a failed `gh api -i` call: status + Retry-After/rate-limit headers. */
-export function ghIncludeError(stdout: string, stderr: string, now: Date = new Date()): GithubReadError {
+export function ghIncludeError(stdout: string, stderr: string, now: Date = new Date(), timedOut = false): GithubReadError {
   const { status, headers } = parseGhIncludeOutput(stdout);
   const bag = { get: (k: string) => headers.get(k.toLowerCase()) ?? null };
   const remRaw = bag.get("x-ratelimit-remaining");
@@ -146,6 +181,7 @@ export function ghIncludeError(stdout: string, stderr: string, now: Date = new D
     status,
     retryAt: retryAtFromHeaders(bag, now),
     rateLimitRemaining: rem !== null && Number.isFinite(rem) ? rem : null,
+    timedOut,
   });
 }
 
@@ -292,6 +328,66 @@ export async function fetchPrReviews(
   return reviews;
 }
 
+/** Read a PR's inline review-comment history for the churn detector (issue #1869): every review
+ * comment (resolved and outdated threads included — the REST list returns them all) projected to
+ * {@link ReviewFindingHistory}, plus the PR author. `null` when no transport is usable; THROWS on a
+ * transport failure or a history past the paging cap. The caller fails OPEN on both. */
+export async function fetchReviewFindingHistory(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<ReviewFindingHistory | null> {
+  const mode = githubTransport();
+  const viaGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  const prPath = `repos/${repo}/pulls/${number}`;
+  const path = `${prPath}/comments?per_page=100`;
+  let author: unknown;
+  let raw: unknown[] = [];
+  if (viaGh) {
+    const pr: unknown = JSON.parse(await runGh(["api", prPath], { site: "github.fetch-review-findings" }));
+    author = isRecord(pr) && isRecord(pr.user) ? pr.user.login : null;
+    const out = await runGh(["api", "--paginate", "--slurp", path], { site: "github.fetch-review-findings" });
+    const pages: unknown = JSON.parse(out);
+    if (!Array.isArray(pages)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+    for (const page of pages) if (Array.isArray(page)) raw.push(...page);
+  } else {
+    if (!token) return null;
+    const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
+    const pr = await githubFetch(`https://api.github.com/${prPath}`, { site: "github.fetch-review-findings", headers });
+    if (!pr.ok) throw await githubHttpErrorFrom(pr);
+    const prJson: unknown = await pr.json();
+    author = isRecord(prJson) && isRecord(prJson.user) ? prJson.user.login : null;
+    const MAX_PAGES = 20;
+    raw = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, { site: "github.fetch-review-findings", headers });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const batch: unknown = await r.json();
+      if (!Array.isArray(batch)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+      raw.push(...batch);
+      if (batch.length < 100) break;
+      if (page === MAX_PAGES && /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "")) {
+        throw new Error(`github review comments truncated: ${repo}#${number} exceeds ${MAX_PAGES * 100}-comment paging cap`);
+      }
+    }
+  }
+  return { prAuthor: typeof author === "string" ? author : null, comments: raw.map(toReviewFinding) };
+}
+
+/** Project one REST pull-request review comment to a {@link ReviewFinding}. Pure. */
+export function toReviewFinding(c: unknown): ReviewFinding {
+  if (!isRecord(c)) return { path: null, commit: null, createdAt: null, author: null, isReply: false };
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return {
+    path: str(c.path),
+    commit: str(c.original_commit_id) ?? str(c.commit_id),
+    createdAt: str(c.created_at),
+    author: isRecord(c.user) ? str(c.user.login) : null,
+    isReply: c.in_reply_to_id !== undefined && c.in_reply_to_id !== null,
+    isAck: isAckBody(str(c.body) ?? ""),
+  };
+}
+
 // ── Review-comment convergence gate (don't converge with unaddressed comments) ──────────────
 //
 // A PR must not be declared converged while Copilot still has unaddressed review comments. Two
@@ -320,6 +416,9 @@ export async function fetchPrReviews(
 
 /** One PR review thread, narrowed to what the convergence gate needs. */
 export interface ReviewThread {
+  /** The thread's GraphQL node id (issue #1629: needed to `resolveReviewThread`). Optional — absent on
+   * fixtures/reads that don't carry it, which makes the thread un-resolvable by the app (left as-is). */
+  id?: string;
   isResolved: boolean;
   path: string | null;
   bodies: string[];
@@ -328,6 +427,11 @@ export interface ReviewThread {
    * on reads/fixtures that don't carry it, which classifies the thread as non-operator (unchanged). */
   rootLogin?: string | null;
   rootAssociation?: string | null;
+  /** The LAST comment's author login / `authorAssociation` (issue #1629: the app only auto-resolves a
+   * thread whose closing reply came from a trusted author — the attribution marker alone is editable,
+   * spoofable comment text). Optional — absent ⇒ untrusted (fail closed). */
+  lastLogin?: string | null;
+  lastAssociation?: string | null;
   /** Every comment's REST `databaseId` (issue #1018: links a review-summary finding's
    * `#discussion_r<id>` anchor to its live thread). Decimal STRINGS sourced from GraphQL
    * `fullDatabaseId` (a BigInt scalar) so ids above 2^31-1 — which the deprecated `Int` `databaseId`
@@ -589,6 +693,36 @@ export function reconcileReviewOpenFindings(
   return [];
 }
 
+/** True iff a head-current review's open-finding summary is FULLY accounted for by known live
+ * threads (issue #1701): no "needs a closer look", at least one count section, every section lists
+ * exactly N items, and every item links only to threads that exist (resolved OR not). Such a summary
+ * adds nothing beyond its threads, so the threads' own routing (routine remediation vs escalation)
+ * decides — the open threads still block. A summary-only / unknown / mismatched finding → false
+ * (fail closed, keeps the #923 safeguard). Pure; unit-tested. */
+export function isSummaryThreadBacked(reviewBody: string | null | undefined, threads: readonly ReviewThread[]): boolean {
+  const findings = parseReviewOpenFindings(reviewBody);
+  if (findings.length === 0 || findings.includes("needs a closer look")) return false;
+  const body = reviewBody ?? "";
+  const knownIds = new Set<string>();
+  for (const t of threads) for (const id of t.commentIds ?? []) knownIds.add(id);
+  const sectionRe =
+    /<summary>(?:<strong>)?\s*(?:(\d+)\s+open\s+issues?|Open\s*\((\d+)\))\s*(?:<\/strong>)?\s*<\/summary>([\s\S]*?)(?:<\/details>|$)/gi;
+  let sections = 0;
+  for (const m of body.matchAll(sectionRe)) {
+    const n = Number(m[1] ?? m[2]);
+    if (!(n > 0)) continue;
+    sections++;
+    if (/<details\b|<summary\b/i.test(m[3])) return false;
+    const items = m[3].split(/\r?\n/).filter((l) => /^\s*[-*]\s+\S/.test(l));
+    if (items.length !== n) return false;
+    for (const l of items) {
+      const ids = discussionLinkIds(l);
+      if (ids.length === 0 || !ids.every((id) => knownIds.has(id))) return false;
+    }
+  }
+  return sections > 0;
+}
+
 /** Thread comment ids linked from ONE summary item — taken ONLY from real markdown link
  * DESTINATIONS (`](…#discussion_r<id>)`), never from literal prose or code spans: a summary-only item
  * that merely MENTIONS `#discussion_r11` must not borrow thread 11's resolution (fail closed). Code
@@ -698,6 +832,12 @@ function canonicalAckKeys(body: string): string[] {
     if (nw) keys.push(advisoryStableKey(nw[1], nw[2]));
   }
   return keys;
+}
+
+/** True when a single comment body carries a canonical `nano-ack: <path> :: <text>` marker — the
+ * per-comment form of {@link canonicalAckKeys}, used by the churn detector to drop ack roots. */
+export function isAckBody(body: string): boolean {
+  return canonicalAckKeys(body).length > 0;
 }
 
 /** True when a review thread is a DEDICATED `nano-ack:` acknowledgement thread — one whose ROOT
@@ -849,6 +989,7 @@ export interface ReviewThreadsResponse {
         reviewThreads?: {
           pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
           nodes?: {
+            id?: string | null;
             isResolved?: boolean;
             path?: string | null;
             comments?: { pageInfo?: { hasNextPage?: boolean } | null; nodes?: { databaseId?: number | null; fullDatabaseId?: string | number | null; body?: string; authorAssociation?: string | null; author?: { login?: string | null } | null }[] };
@@ -883,7 +1024,9 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
     threads: nodes.map((t) => {
       const comments = t.comments?.nodes ?? [];
       const root = comments[0];
+      const last = comments[comments.length - 1];
       return {
+        ...(typeof t.id === "string" && t.id !== "" ? { id: t.id } : {}),
         isResolved: !!t.isResolved,
         path: t.path ?? null,
         bodies: comments.map((c) => c.body ?? ""),
@@ -896,6 +1039,8 @@ export function parseReviewThreadsPage(payload: ReviewThreadsResponse): ReviewTh
         })(),
         ...(root?.author?.login ? { rootLogin: root.author.login } : {}),
         ...(root?.authorAssociation ? { rootAssociation: root.authorAssociation } : {}),
+        ...(last?.author?.login ? { lastLogin: last.author.login } : {}),
+        ...(last?.authorAssociation ? { lastAssociation: last.authorAssociation } : {}),
         ...(t.comments?.pageInfo?.hasNextPage === true ? { commentsTruncated: true } : {}),
       };
     }),
@@ -920,7 +1065,7 @@ export async function fetchReviewThreads(
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
-      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
+      "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}}}",
   );
   const mode = githubTransport();
   const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
@@ -967,6 +1112,46 @@ export async function fetchReviewThreads(
   return null;
 }
 
+/** Fetch ONE review thread by its GraphQL node id (issue #1629 review: the per-mutation revalidation
+ * reads just the thread it is about to resolve, not the whole PR). `null` when no transport is usable
+ * or the node is missing/not a review thread (fail closed); THROWS on a transport failure so a
+ * transient error reaches the caller's retry handling instead of being mistaken for state. */
+export async function fetchReviewThreadById(threadId: string, token: string): Promise<ReviewThread | null> {
+  const query = withRateLimitCost(
+    "query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved path comments(first:100){pageInfo{hasNextPage}nodes{fullDatabaseId databaseId body authorAssociation author{login}}}}}}",
+  );
+  const mode = githubTransport();
+  const useGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  if (!useGh && !token) return null;
+  let payload: unknown;
+  if (useGh) {
+    payload = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `id=${threadId}`], { site: "github.fetch-review-thread" }));
+    throwOnGraphqlErrors(payload);
+  } else {
+    const r = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-review-thread",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { id: threadId } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  }
+  return parseReviewThreadNode(payload);
+}
+
+/** Parse a `node(id:)` review-thread payload into a {@link ReviewThread}; `null` when absent. Pure. */
+export function parseReviewThreadNode(payload: unknown): ReviewThread | null {
+  if (!isRecord(payload) || !isRecord(payload.data) || !isRecord(payload.data.node)) return null;
+  const node = payload.data.node;
+  if (typeof node.id !== "string" || node.id === "" || typeof node.isResolved !== "boolean") return null;
+  const parsed = parseReviewThreadsPage({
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [node as never] } } } },
+  });
+  return parsed?.threads[0] ?? null;
+}
+
 // ── Copilot re-request (review-wait liveness) ───────────────────────────────
 // A PR parked in `waiting_review` blocks on a *fresh* Copilot review. Copilot won't
 // spontaneously re-review a round with no new commit, and routinely dismisses a re-request, so
@@ -982,7 +1167,7 @@ export const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
 /** The `requested_reviewers` GET surfaces the pending Copilot reviewer under its *display* login
  * `Copilot`, whereas the POST requires the `[bot]` login above — so a pending check must match
  * either spelling. */
-function isCopilot(login: string | undefined): boolean {
+export function isCopilot(login: string | undefined): boolean {
   return login === "Copilot" || login === COPILOT_REVIEWER;
 }
 
@@ -993,16 +1178,18 @@ export async function hasPendingCopilotReviewer(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
   const path = `repos/${repo}/pulls/${number}/requested_reviewers`;
+  const timeoutMs = opts.timeoutMs ?? 0;
   let users: { login?: string }[];
   if (await useGh()) {
-    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.has-pending-copilot-reviewer" });
+    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.has-pending-copilot-reviewer", timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     users = (JSON.parse(out) as { users?: { login?: string }[] }).users ?? [];
   } else {
     if (!token) return null;
-    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.has-pending-copilot-reviewer",
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.has-pending-copilot-reviewer", ...fetchSignal(timeoutMs),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -1021,14 +1208,18 @@ export async function requestCopilotReview(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<"requested" | "unavailable" | null> {
   const path = `repos/${repo}/pulls/${number}/requested_reviewers`;
+  // `opts.timeoutMs` (issue #1470 review) propagates a caller's deadline into the transport, so an
+  // abandoned request kills the `gh` child / aborts the fetch instead of surviving as a late duplicate.
+  const timeoutMs = opts.timeoutMs ?? 0;
   if (await useGh()) {
     try {
       // `gh pr edit --add-reviewer @copilot` (issue #951): the REST POST with the bot login can add a
       // `review_requested` event yet never start Copilot (`copilot_work_started` never appears); the
       // gh-native @copilot reviewer path is the one that reliably triggers the review.
-      await runGh(["pr", "edit", String(number), "--repo", repo, "--add-reviewer", "@copilot"], { site: "github.request-copilot-review" });
+      await runGh(["pr", "edit", String(number), "--repo", repo, "--add-reviewer", "@copilot"], { site: "github.request-copilot-review", timeoutMs });
       return "requested";
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1041,7 +1232,7 @@ export async function requestCopilotReview(
     }
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.request-copilot-review",
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.request-copilot-review", ...fetchSignal(timeoutMs),
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -1087,8 +1278,9 @@ export async function isCopilotReviewInFlight(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
-  const read = await readPrTimeline(repo, number, token);
+  const read = await readPrTimeline(repo, number, token, opts);
   if (read === null || !read.complete) return null;
   return copilotReviewInFlight(read.events);
 }
@@ -1207,6 +1399,46 @@ export async function useGh(): Promise<boolean> {
   return mode === "gh" || (mode === "auto" && (await isGhAvailable()));
 }
 
+/** On the gh transport, read `apiPath` through the shared keep-alive client (issue #1858) instead of a
+ * `gh` subprocess, so sequential reads reuse one connection and a dropped connect fails fast. Returns
+ * `undefined` when the client is disabled or holds no token — the caller then falls back to `gh`. */
+export async function readViaHttpClient(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<unknown | undefined> {
+  const r = await readViaHttpClientPage(apiPath, opts);
+  return r === undefined ? undefined : r.json;
+}
+
+/** {@link readViaHttpClient} plus whether the response advertised a `Link: rel="next"` page, so a
+ * capped pager can fail closed on truncation. Like `runGh`, the read honours the transport's default
+ * deadline ({@link githubDeadlineMs}), the ambient cancellation scope ({@link githubCancelSignal}) and a
+ * worker's in-job read retry ({@link scopedReadRetry}, whole-call budget). */
+export async function readViaHttpClientPage(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ json: unknown; hasNext: boolean } | undefined> {
+  if (!githubHttpClientEnabled()) return undefined;
+  const client = sharedGithubHttpClient();
+  // The token lookup counts against the caller's deadline and cancellation (it can wait on `gh auth token`).
+  const started = Date.now();
+  const lookupSignal = githubCancelSignal(AbortSignal.any([AbortSignal.timeout(githubDeadlineMs(opts.timeoutMs)), ...(opts.signal ? [opts.signal] : [])]));
+  if (!(await client.hasToken(lookupSignal))) return undefined;
+  const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? Math.max(1, opts.timeoutMs - (Date.now() - started)) : opts.timeoutMs;
+  return await scopedReadRetry(
+    true,
+    async (left) => {
+      const signal = githubCancelSignal(opts.signal);
+      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? timeoutMs), ...(signal ? { signal } : {}) });
+      if (r.status < 200 || r.status > 299) throw githubHttpError(r, r.body);
+      let json: unknown;
+      try {
+        json = JSON.parse(r.body);
+      } catch (err) {
+        throw new GithubReadError(`github malformed JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { json, hasNext: /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "") };
+    },
+    undefined,
+    opts.signal,
+    timeoutMs,
+  );
+}
+
 /** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
  * token transport's per-response `recordGithubQuota` never sees gh traffic. Sample `gh api
  * rate_limit` (free — it does not count against the quota) so poll pacing works in gh mode too.
@@ -1261,6 +1493,12 @@ export async function fetchPrMeta(
   timeoutMs?: number,
 ): Promise<PrMeta | null> {
   if (await useGh()) {
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    if (viaClient !== undefined) {
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const p = viaClient as { title?: string; body?: string | null; head?: { ref?: string | null }; base?: { ref?: string | null }; created_at?: string | null };
+      return { title: p.title ?? null, body: p.body ?? "", headRef: p.head?.ref ?? null, baseRef: p.base?.ref ?? null, createdAt: p.created_at ?? null };
+    }
     const out = await runGh(
       ["pr", "view", String(number), "--repo", repo, "--json", "title,body,headRefName,baseRefName,createdAt"],{ site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? undefined : { timeoutMs }) },
     );
@@ -1313,10 +1551,13 @@ export async function fetchIssueTitle(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
 ): Promise<string | null> {
+  // Bounded on BOTH transports (issue #1259 review): it is awaited by `startFeature`, which the
+  // follow-up dispatch runs inside `pollOnce`, so a hung read must not stall the poll loop.
   try {
     if (await useGh()) {
-      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title" });
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title"], { site: "github.fetch-issue-title", timeoutMs });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { title?: string };
       return j.title ?? null;
@@ -1324,6 +1565,7 @@ export async function fetchIssueTitle(
     if (!token) return null; // token mode with no token → no identity to fetch (caller falls back to the key)
     const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-title",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -1454,6 +1696,9 @@ export interface PrState {
    * `acceptedConclusions` precisely: EVERY retained gate must be accepted, and a settled rejection
    * routes to fix-ci even while a same-named sibling gate is still pending. */
   checkGateConclusions: Record<string, string[]>;
+  /** Issue #901: the producing app per gate, index-aligned with `checkGateConclusions`
+   * ({@link checkGateApps}). Optional: absent in token mode and on older snapshots. */
+  checkGateApps?: Record<string, (number | null)[]>;
   /** Whether the PR is a draft (a fresh head run is produced by marking it ready, not reopen). */
   isDraft: boolean;
   /** Current head commit. Used to scope one-shot merge-protocol nudges to a landing attempt. */
@@ -1526,6 +1771,11 @@ interface RollupEntry {
    * identity — never by array position, which can stamp one run's event onto another when the two
    * reads observe different runs (PR #957 review). Absent on legacy/un-enriched payloads. */
   databaseId?: number;
+  /** Issue #901 (PR #1396): the GitHub App that produced the check run (GraphQL
+   * `CheckRun.checkSuite.app.databaseId`), stamped by {@link applyRollupEvents}. A ruleset / branch
+   * protection can pin a required check to one app, so another app's same-named run neither
+   * satisfies nor blocks it. Absent on StatusContext entries and un-enriched payloads. */
+  appId?: number;
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -1559,7 +1809,10 @@ function checkKey(c: RollupEntry): string {
 function gateKey(c: RollupEntry): string {
   const event = (c.event || "").trim().toLowerCase();
   const name = checkKey(c);
-  return `${name.length}:${name}${event}`;
+  // Issue #901: the producing app is part of the gate identity, so a newer run of a same-named
+  // check from a DIFFERENT app never collapses away the required app's run.
+  const app = typeof c.appId === "number" ? String(c.appId) : "";
+  return `${name.length}:${name}${event.length}:${event}${app}`;
 }
 
 /** A run's ordering timestamp (newest wins): its completion, else its start, else its creation.
@@ -1611,6 +1864,28 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   return [...newest.values()];
 }
 
+/** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
+ * SAME order as {@link checkGateConclusions} (both iterate `latestRunPerCheck`), so index `i` of one
+ * names the app of index `i` of the other. `null` when the app is unknown (StatusContext /
+ * un-enriched run). */
+export function checkGateApps(rollup: RollupEntry[]): Record<string, (number | null)[]> {
+  const out: Record<string, (number | null)[]> = Object.create(null);
+  for (const c of latestRunPerCheck(rollup)) {
+    const name = checkKey(c);
+    const apps = out[name] ?? [];
+    apps.push(typeof c.appId === "number" ? c.appId : null);
+    out[name] = apps;
+  }
+  return out;
+}
+
+/** The ONE set of settled check conclusions counted as a hard failure (issue #1423), shared by
+ * {@link failingCheckNames} and {@link checkConclusions} so a failure count can never omit a
+ * conclusion that a blocking verdict rejects. Covers every settled non-passing CheckRun conclusion
+ * and StatusContext state (`STALE` included): a red required check concluding STALE must route to
+ * fix-ci, not escalate with `failingChecks: 0`. */
+export const HARD_FAILURE_CONCLUSIONS: ReadonlySet<string> = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"]);
+
 /** Names of the checks whose result is a hard failure (as opposed to pending/success). Covers
  * both the CheckRun shape (`conclusion` + `name`/`workflowName`) and the legacy StatusContext
  * shape (`state` + `context`). The names are what the CI-fix agent is handed so it knows which
@@ -1619,9 +1894,11 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
  * run on the identical head SHA is not counted as a failing gate (issue #348). A name is failed
  * when ANY non-superseded gate of that name is failed (issue #955): a green `push` run must not
  * satisfy a red `pull_request` run of the same name, so the names are deduped to the display name —
- * the required context (e.g. `build`) the fix-ci agent has to make green. */
+ * the required context (e.g. `build`) the fix-ci agent has to make green. `STALE` counts as failing
+ * (PR #1396): `githubRequiredChecksVerdict` blocks on it, so omitting it here left `failingChecks` 0 and
+ * escalated without spending the CI-fix budget. */
 export function failingCheckNames(rollup: RollupEntry[]): string[] {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const names: string[] = [];
   const seen = new Set<string>();
   for (const c of latestRunPerCheck(rollup)) {
@@ -1724,15 +2001,15 @@ export function checkGateConclusions(rollup: RollupEntry[]): Record<string, stri
 }
 
 /** The ground-truth conclusion of each head check, keyed by check name — a SINGLE value per name,
- * reduced from {@link checkGateConclusions} failure-first: a hard failure (`FAILURE`, `TIMED_OUT`,
- * `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `ERROR`) on ANY non-superseded gate wins over
+ * reduced from {@link checkGateConclusions} failure-first: a hard failure
+ * ({@link HARD_FAILURE_CONCLUSIONS}, `STALE` included) on ANY non-superseded gate wins over
  * another gate's green (a green `push` run must not satisfy a red required `pull_request` run of
  * the same name, issue #955), then a concluded result wins over a still-in-flight `""`, so a pending
  * gate never masks a settled one. This is the lossy single-conclusion projection kept for callers
  * that want one answer per name; the mergeability gate uses {@link checkGateConclusions} instead so
  * no retained gate's terminal conclusion is collapsed away before `acceptedConclusions` is honoured. */
 export function checkConclusions(rollup: RollupEntry[]): Record<string, string> {
-  const bad = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+  const bad = HARD_FAILURE_CONCLUSIONS;
   const out: Record<string, string> = {};
   for (const [name, gates] of Object.entries(checkGateConclusions(rollup))) {
     let best = "";
@@ -1856,6 +2133,41 @@ export async function cancelPendingAutoMerge(
   return after !== undefined && !after.armed;
 }
 
+/** Resolve ONE review thread by its GraphQL node id (`resolveReviewThread`, issue #1629). `true` when
+ * GitHub confirms the thread resolved, `false` on a refused/errored mutation, `null` with no usable
+ * transport. A TRANSIENT failure (network, timeout, 5xx, rate limit — incl. an HTTP-200 GraphQL
+ * `RATE_LIMITED`) is rethrown so the caller re-polls and re-validates the thread before retrying,
+ * instead of treating it as a definitive refusal (issue #1661). Runs under the PR write fence (`withPrWrite`) so a snapshot cached before
+ * the resolution is dropped and no merge poll reuses the stale unresolved-thread count. */
+export async function resolveReviewThread(
+  repo: string,
+  number: number | string,
+  threadId: string,
+  token: string,
+  timeoutMs = 15_000,
+): Promise<boolean | null> {
+  return await withPrWrite(repo, number, () => resolveReviewThreadUnfenced(threadId, token, timeoutMs));
+}
+
+async function resolveReviewThreadUnfenced(threadId: string, token: string, timeoutMs: number): Promise<boolean | null> {
+  const call = await strictGraphql(token, timeoutMs);
+  if (call === null) return null;
+  try {
+    // ONE attempt, no in-process retry: a retry here would skip the caller's fresh-thread read and
+    // ownership guard. A transient failure is rethrown so the caller re-polls, and the next pass re-runs
+    // the WHOLE guarded operation (re-read + disposition + ownership) before mutating again.
+    const res = await call("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    const thread =
+      isRecord(res) && isRecord(res.data) && isRecord(res.data.resolveReviewThread) && isRecord(res.data.resolveReviewThread.thread)
+        ? res.data.resolveReviewThread.thread
+        : null;
+    return thread !== null && thread.isResolved === true;
+  } catch (err) {
+    if (classifyGithubError(err).transient) throw err;
+    return false;
+  }
+}
+
 type StrictGraphql = (query: string, vars: Record<string, string | number>) => Promise<unknown>;
 
 /** A GraphQL caller over the active transport that THROWS on any `errors` (PR #1314 review): a PARTIAL
@@ -1884,6 +2196,11 @@ async function strictGraphql(token: string, timeoutMs: number): Promise<StrictGr
   };
   return async (query, vars) => {
     const res = await rawCall(query, vars);
+    // An HTTP-200 GraphQL RATE_LIMITED payload is a TRANSIENT failure: surface it as the classified
+    // rate-limit error (not the generic one below) so callers re-poll rather than fail definitively.
+    if (isRecord(res) && Array.isArray(res.errors) && res.errors.some((e) => isRecord(e) && e.type === "RATE_LIMITED")) {
+      throwOnGraphqlErrors(res);
+    }
     if (!isRecord(res) || ("errors" in res && res.errors != null && !(Array.isArray(res.errors) && res.errors.length === 0))) {
       throw new Error("GraphQL response carried errors");
     }
@@ -2055,7 +2372,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = { event: string; databaseId?: number };
+  type Stamp = { event?: string; databaseId?: number; appId?: number };
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2067,12 +2384,19 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { workflowRun?: { event?: string | null } | null } | null;
+      checkSuite?: { app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
-    const event = n.checkSuite?.workflowRun?.event;
-    if (typeof event !== "string" || event.trim() === "") continue; // unreadable run — nothing to stamp
-    const stamp: Stamp = { event, ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}) };
+    const rawEvent = n.checkSuite?.workflowRun?.event;
+    const event = typeof rawEvent === "string" && rawEvent.trim() !== "" ? rawEvent : undefined;
+    const appId = n.checkSuite?.app?.databaseId;
+    // A non-Actions app's run has no workflow event but still has its app identity (PR #1396).
+    if (event === undefined && typeof appId !== "number") continue; // unreadable run — nothing to stamp
+    const stamp: Stamp = {
+      ...(event !== undefined ? { event } : {}),
+      ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
+      ...(typeof appId === "number" ? { appId } : {}),
+    };
     if (typeof n.detailsUrl === "string" && n.detailsUrl !== "") {
       byUrl.set(n.detailsUrl, byUrl.has(n.detailsUrl) ? null : stamp);
     }
@@ -2083,7 +2407,8 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     nodeBuckets.set(bucketKey(name, startedAt), bucket);
   }
   const stampEntry = (entry: RollupEntry, stamp: Stamp): void => {
-    entry.event = stamp.event;
+    if (stamp.event !== undefined) entry.event = stamp.event;
+    if (stamp.appId !== undefined) entry.appId = stamp.appId;
     if (stamp.databaseId !== undefined) entry.databaseId = stamp.databaseId;
   };
   const rollupBuckets = new Map<string, RollupEntry[]>();
@@ -2092,8 +2417,12 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     const url = entry.detailsUrl;
     if (typeof url === "string" && url !== "" && byUrl.has(url)) {
       const stamp = byUrl.get(url);
-      if (stamp) stampEntry(entry, stamp);
-      continue; // joined (or ambiguous) by identity — never fall back to the heuristic bucket
+      if (stamp) {
+        stampEntry(entry, stamp);
+        continue; // joined by identity — never fall back to the heuristic bucket
+      }
+      // A SHARED url (e.g. an external app's one dashboard link for several checks) identifies
+      // nothing: fall through to the `(name, startedAt)` bucket instead of dropping the app id.
     }
     const name = entry.name || entry.workflowName || "";
     const startedAt = entry.startedAt ?? "";
@@ -2113,8 +2442,8 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       continue;
     }
     const event = nodeBucket[0].event;
-    if (!nodeBucket.every((st) => st.event === event)) continue;
-    for (const entry of entries) entry.event = event; // databaseId is ambiguous here — not stamped
+    if (event === undefined || !nodeBucket.every((st) => st.event === event)) continue;
+    for (const entry of entries) entry.event = event; // databaseId / appId are ambiguous here — not stamped
   }
 }
 
@@ -2125,7 +2454,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
 export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{workflowRun{event}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{app{databaseId} workflowRun{event}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -2233,12 +2562,12 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
       // A non-2xx HTTP response (429/5xx/403 with a REST-style `message` body) is a transport failure:
       // throw it classified (status + Retry-After) rather than handing it on as an empty payload. A
       // HTTP-200 GraphQL error payload (gh exits non-zero for it too) IS returned for batch handling.
-      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr);
+      if (parsed.status !== null ? parsed.status < 200 || parsed.status > 299 : !r.ok) throw ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut);
       let payload: unknown;
       try {
         payload = JSON.parse(parsed.body);
       } catch {
-        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr);
+        throw r.ok ? new GithubReadError("gh api graphql: unparseable response") : ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut);
       }
       return { payload, headers: bag };
     }
@@ -2260,9 +2589,10 @@ export function snapshotGraphqlPost(token: string): GraphqlPost {
 export async function prefetchPrSnapshots(
   refs: PrRef[],
   token: string,
-  opts: { post?: GraphqlPost; site?: string } = {},
+  opts: { post?: GraphqlPost; site?: string; retain?: boolean } = {},
 ): Promise<RefreshStats | null> {
-  prSnapshots.retain(refs);
+  // `retain: false` (issue #1421 review-only sweep) refreshes a SUBSET without evicting the rest.
+  if (opts.retain !== false) prSnapshots.retain(refs);
   if (!opts.post && !(await useGh())) return null;
   try {
     return await refreshPrSnapshots(prSnapshots, opts.post ?? snapshotGraphqlPost(token), refs, { site: opts.site ?? "poller" });
@@ -2308,6 +2638,7 @@ export async function prStateFromSnapshot(
     presentCheckNames: allCheckNames(rollup),
     pendingCheckNames: pendingCheckNames(rollup),
     checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,
@@ -2395,6 +2726,7 @@ async function fetchPrStateGhPaged(
       presentCheckNames: allCheckNames(rollup),
       pendingCheckNames: pendingCheckNames(rollup),
       checkGateConclusions: checkGateConclusions(rollup),
+      checkGateApps: checkGateApps(rollup),
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
       mergeQueueEntry,
@@ -2539,6 +2871,23 @@ export async function fetchPrFiles(
   // AbortSignal spans every token-mode page request and body read (#1137 review: the overlap pass
   // awaits this under the repo-wide overlap lock, so a stalled request must not hold it).
   const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken(signal))) {
+    const files: string[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
+      // Fail CLOSED on an unavailable or malformed page: treating it as empty would silently return a
+      // partial list (e.g. a 401-refresh that lost the token mid-pager) and miss an overlap.
+      if (r === undefined) throw new Error(`github pr files unavailable: ${repo}#${number} page ${page} could not be read`);
+      if (!Array.isArray(r.json)) throw new Error(`github pr files malformed: ${repo}#${number} page ${page} is not an array`);
+      const batch: unknown[] = r.json;
+      for (const f of batch) if (typeof f === "object" && f !== null && "filename" in f && typeof f.filename === "string" && f.filename !== "") files.push(f.filename);
+      // Fail CLOSED on truncation, exactly like the token pager: the cap still advertising `rel="next"`
+      // means files beyond 500 were not read, and an incomplete list could miss an overlap.
+      if (page === 5 && r?.hasNext) throw new Error(`github pr files truncated: ${repo}#${number} exceeds 500-file paging cap`);
+      if (batch.length < 100 || !r?.hasNext) break;
+    }
+    return files;
+  }
   if (await useGh()) {
     const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "files"], { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2605,6 +2954,74 @@ export async function updatePrBody(
   throw await githubHttpErrorFrom(r);
 }
 
+/** Replace a PR's title (issue #363: the conventional-title heal). `null` when no transport is usable. */
+export async function updatePrTitle(
+  repo: string,
+  number: number | string,
+  title: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `title=${title}`], { site: "github.update-pr-title", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-title",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ title }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
+/** Retarget a PR onto a new base branch (issue #899: the dead-end-base auto-retarget). `null` when no transport is usable. */
+export async function updatePrBase(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  // Under the PR write fence: a snapshot cached against the OLD base (its CLEAN/check state) must not
+  // be reused by the waiting_merge poller after the retarget.
+  return await withPrWrite(repo, number, () => updatePrBaseUnfenced(repo, number, base, token, timeoutMs));
+}
+
+async function updatePrBaseUnfenced(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `base=${base}`], { site: "github.update-pr-base", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-base",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ base }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
  * the head branch's OWNING repository as `owner/repo` — the FORK for a cross-repo PR, else the base
  * repo — so a caller that resolves the head ref (e.g. the no-progress head reader, #786) queries the
@@ -2615,30 +3032,39 @@ export async function fetchPrHead(
   repo: string,
   number: number | string,
   token: string,
-  opts: { timeoutMs?: number } = {},
-): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null } | null> {
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ headRef: string | null; headSha: string | null; baseRef: string | null; headRepo: string | null; headDefaultBranch: string | null; maintainerCanModify?: boolean } | null> {
   // `timeoutMs` (optional; 0/absent = unbounded, the historical behaviour) bounds BOTH transports —
   // the gh subprocess, and the token-mode request INCLUDING its body read (one AbortSignal) — so an
   // awaited caller on the poll loop (Adopt's fork preflight, #1223) can never stall on a hung read.
   const timeoutMs = opts.timeoutMs ?? 0;
+  // Both transports read the SAME REST pull object, so the head repository's `default_branch` (which
+  // `gh pr view --json` cannot surface) reaches the fork classifier on either path (issue #1441).
+  type PullHead = { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null; default_branch?: string | null } | null }; base?: { ref?: string | null }; maintainer_can_modify?: boolean | null };
+  const parse = (j: PullHead) => ({
+    headRef: j.head?.ref ?? null,
+    headSha: j.head?.sha ?? null,
+    baseRef: j.base?.ref ?? null,
+    headRepo: j.head?.repo?.full_name ?? null,
+    headDefaultBranch: j.head?.repo?.default_branch ?? null,
+    maintainerCanModify: j.maintainer_can_modify === true,
+  });
   if (await useGh()) {
-    const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner"], { site: "github.fetch-pr-head", timeoutMs });
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(out) as { headRefName?: string | null; headRefOid?: string | null; baseRefName?: string | null; headRepository?: { name?: string | null } | null; headRepositoryOwner?: { login?: string | null } | null };
-    const owner = j.headRepositoryOwner?.login;
-    const name = j.headRepository?.name;
-    const headRepo = owner && name ? `${owner}/${name}` : null;
-    return { headRef: j.headRefName ?? null, headSha: j.headRefOid ?? null, baseRef: j.baseRefName ?? null, headRepo };
+    if (viaClient !== undefined) return parse(viaClient as PullHead);
+    const out = await runGh(["api", `repos/${repo}/pulls/${number}`, "-H", "Accept: application/vnd.github+json"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    return parse(JSON.parse(out) as PullHead);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    ...fetchSignal(timeoutMs, opts.signal),
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const j = (await r.json()) as { head?: { ref?: string | null; sha?: string | null; repo?: { full_name?: string | null } | null }; base?: { ref?: string | null } };
-  return { headRef: j.head?.ref ?? null, headSha: j.head?.sha ?? null, baseRef: j.base?.ref ?? null, headRepo: j.head?.repo?.full_name ?? null };
+  return parse((await r.json()) as PullHead);
 }
 
 /** The head commit SHA of `branch` on `repo`, read from the git-ref endpoint
@@ -2652,6 +3078,7 @@ export async function fetchBranchHead(
   repo: string,
   branch: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
   // Honor the documented no-transport contract at this public boundary, exactly like the sibling
   // readers `fetchPrHead`/`fetchPrBase`: with no `gh` CLI and no token there is no usable transport,
@@ -2659,7 +3086,7 @@ export async function fetchBranchHead(
   // throws in that case for `ensureBaseBranch`'s callers, which treat a missing transport as a hard
   // failure; this wrapper's `Promise<string | null>` contract promises `null` instead.
   if (!(await useGh()) && !token) return null;
-  return branchHeadSha(repo, branch, token);
+  return branchHeadSha(repo, branch, token, undefined, opts.signal);
 }
 
 /** The branch head SHA, or `null` ONLY when a successful read found no such ref (404) — issue #1198's
@@ -2703,18 +3130,19 @@ const DEFAULT_BRANCH_TTL_MS = 5 * 60_000;
 
 /** The repo's default branch (e.g. `main`), memoized per repo for 5 min. A PR that targets the
  * default branch can never be a dead-end, so the guard short-circuits on it. `null` when no
- * transport is usable. */
-export async function fetchDefaultBranch(repo: string, token: string): Promise<string | null> {
+ * transport is usable. `opts.timeoutMs` (issue #1423) bounds the WHOLE lookup — the `gh` process, or
+ * the REST request AND its body read under one shared signal — so a poll-path caller cannot stall. */
+export async function fetchDefaultBranch(repo: string, token: string, opts: { timeoutMs?: number } = {}): Promise<string | null> {
   const hit = defaultBranchCache.get(repo);
   if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.name;
   let name: string | null = null;
   if (await useGh()) {
-    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch" });
+    const out = await runGh(["repo", "view", repo, "--json", "defaultBranchRef"], { site: "github.fetch-default-branch", timeoutMs: opts.timeoutMs });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const j = JSON.parse(out) as { defaultBranchRef?: { name?: string } };
     name = j.defaultBranchRef?.name ?? null;
   } else if (token) {
-    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch",
+    const r = await githubFetch(`https://api.github.com/repos/${repo}`, { site: "github.fetch-default-branch", ...fetchSignal(opts.timeoutMs ?? 0),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -2734,17 +3162,16 @@ export function resetDefaultBranchCache(): void {
   defaultBranchCache.clear();
 }
 
-/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
- *   • `landed`  — a merged PR exists from this branch → the branch is a dead-end target
- *   • `open`    — an open PR exists from it (still alive)
- *   • `unknown` — no PR references it, or no transport (ambiguous → never treated as dead-end)
- * The guard blocks a merge only on a positive `landed` signal, so a valid stacked merge is never
- * wrongly held. */
-export async function baseBranchLanded(
-  repo: string,
-  branch: string,
-  token: string,
-): Promise<"landed" | "open" | "unknown"> {
+/** One PR opened from a branch: its number, target branch and state. */
+export interface BranchPr {
+  number: number;
+  base: string;
+  merged: boolean;
+  open: boolean;
+}
+
+/** Every PR (up to 20) opened from `branch`, or `null` when no transport is usable. */
+export async function listBranchPrs(repo: string, branch: string, token: string): Promise<BranchPr[] | null> {
   if (await useGh()) {
     const out = await runGh([
       "pr",
@@ -2756,17 +3183,20 @@ export async function baseBranchLanded(
       "--state",
       "all",
       "--json",
-      "state",
+      "number,state,baseRefName",
       "--limit",
       "20",
     ], { site: "github.base-branch-landed" });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { state?: string }[];
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "OPEN")) return "open";
-    return "unknown";
+    const arr = JSON.parse(out) as { number?: number; state?: string; baseRefName?: string }[];
+    return arr.map((p) => ({
+      number: typeof p.number === "number" ? p.number : 0,
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
+      open: (p.state ?? "").toUpperCase() === "OPEN",
+      base: p.baseRefName ?? "",
+    }));
   }
-  if (!token) return "unknown";
+  if (!token) return null;
   const owner = repo.split("/")[0];
   const r = await githubFetch(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`,
@@ -2774,10 +3204,146 @@ export async function baseBranchLanded(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
-  if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-  if (arr.some((p) => (p.state ?? "").toLowerCase() === "open")) return "open";
+  const arr = (await r.json()) as { number?: number; state?: string; merged_at?: string | null; base?: { ref?: string } }[];
+  return arr.map((p) => ({
+    number: typeof p.number === "number" ? p.number : 0,
+    merged: Boolean(p.merged_at) || (p.state ?? "").toUpperCase() === "MERGED",
+    open: (p.state ?? "").toLowerCase() === "open",
+    base: p.base?.ref ?? "",
+  }));
+}
+
+/** The coarse landing verdict over a branch's PRs (see {@link baseBranchLanded}). Pure. */
+export function landedVerdict(prs: readonly BranchPr[], into?: string): "landed" | "landed-elsewhere" | "open" | "unknown" {
+  // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
+  // merged: the open one's commits have not landed, so it is never treated as landed.
+  if (prs.some((p) => p.open)) return "open";
+  const merged = prs.filter((p) => p.merged);
+  if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
   return "unknown";
+}
+
+/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
+ *   • `landed`           — a merged PR exists from this branch into `into` (when given)
+ *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
+ *   • `open`             — an open PR exists from it (still alive)
+ *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
+ * This is branch-NAME evidence only: a reused branch name can report an older revision's merge.
+ * The dead-end recovery therefore re-binds it to the revision that contains the child's fork point
+ * (`bindLandingEvidence` in baseGuard.ts, issue #1777) before acting on it. */
+export async function baseBranchLanded(
+  repo: string,
+  branch: string,
+  token: string,
+  into?: string,
+): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
+  const prs = await listBranchPrs(repo, branch, token);
+  return prs === null ? "unknown" : landedVerdict(prs, into);
+}
+
+/** The commit SHAs of a PR (its own commits, as of its merge for a merged PR), or `null` when no
+ * transport is usable, the list may be truncated (GitHub lists at most 250), or the PR's head was
+ * force-pushed (its final list can hide dropped commits; see {@link prHeadRewritten}) — the caller must
+ * then fail closed. Issue #1777: binds dead-end landing evidence to the landed revision. */
+export async function fetchPrCommitShas(repo: string, number: number, token: string): Promise<string[] | null> {
+  const path = `repos/${repo}/pulls/${number}/commits?per_page=100`;
+  let pages: unknown;
+  if (await useGh()) {
+    pages = JSON.parse(await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "github.pr-commits" }));
+  } else if (token) {
+    const all: unknown[] = [];
+    for (let page = 1; page <= 3; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
+        site: "github.pr-commits",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const j: unknown = await r.json();
+      if (!Array.isArray(j)) return null;
+      all.push(j);
+      if (j.length < 100) break;
+    }
+    pages = all;
+  } else {
+    return null;
+  }
+  if (!Array.isArray(pages)) return null;
+  const shas: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page)) return null;
+    for (const c of page) {
+      const sha: unknown = c && typeof c === "object" && "sha" in c ? c.sha : undefined;
+      if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return null;
+      shas.push(sha);
+    }
+  }
+  // GitHub caps this listing at 250 commits: a full list may be truncated, so it cannot prove absence.
+  if (shas.length >= 250) return null;
+  // A PR whose head was force-pushed may have DROPPED commits a child forked on (M-A-B → M-A while
+  // the child stays M-A-B-C): its final commit list no longer proves the child's parent boundary,
+  // so it is no evidence at all (issue #1777). Unreadable history fails closed the same way.
+  const rewritten = await prHeadRewritten(repo, number, token);
+  return rewritten === false ? shas : null;
+}
+
+/** Whether a PR's head branch was ever force-pushed while the PR existed (a `head_ref_force_pushed`
+ * timeline event), or `null` when the event history is unreadable/malformed. Issue #1777. */
+export function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "head_ref_force_pushed");
+}
+
+/** Whether a PR's BASE branch was force-pushed while the PR existed (a GraphQL `BaseRefForcePushedEvent`
+ * timeline item), or `null` when unreadable. A stacked child whose parent was rewritten (M-A-B → M-A) after the
+ * child PR opened sits on dropped parent commits its reviewers never saw as its own (issue #1777). */
+export function prBaseRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "base_ref_force_pushed");
+}
+
+async function prRefRewritten(
+  repo: string,
+  number: number,
+  token: string,
+  event: "head_ref_force_pushed" | "base_ref_force_pushed",
+): Promise<boolean | null> {
+  // The REST issue-events API surfaces only HEAD force-pushes, never base ones, so a REST read would
+  // answer `false` for a rewritten base and let dropped parent commits replay (issue #1777 review).
+  // The GraphQL timeline carries BOTH event types; `filteredCount` (NOT `totalCount`, which ignores
+  // `itemTypes` and counts every timeline item) over the filtered timeline needs no pagination, so absence is proven by a single read. Anything unreadable fails closed (`null`).
+  const itemType = event === "head_ref_force_pushed" ? "HEAD_REF_FORCE_PUSHED_EVENT" : "BASE_REF_FORCE_PUSHED_EVENT";
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[${itemType}]){filteredCount}}}}`;
+  let payload: unknown;
+  if (await useGh()) {
+    payload = JSON.parse(
+      await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`], { site: "github.pr-events" }),
+    );
+    throwOnGraphqlErrors(payload);
+  } else if (token) {
+    const r = await githubFetch("https://api.github.com/graphql", {
+      site: "github.pr-events",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  } else {
+    return null;
+  }
+  const count = dig(payload, ["data", "repository", "pullRequest", "timelineItems", "filteredCount"]);
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+  return count > 0;
+}
+
+function dig(v: unknown, path: string[]): unknown {
+  let cur: unknown = v;
+  for (const k of path) {
+    if (!cur || typeof cur !== "object" || !(k in cur)) return undefined;
+    cur = Reflect.get(cur, k);
+  }
+  return cur;
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is
@@ -2850,7 +3416,7 @@ export function requiredChecksVerdict(
   protocol?: MergeProtocol,
 ): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
-  if (required.length === 0) return "pass";
+  if (required.length === 0) return githubRequiredChecksVerdict(s, protocol?.githubRequiredChecks ?? []);
   // Token mode: the transport can't enumerate checks (`failingChecks === -1`), so the per-check lists
   // are empty and absence is indistinguishable from not-yet-run. Do NOT newly block/wait — fall
   // through to today's `mergeStateStatus` behaviour. (A real gh-mode head with no checks yet reports
@@ -2896,6 +3462,52 @@ export function requiredChecksVerdict(
   // A failing required check outranks a pending one: it needs fix-ci now, not more waiting.
   if (anyBlocked) return "blocked";
   if (anyPending) return "waiting";
+  return "pass";
+}
+
+/** Issue #901: a check GitHub requires — its context name and, when the rule pins one, the GitHub
+ * App id (`integration_id` in rulesets, `app_id` in classic protection) that must produce it. */
+export interface GithubRequiredCheck {
+  name: string;
+  appId?: number;
+  /** PR #1396: the policy source exposed only the context NAME, so whether it is app-pinned is
+   * unknown (distinct from an explicitly unpinned requirement). Such a requirement blocks only when
+   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate. */
+  appUnknown?: boolean;
+}
+
+/** Conclusions GitHub itself treats as satisfying a required status check. */
+const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+
+/** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
+ * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
+ * It only ever answers `blocked` (a GitHub-required check settled red on the head → fix-ci) or
+ * `pass`. Absence and pending stay GitHub's call (`mergeStateStatus`): a ruleset check that only
+ * runs on `merge_group` is legitimately absent from the head, and waiting on it would wedge the
+ * loop. Token mode (`failingChecks < 0`, checks unenumerable) keeps today's behaviour: `pass`. */
+export function githubRequiredChecksVerdict(
+  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps">,
+  githubRequired: readonly GithubRequiredCheck[],
+): "blocked" | "pass" {
+  if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
+  for (const { name, appId, appUnknown } of githubRequired) {
+    const apps = s.checkGateApps?.[name] ?? [];
+    const gates = s.checkGateConclusions[name] ?? [];
+    if (appUnknown && appId === undefined) {
+      const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
+      if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
+      continue;
+    }
+    for (let i = 0; i < gates.length; i++) {
+      // An app-pinned requirement is matched by name AND app (PR #1396): a run KNOWN to be another
+      // app's neither satisfies nor blocks it. A run whose app is unknown may be the pinned app's, so a
+      // red one still blocks (fail closed). Every run is checked — no green run ever satisfies it.
+      const app = apps[i];
+      if (appId !== undefined && typeof app === "number" && app !== appId) continue;
+      const conclusion = gates[i].toUpperCase();
+      if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
+    }
+  }
   return "pass";
 }
 
@@ -3070,6 +3682,11 @@ export interface MergeOptions {
    * the PR head moved since — gh `--match-head-commit`, REST `sha` — so a later, unreviewed head
    * can never be landed by a check-then-merge race. The refusal surfaces as a transient `retry`. */
   expectedHeadSha?: string;
+  /** Transport deadline (issue #1246): the gh child is killed / the REST request aborted past it.
+   * The merge worker calls this inside its dependency lock, so a hung call must never hold that lock.
+   * An expired call answers an UNCERTAIN `blocked` (GitHub may have accepted it), so the caller
+   * keeps its write-ahead reservation outstanding until the outcome is reconciled. Absent = unbounded. */
+  timeoutMs?: number;
 }
 export interface MergeResult {
   outcome: "merged" | "queued" | "blocked" | "retry";
@@ -3078,6 +3695,16 @@ export interface MergeResult {
    * 5xx): GitHub may still have armed auto-merge / enqueued the PR, so a caller holding a write-ahead
    * reservation must keep it outstanding until queue absence is confirmed (PR #1314 review). */
   uncertain?: boolean;
+  /** `true` when a confirmed `blocked` refusal has a KNOWN non-CI cause (a merge conflict, a draft PR):
+   * no CI fix can clear it, so the merge worker must never route it to fix-ci even when a check is
+   * red (PR #1396 review). Absent = cause unknown / possibly a check gate. */
+  nonCiRefusal?: boolean;
+}
+
+/** Known non-CI merge-refusal causes (gh's preflight and the REST endpoint's messages): a merge
+ * conflict or a draft PR. Pure; the ONE classifier for both transports. */
+export function isNonCiMergeRefusal(msg: string): boolean {
+  return /cannot be cleanly created|merge conflict|\bconflict(s|ing)?\b|\bis in draft\b|\bdraft (mode|pull request)\b/i.test(msg);
 }
 
 /** GitHub-flagged *retryable* merge races: the base (or head) branch advanced between the
@@ -3124,10 +3751,18 @@ export async function confirmMergedOnGitHub(
   repo: string,
   number: number | string,
   token: string,
+  opts: { timeoutMs?: number } = {},
 ): Promise<boolean | null> {
+  // `timeoutMs` (issue #1246 review) bounds the whole read — the gh child is killed / the fetch (and
+  // its body read) aborted — so a hung confirmation can't pin the caller's write fence. Expired → null.
+  const { timeoutMs } = opts;
+  if (timeoutMs !== undefined && timeoutMs <= 0) return null;
   try {
     if (await useGh()) {
-      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], { site: "github.confirm-merged-on-git-hub" });
+      const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "state,mergedAt"], {
+        site: "github.confirm-merged-on-git-hub",
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const v = JSON.parse(out) as { state?: string; mergedAt?: string | null };
       const view = { state: v.state ?? null, mergedAt: v.mergedAt ?? null };
@@ -3136,6 +3771,7 @@ export async function confirmMergedOnGitHub(
     }
     if (!token) return null;
     const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}`, { site: "github.confirm-merged-on-git-hub",
+      ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (!r.ok) return null;
@@ -3156,8 +3792,12 @@ async function verifiedMergeOutcome(
   number: number | string,
   token: string,
   detail: string,
+  deadlineAt?: number,
 ): Promise<MergeResult> {
-  if ((await confirmMergedOnGitHub(repo, number, token)) === true) return { outcome: "merged", detail };
+  // The confirmation shares the merge call's ONE deadline (issue #1246 review): only the remaining
+  // budget is spent, and an expired budget reads as unconfirmed → `queued` (reservation kept).
+  const opts = deadlineAt === undefined ? {} : { timeoutMs: deadlineAt - Date.now() };
+  if ((await confirmMergedOnGitHub(repo, number, token, opts)) === true) return { outcome: "merged", detail };
   return { outcome: "queued", detail: `${detail}; PR not confirmed merged on GitHub yet (awaiting landing)` };
 }
 
@@ -3166,7 +3806,9 @@ async function verifiedMergeOutcome(
  * reservation need be held); every unrecognised failure stays `uncertain` (it may be a transport
  * error after GitHub accepted the request). Pure; unit-tested. */
 export function classifyGhMergeFailure(msg: string): MergeResult {
-  if (/\bis not mergeable\b/i.test(msg)) return { outcome: "blocked", detail: msg };
+  if (/\bis not mergeable\b/i.test(msg)) {
+    return isNonCiMergeRefusal(msg) ? { outcome: "blocked", detail: msg, nonCiRefusal: true } : { outcome: "blocked", detail: msg };
+  }
   return { outcome: "blocked", detail: msg, uncertain: true };
 }
 
@@ -3191,18 +3833,20 @@ async function mergePrUnfenced(
   opts: MergeOptions,
 ): Promise<MergeResult | null> {
   const methodFlag = `--${opts.method}`;
+  // ONE absolute deadline for the whole call, including post-merge confirmation (issue #1246 review).
+  const deadlineAt = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
   if (await useGh()) {
     const args = ["pr", "merge", String(number), "--repo", repo, methodFlag];
     if (opts.admin) args.push("--admin");
     if (opts.expectedHeadSha) args.push("--match-head-commit", opts.expectedHeadSha);
     try {
-      const out = await runGh(args, { site: "github.merge-pr" });
+      const out = await runGh(args, { site: "github.merge-pr", ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }) });
       // gh prints "… will be added to the merge queue" when the branch requires one.
       if (/merge queue/i.test(out)) return { outcome: "queued", detail: out.trim() };
       // A zero exit is NOT proof the PR landed (issue #1221): gh exits 0 when it enables auto-merge or
       // hands the PR to an external queue without saying "merge queue", and the loop then recorded a
       // terminal `merged` for a PR GitHub still reports OPEN (orphaning it). Verify before terminal.
-      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged");
+      return await verifiedMergeOutcome(repo, number, token, out.trim() || "merged", deadlineAt);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // A merge-queue-required branch surfaces as an error on older gh; treat as queued when the
@@ -3215,8 +3859,11 @@ async function mergePrUnfenced(
     }
   }
   if (!token) return null;
-  const r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
+  let r: Response;
+  try {
+  r = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${number}/merge`, { site: "github.merge-pr",
     method: "PUT",
+    ...(opts.timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(opts.timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -3226,6 +3873,12 @@ async function mergePrUnfenced(
       opts.expectedHeadSha ? { merge_method: opts.method, sha: opts.expectedHeadSha } : { merge_method: opts.method },
     ),
   });
+  } catch (err) {
+    // An aborted (deadline) or failed transport is NOT a confirmed refusal: the PUT may have been
+    // applied before the error, so the answer is uncertain (issue #1246).
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `merge request did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
   if (r.ok) {
     // A 2xx from the REST merge endpoint does not guarantee the PR has *landed*: the body's
     // `merged` flag is authoritative, and a merge-queue-required branch is enrolled (not merged)
@@ -3237,14 +3890,24 @@ async function mergePrUnfenced(
     // `merged: true` in the merge PUT's own response IS GitHub's confirmation that the merge commit
     // exists; anything else is verified against the live PR before a terminal `merged` (issue #1221).
     if (body.merged === true) return { outcome: "merged", detail: "merged" };
-    return await verifiedMergeOutcome(repo, number, token, "merge accepted");
+    return await verifiedMergeOutcome(repo, number, token, "merge accepted", deadlineAt);
   }
-  const detail = `github ${r.status} ${r.statusText}: ${(await r.text()).slice(0, 300)}`.trim();
+  // The response BODY read shares the request's abort signal: a deadline that expires after the
+  // headers arrive rejects here, and must map to the same uncertain `blocked` as a transport abort.
+  let text: string;
+  try {
+    text = await r.text();
+  } catch (err) {
+    if (opts.timeoutMs === undefined) throw err;
+    return { outcome: "blocked", detail: `github ${r.status} ${r.statusText}: response body did not complete within ${opts.timeoutMs} ms: ${err instanceof Error ? err.message : String(err)}`, uncertain: true };
+  }
+  const detail = `github ${r.status} ${r.statusText}: ${text.slice(0, 300)}`.trim();
   // The REST merge endpoint returns 405 "Base branch was modified. Review and try the merge again."
   // for the same transient race — classify it as retry, not a human-actionable block.
   if (isTransientMergeRace(detail)) return { outcome: "retry", detail };
   // A 5xx is not a confirmed refusal: the request may have been applied before the error.
-  return r.status >= 500 ? { outcome: "blocked", detail, uncertain: true } : { outcome: "blocked", detail };
+  if (r.status >= 500) return { outcome: "blocked", detail, uncertain: true };
+  return isNonCiMergeRefusal(detail) ? { outcome: "blocked", detail, nonCiRefusal: true } : { outcome: "blocked", detail };
 }
 
 // ── Merge-protocol execution helpers (issue #43) ────────────────────────────
@@ -3280,11 +3943,11 @@ export async function fetchRepoFile(
 /** STRICT variant of {@link fetchRepoFile} for safety gates: `null` ONLY when the file is confirmed
  * absent (HTTP 404); any other failure — no usable transport, auth, rate limit, 5xx, network — THROWS,
  * so a caller can never mistake an unreadable authoritative descriptor for a missing one. */
-export async function fetchRepoFileStrict(repo: string, path: string, token: string): Promise<string | null> {
+export async function fetchRepoFileStrict(repo: string, path: string, token: string, opts: { signal?: AbortSignal } = {}): Promise<string | null> {
   const apiPath = `repos/${repo}/contents/${path}`;
   if (await useGh()) {
     try {
-      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict" });
+      return await runGh(["api", apiPath, "-H", "Accept: application/vnd.github.raw"], { site: "github.fetch-repo-file-strict", ...(opts.signal ? { signal: opts.signal } : {}) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNotFoundMessage(msg)) return null;
@@ -3294,6 +3957,7 @@ export async function fetchRepoFileStrict(repo: string, path: string, token: str
   if (!token) throw new Error(`fetchRepoFileStrict ${repo}:${path}: no usable GitHub transport`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.fetch-repo-file-strict",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github.raw" },
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (r.status === 404) return null;
   if (!r.ok) {
@@ -3308,32 +3972,364 @@ export function isNotFoundMessage(msg: string): boolean {
   return /\(HTTP 404\)/.test(msg);
 }
 
+/** Outcome of {@link ensureFreshHeadRun}: `true` applied, `false` nothing changed (refused / no
+ * transport), `"stranded"` a draft toggle converted the PR to draft but could not mark it ready again,
+ * `"held"` a draft toggle found the PR already draft (or could not prove its convert was its own), so it
+ * left the draft alone — never mark ready / reopen a draft the app did not demonstrably create. */
+/** `"unconfirmed"` (reopen only, PR #1673 review): an ambiguous close failure whose outcome could not be
+ * read back — the close MAY have landed. The caller keeps its intent marker for reconciliation/escalation. */
+export type FreshHeadRunResult = boolean | "stranded" | "held" | "closed" | "unconfirmed";
+
+/** Bounds for {@link reopenPullRequestWithRetry} (issue #1257). */
+export interface ReopenRetryOpts {
+  /** Total reopen attempts (default 4). */
+  attempts?: number;
+  /** First backoff delay; doubles per attempt (default 2 s). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
+  gh?: (args: string[]) => Promise<string>;
+  /** When known, the earliest time (ms, skew already applied) nwf's own close could have landed. The
+   * last `closed` event must then be that close: at/after this time, with no `reopened` in between —
+   * a same-account close+reopen+close cycle after it is a person's deliberate re-close (PR #1780 review). */
+  closedSinceMs?: number;
+  /** When known, the issue-event id of nwf's OWN close (PR #1780 review): the strongest evidence. The PR's
+   * last `closed` event must then BE that event — timestamps alone cannot tell an earlier same-account
+   * close/reopen inside the skew window from a later re-close cycle. */
+  closedEventId?: number;
+  /** PR #1780 review: re-proves the run still owns the PR AND is live, checked after every awaited
+   * closer read and immediately before each `gh pr reopen`. `false` (or a throw) vetoes the reopen, so a
+   * run cancelled/replaced while evidence was being read never resurrects its PR. */
+  stillOwns?: () => Promise<boolean>;
+}
+
+/** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
+ * `gh pr reopen` may still have landed (lost response), so after each failure the PR's state is
+ * re-read: OPEN counts as success. Returns `false` only when every attempt failed and the PR is not
+ * confirmed open — the caller must then escalate, never treat the PR as abandoned. Never throws. */
+export async function reopenPullRequestWithRetry(repo: string, number: number | string, opts: ReopenRetryOpts = {}): Promise<boolean> {
+  // Fenced like every PR mutation: a cached CLOSED snapshot must not outlive a successful reopen.
+  return await withPrWrite(repo, number, () => reopenPullRequestWithRetryUnfenced(repo, number, opts));
+}
+
+async function reopenPullRequestWithRetryUnfenced(repo: string, number: number | string, opts: ReopenRetryOpts): Promise<boolean> {
+  const n = String(number);
+  const gh = opts.gh ?? ((args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 2_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleep(base * 2 ** (i - 1));
+    // Issue #1346: never reopen a PR a person closed. nwf's own close is made under the viewer's
+    // account, so the PR's LAST `closed` event must be by the viewer; any other actor is a human
+    // (or another tool) and the reopen is refused for good. An unreadable closer is retried, then
+    // fails closed (false) so the caller escalates rather than resurrecting a deliberate close.
+    const closer = await readLastCloser(gh, repo, n, opts.closedSinceMs, opts.closedEventId);
+    if (closer.kind === "other") {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: last closed by ${closer.login}, not nwf (${closer.viewer})`);
+      return false;
+    }
+    if (closer.kind === "unknown") continue;
+    if (opts.stillOwns && !(await opts.stillOwns().catch(() => false))) {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: the run no longer owns it or is no longer live`);
+      return false;
+    }
+    try {
+      await gh(["pr", "reopen", n, "--repo", repo]);
+      return true;
+    } catch {
+      try {
+        const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "state"]));
+        if (v !== null && typeof v === "object" && Reflect.get(v, "state") === "OPEN") return true;
+      } catch {
+        // unreadable — retry the reopen
+      }
+    }
+  }
+  return false;
+}
+
+/** Who closed a PR last, relative to the account nwf acts as (issue #1346). */
+export type LastCloser = { kind: "self" } | { kind: "other"; login: string; viewer: string } | { kind: "unknown" };
+
+/** Pure: classify the actor of the LAST `closed` event in a PR's issue events (pages may be
+ * `--slurp`-nested) against the viewer login. No `closed` event, or one without an actor, is unknown. */
+export function classifyLastCloser(events: unknown, viewer: string, closedSinceMs?: number, closedEventId?: number): LastCloser {
+  const flat: unknown[] = Array.isArray(events) ? events.flat() : [];
+  for (let i = flat.length - 1; i >= 0; i--) {
+    const e = flat[i];
+    if (!isRecord(e) || e.event !== "closed") continue;
+    const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+    if (actor === "" || viewer === "") return { kind: "unknown" };
+    if (!sameGithubLogin(actor, viewer)) return { kind: "other", login: actor, viewer };
+    // PR #1780 review: the persisted id of nwf's own close event identifies it exactly — any other last
+    // close (an older one, or a re-close after a reopen) is not nwf's.
+    if (closedEventId !== undefined) return e.id === closedEventId ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    if (closedSinceMs === undefined) return { kind: "self" };
+    // Bound to nwf's own close (PR #1780 review): the same account (a personal token) can also be the
+    // operator, so the latest close must be the one nwf just made — not older, and not a re-close after a reopen.
+    const at = Date.parse(typeof e.created_at === "string" ? e.created_at : "");
+    if (!Number.isFinite(at)) return { kind: "unknown" };
+    if (at < closedSinceMs) return { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    // PR #1780 review: identify nwf's close in the ORDERED events — the first same-account close inside the
+    // evidence window — and refuse only a reopen AFTER it. A reopen before nwf's close (even within the
+    // skew allowance) is not a reopen/re-close cycle.
+    const own = flat.findIndex((x) => isRecord(x) && x.event === "closed" && isRecord(x.actor) && typeof x.actor.login === "string" && sameGithubLogin(x.actor.login, viewer) && typeof x.created_at === "string" && Date.parse(x.created_at) >= closedSinceMs);
+    const cycled = own < 0 || flat.slice(own + 1).some((x) => isRecord(x) && x.event === "reopened");
+    return !cycled ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+  }
+  return { kind: "unknown" };
+}
+
+/** The acting account's login via the injected runner: GraphQL `viewer` first — REST `/user` rejects a
+ * GitHub App installation token (PR #1780 review, mirrors {@link fetchViewerLogin}) — then REST. */
+async function readViewerLogin(gh: (args: string[]) => Promise<string>): Promise<string> {
+  try {
+    // PR #1780 review: cost-accounted like every other GraphQL read — keep the JSON stdout (no `--jq`)
+    // so `ghGraphqlCost` can read `rateLimit.cost`, and extract the login locally.
+    const res: unknown = JSON.parse(await gh(["api", "graphql", "-f", `query=${withRateLimitCost("query{viewer{login}}")}`]));
+    const data = isRecord(res) ? res.data : undefined;
+    const viewer = isRecord(data) ? data.viewer : undefined;
+    const login = isRecord(viewer) && typeof viewer.login === "string" ? viewer.login.trim() : "";
+    if (login !== "") return login;
+  } catch {
+    // fall through to REST
+  }
+  return (await gh(["api", "user", "--jq", ".login"])).trim();
+}
+
+async function readLastCloser(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs?: number, closedEventId?: number): Promise<LastCloser> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return classifyLastCloser(events, viewer, closedSinceMs, closedEventId);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** Pure (PR #1780 review): the id of nwf's OWN close event — the LAST `closed` event, when it is by the
+ * viewer, has a numeric id and landed at/after `closedSinceMs`. Read right after the close lands, so it is
+ * the event nwf just created; `undefined` when it cannot be identified (time-based evidence only). */
+export function findOwnCloseEventId(events: unknown, viewer: string, closedSinceMs: number, preCloseCount?: number): number | undefined {
+  const all: unknown[] = Array.isArray(events) ? events.flat() : [];
+  if (viewer === "") return undefined;
+  // PR #1780 review: `preCloseCount` is the event-timeline length read just BEFORE nwf's close — every
+  // event at or past it happened after the close request, so an earlier same-account close/reopen cycle
+  // inside the skew window is excluded instead of being mistaken for nwf's close.
+  const boundary = preCloseCount !== undefined && Number.isSafeInteger(preCloseCount) && preCloseCount >= 0 ? preCloseCount : 0;
+  const flat = all.slice(boundary);
+  // PR #1780 review: the close nwf made is the FIRST close inside the evidence window, and it must still be
+  // the last event of its kind — a reopen (or any other close) after it means someone cycled the PR before
+  // the id was read, so a manual re-close is never pinned as nwf's own. Fail closed (undefined) instead.
+  const first = flat.findIndex((x) => {
+    if (!isRecord(x) || x.event !== "closed") return false;
+    const at = Date.parse(typeof x.created_at === "string" ? x.created_at : "");
+    return Number.isFinite(at) && at >= closedSinceMs;
+  });
+  if (first < 0) return undefined;
+  const e = flat[first];
+  if (!isRecord(e)) return undefined;
+  const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+  if (!sameGithubLogin(actor, viewer)) return undefined;
+  if (flat.slice(first + 1).some((x) => isRecord(x) && (x.event === "reopened" || x.event === "closed"))) return undefined;
+  return typeof e.id === "number" && Number.isSafeInteger(e.id) ? e.id : undefined;
+}
+
+/** The PR's event-timeline length right now (PR #1780 review): read before nwf's close as a boundary. */
+async function readEventCount(gh: (args: string[]) => Promise<string>, repo: string, n: string): Promise<number | undefined> {
+  try {
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return Array.isArray(events) ? events.flat().length : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOwnCloseEventId(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs: number, preCloseCount?: number): Promise<number | undefined> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return findOwnCloseEventId(events, viewer, closedSinceMs, preCloseCount);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
+ * these, so an unbounded hung `gh` would block reconciliation for every PR. */
+export const FRESH_HEAD_RUN_TIMEOUT_MS = 30_000;
+
 /** Produce a fresh head `pull_request` run so branch protection has a run to count. `ready` marks
  * a draft ready (`gh pr ready`); `reopen` closes then reopens the PR (the `reopened` event fires a
  * fresh run). gh transport only — headless token mode can't reliably drive these, so it no-ops
  * (the poller then simply keeps waiting, i.e. today's behaviour). Best-effort: resolves even on
  * failure so a transient error never wedges the merge-loop. */
+/** Clock-skew allowance when matching a PR's `closedAt` against the local close-request time. */
+const CLOSE_EVIDENCE_SKEW_MS = 5_000;
+
+/** `gh pr close` on an already-closed PR exits 0 with this diagnostic (PR #1673 review): a no-op close. */
+export function isAlreadyClosedNoop(stderr: string, stdout = ""): boolean {
+  return /^\s*!?\s*Pull request\b.*\bis already closed\s*$/im.test(`${stderr}\n${stdout}`);
+}
+
+/** Whether the PR is CLOSED with a `closedAt` at or after `sinceMs`; `null` when the state is UNREADABLE
+ * (unknown outcome — never conflated with a disproven close, PR #1673 review). */
+async function closedSince(n: string, repo: string, sinceMs: number): Promise<boolean | null> {
+  let v: unknown;
+  try {
+    v = JSON.parse(await runGh(["pr", "view", n, "--repo", repo, "--json", "state,closedAt"], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS }));
+  } catch {
+    return null;
+  }
+  if (v === null || typeof v !== "object") return null;
+  const state = Reflect.get(v, "state");
+  if (state !== "CLOSED" && state !== "MERGED" && state !== "OPEN") return null;
+  const at = Date.parse(String(Reflect.get(v, "closedAt") ?? ""));
+  return state === "CLOSED" && Number.isFinite(at) && at >= sinceMs;
+}
+
+/** Pure (PR #1673 review): whether a failed `gh pr close` is AMBIGUOUS (timeout, network, 5xx —
+ * GitHub may have applied it) rather than a definite refusal (auth/permission/not-found), via the shared
+ * GitHub failure classifier. Rate-limit refusals are definite (never applied). Only an ambiguous failure may be reconciled against the PR's state. */
+export function isAmbiguousCloseFailure(stderr: string, timedOut: boolean): boolean {
+  const f = classifyGithubError(new GithubReadError(stderr.trim() || "gh pr close failed", { timedOut }));
+  // A rate-limit refusal is transient but DEFINITE: GitHub rejected the request, so the close never
+  // landed and a recent human close must not be adopted as app-owned (PR #1673 review).
+  return f.transient && f.cause !== "rate-limit" && f.cause !== "secondary-rate-limit";
+}
+
 export async function ensureFreshHeadRun(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action));
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  verifyConverted?: () => Promise<boolean | null>,
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
+): Promise<FreshHeadRunResult> {
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
 
 async function ensureFreshHeadRunUnfenced(
   repo: string,
   number: number | string,
-  action: "ready" | "reopen",
-): Promise<boolean> {
+  action: FreshHeadRunAction,
+  onConverted?: () => Promise<void>,
+  // Toggle only (PR #1480 review): proves, AFTER the convert, that the PR's draft is the app's own
+  // convert (`gh pr ready --undo` exits 0 on an already-draft PR). `false` → leave the draft alone.
+  // `null` = the proof is UNREADABLE right now (not disproven).
+  verifyConverted?: () => Promise<boolean | null>,
+  // Reopen only (issue #1257): persists the app's "I am closing this PR" marker BEFORE the close, so a
+  // crash or a failed reopen leaves durable evidence the merge path reopens from. Throws → no close.
+  onClosing?: () => Promise<void>,
+  reopenOpts?: ReopenRetryOpts,
+  // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
+  // marker is re-nudged rather than treated as a completed close+reopen.
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
+): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
+  const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      await gh(["pr", "ready", n, "--repo", repo]);
+    } else if (action === "toggle") {
+      // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
+      // so the caller can fall back. Once converted, the PR MUST come back ready (a dangling draft would
+      // read as a human hold), so the mark-ready is retried once before reporting failure.
+      // PR #1480 review: `--undo` succeeds on an ALREADY-draft PR, so a person's convert landing after the
+      // caller's snapshot would be silently adopted and un-drafted. Re-read the draft state right before
+      // converting (draft or unreadable → hands off), and after it require proof the convert was ours.
+      // Closer-look fix: only `false` ("nothing changed") when the PR is PROVABLY unchanged. An unreadable
+      // pre-read → "held" (no fallback); a failed `--undo` may still have converted (timeout after GitHub
+      // applied it), so re-read and report `false` only on a confirmed still-non-draft PR.
+      const readIsDraft = async (): Promise<unknown> => {
+        try {
+          const v: unknown = JSON.parse(await gh(["pr", "view", n, "--repo", repo, "--json", "isDraft"]));
+          return v !== null && typeof v === "object" ? Reflect.get(v, "isDraft") : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      if ((await readIsDraft()) !== false) return "held";
+      // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
+      // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
+      // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two
+      // apart), so a no-op undo is "held" — never adopted, recorded as ours, or un-drafted.
+      const undo = await runGhIncluding(["pr", "ready", n, "--repo", repo, "--undo"], {
+        site: "github.ensure-fresh-head-run",
+        timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS,
+      });
+      if (!undo.ok) return (await readIsDraft()) === false ? false : "held";
+      // Match gh's specific no-op diagnostic only — the success message names the repo, which may
+      // itself contain "already" (PR #1480 review).
+      if (/is already\s+["\u201c]?in draft/i.test(`${undo.stdout}\n${undo.stderr}`)) return "held";
+      const proof = verifyConverted ? await verifyConverted().catch(() => null) : true;
+      if (proof === false) return "held";
+      if (proof === null) {
+        // The undo itself converted (exit 0, not the no-op diagnostic) but the count is unreadable: persist
+        // the conversion evidence and leave the PR draft. The restore pass re-verifies the count later
+        // (count === before + 1) before un-drafting, so an unverified hold is never removed.
+        await onConverted?.().catch(() => undefined);
+        return "stranded";
+      }
+      // Record that THIS convert happened (proof of app ownership for a later restore) before attempting
+      // the mark-ready. Best-effort: a failed write leaves the intent-only marker, whose draft restore
+      // fails closed into the hold-aware path.
+      await onConverted?.().catch(() => undefined);
+      // PR #1480 review: the awaited persistence is a window in which a person can mark ready and
+      // re-draft; re-prove ownership right before the first mark-ready (as the retry does).
+      if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+      try {
+        await gh(["pr", "ready", n, "--repo", repo]);
+      } catch {
+        // The first request may have landed (lost response) and a person may have re-drafted since:
+        // re-prove ownership before retrying, else leave it to the hold-aware restore pass.
+        if (verifyConverted && (await verifyConverted().catch(() => null)) !== true) return "stranded";
+        try {
+          await gh(["pr", "ready", n, "--repo", repo]);
+        } catch {
+          // Converted but not restored (PR #1480 review): report it distinctly so the caller neither
+          // falls back to reopen nor records success; its persisted restore intent heals a later pass.
+          return "stranded";
+        }
+      }
     } else {
-      await runGh(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
-      await runGh(["pr", "reopen", n, "--repo", repo], { site: "github.ensure-fresh-head-run" });
+      // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
+      // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
+      // the caller keeps its close intent (issue #1782) and the merge path reopens or escalates.
+      // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
+      // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
+      // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
+      // neither is ours, so neither records the confirmed-close marker or reopens.
+      const preCloseCount = await readEventCount(gh, repo, n);
+      // PR #1780 review: the ownership/liveness guard runs AFTER the awaited event read, immediately
+      // before the destructive close, so a cancel/replace during the read vetoes the write.
+      if (onClosing) await onClosing();
+      const closeStarted = Date.now();
+      const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
+      if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
+      if (!close.ok) {
+        // PR #1673 review: a DEFINITE refusal (auth/permission/not-found) closed nothing — a CLOSED state read
+        // afterwards is someone else's close, so never reconcile it as ours. Only an AMBIGUOUS failure
+        // (timeout/network/5xx — GitHub may have applied it) is reconciled with evidence of THIS close:
+        // CLOSED with a `closedAt` no earlier than the request (minus clock skew). An unreadable outcome is
+        // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
+        if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
+        const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
+        if (landed === false) return false;
+        // PR #1780 review: a recent CLOSED state (or a same-account close event) cannot prove the close
+        // was nwf's — a person on the same account may have closed it while the write was in flight. An
+        // ambiguous write never authorizes a reopen: report "unconfirmed" so the caller escalates.
+        return "unconfirmed";
+      }
+      const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
+      // PR #1780 review: pin the exact close event nwf just made, so recovery is bound to it (not a window).
+      const closedEventId = await readOwnCloseEventId(gh, repo, n, closedSinceMs, preCloseCount);
+      if (onClosed) await onClosed(closedSinceMs, closedEventId).catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) })) ? true : "closed";
     }
     return true;
   } catch {
@@ -3353,19 +4349,29 @@ export async function markPullRequestReady(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs?: number,
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<boolean> {
-  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token));
+  return await withPrWrite(repo, number, () => markPullRequestReadyUnfenced(repo, number, token, timeoutMs, beforeMutate));
 }
 
 async function markPullRequestReadyUnfenced(
   repo: string,
   number: number | string,
   token: string,
+  timeoutMs?: number,
+  // Re-checked immediately before the un-draft mutation (after any awaited id lookup), so an
+  // ownership verdict can never go stale across the lookup (issue #846 review). `false` → no mutation.
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<boolean> {
   const n = String(number);
+  // Optional deadline (issue #846 review): bounds BOTH transports so a caller on a job's critical path
+  // (pr.progress-check's draft promotion) can never hang on a stalled ready request.
+  const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   if (await useGh()) {
     try {
-      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.mark-pull-request-ready" });
+      if (beforeMutate && !(await beforeMutate())) return false;
+      await runGh(["pr", "ready", n, "--repo", repo], { site: "github.mark-pull-request-ready", timeoutMs });
       return true;
     } catch {
       return false;
@@ -3385,18 +4391,21 @@ async function markPullRequestReadyUnfenced(
       method: "POST",
       headers,
       body: JSON.stringify({ query: idQuery, variables: { o: owner, r: name, n: Number(number) } }),
+      signal,
     });
     if (!idRes.ok) return false;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const idPayload = (await idRes.json()) as { data?: { repository?: { pullRequest?: { id?: string } | null } | null } | null };
     const nodeId = idPayload.data?.repository?.pullRequest?.id;
     if (!nodeId) return false;
+    if (beforeMutate && !(await beforeMutate())) return false;
     const mutation =
       "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
     const mRes = await githubFetch("https://api.github.com/graphql", { site: "github.mark-pull-request-ready",
       method: "POST",
       headers,
       body: JSON.stringify({ query: mutation, variables: { id: nodeId } }),
+      signal,
     });
     if (!mRes.ok) return false;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -3420,8 +4429,9 @@ export async function enqueueViaComment(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment));
+  return await withPrWrite(repo, number, () => enqueueViaCommentUnfenced(repo, number, token, comment, timeoutMs));
 }
 
 async function enqueueViaCommentUnfenced(
@@ -3429,15 +4439,18 @@ async function enqueueViaCommentUnfenced(
   number: number | string,
   token: string,
   comment: string,
+  timeoutMs?: number,
 ): Promise<EnqueuePostAttempt> {
-  // Returns the posted comment's id (null when the transport answered without a readable one), or
+  // `timeoutMs` (issue #1246) bounds the post: the gh child is killed / the request aborted, so a
+  // caller inside a lock section is never held by a hung post (the outcome is reconciled from the
+  // posted comments, never assumed). Returns the posted comment's id (null when the transport answered without a readable one), or
   // the structured failure (issue #1239 — never swallowed, so the caller can classify/retry/report
   // it). The id anchors Mergify-reply classification to THIS command (#1165).
   const n = String(number);
   if (await useGh()) {
     // `-i` makes gh print the HTTP status line + headers (on failure too), so a secondary-limit
     // `Retry-After` reaches the classifier instead of being lost with stdout (review #1240).
-    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment" });
+    const r = await runGhIncluding(["api", "-i", `repos/${repo}/issues/${n}/comments`, "-f", `body=${comment}`], { site: "github.enqueue-via-comment", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     if (r.ok) {
       const parsed = parseGhIncludeOutput(r.stdout);
       let id = Number.NaN;
@@ -3449,13 +4462,16 @@ async function enqueueViaCommentUnfenced(
       }
       return { ok: true, id: Number.isSafeInteger(id) && id > 0 ? id : null };
     }
-    return { ok: false, error: ghIncludeError(r.stdout, r.stderr) };
+    // A killed (deadline) post is transient + uncertain: the caller reconciles it from the comments.
+    if (r.timedOut) return { ok: false, error: new GithubReadError(`comment post exceeded ${timeoutMs} ms`, { timedOut: true }) };
+    return { ok: false, error: ghIncludeError(r.stdout, r.stderr, new Date(), r.timedOut) };
   }
   if (!token) return { ok: false, error: new GithubReadError("no GitHub transport available (configure gh or GITHUB_TOKEN)") };
   let r: Response;
   try {
     r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${n}/comments`, { site: "github.enqueue-via-comment",
     method: "POST",
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -3503,7 +4519,7 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number): Promise<string | null> {
+async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
@@ -3514,7 +4530,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (await useGh()) {
     try {
       // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.
-      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+      const out = await runGh(["api", apiPath], { site: "github.branch-head-sha", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const j = JSON.parse(out) as { object?: { sha?: string } };
       return requireRefSha(j, apiPath);
@@ -3528,7 +4544,7 @@ async function branchHeadSha(repo: string, branch: string, token: string, timeou
   if (!token) throw new Error(`no GitHub transport available to read ${apiPath}`);
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.branch-head-sha",
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+    ...fetchSignal(timeoutMs ?? 0, signal),
   });
   if (r.status === 404) return null;
   if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -3563,6 +4579,9 @@ export interface CommitComparison {
   /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
    *  Used to tie a recovered branch's commits to its issue (issue #1138). */
   readonly commitMessages?: readonly string[];
+  /** The merge base of the two refs (`merge_base_commit.sha`), when the response carries a valid SHA.
+   *  Used to pin a dead-end base's immutable replay cutoff (issue #899). */
+  readonly mergeBase?: string;
 }
 
 export async function compareCommits(
@@ -3570,6 +4589,7 @@ export async function compareCommits(
   base: string,
   head: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<CommitComparison | null> {
   // Encode each ref/SHA so a branch name containing git-legal-but-URL-significant characters
   // (`#`, `?`, spaces) can't truncate the path (same hazard branchHeadSha guards). The `...`
@@ -3578,7 +4598,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown; merge_base_commit?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -3604,15 +4624,18 @@ export async function compareCommits(
           return typeof msg === "string" ? [msg] : [];
         })
       : undefined;
-    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const mb = j.merge_base_commit && typeof j.merge_base_commit === "object" && "sha" in j.merge_base_commit ? j.merge_base_commit.sha : undefined;
+    const mergeBase = typeof mb === "string" && /^[0-9a-f]{40}$/.test(mb) ? mb : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by"), ...(mergeBase ? { mergeBase } : {}) };
     return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
-    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits" });
+    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits", ...(opts.signal ? { signal: opts.signal } : {}) });
     return parse(out);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.compare-commits",
+    ...(opts.signal ? { signal: opts.signal } : {}),
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -3732,23 +4755,28 @@ export async function ensureBaseBranch(
   repo: string,
   branch: string,
   token: string,
+  retry: TransientRetryOpts = {},
 ): Promise<EnsureBaseBranchResult> {
-  const existing = await branchHeadSha(repo, branch, token);
+  // Every GitHub call here is idempotent, so a transient network blip (dial / i/o timeout, reset,
+  // 5xx) is retried with backoff in-process instead of failing the durable job outright (#1628).
+  const r = <T>(fn: () => Promise<T>): Promise<T> => retryTransientGithub(fn, retry);
+  const existing = await r(() => branchHeadSha(repo, branch, token));
   if (existing !== null) return "exists"; // never reset an existing ref
 
   if (!isEpicBranch(branch)) throw new BaseBranchMustExistError(branch);
 
-  const defaultBranch = await fetchDefaultBranch(repo, token);
+  const defaultBranch = await r(() => fetchDefaultBranch(repo, token));
   if (!defaultBranch) {
     throw new Error(`cannot resolve the default branch of ${repo} to create ${branch}`);
   }
-  const defaultSha = await branchHeadSha(repo, defaultBranch, token);
+  const defaultSha = await r(() => branchHeadSha(repo, defaultBranch, token));
   if (!defaultSha) {
     throw new Error(`cannot resolve HEAD of default branch ${defaultBranch} on ${repo} to create ${branch}`);
   }
   // A concurrent create / re-plan may have raced us to the ref (GitHub 422); in that case it
   // already exists and we did not create it, so report "exists" rather than misleading "created".
-  const created = await createBranchRef(repo, branch, defaultSha, token);
+  // A retried POST whose first attempt actually landed then sees 422 → "exists", still correct.
+  const created = await r(() => createBranchRef(repo, branch, defaultSha, token));
   return created ? "created" : "exists";
 }
 
@@ -3842,6 +4870,8 @@ export async function createPullRequest(
   opts?: { draft?: boolean },
 ): Promise<CreatedPr | null> {
   const draft = opts?.draft === true;
+  // Enforce the Conventional-Commits title at birth (issue #363) — the ONE grammar in prTitle.ts.
+  title = normalizePrTitle(title);
   if (await useGh()) {
     const args = [
       "pr",
@@ -3955,6 +4985,14 @@ export interface OpenPrSummary {
   headRef: string;
   body: string;
   createdAt: string;
+  /** The PR's assignee logins (issue #1667): the orphan sweep skips a PR assigned only to other logins. */
+  assignees: string[];
+}
+
+/** Pure: assignee logins from a gh (`{login}`) or REST (`{login}`) assignee array. */
+function assigneeLogins(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((a: unknown) => (a !== null && typeof a === "object" && "login" in a && typeof a.login === "string" ? [a.login] : []));
 }
 
 /** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
@@ -3981,7 +5019,7 @@ export async function listOpenPrs(
       "--state",
       "open",
       "--json",
-        "number,url,headRefName,body,createdAt",
+        "number,url,headRefName,body,createdAt,assignees",
         "--limit",
         // gh paginates internally up to this; effectively "all open PRs".
         "100000",
@@ -3989,13 +5027,14 @@ export async function listOpenPrs(
       { site: "github.list-open-prs", timeoutMs },
     );
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
+    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string; assignees?: unknown }[];
     return arr.map((p) => ({
       number: Number(p.number),
       url: p.url ?? "",
       headRef: p.headRefName ?? "",
       body: p.body ?? "",
       createdAt: p.createdAt ?? "",
+      assignees: assigneeLogins(p.assignees),
     }));
   }
   if (!token) return null;
@@ -4009,7 +5048,7 @@ export async function listOpenPrs(
     );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string; assignees?: unknown }[];
     for (const p of arr) {
       out.push({
         number: Number(p.number),
@@ -4017,6 +5056,7 @@ export async function listOpenPrs(
         headRef: p.head?.ref ?? "",
         body: p.body ?? "",
         createdAt: p.created_at ?? "",
+        assignees: assigneeLogins(p.assignees),
       });
     }
     if (arr.length < 100) break;
@@ -4091,7 +5131,7 @@ async function runGhWithStdin(args: string[], stdin: string, opts: GhCallOpts): 
   const { execFile } = await import("node:child_process");
   const started = Date.now();
   return await new Promise<string>((resolve, reject) => {
-    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: opts.timeoutMs ?? 0 }, (err, stdout, stderr) => {
+    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024, timeout: githubDeadlineMs(opts.timeoutMs), signal: githubCancelSignal() }, (err, stdout, stderr) => {
       recordGhCall(site, args, err ? 1 : 0, String(stdout ?? ""), String(stderr ?? ""), started);
       if (err) reject(new Error(String(stderr || "").trim() || err.message));
       else resolve(String(stdout));
@@ -4178,6 +5218,223 @@ export async function addIssueLabels(repo: string, issue: number, labels: string
   if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
 }
 
+/** Open an issue in `repo` (issue #1498: the conflict hot-spot split issue). Returns its number and
+ *  URL. Throws on failure or when no transport is usable — a write must never silently no-op. */
+export async function createIssue(
+  repo: string,
+  title: string,
+  body: string,
+  token: string,
+): Promise<{ number: number; url: string }> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const res = await githubJson("github.create-issue", "POST", `repos/${repo}/issues`, token, { title, body }, GITHUB_REST_TIMEOUT_MS);
+  if (res === null) throw new Error("no GitHub transport available (gh absent and no GITHUB_TOKEN)");
+  const rec = typeof res === "object" && res !== null ? new Map(Object.entries(res)) : new Map<string, unknown>();
+  const number = rec.get("number");
+  const url = rec.get("html_url");
+  if (typeof number !== "number" || typeof url !== "string") throw new Error("issue create returned no number/url");
+  return { number, url };
+}
+
+/** Find EVERY issue (open or closed) in `repo` whose body contains the exact `marker` (issue #1498: the
+ * hot-spot filer reconciles a stale claim against GitHub before it may create again), each with its
+ * author login so the caller can reject a marker-bearing issue it did not file (the marker is a
+ * deterministic hash anyone can compute — PR #1506 review). `[]` when the search answers with no match;
+ * THROWS when the search could not run or was truncated, so the caller never mistakes an unknown for
+ * "never filed". */
+export async function findIssuesByMarker(
+  repo: string,
+  marker: string,
+  token: string,
+): Promise<Array<{ number: number; url: string; author: string | null }>> {
+  if (!isRepoSlug(repo)) throw new Error(`invalid repo slug: ${repo}`);
+  const q = encodeURIComponent(`repo:${repo} is:issue in:body "${marker.replace(/"/g, "")}"`);
+  const res = await githubJson("github.search-issues", "GET", `search/issues?q=${q}&per_page=100`, token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || !Array.isArray(res.items)) throw new Error("issue search returned no result");
+  // An incomplete or truncated search cannot prove absence: treat it as unknown (throw) so the caller
+  // never deletes a claim and files a duplicate on a partial read.
+  const total = typeof res.total_count === "number" ? res.total_count : Number.NaN;
+  if (res.incomplete_results === true || !Number.isFinite(total) || total > res.items.length) {
+    throw new Error("issue search incomplete; marker absence unknown");
+  }
+  const out: Array<{ number: number; url: string; author: string | null }> = [];
+  for (const raw of res.items) {
+    if (!isRecord(raw) || typeof raw.number !== "number" || typeof raw.html_url !== "string") continue;
+    if (typeof raw.body !== "string" || !raw.body.includes(marker)) continue;
+    const login = isRecord(raw.user) && typeof raw.user.login === "string" ? raw.user.login : null;
+    out.push({ number: raw.number, url: raw.html_url, author: login });
+  }
+  return out;
+}
+
+/** The login of the account this app files issues as. THROWS when it cannot be read. GraphQL `viewer`
+ * first: unlike REST `GET /user`, it answers for a GitHub App installation token too (PR #1506 review),
+ * returning the App's bot login (without the REST `[bot]` suffix — compare via {@link sameGithubLogin}).
+ * `GET /user` remains the fallback for user tokens when GraphQL is unavailable. */
+export async function fetchViewerLogin(token: string): Promise<string> {
+  try {
+    const call = await strictGraphql(token, GITHUB_REST_TIMEOUT_MS);
+    if (call !== null) {
+      const res = await call("query{viewer{login}}", {});
+      const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+      const viewer = data !== null && isRecord(data.viewer) ? data.viewer : null;
+      if (viewer !== null && typeof viewer.login === "string" && viewer.login !== "") return viewer.login;
+    }
+  } catch {
+    // fall through to REST
+  }
+  const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
+  if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
+  return res.login;
+}
+
+/** The issues a PR closes on merge (`closingIssuesReferences`, issue #1667) as `{repo, number}`, for the
+ * convergence entry's claim check. `null` on ANY failure (the claim then evaluates as unknown for them).
+ * Attributed to the `github.issue-claim-closing` quota site (issue #1345). */
+export async function fetchClosingIssues(
+  repo: string,
+  prNumber: number,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<ClosingIssueRef[] | null> {
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = withRateLimitCost(
+    "query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner} assignees(first:100){pageInfo{hasNextPage} nodes{login}}}}}}}",
+  );
+  const site = "github.issue-claim-closing";
+  return collectClosingIssues(async (after) => {
+    let res: unknown;
+    if (await useGh()) {
+      res = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `num=${prNumber}`, ...(after === null ? [] : ["-f", `after=${after}`])], { site, timeoutMs }));
+    } else {
+      if (!token) return null;
+      const r = await githubFetch("https://api.github.com/graphql", {
+        site,
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: { o: owner, n: name, num: prNumber, after } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!r.ok) return null;
+      res = await r.json();
+    }
+    return parseClosingIssuesPage(res);
+  });
+}
+
+/** Max closing-issue pages followed (50 refs each) before failing closed — bounds a cursor loop. */
+const CLOSING_ISSUES_MAX_PAGES = 20;
+
+/** Follows `closingIssuesReferences` cursors until `hasNextPage` is false, so the claim check sees EVERY
+ * closing issue, not just the first page. `null` (unknown) on any page failure, a non-advancing cursor,
+ * or exceeding the page cap — never a silently truncated list. */
+export async function collectClosingIssues(
+  fetchPage: (after: string | null) => Promise<ClosingIssuesPage | null>,
+): Promise<ClosingIssueRef[] | null> {
+  const all: ClosingIssueRef[] = [];
+  let after: string | null = null;
+  try {
+    for (let i = 0; i < CLOSING_ISSUES_MAX_PAGES; i++) {
+      const page = await fetchPage(after);
+      if (page === null) return null;
+      all.push(...page.refs);
+      if (!page.hasNextPage) return all;
+      if (page.endCursor === null || page.endCursor === after) return null;
+      after = page.endCursor;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** A closing issue of a PR; `assignees` is present only when read alongside the reference (issue #1787). */
+export type ClosingIssueRef = { repo: string; number: number; assignees?: string[] };
+
+export type ClosingIssuesPage = { refs: ClosingIssueRef[]; hasNextPage: boolean; endCursor: string | null };
+
+/** Pure: one `closingIssuesReferences` page with its `pageInfo`; `null` when malformed. A missing
+ * `pageInfo` reads as the last page. */
+export function parseClosingIssuesPage(res: unknown): ClosingIssuesPage | null {
+  const refs = parseClosingIssues(res);
+  if (refs === null) return null;
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const conn = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  const info = conn !== null && isRecord(conn.pageInfo) ? conn.pageInfo : null;
+  if (info === null) return { refs, hasNextPage: false, endCursor: null };
+  if (typeof info.hasNextPage !== "boolean") return null;
+  return { refs, hasNextPage: info.hasNextPage, endCursor: typeof info.endCursor === "string" && info.endCursor !== "" ? info.endCursor : null };
+}
+
+/** Pure: the closing-issue refs from a `closingIssuesReferences` GraphQL response; `null` when malformed. */
+export function parseClosingIssues(res: unknown): ClosingIssueRef[] | null {
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const refs = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  if (refs === null || !Array.isArray(refs.nodes)) return null;
+  return refs.nodes.flatMap((n: unknown) =>
+    isRecord(n) && typeof n.number === "number" && isRecord(n.repository) && typeof n.repository.nameWithOwner === "string"
+      ? [withAssignees({ repo: n.repository.nameWithOwner, number: n.number }, n.assignees)]
+      : [],
+  );
+}
+
+/** Attaches a closing issue's assignee logins read IN the closingIssuesReferences query (issue #1787), so
+ * the PR claim check needs no per-issue read. Omitted (the caller falls back to a per-issue read) when the
+ * node carries no well-formed assignee list, or its `pageInfo` is missing/malformed or reports more pages
+ * (completeness unknown fails closed to the fallback read). */
+function withAssignees(ref: ClosingIssueRef, conn: unknown): ClosingIssueRef {
+  if (!isRecord(conn) || !Array.isArray(conn.nodes)) return ref;
+  if (!isRecord(conn.pageInfo) || conn.pageInfo.hasNextPage !== false) return ref;
+  const logins: string[] = [];
+  for (const a of conn.nodes) {
+    if (!isRecord(a) || typeof a.login !== "string") return ref;
+    logins.push(a.login);
+  }
+  return { ...ref, assignees: logins };
+}
+
+/** Pure (issue #1667): a claim target's settled state from the REST issues payload, which covers PRs too.
+ * A PR counts as `closed` (keep the assignment as the delivery record) only once MERGED; a PR closed
+ * unmerged is `open` (released), so cancel/abandon of an unmerged PR drops only nwf's own assignment. */
+export function claimTargetState(j: unknown): "open" | "closed" | null {
+  if (!isRecord(j) || typeof j.state !== "string") return null;
+  const s = j.state.toLowerCase();
+  if (s !== "open" && s !== "closed") return null;
+  if (isRecord(j.pull_request)) return typeof j.pull_request.merged_at === "string" && j.pull_request.merged_at !== "" ? "closed" : "open";
+  return s;
+}
+
+/** The issue-claim reconcile's target-state read (issue #1667): {@link claimTargetState} over
+ * `GET /repos/{repo}/issues/{n}`, which answers for issues AND PRs. `null` on any failure. */
+export async function fetchClaimTargetState(repo: string, number: number, token: string, timeoutMs: number = ISSUE_BODY_TIMEOUT_MS): Promise<"open" | "closed" | null> {
+  const site = "github.issue-claim-target-state";
+  try {
+    if (await useGh()) return claimTargetState(JSON.parse(await runGh(["api", `repos/${repo}/issues/${number}`], { site, timeoutMs })));
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      site,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return claimTargetState(await r.json());
+  } catch {
+    return null;
+  }
+}
+
+/** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`
+ * suffix REST adds to an App's bot login that GraphQL `viewer` omits. */
+export function sameGithubLogin(a: string, b: string): boolean {
+  const norm = (s: string): string => s.toLowerCase().replace(/\[bot\]$/, "");
+  return norm(a) === norm(b);
+}
+
 /** Best-effort read of an issue's lifecycle state (issue #1243: the skipped-run ownership guard and
  * the poller's terminal-but-open reconcile). `null` on ANY failure — the caller decides how to treat
  * an unknown state (the record-feature guard fails CLOSED to an operator escalation; the poller pass
@@ -4227,9 +5484,119 @@ const LEGACY_RECOVERED_DRAFT_TEXTS = [
   "reconciled with the remote and opened this PR from the pushed branch itself (issue #967)",
 ];
 
-/** Pure: does this PR body prove nwf opened the PR as a recovered draft? */
+/** Provenance marker the implement agent (`resources/prompts/feature.md`) stamps into the body of the
+ * PR it opens AS A DRAFT (issue #846). The PR stays a draft through the first-push local adversarial
+ * pass, so a repo whose Copilot ruleset auto-reviews non-draft PRs on open cannot review the unhardened
+ * head; `pr.progress-check` marks it ready when it first parks the PR on `waiting_review`
+ * ({@link promoteFirstPushDraft}). Like {@link RECOVERED_DRAFT_MARKER}, it proves nwf opened the draft,
+ * so a born draft carrying it is never a human merge hold. */
+export const FIRST_PUSH_DRAFT_MARKER = "<!-- nwf:first-push-draft -->";
+
+/** Pure: does this PR body prove nwf opened the PR as a draft (a recovered draft, or the implement
+ * agent's first-push draft, issue #846)? */
 export function isRecoveredDraftBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && (body.includes(RECOVERED_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)));
+  return (
+    typeof body === "string" &&
+    (body.includes(RECOVERED_DRAFT_MARKER) || body.includes(FIRST_PUSH_DRAFT_MARKER) || LEGACY_RECOVERED_DRAFT_TEXTS.some((t) => body.includes(t)))
+  );
+}
+
+/** Pure (issue #846): should the review-wait park promote this PR from draft to ready? Only a draft
+ * whose body carries {@link FIRST_PUSH_DRAFT_MARKER} and that no person has pulled back to draft (no
+ * trailing `ConvertToDraftEvent`; an unreadable timeline is `null` → never promoted). A recovered draft
+ * (issue #967) stays a draft until the merge stage validates it; a human-opened draft is never touched. */
+export function shouldPromoteFirstPushDraft(
+  isDraft: boolean,
+  body: string | null | undefined,
+  events: readonly DraftTimelineEvent[] | null,
+): boolean {
+  if (!isDraft || typeof body !== "string" || !body.includes(FIRST_PUSH_DRAFT_MARKER)) return false;
+  return classifyDraftHold(events, true) === false;
+}
+
+/** Outcome of {@link promoteFirstPushDraft}. */
+export type FirstPushDraftPromotion = "promoted" | "not-applicable" | "failed";
+
+/** Mark the implement agent's first-push draft ready for review (issue #846). Reads the PR's draft
+ * flag, body and draft-state timeline; when {@link shouldPromoteFirstPushDraft} holds it un-drafts the
+ * PR via {@link markPullRequestReady}. Best-effort and never throws: `failed` on any read/transport
+ * failure (the poller's Copilot solicitation still runs, and the merge stage's validated-draft
+ * promotion remains the backstop). `stillOwns` is re-checked immediately before the mutation, so a job
+ * whose run was cancelled/replaced during the read never promotes the replacement run's draft (it
+ * returns `not-applicable`). `timeoutMs` is ONE deadline shared by the read and the mutation. */
+export async function promoteFirstPushDraft(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  stillOwns: () => Promise<boolean> = async () => true,
+): Promise<FirstPushDraftPromotion> {
+  const deadline = Date.now() + timeoutMs;
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
+  );
+  try {
+    let raw: unknown;
+    if (await useGh()) {
+      raw = JSON.parse(
+        await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { site: "github.promote-first-push-draft", timeoutMs }),
+      );
+    } else {
+      if (!token) return "failed";
+      const res = await githubFetch("https://api.github.com/graphql", { site: "github.promote-first-push-draft",
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return "failed";
+      raw = await res.json();
+    }
+    if (raw === null || typeof raw !== "object") return "failed";
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) return "failed";
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest");
+    if (pull === null || typeof pull !== "object") return "failed";
+    const nodes = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "nodes");
+    const events = Array.isArray(nodes) ? parseDraftTimelineNodes(nodes) : null;
+    const body = Reflect.get(pull, "body");
+    if (!shouldPromoteFirstPushDraft(Reflect.get(pull, "isDraft") === true, typeof body === "string" ? body : null, events)) {
+      return "not-applicable";
+    }
+    // Ownership is bounded by the SAME deadline (a stalled engine liveness read must never hold the
+    // job past it) and fails closed; it is re-checked after the ready helper's id lookup too.
+    let lostOwnership = false;
+    let expired = false;
+    const ownsInTime = async (): Promise<boolean> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        expired = true;
+        return false;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const verdict = await Promise.race([
+        stillOwns().catch(() => false),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), remaining);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (verdict === "timeout") {
+        expired = true;
+        return false;
+      }
+      if (!verdict) lostOwnership = true;
+      return verdict;
+    };
+    if (!(await ownsInTime())) return lostOwnership ? "not-applicable" : "failed";
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "failed";
+    const ok = await markPullRequestReady(repo, number, token, remaining, ownsInTime);
+    if (ok) return "promoted";
+    return lostOwnership && !expired ? "not-applicable" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Pure: is this draft PR on a HUMAN merge hold? (issue #1140)
@@ -4265,7 +5632,14 @@ export function parseDraftTimelineNodes(nodes: readonly unknown[]): DraftTimelin
  * (issue #1140, {@link classifyDraftHold}). Dual-transport GraphQL; `null` on any read failure so the
  * caller fails closed (treats the draft as held). Never throws. Bounded by `timeoutMs` on both transports
  * (gh killed / fetch aborted → `null`) so a stalled read can never wedge the poll loop (PR #1314 review). */
-export async function fetchDraftHold(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<boolean | null> {
+export async function fetchDraftHold(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  /** Caller cancellation (issue #1430): a bounded caller that abandons the read kills it too. */
+  signal?: AbortSignal,
+): Promise<boolean | null> {
   const [owner, name] = repo.split("/");
   const query = withRateLimitCost(
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){body timelineItems(last:50,itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){nodes{__typename}}}}}",
@@ -4283,11 +5657,119 @@ export async function fetchDraftHold(repo: string, number: number | string, toke
   };
   try {
     if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-hold" });
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-hold", ...(signal ? { signal } : {}) });
       return parse(JSON.parse(out));
     }
     if (!token) return null;
     const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-hold",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    return parse(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The PR's live draft flag ONLY (issue #1430): a single, uncached, cancellable read for a caller that
+ * holds the dependency lock. Unlike {@link fetchPrState} (a cached snapshot plus paged enrichment with
+ * no cancellation), BOTH transports honour `signal`, so a bounded caller that gives up kills the
+ * request instead of leaving it running after the lock is released. Unreadable → `null` (fail closed).
+ */
+export async function fetchIsDraft(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean | null> {
+  try {
+    return await fetchIsDraftOrThrow(repo, number, token, timeoutMs, signal);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * {@link fetchIsDraft}, but an unreadable draft flag THROWS an Error naming the cause (HTTP status,
+ * GraphQL error, transport failure, abort, missing token) instead of collapsing to `null` (issue #1743):
+ * a caller that retries and escalates on exhaustion must report WHY the read failed.
+ */
+export async function fetchIsDraftOrThrow(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) throw new Error("draft read aborted");
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
+  const parse = (raw: unknown): boolean => {
+    if (raw === null || typeof raw !== "object") throw new Error("draft read returned a non-object response");
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) {
+      const first: unknown = errors[0];
+      const msg = first !== null && typeof first === "object" ? Reflect.get(first, "message") : undefined;
+      throw new Error(`draft read GraphQL error: ${typeof msg === "string" ? msg : "unknown"}`);
+    }
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const isDraft = Reflect.get(pull, "isDraft");
+    if (typeof isDraft !== "boolean") throw new Error("draft read response carried no isDraft flag");
+    return isDraft;
+  };
+  if (await useGh()) {
+    const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
+    return parse(JSON.parse(out));
+  }
+  if (!token) throw new Error("draft read has no GitHub token");
+  // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
+  const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...fetchSignal(timeoutMs, signal),
+  });
+  if (!res.ok) throw new Error(`draft read failed: HTTP ${res.status}`);
+  const j: unknown = await res.json();
+  if (j === null || typeof j !== "object") throw new Error("draft read returned a non-object response");
+  // Fail closed like the GraphQL branch (PR #1744 review): a missing/non-boolean flag is unreadable.
+  const draft = Reflect.get(j, "draft");
+  if (typeof draft !== "boolean") throw new Error("draft read response carried no draft flag");
+  return draft;
+}
+
+/** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
+ * unreadable. Reads `filteredCount` — on a PR timeline `totalCount` IGNORES `itemTypes` and counts every
+ * event (comments, reviews…), so it is not the draft-transition count (PR #1480 review). */
+export function parseDraftTransitionCount(raw: unknown): number | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const errors = Reflect.get(raw, "errors");
+  if (Array.isArray(errors) && errors.length > 0) return null;
+  const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+  const count = Reflect.get(Reflect.get(pull, "timelineItems") ?? {}, "filteredCount");
+  return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : null;
+}
+
+/** Total number of draft-state transitions (`ConvertToDraftEvent` + `ReadyForReviewEvent`) on a PR's
+ * timeline, or `null` when unreadable (PR #1480 review). The app's draft toggle snapshots this BEFORE it
+ * converts, so a later restore can prove the PR's current draft is exactly the app's own convert (count
+ * + 1) and never override a person's LATER conversion. Dual-transport; bounded by `timeoutMs`; never throws. */
+export async function fetchDraftTransitionCount(repo: string, number: number | string, token: string, timeoutMs = 15_000): Promise<number | null> {
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost(
+    "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT]){filteredCount}}}}",
+  );
+  const parse = parseDraftTransitionCount;
+  try {
+    if (await useGh()) {
+      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-draft-transition-count" });
+      return parse(JSON.parse(out));
+    }
+    if (!token) return null;
+    const res = await githubFetch("https://api.github.com/graphql", { site: "github.fetch-draft-transition-count",
       method: "POST",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
       body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
@@ -4336,6 +5818,88 @@ export async function fetchMergeQueueRemovals(repo: string, number: number | str
   }
 }
 
+/** Pure (issue #901): the required status-check contexts a `GET /repos/{o}/{r}/rules/branches/{b}`
+ * response declares (every `required_status_checks` rule, from any active ruleset). Tolerates any
+ * malformed shape by contributing nothing. */
+export function rulesetRequiredCheckNames(rules: unknown): GithubRequiredCheck[] {
+  if (!Array.isArray(rules)) return [];
+  const out: GithubRequiredCheck[] = [];
+  for (const rule of rules) {
+    if (typeof rule !== "object" || rule === null || !("type" in rule) || rule.type !== "required_status_checks") continue;
+    const params = "parameters" in rule ? rule.parameters : null;
+    if (typeof params !== "object" || params === null || !("required_status_checks" in params)) continue;
+    const checks = params.required_status_checks;
+    if (!Array.isArray(checks)) continue;
+    for (const c of checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
+        const appId = "integration_id" in c && typeof c.integration_id === "number" ? c.integration_id : undefined;
+        out.push(appId !== undefined ? { name: c.context, appId } : { name: c.context });
+      }
+    }
+  }
+  return out;
+}
+
+/** Pure (issue #901): the classic branch-protection required contexts in a `GET
+ * /repos/{o}/{r}/branches/{b}` response (`protection.required_status_checks` — readable without
+ * admin rights, unlike the `/protection` endpoint). Both `contexts` and `checks[].context` count. */
+export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequiredCheck[] {
+  if (typeof branch !== "object" || branch === null || !("protection" in branch)) return [];
+  const prot = branch.protection;
+  if (typeof prot !== "object" || prot === null || !("required_status_checks" in prot)) return [];
+  const rsc = prot.required_status_checks;
+  if (typeof rsc !== "object" || rsc === null) return [];
+  const out: GithubRequiredCheck[] = [];
+  // Structured `checks` first: GitHub mirrors each into `contexts` by name, so a name-only entry for
+  // a name `checks` already covers would add an unpinned requirement that defeats app matching.
+  const structured = new Set<string>();
+  // Without a `checks` list the source carries no app identity at all: mark name-only contexts
+  // app-unknown rather than explicitly unpinned (PR #1396).
+  const appAware = "checks" in rsc && Array.isArray(rsc.checks);
+  if ("checks" in rsc && Array.isArray(rsc.checks)) {
+    for (const c of rsc.checks) {
+      if (typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "") {
+        const appId = "app_id" in c && typeof c.app_id === "number" ? c.app_id : undefined;
+        out.push(appId !== undefined ? { name: c.context, appId } : { name: c.context });
+        structured.add(c.context);
+      }
+    }
+  }
+  if ("contexts" in rsc && Array.isArray(rsc.contexts)) {
+    for (const c of rsc.contexts) if (typeof c === "string" && c !== "" && !structured.has(c)) out.push(appAware ? { name: c } : { name: c, appUnknown: true });
+  }
+  return out;
+}
+
+/** Deadline for one policy read (PR #1396): `pollMerges` awaits these, so an unbounded `gh`/fetch
+ * would stall the self-scheduling poll loop. A timeout reads as `null` (unreadable). */
+export const GITHUB_POLICY_READ_TIMEOUT_MS = 15_000;
+
+/** GET a GitHub REST path as JSON via the configured transport; `null` when unreadable or when the
+ * read (including the response body) exceeds `timeoutMs`. Exported for tests. */
+export async function readGithubJson(apiPath: string, token: string, timeoutMs = GITHUB_POLICY_READ_TIMEOUT_MS): Promise<unknown> {
+  if (await useGh()) {
+    try {
+      return JSON.parse(await runGh(["api", apiPath], { site: "github.read-json", timeoutMs }));
+    } catch {
+      return null;
+    }
+  }
+  if (!token) return null;
+  try {
+    // One signal aborts both the request and the body read.
+    const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+      site: "github.read-json",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
 /** Pure: parse `RemovedFromMergeQueueEvent` timeline nodes (non-matching nodes are skipped). */
 export function parseQueueRemovalNodes(nodes: readonly unknown[]): QueueRemovalEvent[] {
   const out: QueueRemovalEvent[] = [];
@@ -4358,8 +5922,68 @@ export function parseQueueRemovalNodes(nodes: readonly unknown[]): QueueRemovalE
 }
 
 
+/** Concatenate every page of a paginated GitHub array endpoint (`per_page=100`). Any unreadable or
+ * non-array page makes the WHOLE read `null` — a partial rule list must never be mistaken for the
+ * complete policy (PR #1396). Bounded by `maxPages` (also `null` when exceeded). Exported for tests. */
+export async function collectGithubPages(
+  readPage: (page: number) => Promise<unknown>,
+  perPage = 100,
+  maxPages = 20,
+): Promise<unknown[] | null> {
+  const all: unknown[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const body = await readPage(page);
+    if (!Array.isArray(body)) return null;
+    all.push(...body);
+    if (body.length < perPage) return all;
+  }
+  return null;
+}
+
+/** Issue #901: the checks GitHub itself requires on the repo's DEFAULT branch — the branch a PR
+ * lands on — from rulesets (`rules/branches/{b}`) plus classic branch protection. Evaluated
+ * against the default branch, not the PR's current base: a PR stacked on an unprotected branch
+ * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
+ * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
+ * Deduplicated, order-preserving. */
+const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[] }>();
+
+export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
+  const hit = githubRequiredChecksCache.get(repo);
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
+  // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
+  // default-branch lookup would stall the self-scheduling poll loop.
+  const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
+  if (!branch) return [];
+  const b = encodeURIComponent(branch);
+  const [rules, protectionChecks, branchInfo] = await Promise.all([
+    collectGithubPages((page) => readGithubJson(`repos/${repo}/rules/branches/${b}?per_page=100&page=${page}`, token)),
+    // App-aware source (`checks[].app_id`); needs admin read, so fall back to the branch response,
+    // whose name-only contexts are marked app-unknown (PR #1396).
+    readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
+    readGithubJson(`repos/${repo}/branches/${b}`, token),
+  ]);
+  const classic =
+    typeof protectionChecks === "object" && protectionChecks !== null && "contexts" in protectionChecks
+      ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
+      : classicProtectionRequiredCheckNames(branchInfo);
+  const seen = new Set<string>();
+  const names: GithubRequiredCheck[] = [];
+  for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
+    const key = `${c.name}\u0000${c.appId ?? ""}\u0000${c.appUnknown ? "?" : ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(c);
+  }
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names });
+  return names;
+}
+
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */
 const MERGE_GROUP_RUN_MAX_PAGES = 10;
+/** Bounded page budget for a failing job's check-run annotations (100 per page): a failure annotation
+ * past the first page (behind warnings/notices) is still evidence (issue #1433 review). */
+const MERGE_GROUP_ANNOTATION_MAX_PAGES = 5;
 
 /** Pure: a run/job conclusion that evicts a merge group — `failure` or `timed_out` (issue #1391). */
 export function isMergeGroupFailureConclusion(conclusion: string | null | undefined): boolean {
@@ -4376,7 +6000,7 @@ export async function fetchMergeGroupFailures(
   prNumber: number | string,
   since: string | null,
   token: string,
-): Promise<{ failures: { name: string; excerpt: string; url?: string }[]; group: string } | null> {
+): Promise<{ failures: { name: string; excerpt: string; url?: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
   const get = async (path: string, raw = false): Promise<string | null> => {
     if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
     if (!token) return null;
@@ -4387,17 +6011,19 @@ export async function fetchMergeGroupFailures(
     if (!r.ok) throw await githubHttpErrorFrom(r);
     return await r.text();
   };
-  // Page through EVERY completed merge-group run since the enqueue (a fixed repository-wide page
-  // could hide this PR's group behind newer unrelated failures), keeping the failed ones — `failure`
-  // AND `timed_out`: a group whose required check keeps timing out is an eviction too.
+  // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
+  // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
+  // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
+  // active ones (issue #1433): a run whose failing job already completed while a sibling job still
+  // runs carries that job's evidence now; its failing jobs are picked per job below.
   const sinceMs = since === null ? Number.NEGATIVE_INFINITY : Date.parse(since);
   const createdQ = since !== null && Number.isFinite(sinceMs) ? `&created=${encodeURIComponent(`>=${new Date(sinceMs).toISOString()}`)}` : "";
-  const runs: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] = [];
+  const runs: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] = [];
   for (let page = 1; page <= MERGE_GROUP_RUN_MAX_PAGES; page++) {
-    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&status=completed&per_page=100&page=${page}${createdQ}`);
+    const runsText = await get(`repos/${repo}/actions/runs?event=merge_group&per_page=100&page=${page}${createdQ}`);
     if (runsText === null) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; head_branch?: string; created_at?: string; conclusion?: string | null }[] }).workflow_runs ?? [];
+    const batch = (JSON.parse(runsText) as { workflow_runs?: { id?: number; workflow_id?: number; head_branch?: string; created_at?: string; status?: string | null; conclusion?: string | null }[] }).workflow_runs ?? [];
     runs.push(...batch);
     if (batch.length < 100) break;
   }
@@ -4405,7 +6031,7 @@ export async function fetchMergeGroupFailures(
     (r) =>
       typeof r.id === "number" &&
       (r.head_branch ?? "").startsWith("gh-readonly-queue/") &&
-      isMergeGroupFailureConclusion(r.conclusion) &&
+      (isMergeGroupFailureConclusion(r.conclusion) || (r.status !== "completed" && r.status !== undefined && r.status !== null)) &&
       !(Date.parse(r.created_at ?? "") < sinceMs),
   );
   if (recent.length === 0) return null;
@@ -4414,35 +6040,297 @@ export async function fetchMergeGroupFailures(
   const chosen = own;
   const group = chosen[0].head_branch ?? "";
   // Every failed workflow run of that ONE merge-group commit (several workflows may run per group).
-  const failures: { name: string; excerpt: string; url?: string }[] = [];
+  const failures: { name: string; excerpt: string; url?: string; workflowId?: string }[] = [];
+  // `complete` is false while ANY run (or job) of the group is still active: a sibling may yet fail
+  // in this PR's own files, so the consumer must not finalize an innocence decision on it.
+  let complete = true;
   for (const run of chosen.filter((r) => r.head_branch === group)) {
+    if (run.status !== "completed") complete = false;
     const jobsText = await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
-    if (jobsText === null) continue;
+    if (jobsText === null) {
+      complete = false;
+      continue;
+    }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     const jobs = (JSON.parse(jobsText) as { jobs?: { id?: number; name?: string; conclusion?: string | null; html_url?: string }[] }).jobs ?? [];
     for (const job of jobs) {
+      if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      let excerpt = "";
+      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+      const parts: string[] = [];
+      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+      // the evidence already read from earlier pages.
+      const all: unknown[] = [];
+      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+        let batch: unknown;
+        try {
+          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
+          if (text === null) break;
+          batch = JSON.parse(text);
+        } catch {
+          break;
+        }
+        if (!Array.isArray(batch)) break;
+        all.push(...batch);
+        if (batch.length < 100) break;
+      }
+      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
+      if (ann !== "") parts.push(ann);
       try {
-        const log = (await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "";
-        excerpt = logExcerpt(log);
+        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
+        if (log !== "") parts.push(log);
       } catch {
         // best-effort: the check name alone still drives the decision
       }
-      failures.push({ name: job.name, excerpt, ...(typeof job.html_url === "string" && job.html_url !== "" ? { url: job.html_url } : {}) });
+      const excerpt = parts.join("\n");
+      if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
+      failures.push({
+        name: job.name,
+        excerpt,
+        ...(typeof run.workflow_id === "number" ? { workflowId: String(run.workflow_id) } : {}),
+        ...(typeof job.html_url === "string" && job.html_url !== "" ? { url: job.html_url } : {}),
+      });
     }
   }
-  return { failures, group };
+  // Only active runs and none with a completed failing job yet: no failure evidence of OUR group.
+  if (failures.length === 0 && !chosen.some((r) => r.head_branch === group && isMergeGroupFailureConclusion(r.conclusion))) return null;
+  return { failures, group, complete };
+}
+
+/** Issue #1474: the live trial-merge runner behind `EvictionPorts.trialMergeAlone` — reads this PR's
+ * own `pull_request` CI (GitHub's test merge of head ⊕ base) and decides via the pure
+ * {@link trialMergeFromPrRuns} whether `checks` pass on the head merged with the CURRENT base alone.
+ * Null when unreadable, when the PR head is no longer `expectedHead` (the head the eviction is
+ * recorded against — CI of a later push is no evidence about it), or when no run fresher than the
+ * base tip exists (no verdict). */
+export async function fetchTrialMergeAlone(
+  repo: string,
+  prNumber: number | string,
+  checks: readonly TrialCheck[],
+  expectedHead: string,
+  token: string,
+): Promise<TrialMergeResult | null> {
+  const get = async (path: string): Promise<unknown> => {
+    let text: string | null;
+    if (await useGh()) text = await runGh(["api", path], { site: "github.trial-merge-alone", timeoutMs: 30_000 });
+    else {
+      if (!token) return null;
+      const r = await githubFetch(`https://api.github.com/${path}`, {
+        site: "github.trial-merge-alone",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      text = await r.text();
+    }
+    return text === null ? null : JSON.parse(text);
+  };
+  const rec = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null ? Object.fromEntries(Object.entries(v)) : {});
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const pr = rec(await get(`repos/${repo}/pulls/${prNumber}`));
+  const headSha = str(rec(pr.head).sha);
+  const baseRef = str(rec(pr.base).ref);
+  if (headSha === null || baseRef === null || headSha !== expectedHead) return null;
+  const mergeable = typeof pr.mergeable === "boolean" ? pr.mergeable : null;
+  // A conflict GitHub confirmed for the eviction's head is decisive on its own: attribute it before any
+  // CI read, so an unreadable/truncated CI listing can never leave a confirmed conflict unattributed.
+  if (mergeable === false) return "merge-conflict";
+  const baseSha = str(rec(pr.base).sha);
+  const tip = rec(await get(`repos/${repo}/commits/${encodeURIComponent(baseRef)}`));
+  const baseTipAt = str(rec(rec(tip.commit).committer).date);
+  // The PR's recorded base sha must still be the base branch tip, or no run can be current evidence.
+  const currentBase = baseSha !== null && str(tip.sha) === baseSha ? baseSha : null;
+  const runsBody = rec(await get(`repos/${repo}/actions/runs?event=pull_request&head_sha=${headSha}&per_page=100`));
+  // A truncated listing could omit a workflow's failing latest run: no verdict rather than a false clean.
+  if (listingIncomplete(runsBody, "workflow_runs")) return null;
+  const runs: PrWorkflowRun[] = (Array.isArray(runsBody.workflow_runs) ? runsBody.workflow_runs.map(rec) : []).map((r) => ({
+    id: String(r.id),
+    workflowId: String(r.workflow_id),
+    createdAt: str(r.created_at) ?? "",
+    status: str(r.status),
+    pullRequests: (Array.isArray(r.pull_requests) ? r.pull_requests.map(rec) : []).map((p) => ({
+      number: typeof p.number === "number" ? p.number : Number.NaN,
+      headSha: str(rec(p.head).sha),
+      baseSha: str(rec(p.base).sha),
+    })),
+  }));
+  const jobs: PrRunJob[] = [];
+  // Only the named checks' workflows are evidence: an unrelated unfinished run never withholds the verdict.
+  const selected = runsForChecks(selectTrialRuns(runs, Number(prNumber), headSha, currentBase), checks);
+  // A queued/unfinished latest run may list no jobs yet; its gates are undecided, not absent.
+  const incompleteRuns = selected.filter((r) => r.status !== "completed").length;
+  // Any unfinished run already withholds the verdict: don't spend per-run jobs reads (quota + up to
+  // 30s each on the self-scheduling poller) on an answer that cannot change.
+  if (incompleteRuns > 0) return null;
+  for (const run of selected) {
+    const body = rec(await get(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`));
+    // Same class: a job past the first page could be a failing same-named gate.
+    if (listingIncomplete(body, "jobs")) return null;
+    for (const j of Array.isArray(body.jobs) ? body.jobs.map(rec) : []) {
+      const name = str(j.name);
+      if (name !== null) jobs.push({ name, workflowId: run.workflowId, status: str(j.status), conclusion: str(j.conclusion), runCreatedAt: run.createdAt });
+    }
+  }
+  return trialMergeFromPrRuns({ checks, mergeable, baseTipAt, jobs, incompleteRuns });
+}
+
+/** Pure (issue #1433): check-run annotations JSON → `path:line: message` lines, FAILURE level only
+ * (a warning/notice establishes nothing about who broke the group, so it never feeds attribution).
+ * A multiline message keeps its continuation lines (e.g. a migration-check header followed by the
+ * colliding filenames), within the `max`-line budget. */
+export function annotationExcerpt(json: string, max = 25): string {
+  if (json.trim() === "") return "";
+  let arr: unknown;
+  try {
+    arr = JSON.parse(json);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(arr)) return "";
+  const lines: string[] = [];
+  for (const a of arr) {
+    if (typeof a !== "object" || a === null) continue;
+    const o = new Map(Object.entries(a));
+    const level = o.get("annotation_level");
+    if (level !== "failure") continue;
+    const path = o.get("path");
+    const line = o.get("start_line");
+    const msg = o.get("message");
+    const where = typeof path === "string" && path !== "" && path !== ".github" ? `${path}${typeof line === "number" ? `:${line}` : ""}: ` : "";
+    const msgLines = (typeof msg === "string" ? msg.split(/\r?\n/) : []).filter((l) => l.trim() !== "");
+    const text = `${where}${msgLines[0] ?? ""}`.trim();
+    if (text !== "") lines.push(text, ...msgLines.slice(1).map((l) => l.trimEnd()));
+  }
+  return lines.slice(0, max).join("\n");
+}
+
+/** A test/report row that records SUCCESS (issue #1433 review): the unit runner's per-file `ok`
+ * row and its "slowest" timing report (`scripts/run-unit-tests.ts`), a TAP `ok N` assertion, and a
+ * TAP `# pass`/`# fail 0` summary. Such rows name files that PASSED, so they are never failure
+ * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
+function isSuccessRow(line: string): boolean {
+  const l = line.trim();
+  return (
+    /^ok\s+[\d.]+s\s+\S/.test(l) ||
+    /^[\d.]+s\s+\S+$/.test(l) ||
+    /^ok\s+\d+\b/.test(l) ||
+    /^(#|ℹ)\s*(pass\b|fail\s+0$|todo\b|skipped\b|cancelled\s+0$)/i.test(l) ||
+    // node:test spec reporter (issue #1734): a passing `✔` row, a skipped `﹣` row, a todo `⚠` row.
+    /^(✔|﹣)\s/.test(l) ||
+    /^⚠\s.*\s#\s*TODO\b/i.test(l) ||
+    // A TAP todo test that failed is, by spec, not a failure.
+    /^not ok\s+\d+\b.*\s#\s*TODO\b/i.test(l)
+  );
+}
+
+/** A TAP/spec TODO or SKIP directive (`# TODO`/`# SKIP`, whitespace-preceded so an escaped `\#` in
+ * a test title is text, not a directive). */
+const TODO_SKIP_DIRECTIVE = /\s#\s*(TODO|SKIP)\b/i;
+
+/** Issue #1734: drop the whole SUBTREE of a TODO/SKIP test — at ANY nesting depth. A TODO/SKIP
+ * test failing is, by spec, not a failure, and neither is anything nested inside it: its children
+ * (which may themselves report `not ok`/`✖` with locations naming its file), its YAML diagnostic
+ * block, and its heading. Covers a TAP `# Subtest: x` … `not ok N - x # TODO` subtree (and a
+ * nameless `not ok N # TODO` row + YAML), a spec reporter `▶ x` … `⚠ x (…) # TODO` / `﹣ x # SKIP`
+ * suite, and a spec `test at <loc>` + `⚠ … # TODO` summary block. */
+function dropTodoEntries(lines: string[]): string[] {
+  const drop = new Set<number>();
+  const indentOf = (l: string): number => /^\s*/.exec(l)?.[0].length ?? 0;
+  const dropBlock = (from: number, indent: number): void => {
+    for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
+  };
+  const dropRange = (from: number, to: number): void => {
+    for (let j = from; j <= to; j++) drop.add(j);
+  };
+  // The still-OPEN heading this result row closes: scan back, but stop at a same-indent result row
+  // (a sibling already closed — any older same-named heading belongs to IT) or an enclosing-scope
+  // boundary (a non-blank line indented less). Never reuse a closed heading: dropRange would then
+  // delete genuine failures in between (PR #1807 review). -1 when there is no open heading.
+  const SAME_INDENT_RESULT = /^(\s*)(?:(?:not )?ok \d+\b|(?:✔|✖|⚠|﹣) .+ \([\d.]+m?s\))/;
+  const openHeadingAbove = (i: number, indent: string, heading: string): number => {
+    for (let k = i - 1; k >= 0; k--) {
+      const l = lines[k];
+      if (l === heading) return k;
+      if (l.trim() === "") continue;
+      if (indentOf(l) < indent.length) return -1;
+      const r = SAME_INDENT_RESULT.exec(l);
+      if (r !== null && r[1] === indent) return -1;
+    }
+    return -1;
+  };
+  lines.forEach((l, i) => {
+    const tap = /^(\s*)(?:not )?ok \d+(?: - (.+?))?(\s+#.*)$/i.exec(l);
+    if (tap !== null && TODO_SKIP_DIRECTIVE.test(tap[3])) {
+      const [, indent, name] = tap;
+      drop.add(i);
+      dropBlock(i + 1, indent.length);
+      if (name === undefined) return;
+      const k = openHeadingAbove(i, indent, `${indent}# Subtest: ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const spec = /^(\s*)(⚠|﹣) (.+?) \([\d.]+m?s\)(\s+#.*)$/.exec(l);
+    if (spec !== null && TODO_SKIP_DIRECTIVE.test(spec[4])) {
+      const [, indent, , name] = spec;
+      const k = openHeadingAbove(i, indent, `${indent}▶ ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const next = lines[i + 1] ?? "";
+    if (/^\s*test at \S/.test(l) && /^\s*(⚠|﹣)\s/.test(next) && TODO_SKIP_DIRECTIVE.test(next)) {
+      drop.add(i);
+      drop.add(i + 1);
+      dropBlock(i + 2, indentOf(next));
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
+/** A TAP `# Subtest: <name>` (or spec-reporter `▶ <name>`) heading only names a file; whether it failed is decided by its result
+ * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
+ * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
+ * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
+function dropPassingSubtestHeadings(lines: string[]): string[] {
+  const drop = new Set<number>();
+  lines.forEach((l, i) => {
+    const tap = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (tap !== null) {
+      const [, indent, name] = tap;
+      for (let j = i + 1; j < lines.length; j++) {
+        const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+        if (r === null || r[1] !== indent || r[3] !== name) continue;
+        if (r[2] === undefined) drop.add(i);
+        return;
+      }
+      return;
+    }
+    // node:test spec reporter suite: `▶ <name>` closes with a same-indent `✔|﹣|✖ <name> (…)` row.
+    const spec = /^(\s*)▶ (.+?)\s*$/.exec(l);
+    if (spec === null) return;
+    const [, indent, name] = spec;
+    for (let j = i + 1; j < lines.length; j++) {
+      const r = /^(\s*)(✔|﹣|✖) (.+?) \([\d.]+m?s\)(\s+#.*)?$/.exec(lines[j]);
+      if (r === null || r[1] !== indent || r[3] !== name) continue;
+      if (r[2] !== "✖") drop.add(i);
+      return;
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
 }
 
 /** Pure: the error-bearing tail of a job log (timestamps stripped), at most `max` lines. Each
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const lines = log
+  const raw = log
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
+  const lines = dropPassingSubtestHeadings(dropTodoEntries(raw)).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
@@ -4450,4 +6338,169 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
   });
   const picked = keep.size > 0 ? lines.filter((_, i) => keep.has(i)) : lines;
   return picked.slice(-max).join("\n");
+}
+
+/** The GraphQL transport for the batched `blockedOn` dependency-state read (issue #1509): the ONE
+ * snapshot transport (gh or token, quota-recorded), returning the payload — a partial payload's
+ * missing nodes simply read as "unknown" to the batcher. */
+export function dependencyGraphqlPost(token: string): (query: string) => Promise<unknown> {
+  const post = snapshotGraphqlPost(token);
+  return async (query) => (await post(query, { site: "readiness.blocked-on" })).payload;
+}
+
+/** Workflow runs on `repo` for `headSha` that are parked awaiting maintainer approval (issue #1441) —
+ * the `action_required` state GitHub puts a first-time contributor's fork-PR runs in. Returns their
+ * run ids; `null` when no transport is usable. */
+export async function listActionRequiredRuns(
+  repo: string,
+  headSha: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<number[] | null> {
+  const path = `repos/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&status=action_required&per_page=100`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  let runs: { id?: number; status?: string | null; conclusion?: string | null }[];
+  if (await useGh()) {
+    const out = await runGh(["api", path, "-H", "Accept: application/vnd.github+json"], { site: "github.list-action-required-runs", timeoutMs });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = (JSON.parse(out) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  } else {
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.list-action-required-runs", ...fetchSignal(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    runs = ((await r.json()) as { workflow_runs?: typeof runs }).workflow_runs ?? [];
+  }
+  return runs
+    .filter((w) => typeof w.id === "number" && (w.status === "action_required" || w.conclusion === "action_required"))
+    .map((w) => Number(w.id));
+}
+
+/** Approve one fork-PR workflow run parked in `action_required` (issue #1441):
+ * `POST /repos/{owner}/{repo}/actions/runs/{id}/approve`. `false` when no transport is usable. */
+export async function approveWorkflowRun(repo: string, runId: number, token: string, opts: { timeoutMs?: number } = {}): Promise<boolean> {
+  const path = `repos/${repo}/actions/runs/${runId}/approve`;
+  const timeoutMs = opts.timeoutMs ?? 0;
+  if (await useGh()) {
+    await runGh(["api", "-X", "POST", path, "-H", "Accept: application/vnd.github+json"], { site: "github.approve-workflow-run", timeoutMs });
+    return true;
+  }
+  if (!token) return false;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.approve-workflow-run", ...fetchSignal(timeoutMs),
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+  });
+  if (!r.ok) throw await githubHttpErrorFrom(r);
+  return true;
+}
+
+/** Does the base branch require a linear history (issue #1537)? Reads the branch's ACTIVE rules
+ * (`GET /repos/{repo}/rules/branches/{branch}` — rulesets, readable without admin) and, failing a hit
+ * there, the classic branch protection (`required_linear_history.enabled`, which needs admin and so
+ * may 403/404). `true` as soon as either source shows the rule (a hit is kept even if a later rules
+ * page fails); `false` only when BOTH sources were read and neither has it; `null` otherwise (no
+ * transport, or a read failed with no hit — incomplete negative evidence is unknown, not merge) — the caller then falls back to its default. Never throws. */
+export async function fetchBaseRequiresLinearHistory(
+  repo: string,
+  branch: string,
+  token: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<boolean | null> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const branchPath = encodeURIComponent(branch);
+  const read = async (apiPath: string, site: string): Promise<unknown | undefined> => {
+    try {
+      if (await useGh()) {
+        const viaClient = await readViaHttpClient(apiPath, { site, timeoutMs });
+        return viaClient !== undefined ? viaClient : JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      }
+      if (!token) return undefined;
+      const r = await githubFetch(`https://api.github.com/${apiPath}`, {
+        site,
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        ...fetchSignal(timeoutMs),
+      });
+      if (!r.ok) return undefined;
+      return await r.json();
+    } catch {
+      return undefined;
+    }
+  };
+  // The rules endpoint is PAGINATED (30/page by default): read EVERY page, so a
+  // `required_linear_history` rule past page 1 is never missed. An unreadable page → undefined.
+  const isLinearRule = (x: unknown): boolean =>
+    typeof x === "object" && x !== null && "type" in x && x.type === "required_linear_history";
+  const readAllRules = async (): Promise<unknown[] | undefined> => {
+    const path = `repos/${repo}/rules/branches/${branchPath}?per_page=100`;
+    // Page one request at a time on BOTH transports: a gh `--paginate --slurp` rejects whole on any
+    // failing page, discarding a hit already seen on an earlier page.
+    const all: unknown[] = [];
+    for (let page = 1; page <= 20; page++) {
+      const batch = await read(`${path}&page=${page}`, "github.fetch-branch-rules");
+      if (!Array.isArray(batch)) return all.some(isLinearRule) ? all : undefined; // keep an observed hit
+      all.push(...batch);
+      if (batch.some(isLinearRule)) return all; // a positive rule is conclusive: stop paging
+      if (batch.length < 100) return all;
+    }
+    return undefined; // over the page cap: unverifiable, not "no rule"
+  };
+  const rules = await readAllRules();
+  if (Array.isArray(rules) && rules.some(isLinearRule)) {
+    return true;
+  }
+  const protection = await read(`repos/${repo}/branches/${branchPath}/protection`, "github.fetch-branch-protection");
+  if (typeof protection === "object" && protection !== null && "required_linear_history" in protection) {
+    const rlh = protection.required_linear_history;
+    if (typeof rlh === "object" && rlh !== null && "enabled" in rlh && rlh.enabled === true) return true;
+  }
+  // A negative answer needs COMPLETE evidence: both the rules AND classic protection read. Either
+  // one unreadable leaves "no rule" unproven, so answer null (unknown) rather than false (merge).
+  if (Array.isArray(rules) && typeof protection === "object" && protection !== null) return false;
+  return null;
+}
+
+/** One issue's start-time metadata — title, body and label names — read in ONE GitHub call (issue
+ * #1723). A feature start used to read the same issue three times (body for declared dependencies,
+ * labels for the SLA, title for the grid), two of them while holding the per-repo lock. Best-effort and
+ * bounded like {@link fetchIssueBody}: null on any failure, so a caller falls back to its defaults. */
+export interface IssueMeta {
+  title: string | null;
+  body: string | null;
+  labels: string[];
+}
+
+export function parseIssueMeta(j: unknown): IssueMeta | null {
+  if (j === null || typeof j !== "object") return null;
+  const title = "title" in j && typeof j.title === "string" ? j.title : null;
+  const body = "body" in j && typeof j.body === "string" ? j.body : null;
+  const raw: unknown = "labels" in j ? j.labels : [];
+  const labels = Array.isArray(raw)
+    ? raw.flatMap((l: unknown) => (l !== null && typeof l === "object" && "name" in l && typeof l.name === "string" ? [l.name] : []))
+    : [];
+  return { title, body, labels };
+}
+
+export async function fetchIssueMeta(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<IssueMeta | null> {
+  try {
+    if (await useGh()) {
+      const out = await runGh(["issue", "view", String(number), "--repo", repo, "--json", "title,body,labels"], { site: "github.fetch-issue-meta", timeoutMs });
+      return parseIssueMeta(JSON.parse(out));
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, { site: "github.fetch-issue-meta",
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return parseIssueMeta(await r.json());
+  } catch {
+    return null;
+  }
 }

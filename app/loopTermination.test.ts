@@ -13,16 +13,10 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import {
-  activePrs,
-  handoffWaitingMergeToConvergence,
-  isOrphanedPr,
-  ORPHANED_PR_STATUS,
-  recordOperatorCancelProvenance,
-  retireHandedOffMergeLoop,
-  retryPendingRetirements,
-  terminatePrLoop,
-} from "./service.ts";
+import { applyWaitTransition } from "../test/waitTransition.ts";
+import { handoffWaitingMergeToConvergence, retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { activePrs, isOrphanedPr, ORPHANED_PR_STATUS } from "./prProjection.ts";
+import { recordOperatorCancelProvenance, retryPendingRetirements, terminatePrLoop } from "./prTermination.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -34,7 +28,10 @@ const SANCTIONED_CANCEL_SITES: Record<string, { count: number; outcome: string }
   //     settled merged/abandoned).
   // (b) `submitPr` rollback — cancels the instance THIS submit just created and never published as
   //     owner; the prior row (owner key + status) is restored, so the prior owner remains the outcome.
-  "app/service.ts": { count: 2, outcome: "terminatePrLoop door + submitPr rollback (prior owner restored)" },
+  // (c) `startMerge` failed handoff — cancels the merge instance THIS call just created when the lock
+  //     rebind / owner write fails, so the convergence owner (unchanged row) remains the outcome.
+  "app/prTermination.ts": { count: 1, outcome: "terminatePrLoop door (successor named / terminal GitHub state)" },
+  "app/prSubmit.ts": { count: 2, outcome: "submitPr/startMerge rollbacks (prior owner kept)" },
   // Delivery-graph reconcile-before-relaunch: not a PR loop; cancels a duplicate original under the
   // stale-claim CAS lease so the run is relaunched (the successor) at-most-once.
   "app/deliveryGraphRun.ts": { count: 1, outcome: "duplicate original retired; relaunch is the successor" },
@@ -426,7 +423,11 @@ test("#1088: the merge->convergence handoff restarts the loop with the run's PER
       [{ pr_key: "o/r#1", derived_status: "waiting_merge" }],
     );
     // The handoff replaces the (empty) dependency set in one transaction: a no-op double suffices.
-    const noop = { exec: async () => ({ changed: 0 }) };
+    const noop = {
+      exec: async (sql: string, p: unknown[] = []) =>
+        applyWaitTransition(sql, p, (k) => (stores.pull_requests ?? []).find((r: any) => r.pr_key === k)) ?? { changed: 0 },
+      query: async () => [],
+    };
     (data as unknown as { open: () => unknown }).open = () => ({ ...noop, tx: async (fn: (q: typeof noop) => Promise<unknown>) => fn(noop) });
     let seeded: Record<string, unknown> | undefined;
     const engine = {

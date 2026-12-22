@@ -9,6 +9,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "../../app/agentSla.ts";
 import { collectFriction, frictionAppBaseUrl, frictionConfig, frictionGithub } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   collectStatus: string;
@@ -24,14 +25,16 @@ interface Out extends Record<string, unknown> {
 const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) => {
   const sweepKey = job.processInstanceKey != null ? String(job.processInstanceKey) : `friction-${Date.now()}`;
   let res: Awaited<ReturnType<typeof collectFriction>>;
+  const config = frictionConfig();
+  const github = frictionGithub(process.env.GITHUB_TOKEN ?? "");
   try {
     res = await collectFriction({
     data: app.data,
     engine: app.engine,
     sweepKey,
     now: new Date(),
-    config: frictionConfig(),
-    github: frictionGithub(process.env.GITHUB_TOKEN ?? ""),
+    config,
+    github,
     baseUrl: frictionAppBaseUrl(),
     log: app.log,
     fence: sweepKey,
@@ -70,4 +73,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -129,6 +129,9 @@ export async function listIssueComments(
   issueNumber: number,
   token: string,
   timeoutMs: number = ISSUE_PR_LINK_IO_TIMEOUT_MS,
+  /** Caller cancellation (issue #1430): kills the `gh` child / aborts the fetch when a bounded caller
+   *  (e.g. the merge worker's dependency-lock section) abandons the read. */
+  signal?: AbortSignal,
 ): Promise<IssueComment[] | null> {
   const ghMode = await useGh();
   if (!ghMode && !token) return null;
@@ -137,11 +140,11 @@ export async function listIssueComments(
     const path = `repos/${repo}/issues/${issueNumber}/comments?per_page=${PAGE_SIZE}&page=${page}`;
     let arr: unknown;
     if (ghMode) {
-      arr = JSON.parse(await runGh(["api", path], { site: "issue-pr-link.list-issue-comments", timeoutMs }));
+      arr = JSON.parse(await runGh(["api", path], { site: "issue-pr-link.list-issue-comments", timeoutMs, ...(signal ? { signal } : {}) }));
     } else {
       const r = await githubFetch(`https://api.github.com/${path}`, { site: "issue-pr-link.list-issue-comments",
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
       });
       if (!r.ok) throw await githubHttpErrorFrom(r);
       arr = await r.json();
@@ -166,7 +169,7 @@ async function listIssueCommentBodies(
 
 /** Post one comment on an issue. Returns whether GitHub accepted it; `false` when no transport is
  *  usable or EITHER transport rejected or threw (a connection failure is normalised, never thrown). */
-async function postIssueComment(
+export async function postIssueComment(
   repo: string,
   issueNumber: number,
   body: string,

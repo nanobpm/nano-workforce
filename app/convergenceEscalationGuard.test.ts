@@ -78,7 +78,9 @@ test("gw-escalated honours persist-escalation's escalated output for every arm",
   assertStringIncludes(escWait![0], "escalated = true", "the wait arm must be guarded by escalated = true");
   // escalated:false (a non-escalation, e.g. a blank convergeBlockReason) → re-enter the loop, not a dead wait.
   assert(gatewayDefault("gw-escalated", "f_escReenter"), "gw-escalated default must re-enter the loop");
-  assert(flowHasId("f_escReenter", "gw-escalated", "persist-round"), "the non-escalation arm must re-enter round processing (persist-round), not park a wait");
+  // #846 review: it re-enters through the canonical adversarial gate, whose default reaches persist-round.
+  assert(flowHasId("f_escReenter", "gw-escalated", "gw-adv-due"), "the non-escalation arm must re-enter round processing (via gw-adv-due), not park a wait");
+  assert(flowHasId("f_advSkip", "gw-adv-due", "persist-round"), "gw-adv-due's default must reach persist-round");
 });
 
 test("wait-answer is reachable ONLY from the gw-escalated == true edge (structural invariant)", () => {

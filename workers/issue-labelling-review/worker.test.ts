@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { issueLabellingDecisions, recordTriageDecision } from "../../app/issueLabelling.ts";
 import handler from "./worker.ts";
 
@@ -32,8 +32,8 @@ function fakeFetch(gh: Gh): typeof fetch {
 }
 
 async function withApp(gh: Gh, fn: (run: (vars: Record<string, unknown>) => Promise<void>, data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-triage-review-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-triage-review-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   const prev = { mode: process.env.NANO_PR_GITHUB_TRANSPORT, token: process.env.GITHUB_TOKEN, fetch: globalThis.fetch };
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
   process.env.GITHUB_TOKEN = "tok";

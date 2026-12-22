@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import {
   buildDeliveryGraphRunRow,
@@ -29,15 +29,18 @@ import {
   ReconcileConflictError,
   reconcileOriginalInstanceBeforeRelaunch,
   reconcileStaleLaunchClaim,
+  effectiveDeliveryRunStatus,
+  reopenMisclassifiedTerminalRun,
+  settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "./service.ts";
+import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 /** Boot an app purely for its provisioned data layer (migration 058 applied), run `fn`, tear down. */
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-dgrun-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-dgrun-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -46,7 +49,7 @@ async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
   }
 }
 
-const claimRow = (status: "awaiting-approval" | "running") =>
+const claimRow = (status: "awaiting-approval" | "running" | "done" | "abandoned") =>
   buildDeliveryGraphRunRow({
     runKey: "rk",
     digest: "d",
@@ -195,8 +198,9 @@ test("#852 pollDeliveryGraphPhase: a stale launch claim is reconciled to failed;
     await runs.insert({ ...claimRow("running"), run_key: "stale", updated_at: ago(LAUNCH_CLAIM_TTL_MS + 1000) });
     await runs.insert({ ...claimRow("running"), run_key: "fresh", updated_at: ago(1000) });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("stale"))?.status, "failed");
@@ -219,6 +223,7 @@ test("#852 pollDeliveryGraphPhase: retiring a stale claim cancels a still-runnin
     });
     const cancelled: string[] = [];
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async (filter?: { processDefinitionId?: string; state?: string }) =>
         filter?.state === "ACTIVE" ? [{ processInstanceKey: "PI-live", state: "ACTIVE" }] : [],
       searchVariables: async (filter?: { processInstanceKey?: string; name?: string }) =>
@@ -228,7 +233,7 @@ test("#852 pollDeliveryGraphPhase: retiring a stale claim cancels a still-runnin
       cancelInstance: async (req: { processInstanceKey: string }) => {
         cancelled.push(req.processInstanceKey);
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals(cancelled, ["PI-live"], "the live original is cancelled before the claim is retired");
@@ -246,10 +251,11 @@ test("#852 pollDeliveryGraphPhase: a reconcile read failure leaves the stale cla
       updated_at: ago(LAUNCH_CLAIM_TTL_MS + 1000),
     });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => {
         throw new Error("engine read unavailable");
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     // The claim is NOT retired this pass (the reconcile could not prove no live original), so a
@@ -268,6 +274,7 @@ test("#853 pollDeliveryGraphPhase: a FRESH in-flight claim (within TTL) is never
     await runs.insert({ ...claimRow("running"), run_key: "fresh", digest: "d", updated_at: ago(1000) });
     const cancelled: string[] = [];
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async (filter?: { state?: string }) =>
         filter?.state === "ACTIVE" ? [{ processInstanceKey: "PI-legit", state: "ACTIVE" }] : [],
       searchVariables: async (filter?: { processInstanceKey?: string; name?: string }) =>
@@ -277,7 +284,7 @@ test("#853 pollDeliveryGraphPhase: a FRESH in-flight claim (within TTL) is never
       cancelInstance: async (req: { processInstanceKey: string }) => {
         cancelled.push(req.processInstanceKey);
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals(cancelled, [], "a fresh in-flight claim's legitimate instance is never cancelled");
@@ -377,6 +384,7 @@ test("#852 reconcileStaleLaunchClaim: a non-stale claim (launched, or within TTL
 function reconcileEngine(instances: { processInstanceKey: string; runKey?: string; childRunKey?: string; truncated?: boolean }[]) {
   const cancelled: string[] = [];
   const engine = {
+    searchElementInstances: async () => [],
     searchProcessInstances: async (filter?: { processDefinitionId?: string; state?: string }) =>
       filter?.state === "ACTIVE" || filter?.state === undefined
         ? instances.map((i) => ({ processInstanceKey: i.processInstanceKey, state: "ACTIVE" }))
@@ -488,21 +496,37 @@ test("pollDeliveryGraphPhase: a numeric engine processInstanceKey still matches 
     await runs.insert({ ...claimRow("running"), process_key: "12345" });
     // The engine can yield a NUMERIC key; the poller compares against the string process_key.
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: 12345, state: "COMPLETED" }],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
   });
 });
 
-// ── pollDeliveryGraphPhase: engine 422 on USER_TASK wait-state read (nano-bpm#1042) ────────────
-// The deployed engine's wait-state read model only accepts JOB | MESSAGE, so a `waitStateType:
-// "USER_TASK"` filter 422s on a live gateway. This pass reads parks via `searchUserTasks({ state:
-// "CREATED" })` — NOT `searchElementInstanceWaitStates` — precisely so that 422 can never reject the
-// `Promise.all` and skip reconciliation. Guard both projections this pass owns against regressing back
-// onto the wait-state channel: the parked-label projection AND the COMPLETED → `done` transition.
-test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TASK, the parked label still projects (reads via searchUserTasks)", async () => {
+// ── pollDeliveryGraphPhase: USER_TASK wait-state projection (#596, re-fold of #594) ────────────
+// Parks are read from the unified wait-state channel. A stateful fake models the engine's lifecycle:
+// a USER_TASK wait state is present while the task is open and removed on completion.
+function waitStateEngine(state: { instance: string; parks: { elementId: string }[] }) {
+  const filters: Record<string, unknown>[] = [];
+  return {
+    filters,
+    engine: {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: state.instance }],
+      searchElementInstanceWaitStates: async (filter: Record<string, unknown>) => {
+        filters.push(filter);
+        return filter.waitStateType === "USER_TASK" ? state.parks.map((p) => ({ ...p, waitStateType: "USER_TASK" })) : [];
+      },
+      searchUserTasks: async () => {
+        throw new Error("pollDeliveryGraphPhase must read parks via searchElementInstanceWaitStates, not searchUserTasks");
+      },
+    },
+  };
+}
+
+test("#596 pollDeliveryGraphPhase: an open USER_TASK park projects the parked label, and clears on completion", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
     const humanEl = humanTaskElementId("publish");
@@ -511,34 +535,29 @@ test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TAS
       process_key: "PI-1",
       human_labels: JSON.stringify({ [humanEl]: "run the manual OTP publish" }),
     });
-    // A client that rejects the wait-state read the way a live gateway does (HTTP 422). If the poller
-    // reached for it, the throw would reject the Promise.all and reconciliation would be skipped.
-    const engine = {
-      searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: "ACTIVE" }],
-      searchUserTasks: async () => [{ userTaskKey: "ut-1", elementId: humanEl }],
-      searchElementInstanceWaitStates: async () => {
-        throw new Error("HttpSdkError: HTTP 422 — filter.waitStateType did not match any variant of untagged enum WaitStateTypeFilterProperty");
-      },
-    };
+    const state = { instance: "ACTIVE", parks: [{ elementId: humanEl }] };
+    const { engine, filters } = waitStateEngine(state);
     await pollDeliveryGraphPhase(data, engine as never);
-    const row = await runs.get("rk");
+    let row = await runs.get("rk");
     assertEquals(row?.status, "running");
     assertEquals(row?.phase, "Parked on human node: run the manual OTP publish");
     assertEquals(row?.phase_node_id, humanEl);
+    assertEquals(filters[0], { processInstanceKey: "PI-1", waitStateType: "USER_TASK" });
+    // The human completes the task: the engine removes the USER_TASK wait state.
+    state.parks = [];
+    await pollDeliveryGraphPhase(data, engine as never);
+    row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertEquals(row?.phase_node_id === humanEl, false, "the park label clears once the wait state is removed");
+    assertEquals(String(row?.phase ?? "").startsWith("Parked on human node"), false);
   });
 });
 
-test("pollDeliveryGraphPhase: with an engine that 422s on waitStateType=USER_TASK, a COMPLETED instance still reconciles to done", async () => {
+test("#596 pollDeliveryGraphPhase: a COMPLETED instance reconciles to done via the wait-state read", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
-    await runs.insert({ ...claimRow("running"), process_key: "PI-2" });
-    const engine = {
-      searchProcessInstances: async () => [{ processInstanceKey: "PI-2", state: "COMPLETED" }],
-      searchUserTasks: async () => [],
-      searchElementInstanceWaitStates: async () => {
-        throw new Error("HttpSdkError: HTTP 422 — filter.waitStateType did not match any variant of untagged enum WaitStateTypeFilterProperty");
-      },
-    };
+    await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
+    const { engine } = waitStateEngine({ instance: "COMPLETED", parks: [] });
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
   });
@@ -608,8 +627,8 @@ test("parseHumanLabels: round-trips a stored map and tolerates null/blank/corrup
 
 // ── deriveDeliveryPhase ───────────────────────────────────────────────────────
 test("deriveDeliveryPhase: COMPLETED → done, TERMINATED → failed", () => {
-  assertEquals(deriveDeliveryPhase("COMPLETED", [], {}), { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null });
-  assertEquals(deriveDeliveryPhase("TERMINATED", [], {}), { status: "abandoned", phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase("COMPLETED", [], {}), { status: "done", phase: DELIVERY_PHASE.COMPLETED, phase_node_id: null, engine_mismatch: null });
+  assertEquals(deriveDeliveryPhase("TERMINATED", [], {}), { status: "abandoned", phase: DELIVERY_PHASE.TERMINATED, phase_node_id: null, engine_mismatch: null });
 });
 
 test("deriveDeliveryPhase: ACTIVE with an open human task → parked on that node with its label", () => {
@@ -649,14 +668,15 @@ test("deliveryHuman: a parked bounded-timeout twin (`…__esc`) resolves the bas
 });
 
 test("deriveDeliveryPhase: ACTIVE with only a non-human open task (or none) → a bare Running", () => {
-  assertEquals(deriveDeliveryPhase("ACTIVE", [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase("ACTIVE", [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null, engine_mismatch: null });
   assertEquals(deriveDeliveryPhase("ACTIVE", [{ elementId: "some-service-task" }], {}), {
     status: "running",
     phase: DELIVERY_PHASE.RUNNING,
     phase_node_id: null,
+    engine_mismatch: null,
   });
   // A null state (instance not found this pass) is treated as still-running, never a false terminal.
-  assertEquals(deriveDeliveryPhase(null, [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null });
+  assertEquals(deriveDeliveryPhase(null, [], {}), { status: "running", phase: DELIVERY_PHASE.RUNNING, phase_node_id: null, engine_mismatch: null });
 });
 
 test("deriveDeliveryPhase: multiple open human tasks pick the lowest element id deterministically", () => {
@@ -673,11 +693,12 @@ test("#1111 pollDeliveryGraphPhase: a delayed COMPLETED projection never overwri
     await runs.insert({ ...claimRow("running"), run_key: "rk", process_key: "PI-old", updated_at: ago(1000) });
     const engine = {
       // While the poller reads the OLD instance, a dispatch settles the row and launches a replacement.
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => {
         await runs.update("rk", { status: "running", process_key: "PI-new", updated_at: new Date().toISOString() });
         return [{ processInstanceKey: "PI-old", state: "COMPLETED" }];
       },
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     const row = await runs.get("rk");
@@ -691,10 +712,152 @@ test("#1111 pollDeliveryGraphPhase: an ended instance still observed on the row 
     const runs = deliveryGraphRuns(data);
     await runs.insert({ ...claimRow("running"), run_key: "rk", process_key: "PI-old", updated_at: ago(1000) });
     const engine = {
+      searchElementInstances: async () => [],
       searchProcessInstances: async () => [{ processInstanceKey: "PI-old", state: "COMPLETED" }],
-      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
     };
     await pollDeliveryGraphPhase(data, engine as never);
     assertEquals((await runs.get("rk"))?.status, "done");
+  });
+});
+
+// ── #1494: run status follows the engine's LIVE element state ─────────────────
+test("#1494 deriveDeliveryPhase: a COMPLETED/TERMINATED instance with ACTIVE elements is held running and flagged", () => {
+  for (const state of ["COMPLETED", "TERMINATED"] as const) {
+    const p = deriveDeliveryPhase(state, [], {}, ["n9-probe", "n3-probe", "n3-probe"]);
+    assertEquals(p.status, "running");
+    assertStringIncludes(p.phase, DELIVERY_PHASE.ENGINE_STATE_MISMATCH);
+    assertStringIncludes(p.phase, "n3-probe, n9-probe");
+  }
+});
+
+test("#1494 pollDeliveryGraphPhase: an engine-COMPLETED instance whose gates are still ACTIVE is never shown done", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async (f?: { processInstanceKey?: string; state?: string }) =>
+        f?.processInstanceKey === "PI-9" && f.state === "ACTIVE" ? [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" }] : [],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" }],
+      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertStringIncludes(row?.phase ?? "", DELIVERY_PHASE.ENGINE_STATE_MISMATCH);
+    assertEquals(row?.engine_mismatch, "COMPLETED: n3-probe");
+  });
+});
+
+test("#1494 pollDeliveryGraphPhase: once the elements finish, the mismatch flag is cleared and the run settles", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9", engine_mismatch: "TERMINATED: n3-probe" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "TERMINATED" }],
+      searchUserTasks: async () => [],
+      searchElementInstanceWaitStates: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "abandoned");
+    assertEquals(row?.engine_mismatch, null);
+  });
+});
+
+test("#1494 pollDeliveryGraphPhase: an inconclusive instance read (no snapshot) preserves an existing mismatch flag", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9", phase: "Engine mismatch kept", engine_mismatch: "TERMINATED: n3-probe" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async () => [],
+      searchUserTasks: async () => [],
+      // Stubbed so the poller reaches the projection (a throw here would be swallowed and leave the row
+      // untouched, passing vacuously — issue #1494 review).
+      searchElementInstanceWaitStates: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "running");
+    assertEquals(row?.engine_mismatch, "TERMINATED: n3-probe");
+    assertEquals(row?.phase, "Engine mismatch kept", "the mismatch phase is preserved so the warning stays visible");
+  });
+});
+
+test("#1494 reopenMisclassifiedTerminalRun: fails closed on a missing snapshot and reopens an ACTIVE instance", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("done"), run_key: "rk-miss", process_key: "PI-m" });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-live", process_key: "PI-l" });
+    const engine = {
+      searchElementInstances: async () => [],
+      searchProcessInstances: async (f?: { processInstanceKeys?: string[] }) =>
+        (f?.processInstanceKeys ?? []).filter((k) => k === "PI-l").map((k) => ({ processInstanceKey: k, state: "ACTIVE" })),
+    };
+    await assertRejects(() => reopenMisclassifiedTerminalRun(data, engine as never, { run_key: "rk-miss", status: "done", process_key: "PI-m" }));
+    assertEquals((await runs.get("rk-miss"))?.status, "done");
+    assertEquals(await reopenMisclassifiedTerminalRun(data, engine as never, { run_key: "rk-live", status: "done", process_key: "PI-l" }), true);
+    assertEquals((await runs.get("rk-live"))?.status, "running");
+  });
+});
+
+test("#1494 pollDeliveryGraphPhase: a row already stored `done`/`abandoned` with live elements is reopened running; an acknowledged one is left filed", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("done"), run_key: "rk-done", process_key: "PI-1" });
+    await runs.insert({ ...claimRow("abandoned"), run_key: "rk-ab", process_key: "PI-2" });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-ack", process_key: "PI-3", acknowledged_at: new Date().toISOString() });
+    await runs.insert({ ...claimRow("done"), run_key: "rk-clean", process_key: "PI-4" });
+    const states: Record<string, string> = { "PI-1": "COMPLETED", "PI-2": "TERMINATED", "PI-3": "COMPLETED", "PI-4": "COMPLETED" };
+    const engine = {
+      searchElementInstances: async (f?: { processInstanceKey?: string }) =>
+        f?.processInstanceKey === "PI-4" ? [] : [{ elementInstanceKey: "e", processInstanceKey: f?.processInstanceKey, elementId: "gate", state: "ACTIVE" }],
+      searchProcessInstances: async (f?: { processInstanceKeys?: string[] }) => (f?.processInstanceKeys ?? []).map((k) => ({ processInstanceKey: k, state: states[k] })),
+      searchUserTasks: async () => [],
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    assertEquals((await runs.get("rk-done"))?.status, "running");
+    assertEquals((await runs.get("rk-done"))?.engine_mismatch, "COMPLETED: gate");
+    assertEquals((await runs.get("rk-ab"))?.status, "running");
+    assertEquals((await runs.get("rk-ab"))?.engine_mismatch, "TERMINATED: gate");
+    assertEquals((await runs.get("rk-ack"))?.status, "done");
+    assertEquals((await runs.get("rk-clean"))?.status, "done");
+  });
+});
+
+test("#1494 effectiveDeliveryRunStatus: a flagged running row reads running over a terminal derived_status; a stale flag on a terminal row does not", () => {
+  assertEquals(effectiveDeliveryRunStatus({ status: "running", derived_status: "abandoned", engine_mismatch: "TERMINATED: g" }), "running");
+  assertEquals(effectiveDeliveryRunStatus({ status: "running", derived_status: "abandoned", engine_mismatch: null }), "abandoned");
+  assertEquals(effectiveDeliveryRunStatus({ status: "failed", derived_status: "failed", engine_mismatch: "TERMINATED: g" }), "failed");
+});
+
+test("#1494 settleEndedRunningRun: does not settle a COMPLETED instance that still has ACTIVE elements", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async () => [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" as const }],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" as const }],
+    };
+    assertEquals(await settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), null);
+    assertEquals((await runs.get("rk"))?.status, "running");
+    // PR #1500 review: the mismatch is persisted at dispatch time, not left for the poller.
+    assertEquals((await runs.get("rk"))?.engine_mismatch, "COMPLETED: n3-probe");
+  });
+});
+
+test("#1494 settleEndedRunningRun: throws (fail closed) when the mismatch CAS loses to a concurrent settle while elements are still active", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    // The row was already settled `done` by a racing poller after the caller read it as running.
+    await runs.insert({ ...claimRow("done"), process_key: "PI-9" });
+    const engine = {
+      searchElementInstances: async () => [{ elementInstanceKey: "e1", processInstanceKey: "PI-9", elementId: "n3-probe", state: "ACTIVE" as const }],
+      searchProcessInstances: async () => [{ processInstanceKey: "PI-9", state: "COMPLETED" as const }],
+    };
+    await assertRejects(() => settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), Error, "still has active elements");
   });
 });

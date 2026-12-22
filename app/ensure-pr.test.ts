@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { canonicalPrUrl, ensurePr } from "./service.ts";
+import { canonicalPrUrl, ensurePr } from "./prSubmit.ts";
 
 // A tiny in-memory DataLayer backing only the `.get`/`.insert` surface ensurePr uses. `insert`
 // can be made to throw to exercise the race guard, optionally after seeding the row so the
@@ -112,4 +112,13 @@ test("ensurePr rethrows when the insert fails and the row is still absent", asyn
     threw = true;
   }
   assert(threw, "a genuine insert failure must surface, not be silently swallowed");
+});
+
+test("ensurePr binds the recovering job's owner on reconstruction, never overwriting an existing one", async () => {
+  const mem = memData();
+  await ensurePr(mem.data, { prKey: "o/r#11", repo: "o/r", number: 11, processKey: "4242" });
+  assertEquals(mem.rows.get("o/r#11")?.process_key, "4242");
+  mem.rows.set("o/r#12", { pr_key: "o/r#12", process_key: "orig" });
+  await ensurePr(mem.data, { prKey: "o/r#12", repo: "o/r", number: 12, processKey: "other" });
+  assertEquals(mem.rows.get("o/r#12")?.process_key, "orig");
 });

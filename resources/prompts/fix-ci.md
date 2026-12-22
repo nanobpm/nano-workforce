@@ -24,7 +24,25 @@ working directory is a fresh, isolated clone of the repo checked out on the PR's
 branch** — exposed via `AGENT_WORKSPACE`, `AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`.
 When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, or add a
 `git worktree`, and do not touch global/host state — other jobs get their own clones. If
-`AGENT_WORKSPACE` is **unset** (no provisioning), check out the PR head branch yourself.
+`AGENT_WORKSPACE` is **unset** (no provisioning), follow "No provisioned workspace" below.
+
+<!-- workspace-contract:begin -->
+## No provisioned workspace — fail fast, never escalate
+
+This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails (the variables are unset, or your current directory is not a git checkout), the worker
+host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
 
 ## Job input (`job.variables`)
 
@@ -38,12 +56,13 @@ When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, o
 
 The **failing check names** are appended to this prompt at dispatch — treat that
 list as the exact set of gates you must turn green. If the list is empty, inspect
-the PR's checks yourself (`gh pr checks`, `gh run view`).
+the PR's checks yourself (`gh pr checks <prNumber> --repo <repo>`, `gh run view <run-id> --repo <repo>`).
+In a fork PR workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
 
-**Never wait on a bare `gh pr checks --watch`** — it returns only when *every* check
+**Never wait on a bare `gh pr checks <n> --repo <repo> --watch`** — it returns only when *every* check
 finishes, and a merge-queue check (e.g. `Mergify Merge Queue`) stays pending until the
 PR merges, so it hangs forever after a failure. If you must wait, use
-`gh pr checks <n> --required --watch --fail-fast` (exits on the first failure or once
+`gh pr checks <n> --repo <repo> --required --watch --fail-fast` (exits on the first failure or once
 all required checks pass); better, push your fix and let the convergence loop own CI.
 
 ## What to do
@@ -66,6 +85,10 @@ all required checks pass); better, push your fix and let the convergence loop ow
    warm-up pays the upstream reactor-compile tax inline and can block for many
    minutes.
 5. Commit (sign off with `-s` if the repo enforces DCO) and push to the branch.
+   If the fix needs the branch brought up to date with its base, follow the repo's
+   **conflict strategy** in the appended "## Conflict strategy (authoritative)" section
+   (`merge`: merge the base in and push normally, never force-push; `rebase`: rebase in
+   place and push with `--force-with-lease`). Never choose the strategy yourself.
 6. **Make CI re-validate your fix.** Some repos deliberately run CI only when a
    PR is *opened* (to keep review cheap), so a follow-up push does **not**
    re-run the checks — your fix would sit unverified and the merge would stay
@@ -73,9 +96,9 @@ all required checks pass); better, push your fix and let the convergence loop ow
    ` ```merge-protocol ` block in `AGENTS.md`, else the `## Merging PRs` section
    of `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and follow it. If it says
    pushes don't re-run CI, produce a fresh head run as documented (typically
-   `gh pr ready` for a draft, or close+reopen), so a fresh `pull_request` run
+   `gh pr ready <prNumber> --repo <repo>` for a draft, or close+reopen), so a fresh `pull_request` run
    validates your fix.
-   **Never `gh pr ready` a PR a person converted to draft** — a human draft is a
+   **Never `gh pr ready <prNumber> --repo <repo>` a PR a person converted to draft** — a human draft is a
    merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
 
 ## Return contract
@@ -203,6 +226,13 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+## Follow-up provenance (issue #1259)
+
+If you defer anything to a new issue, end its body with the hidden marker
+`<!-- nwf:followup parent=<the PR's linked issue> branch=<the PR's head branch> run=fix-ci -->` and
+link it in the PR body (`Follow-up: #N`). When the PR merges the app harvests it and, per the run's
+`followUps` policy, opens a review task or dispatches it.
 
 <!-- public-artefact-hygiene:begin -->
 ## Keep internal infrastructure out of public artefacts

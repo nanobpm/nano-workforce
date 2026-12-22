@@ -25,6 +25,8 @@
 // (`app/agentic/cockpit/transcript-derive.ts` + `app/agentic/transcript-events.ts`) that a drift-guard
 // test keeps byte-identical to its source.
 import { RelayChannelClient, TerminalSession } from "@nanobpm/agentic/cockpit";
+import { renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
+import { agentHistoryView, agentSessionsView } from "./generated/agent-history-view.js";
 import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 
 const DEFAULT_REFRESH_MS = 2000;
@@ -44,6 +46,15 @@ const AGENT_HISTORY_BACKOFF_FACTOR = 5;
  * The delay before the next agent-history refresh (#1368) — pure, so the policy is pinned by tests.
  * @param {{ baseMs: number, maxMs: number, prevDelayMs: number, durationMs: number, failed: boolean }} p
  */
+/**
+ * The run whose history the Cockpit auto-opens: the exact run the host route names (kept even when
+ * it is absent from the bounded, newest-first session list), else the newest session. A focus change
+ * clears the preference, so the next pick falls back to the newest session.
+ */
+export function chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions) {
+  return preferredAgentInstanceKey ?? sessions?.[0]?.agentInstanceKey;
+}
+
 export function nextAgentHistoryDelay({ baseMs, maxMs, prevDelayMs, durationMs, failed }) {
   const wanted = failed ? Math.max(baseMs, prevDelayMs * 2) : Math.max(baseMs, AGENT_HISTORY_BACKOFF_FACTOR * durationMs);
   return Math.min(maxMs, wanted);
@@ -82,22 +93,32 @@ function parseCockpitRoute(hash) {
 // Mirrors app/agentic/cockpit/cockpit-route.ts `parseHostCockpitParam` (#833): the process key an
 // "Agent" grid link put on the HOST page's `#/cockpit/<param>` route.
 function parseHostCockpitParam(hash) {
+  return parseHostCockpitTarget(hash)?.processInstanceKey;
+}
+
+// Mirrors app/agentic/cockpit/cockpit-route.ts `parseHostCockpitTarget` (#1560): `<process>` or
+// `<process>/agent/<agentInstanceKey>`, so a compute execution's link opens that exact agent run.
+function parseHostCockpitTarget(hash) {
   const route = hash.startsWith("#") ? hash.slice(1) : hash;
   const prefix = "/cockpit/";
   if (!route.startsWith(prefix)) return undefined;
-  const raw = route.slice(prefix.length);
-  if (raw.includes("/")) return undefined;
-  return decodeSegment(raw);
+  const parts = route.slice(prefix.length).split("/");
+  if (parts.length !== 1 && !(parts.length === 3 && parts[1] === "agent")) return undefined;
+  const processInstanceKey = decodeSegment(parts[0] ?? "");
+  if (processInstanceKey === undefined) return undefined;
+  if (parts.length === 1) return { processInstanceKey };
+  const agentInstanceKey = decodeSegment(parts[2] ?? "");
+  return agentInstanceKey === undefined ? undefined : { processInstanceKey, agentInstanceKey };
 }
 
-// The host page's cockpit param, when this module runs in a same-origin App-View iframe. A
+// The host page's cockpit target, when this module runs in a same-origin App-View iframe. A
 // cross-origin parent throws on `location` access — no focus then.
-function hostCockpitParam() {
+function hostCockpitTarget() {
   try {
     const parent = window.parent;
     if (parent == null || parent === window) return undefined;
     const hash = parent.location?.hash;
-    return typeof hash === "string" ? parseHostCockpitParam(hash) : undefined;
+    return typeof hash === "string" ? parseHostCockpitTarget(hash) : undefined;
   } catch {
     return undefined;
   }
@@ -555,214 +576,13 @@ function transcriptSink(host, stream, opts = {}) {
   };
 }
 
-// ── engine agent-history projection + render (mirrors app/agentic/cockpit/agent-history-view.ts + -render.ts) ──
+// ── engine agent-history projection + render ──
 //
 // The CONSUMER half of the durable-agent-transcript work (issue #745/#747): the SETTLED agent-run list +
-// a selected run's ordered conversation turns + metrics, sourced from the engine read model
-// (`GET /agentic/agent-instances` + `…/{agentInstanceKey}/history`, served from `@nanobpm/urban`'s
-// EngineClient `searchAgentInstances` / `searchAgentInstanceHistory`), keyed by agentInstanceKey — NOT
-// a relay stream id (#744 moot for historical reads). The relay past-sessions panel above stays the
-// LIVE overlay only. Kept a faithful hand-twin of the server view/render modules (mount.js cannot
-// import them); the server modules carry the Node-tested SSOT.
-
-function humanCount(n) {
-  if (!Number.isFinite(n) || n < 0) return "0";
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
-}
-
-function humanMs(ms) {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function instanceLabel(i) {
-  const parts = [];
-  if (i.processDefinitionId != null && i.processDefinitionId !== "") parts.push(i.processDefinitionId);
-  if (i.elementId != null && i.elementId !== "") parts.push(i.elementId);
-  if (i.processInstanceKey != null && i.processInstanceKey !== "") parts.push(`inst ${i.processInstanceKey}`);
-  if (parts.length > 0) return parts.join(" \u00b7 ");
-  return i.agentInstanceKey;
-}
-
-function instanceMetrics(m) {
-  if (m == null) return undefined;
-  return `${humanCount(m.inputTokens)} in \u00b7 ${humanCount(m.outputTokens)} out \u00b7 ${m.modelCalls} calls \u00b7 ${m.toolCalls} tools`;
-}
-
-function agentSessionView(i) {
-  const capturedAt = i.completionDate ?? i.lastUpdatedDate ?? i.creationDate;
-  return {
-    agentInstanceKey: i.agentInstanceKey,
-    label: instanceLabel(i),
-    status: i.status,
-    metrics: instanceMetrics(i.metrics),
-    capturedAt: capturedAt != null && capturedAt !== "" ? capturedAt : undefined,
-  };
-}
-
-function agentSessionsView(report) {
-  const sessions = (report.items ?? [])
-    .map(agentSessionView)
-    .sort((a, b) => {
-      const byTime = String(b.capturedAt ?? "").localeCompare(String(a.capturedAt ?? ""));
-      return byTime !== 0 ? byTime : a.agentInstanceKey.localeCompare(b.agentInstanceKey);
-    });
-  return { sessions, count: sessions.length };
-}
-
-function turnText(r) {
-  return (r.content ?? [])
-    .filter((b) => b.contentType === "TEXT" && b.text != null && b.text !== "")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function turnMetrics(m) {
-  if (m == null) return undefined;
-  const dur = humanMs(m.durationMs);
-  const base = `${humanCount(m.inputTokens)} in \u00b7 ${humanCount(m.outputTokens)} out`;
-  return dur != null ? `${base} \u00b7 ${dur}` : base;
-}
-
-function turnTime(iso) {
-  if (iso == null || iso === "") return undefined;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return undefined;
-  const d = new Date(ms);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
-}
-
-function agentHistoryView(report) {
-  const turns = (report.items ?? []).map((r) => ({
-    historyItemKey: r.historyItemKey,
-    loopIteration: r.loopIteration,
-    role: r.role,
-    text: turnText(r),
-    toolCalls: (r.toolCalls ?? []).map((c) => ({ toolCallId: c.toolCallId, toolName: c.toolName, elementId: c.elementId })),
-    metrics: turnMetrics(r.metrics),
-    producedAt: r.producedAt != null && r.producedAt !== "" ? r.producedAt : undefined,
-    time: turnTime(r.producedAt),
-  }));
-  return {
-    agentInstanceKey: report.agentInstanceKey,
-    instance: report.instance != null ? agentSessionView(report.instance) : undefined,
-    turns,
-    count: turns.length,
-  };
-}
-
-function agentSessionRow(doc, s, onSelect, activeInstanceKey) {
-  const row = el(doc, "tr", "cockpit-agent-session");
-  row.setAttribute("data-agent-instance-key", s.agentInstanceKey);
-  row.setAttribute("data-status", s.status);
-  if (activeInstanceKey === s.agentInstanceKey) row.setAttribute("data-active", "true");
-  const nameCell = el(doc, "td", "cockpit-td cockpit-agent-name");
-  const button = el(doc, "button", "cockpit-agent-select", s.label);
-  button.setAttribute("type", "button");
-  button.setAttribute("data-agent-instance-key", s.agentInstanceKey);
-  if (onSelect) button.addEventListener("click", () => onSelect(s.agentInstanceKey));
-  nameCell.appendChild(button);
-  row.appendChild(nameCell);
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-status", s.status));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-metrics", s.metrics ?? ""));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-agent-captured", s.capturedAt ?? ""));
-  return row;
-}
-
-function renderAgentSessions(host, doc, view, onSelect, activeInstanceKey) {
-  host.replaceChildren();
-  const root = el(doc, "div", "cockpit-agent-history");
-  root.setAttribute("data-session-count", String(view.count));
-  const header = el(doc, "header", "cockpit-agent-header");
-  header.appendChild(el(doc, "h2", "cockpit-agent-title", "Agent history"));
-  const summary = el(doc, "span", "cockpit-agent-summary", String(view.count));
-  summary.setAttribute("data-summary", "agent-history");
-  header.appendChild(summary);
-  root.appendChild(header);
-  if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-agent-empty", "No agent runs recorded yet.");
-    empty.setAttribute("data-empty", "true");
-    root.appendChild(empty);
-    host.appendChild(root);
-    return;
-  }
-  const table = el(doc, "table", "cockpit-agent-table");
-  const thead = el(doc, "thead", "cockpit-agent-thead");
-  const head = el(doc, "tr", "cockpit-agent-head");
-  for (const label of ["run", "status", "metrics", "captured"]) head.appendChild(el(doc, "th", "cockpit-th", label));
-  thead.appendChild(head);
-  table.appendChild(thead);
-  const tbody = el(doc, "tbody", "cockpit-agent-tbody");
-  for (const s of view.sessions) tbody.appendChild(agentSessionRow(doc, s, onSelect, activeInstanceKey));
-  table.appendChild(tbody);
-  root.appendChild(table);
-  host.appendChild(root);
-}
-
-// One turn as a native collapsible <details> (collapsed by default); its <summary> heading (role,
-// iteration, timestamp, metrics) toggles the details body on click (#831).
-function agentTurnBlock(doc, t) {
-  const block = el(doc, "details", "cockpit-agent-turn");
-  block.setAttribute("data-history-item-key", t.historyItemKey);
-  block.setAttribute("data-role", t.role);
-  block.setAttribute("data-loop-iteration", String(t.loopIteration));
-  const meta = el(doc, "summary", "cockpit-agent-turn-meta");
-  meta.appendChild(el(doc, "span", "cockpit-agent-turn-role", t.role));
-  meta.appendChild(el(doc, "span", "cockpit-agent-turn-iter", `#${t.loopIteration}`));
-  if (t.time != null) {
-    const time = el(doc, "time", "cockpit-agent-turn-time", t.time);
-    if (t.producedAt != null) {
-      time.setAttribute("datetime", t.producedAt);
-      time.setAttribute("title", t.producedAt);
-    }
-    meta.appendChild(time);
-  }
-  if (t.metrics != null) meta.appendChild(el(doc, "span", "cockpit-agent-turn-metrics", t.metrics));
-  block.appendChild(meta);
-  const body = el(doc, "div", "cockpit-agent-turn-body");
-  if (t.text !== "") body.appendChild(el(doc, "pre", "cockpit-agent-turn-text", t.text));
-  if (t.toolCalls.length > 0) {
-    const tools = el(doc, "ul", "cockpit-agent-turn-tools");
-    for (const call of t.toolCalls) {
-      const li = el(doc, "li", "cockpit-agent-turn-tool", call.elementId != null && call.elementId !== "" ? `${call.toolName} (${call.elementId})` : call.toolName);
-      li.setAttribute("data-tool-call-id", call.toolCallId);
-      tools.appendChild(li);
-    }
-    body.appendChild(tools);
-  }
-  block.appendChild(body);
-  return block;
-}
-
-function renderAgentHistory(host, doc, view) {
-  host.replaceChildren();
-  const root = el(doc, "div", "cockpit-agent-transcript");
-  root.setAttribute("data-agent-instance-key", view.agentInstanceKey);
-  root.setAttribute("data-turn-count", String(view.count));
-  const header = el(doc, "header", "cockpit-agent-transcript-header");
-  header.appendChild(el(doc, "h3", "cockpit-agent-transcript-title", view.instance?.label ?? view.agentInstanceKey));
-  if (view.instance?.metrics != null) {
-    const m = el(doc, "span", "cockpit-agent-transcript-metrics", view.instance.metrics);
-    m.setAttribute("data-summary", "agent-instance-metrics");
-    header.appendChild(m);
-  }
-  root.appendChild(header);
-  if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-agent-transcript-empty", "No history for this run.");
-    empty.setAttribute("data-empty", "true");
-    root.appendChild(empty);
-    host.appendChild(root);
-    return;
-  }
-  const turns = el(doc, "div", "cockpit-agent-turns");
-  for (const t of view.turns) turns.appendChild(agentTurnBlock(doc, t));
-  root.appendChild(turns);
-  host.appendChild(root);
-}
+// a selected run's ordered conversation turns + metrics + compute (#1556), sourced from the engine read
+// model. The projection and renderer are the generated browser ESM of
+// app/agentic/cockpit/agent-history-view.ts + -render.ts (scripts/build-cockpit-browser.ts) — one
+// source of truth, no hand-twin to drift.
 
 // ── boot orchestration (mirrors app/agentic/cockpit/supply-boot.ts) ────────────────────────────
 
@@ -943,6 +763,8 @@ export function mountCockpit(host, opts = {}) {
   // (in viewAgentHistory) means a failed/timed-out read leaves `shown` unset so a later poll retries —
   // while this in-flight key still prevents a duplicate request stacking on the one outstanding (#834).
   let autoHistoryKey;
+  // The agent run a host link asked for (#1560); dropped on any focus change.
+  let preferredAgentInstanceKey;
   // Process focus (#833). `focusKey` is the linked process instance; `focusKeys` grows to every
   // process instance in its tree that hosts one of its agents (a call-activity CHILD runs the agent
   // job, so its correlation carries the child key). While `focusAuto` holds, the terminal follows the
@@ -1116,6 +938,7 @@ export function mountCockpit(host, opts = {}) {
     focusScanAt = 0;
     shownAgentInstanceKey = undefined;
     autoHistoryKey = undefined;
+    preferredAgentInstanceKey = undefined;
     // Clear the agent-history LIST alongside the detail: leaving the old focus's list up until the new
     // focus's reads land would let a click on a stale row start a detail read under the new focus's
     // generation, surfacing A's history beneath B's banner (review #834).
@@ -1501,7 +1324,7 @@ export function mountCockpit(host, opts = {}) {
       let sessions;
       try {
         sessions = agentSessionsView(report);
-        renderAgentSessions(agentRegion, doc, sessions, viewAgentHistory, shownAgentInstanceKey);
+        renderAgentSessions(agentRegion, doc, sessions, { onSelect: viewAgentHistory, activeInstanceKey: shownAgentInstanceKey ?? undefined });
       } catch (err) {
         onError(err);
         return;
@@ -1513,10 +1336,12 @@ export function mountCockpit(host, opts = {}) {
       // only after its detail actually renders (viewAgentHistory), so a read that failed or timed out
       // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
       // request stacking on the one already outstanding (#834).
-      const newest = sessions.sessions[0];
-      if (!isHidden() && key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
-        autoHistoryKey = newest.agentInstanceKey;
-        void viewAgentHistory(newest.agentInstanceKey);
+      // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
+      // older but still-retained run may be absent from it and must not fall back to an unrelated run.
+      const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
+      if (!isHidden() && key != null && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
+        autoHistoryKey = target;
+        void viewAgentHistory(target);
       }
     } finally {
       agentRefreshing = false;
@@ -1627,7 +1452,10 @@ export function mountCockpit(host, opts = {}) {
   }
   doc.addEventListener("visibilitychange", onVisibilityChange);
 
-  const initialFocus = route.kind === "process" ? route.processInstanceKey : hostCockpitParam();
+  const hostTarget = route.kind === "process" ? undefined : hostCockpitTarget();
+  const initialFocus = route.kind === "process" ? route.processInstanceKey : hostTarget?.processInstanceKey;
+  // A link naming one agent run (#1560) opens that run once, instead of the newest under the focus.
+  preferredAgentInstanceKey = hostTarget?.agentInstanceKey;
   if (initialFocus != null) {
     focusKey = initialFocus;
     focusKeys = new Set([initialFocus]);

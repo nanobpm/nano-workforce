@@ -12,12 +12,15 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
+import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { maybeEnsureFreshHeadRun, type PullRequest } from "./service.ts";
+import { hasPendingToggle, maybeEnsureFreshHeadRun, runWaitingRemedies, togglePendingMarker } from "./mergeStage.ts";
+import { type PullRequest } from "./prSubmit.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
 
-function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest } {
+function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest; supersessions: () => number } {
+  let supersessions = 0;
   const rows: PullRequest[] = [{ ...seed }];
   const table = {
     async update(id: string, patch: Partial<PullRequest>) {
@@ -25,8 +28,18 @@ function memData(seed: PullRequest): { data: DataLayer; row: () => PullRequest }
       if (r) Object.assign(r, patch);
     },
   };
-  const data = { table: () => table } as unknown as DataLayer;
-  return { data, row: () => rows[0] };
+  const open = () => ({
+    // No stale terminal claim (PR #1791 review): close-attempt reads find nothing.
+    query: async () => [],
+    exec: async (sql: string, params: unknown[]) => {
+      // A completed nudge's supersession of older close attempts (PR #1791 review).
+      if (sql.startsWith(`INSERT INTO "pr_close_attempts"`)) supersessions++;
+      return execReopenMarkerSql(rows, sql, params) ?? { changed: 0 };
+    },
+  });
+  // No close intent (issue #1782): `pr_close_intents` reads find nothing.
+  const data = { table: (name: string) => (name === "pr_close_intents" ? { get: async () => null } : table), open } as unknown as DataLayer;
+  return { data, row: () => rows[0], supersessions: () => supersessions };
 }
 
 function draftState(overrides: Partial<PrState> = {}): PrState {
@@ -215,3 +228,396 @@ test("maybeEnsureFreshHeadRun: a non-draft reopen never consults the draft hold"
   assertEquals(ret, true);
   assertEquals(read, false);
 });
+
+// Issue #1478: required checks ABSENT on the head of a NON-draft PR (a repo whose CI skips
+// `synchronize`, so review pushes onto an already-ready PR never ran CI). The poller must produce a
+// head run by toggling draft → ready, once per head, and fall back to close+reopen if it can't.
+const READY_OR_REOPEN = parseMergeProtocol({
+  freshHeadRun: "ready-or-reopen",
+  land: { method: "mergify-queue" },
+  requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }],
+});
+/** Draft transitions on the timeline: 2 before the app's convert, 3 after it. */
+const COUNT = async (): Promise<number> => 3;
+const absentOnReadyHead = (): PrState =>
+  draftState({ isDraft: false, mergeStateStatus: "BLOCKED", totalChecks: 2, presentCheckNames: ["CodeQL", "Mergify Merge Queue"] });
+
+test("maybeEnsureFreshHeadRun: required checks absent on a non-draft head → draft toggle, once per head", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ensure = async (_r: string, _n: number | string, act: string) => {
+    actions.push(act);
+    return true;
+  };
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), ensure, async () => false, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+  // Next pass, same head: checks still absent, but the nudge already fired → wait (no repeat).
+  const again = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), ensure, async () => false, COUNT);
+  assertEquals(again, false);
+  assertEquals(actions, ["toggle"]);
+});
+
+test("maybeEnsureFreshHeadRun: a refused draft toggle falls back to close+reopen", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return act === "reopen";
+  }, async () => false, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle", "reopen"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a ready-only protocol does not fall back to reopen", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY, "waiting", draftState({ isDraft: false, totalChecks: 0 }), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return false;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, null);
+});
+
+test("maybeEnsureFreshHeadRun: a ready-or-reopen toggle held after a gh failure never reopens and keeps the pending marker", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    // What ensureFreshHeadRun now returns when `pr ready --undo` errors and the draft state is unknown.
+    return act === "toggle" ? "held" : true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assert(row().fresh_head_run_head !== "h1", "a held toggle must not record the head as a success");
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
+});
+
+// PR #1480 review: a toggle that converted the PR to draft but could not mark it ready again
+// ("stranded") must NOT fall back to reopen (that would record success on a still-draft PR), and the
+// app-owned restore intent must be persisted so a LATER pass (or a restarted poller) marks it ready
+// again — bypassing the human-hold read, which would otherwise misread our own convert as a hold.
+test("maybeEnsureFreshHeadRun: a stranded toggle persists restore intent and does not reopen", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act, onConverted) => {
+    actions.push(act);
+    assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3)); // intent persisted BEFORE converting
+    await onConverted?.();
+    return act === "toggle" ? "stranded" : true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3, true));
+});
+
+test("maybeEnsureFreshHeadRun: a pending toggle on a now-draft PR is restored next pass despite the hold read", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  let holdRead = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => {
+    holdRead = true;
+    return true;
+  }, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["ready"]);
+  assertEquals(holdRead, false);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a pending toggle whose restore fails again stays pending", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
+  const { data, row } = memData(pending);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async () => false, async () => true, COUNT);
+  assertEquals(ret, false);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 2, true));
+});
+
+test("maybeEnsureFreshHeadRun: a pending toggle on a PR already ready is settled without acting", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 2, true) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a pending toggle for an OLD head never un-drafts the new head", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h0", 2) };
+  const { data } = memData(pending);
+  const actions: string[] = [];
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => true, COUNT);
+  assertEquals(actions, []);
+});
+
+// Issue #1594: a push between the app's convert and its mark-ready changes the head; a CONFIRMED convert
+// for the old head still proves ownership when the (head-independent) count is exactly before+1.
+test("maybeEnsureFreshHeadRun: a confirmed toggle for an old head is restored across a head change", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h0", 2, true) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  let holdRead = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true, headRefOid: "h1" }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => {
+    holdRead = true;
+    return true;
+  }, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["ready"]);
+  assertEquals(holdRead, false);
+  // The OLD head is recorded, so the fresh-head-run step re-evaluates for h1 on the next pass.
+  assertEquals(row().fresh_head_run_head, "h0");
+  const next = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), row(), async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(next, true);
+  assertEquals(actions, ["ready", "toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: a confirmed toggle for an old head with count > before+1 stays held", async () => {
+  const marker = togglePendingMarker("h0", 2, true);
+  const pending = { ...prRow(), fresh_head_run_head: marker };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true, headRefOid: "h1" }), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => true, async () => 4);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, marker);
+});
+
+// PR #1480 review: the pending-restore bypass is bound to the app's OWN convert. A person converting the
+// same head back to draft after our toggle (count moved past before+1), a stale count, or a legacy marker
+// with no snapshot must fall through to the hold-aware path and never mark the PR ready.
+for (const [label, marker, count] of [
+  ["an intervening human convert", togglePendingMarker("h1", 2, true), 5],
+  ["an unreadable transition count", togglePendingMarker("h1", 2, true), null],
+  // Interrupted after persisting the intent but before (or around) the convert: a person's convert of the
+  // same head yields exactly before+1 too, so an unconfirmed intent can never prove ownership.
+  ["an intent-only marker (interrupted before the convert)", togglePendingMarker("h1", 2), 3],
+  ["a marker without a snapshot", "toggle-pending:h1", 3],
+  ["a malformed snapshot", "toggle-pending:h1@x", 3],
+] as const) {
+  test(`maybeEnsureFreshHeadRun: a pending toggle with ${label} honours the human hold`, async () => {
+    const pending = { ...prRow(), fresh_head_run_head: marker };
+    const { data, row } = memData(pending);
+    const actions: string[] = [];
+    const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "draft", draftState({ isDraft: true }), pending, async (_r, _n, act) => {
+      actions.push(act);
+      return true;
+    }, async () => true, async () => count);
+    assertEquals(ret, false);
+    assertEquals(actions, []);
+    assertEquals(row().fresh_head_run_head, marker);
+  });
+}
+
+test("maybeEnsureFreshHeadRun: an unreadable transition count skips the toggle (falls back to reopen)", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, async () => null);
+  assertEquals(ret, true);
+  assertEquals(actions, ["reopen"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+// PR #1480 review: a restart after the intent is persisted but BEFORE the convert leaves a ready PR whose
+// nudge never happened. The untouched transition count proves it: the intent is dropped and the toggle
+// retried, never settled as done.
+test("maybeEnsureFreshHeadRun: an intent-only marker with an untouched count retries the toggle", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 3) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, true);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an intent-only marker on a ready PR whose count moved is settled", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 1) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("maybeEnsureFreshHeadRun: an intent-only marker on a ready PR with an unreadable count stays pending", async () => {
+  const pending = { ...prRow(), fresh_head_run_head: togglePendingMarker("h1", 3) };
+  const { data, row } = memData(pending);
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), pending, async (_r, _n, act) => {
+    actions.push(act);
+    return true;
+  }, async () => false, async () => null);
+  assertEquals(ret, false);
+  assertEquals(actions, []);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3));
+});
+
+// PR #1480 review: `gh pr ready --undo` exits 0 on an already-draft PR, so a person's convert landing
+// between the poller's snapshot and the toggle must never be adopted: a "held" toggle neither records
+// ownership, nor falls back to reopen, nor keeps the restore intent.
+test("maybeEnsureFreshHeadRun: a toggle that finds a person's draft (held) leaves it alone", async () => {
+  const { data, row } = memData(prRow());
+  const actions: string[] = [];
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act) => {
+    actions.push(act);
+    return act === "toggle" ? "held" : true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals(actions, ["toggle"]);
+  assertEquals(row().fresh_head_run_head, togglePendingMarker("h1", 3)); // closer-look fix: intent kept, never success
+});
+
+test("maybeEnsureFreshHeadRun: the toggle's convert proof requires exactly one new transition", async () => {
+  const counts = [3, 5]; // snapshot 3; after the "convert" an unrelated human convert+ready pushed it to 5
+  const { data } = memData(prRow());
+  let verified: boolean | undefined;
+  await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), prRow(), async (_r, _n, act, _on, verify) => {
+    if (act === "toggle") verified = await verify?.();
+    return act === "toggle" ? (verified ? true : "held") : true;
+  }, async () => false, async () => counts.shift() ?? null);
+  assertEquals(verified, false);
+});
+
+// Issue #1478 / PR #1480 review: with required checks MISSING on the head, a failing head-current
+// review request must not starve the CI nudge — the self-heal runs first, its de-dupe is persisted,
+// and the review-ask failure is contained (in either order of failure).
+test("runWaitingRemedies: a failing review request still runs and persists the CI nudge (required checks missing)", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const { data, row } = memData(prRow());
+  const order: string[] = [];
+  await runWaitingRemedies("o/r#1", {
+    nudgeCi: () => {
+      order.push("nudge");
+      return maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, totalChecks: 0 }), prRow(), async () => true, async () => false);
+    },
+    askReview: async () => {
+      order.push("review");
+      throw new Error("requested_reviewers 422");
+    },
+  });
+  assertEquals(order, ["nudge", "review"]);
+  assertEquals(row().fresh_head_run_head, "h1");
+});
+
+test("runWaitingRemedies: a throwing CI nudge does not skip the review ask", async () => {
+  const order: string[] = [];
+  await runWaitingRemedies("o/r#1", {
+    nudgeCi: async () => {
+      order.push("nudge");
+      throw new Error("gh down");
+    },
+    askReview: async () => {
+      order.push("review");
+      return "requested";
+    },
+  });
+  assertEquals(order, ["nudge", "review"]);
+});
+
+// PR #1673 review: a refused toggle whose reopen fallback was VETOED (a resubmission replaced the owner
+// before onClosing) must not let the toggle cleanup overwrite the replacement's recovery marker.
+test("maybeEnsureFreshHeadRun: a vetoed reopen fallback never overwrites the replacement's marker", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), seed, async (_r, _n, act, _c, _v, onClosing) => {
+    if (act === "toggle") return false;
+    Object.assign(row(), { process_key: "new", fresh_head_run_head: "theirs" });
+    await onClosing?.();
+    return true;
+  }, async () => false, COUNT);
+  assertEquals(ret, false);
+  assertEquals([row().process_key, row().fresh_head_run_head], ["new", "theirs"]);
+});
+
+test("hasPendingToggle: the draft path reconciles an app toggle recorded on an older head (#1594)", () => {
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h0", 2, true)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, togglePendingMarker("h1", 2)), true);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, "h1"), false);
+  assertEquals(hasPendingToggle(READY_OR_REOPEN, null), false);
+  assertEquals(hasPendingToggle(null, togglePendingMarker("h0", 2, true)), false);
+});
+
+// PR #1673 review: a run CANCELLED after the poller's terminal-owner check but before `onClosing` keeps
+// its `process_key`, so the closing marker write must also require a LIVE owner — else a cancelled run
+// closes a PR that no live job can reopen or escalate.
+test("maybeEnsureFreshHeadRun: a run cancelled before onClosing never closes the PR", async () => {
+  const seed = prRow({ process_key: "old" });
+  const { data, row } = memData(seed);
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, "waiting", absentOnReadyHead(), seed, async (_r, _n, act, _c, _v, onClosing) => {
+    if (act === "toggle") return false;
+    Object.assign(row(), { derived_status: "abandoned" });
+    await onClosing?.();
+    closed = true;
+    return true;
+  }, async () => false, COUNT);
+  assertEquals([ret, closed], [false, false]);
+  assertEquals(row().fresh_head_run_head ?? null, null);
+});
+
+// PR #1673 review: with no head SHA there is no recovery marker to persist, so the reopen's close is
+// vetoed (onClosing throws before `gh pr close`) — never an unmarked close a replacement could abandon.
+test("maybeEnsureFreshHeadRun: a reopen with no head SHA vetoes the close", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen", land: { method: "gh-merge" } });
+  const { data } = memData(prRow());
+  let closed = false;
+  const ret = await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, headRefOid: null }), prRow(), async (_r, _n, _a, _c, _v, onClosing) => {
+    if (onClosing) await onClosing();
+    closed = true;
+    return "closed";
+  }, async () => false);
+  assertEquals(ret, false);
+  assertEquals(closed, false, "the close never ran");
+});
+
+// PR #1791 review: every recovered toggle completion supersedes older close attempts before recording its
+// head, so an expired attempt's delayed confirmation cannot recreate an intent that overwrites this head.
+for (const [name, marker, state, draftOk] of [
+  ["an intent-only marker whose count moved", togglePendingMarker("h1", 1), "ready", false],
+  ["a converted marker on a ready PR", togglePendingMarker("h1", 2, true), "ready", false],
+  ["a restored own convert", togglePendingMarker("h1", 2, true), "draft", true],
+] as const) {
+  test(`maybeEnsureFreshHeadRun: ${name} supersedes older close attempts`, async () => {
+    const pending = { ...prRow(), fresh_head_run_head: marker };
+    const { data, row, supersessions } = memData(pending);
+    const st = state === "ready" ? absentOnReadyHead() : draftState({ isDraft: true });
+    await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", READY_OR_REOPEN, state === "ready" ? "waiting" : "draft", st, pending, async () => true, async () => draftOk, COUNT);
+    assertEquals(row().fresh_head_run_head, "h1");
+    assertEquals(supersessions(), 1);
+  });
+}

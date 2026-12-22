@@ -28,8 +28,22 @@ function fakeStore(metas: TranscriptStream[]): TranscriptStore {
 }
 
 function meta(stream: string, createdAt: string): TranscriptStream {
-  return { stream, lifecycle: "ephemeral", status: "completed", createdAt, nextOffset: 0 };
+  return { stream, lifecycle: "ephemeral", status: "completed", createdAt, nextOffset: 0, byteLength: 0, chunkCount: 0 };
 }
+
+test("listTranscripts: byteLength/chunkCount come from stream metadata, never a per-stream read (#233)", () => {
+  const m: TranscriptStream = { ...meta(s("1"), "2026-01-01T00:00:00.000Z"), byteLength: 42, chunkCount: 3 };
+  const store = {
+    list: () => [m],
+    read: () => {
+      throw new Error("listing must not read stream chunks");
+    },
+  } as unknown as TranscriptStore;
+  const [row] = listTranscripts(store, undefined);
+  assert(row !== undefined);
+  assertEquals(row.byteLength, 42);
+  assertEquals(row.chunkCount, 3);
+});
 
 const early = "2026-01-01T00:00:00.000Z";
 const mid = "2026-06-15T12:00:00.000Z";

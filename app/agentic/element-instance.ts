@@ -22,6 +22,7 @@
 // deliberately expressed against a narrow reader shape (not the whole EngineClient) so the callers
 // that drive it stay structurally decoupled from the engine.
 import type { ElementInstanceWaitState, ElementInstanceWaitStateFilter, ProcessInstanceSnapshot } from "@nanobpm/urban";
+import { type EngineRest, engineHeaderSource, resolveEngineHeaders } from "../engineAuth.ts";
 
 /**
  * The narrow slice of the engine read model this resolver needs: the element-instance wait-state
@@ -52,22 +53,36 @@ export interface JobPlacement {
   readonly rootProcessInstanceKey?: string;
 }
 
-/** Optional scoping for {@link resolveElementInstanceKey} (a performance narrowing, never required). */
-export interface ResolveElementInstanceOptions {
+/**
+ * The REQUIRED scope of a job lookup (issue #1509). An unscoped `{ waitStateType: "JOB" }` wait-state
+ * search makes the engine collect every open job park across its whole read model — ~10 s per call on
+ * a busy engine, holding its read-model lock — so every lookup MUST name the owning process instance.
+ * `processInstanceKey` is required (a blank one is refused, never widened to an unscoped search).
+ */
+export interface JobLookupScope {
+  /** The owning process instance — the wait-state search filter. Required and non-blank. */
+  readonly processInstanceKey: string;
   /**
-   * The owning process instance, when the caller already knows it. Passed to the engine as a search
-   * filter so the read is scoped to one process instance rather than every live JOB park. It is a pure
-   * OPTIMISATION: the `jobKey` is the match key and is engine-unique, so an unscoped search resolves
-   * the same element instance — just over a larger candidate set.
+   * The element instance the job occupies, when the caller already knows it (an activated job carries
+   * it). Together with {@link elementId} it short-circuits the search entirely: the placement is
+   * returned as-is. Only pass it where a placement — not liveness — is wanted (a liveness check must
+   * search, since a known key says nothing about whether the job is still parked).
    */
-  readonly processInstanceKey?: string;
+  readonly elementInstanceKey?: string;
+  /** The job's static element id, completing a short-circuit placement. */
+  readonly elementId?: string;
+}
+
+/** A job lookup the resolver refused because it could not be scoped to a process instance (#1509). */
+export class UnscopedJobLookupError extends Error {
+  override name = "UnscopedJobLookupError";
 }
 
 /**
  * Resolve the `elementInstanceKey` the agent job identified by `jobKey` occupies, by matching the
- * job against the engine's live `JOB` wait-state parks. Returns `undefined` when the job is not (or no
- * longer) parked — e.g. it already completed and released its park, or the jobKey is empty — which the
- * advisory callers treat as "not resolved", never an error.
+ * job against the engine's live `JOB` wait-state parks of its process instance. Returns `undefined`
+ * when the job is not (or no longer) parked — e.g. it already completed and released its park, or the
+ * jobKey is empty — which the advisory callers treat as "not resolved", never an error.
  *
  * The resolution keys on `jobKey`, NOT `elementId`: that is the whole point of #544. A retried /
  * looping activity has many parks sharing one `elementId` but each with its own `jobKey` and its own
@@ -76,23 +91,26 @@ export interface ResolveElementInstanceOptions {
 export async function resolveElementInstanceKey(
   reader: ElementInstanceWaitStateReader,
   jobKey: string,
-  options: ResolveElementInstanceOptions = {},
+  scope: JobLookupScope,
 ): Promise<string | undefined> {
-  return (await findJobPark(reader, jobKey, options))?.elementInstanceKey;
+  if (jobKey === "") return undefined;
+  if (scope.elementInstanceKey !== undefined && scope.elementInstanceKey !== "") return scope.elementInstanceKey;
+  return (await findJobPark(reader, jobKey, scope))?.elementInstanceKey;
 }
 
-/** The live JOB park whose `jobKey` matches, or undefined — the one match both resolvers share. */
+/** The live JOB park whose `jobKey` matches, or undefined — the one match both resolvers share. ALWAYS
+ * scoped to the job's process instance (#1509): a blank scope throws rather than searching unscoped. */
 async function findJobPark(
   reader: ElementInstanceWaitStateReader,
   jobKey: string,
-  options: ResolveElementInstanceOptions,
+  scope: JobLookupScope,
 ): Promise<ElementInstanceWaitState | undefined> {
   if (jobKey === "") return undefined;
-  const filter: ElementInstanceWaitStateFilter = { waitStateType: "JOB" };
-  if (options.processInstanceKey !== undefined && options.processInstanceKey !== "") {
-    filter.processInstanceKey = options.processInstanceKey;
+  const processInstanceKey = scope.processInstanceKey.trim();
+  if (processInstanceKey === "") {
+    throw new UnscopedJobLookupError(`job ${jobKey}: no process instance known — refusing an unscoped wait-state search`);
   }
-  const parks = await reader.searchElementInstanceWaitStates(filter);
+  const parks = await reader.searchElementInstanceWaitStates({ waitStateType: "JOB", processInstanceKey });
   return parks.find((park) => park.waitStateType === "JOB" && park.jobKey === jobKey);
 }
 
@@ -105,16 +123,27 @@ async function findJobPark(
 export async function resolveJobPlacement(
   reader: ElementInstanceWaitStateReader,
   jobKey: string,
-  options: ResolveElementInstanceOptions & { readonly rootCache?: Map<string, string> } = {},
+  options: JobLookupScope & { readonly rootCache?: Map<string, string> },
 ): Promise<JobPlacement | undefined> {
-  const park = await findJobPark(reader, jobKey, options);
-  if (park === undefined) return undefined;
-  const placement: JobPlacement = {
-    elementInstanceKey: park.elementInstanceKey,
-    processInstanceKey: park.processInstanceKey,
-    elementId: park.elementId,
-  };
-  const key = park.processInstanceKey;
+  if (jobKey === "") return undefined;
+  let placement: JobPlacement;
+  if (options.elementInstanceKey && options.elementId && options.processInstanceKey.trim() !== "") {
+    // #1509: the caller already holds the job's placement — no engine search at all.
+    placement = {
+      elementInstanceKey: options.elementInstanceKey,
+      processInstanceKey: options.processInstanceKey.trim(),
+      elementId: options.elementId,
+    };
+  } else {
+    const park = await findJobPark(reader, jobKey, options);
+    if (park === undefined) return undefined;
+    placement = {
+      elementInstanceKey: park.elementInstanceKey,
+      processInstanceKey: park.processInstanceKey,
+      elementId: park.elementId,
+    };
+  }
+  const key = placement.processInstanceKey;
   if (reader.searchProcessInstances === undefined || key === "") return placement;
   // An instance's root never changes, so a cached root spares the engine a read on every periodic
   // reconcile pass (#691 reuses this resolver for its job-state check).
@@ -144,17 +173,104 @@ const ROOT_CACHE_MAX = 1000;
  * an `EngineClient` — so the agentic families depend on a capability, not the engine itself; the
  * composition root ({@link file://main.ts}) closes it over the real engine, a test over a fake.
  */
-export type ElementInstanceResolver = (
-  jobKey: string,
-  processInstanceKey?: string,
-) => Promise<JobPlacement | undefined>;
+export type ElementInstanceResolver = (jobKey: string, scope: ResolverScope) => Promise<JobPlacement | undefined>;
+
+/**
+ * What a resolver caller knows about the job (#1509). `processInstanceKey` is a REQUIRED key whose value
+ * may be unknown (`undefined`): the resolver then derives it (see {@link ResolverOptions.processInstanceOf})
+ * and, failing that, REJECTS with {@link UnscopedJobLookupError} — never an unscoped engine search. A
+ * rejection is "unknown", so a liveness caller keeps the job rather than releasing it.
+ */
+export interface ResolverScope {
+  readonly processInstanceKey: string | undefined;
+  /** Short-circuit placement fields (see {@link JobLookupScope.elementInstanceKey}). */
+  readonly elementInstanceKey?: string;
+  readonly elementId?: string;
+}
+
+/** Wiring for {@link makeElementInstanceResolver}. */
+export interface ResolverOptions {
+  /**
+   * The owning process instance of a job the caller could not scope — e.g. the durable agent-job
+   * attempt ledger (`agent_job_attempts`, keyed by jobKey), which the activation poll fills from the
+   * activated jobs themselves. Undefined/blank when unknown.
+   */
+  readonly processInstanceOf?: (jobKey: string) => Promise<string | null | undefined>;
+}
 
 /**
  * Build an {@link ElementInstanceResolver} bound to an engine wait-state reader — the closure the
  * composition root threads into the agentic channel so the relay slice can resolve an agent job's
  * element instance without holding an engine reference of its own.
  */
-export function makeElementInstanceResolver(reader: ElementInstanceWaitStateReader): ElementInstanceResolver {
+export function makeElementInstanceResolver(
+  reader: ElementInstanceWaitStateReader,
+  options: ResolverOptions = {},
+): ElementInstanceResolver {
   const rootCache = new Map<string, string>();
-  return (jobKey, processInstanceKey) => resolveJobPlacement(reader, jobKey, { processInstanceKey, rootCache });
+  return async (jobKey, scope) => {
+    if (jobKey === "") return undefined;
+    let processInstanceKey = scope.processInstanceKey?.trim() ?? "";
+    if (processInstanceKey === "" && options.processInstanceOf !== undefined) {
+      processInstanceKey = (await options.processInstanceOf(jobKey))?.trim() ?? "";
+    }
+    return resolveJobPlacement(reader, jobKey, {
+      processInstanceKey,
+      ...(scope.elementInstanceKey ? { elementInstanceKey: scope.elementInstanceKey } : {}),
+      ...(scope.elementId ? { elementId: scope.elementId } : {}),
+      rootCache,
+    });
+  };
+}
+
+/**
+ * Compose the ONE {@link ResolverOptions.processInstanceOf} seam from ordered sources (issue #1874): the
+ * first non-blank answer wins, so a cheap source (the durable attempt ledger) is tried before a costlier
+ * one (the keyed engine job lookup). A rejecting source propagates — the relay treats that as "unknown,
+ * keep the stream", never a false release.
+ */
+export function firstProcessInstanceOf(
+  ...sources: ReadonlyArray<(jobKey: string) => Promise<string | null | undefined>>
+): (jobKey: string) => Promise<string | undefined> {
+  return async (jobKey) => {
+    for (const source of sources) {
+      const key = (await source(jobKey))?.trim() ?? "";
+      if (key !== "") return key;
+    }
+    return undefined;
+  };
+}
+
+/**
+ * The owning process instance of `jobKey` from the engine's job read model (issue #1874): a KEYED
+ * `/v2/jobs/search` filtered by `jobKey` — one row, any state (a completed job still resolves, which is
+ * what lets the safety-net reconcile release a short job that finished before the activation poll ever
+ * ledgered it). This is a key lookup, NOT the unscoped wait-state scan #1509 forbids. A non-2xx response
+ * throws (unknown); no matching row resolves `undefined`.
+ */
+export function jobProcessInstanceFromEngine(
+  engineRest: EngineRest,
+  fetchImpl: typeof fetch = fetch,
+): (jobKey: string) => Promise<string | undefined> {
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
+  return async (jobKey) => {
+    if (jobKey.trim() === "") return undefined;
+    const res = await fetchImpl(`${base}/jobs/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { jobKey }, page: { limit: 1 } }),
+    });
+    if (!res.ok) throw new Error(`job ${jobKey}: engine job lookup failed (HTTP ${res.status})`);
+    const body: unknown = await res.json();
+    const items = body !== null && typeof body === "object" ? Reflect.get(body, "items") : undefined;
+    if (!Array.isArray(items)) return undefined;
+    for (const item of items) {
+      if (item === null || typeof item !== "object") continue;
+      if (String(Reflect.get(item, "jobKey") ?? "") !== jobKey) continue;
+      const pik = Reflect.get(item, "processInstanceKey");
+      if ((typeof pik === "string" || typeof pik === "number") && String(pik).trim() !== "") return String(pik).trim();
+    }
+    return undefined;
+  };
 }

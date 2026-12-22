@@ -11,19 +11,32 @@
 //   • `deriveLineage` — a PURE function: origin (feature run / epic plan / self-rooted PR) + its PR
 //     rows → a `LineageThread` (stage, human label, active flag, member PRs). No I/O, fully tested.
 //   • `getLineage` / `pollLineage` — the gateway glue: read the live rows for a root (or every root)
-//     and project them. `pollLineage` denormalises the result onto the `lineage_threads` read table
-//     the schema-driven pages consume (Urban's datasource cannot read a SQL VIEW), mirroring the
-//     `pollDelivery` / `pollFeatureDelivery` convention.
+//     and project them. `pollLineage` writes the procedural frontier columns, plus `title` for
+//     EVERY thread, onto the `lineage_threads` base table; the Lineage page binds the
+//     `lineage_thread_view` VIEW (064/079), which derives the view-expressible identity columns from the origin joins.
+//
+// Audit conclusion (issue #412): Urban datasources CAN read SQL VIEWs (nano-ide#424), so every
+// view-expressible lineage column (`kind`, `issue_url`, an epic/feature `title`) is derived in SQL.
+// Only `kind` and `issue_url` were physically dropped from the base table (072); `title` is still a
+// base-table column that `pollLineage` writes for every thread — the view merely ignores that cached
+// value for origin-backed (epic/feature) threads and reads it only for a self-rooted PR. That cached
+// epic/feature `title` is the one remaining (harmless, unread) duplication. The other poller-written
+// columns — `stage`, `stage_label`, `process_key`, `active`, `pr_keys`, `pr_count` — are NOT a
+// VIEW-readability workaround: they need the procedural `deriveLineage` frontier logic
+// (representative-PR selection, origin-kind branching, `deriveDelivery` fan-out rollup, label
+// formatting, cross-root membership dedupe), which has no faithful plain-VIEW expression. Keep the
+// derivation in this one tested function rather than duplicating it in SQL.
 //
 // Human-opened / webhook PRs with no originating request are their OWN root: `submitPr` self-roots
 // them by persisting `root_request_key = pr_key`. The projection self-roots the thread on the
 // `pr_key` (kind `pr`), and also tolerates a legacy NULL `root_request_key` the same way.
 import type { DataLayer } from "@nanobpm/urban";
 import { deriveDelivery, TERMINAL_STATUSES } from "./delivery.ts";
-import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
-import { type FeatureRun, featureRuns } from "./feature.ts";
+import type { DeliveryGraphRun } from "./deliveryGraphRun.ts";
+import type { FeatureRun } from "./feature.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
-import { type Plan, type PlanTask, plans, planTasks } from "./plan.ts";
+import { type Plan, type PlanTask, planTasks } from "./plan.ts";
+import { effectiveTerminalStatus, RUN_CANCELLATIONS_TABLE, type RunCancellation } from "./runTerminal.ts";
 
 const now = () => new Date().toISOString();
 
@@ -124,11 +137,17 @@ export const LINEAGE_STAGES = [
   "merged", // terminal: landed
   "converged", // terminal: review consensus reached, not merged (converge-only)
   "abandoned", // terminal: gave up
+  "cancelled", // terminal: deliberately stopped by an operator cancel (issue #1632)
   "resolved", // terminal: settled without a clean merged/converged (mixed epic outcome)
 ] as const;
 export type LineageStage = (typeof LINEAGE_STAGES)[number];
 
-const TERMINAL_STAGES: readonly LineageStage[] = ["merged", "converged", "abandoned", "resolved"];
+const TERMINAL_STAGES: readonly LineageStage[] = ["merged", "converged", "abandoned", "cancelled", "resolved"];
+
+/** Run (origin) statuses that are terminal — the run's engine instance has settled. A feature/epic/
+ * delivery origin at one of these has no implementation frontier of its own: only a still-live member
+ * PR loop can keep the arc active (issue #1632). */
+const ORIGIN_TERMINAL_STATUSES: readonly string[] = ["cancelled", "abandoned", "failed", "blocked", "skipped"];
 
 /** Map a single PR's `pull_requests.status` onto a frontier stage. */
 function prStage(status: string): LineageStage {
@@ -174,6 +193,8 @@ function featureOriginStage(status: string): LineageStage {
     case "skipped":
     case "abandoned":
       return "abandoned";
+    case "cancelled":
+      return "cancelled";
     default:
       return "implementing";
   }
@@ -204,6 +225,8 @@ function prStageLabel(stage: LineageStage, round: number): string {
       return "Converged (not merged)";
     case "abandoned":
       return "Abandoned";
+    case "cancelled":
+      return "Cancelled";
     default:
       return "Opened";
   }
@@ -231,7 +254,11 @@ export function deriveLineage(origin: LineageOrigin, prsIn: readonly LineagePr[]
     // keeps this correct if the derivation ever gates those counts on it.
     const rollup = deriveDelivery(origin.status, prs.map((p) => p.status));
     const anyActive = prs.some((p) => !TERMINAL_STATUSES.includes(p.status));
-    if (prs.length === 0) {
+    if (prs.length === 0 && ORIGIN_TERMINAL_STATUSES.includes(origin.status)) {
+      // A terminated/cancelled epic with no slice PR has no frontier left (issue #1632).
+      stage = origin.status === "cancelled" ? "cancelled" : "abandoned";
+      stageLabel = origin.status === "cancelled" ? "Cancelled" : "Abandoned";
+    } else if (prs.length === 0) {
       stage = origin.status === "planning" ? "planning" : "implementing";
       stageLabel = origin.status === "planning" ? "Planning" : "Implementing";
     } else if (anyActive) {
@@ -267,7 +294,10 @@ export function deriveLineage(origin: LineageOrigin, prsIn: readonly LineagePr[]
     // machine `stage` is derived from the run status (tempered to `converging` while a member PR is
     // still in flight); the human `stageLabel` prefers the run's stamped phase, else a status label.
     stage = deliveryOriginStage(origin.status, prs);
-    stageLabel = origin.phase ?? deliveryStageLabel(stage, origin.status);
+    // A terminal (cancelled/abandoned/failed) run's stamped phase is stale — the status label wins.
+    stageLabel = stage === "cancelled" || stage === "abandoned"
+      ? deliveryStageLabel(stage, origin.status)
+      : (origin.phase ?? deliveryStageLabel(stage, origin.status));
     // Active-frontier instance: an in-flight member PR's process, else the run's own.
     const activePr = prs.find((p) => !TERMINAL_STATUSES.includes(p.status));
     processKey = activePr?.processKey ?? origin.processKey ?? rep?.processKey ?? null;
@@ -339,7 +369,9 @@ function deliveryOriginStage(status: string, prs: readonly LineagePr[]): Lineage
       return "resolved";
     case "failed":
     case "abandoned":
-      return "abandoned";
+      return prs.some((p) => !TERMINAL_STATUSES.includes(p.status)) ? "converging" : "abandoned";
+    case "cancelled":
+      return prs.some((p) => !TERMINAL_STATUSES.includes(p.status)) ? "converging" : "cancelled";
     default:
       return "implementing";
   }
@@ -357,6 +389,8 @@ function deliveryStageLabel(stage: LineageStage, status: string): string {
       return "Converging";
     case "resolved":
       return "Completed";
+    case "cancelled":
+      return "Cancelled";
     case "abandoned":
       return status === "abandoned" ? "Abandoned" : "Failed";
     default:
@@ -494,7 +528,21 @@ async function collectThreads(
   const claimed = new Set<string>(); // pr_keys already attached to a feature/epic root
   const threads = new Map<string, LineageThread>();
 
-  const featureRows = await featureRuns(data).all();
+  // Origins are read through their ADR-0065 derived tracking VIEWs and folded with a committed operator
+  // cancellation (the ONE `effectiveTerminalStatus` rule `nwf show` uses) — NOT the frozen base
+  // `status`, which stays at the last stage reached when the engine instance was terminated (#1632).
+  const cancellations = new Map<string, RunCancellation>();
+  for (const cx of await data.table<RunCancellation>(RUN_CANCELLATIONS_TABLE, "process_key").all().catch(() => [])) {
+    cancellations.set(cx.process_key, cx);
+  }
+  const effective = (row: { status: string; derived_status?: string; process_key: string | null }): string => {
+    const derived = row.derived_status ?? row.status;
+    const cx = row.process_key ? cancellations.get(row.process_key) : undefined;
+    return effectiveTerminalStatus(derived, cx?.cancelled_at, cx?.committed === 1);
+  };
+
+  const featureRows = (await derivedTrackingTable<FeatureRun & { derived_status?: string }>(data, "feature_runs", "feature_key").all())
+    .map((r) => ({ ...r, status: effective(r) }));
   for (const run of featureRows) {
     const prs = collectRootPrs(run.feature_key, run.pr_key, prsByRoot, prByKey, claimed);
     threads.set(
@@ -503,7 +551,8 @@ async function collectThreads(
     );
   }
 
-  const planRows = await plans(data).all();
+  const planRows = (await derivedTrackingTable<Plan & { derived_status?: string }>(data, "plans", "plan_key").all())
+    .map((r) => ({ ...r, status: effective(r) }));
   // Prefetch every plan_task once and group by plan_key rather than issuing one query per plan: this
   // runs on the poller path AND the GET /lineage derivation, so an N+1 over plans would scale poorly
   // (mirrors the single-prefetch convention in pollDelivery/pollFeatureDelivery in app/service.ts).
@@ -524,7 +573,8 @@ async function collectThreads(
   // Delivery-graph runs (issue #498): each run is a fan-in parent thread keyed on its `run_key`,
   // attaching the downstream PRs threaded to it (`pull_requests.root_request_key = run_key`). Mirrors
   // the feature/epic loops — a run with no PR landed yet still projects a thread (its derived phase).
-  const deliveryRows = await deliveryGraphRuns(data).all();
+  const deliveryRows = (await derivedTrackingTable<DeliveryGraphRun & { derived_status?: string }>(data, "delivery_graph_runs", "run_key").all())
+    .map((r) => ({ ...r, status: effective(r) }));
   for (const run of deliveryRows) {
     // Feature/epic precedence: the SQL view's CASE classifies epic > feature > delivery, so a
     // `run_key` that collides with an existing `plan_key`/`feature_key` must NOT overwrite that
@@ -595,7 +645,7 @@ function collectEpicPrs(
   return [...out.values()];
 }
 
-function featureOrigin(run: FeatureRun): LineageOrigin {
+function featureOrigin(run: Omit<FeatureRun, "status"> & { status: string }): LineageOrigin {
   return {
     kind: "feature",
     key: run.feature_key,
@@ -606,7 +656,7 @@ function featureOrigin(run: FeatureRun): LineageOrigin {
   };
 }
 
-function epicOrigin(plan: Plan): LineageOrigin {
+function epicOrigin(plan: Omit<Plan, "status"> & { status: string }): LineageOrigin {
   return {
     kind: "epic",
     key: plan.plan_key,
@@ -618,7 +668,7 @@ function epicOrigin(plan: Plan): LineageOrigin {
   };
 }
 
-function deliveryGraphOrigin(run: DeliveryGraphRun): LineageOrigin {
+function deliveryGraphOrigin(run: Omit<DeliveryGraphRun, "status"> & { status: string }): LineageOrigin {
   return {
     kind: "delivery",
     key: run.run_key,

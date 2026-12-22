@@ -24,14 +24,47 @@
 // plan-local ownership proof `pr.reconcile-implement` requires; any unknown (no repo, lookup failure)
 // records `false` (fail closed). Runs once per implement-cell instance, so a retry keeps the original.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { closingIssuesOf } from "../../app/deliveryGraph.ts";
 import { fetchBranchHeadStrict } from "../../app/github.ts";
-import { classifyGithubError } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
+import { parseIssue } from "../../app/issueParse.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { AGENT_TASK_BRANCH_CREATE_VAR, sliceBranchCreate } from "../../app/repoEnvelope.ts";
 
 interface In {
   task?: unknown;
   subjectKey?: unknown;
+  repo?: unknown;
+  issue?: unknown;
+  claimIssue?: unknown;
+}
+
+/** The per-slice claim targets the implement-cell claim gate iterates (issue #1795). */
+export const SLICE_CLAIMS_VAR = "sliceClaims";
+
+/** One issue an implement-cell slice claims before its agent runs. */
+export interface SliceClaim {
+  repo: string;
+  issueNumber: number;
+  issue: string;
+}
+
+/** Issue #1795: the issues an EPIC slice must claim before its implementation agent — every issue its
+ *  brief CLOSES (the ONE closing grammar, `closingIssuesOf`), e.g. an adopted sub-issue's `Closes #N`.
+ *  Empty for a single-issue feature run (`claimIssue` true: feature.bpmn already claimed its issue) and
+ *  never the parent epic (`issue`), which plan-fanout claims once before planning. */
+export function sliceClaimsOf(vars: Pick<In, "task" | "repo" | "issue" | "claimIssue">): SliceClaim[] {
+  if (vars.claimIssue === true) return [];
+  const task = vars.task;
+  if (task === null || typeof task !== "object" || Array.isArray(task)) return [];
+  const prompt: unknown = Reflect.get(task, "prompt");
+  if (typeof prompt !== "string") return [];
+  const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
+  const epic = typeof vars.issue === "string" ? parseIssue(vars.issue.trim()) : null;
+  const epicKey = epic ? `${epic.repo.toLowerCase()}#${epic.number}` : null;
+  return closingIssuesOf(prompt, repo || null)
+    .filter((t) => `${t.repo.toLowerCase()}#${t.number}` !== epicKey)
+    .map((t) => ({ repo: t.repo, issueNumber: t.number, issue: `${t.repo}#${t.number}` }));
 }
 
 /** The run-state marker read by `pr.reconcile-implement` (issue #1198). */
@@ -102,15 +135,16 @@ export function sliceTaskId(task: unknown): string | null {
 
 export function makeHandler(probe: HeadProbe): AppJobHandler<In, Record<string, unknown>> {
   return async (job, app) => {
+    const claims = sliceClaimsOf(job.variables);
     const branchCreate = sliceBranchCreate(sliceTaskId(job.variables.task));
-    if (branchCreate === null) return { [SLICE_BRANCH_ABSENT_VAR]: false };
+    if (branchCreate === null) return { [SLICE_BRANCH_ABSENT_VAR]: false, [SLICE_CLAIMS_VAR]: claims };
     const absent = await probeSliceBranchAbsent(job.variables.subjectKey, branchCreate, probe, process.env.GITHUB_TOKEN ?? "", (m, d) =>
       app?.log?.warn(m, d),
     );
-    return { [AGENT_TASK_BRANCH_CREATE_VAR]: branchCreate, [SLICE_BRANCH_ABSENT_VAR]: absent };
+    return { [AGENT_TASK_BRANCH_CREATE_VAR]: branchCreate, [SLICE_BRANCH_ABSENT_VAR]: absent, [SLICE_CLAIMS_VAR]: claims };
   };
 }
 
 const handler = makeHandler(fetchBranchHeadStrict);
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -11,6 +11,7 @@ import { assertEquals } from "#test-assert";
 import type { AppApi } from "@nanobpm/urban";
 import { resetDefaultBranchCache } from "../app/github.ts";
 import { noopLog } from "../test/log.ts";
+import { policySqlite } from "../test/policySqlite.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { issueStateCommand } from "../app/featureReadiness.ts";
 import startFeature from "./startFeature.ts";
@@ -88,8 +89,49 @@ function makeApp() {
     };
   };
   const app = {
-    // `open()` is the raw-SQL seam (repo-lock admission); a no-op here.
-    data: { table: withTrackingViews(table), open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }) },
+    // `open()` is the raw-SQL seam: repo-lock admission is a no-op here, but the guarded live
+    // autoResolveEscalations adoption (issue #1357) is modelled so it reports the affected-row count.
+    data: {
+      table: withTrackingViews(table),
+      open: () => ({
+        exec: async (sql: string, params: unknown[] = []) => {
+          // Both statements of the guarded adoption (app/feature.ts adoptAutoResolveOnLiveFeatureRun):
+          // the incarnation-guarded provenance upsert, then the flag CAS (incarnation + flag<>1, plus
+          // the default-source guard on the derived path). Any other SQL here is a stale mock.
+          if (/^INSERT INTO "auto_resolve_escalations_sources"/.test(sql)) {
+            const [subject_key, source, updated_at, feature_key, process_key] = params;
+            if (!(tables.get("feature_runs") ?? []).some((r) => r.feature_key === feature_key && r.process_key === process_key)) {
+              return { changed: 0 };
+            }
+            const rows = tables.get("auto_resolve_escalations_sources") ?? [];
+            tables.set("auto_resolve_escalations_sources", rows);
+            const hit = rows.find((r) => r.subject_key === subject_key);
+            if (hit) Object.assign(hit, { source, updated_at });
+            else rows.push({ subject_key, source, updated_at });
+            return { changed: 1 };
+          }
+          if (/^UPDATE "feature_runs" SET "auto_resolve_escalations" = 1, "updated_at" = \? WHERE "feature_key" = \? AND "process_key" = \? AND "auto_resolve_escalations" <> 1/.test(sql)) {
+            const [updated_at, feature_key, process_key, subject] = params;
+            if (/"source" = 'default'/.test(sql)) {
+              const src = (tables.get("auto_resolve_escalations_sources") ?? []).find((r) => r.subject_key === subject);
+              if (src?.source !== "default") return { changed: 0 };
+            }
+            let changed = 0;
+            for (const r of tables.get("feature_runs") ?? []) {
+              if (r.feature_key === feature_key && r.process_key === process_key && r.auto_resolve_escalations !== 1) {
+                r.auto_resolve_escalations = 1;
+                r.updated_at = updated_at;
+                changed += 1;
+              }
+            }
+            return { changed };
+          }
+          return { changed: 0 };
+        },
+        query: async () => [],
+      }),
+      source: policySqlite().source,
+    },
     engine: {
       createInstance: (req: { processDefinitionId?: string; variables?: Record<string, unknown> }) => {
         started.push(req);
@@ -98,7 +140,7 @@ function makeApp() {
     },
     log: noopLog(),
   } as any as AppApi;
-  return { app, started };
+  return { app, started, tables };
 }
 
 function input(body: unknown) {
@@ -192,6 +234,55 @@ test("malformed readiness descriptor → 400 at the edge (never a 500)", async (
     )) as any;
     assertEquals(res.status, 400);
     assertEquals(typeof res.body.error, "string");
+    assertEquals(started.length, 0);
+  });
+});
+
+// ── issue #1375: start-feature sets the readiness probe timeout ────────────────────────────────
+
+test("probeTimeout P2D → every compiled probe carries it, the run is bounded by it, and it is echoed", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(
+      input({
+        issue: `${REPO}#577`,
+        ...GATED_BASE,
+        probeTimeout: "P2D",
+        blockedOn: [`${REPO}#578`, `${REPO}#579`],
+        readiness: [{ kind: "http", target: "https://example.com/health" }],
+      }),
+      app,
+    )) as any;
+    assertEquals(res.status, 202);
+    const v = started[0].variables as Record<string, unknown>;
+    assertEquals(v.probeTimeout, "P2D");
+    const probes = v.readinessProbes as { poll?: { timeoutMs?: number } }[];
+    assertEquals(probes.length, 3);
+    for (const p of probes) assertEquals(p.poll?.timeoutMs, 2 * 86_400_000);
+    assertEquals(res.body.effective.readiness, { timeout: "P2D", pollEvery: v.probePollEvery });
+  });
+});
+
+test("blockedOn without probeTimeout → the long issue/PR default (P3D), not 30 minutes", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE, blockedOn: [`${REPO}#578`] }), app)) as any;
+    assertEquals(res.status, 202);
+    assertEquals(started[0].variables?.probeTimeout, "P3D");
+    assertEquals(res.body.effective.readiness.timeout, "P3D");
+  });
+});
+
+test("invalid probeTimeout → 400 with a field error, nothing started", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started } = makeApp();
+    const res = (await startFeature(
+      input({ issue: `${REPO}#577`, ...GATED_BASE, probeTimeout: "two days", blockedOn: [`${REPO}#578`] }),
+      app,
+    )) as any;
+    assertEquals(res.status, 400);
+    assertEquals(res.body.field, "probeTimeout");
+    assertEquals((res.body.error as string).includes("probeTimeout"), true);
     assertEquals(started.length, 0);
   });
 });
@@ -332,6 +423,33 @@ test("already-active omits the effective flags: the re-request's flags were not 
     assertEquals(again.status, 202);
     assertEquals(again.body.outcome, "already-active");
     for (const k of ["converge", "autoMerge", "humanApproval"]) assertEquals(k in again.body, false, k);
+    assertEquals(started.length, 1);
+  });
+});
+
+// Issue #1357 review: an explicit autoResolveEscalations opt-in IS adopted onto a live run, so the
+// response must report it and must not claim every setting was "NOT applied".
+test("already-active reports an adopted autoResolveEscalations opt-in instead of 'NOT applied' (issue #1357)", async () => {
+  await withGithub(REPO, async () => {
+    const { app, started, tables } = makeApp();
+    const first = (await startFeature(input({ issue: `${REPO}#993`, ...GATED_BASE, autoResolveEscalations: false }), app)) as any;
+    assertEquals(first.status, 202);
+    const plain = (await startFeature(input({ issue: `${REPO}#993`, ...GATED_BASE }), app)) as any;
+    assertEquals(plain.body.outcome, "already-active");
+    assertEquals("autoResolveEscalations" in plain.body, false);
+    assertEquals(plain.body.warnings[0].includes("NOT applied; the live run keeps its own"), true);
+    const optIn = (await startFeature(input({ issue: `${REPO}#993`, ...GATED_BASE, autoResolveEscalations: true }), app)) as any;
+    assertEquals(optIn.status, 202);
+    assertEquals(optIn.body.outcome, "already-active");
+    assertEquals(optIn.body.autoResolveEscalations, true);
+    assertEquals(optIn.body.warnings.length, 1);
+    assertEquals(optIn.body.warnings[0].includes("autoResolveEscalations=true was adopted"), true);
+    // The adoption must PERSIST, not merely be reported: the stored flag widens to 1 with explicit provenance.
+    const runs = tables.get("feature_runs") ?? [];
+    assertEquals(runs.length, 1);
+    assertEquals(runs[0]?.auto_resolve_escalations, 1);
+    const src = (tables.get("auto_resolve_escalations_sources") ?? []).find((r) => r.subject_key === `feature:${String(runs[0]?.feature_key)}`);
+    assertEquals(src?.source, "explicit");
     assertEquals(started.length, 1);
   });
 });

@@ -14,6 +14,7 @@
 import { after, test } from "node:test";
 import { assert } from "#test-assert";
 import { readFileSync } from "node:fs";
+import { triageAdversarialFindings } from "./adversarialTriage.ts";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -25,6 +26,10 @@ type Responder = Output | Output[] | ((job: Job) => Output);
 const ALL_JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
+  "pr.adversarial-triage",
+  "pr.issue-claim",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
@@ -42,6 +47,18 @@ const CLEAN = { adversarialFindings: "", adversarialSummary: "no findings" };
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "addressed", summary: "fixed" },
   "senior:adversarial-review": CLEAN,
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
+  // The real severity split (issue #1361), minus the worker's side effects (PR note, metrics row).
+  "pr.adversarial-triage": (job) => {
+    const v = job.variables;
+    const t = triageAdversarialFindings(
+      typeof v.adversarialFindings === "string" ? v.adversarialFindings : null,
+      typeof v.adversarialMinor === "string" ? v.adversarialMinor : null,
+    );
+    return { adversarialFindings: t.blocking.map((f) => f.text).join("\n"), adversarialMinorCount: t.minor.length };
+  },
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
@@ -198,6 +215,48 @@ test("the adversarial pass is bounded by advMax per round", async () => {
   assert(completions(engine, "persist-round") === 1, runs(engine));
 });
 
+// Issue #1361 §1: only BLOCKING findings re-dispatch review-round; minor-only findings are noted on
+// the PR by the triage worker and the round proceeds, preserving the review-round verdict.
+test("#1361: a minor-only adversarial result does not re-dispatch review-round", async () => {
+  const { engine, seen } = await boot({
+    responses: {
+      "senior:adversarial-review": {
+        adversarialFindings: "src/a.ts:3: naming could be clearer (minor)",
+        adversarialMinor: "src/b.ts:9: doc gap",
+        adversarialSummary: "minor only",
+      },
+    },
+    vars: { advMax: 2 },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "review-round") === 1, `minor findings must not re-dispatch: ${runs(engine)}`);
+  assert(completions(engine, "adversarial-triage") === 1, runs(engine));
+  assert(completions(engine, "persist-round") === 1, runs(engine));
+  assert(seen["pr.persist-round"][0].status === "addressed", "the review-round verdict survives a minor-only pass");
+  assert(seen["pr.adversarial-triage"][0].adversarialMinor === "src/b.ts:9: doc gap", "the minor channel reaches triage");
+});
+
+test("#1361: findings only on generated files do not re-dispatch review-round", async () => {
+  const { engine } = await boot({
+    responses: { "senior:adversarial-review": { adversarialFindings: "app/runtime.gen.ts:700: regex bypass (blocking)" } },
+    vars: { advMax: 2 },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "review-round") === 1, runs(engine));
+});
+
+// Issue #1361 §2: the per-PR budget runs the stage only in rounds 1..advRounds.
+test("#1361: the advRounds budget stops the stage after N rounds", async () => {
+  const within = await boot({ vars: { round: 2, advRounds: 2 } });
+  assert(completions(within.engine, "adversarial-review") === 1, `round 2 of 2 still runs: ${runs(within.engine)}`);
+  const beyond = await boot({ vars: { round: 3, advRounds: 2 } });
+  assertThatInstance(beyond.engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(beyond.engine, "adversarial-review") === 0, `round 3 > budget 2 skips: ${runs(beyond.engine)}`);
+  assert(completions(beyond.engine, "persist-round") === 1, runs(beyond.engine));
+  const off = await boot({ vars: { round: 1, advRounds: 0 } });
+  assert(completions(off.engine, "adversarial-review") === 0, `advRounds=0 disables: ${runs(off.engine)}`);
+});
+
 test("advMax=0 disables the adversarial pass", async () => {
   const { engine } = await boot({ vars: { advMax: 0 } });
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
@@ -317,6 +376,32 @@ test("#923: a stale converge-gate verdict persists the round as review-stale and
   const recorded = seen["pr.persist-round"][0];
   assert(recorded?.status === "review-stale", `persist-round status: ${JSON.stringify(recorded?.status)}`);
   assert(completions(engine, "wait-review") === 0, "must be parked waiting for a fresh review");
+});
+
+// Issue #1361 review: on the round-1 stale-review path the adversarial pass still runs. When triage
+// filters EVERY raw finding out (minor-only), the raw findings must not clear `reviewStale` — only
+// blocking findings that survive triage may. Otherwise the round is recorded as converged and, at
+// maxRounds=1, escalates instead of waiting for a fresh review.
+test("#1361 review: a stale review with minor-only adversarial findings still waits for a fresh review", async () => {
+  const { engine, seen } = await boot({
+    responses: {
+      "senior:pr-review": [{ status: "converged", summary: "done" }, { status: "waiting", summary: "awaiting" }],
+      "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: true },
+      "senior:adversarial-review": {
+        adversarialFindings: "src/a.ts:3: naming could be clearer (minor)",
+        adversarialSummary: "minor only",
+      },
+    },
+    vars: { advMax: 1, maxRounds: 1 },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "adversarial-triage") === 1, runs(engine));
+  assert(completions(engine, "review-round") === 1, `minor findings must not re-dispatch: ${runs(engine)}`);
+  assert(completions(engine, "persist-converged") === 0, `must not converge on a stale review: ${runs(engine)}`);
+  assert(seen["pr.persist-escalation"].length === 0, "must not escalate on a stale review at maxRounds=1");
+  const recorded = seen["pr.persist-round"][0];
+  assert(recorded?.status === "review-stale", `persist-round status: ${JSON.stringify(recorded?.status)}`);
+  assert(instanceVars(engine).reviewStale === true, "reviewStale survives a filtered-out adversarial pass");
 });
 
 // Issue #923 review ("previously missed", behavioural): the arrival-window cutoff the converge-gate
@@ -550,3 +635,37 @@ for (const [label, shape, hasFindings, carried] of [
     }
   });
 }
+
+// An agent echo of `advRounds` must neither incident the budget gate (wrong type) nor move the
+// seeded budget (numeric) — review-round snapshots and restores it like advMax.
+test("#1361: an agent echo of advRounds cannot change or break the budget", async () => {
+  for (const echo of ["2", 99]) {
+    const { engine } = await boot({
+      responses: { "senior:pr-review": { status: "addressed", summary: "fixed", advRounds: echo } },
+      vars: { round: 1, advRounds: 0 },
+    });
+    assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+    assert(completions(engine, "adversarial-review") === 0, `echo ${String(echo)} must not re-enable: ${runs(engine)}`);
+  }
+});
+
+// Issue #1537 review: a review-round completion echoing conflictStrategy/conflictStrategyBrief (a
+// replacement policy, or a non-string brief that would break prompt concatenation) must not reach
+// the next round — the snapshot/restore guard owns both.
+test("#1537 review: a review-round completion echoing the conflict strategy cannot override it", async () => {
+  const BRIEF = "\n\n## Conflict strategy (authoritative): `rebase`";
+  const { engine, seen } = await boot({
+    responses: {
+      "senior:pr-review": [{ status: "addressed", summary: "fixed", conflictStrategy: "merge", conflictStrategyBrief: 7 }, { status: "addressed", summary: "fixed" }],
+      "senior:adversarial-review": CLEAN,
+    },
+    vars: { advMax: 1, conflictStrategy: "rebase", conflictStrategyBrief: BRIEF },
+  });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  await engine.publishMessage({ name: "readiness-ready", correlationKey: "o/r#1", variables: { ready: true } });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assert(completions(engine, "review-round") === 2, runs(engine));
+  const roundTwo = seen["senior:pr-review"][1];
+  assert(roundTwo?.conflictStrategy === "rebase", `strategy overwritten: ${JSON.stringify(roundTwo?.conflictStrategy)}`);
+  assert(String(roundTwo?.appendPrompt ?? "").startsWith(BRIEF), `brief lost: ${JSON.stringify(roundTwo?.appendPrompt)}`);
+});

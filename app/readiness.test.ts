@@ -10,6 +10,7 @@ import {
   ProbeUnobservableError,
   type CommandResult,
   cmpVersion,
+  cmpSemver,
   DEFAULT_ATTEMPT_TIMEOUT_MS,
   issueStateCommand,
   DEFAULT_EVERY_MS,
@@ -280,6 +281,33 @@ test("#764 newestPublishedVersion: a stray `v` tag in a monorepo is ignored for 
   assertEquals(newestPublishedVersion("@nanobpm/urban", releases), "0.9.0");
 });
 
+// ── #1586: monorepo detection is prerelease-opt-in-INDEPENDENT ─────────────────────────────────
+// A repo whose only package-scoped tags are prereleases (`pkg@1.2.0-beta.1`) still follows the
+// package-scoped convention, so it is a monorepo and its `v` tags are ignored — whatever the probe's
+// includePrereleases policy. The tag's SHAPE reveals the repo's convention; the opt-in only decides
+// which versions are eligible. This fails closed (the gate waits/escalates rather than resolving a
+// `v` tag that may belong to another package).
+
+test("#1586 prerelease-only package-scoped tags mark the repo a monorepo: v-tags ignored with the opt-in OFF", () => {
+  const releases = [rel("@nanobpm/other@1.2.0-beta.1", [274]), rel("v2.0.0", [274])];
+  const res = matchCapability({ capabilityRef: "nano-ide#274", package: "c8ctl-plugin-nano" }, releases);
+  assert(!res.ready, "the v2.0.0 tag must not be attributed to c8ctl-plugin-nano in a monorepo");
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", releases), undefined);
+  assertEquals(newestPublishedVersion("@nanobpm/other", releases), undefined, "prerelease not eligible without opt-in");
+});
+
+test("#1586 prerelease-only package-scoped tags mark the repo a monorepo: v-tags ignored with the opt-in ON too", () => {
+  const releases = [rel("@nanobpm/other@1.2.0-beta.1", [274]), rel("v2.0.0", [274])];
+  const res = matchCapability({ capabilityRef: "nano-ide#274", package: "c8ctl-plugin-nano", includePrereleases: true }, releases);
+  assert(!res.ready, "detection does not depend on includePrereleases");
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", releases, true), undefined);
+  assertEquals(newestPublishedVersion("@nanobpm/other", releases, true), "1.2.0-beta.1");
+});
+
+test("#1586 control: v-tags alone (no package-scoped tag of any kind) stay single-package", () => {
+  assertEquals(newestPublishedVersion("c8ctl-plugin-nano", [rel("v2.0.0", []), rel("v2.1.0-beta.1", [])]), "2.0.0");
+});
+
 // ── #514 Defect A: the capability gate is self-diagnosing on escalation ──────────────────────────
 
 test("#514 Defect A summariseCapabilityCandidates: lists candidate releases (newest first) and whether each references the ref", () => {
@@ -346,6 +374,15 @@ test("cmpVersion: numeric dotted compare (0.9 < 0.54 < 0.60), matching nano-ide 
   assert(cmpVersion("0.9.0", "0.54.0") < 0);
   assert(cmpVersion("0.54.0", "0.60.0") < 0);
   assertEquals(cmpVersion("1.2", "1.2.0"), 0);
+});
+
+test("cmpVersion/cmpSemver: core components above 2^53 compare exactly (#1617)", () => {
+  // Number() collapses both to 9007199254740992 — a lossy compare would call them equal.
+  assert(cmpVersion("9007199254740992.0.0", "9007199254740993.0.0") < 0);
+  assert(cmpVersion("1.9007199254740993.0", "1.9007199254740992.0") > 0);
+  assert(cmpVersion("1.0.9007199254740993", "1.0.9007199254740992") > 0);
+  assertEquals(cmpVersion("9007199254740993.0", "9007199254740993"), 0);
+  assert(cmpSemver("9007199254740993.0.0-beta.1", "9007199254740992.0.0") > 0);
 });
 
 test("newestPublishedVersion: picks the highest version of the named package only", () => {
@@ -1629,6 +1666,11 @@ test("dependency probe: an impossible read (no gh, no token / 404) fails OPEN so
   assertStringIncludes(none.detail, "fail open");
   const gone = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 404, body: "" } }), { GITHUB_TOKEN: "t" });
   assertEquals(gone.ready, true);
+  // Both are flagged fail-open so a caller that must prove the blocker cleared can refuse them (#1637).
+  assertEquals(none.failOpen, true);
+  assertEquals(gone.failOpen, true);
+  const closed = await probeOnce(depProbe(), stubExec({ command: noGh, http: { status: 200, body: JSON.stringify({ state: "closed" }) } }), { GITHUB_TOKEN: "t" });
+  assertEquals(closed.failOpen, undefined);
 });
 
 test("dependency probe: an installed gh that fails transiently with no GITHUB_TOKEN stays not ready", async () => {
@@ -1657,4 +1699,142 @@ test("commandErrorSummary redacts the whole stderr before taking its first line 
   const s = commandErrorSummary(out);
   assert(!s.includes(`user:${pw.slice(0, 2)}`), s);
   assertEquals(commandErrorSummary({ code: 3, stdout: "", stderr: "\n  \n" }), "exit 3");
+});
+
+// ── #1493: `pr` `released` — bind a release gate to the EMITTED PR, never the issue's closer ────────
+
+function releasedExec(opts: { merged: boolean; mergeSha: string | null; tags: string[]; compare: string }): { exec: ProbeExec; calls: string[] } {
+  const calls: string[] = [];
+  const prView = {
+    state: opts.merged ? "MERGED" : "OPEN",
+    mergedAt: opts.merged ? "2026-12-17T07:10:00Z" : null,
+    mergeStateStatus: "UNKNOWN",
+    isDraft: false,
+    headRefOid: "head",
+    mergeCommit: opts.mergeSha ? { oid: opts.mergeSha } : null,
+    statusCheckRollup: [],
+  };
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 0, body: "" };
+    },
+    async run(command) {
+      calls.push(command);
+      if (command.includes("/releases")) return { code: 0, stdout: JSON.stringify([opts.tags.map((t) => ({ tag_name: t, body: "" }))]), stderr: "" };
+      if (command.includes("/compare/")) return { code: 0, stdout: `${opts.compare}\n`, stderr: "" };
+      return { code: 0, stdout: JSON.stringify(prView), stderr: "" };
+    },
+  };
+  return { exec, calls };
+}
+
+test("#1493 pr released: ready when the newest package release contains the PR's merge commit (no issue closer involved)", async () => {
+  const { exec, calls } = releasedExec({ merged: true, mergeSha: "65ee8d25", tags: ["@nanobpm/urban@0.104.0", "@nanobpm/other@9.0.0", "@nanobpm/urban@0.103.0"], compare: "ahead" });
+  const p = parseProbe({ kind: "pr", target: "nanobpm/nano-ide#700", match: { prState: "released", package: "@nanobpm/urban" } });
+  const res = await probeOnce(p, exec, {});
+  assertEquals(res.ready, true);
+  assertEquals(res.bind, { mergedSha: "65ee8d25", releasedTag: "@nanobpm/urban@0.104.0" });
+  assert(calls.some((c) => c.includes("compare/65ee8d25...%40nanobpm%2Furban%400.104.0")), "compares the merge commit to the newest package tag");
+  assert(!calls.some((c) => c.includes("issue")), "never reads an issue closer");
+});
+
+test("#1493 pr released: not ready while the newest release is behind/diverged, or the PR is unmerged", async () => {
+  const behind = releasedExec({ merged: true, mergeSha: "abc", tags: ["@nanobpm/urban@0.103.0"], compare: "behind" });
+  const p = parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released", package: "@nanobpm/urban" } });
+  assertEquals((await probeOnce(p, behind.exec, {})).ready, false);
+  const open = releasedExec({ merged: false, mergeSha: null, tags: [], compare: "" });
+  assertEquals((await probeOnce(p, open.exec, {})).ready, false);
+  const none = releasedExec({ merged: true, mergeSha: "abc", tags: [], compare: "" });
+  assertEquals((await probeOnce(p, none.exec, {})).ready, false);
+});
+
+test("#1493 pr released requires match.package at parse time", () => {
+  assertThrows(() => parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released" } }), Error, "match.package");
+});
+
+test("#1493 a pr probe whose target never resolved (blank/fact-ref) raises at once instead of waiting out the timeout", async () => {
+  const { exec } = releasedExec({ merged: true, mergeSha: "abc", tags: [], compare: "" });
+  const p = parseProbe({ kind: "pr", target: "open-1.pr", match: { prState: "merged" } }, { allowLateBoundTarget: true });
+  await assertRejects(() => probeOnce(p, exec, {}), ProbeUnobservableError, "not a PR reference");
+});
+
+test("#1495 review: parseReleases drops DRAFT releases, so an unpublished tag never opens a release gate", async () => {
+  assertEquals(parseReleases([{ tag_name: "a@2.0.0", draft: true }, { tag_name: "a@1.0.0", draft: false }]).map((r) => r.tag), ["a@1.0.0"]);
+  const calls: string[] = [];
+  const exec: ProbeExec = {
+    async httpGet() {
+      return { status: 0, body: "" };
+    },
+    async run(command) {
+      calls.push(command);
+      if (command.includes("/releases")) return { code: 0, stdout: JSON.stringify([[{ tag_name: "@nanobpm/urban@0.105.0", draft: true }]]), stderr: "" };
+      if (command.includes("/compare/")) return { code: 0, stdout: "ahead\n", stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ state: "MERGED", mergedAt: "2026-12-17T07:10:00Z", mergeStateStatus: "UNKNOWN", isDraft: false, headRefOid: "h", mergeCommit: { oid: "abc" }, statusCheckRollup: [] }), stderr: "" };
+    },
+  };
+  const res = await probeOnce(parseProbe({ kind: "pr", target: "o/r#1", match: { prState: "released", package: "@nanobpm/urban" } }), exec, {});
+  assertEquals(res.ready, false, "a draft-only release is not a release");
+  assert(!calls.some((c) => c.includes("/compare/")), "no containment check against a draft tag");
+});
+
+// ── includePrereleases opt-in (issue #1518) ──────────────────────────────────────────────────────
+test("cmpSemver: orders by SemVer precedence (prerelease < release, numeric < alphanumeric ids)", () => {
+  const ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"];
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    assert(cmpSemver(ordered[i] ?? "", ordered[i + 1] ?? "") < 0, `${ordered[i]} < ${ordered[i + 1]}`);
+    assert(cmpSemver(ordered[i + 1] ?? "", ordered[i] ?? "") > 0);
+  }
+  assertEquals(cmpSemver("1.2.0+build.5", "1.2.0"), 0);
+  assertEquals(cmpSemver("0.9.0", "0.54.0") < 0, true);
+});
+
+test("matchCapability: prerelease tags are ignored by default (fail closed)", () => {
+  const res = matchCapability(capMatch, [rel("@nanobpm/urban@1.2.0-beta.1", [274])]);
+  assertEquals(res.ready, false);
+});
+
+test("matchCapability: includePrereleases accepts prerelease tags and resolves the lowest by SemVer precedence", () => {
+  const releases = [rel("@nanobpm/urban@1.2.0", [274]), rel("@nanobpm/urban@1.2.0-rc.1", [274]), rel("@nanobpm/urban@1.2.0-beta.2", [274])];
+  const res = matchCapability({ ...capMatch, includePrereleases: true }, releases);
+  assert(res.ready);
+  assertEquals(res.bind?.resolvedArtifact, "@nanobpm/urban@1.2.0-beta.2");
+});
+
+test("newestPublishedVersion: prereleases only count when opted in, and rank below their release", () => {
+  const releases = [rel("pkg@1.1.0", []), rel("pkg@1.2.0-beta.1", [])];
+  assertEquals(newestPublishedVersion("pkg", releases), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", releases, true), "1.2.0-beta.1");
+  assertEquals(newestPublishedVersion("pkg", [...releases, rel("pkg@1.2.0", [])], true), "1.2.0");
+});
+
+test("newestPublishedVersion: a leading-zero numeric prerelease identifier is invalid SemVer and ignored", () => {
+  const releases = [rel("pkg@1.1.0", []), rel("pkg@1.2.0-beta.01", []), rel("pkg@1.2.0-00", [])];
+  assertEquals(newestPublishedVersion("pkg", releases, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.0-0.x-01+001", [])], true), "1.2.0-0.x-01+001");
+});
+
+test("parseProbe: match.includePrereleases parses (boolean or 'true'), absent by default", () => {
+  const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
+  assertEquals(parseProbe(base).match?.includePrereleases, undefined);
+  assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: true } }).match?.includePrereleases, true);
+  assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: "true" } }).match?.includePrereleases, true);
+});
+
+test("newestPublishedVersion: a prerelease needs a canonical major.minor.patch core; legacy stable cores still parse", () => {
+  const bad = [rel("pkg@1.1.0", []), rel("pkg@1.2.3.4-beta.1", []), rel("pkg@01.2.3-beta.1", []), rel("pkg@1.2-beta.1", [])];
+  assertEquals(newestPublishedVersion("pkg", bad, true), "1.1.0");
+  assertEquals(newestPublishedVersion("pkg", [rel("pkg@1.2.3.4", [])], true), "1.2.3.4");
+});
+
+test("parseProbe: a malformed (non-boolean, non-string) includePrereleases fails closed", () => {
+  const base = { kind: "capability", target: "github-releases:o/r", match: { capabilityRef: "#1", package: "p" } };
+  for (const v of [[true], ["true"], 1, { v: true }]) {
+    assertEquals(parseProbe({ ...base, match: { ...base.match, includePrereleases: v } }).match?.includePrereleases, undefined);
+  }
+});
+
+test("cmpSemver: numeric prerelease ids beyond MAX_SAFE_INTEGER compare exactly (issue #1518 review)", () => {
+  assert(cmpSemver("1.0.0-9007199254740992", "1.0.0-9007199254740993") < 0);
+  assert(cmpSemver("1.0.0-rc.9007199254740993", "1.0.0-rc.9007199254740992") > 0);
+  assertEquals(cmpSemver("1.0.0-9007199254740993", "1.0.0-9007199254740993"), 0);
 });

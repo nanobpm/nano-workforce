@@ -76,7 +76,6 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
  * evicted) — the ledger counterpart of the merge worker's `queued` row. */
 export const DEQUEUED_OUTCOME = "dequeued";
 
-/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review). */
 /** Detail prefix of the poller's own dependency withdrawal (a `dequeued` row). */
 export const DEPENDENCY_WITHDRAWAL_PREFIX = "withdrawn: dependency ";
 
@@ -95,8 +94,52 @@ export function unpublishedDependencyWithdrawal(rows: readonly { id?: unknown; o
   return newest !== null && newest.outcome === DEQUEUED_OUTCOME && typeof newest.detail === "string" && newest.detail.startsWith(DEPENDENCY_WITHDRAWAL_PREFIX);
 }
 
-export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string): Promise<void> {
-  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
+/** Detail tag scoping a `dequeued` row to the enqueue GENERATION it observed (issue #1246). */
+// Anchored to the END: `recordDequeued` appends the tag last, and an eviction detail can embed raw
+// check names (e.g. a check literally named `build [gen 2]`) that must never be read as the generation.
+const GENERATION_TAG = /\[gen (\d+)\]$/;
+
+/** Pure: the enqueue generation a `dequeued` row is scoped to — the id of the newest attempt row
+ * (`queued` / `enqueue-posted`) the withdrawal observed — or null for an untagged (legacy) row. */
+export function dequeuedGeneration(detail: unknown): number | null {
+  if (typeof detail !== "string") return null;
+  const m = GENERATION_TAG.exec(detail);
+  return m ? Number(m[1]) : null;
+}
+
+/** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review).
+ *
+ * `generation` (issue #1246) is the {@link outstandingQueueEntry} `generation` read BEFORE the
+ * queue observation/removal. The record then clears ONLY attempts up to that generation: when the
+ * observation is slow and a timer re-arms + re-enqueues meanwhile, the stale withdrawal lands after
+ * the NEW `queued` row but cannot clear it. With no outstanding entry, pass
+ * {@link queueObservationGeneration}'s empty-generation sentinel — never an unscoped row. */
+export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string, generation: number): Promise<void> {
+  // ALWAYS generation-scoped (issue #1246 review): an untagged row would clear every attempt before
+  // it, including a re-enqueue that raced the observation. A non-finite generation fails safe to 0
+  // (clears no attempt at all) rather than to the legacy unscoped semantics.
+  const gen = Number.isFinite(generation) && generation >= 0 ? Math.floor(generation) : 0;
+  const tagged = `${detail} [gen ${gen}]`;
+  await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail: tagged, at });
+}
+
+/** Pure: the enqueue generation a queue OBSERVATION is scoped to (issue #1246 review) — the
+ * outstanding entry's generation when there is one, else an explicit EMPTY-generation sentinel: the
+ * newest ledger row id seen (0 for an empty ledger). Every attempt it could clear is already cleared,
+ * so a re-enqueue recorded after the observation always stays outstanding — never `undefined`, which
+ * would fall back to legacy unscoped semantics and clear that new attempt. */
+export function queueObservationGeneration(
+  rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
+  nowMs: number = Date.now(),
+): number {
+  const entry = outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
+  if (entry !== null) return entry.generation;
+  let max = 0;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (Number.isFinite(id) && id > max) max = id;
+  }
+  return max;
 }
 
 /** Detail prefix of the merge worker's write-ahead reservation row for a NATIVE merge attempt. */
@@ -133,7 +176,7 @@ export function outstandingQueueEntry(
   rows: readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[],
   nowMs: number = Date.now(),
   opts: { reclaimExpired?: boolean } = {},
-): { since?: string } | null {
+): { since?: string; generation: number } | null {
   let lastId = Number.NEGATIVE_INFINITY;
   let lastCleared = Number.NEGATIVE_INFINITY;
   if (opts.reclaimExpired !== false) rows = rows.filter((r) => !nativeReservationExpired(r, nowMs));
@@ -141,7 +184,13 @@ export function outstandingQueueEntry(
     const id = Number(r.id);
     if (!Number.isFinite(id)) continue;
     if (r.outcome === "queued" || r.outcome === "enqueue-posted") lastId = Math.max(lastId, id);
-    else if (r.outcome === DEQUEUED_OUTCOME || r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+    else if (r.outcome === "merged") lastCleared = Math.max(lastCleared, id);
+    else if (r.outcome === DEQUEUED_OUTCOME) {
+      // A generation-scoped withdrawal clears only the attempts it observed (issue #1246); a
+      // re-enqueue recorded after that observation stays outstanding even if this row lands later.
+      const gen = dequeuedGeneration(r.detail);
+      lastCleared = Math.max(lastCleared, gen === null ? id : Math.min(gen, id));
+    }
   }
   if (lastId <= lastCleared) return null;
   // Anchor on the LATEST attempt time across every attempt row since the last clear, not the newest
@@ -160,7 +209,7 @@ export function outstandingQueueEntry(
       sinceAt = String(r.at);
     }
   }
-  return sinceAt === undefined ? {} : { since: sinceAt };
+  return sinceAt === undefined ? { generation: lastId } : { since: sinceAt, generation: lastId };
 }
 
 /** Pure: whether {@link outstandingQueueEntry} finds an outstanding entry. */
@@ -186,7 +235,7 @@ export async function hasOutstandingQueueEntry(
   prKey: string,
   probe?: NativeArmProbe,
   nowMs: number = Date.now(),
-): Promise<{ since?: string } | null> {
+): Promise<{ since?: string; generation: number } | null> {
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
   const expired = rows.filter((r) => nativeReservationExpired(r, nowMs));

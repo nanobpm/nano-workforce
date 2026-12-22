@@ -9,6 +9,7 @@
 // agent-raised arm with no prior round row omits the flag and must still record the round.
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
+import { serialTx } from "./serialTx.ts";
 import handler from "../workers/persist-escalation/worker.ts";
 
 // `failOn` forces the named table's `update` to throw, so a test can assert the escalation-insert +
@@ -24,6 +25,9 @@ function fakeApp(opts: { failOn?: string } = {}) {
     return {
       async get(key: string) {
         return store.get(key);
+      },
+      async find(where: Record<string, unknown> = {}) {
+        return [...store.values()].filter((r: any) => Object.entries(where).every(([k, v]) => r[k] === v));
       },
       async insert(row: unknown) {
         const pk = name === "escalations" ? "id" : name === "rounds" ? "id" : "pr_key";
@@ -109,6 +113,22 @@ test("persist-escalation records the servicing worker on the round and escalatio
   await handler(job as any, app as any);
   assertEquals((inserts.rounds[0] as any).worker, "senior", "the round carries the worker name");
   assertEquals((inserts.escalations[0] as any).worker, "senior", "the escalation carries the worker name");
+});
+
+// Issue #1424: the harness completed fix rounds WITHOUT an `agent` variable, so `escalations.worker`
+// stayed NULL and nobody could tell which host had serviced the round. The recorder falls back to the
+// poller's activation ledger — the leasing worker of the latest activated agent job in the instance.
+test("persist-escalation falls back to the activation ledger's leasing worker when `agent` is absent", async () => {
+  const { app, inserts, rows } = fakeApp();
+  const attempts = (rows.agent_job_attempts ??= new Map());
+  attempts.set("j1", { job_key: "j1", process_instance_key: "77", job_type: "senior:pr-review", activated_at: "2026-01-01T00:00:00Z", worker: "old-host" });
+  attempts.set("j2", { job_key: "j2", process_instance_key: "77", job_type: "senior:pr-review", activated_at: "2026-01-01T01:00:00Z", worker: "worker-b" });
+  attempts.set("j3", { job_key: "j3", process_instance_key: "77", job_type: "senior:pr-review", activated_at: null, worker: null });
+  attempts.set("j4", { job_key: "j4", process_instance_key: "99", job_type: "senior:pr-review", activated_at: "2026-01-02T00:00:00Z", worker: "other-run" });
+  const job = { processInstanceKey: 77, variables: { prKey: "o/r#1", round: 2, status: "blocked", question: "no workspace" } };
+  await handler(job as any, app as any);
+  assertEquals((inserts.escalations[0] as any).worker, "worker-b", "the escalation names the latest leasing worker");
+  assertEquals((inserts.rounds[0] as any).worker, "worker-b", "the round names it too");
 });
 
 // When the convergence-loop passes repo/prNumber and the FK parent is missing (engine/app.db
@@ -302,4 +322,203 @@ test("a stale supervisor push never suppresses an auth fault raised by a non-age
     assertEquals((out as any).escalated, true, String(elementId));
     assertEquals(inserts.escalations.length, 1, String(elementId));
   }
+});
+
+// Issue #1139 (PR #1457 review): every escalation arm — a converge-gate `superseded` block, a stale
+// pre-change merge-loop's deps-timeout — funnels through pr.persist-escalation. A job whose instance no
+// longer owns the PR row must open nothing and never stamp the replacement run's row `escalated`.
+test("superseded instance (PR row owned by another run) opens no escalation", async () => {
+  const { app, inserts, updates, rows } = fakeApp();
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "merging" });
+  const job = { processInstanceKey: 111, elementId: "merge-esc-deps", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "deps stuck" } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(out.escalationId, null);
+  assertEquals(inserts.escalations.length, 0);
+  assertEquals(inserts.rounds.length, 0);
+  assertEquals(updates.pull_requests.length, 0, "the replacement run's row is never stamped escalated");
+});
+
+test("owning instance still escalates", async () => {
+  const { app, inserts } = fakeApp();
+  (await app.data.table("pull_requests").insert({ pr_key: "o/r#1", process_key: "111" }));
+  const job = { processInstanceKey: 111, elementId: "converge-gate-esc", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "blocked" } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, true);
+  assertEquals(inserts.escalations.length, 1);
+});
+
+// PR #1457 review: a rejected delivery must TERMINATE its stale instance (not return an ordinary retry
+// result that routes on to pr.arm-merge / pr.persist-round), and a RESOLVED row (merged / abandoned /
+// orphaned) still owned by this instance must never be re-stamped `escalated`.
+function withEngine(app: any) {
+  const cancelled: string[] = [];
+  app.engine = { async cancelInstance(req: { processInstanceKey: string }) { cancelled.push(String(req.processInstanceKey)); } };
+  return cancelled;
+}
+
+test("superseded delivery terminates its own stale instance, never the owner", async () => {
+  const { app, updates, rows } = fakeApp();
+  const cancelled = withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "merging" });
+  const job = { processInstanceKey: 111, elementId: "merge-esc-deps", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "deps stuck" } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(cancelled, ["111"], "the superseded instance is cancelled; the replacement run is untouched");
+  assertEquals(updates.pull_requests.length, 0);
+});
+
+for (const status of ["merged", "abandoned", "orphaned"]) {
+  test(`resolved row (${status}) owned by this instance: no escalation, status not overwritten, instance terminated`, async () => {
+    const { app, inserts, updates, rows } = fakeApp();
+    const cancelled = withEngine(app);
+    (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status });
+    const job = { processInstanceKey: 111, elementId: "merge-esc-deps", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "deps stuck" } };
+    const out = (await handler(job as any, app as any)) as any;
+    assertEquals(out.escalated, false);
+    assertEquals(inserts.escalations.length, 0);
+    assertEquals(inserts.rounds.length, 0);
+    assertEquals(
+      updates.pull_requests.filter((u: any) => u.patch?.status === "escalated").length,
+      0,
+      "the resolved row is never overwritten with escalated",
+    );
+    assertEquals(cancelled, ["111"]);
+  });
+}
+
+test("superseded delivery: a failed cancel fails the job instead of completing it", async () => {
+  const { app, inserts, updates, rows } = fakeApp();
+  (app as any).engine = { async cancelInstance() { throw new Error("engine unavailable"); } };
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "merging" });
+  const job = { processInstanceKey: 111, elementId: "merge-esc-deps", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "deps stuck" } };
+  let threw = false;
+  try { await handler(job as any, app as any); } catch { threw = true; }
+  assertEquals(threw, true, "a cancel failure must not complete the stale job");
+  assertEquals(inserts.escalations.length, 0);
+  assertEquals(updates.pull_requests.length, 0);
+});
+
+// PR #1457 review: the NON-escalation early return (supervisor-push suppression, blank question) must
+// also run the ownership fence — otherwise a superseded instance returns `escalated:false`, routes on to
+// pr.persist-round and overwrites the replacement run's `current_round`.
+for (const [label, variables] of [
+  ["supervisor-push suppression", { status: "needs_input", question: "git push failed: fatal: could not read Username for 'https://github.com'. Please restore GitHub auth for this worker.", "io.nanobpm.agentResult": { pushed: true, headSha: "e5560b60c2" } }],
+  ["blank question", { status: "needs_input", question: "   " }],
+] as const) {
+  test(`superseded delivery on the non-escalation path (${label}) still terminates the stale instance`, async () => {
+    const { app, inserts, updates, rows } = fakeApp();
+    const cancelled = withEngine(app);
+    (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+    const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, ...variables } };
+    const out = (await handler(job as any, app as any)) as any;
+    assertEquals(out.escalated, false);
+    assertEquals(cancelled, ["111"], "the superseded instance is cancelled before it can reach persist-round");
+    assertEquals(inserts.escalations.length, 0);
+    assertEquals(updates.pull_requests.length, 0);
+  });
+}
+
+test("owning instance on the supervisor-push path is not terminated", async () => {
+  const { app, rows } = fakeApp();
+  const cancelled = withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status: "reviewing" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "git push failed: fatal: could not read Username for 'https://github.com'. Please restore GitHub auth for this worker.", "io.nanobpm.agentResult": { pushed: true, headSha: "e5560b60c2" } } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(cancelled, []);
+});
+
+test("superseded delivery on the non-escalation path: a failed cancel fails the job", async () => {
+  const { app, rows } = fakeApp();
+  (app as any).engine = { async cancelInstance() { throw new Error("engine unavailable"); } };
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "" } };
+  await assertRejects(() => handler(job as any, app as any));
+});
+
+test("#1366 review: persist-escalation's heal binds the recovering job's instance as the PR owner", async () => {
+  const { app, inserts } = fakeApp();
+  const job = { processInstanceKey: "proc-REC", variables: { prKey: "o/r#8", round: 4, status: "blocked", question: "q", repo: "o/r", prNumber: 8 } };
+  await handler(job as any, app as any);
+  assertEquals((inserts.pull_requests![0] as any).process_key, "proc-REC");
+});
+
+// Issue #1564: a takeover between pr.persist-round (which recorded this instance's blocked /
+// needs_input round) and pr.persist-escalation leaves that round a human hold with no escalation.
+// The rejection must retire ONLY this instance's hold row to `superseded`.
+function seedRound(rows: Record<string, Map<string, unknown>>, id: number, row: Record<string, unknown>) {
+  (rows.rounds ??= new Map()).set(String(id), { id, ...row });
+}
+
+test("superseded rejection marks this instance's human-hold round superseded (takeover interleaved after persist-round)", async () => {
+  const { app, updates, rows } = fakeApp();
+  const cancelled = withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status: "reviewing" });
+  // persist-round (instance 111) records the blocked round …
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  // … the replacement run's own row and an unrelated earlier round must stay untouched.
+  seedRound(rows, 8, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "999" });
+  seedRound(rows, 6, { pr_key: "o/r#1", round_no: 2, status: "needs_input", process_instance_key: "111" });
+  // … then a replacement run takes the PR row over before persist-escalation runs.
+  (rows.pull_requests as Map<string, unknown>).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "stuck", recordRound: false } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(cancelled, ["111"]);
+  const roundUpdates = (updates.rounds ?? []) as Array<{ key: unknown; patch: any }>;
+  assertEquals(roundUpdates.map((u) => u.key), [7]);
+  assertEquals(roundUpdates[0].patch.status, "superseded");
+  assertEquals(updates.pull_requests.length, 0);
+});
+
+test("takeover inside the escalation transaction also marks the hold round superseded", async () => {
+  const { app, updates, rows } = fakeApp();
+  withEngine(app);
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "needs_input", process_instance_key: "111" });
+  const prRows = (rows.pull_requests ??= new Map());
+  let reads = 0;
+  const realGet = prRows.get.bind(prRows);
+  prRows.get = (k: string) => (++reads === 1 ? { pr_key: k, process_key: "111", status: "reviewing" } : { pr_key: k, process_key: "999", status: "reviewing" }) ?? realGet(k);
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "needs_input", question: "which?", recordRound: false } };
+  const out = (await handler(job as any, app as any)) as any;
+  assertEquals(out.escalated, false);
+  assertEquals(((updates.rounds ?? []) as any[]).map((u) => [u.key, u.patch.status]), [[7, "superseded"]]);
+});
+
+test("a resolved-row rejection does not relabel the owning run's rounds", async () => {
+  const { app, updates, rows } = fakeApp();
+  withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "111", status: "merged" });
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
+  await handler(job as any, app as any);
+  assertEquals((updates.rounds ?? []).length, 0);
+});
+
+test("superseded-hold marking and cancellation wait for an open transaction to release (PR #1659 review)", async () => {
+  const { app, updates, rows } = fakeApp();
+  const cancelled = withEngine(app);
+  (rows.pull_requests ??= new Map()).set("o/r#1", { pr_key: "o/r#1", process_key: "999", status: "reviewing" });
+  seedRound(rows, 7, { pr_key: "o/r#1", round_no: 3, status: "blocked", process_instance_key: "111" });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  // Another handler's transaction is OPEN (not yet released) while this handler runs: an unqueued
+  // write would join it on the shared connection and be rolled back with it.
+  const failing = serialTx(app.data.open() as any, async () => {
+    await gate;
+    throw new Error("boom");
+  });
+  const job = { processInstanceKey: 111, elementId: "persist-escalation", variables: { prKey: "o/r#1", round: 3, status: "blocked", question: "x", recordRound: false } };
+  const done = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assertEquals((updates.rounds ?? []).length, 0, "the hold mark must queue behind the open transaction");
+  assertEquals(cancelled, [], "the stale instance is not cancelled before its hold is durably marked");
+  release();
+  await assertRejects(() => failing);
+  await done;
+  assertEquals(((updates.rounds ?? []) as any[]).map((u) => [u.key, u.patch.status]), [[7, "superseded"]]);
+  assertEquals(cancelled, ["111"]);
 });

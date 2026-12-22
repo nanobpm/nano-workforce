@@ -14,11 +14,15 @@
 // loop cleanly instead of restarting convergence against a deleted head branch.
 
 import type { AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { abandonClosedPr, releasePrRunLockBestEffort } from "../../app/prTermination.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
-import { abandonClosedPr, PERSISTED_MAX_ROUNDS, submitPr } from "../../app/service.ts";
+import { PERSISTED_MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`ReconvergeIn` in merge-loop.bpmn) — ADR 0040.
@@ -30,8 +34,14 @@ export type FetchPrHead = typeof fetchPrHead;
  * merged/closed/open matrix without a transport; the default binds the canonical `fetchPrState`. */
 export type ReadLiveness = (repo: string, prNumber: number) => Promise<"open" | "merged" | "closed" | "unknown">;
 
-const defaultReadLiveness: ReadLiveness = async (repo, prNumber) =>
-  classifyPrLiveness(await fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? ""));
+/** Build the production liveness reader. ALWAYS an uncached (`fresh: true`) read (PR #1791 review):
+ * the CLOSED re-confirmation feeding `closedPrIsGone` must never reuse the first CLOSED snapshot, or a
+ * PR reopened between the two reads is abandoned while open. Exported so a test pins the flag. */
+export function makeReadLiveness(fetchState: typeof fetchPrState = fetchPrState): ReadLiveness {
+  return async (repo, prNumber) => classifyPrLiveness(await fetchState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { fresh: true }));
+}
+
+const defaultReadLiveness: ReadLiveness = makeReadLiveness();
 
 export function makeHandler(
   submit: Submit,
@@ -89,7 +99,23 @@ export function makeHandler(
     // at `MergeReconverged` — a COMPLETED instance is NOT the `onTerminated` edge, so the row stays
     // `merged`. Best-effort: an unreadable liveness (`unknown` / a throw) falls through to the normal
     // hand-off rather than blocking a genuine reconverge.
-    const liveness = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+    let liveness = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+    // A CLOSED read is fenced through the ONE shared gate (PR #1791 review): it may be nwf's own
+    // close+reopen nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and
+    // bound to THIS job's run. The re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED
+    // takes the merged exit below. Not gone otherwise → fall through to the normal hand-off (throwing would
+    // park the merge loop on an incident); an intent-lookup error still propagates (retryable).
+    const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
+    let closedGone = false;
+    if (liveness === "closed") {
+      let refreshed: string | null = null;
+      const reconfirm = async () => {
+        refreshed = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+        return refreshed === "closed";
+      };
+      closedGone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
+      if (!closedGone && refreshed === "merged") liveness = "merged";
+    }
     if (liveness === "merged") {
       const ts = new Date().toISOString();
       await app.data.table("pull_requests", "pr_key").update(prKey, { status: "merged", merged_at: ts, updated_at: ts });
@@ -102,6 +128,9 @@ export function makeHandler(
       // The merged-completion side effect `pr.mark-merged` runs: an externally merged PR may be its
       // plan's last to settle, so its automatic retrospective must still start. Best-effort, never throws.
       await maybeStartRetro(app.data, app.engine, prKey);
+      // The merge loop ends at `MergeReconverged` without `pr.mark-merged`: free the PR run's repo lock
+      // here (issue #1316 review), or an exclusive waiter blocks behind a landed PR forever.
+      await releasePrRunLockBestEffort(app.data, app.engine, prKey, "reconverge");
       return {};
     }
     // A PR verified CLOSED without merging (it closed between the merge worker's findings and this
@@ -109,8 +138,11 @@ export function makeHandler(
     // `abandonClosedPr` (row + plan tasks + idempotent audit) and end the loop — never start a
     // replacement convergence run on a closed PR.
     if (liveness === "closed") {
-      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off");
-      return {};
+      if (closedGone) {
+        await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
+        return {};
+      }
+      app.log.info("reconverge: CLOSED read is nwf's own close intent or was reopened — continuing the hand-off (#1782)", { prKey });
     }
     // The PR was already merging (merge intent on, any human approval already given), so the fresh
     // run keeps auto-merge and does not re-gate on approval.
@@ -144,4 +176,4 @@ export function makeHandler(
 }
 
 const handler = makeHandler(submitPr);
-export default handler;
+export default retryingGithubWorker(handler);

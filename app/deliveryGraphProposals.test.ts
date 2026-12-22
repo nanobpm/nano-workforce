@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   buildProposalRow,
   DELIVERY_PROPOSAL_TTL_MS,
@@ -33,8 +33,8 @@ import { publicBaseUrl } from "./blackboard.ts";
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-dgprop-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-dgprop-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -250,25 +250,42 @@ test("stageProposal outcome: an orphan sibling under a DIFFERENT logical key is 
   });
 });
 
-test("stageProposal: reconciles to EXACTLY ONE live proposal — an older stage whose supersede pass runs AFTER a newer stage neither clobbers it (zero) nor coexists with it (two)", async () => {
+test("stageProposal: the LATER stage wins even when the wall clock steps BACKWARDS between stages — supersede order is the monotonic `stage_seq`, never `updated_at` (issue #795)", async (t) => {
   await withData(async (data) => {
     const table = deliveryGraphProposals(data);
-    // A NEWER stage (d2) has already committed its row for logical_key "runbook" — the winner of a
-    // concurrent double-stage, with a later `updated_at`. Its TTL is live (createdAt defaults to now).
-    const newer = row({ digest: "d2" });
-    newer.updated_at = "2999-01-01T00:00:00.000Z";
-    await table.insert(newer);
-    // Now the OLDER racer (d1) runs its supersede pass LAST. An "only-flip-rows-older-than-me" pass would
-    // leave BOTH d1 and d2 staged (it won't flip the newer d2, and d2's own pass ran before d1 existed);
-    // an unordered supersede-all would flip d2 too, leaving ZERO. Reconciling to the newest sibling must
-    // supersede d1 (it has a newer staged sibling d2) and keep exactly d2 live.
+    // A wall-clock regression (NTP step, VM clock skew under a loaded full-suite run) between two
+    // stages stamps the LATER stage with an EARLIER `updated_at`. Ordering on `updated_at` would then
+    // keep the older proposal live and supersede the newer one — the intermittent
+    // 'staged' vs 'superseded' failure of #795. Write order (`stage_seq`) must decide.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2025-06-01T00:00:01.000Z") });
     await stageProposal(data, row({ digest: "d1" }));
-    assertEquals((await table.get("d2"))?.status, "staged", "the newer proposal must survive the older stage's supersede");
-    assertEquals((await table.get("d1"))?.status, "superseded", "the older stage must supersede itself when a newer staged sibling exists");
-    // EXACTLY ONE live proposal remains for the logical key — never zero, never two.
+    t.mock.timers.setTime(Date.parse("2025-06-01T00:00:00.000Z"));
+    await stageProposal(data, row({ digest: "d2" }));
+    assertEquals((await table.get("d1"))?.status, "superseded", "the earlier stage is superseded");
+    assertEquals((await table.get("d2"))?.status, "staged", "the later stage is the live proposal");
+  });
+});
+
+test("stageProposal: reconciles to EXACTLY ONE live proposal — a stage whose reconcile finds several live siblings (an interleaved double-stage) leaves neither zero nor two", async () => {
+  await withData(async (data) => {
+    const table = deliveryGraphProposals(data);
+    // Two staged siblings for logical_key "runbook" are ALREADY both live — the state an interleaving of
+    // concurrent stages could leave behind under an "only-flip-rows-older-than-me" pass.
+    const a = row({ digest: "d1" });
+    a.stage_seq = 5;
+    await table.insert(a);
+    const b = row({ digest: "d2" });
+    b.stage_seq = 9;
+    await table.insert(b);
+    // The next stage's order-independent reconcile must retire BOTH (an unordered supersede-all would
+    // also flip the new row, leaving ZERO) and keep exactly the newest-written (`stage_seq`) row live.
+    const outcome = await stageProposal(data, row({ digest: "d3" }));
+    assertEquals((await table.get("d1"))?.status, "superseded");
+    assertEquals((await table.get("d2"))?.status, "superseded");
+    assertEquals((await table.get("d3"))?.status, "staged");
+    assertEquals([...outcome.superseded].sort(), ["d1", "d2"]);
     const stillStaged = (await table.all()).filter((r) => r.status === "staged" && r.logical_key === "runbook");
     assertEquals(stillStaged.length, 1, "exactly one live proposal per logical graph");
-    assertEquals(stillStaged[0]?.digest, "d2", "the globally-newest stage is the one that survives");
   });
 });
 
@@ -326,22 +343,14 @@ test("stageProposal: assigns `stage_seq` ATOMICALLY in the write — a fresh sta
   });
 });
 
-test("stageProposal outcome: `row` reflects the POST-reconcile status — a stage immediately superseded by a newer sibling reports its own row as `superseded`, not the pre-reconcile `staged`", async () => {
+test("stageProposal outcome: `row` is RE-READ after the write — it carries the persisted `stage_seq`, not the never-written `0` placeholder", async () => {
   await withData(async (data) => {
     const table = deliveryGraphProposals(data);
-    // A newer staged sibling (d2) is already committed for logical_key "runbook".
-    const newer = row({ digest: "d2" });
-    newer.updated_at = "2999-01-01T00:00:00.000Z";
-    await table.insert(newer);
-    // The older stage (d1) runs last; the reconcile immediately supersedes its own row.
     const outcome = await stageProposal(data, row({ digest: "d1" }));
     assertEquals(outcome.row.digest, "d1");
-    assertEquals(
-      outcome.row.status,
-      "superseded",
-      "the returned row is re-read post-reconcile, matching what is actually persisted",
-    );
-    assertEquals((await table.get("d1"))?.status, "superseded");
+    assert(outcome.row.stage_seq > 0, "the returned row reflects what is actually persisted");
+    assertEquals(outcome.row.stage_seq, (await table.get("d1"))?.stage_seq);
+    assertEquals(outcome.row.status, (await table.get("d1"))?.status);
   });
 });
 

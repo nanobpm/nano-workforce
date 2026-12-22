@@ -40,8 +40,9 @@ import {
 import type { Logger } from "@nanobpm/urban";
 import { currentCorrelation, type JobContext, type JobCorrelation, type JobPlacementContext } from "../correlation.ts";
 import { AgenticCorrelationStore } from "../correlation-store.ts";
-import type { ElementInstanceResolver, JobPlacement } from "../element-instance.ts";
+import { type ElementInstanceResolver, type JobPlacement, UnscopedJobLookupError } from "../element-instance.ts";
 import type { AgenticContext, AgenticFamily } from "../registry.ts";
+import { transcriptSecrets } from "../transcriptSecrets.ts";
 import { currentPresenceRegistry } from "./presence.family.ts";
 
 /** The stable family name this slice registers under the seam (distinct from the wire family key). */
@@ -62,6 +63,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  * immediate release stays the terminal-lifecycle path, so this only ever mops up unclean exits.
  */
 const DEFAULT_ENGINE_RECONCILE_MS = 30_000;
+
+/**
+ * Issue #1874: how long a fresh job stream may stay unscoped (no process instance known yet — the
+ * activation poll that fills the attempt ledger lags stream registration) before an unscoped reconcile
+ * rejection is logged at warn rather than debug.
+ */
+export const UNSCOPED_RECONCILE_GRACE_MS = 120_000;
 
 /**
  * The retention-sweep cadence (ms) for a given ephemeral-retention window: a fraction of the window,
@@ -272,6 +280,8 @@ export interface RelayTranscriptServiceOptions {
   readonly relay?: RelayHubOptions;
   /** Options forwarded to the {@link TranscriptStore} (retention window, injectable clock). */
   readonly transcript?: TranscriptStoreOptions;
+  /** The env the host secrets are resolved from (default `process.env`; injectable for tests). */
+  readonly env?: Record<string, string | undefined>;
   /**
    * Apply the transcript DDL from the store on mount (idempotent `CREATE ... IF NOT EXISTS`).
    * Default `true`: the boot migration is the canonical path, but this makes the service usable
@@ -400,7 +410,11 @@ export class RelayTranscriptService {
     let store: TranscriptStore | undefined;
     if (options.db) {
       try {
-        store = new TranscriptStore(options.db, options.transcript);
+        // Register nwf's own credentials so a chunk echoing one is redacted on append (#1208).
+        store = new TranscriptStore(options.db, {
+          ...options.transcript,
+          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets(options.env)],
+        });
         if (options.ensureSchema !== false) store.ensureSchema();
       } catch (err) {
         this.#log.warn("agentic transcript store unavailable — relay runs unpersisted", {
@@ -610,6 +624,12 @@ export class RelayTranscriptService {
     // resurrect a jobKey after it was released. Ignore ownership updates once completed.
     if (state.completed) return;
     state.producer = conn.id;
+    // #1874: a harness that knows the activated job's process instance sends it on `produce`, so the
+    // stream is scoped from its first frame — no race with the attempt ledger. Optional (older workers).
+    if (state.processInstanceKey === undefined) {
+      const pik = readProp(frame.payload, "processInstanceKey");
+      if (typeof pik === "string" && pik.trim() !== "") state.processInstanceKey = pik.trim();
+    }
     this.#link(stream, conn.id, state);
   }
 
@@ -669,13 +689,21 @@ export class RelayTranscriptService {
   #enrichElementInstance(stream: string, jobKey: string, state: StreamState): void {
     const resolve = this.#resolveElementInstance;
     if (resolve === undefined) return;
-    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
+    // #1509: scope the lookup with everything the live correlation already knows — its process
+    // instance (else the resolver derives it) and, when a placement is already attached, its element
+    // instance, which short-circuits the engine search entirely.
+    const known = this.#correlation()?.resolve?.(jobKey);
+    const scope = {
+      processInstanceKey: known?.processInstanceKey ?? state.processInstanceKey,
+      ...(known?.elementInstanceKey ? { elementInstanceKey: known.elementInstanceKey } : {}),
+      ...(known?.elementId ? { elementId: known.elementId } : {}),
+    };
     // Self-contained advisory: a synchronous throw (a misbehaving resolver) is swallowed here rather
     // than surfacing in `#link`'s catch as a misleading "link failed", and the async rejection path is
     // handled by `.catch`. Either way this never throws into the synchronous frame handler.
     let pending: Promise<JobPlacement | undefined>;
     try {
-      pending = resolve(jobKey, processInstanceKey);
+      pending = resolve(jobKey, scope);
     } catch (err) {
       this.#log.warn("agentic relay element-instance resolution failed — session left un-keyed", {
         stream,
@@ -916,21 +944,26 @@ export class RelayTranscriptService {
     if (before === undefined || before.completed) return;
     const jobKey = parseStreamId(stream)?.stream;
     if (jobKey === undefined) return;
-    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
+    // A LIVENESS check: scope by process instance only — never the short-circuit placement, which
+    // would report a long-gone job as still parked (#1509).
+    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey ?? before.processInstanceKey;
     // Snapshot BEFORE the await: a completion racing the engine read unlinks the stream (`linked`
     // false) after persisting an unkeyed durable row, which must still be backfilled below (#948).
     const wasLinked = before.linked;
     let activeKey: JobPlacement | undefined;
     try {
-      activeKey = await resolve(jobKey, processInstanceKey);
+      activeKey = await resolve(jobKey, { processInstanceKey });
     } catch (err) {
       // A transient engine read failure must NOT be read as "job gone" — keep the stream live; a
       // later pass (or the terminal lifecycle event) releases it. Advisory, never a false release.
-      this.#log.warn("agentic relay engine-reconcile read failed — keeping stream live", {
-        stream,
-        jobKey,
-        err: String(err),
-      });
+      // #1874: an unscoped rejection of a YOUNG stream is the expected activation-poll lag → debug;
+      // an older one is a genuinely stuck stream → warn.
+      const fields = { stream, jobKey, err: String(err) };
+      if (err instanceof UnscopedJobLookupError && this.#ageMs(before) < UNSCOPED_RECONCILE_GRACE_MS) {
+        this.#log.debug("agentic relay engine-reconcile read failed — keeping stream live", fields);
+      } else {
+        this.#log.warn("agentic relay engine-reconcile read failed — keeping stream live", fields);
+      }
       return;
     }
     // A live JOB park (a resolved placement) means the job is genuinely active — keep it.
@@ -977,6 +1010,12 @@ export class RelayTranscriptService {
     const state = this.#streams.get(stream);
     if (state?.completed) return undefined;
     return { ring, createdAt: state?.createdAt ?? this.#now() };
+  }
+
+  /** How long ago the stream was first seen, in ms (unparseable clocks read as old → warn). */
+  #ageMs(state: StreamState): number {
+    const age = Date.parse(this.#now()) - Date.parse(state.createdAt);
+    return Number.isFinite(age) ? age : Number.POSITIVE_INFINITY;
   }
 
   #stateFor(stream: string): StreamState {

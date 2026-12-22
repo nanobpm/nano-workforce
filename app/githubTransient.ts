@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as sleepTimer } from "node:timers/promises";
+
 // The ONE classifier for GitHub read failures (issue #1183).
 //
 // A converge gate that read GitHub during a rate-limit spike used to escalate EVERY loop to a human
@@ -15,6 +18,7 @@
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
 import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
+import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, noteJobLockOverrun, recordJobLockOverrun } from "./jobLock.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -239,6 +243,9 @@ export interface GithubQuota {
   observedAt: Date | null;
   /** Charged requests the last complete poll pass spent from this pool (null until measured). */
   passCost: number | null;
+  /** Charged requests the last complete REVIEW sweep (`pollReviews`, issue #1390) spent from this pool
+   * (null/absent until measured). The review loop budgets on this, never on the full-poll `passCost`. */
+  reviewPassCost?: number | null;
   /** Whether polling is known to SPEND from this pool: a real response was served from it, or a
    * measured pass drew on it. `core`/`graphql` (what the readers use) count by default; a pool merely
    * sampled from `gh api rate_limit` (e.g. `search`) never throttles polling on its own. */
@@ -251,6 +258,10 @@ const POLLING_POOLS = new Set(["core", "graphql"]);
 // pool mask an exhausted GraphQL one. Track each pool and pace on the most constrained.
 const pools = new Map<string, GithubQuota>();
 let passStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+let reviewPassStart: Map<string, { remaining: number; resetAt: number | null }> | null = null;
+// Whether a full poll pass overlapped the in-flight review measurement: the pools are process-wide,
+// so a balance delta taken across an overlapping full pass would charge its calls to the review sweep.
+let reviewPassOverlapped = false;
 
 function emptyPool(resource: string): GithubQuota {
   return { resource, limit: null, remaining: null, resetAt: null, observedAt: null, passCost: null, consumed: POLLING_POOLS.has(resource) };
@@ -311,6 +322,7 @@ export function recordGithubQuotaFromRateLimit(body: unknown, now: Date = new Da
 /** Snapshot every pool at the start of a poll pass, so {@link endGithubQuotaPass} can measure what
  * the pass actually cost. */
 export function beginGithubQuotaPass(): void {
+  if (reviewPassStart !== null) reviewPassOverlapped = true;
   passStart = new Map();
   for (const [k, q] of pools) {
     if (q.remaining !== null) passStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
@@ -329,6 +341,36 @@ export function endGithubQuotaPass(): void {
     if (spent >= 0) pools.set(k, { ...q, passCost: spent, consumed: q.consumed || spent > 0 });
   }
   passStart = null;
+}
+
+/** Snapshot every pool at the start of a review sweep (issue #1390), so {@link endGithubReviewQuotaPass}
+ * measures the review-only cost separately from the full-poll `passCost`. */
+export function beginGithubReviewQuotaPass(): void {
+  reviewPassStart = new Map();
+  reviewPassOverlapped = passStart !== null;
+  for (const [k, q] of pools) {
+    if (q.remaining !== null) reviewPassStart.set(k, { remaining: q.remaining, resetAt: q.resetAt?.getTime() ?? null });
+  }
+}
+
+/** Measure each pool's spend since {@link beginGithubReviewQuotaPass} as its `reviewPassCost`. */
+export function endGithubReviewQuotaPass(): void {
+  if (reviewPassStart === null) return;
+  // A full pass ran concurrently: the shared-balance delta is not review-scoped, so keep the last
+  // clean measurement instead of recording an inflated cost that would suppress affordable sweeps.
+  if (reviewPassOverlapped || passStart !== null) {
+    reviewPassStart = null;
+    reviewPassOverlapped = false;
+    return;
+  }
+  for (const [k, q] of pools) {
+    const start = reviewPassStart.get(k);
+    if (!start || q.remaining === null) continue;
+    if ((q.resetAt?.getTime() ?? null) !== start.resetAt) continue;
+    const spent = start.remaining - q.remaining;
+    if (spent >= 0) pools.set(k, { ...q, reviewPassCost: spent, consumed: q.consumed || spent > 0 });
+  }
+  reviewPassStart = null;
 }
 
 /** The latest future reset among consumed pools observed exhausted (null when none is). */
@@ -406,18 +448,49 @@ export function pollDelayForQuota(baseMs: number, q: GithubQuota, now: Date = ne
   return Math.min(maxMs, untilReset + 5000, Math.max(baseMs, Math.round(baseMs * stretch)));
 }
 
+/** May the dedicated review-wait loop (issue #1390) spend GitHub quota now? It is scheduled
+ * INDEPENDENTLY of the full pass (it may run while an unrelated full-pass stage is in flight, and is
+ * not held back by the full pass's next-due deadline) but stays quota-accounted against the SAME shared
+ * pools: it runs only while no consumed pool is exhausted and every pool can still fund passes at
+ * `baseMs` cadence before its reset (i.e. the quota-derived delay does not exceed `baseMs`). The cost
+ * is the measured REVIEW-sweep cost (`reviewPassCost`), never the full-poll `passCost`: a full poll
+ * costs far more, so budgeting a review sweep on it would suppress the shorter review cadence. */
+export function reviewPassAllowed(baseMs: number, qs: GithubQuota[] = githubQuotaPools(), now: Date = new Date()): boolean {
+  if (qs.some((q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime())) return false;
+  const reviewCost = qs.map((q) => ({ ...q, passCost: q.reviewPassCost ?? null }));
+  return pollDelayForQuotas(baseMs, reviewCost, now) <= baseMs;
+}
+
 /** When the next GitHub-consuming poll pass may run (null = now). Local/engine reconciliation keeps
  * the base cadence; only GitHub stages wait for the quota deadline (issue #1183 review). */
 let nextGithubPassAt: number | null = null;
+/** Per consumed pool at schedule time: its window reset and its OWN paced full-pass deadline. Once a
+ * pool's window rolls over, the pacing computed for its old window is stale and the refilled window
+ * belongs to the full pass FIRST (issue #1421): otherwise a review-only sweep between the reset and the
+ * `reset + 5s` deadline could spend the headroom a clamped full-pass cost needs and starve it. But a
+ * rollover of one pool must NOT bypass the pacing of pools that have not reset (e.g. a search reset
+ * every minute must not let full passes drain core early), so each unreset pool keeps its deadline. */
+let scheduledPools: { resetAt: number; deadline: number }[] = [];
 
-/** True when the quota-paced GitHub stages are due this pass. */
+/** True when the quota-paced GitHub stages are due this pass: the paced deadline has passed, or a
+ * quota window has rolled over since the pass was scheduled AND every pool that has not rolled over
+ * has reached its own paced deadline (full-pass priority on a new window, without pacing bypass). */
 export function githubPassDue(now: Date = new Date()): boolean {
-  return nextGithubPassAt === null || now.getTime() >= nextGithubPassAt;
+  if (nextGithubPassAt === null || now.getTime() >= nextGithubPassAt) return true;
+  const t = now.getTime();
+  if (!scheduledPools.some((p) => t >= p.resetAt)) return false;
+  return scheduledPools.every((p) => t >= p.resetAt || t >= p.deadline);
 }
 
 /** Defer the next GitHub-consuming pass by `delayMs` from `now`. */
 export function scheduleNextGithubPass(delayMs: number, now: Date = new Date()): void {
   nextGithubPassAt = now.getTime() + Math.max(0, delayMs);
+  scheduledPools = [];
+  for (const q of pools.values()) {
+    if (!q.consumed || q.resetAt === null || q.resetAt.getTime() <= now.getTime()) continue;
+    const own = fullPassDelayForQuotas(0, [q], now);
+    scheduledPools.push({ resetAt: q.resetAt.getTime(), deadline: Math.min(nextGithubPassAt, now.getTime() + own) });
+  }
 }
 
 interface CachedGet {
@@ -434,7 +507,12 @@ const etagCache = new Map<string, CachedGet>();
 export function resetGithubBudgetForTests(): void {
   pools.clear();
   passStart = null;
+  reviewPassStart = null;
+  reviewPassOverlapped = false;
   nextGithubPassAt = null;
+  scheduledPools = [];
+  lastReviewSweepAt = null;
+  fullPassDeferredSince = null;
   etagCache.clear();
 }
 
@@ -442,7 +520,8 @@ type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 /** `RequestInit` plus the REQUIRED call-site label (issue #1345 — no default, so a new reader cannot go
  * unattributed). */
-export type GithubFetchInit = RequestInit & { readonly site: string };
+/** `deadlineMs` overrides the default cancellable deadline (issue #1406); it never disables it. */
+export type GithubFetchInit = RequestInit & { readonly site: string; readonly deadlineMs?: number };
 
 /** Record one token-transport call for quota attribution (issue #1345). Cost: a GraphQL response's
  * `rateLimit { cost }` when nwf selected it; else the pool's `x-ratelimit-used` delta; a 304 replay is
@@ -500,11 +579,79 @@ function graphqlRateLimited(text: string): boolean {
   }
 }
 
+/** The default cancellable deadline for EVERY GitHub transport call (issue #1406): a `gh` subprocess
+ * is killed and a token-transport fetch is aborted after this long unless the caller passes its own
+ * bound. Without it a stalled request or hung `gh` blocks the self-scheduling poller forever. */
+export const GITHUB_CALL_DEADLINE_MS = 120_000;
+
+/** A gh/fetch deadline: the caller's positive bound, else the default (never "no deadline"). */
+export function githubDeadlineMs(timeoutMs: number | undefined): number {
+  return timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : GITHUB_CALL_DEADLINE_MS;
+}
+
 /** The ONE token-transport fetch for api.github.com: records quota from every response and serves
  * GETs through an ETag conditional-request cache (a 304 replays the cached body and costs no primary
  * rate-limit request). The cache is keyed by URL + authorization so two tokens never share bodies. */
+/** Ambient cancellation scope for GitHub reads (issue #1390 review): a caller that bounds a whole
+ * multi-read operation with a deadline runs it inside {@link withGithubCancel}; every `githubFetch`
+ * and host `gh` invocation started inside the scope is then ABORTED when the signal fires, so a timed-out
+ * operation actually stops its I/O and settles instead of holding a hung request forever. */
+const githubCancelScope = new AsyncLocalStorage<AbortSignal>();
+
+/** Run `fn` with `signal` as the ambient cancellation for every GitHub read it starts. */
+export function withGithubCancel<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  return githubCancelScope.run(signal, fn);
+}
+
+/** The ambient GitHub cancellation signal, if any, combined with a caller-supplied one. */
+export function githubCancelSignal(own?: AbortSignal | null): AbortSignal | undefined {
+  const ambient = githubCancelScope.getStore();
+  if (!ambient) return own ?? undefined;
+  if (!own) return ambient;
+  return AbortSignal.any([ambient, own]);
+}
+
 export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl: FetchFn = fetch): Promise<Response> {
-  const { site: rawSite, ...init } = opts ?? { site: "" };
+  // Inside a worker's read-retry scope an idempotent read is retried on a transient failure — a
+  // thrown network/timeout error or a 5xx response (issue #1633). Writes always go through once.
+  const method = (opts?.method ?? "GET").toUpperCase();
+  const idempotent = isIdempotentGithubRequest(url, method, opts?.body);
+  const scoped = idempotent && githubReadRetryOpts() !== null;
+  return await scopedReadRetry(
+    idempotent,
+    // In scope, the body is consumed INSIDE the retry boundary, so a reset mid-stream is retried too.
+    async (left) => {
+      const r = await githubFetchOnce(url, left === undefined ? opts : { ...opts, deadlineMs: left }, fetchImpl);
+      // A 4xx is returned unbuffered: it is never retried, and buffering it could turn a body reset
+      // into a status-less transport error that the retry would then repeat (bypassing the
+      // permanent-error / rate-limit exclusions callers classify by HTTP status).
+      return scoped && !(r.status >= 400 && r.status <= 499) ? await bufferedResponse(r, method) : r;
+    },
+    (r) => (r.status >= 500 && r.status <= 599 ? githubHttpError(r) : null),
+    opts?.signal,
+    // An explicit `deadlineMs` bounds the whole invocation (every attempt + backoff).
+    opts?.deadlineMs,
+  );
+}
+
+/** Read `r`'s body fully and rebuild an equivalent Response (status, statusText, headers kept). A
+ * bodyless response (HEAD, 204/205/304, no stream) is returned as-is. A body-read failure is a
+ * transport failure ({@link GithubReadError}), so the scoped retry classifies it as transient. */
+async function bufferedResponse(r: Response, method: string): Promise<Response> {
+  if (method === "HEAD" || r.body === null || r.status === 204 || r.status === 205 || r.status === 304) return r;
+  let body: ArrayBuffer;
+  try {
+    body = await r.arrayBuffer();
+  } catch (err) {
+    throw new GithubReadError(`github body read failed: ${errorText(err)}`, {
+      timedOut: err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"),
+    });
+  }
+  return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
+}
+
+async function githubFetchOnce(url: string, opts: GithubFetchInit, fetchImpl: FetchFn): Promise<Response> {
+  const { site: rawSite, deadlineMs, ...init } = opts ?? { site: "" };
   const site = requireSite(rawSite);
   const started = Date.now();
   const method = (init.method ?? "GET").toUpperCase();
@@ -515,7 +662,13 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
   if (cached) headers.set("if-none-match", cached.etag);
   let r: Response;
   try {
-    r = await fetchImpl(url, { ...init, headers });
+    // A read with no caller signal gets the default cancellable deadline (issue #1406), so no
+    // token-transport read can hang forever. A caller's own signal (a per-walk budget shared by every
+    // page) is honoured too — combined with an explicit `deadlineMs` (e.g. the remaining job-lock
+    // budget), so neither can stretch the other.
+    const timeout = AbortSignal.timeout(githubDeadlineMs(deadlineMs));
+    const signal = init.signal ? (deadlineMs !== undefined ? AbortSignal.any([init.signal, timeout]) : init.signal) : timeout;
+    r = await fetchImpl(url, { ...init, headers, signal: githubCancelSignal(signal) });
   } catch (err) {
     recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
     throw new GithubReadError(`github fetch failed: ${errorText(err)}`, {
@@ -558,4 +711,378 @@ export async function githubFetch(url: string, opts: GithubFetchInit, fetchImpl:
     return new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers });
   }
   return r;
+}
+
+/** Issue #1421: the quota slice reserved for review sweeps. Full GitHub passes are paced against
+ * `remaining - reserve`, so a pool a full pass can no longer fund still funds the cheap review sweep
+ * that detects newly parked PRs / landed reviews — quota pacing never suppresses review detection. */
+export function reviewSweepReserve(q: Pick<GithubQuota, "limit"> & { resource?: string }): number {
+  // Only the pools the review sweep actually spends from (`core`/`graphql`) carry a reserve: a
+  // reserve on e.g. `search` (limit 30) would exceed the whole pool and starve full passes forever.
+  if (q.resource !== undefined && !POLLING_POOLS.has(q.resource)) return 0;
+  return Math.max(REVIEW_SWEEP_MIN_RESERVE, Math.ceil((q.limit ?? 5000) * REVIEW_SWEEP_RESERVE_FRACTION));
+}
+export const REVIEW_SWEEP_RESERVE_FRACTION = 0.05;
+export const REVIEW_SWEEP_MIN_RESERVE = 50;
+
+/** The full-pass poll delay with the review-sweep reserve carved out of every pool (issue #1421). */
+export function fullPassDelayForQuotas(baseMs: number, qs: GithubQuota[], now: Date = new Date()): number {
+  const carved = qs.map((q) =>
+    q.remaining === null
+      ? q
+      : { ...q, remaining: Math.max(0, q.remaining - reviewSweepReserve(q)), passCost: fundablePassCost(q) },
+  );
+  return pollDelayForQuotas(baseMs, carved, now);
+}
+
+/** The measured pass cost clamped to the most a full window can ever fund above the reserve
+ * (`limit - reserve`). A cost measured above that (e.g. 4,800 against a 5,000 pool with a 250
+ * reserve) would otherwise fail admission even right after a refill and, since no pass runs, never
+ * be remeasured — wedging full passes forever. Clamped, a full window always admits one pass. */
+export function fundablePassCost(q: GithubQuota): number | null {
+  if (q.passCost === null) return null;
+  const cap = Math.max(1, (q.limit ?? 5000) - reviewSweepReserve(q));
+  return Math.min(q.passCost, cap);
+}
+
+let lastReviewSweepAt: number | null = null;
+
+/** True when a review-only sweep should run on a tick where the full GitHub pass is NOT due (issue
+ * #1421): at most once per `minIntervalMs`, and only while no consumed pool is actually exhausted in
+ * its current window (the reserve is spendable; an empty pool is not). */
+export function reviewSweepDue(qs: GithubQuota[], minIntervalMs: number, now: Date = new Date()): boolean {
+  if (lastReviewSweepAt !== null && now.getTime() - lastReviewSweepAt < minIntervalMs) return false;
+  return !qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Record that a review sweep (full or review-only) ran at `now`. */
+export function markReviewSweep(now: Date = new Date()): void {
+  lastReviewSweepAt = now.getTime();
+}
+
+/** Issue #1421: whether the CURRENT quota can fund a full pass without dipping into the review-sweep
+ * reserve. A due full pass is deferred while any consumed pool, in its live window, has no headroom
+ * above the reserve to cover the measured pass cost (review-only sweeps may have drained it since
+ * the pass was scheduled). Before a cost is measured, any headroom above the reserve admits. */
+export function fullPassFundable(qs: GithubQuota[], now: Date = new Date()): boolean {
+  return !qs.some(
+    (q) =>
+      q.consumed &&
+      q.remaining !== null &&
+      q.remaining - reviewSweepReserve(q) < Math.max(1, fundablePassCost(q) ?? 0) &&
+      q.resetAt !== null &&
+      q.resetAt.getTime() > now.getTime(),
+  );
+}
+
+/** Upper bound on how long a due full pass may be deferred for lack of measured-cost headroom: one
+ * full quota window. Beyond it the pass is admitted on any live headroom so its cost is REMEASURED. */
+export const FULL_PASS_MAX_DEFERRAL_MS = 3_600_000;
+let fullPassDeferredSince: number | null = null;
+
+/** Issue #1421: the poll loop's full-pass admission. `fullPassFundable` alone can starve forever when
+ * independently-resetting pools (`core`/`graphql`) refill at offset times: each refill is spent by the
+ * other pool's review sweeps before both are simultaneously full, so a large measured cost is never
+ * admitted — and, since no pass runs, never remeasured. Bounded: once a due pass has been deferred
+ * for `FULL_PASS_MAX_DEFERRAL_MS`, it is admitted whenever no consumed pool is exhausted in its live
+ * window, and that pass remeasures the cost. Call once per tick on which the full pass is due. */
+export function admitFullPass(qs: GithubQuota[], now: Date = new Date()): boolean {
+  if (fullPassFundable(qs, now)) {
+    fullPassDeferredSince = null;
+    return true;
+  }
+  if (fullPassDeferredSince === null) fullPassDeferredSince = now.getTime();
+  if (now.getTime() - fullPassDeferredSince < FULL_PASS_MAX_DEFERRAL_MS) return false;
+  const exhausted = qs.some(
+    (q) => q.consumed && q.remaining !== null && q.remaining <= 0 && q.resetAt !== null && q.resetAt.getTime() > now.getTime(),
+  );
+  if (exhausted) return false;
+  fullPassDeferredSince = null;
+  return true;
+}
+
+/** Causes a worker may retry in-process: short blips (a dial / i/o timeout, a connection reset, a
+ * 5xx). Rate limits are excluded — their window outlasts any in-job backoff, so they fall through to
+ * the modelled retry / incident-revival path (issue #1252). */
+const IN_JOB_RETRYABLE: ReadonlySet<GithubFailureCause> = new Set(["network", "timeout", "server"]);
+
+export interface TransientRetryOpts {
+  /** Total attempts including the first (default 4). */
+  attempts?: number;
+  /** Base backoff in ms, doubled per retry (default 1000). */
+  baseDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Wall-clock instant (epoch ms) past which no further retry starts — the job's lock deadline
+   *  (issue #1724), so backoff never carries a handler past its job lock into a 404 completion. */
+  deadline?: number;
+  /** Clock for {@link deadline} (tests). */
+  now?: () => number;
+  onRetry?: (failure: GithubFailure, attempt: number, delayMs: number) => void;
+}
+
+/** Run a GitHub-calling `fn`, retrying it with exponential backoff while it fails with a TRANSIENT
+ * network/timeout/5xx error (classified by the ONE classifier, {@link classifyGithubError}). A
+ * permanent error (4xx other than 429, a domain error) is rethrown at once; a transient error that
+ * outlasts the budget is rethrown as-is (issue #1628). `fn` must be idempotent. */
+export async function retryTransientGithub<T>(fn: () => Promise<T>, opts: TransientRetryOpts = {}): Promise<T> {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 1000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  // Issue #1724: inherit the worker's job-lock deadline when the caller passes none, so this explicit
+  // loop and every read inside it stay bounded by the lock.
+  const ambient = readRetryScope.getStore();
+  const deadline = opts.deadline ?? ambient?.deadline;
+  const now = opts.now ?? ambient?.now ?? Date.now;
+  // The per-call retry owns this call: suspend the transport-level read retry (attempts: 1) so the two
+  // budgets never multiply (issue #1633), but keep the lock deadline bounding each read's timeout.
+  const call = (): Promise<T> =>
+    deadline === undefined ? readRetryScope.exit(fn) : readRetryScope.run({ attempts: 1, deadline, now }, fn);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      const f = classifyGithubError(err);
+      if (!f.transient || !IN_JOB_RETRYABLE.has(f.cause)) throw err;
+      const delayMs = base * 2 ** (attempt - 1);
+      if (deadline !== undefined && now() + delayMs >= deadline) throw err;
+      opts.onRetry?.(f, attempt, delayMs);
+      await sleep(delayMs);
+      // A stalled event loop can oversleep the backoff past the lock: never start an attempt then.
+      if (deadline !== undefined && now() >= deadline) throw err;
+    }
+  }
+}
+
+// ── Worker-scoped transient retry for idempotent GitHub READS (issue #1633) ─────────────────
+// `retryTransientGithub` is the per-call primitive (#1628). Every GitHub-calling service worker runs
+// its handler inside {@link withGithubReadRetry} (via {@link retryingGithubWorker}), and the ONE
+// transport (`githubFetch` / the host `gh` runner) retries each IDEMPOTENT read started inside that
+// scope — a GET/HEAD, a GraphQL query, a read-only `gh` verb — on a transient network/timeout/5xx
+// failure. Writes (POST/PATCH/PUT/DELETE, GraphQL mutations, write `gh` verbs) are never retried by
+// the transport: they are not idempotent, so a caller that wants one retried must check first and
+// wrap the call itself (as `ensureBaseBranch` does). The poller is NOT in scope: it is already a
+// self-scheduling retry loop with its own budgets, so it keeps failing fast.
+
+const readRetryScope = new AsyncLocalStorage<TransientRetryOpts>();
+
+/** Run `fn` with transport-level transient retry enabled for every idempotent GitHub read it starts. */
+export function withGithubReadRetry<T>(fn: () => Promise<T>, opts: TransientRetryOpts = {}): Promise<T> {
+  return readRetryScope.run(opts, fn);
+}
+
+/** The active read-retry options, or null outside a {@link withGithubReadRetry} scope. */
+export function githubReadRetryOpts(): TransientRetryOpts | null {
+  return readRetryScope.getStore() ?? null;
+}
+
+/** Wrap a service-worker job handler so every idempotent GitHub read it makes (directly or through
+ * any app module) is retried on a transient failure instead of failing the job into a
+ * `JOB_NO_RETRIES` incident (issue #1633). `opts` is for tests (instant sleep). */
+export function retryingGithubWorker<J, A, R>(
+  handler: (job: J, app: A) => R,
+  opts: TransientRetryOpts = {},
+): (job: J, app: A) => Promise<Awaited<R>> {
+  return async (job, app): Promise<Awaited<R>> => {
+    const now = opts.now ?? Date.now;
+    const jobType = jobTypeOf(job);
+    const startedAt = now();
+    let succeeded = false;
+    try {
+      const result = await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
+        ...opts,
+        deadline: opts.deadline ?? jobRetryDeadline(jobType, startedAt),
+      });
+      succeeded = true;
+      return result;
+    } finally {
+      // Issue #1724: a run past its job lock has lost the job — the engine re-activated it and this
+      // completion will 404. Classify and count it so the rate is visible, not just an upstream log line.
+      const elapsedMs = now() - startedAt;
+      if (jobType !== null && classifyJobRun(jobType, elapsedMs) === "lock-expired") {
+        const total = recordJobLockOverrun(jobType);
+        // Issue #1727: mark THIS delivery (not its job key) so the completion seam classifies its 404
+        // as `lock-expired`. Only a successful handler reaches the completion seam.
+        if (succeeded) noteJobLockOverrun();
+        logJobLockOverrun(app, { jobType, elapsedMs, lockTimeoutMs: jobLockTimeoutMs(jobType), overrunsForType: total });
+      }
+    }
+  };
+}
+
+function jobTypeOf(job: unknown): string | null {
+  if (job === null || typeof job !== "object") return null;
+  const t = Reflect.get(job, "jobType");
+  return typeof t === "string" && t !== "" ? t : null;
+}
+
+function logJobLockOverrun(app: unknown, fields: Record<string, unknown>): void {
+  const log = app !== null && typeof app === "object" ? Reflect.get(app, "log") : undefined;
+  const warn = log !== null && typeof log === "object" ? Reflect.get(log, "warn") : undefined;
+  const msg = "job handler overran its job lock; the engine re-activated the job and its completion will 404";
+  if (typeof warn === "function") Reflect.apply(warn, log, [msg, fields]);
+  else console.warn(msg, fields);
+}
+
+/** True only when a GraphQL document provably performs no write: the UNMODIFIED document contains no
+ * `mutation`/`subscription` keyword ANYWHERE (fail closed — a mixed document whose `operationName`
+ * selects a later mutation is never a read). Comments are deliberately NOT stripped: a `#` inside a
+ * quoted string is not a comment, so stripping could hide a real mutation. A keyword in a comment or
+ * string literal also fails closed, which only forgoes a retry. */
+export function isReadOnlyGraphqlDocument(doc: string): boolean {
+  return doc.trim() !== "" && !/\b(mutation|subscription)\b/.test(doc);
+}
+
+/** True for a fetch that is an idempotent read: GET/HEAD, or a GraphQL POST whose document is read-only. */
+export function isIdempotentGithubRequest(url: string, method: string, body: unknown): boolean {
+  if (method === "GET" || method === "HEAD") return true;
+  if (method !== "POST" || !/\/graphql$/.test(url) || typeof body !== "string") return false;
+  try {
+    const q = Reflect.get(JSON.parse(body), "query");
+    return typeof q === "string" && isReadOnlyGraphqlDocument(q);
+  } catch {
+    return false;
+  }
+}
+
+const GH_READ_VERBS: ReadonlySet<string> = new Set(["view", "list", "checks", "diff", "status"]);
+
+/** The value of a `gh api` field argument at `rest[i]` (`-f k=v`, `-fk=v`, `--field k=v`,
+ * `--raw-field=k=v`, …) plus how many args it spans, or null when `rest[i]` is not a field flag. */
+function ghFieldAt(rest: readonly string[], i: number): { value: string; span: number } | null {
+  const a = rest[i] ?? "";
+  if (/^(-f|-F|--field|--raw-field)$/.test(a)) return { value: rest[i + 1] ?? "", span: 2 };
+  const long = /^--(?:field|raw-field)=(.*)$/s.exec(a);
+  if (long) return { value: long[1] ?? "", span: 1 };
+  const short = /^-[fF](.+)$/s.exec(a);
+  if (short) return { value: short[1] ?? "", span: 1 };
+  return null;
+}
+
+/** True for a `gh` invocation that only reads: a read porcelain verb, a REST `api` call that is a GET
+ * (no method override, no fields/input — gh POSTs when given fields), or an `api graphql` query whose
+ * inline document is provably read-only (fail closed: a `query=@file` or missing document is a write). */
+export function isReadOnlyGhCommand(args: readonly string[]): boolean {
+  const first = args[0] ?? "";
+  if (first !== "api") return GH_READ_VERBS.has(args[1] ?? "");
+  const rest = args.slice(1);
+  if (rest.includes("graphql")) {
+    if (rest.some((a) => a === "--input" || a.startsWith("--input="))) return false;
+    let doc: string | null = null;
+    for (let i = 0; i < rest.length; i++) {
+      const f = ghFieldAt(rest, i);
+      if (!f) continue;
+      if (f.value.startsWith("query=")) {
+        if (doc !== null) return false;
+        doc = f.value.slice("query=".length);
+      }
+      i += f.span - 1;
+    }
+    return doc !== null && !doc.startsWith("@") && isReadOnlyGraphqlDocument(doc);
+  }
+  const pinnedGet = rest.some((x, j) => ((x === "-X" || x === "--method") && (rest[j + 1] ?? "").toUpperCase() === "GET") || /^(--method=|-X)GET$/i.test(x));
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i] ?? "";
+    if (a === "-X" || a === "--method") {
+      if ((rest[i + 1] ?? "").toUpperCase() !== "GET") return false;
+      i++;
+    } else if (/^--method=/.test(a)) {
+      if (a.slice("--method=".length).toUpperCase() !== "GET") return false;
+    } else if (/^-X./.test(a)) {
+      if (a.slice(2).toUpperCase() !== "GET") return false;
+    } else if (a === "--input" || /^--input=/.test(a) || ghFieldAt(rest, i) !== null) {
+      // gh switches to POST when fields are given unless the method is pinned to GET.
+      if (!pinnedGet) return false;
+      if (ghFieldAt(rest, i)?.span === 2 || a === "--input") i++;
+    }
+  }
+  return true;
+}
+
+/** Sleep `ms`, rejecting early with the signal's reason when any of `signals` aborts. */
+function abortableSleep(sleep: (ms: number) => Promise<void>, ms: number, signals: (AbortSignal | null | undefined)[]): Promise<void> {
+  const live = signals.filter((x): x is AbortSignal => x !== null && x !== undefined);
+  if (live.length === 0) return sleep(ms);
+  const sig = live.length === 1 ? live[0] : AbortSignal.any(live);
+  if (sig === undefined) return sleep(ms);
+  if (sig.aborted) return Promise.reject(sig.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(sig.reason);
+    sig.addEventListener("abort", onAbort, { once: true });
+    sleep(ms).then(
+      () => {
+        sig.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (e: unknown) => {
+        sig.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** Run one idempotent read with the scoped transient retry (no-op outside a scope or for a write).
+ * `retryable` additionally retries a NON-throwing outcome (e.g. a 5xx `Response`) except on the last attempt.
+ * `budgetMs` (a caller's explicit timeout) bounds the WHOLE invocation — every attempt plus backoff —
+ * and `fn` receives the remaining budget for its attempt. Cancellation (the caller's `signal` or the
+ * ambient {@link withGithubCancel} scope) stops further attempts and interrupts the backoff. */
+export async function scopedReadRetry<T>(
+  idempotent: boolean,
+  fn: (remainingMs?: number) => Promise<T>,
+  retryable: (v: T) => Error | null = () => null,
+  signal?: AbortSignal | null,
+  budgetMs?: number,
+): Promise<T> {
+  const opts = readRetryScope.getStore();
+  if (!opts || !idempotent) return await fn(budgetMs);
+  const deadline = budgetMs !== undefined && budgetMs > 0 ? Date.now() + budgetMs : null;
+  const lockNow = opts.now ?? Date.now;
+  // Each attempt is bounded by the tighter of the caller's budget and the job-lock deadline, so a
+  // read started before the lock expires cannot run past it.
+  const remaining = () => {
+    const budgets: number[] = [];
+    if (deadline !== null) budgets.push(deadline - Date.now());
+    if (opts.deadline !== undefined) {
+      budgets.push(opts.deadline - lockNow());
+      // Without a caller budget the lock must never WIDEN the transport's default per-call deadline.
+      if (deadline === null) budgets.push(GITHUB_CALL_DEADLINE_MS);
+    }
+    return budgets.length === 0 ? undefined : Math.max(1, Math.min(...budgets));
+  };
+  const cancelled = () => signal?.aborted === true || githubCancelSignal()?.aborted === true;
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const base = opts.baseDelayMs ?? 1000;
+  // The default backoff timer is cleared on cancellation, so an abort never leaves a pending timer.
+  const sleep = opts.sleep ?? ((ms: number) => sleepTimer(ms, undefined, { signal: githubCancelSignal(signal) }));
+  for (let attempt = 1; ; attempt++) {
+    const delayMs = base * 2 ** (attempt - 1);
+    // No further attempt when this is the last one, the caller cancelled, or the budget cannot fund
+    // the backoff plus another attempt.
+    const lockOk = () => opts.deadline === undefined || lockNow() + delayMs < opts.deadline;
+    const canRetry = () => attempt < attempts && !cancelled() && lockOk() && (deadline === null || Date.now() + delayMs < deadline);
+    let failure: GithubFailure;
+    let lastErr: unknown;
+    try {
+      const v = await fn(remaining());
+      if (!canRetry()) return v;
+      const err = retryable(v);
+      if (err === null) return v;
+      lastErr = err;
+      failure = classifyGithubError(err);
+      if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) return v;
+    } catch (err) {
+      // A caller-owned deadline/abort that fired is the caller's decision, not a blip to retry.
+      if (!canRetry()) throw err;
+      lastErr = err;
+      failure = classifyGithubError(err);
+      if (!failure.transient || !IN_JOB_RETRYABLE.has(failure.cause)) throw err;
+    }
+    opts.onRetry?.(failure, attempt, delayMs);
+    await abortableSleep(sleep, delayMs, [signal, githubCancelSignal()]);
+    if (cancelled()) throw signal?.aborted ? signal.reason : githubCancelSignal()?.reason;
+    if (opts.deadline !== undefined && lockNow() >= opts.deadline) throw lastErr;
+  }
 }

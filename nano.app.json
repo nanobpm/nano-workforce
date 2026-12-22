@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
@@ -126,9 +140,32 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "release_gates",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "collecting",
+        "awaiting_approval"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [
+    {
+      "taskType": "release.deferred-collect",
+      "handler": "workers/release-deferred-collect/worker.ts"
+    },
+    {
+      "taskType": "release.deferred-record",
+      "handler": "workers/release-deferred-record/worker.ts"
+    },
     {
       "taskType": "pr.ensure-base-branch",
       "handler": "workers/ensure-base-branch/worker.ts"
@@ -138,12 +175,24 @@
       "handler": "workers/persist-round/worker.ts"
     },
     {
+      "taskType": "pr.adversarial-triage",
+      "handler": "workers/adversarial-triage/worker.ts"
+    },
+    {
       "taskType": "pr.capture-head",
       "handler": "workers/capture-head/worker.ts"
     },
     {
       "taskType": "pr.liveness-check",
       "handler": "workers/liveness-check/worker.ts"
+    },
+    {
+      "taskType": "pr.workspace-fault",
+      "handler": "workers/workspace-fault/worker.ts"
+    },
+    {
+      "taskType": "pr.rebase-failure",
+      "handler": "workers/rebase-failure/worker.ts"
     },
     {
       "taskType": "pr.persist-escalation",
@@ -176,7 +225,16 @@
     },
     {
       "taskType": "pr.mark-merged",
-      "handler": "workers/mark-merged/worker.ts"
+      "handler": "workers/mark-merged/worker.ts",
+      "timeoutMs": 300000
+    },
+    {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
     },
     {
       "taskType": "pr.landed-probe",
@@ -205,6 +263,14 @@
     {
       "taskType": "pr.select-wave",
       "handler": "workers/select-wave/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim",
+      "handler": "workers/issue-claim/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim-release",
+      "handler": "workers/issue-claim-release/worker.ts"
     },
     {
       "taskType": "pr.slice-branch",
@@ -303,12 +369,24 @@
       "handler": "workers/delivery-connector/worker.ts"
     },
     {
+      "taskType": "pr.delivery-connector-handoff",
+      "handler": "workers/delivery-connector-handoff/worker.ts"
+    },
+    {
       "taskType": "pr.delivery-precheck",
       "handler": "workers/delivery-precheck/worker.ts"
     },
     {
       "taskType": "pr.record-feature-abandoned",
       "handler": "workers/record-feature-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-pr-abandoned",
+      "handler": "workers/record-pr-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-plan-abandoned",
+      "handler": "workers/record-plan-abandoned/worker.ts"
     },
     {
       "taskType": "lock.acquire",
@@ -349,6 +427,10 @@
     {
       "taskType": "pr.friction-file",
       "handler": "workers/friction-file/worker.ts"
+    },
+    {
+      "taskType": "pr.followups-apply",
+      "handler": "workers/followups-apply/worker.ts"
     },
     {
       "taskType": "pr.start-feature-mcp",
@@ -401,6 +483,10 @@
     {
       "taskType": "pr.apply-closer-look-assessment",
       "handler": "workers/apply-closer-look-assessment/worker.ts"
+    },
+    {
+      "taskType": "pr.deps-check",
+      "handler": "workers/deps-check/worker.ts"
     }
   ],
   "externalTaskTypes": [
@@ -430,6 +516,7 @@
     "pages": {
       "enabled": true,
       "pagesDir": "pages",
+      "pageWidth": "wide",
       "homePage": "overview",
       "sourceName": "app",
       "gridLayout": "cards"
@@ -441,6 +528,9 @@
     "path": "/",
     "label": "Nano Workforce",
     "icon": "assets/icon.svg"
+  },
+  "agentic": {
+    "mode": "secure"
   },
   "api": {
     "spec": "openapi.yaml",

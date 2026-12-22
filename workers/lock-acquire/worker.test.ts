@@ -9,7 +9,8 @@ import handler from "./worker.ts";
 function app() {
   const { data, raw } = freshData();
   raw.exec(`CREATE VIEW feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
-  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
+  raw.exec(`CREATE VIEW delivery_graph_runs__tracking AS SELECT *, status AS derived_status FROM delivery_graph_runs`);
   raw.exec(`CREATE VIEW plans__tracking AS SELECT *, status AS derived_status FROM plans`);
   const published: string[] = [];
   const engine = { publishMessage: async (m: { correlationKey?: string }) => void published.push(String(m.correlationKey)) };

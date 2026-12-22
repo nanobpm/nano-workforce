@@ -15,14 +15,30 @@
 
 import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla } from "../app/agentSla.ts";
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, parseAutoAcceptAfterRounds, readAutoAcceptPolicy, setAutoAcceptPolicy, withKeyLock } from "../app/autoAccept.ts";
-import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
+import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
+import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
+import { parsePr } from "../app/prParse.ts";
+import { submitPr } from "../app/prSubmit.ts";
+import { clampRounds } from "../app/rounds.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
-import { clampRounds, MAX_ROUNDS, parsePr, submitPr } from "../app/service.ts";
+import { MAX_ROUNDS } from "../app/serviceConfig.ts";
+import { timeStep, withSubmitTimer } from "../app/submitTimings.ts";
+import { assertAdoptableHead, defaultAdoptHeadReader } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startConvergenceLoop", async ({ body }, app) => {
+export default defineOperation("startConvergenceLoop", async (input, app) =>
+  // Per-step submit timings (issue #1858): total + each step, warning above ~2 s.
+  withSubmitTimer("start-convergence", () => startConvergence(input, app), {
+    info: (m) => app.log.info(m),
+    warn: (m) => app.log.warn(m),
+  }));
+
+type Handler = Parameters<typeof defineOperation<"startConvergenceLoop">>[1];
+
+async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -34,6 +50,19 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   if (!parsed) {
     app.log.warn("start-convergence rejected: unparseable PR reference", { raw });
     return { status: 400, body: { error: "could not parse PR (use owner/repo#123 or a PR URL)" } };
+  }
+  // Fork preflight (issues #969, #1441): a cross-repo (fork) PR is converged by cloning (and pushing
+  // to) the fork, which needs the author to allow maintainer edits. A fork without that permission, or
+  // whose repository is gone, is refused here with a clear 400 — the same rule Adopt applies
+  // (`assertAdoptableHead`). An unreadable head (transport down) fails open to the loop, whose
+  // `capture-head` task applies the same check.
+  try {
+    await timeStep("fork-preflight", () => assertAdoptableHead(parsed.repo, parsed.number, (repo, number) =>
+      defaultAdoptHeadReader(repo, number).catch(() => null), "converged"));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    app.log.warn("start-convergence rejected: cross-repo (fork) PR the loop cannot push to", { prKey: parsed.prKey, message });
+    return { status: 400, body: { error: message } };
   }
   const dependsOn = body.dependsOn ?? [];
   const maxRounds = clampRounds(body.maxRounds, MAX_ROUNDS);
@@ -49,7 +78,8 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   const autoMerge = hasAutoMerge ? body.autoMerge : body.convergeOnly === true ? false : undefined;
   // Opt-in escalation steward (issue #889): only when explicitly requested do this loop's
   // escalations become eligible for steward auto-resolution. Default off.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Optional operator steering (issue #956), mirrored from the feature door: a present-but-non-string
   // `customInstructions` is a 400 (the same way `autoMerge` is validated, #916) — silently dropping it
   // would leave the operator believing they steered the loop when nothing was appended. Blank is
@@ -64,6 +94,13 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   // Opt-in auto-accept of residual "Needs a closer look" findings after N rounds (issue #1133). A
   // present-but-invalid value is a 400; 0 = explicitly off (overrides a repo default).
   const autoAccept = parseAutoAcceptAfterRounds(Reflect.get(body, "autoAcceptAfterRounds"));
+  // Per-run merged-PR follow-up policy (issue #1259): task | dispatch | off; omitted = repo default.
+  const rawFollowUps = Reflect.get(body, "followUps");
+  const followUps = parseFollowUpPolicy(rawFollowUps);
+  if (rawFollowUps !== undefined && rawFollowUps !== null && followUps === undefined) {
+    app.log.warn("start-convergence rejected: invalid followUps");
+    return { status: 400, body: { error: "followUps must be one of task, dispatch, off" } };
+  }
   if ("error" in autoAccept) {
     app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
@@ -83,14 +120,23 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
+  // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new loop,
+  // kept for an adopted live loop.
   let autoAcceptBefore: number | null = null;
   const result = await withKeyLock(autoAcceptPolicyLockKey(parsed.prKey), async () => {
-    if (autoAccept.value !== undefined) autoAcceptBefore = readAutoAcceptPolicy(app.data, [parsed.prKey]);
-    if (autoAccept.value !== undefined) setAutoAcceptPolicy(app.data, parsed.prKey, autoAccept.value);
-    const r = await submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true);
-    // A NEW loop enrolled without the field starts with no per-run override (the repo default applies) —
-    // it must not inherit a terminal previous loop's threshold. An adopted live loop keeps its own.
-    if (autoAccept.value === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearAutoAcceptPolicy(app.data, parsed.prKey);
+    const admitted = await admitWithAutoAcceptPolicyHeld(
+      app.data,
+      parsed.prKey,
+      autoAccept.value,
+      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true),
+      (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
+    );
+    autoAcceptBefore = admitted.before;
+    const r = admitted.result;
+    // Follow-up override: written only after SUCCESSFUL admission (a throwing submitPr must not leave
+    // a failed request's policy active), inside serialized admission (issue #1259 review).
+    if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
+    if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
     return r;
   });
   app.log.info("convergence loop started", {
@@ -121,7 +167,15 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
       adoptWarnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
     }
     if ("autoResolveEscalations" in body && typeof body.autoResolveEscalations === "boolean") req.autoResolveEscalations = body.autoResolveEscalations;
-    if (typeof body.maxRounds === "number") req.maxRounds = maxRounds;
+    // A project-default opt-in (issue #1357) can switch the steward on without the request naming it.
+    if (!("autoResolveEscalations" in body) && "autoResolveEscalationsAdopted" in result && result.autoResolveEscalationsAdopted === true) {
+      adoptWarnings.push("autoResolveEscalations was enabled on the live run by the project default (NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT)");
+    }
+    if (typeof body.maxRounds === "number") {
+      req.maxRounds = maxRounds;
+      if (body.maxRounds !== maxRounds) req.maxRoundsRequested = body.maxRounds;
+    }
+    adoptWarnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
     if (customInstructions != null) req.customInstructions = customInstructions;
     if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
     if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
@@ -141,12 +195,10 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
     };
   }
   const warnings: string[] = [];
-  if (typeof body.maxRounds === "number" && body.maxRounds !== maxRounds) {
-    warnings.push(`maxRounds ${body.maxRounds} was clamped to ${maxRounds}`);
-  }
+  warnings.push(...maxRoundsClampWarnings(body.maxRounds, maxRounds));
   if (hasAutoMerge && typeof body.convergeOnly === "boolean") {
     warnings.push("convergeOnly was ignored because autoMerge was also supplied (autoMerge wins)");
   }
   warnings.push(...customInstructionsWarnings(body.customInstructions));
   return { status: 201, body: { ...withProcessInstanceKey(result), outcome: "started", warnings } };
-});
+}

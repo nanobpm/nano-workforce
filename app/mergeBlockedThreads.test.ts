@@ -19,8 +19,9 @@ import { join } from "node:path";
 import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
+import { applyWaitTransition } from "../test/waitTransition.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges } from "./service.ts";
+import { pollMerges } from "./mergeStage.ts";
 
 /** A single-page GraphQL review-threads payload with `n` unresolved threads, for the gh stub. */
 function graphqlThreads(n: number): string {
@@ -76,10 +77,14 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
+        // The repo-lock reads (issue #1316) find no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
         if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
         return rows;
       },
       exec: async (sql: string, params: any[] = []) => {
+        // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const cas = memStatusCas(stores, sql, params);
         if (cas) return cas;
         const m = sql.match(/^\s*DELETE\s+FROM\s+"?(\w+)"?\s+WHERE\s+"?(\w+)"?\s*=\s*\?\s*$/i);
@@ -92,6 +97,9 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       tx: async (fn: (q: { exec: (sql: string, params?: any[]) => Promise<{ changed: number }> }) => Promise<unknown>) =>
         fn({
           exec: async (sql: string, params: any[] = []) => {
+            const staged = applyWaitTransition(sql, params, (k) => (stores.pull_requests ?? []).find((r: any) => r.pr_key === k));
+            if (staged) return staged;
+            if (/^DELETE FROM "readiness_waits" WHERE "pr_key" = \?$/.test(sql)) return { changed: 0 };
             if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) {
               const rows = (stores.pr_dependencies ??= [] as any[]);
               let changed = 0;
@@ -107,7 +115,13 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
               (stores.pr_dependencies ??= [] as any[]).push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
               return { changed: 1 };
             }
+            // The repo-lock rebind (issue #1319) — validated in app/repoLockReconciler.test.ts.
+            if (/"repo_locks"/.test(sql)) return { changed: 0 };
             throw new Error(`memData.open().tx: unsupported statement: ${sql}`);
+          },
+          query: async (sql: string) => {
+            if (/"repo_locks"/.test(sql)) return [];
+            throw new Error(`memData.open().tx: unsupported query: ${sql}`);
           },
         }),
     }),
@@ -640,4 +654,61 @@ fi
     "waiting_merge",
     "the cancelled row is left in place (not flipped to the transient merging) — the abandon terminal edge is derived, not poller-written",
   );
+});
+
+/** Issue #1606: run `pollMerges` (gh transport) over a fork PR whose rollup still reads the STALE
+ * pre-approval `ACTION_REQUIRED` check — the state a pass sees when the post-approval snapshot
+ * refresh failed — with or without this pass's fork-CI approval set. */
+async function pollStaleActionRequired(forkCiApproved?: ReadonlySet<string>) {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [waitingMergeRow("o/r#100", 100)];
+  const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"pr view"* ]]; then
+  echo '{"state":"OPEN","mergedAt":null,"mergeStateStatus":"BLOCKED","statusCheckRollup":[{"name":"build","status":"COMPLETED","conclusion":"ACTION_REQUIRED"}],"isDraft":false,"headRefOid":"deadbeef","baseRefName":"main"}'
+elif [[ "$*" == *"graphql"* ]]; then
+  echo '${graphqlThreads(0)}'
+elif [[ "$*" == *"compare"* ]]; then
+  echo '{"behind_by":0,"status":"ahead"}'
+else
+  echo '{}'
+fi
+`;
+  await writeFile(join(bin, "gh"), script, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env.PATH = `${bin}:${prevPath ?? ""}`;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "gh";
+  globalThis.fetch = (() => Promise.resolve(new Response("no fetch in gh mode", { status: 500 }))) as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok", undefined, forkCiApproved ? { forkCiApproved } : {});
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    await rm(bin, { recursive: true, force: true });
+  }
+  return { stores, messages };
+}
+
+test("#1606 poller: a fork PR approved this pass is NOT routed to fix-ci on a stale ACTION_REQUIRED rollup", async () => {
+  const { stores, messages } = await pollStaleActionRequired(new Set(["o/r#100"]));
+  assertEquals(
+    messages.filter((m) => m.name === "merge-ready").length,
+    0,
+    "no merge-ready (blocked → fix-ci) publish while the just-approved checks are pending",
+  );
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge", "the PR stays parked for the next pass's fresh read");
+});
+
+test("#1606 poller (control): without a fork-CI approval this pass the same stale rollup routes as blocked", async () => {
+  const { messages } = await pollStaleActionRequired();
+  const ready = messages.filter((m) => m.name === "merge-ready");
+  assert(ready.length > 0, "the control pass publishes merge-ready — proves the hold, not the stub, suppresses it");
+  assertEquals(ready[0].variables.mergeState, "blocked", "the stale ACTION_REQUIRED rollup is a blocked verdict");
 });

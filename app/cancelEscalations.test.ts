@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { closeCancelledRunEscalations } from "./service.ts";
+import { closeCancelledRunEscalations } from "./prTermination.ts";
 
 test("closeCancelledRunEscalations retires the cancelled run's open escalations and inbox rows (#988)", async () => {
   const { data, raw } = freshData();

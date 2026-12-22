@@ -15,16 +15,16 @@
 // Run with `npm run e2e`.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
-import { assertThatDb, assertThatInstance, assertThatResponse, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatDb, assertThatInstance, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -95,8 +95,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
     startBody: Record<string, unknown>,
     body: (ctx: { app: TestApp; featureKey: string; processKey: string }) => Promise<void>,
   ): Promise<void> {
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-f172-"));
-    const app = await bootTestApp(APP_ROOT, {
+    const dbDir = testTmpDir("nwf-f172-");
+    const app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` },
     });
     try {
@@ -363,8 +363,8 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
     // longer holds a stale `escalated` for the entire re-implementation (the #632 tear). Assert the
     // agent observes `running` at the moment it is re-dispatched. Boots inline (not `withApp`) so the
     // re-implementation stub can read the row through `app.db`.
-    const dbDir = mkdtempSync(join(tmpdir(), "nwf-f642-"));
-    const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
+    const dbDir = testTmpDir("nwf-f642-");
+    const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}` } });
     try {
       let calls = 0;
       let statusDuringReimpl: string | undefined;
@@ -792,7 +792,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
         assert.ok(!flows.includes("ic_gw_answer->record-implementing"), "the answer loop was NOT taken");
         // The abandoned cell completes and the parent routes to its terminal recorder exactly once.
         assert.ok(
-          flows.includes("implement->record-feature"),
+          flows.includes("implement->gw-parked") && flows.includes("gw-parked->record-feature"),
           `the completed cell routes the parent to record-feature (flows: ${flows.join(", ")})`,
         );
       },

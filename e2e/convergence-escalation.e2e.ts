@@ -22,16 +22,16 @@
 // Run with `npm run e2e` (a dedicated node:test invocation, kept out of the fast unit `npm test`).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertThatDb, assertThatInstance, assertThatResponse, assertThatUserTask, bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
-import { pollUserTasks } from "../app/service.ts";
+import { assertThatDb, assertThatInstance, assertThatResponse, assertThatUserTask, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u4-"));
+const DB_DIR = testTmpDir("nwf-u4-");
 
 const GITHUB_ENV_OVERRIDES: Record<string, string> = {
   NANO_PR_GITHUB_TRANSPORT: "token",
@@ -81,7 +81,7 @@ describe("nano-workforce PR review-loop escalation (U4 userTask)", () => {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV });
     // `senior:pr-review` is an externalTaskType (no app worker), so register a stateful stub:
     // round 1 escalates (needs_input + question); round 2 captures the resume `answer` and converges.
     await app.engine.registerWorker("senior:pr-review", (job) => {

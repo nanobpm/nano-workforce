@@ -7,6 +7,67 @@ export function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 }
 
+/** The fallback chart width (viewBox units) when the container can't be measured (e.g. under Node). */
+export const DEFAULT_CHART_WIDTH = 800;
+/** The narrowest chart we draw; below it the axis labels collide. */
+export const MIN_CHART_WIDTH = 320;
+
+/**
+ * The chart width for a container: its measured CSS width (so one viewBox unit is one CSS pixel and a
+ * wider page draws a wider chart at the same height — issue #1340), floored at MIN_CHART_WIDTH.
+ * Falls back to DEFAULT_CHART_WIDTH when the container has no measurable width. Pure.
+ * @param {{ clientWidth?: number } | null | undefined} host
+ */
+export function chartWidthFor(host) {
+  const w = Math.round(Number(host?.clientWidth ?? 0));
+  if (!Number.isFinite(w) || w <= 0) return DEFAULT_CHART_WIDTH;
+  return Math.max(MIN_CHART_WIDTH, w);
+}
+
+/**
+ * Call `onResize` whenever `host`'s chart width changes. Returns a cleanup. A no-op where
+ * ResizeObserver is unavailable (Node tests).
+ */
+export function observeChartWidth(host, onResize) {
+  const RO = globalThis.ResizeObserver;
+  if (typeof RO !== "function" || !host) return () => {};
+  let width = chartWidthFor(host);
+  const ro = new RO(() => {
+    const next = chartWidthFor(host);
+    if (next === width) return;
+    width = next;
+    onResize(next);
+  });
+  ro.observe(host);
+  return () => ro.disconnect();
+}
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * Lay hourly points on a CONTINUOUS time axis (issue #1377): every hour between the first and last
+ * point gets a slot, and an hour with no point is `null` — a sampling gap, drawn as a break in the
+ * line, never compressed out of the axis. Points are keyed by their hour timestamp `t` (ISO). Falls
+ * back to the points as given when a timestamp is unparsable or not hour-aligned. Pure.
+ * @template {{ t: string }} P
+ * @param {P[]} series hourly points, sorted by `t`
+ * @returns {{ times: string[], rows: Array<P | null> }}
+ */
+export function continuousHours(series) {
+  const ms = series.map((p) => Date.parse(p.t));
+  const aligned = ms.every((m, i) => Number.isFinite(m) && m % HOUR_MS === 0 && (i === 0 || m > ms[i - 1]));
+  if (!aligned || series.length < 2) return { times: series.map((p) => p.t), rows: [...series] };
+  const byMs = new Map(ms.map((m, i) => [m, series[i]]));
+  const times = [];
+  const rows = [];
+  for (let h = ms[0]; h <= ms[ms.length - 1]; h += HOUR_MS) {
+    const p = byMs.get(h) ?? null;
+    times.push(p ? p.t : new Date(h).toISOString());
+    rows.push(p);
+  }
+  return { times, rows };
+}
+
 /** A "nice" y-axis ceiling and tick step for a max value. */
 export function yScale(max, integer = false) {
   if (max <= 0) return { top: 1, step: 1 };
@@ -30,9 +91,15 @@ function fmtTick(v) {
  * @param {{ width?: number, height?: number, label?: string, className?: string, points?: boolean, yMax?: number, integer?: boolean }} [opts]
  */
 export function renderLineChartSvg(labels, lines, opts = {}) {
-  const W = opts.width ?? 800;
+  const W = opts.width ?? DEFAULT_CHART_WIDTH;
   const H = opts.height ?? 320;
-  const pad = { l: 48, r: 16, t: 16, b: 32 };
+  // Legend entries are LEGEND_STEP apart and wrap onto extra rows when they would overflow the
+  // supplied width, so a narrow container never clips an entry; the top pad grows per row.
+  const LEGEND_STEP = 140;
+  const LEGEND_ROW = 14;
+  const perRow = Math.max(1, Math.floor((W - 48 - 16) / LEGEND_STEP));
+  const legendRows = lines.length > 1 ? Math.ceil(lines.length / perRow) : 1;
+  const pad = { l: 48, r: 16, t: 16 + (legendRows - 1) * LEGEND_ROW, b: 32 };
   const iw = W - pad.l - pad.r;
   const ih = H - pad.t - pad.b;
   const all = lines.flatMap((l) => l.values.filter((v) => typeof v === "number" && Number.isFinite(v)));
@@ -80,7 +147,7 @@ export function renderLineChartSvg(labels, lines, opts = {}) {
     });
   }
   const legend = lines.length > 1
-    ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + i * 140}" y="${pad.t - 4}">${esc(l.name)}</text>`).join("")
+    ? lines.map((l, i) => `<text class="legend ${esc(l.cls ?? "")}" x="${pad.l + (i % perRow) * LEGEND_STEP}" y="${12 + Math.floor(i / perRow) * LEGEND_ROW}">${esc(l.name)}</text>`).join("")
     : "";
   return `<svg class="${esc(opts.className ?? "velocity-chart")}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label ?? "chart")}">${parts.join("")}${legend}</svg>`;
 }

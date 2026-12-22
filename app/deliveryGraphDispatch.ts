@@ -14,6 +14,8 @@
 import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
+import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
+import { activationGuidanceEnabled, activationGuidanceSource, type GuidanceExposure, recordGuidanceAssignment, recordGuidanceExposures } from "./computeActivationGuidance.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
 import {
@@ -30,11 +32,13 @@ import {
   isStaleLaunchClaim,
   reconcileOriginalInstanceBeforeRelaunch,
   releaseLostLaunchClaim,
+  reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
 
@@ -129,6 +133,8 @@ export async function dispatchDeliveryGraphRun(
   const typedGraph = graph as DeliveryGraph;
   // Semantic compile only (#852): this needs the digest / resolved model / side effects / human stops,
   // not the laid-out BPMN — `runDeliveryGraph` below runs the CPU-bound layout exactly once.
+  // Escalation-steward opt-in resolved against the project default (issue #1357).
+  const autoResolve = resolveAutoResolveEscalations(options.autoResolveEscalations, process.env, options.repository);
   const compiled = await compileDeliveryGraphSemantic(typedGraph);
   if (!compiled.ok) {
     return { ok: false, errors: compiled.errors };
@@ -214,6 +220,24 @@ export async function dispatchDeliveryGraphRun(
 
   // Idempotency short-circuit — a re-dispatch onto a still-running run does NOT double-launch.
   let existing = await runs.get(runKey);
+  // Never TRUST a terminal row either (issue #1494): a `done`/`abandoned` row whose instance still has
+  // ACTIVE elements (gates still polling) is reopened to `running` first, so the short-circuit below
+  // fires instead of launching a replacement next to the live original. A read failure fails CLOSED —
+  // refuse the relaunch rather than risk a duplicate.
+  if (existing && (existing.status === "done" || existing.status === "abandoned") && existing.process_key) {
+    try {
+      if (await reopenMisclassifiedTerminalRun(app.data, app.engine, existing)) {
+        app.log.info("dispatch-delivery-graph reopened a terminal row whose instance still has active elements", { runKey, processInstanceKey: existing.process_key });
+      }
+      existing = await runs.get(runKey);
+    } catch (err) {
+      app.log.warn("dispatch-delivery-graph could not check the terminal row against the engine", { runKey, error: String(err) });
+      return {
+        ok: false,
+        errors: [{ path: "runKey", message: "could not confirm the previous run's instance has no active elements; retry the dispatch" }],
+      };
+    }
+  }
   // Never TRUST a `running` row (issue #1111): if its launched instance has already ended in the engine
   // (the poller's COMPLETED→done pass lagging or wedged), close it through the poller's own projection —
   // `done`/`abandoned`, process key kept — so this dispatch relaunches instead of short-circuiting
@@ -283,7 +307,7 @@ export async function dispatchDeliveryGraphRun(
     createdAt: existing?.created_at,
     // Opt-in escalation steward (issue #889): persist the run's opt-in so the steward's eligibility
     // derivation reads it off the durable row.
-    autoResolveEscalations: options.autoResolveEscalations === true,
+    autoResolveEscalations: autoResolve.value,
   };
 
   // Claim the run durably BEFORE the side effect (the at-most-once dispatch fence). A losing racer
@@ -397,6 +421,12 @@ export async function dispatchDeliveryGraphRun(
       if (cancelled.length > 0) {
         app.log.warn("dispatch-delivery-graph cancelled a still-running original instance before relaunch", { runKey, cancelled });
       }
+      // The cancelled original never reaches its steps' lock release (PR #1363 review): free and confirm
+      // its repo locks before the relaunch, failing like a reconcile error (retried) when unconfirmed.
+      // Keyed by the run, not the rediscovered `cancelled` list, so a release left unconfirmed by an
+      // earlier attempt (whose instance is no longer ACTIVE) is still retried here.
+      const lock = await releaseGraphRunLocksConfirmed(app.data, app.engine, runKey);
+      if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${runKey}: ${lock.error ?? "unknown"}`);
     } catch (err) {
       // A reconciliation read/cancel failure — OR a fail-closed `ReconcileConflictError` (an ACTIVE
       // same-definition instance with no readable run-root `runKey`, e.g. a pre-upgrade legacy original)
@@ -433,6 +463,23 @@ export async function dispatchDeliveryGraphRun(
 
   // Launch — deploy + start the compiled definition.
   let launched: Awaited<ReturnType<typeof runDeliveryGraph>>;
+  // Opt-in activation guidance (issue #1562): null while `NANO_COMPUTE_GUIDANCE` is off (the default),
+  // which leaves every prompt unchanged and records nothing. Any failure fails open.
+  const guidanceExposures: GuidanceExposure[] = [];
+  let guidanceSource: ReturnType<typeof activationGuidanceSource> = null;
+  // Assignment evidence first, independent of launch success and exposure recording: the evaluation
+  // report counts a run without exposure rows as baseline only when this recorded guidance as disabled.
+  try {
+    recordGuidanceAssignment(app.data.source().db, runKey, activationGuidanceEnabled(process.env), Date.now());
+  } catch {
+    app.log.warn("compute guidance assignment record failed", { runKey });
+  }
+  try {
+    guidanceSource = activationGuidanceSource(app.data.source().db, runKey, Date.now());
+  } catch {
+    guidanceSource = null;
+  }
+  const source = guidanceSource;
   try {
     // Thread the operator-supplied run-level timeouts (#505) so a submission override reaches every
     // node's seeded `nodeInputs` (absent → the runner's PT1H/PT30M/P1D defaults).
@@ -454,7 +501,17 @@ export async function dispatchDeliveryGraphRun(
       repoless: options.repoless,
       // Opt-in escalation steward (issue #889): seeded as a run-root variable so every node's
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
-      autoResolveEscalations: options.autoResolveEscalations,
+      autoResolveEscalations: autoResolve.value,
+      autoResolveEscalationsSource: autoResolve.source,
+      ...(source
+        ? {
+            activationGuidance: (nodeId: string, repo: string | null, element: string) => {
+              const e = { ...source(nodeId, repo), element };
+              guidanceExposures.push(e);
+              return e;
+            },
+          }
+        : {}),
     });
   } catch (err) {
     await markClaimFailed();
@@ -468,6 +525,13 @@ export async function dispatchDeliveryGraphRun(
   }
 
   launchSucceeded = true;
+  if (guidanceExposures.length > 0) {
+    try {
+      recordGuidanceExposures(app.data.source().db, runKey, String(launched.handle.processInstanceKey), guidanceExposures, Date.now());
+    } catch {
+      app.log.warn("compute guidance exposure record failed", { runKey });
+    }
+  }
   // Stamp the started instance key onto the claimed row.
   {
     const running = buildDeliveryGraphRunRow({

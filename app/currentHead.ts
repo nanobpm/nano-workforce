@@ -21,7 +21,9 @@ import type { fetchBranchHead, fetchPrHead } from "./github.ts";
 // unchanged. Binding both reads to one credential closes the drift where a caller supplying a token
 // without that env var would get a `null` head (→ `isReviewStale` fails open, advancing a stale
 // review); see #799.
-export type HeadReader = (repo: string, prNumber: number, token?: string) => Promise<string | null>;
+// The optional `opts.signal` (issue #1246) aborts the underlying request / kills the gh child when a
+// bounded caller abandons the read.
+export type HeadReader = (repo: string, prNumber: number, token?: string, opts?: { signal?: AbortSignal; throwOnError?: boolean }) => Promise<string | null>;
 
 /** Build the real head reader from the GitHub fetchers (injected so tests can stub them). Prefers
  * the branch ref (atomic with the push) over the PR object's denormalized `head.sha` (#786); fails
@@ -32,9 +34,13 @@ export function makeDefaultReadHead(deps: {
   fetchPrHead: typeof fetchPrHead;
   fetchBranchHead: typeof fetchBranchHead;
 }): HeadReader {
-  return async (repo, prNumber, token) => {
+  return async (repo, prNumber, token, opts = {}) => {
+    const sig = opts.signal ? { signal: opts.signal } : {};
     const tok = token ?? process.env.GITHUB_TOKEN ?? "";
-    const pr = await deps.fetchPrHead(repo, prNumber, tok).catch(() => null);
+    // `throwOnError` (issue #1505): a caller that retries and LOGS the real cause opts out of the
+    // fail-open swallow so a transport/JSON error surfaces instead of an opaque `null`.
+    const swallow = <T>(p: Promise<T>): Promise<T | null> => (opts.throwOnError ? p : p.catch(() => null));
+    const pr = await swallow(deps.fetchPrHead(repo, prNumber, tok, sig));
     if (!pr) return null;
     // Prefer the branch ref (atomic with the push) over the PR object's denormalized head.sha (#786).
     // Once the head branch is known, trust ONLY its atomic ref: a failed/absent ref read fails OPEN
@@ -53,7 +59,7 @@ export function makeDefaultReadHead(deps: {
       // back to the base repo and risk that collision.
       const headRepo = pr.headRepo;
       if (!headRepo) return null;
-      return await deps.fetchBranchHead(headRepo, pr.headRef, tok).catch(() => null);
+      return await swallow(deps.fetchBranchHead(headRepo, pr.headRef, tok, sig));
     }
     return pr.headSha ?? null;
   };

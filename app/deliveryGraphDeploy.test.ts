@@ -20,7 +20,7 @@ import { test } from "node:test";
 import { createWasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
-import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
+import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { jobStream } from "./agentic/correlation.ts";
@@ -32,6 +32,7 @@ import {
 } from "./agentic/transcript-url.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
+import { deployWaitProbeCell } from "../test/waitProbeCell.ts";
 
 /** A graph exercising the full node-kind matrix: `agent` (a named `senior:*` job), `wait` (the
  *  `pr.readiness-probe` poll gate), `human` (a user task), and `connector` (the delivery-connector
@@ -64,7 +65,13 @@ const MAX_ROUNDS = 16;
  *  compiled agent cell's post-agent capture completes like the production host worker does. */
 async function engineWithFrictionCapture(): Promise<Awaited<ReturnType<typeof createWasmEngineClient>>> {
   const engine = await createWasmEngineClient();
+  // Issue #1812: every compiled wait node calls the shared `wait-probe` cell.
+  await deployWaitProbeCell(engine);
   await engine.registerWorker(CAPTURE_FRICTION_JOB_TYPE, async () => ({}));
+  // Issue #1348: a repo-scoped agent step acquires/releases its repo lock; grant it immediately so
+  // tests that run against a repository (not repoless) reach the step's work.
+  await engine.registerWorker(LOCK_ACQUIRE_JOB_TYPE, async () => ({ lockGranted: true }));
+  await engine.registerWorker(LOCK_RELEASE_JOB_TYPE, async () => ({}));
   return engine;
 }
 
@@ -253,7 +260,10 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     await engine.drain();
     await engine.advanceTime(60_000);
     await engine.drain();
-    const pending = await engine.searchJobs({ processInstanceKey: key, type: "pr.agent-sla-check", state: "CREATED" });
+    // Issue #1814: the check runs in the node's CHILD `agent-work-sla` instance.
+    const [cell] = await engine.searchProcessInstances({ parentProcessInstanceKey: key, processDefinitionId: "agent-work-sla", state: "ACTIVE" });
+    assert(cell, "precondition: the node called the shared agent-work-sla cell");
+    const pending = await engine.searchJobs({ processInstanceKey: cell.processInstanceKey, type: "pr.agent-sla-check", state: "CREATED" });
     assert(pending.length >= 1, "precondition: an SLA check job is pending");
     // Now the agent completes.
     await engine.registerWorker("senior:feature", async () => ({}));
@@ -261,6 +271,8 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "COMPLETED", "the pending SLA check must not hold the node open after the agent completes");
     assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "finished work is never escalated");
+    const [after] = await engine.searchProcessInstances({ processInstanceKeys: [cell.processInstanceKey] });
+    assert(after?.state !== "ACTIVE", "the agent's completion cancels the pending SLA cell");
   } finally {
     await engine.close();
   }
