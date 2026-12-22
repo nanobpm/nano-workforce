@@ -13,7 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
-import { claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
+import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
@@ -285,7 +285,18 @@ async function pollOncePass(
     // whether any dependency edge remains or the PR still waits on one.
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
   }
-  await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
+  await withGithubStage("feature-delivery", () =>
+    pollFeatureDelivery(data, engine, {
+      github,
+      // Issue #1748: confirm a late merge of a `converged` / raise-only run so its issue gets settled.
+      isMerged: async (prKey) => {
+        const pr = parsePr(prKey);
+        if (!pr) return null;
+        const state = await fetchPrState(pr.repo, pr.number, token);
+        return state ? state.merged === true : null;
+      },
+    }),
+  );
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
   // Issue #1511: a merged run whose issue is still open is closed (classifier) or escalated on the run.
@@ -293,14 +304,8 @@ async function pollOncePass(
     await pollDeliveredIssueSettle({
       listMerged: () => listUnsettledMergedRuns(data),
       claim: (run, token) => claimIssueSettle(data, run, token),
-      adopt: async (token) => {
-        // The instance an interrupted start created carries its claim token as `settleClaim`. A full page
-        // cannot prove absence: answer "unknown" so the claim is left alone rather than re-created.
-        const rows = await engine.searchVariables({ name: "settleClaim" });
-        const hit = rows.find((r) => r.name === "settleClaim" && r.value === JSON.stringify(token));
-        if (hit) return String(hit.processInstanceKey);
-        return rows.length >= 100 ? undefined : null;
-      },
+      // The instance an interrupted start created carries its claim token as `settleClaim` (value-filtered, #1534).
+      adopt: (token) => adoptSettleInstance(engine, token),
       start: async (v) => {
         const { processInstanceKey } = await engine.createInstance({
           processDefinitionId: ISSUE_DELIVERY_SETTLE_PROCESS_ID,

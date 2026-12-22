@@ -89,6 +89,8 @@
           <nano:extend name="roundEntryHead" type="string" optional="true" />
           <nano:extend name="reviewWaitCutoff" type="string" optional="true" />
           <nano:extend name="ciFixRound" type="integer" optional="true" />
+          <nano:extend name="waitingRerunHead" type="string" optional="true" />
+          <nano:extend name="waitingRerunCapable" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="PrCaptureHeadIn" name="Capture round-entry head — input">
           <nano:extend name="prKey" type="string" />
@@ -139,6 +141,9 @@
           <nano:extend name="failingChecksList" type="string" optional="true" />
           <nano:extend name="convergedHead" type="boolean" optional="true" />
           <nano:extend name="readinessWaitKey" type="string" optional="true" />
+          <nano:extend name="waitingRerun" type="boolean" optional="true" />
+          <nano:extend name="waitingRerunHead" type="string" optional="true" />
+          <nano:extend name="waitingRerunBrief" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrConvergeGateIn" name="Converge gate — input">
           <nano:extend name="prKey" type="string" />
@@ -423,7 +428,11 @@
           <zeebe:input source="=null" target="scopeRulingEvidence" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="agent" />
-          <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(designRulingsBrief) = false or designRulingsBrief = null) then &#34;&#34; else designRulingsBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
+          <zeebe:input source="=null" target="roundFeedbackBrief" />
+          <zeebe:input source="=null" target="roundFeedbackHead" />
+          <zeebe:input source="=null" target="roundWaitingBrief" />
+          <zeebe:input source="=null" target="convergeBlockReason" />
+          <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(waitingRerunBrief) = false or waitingRerunBrief = null) then &#34;&#34; else waitingRerunBrief) + (if (is defined(designRulingsBrief) = false or designRulingsBrief = null) then &#34;&#34; else designRulingsBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
           <zeebe:input source="=advPass" target="guardAdvPass" />
@@ -457,7 +466,20 @@
           <zeebe:output source="=null" target="answer" />
           <zeebe:output source="=false" target="scopePending" />
           <zeebe:output source="=null" target="adversarialFindings" />
+          <zeebe:output source="=if (is defined(operatorFeedbackBrief)) then operatorFeedbackBrief else null" target="roundFeedbackBrief" />
+          <zeebe:output source="=if (is defined(feedbackBriefHead)) then feedbackBriefHead else null" target="roundFeedbackHead" />
+          <zeebe:output source="=null" target="feedbackBriefHead" />
+          <zeebe:output source="=if (is defined(waitingRerunBrief)) then waitingRerunBrief else null" target="roundWaitingBrief" />
           <zeebe:output source="=null" target="operatorFeedbackBrief" />
+          <zeebe:output source="=null" target="waitingRerunBrief" />
+          <zeebe:output source="=null" target="closerLookDecision" />
+          <zeebe:output source="=null" target="closerLookCategory" />
+          <zeebe:output source="=null" target="closerLookReason" />
+          <zeebe:output source="=null" target="closerLookInstruction" />
+          <zeebe:output source="=null" target="assessorHead" />
+          <zeebe:output source="=null" target="assessorVerdict" />
+          <zeebe:output source="=null" target="assessorDecision" />
+          <zeebe:output source="=false" target="assessorNeeded" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />
@@ -736,6 +758,20 @@
           <zeebe:output source="=false" target="ciRed" />
           <zeebe:output source="=false" target="huskRetry" />
           <zeebe:output source="=null" target="noProgressQuestion" />
+          <zeebe:output source="=false" target="waitingRerun" />
+          <zeebe:output source="=if (is defined(operatorFeedbackBrief) and operatorFeedbackBrief != null and operatorFeedbackBrief != &#34;&#34;) then (if is defined(feedbackBriefHead) then feedbackBriefHead else null) else if ((is defined(huskRetry) and huskRetry = true) or (is defined(workspaceFaultCount) and workspaceFaultCount != null and workspaceFaultCount &#62; 0)) and is defined(roundFeedbackHead) then roundFeedbackHead else null" target="feedbackBriefHead" />
+          <zeebe:output source="=if (is defined(operatorFeedbackBrief) and operatorFeedbackBrief != null and operatorFeedbackBrief != &#34;&#34;) then (if (is defined(feedbackBriefHead) and feedbackBriefHead != null and feedbackBriefHead != &#34;&#34; and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != feedbackBriefHead) then null else operatorFeedbackBrief) else if ((is defined(huskRetry) and huskRetry = true) or (is defined(workspaceFaultCount) and workspaceFaultCount != null and workspaceFaultCount &#62; 0)) and is defined(roundFeedbackBrief) and roundFeedbackBrief != null then (if (is defined(roundFeedbackHead) and roundFeedbackHead != null and roundFeedbackHead != &#34;&#34; and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != roundFeedbackHead) then null else roundFeedbackBrief) else null" target="operatorFeedbackBrief" />
+          <zeebe:output source="=if (is defined(waitingRerunBrief) and waitingRerunBrief != null and waitingRerunBrief != &#34;&#34;) then waitingRerunBrief else if ((is defined(huskRetry) and huskRetry = true) or (is defined(workspaceFaultCount) and workspaceFaultCount != null and workspaceFaultCount &#62; 0)) and is defined(roundWaitingBrief) then roundWaitingBrief else null" target="waitingRerunBrief" />
+          <zeebe:output source="=null" target="roundFeedbackBrief" />
+          <zeebe:output source="=null" target="roundFeedbackHead" />
+          <zeebe:output source="=null" target="roundWaitingBrief" />
+          <zeebe:output source="=null" target="convergeBlockReason" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookDecision) then closerLookDecision else null)" target="closerLookDecision" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookCategory) then closerLookCategory else null)" target="closerLookCategory" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookReason) then closerLookReason else null)" target="closerLookReason" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookInstruction) then closerLookInstruction else null)" target="closerLookInstruction" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(assessorVerdict) then assessorVerdict else null)" target="assessorVerdict" />
+          <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(assessorHead) then assessorHead else null)" target="assessorHead" />
           <zeebe:output source="=roundEntryHead" target="roundEntryHead" />
           <zeebe:output source="=if is defined(roundAgentTask) then roundAgentTask else null" target="roundAgentTask" />
           <zeebe:output source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="designRulingsBrief" />
@@ -750,6 +786,7 @@
       <bpmn:incoming>f_capRouteLoop</bpmn:incoming>
       <bpmn:incoming>f_answerLoop</bpmn:incoming>
       <bpmn:incoming>f_huskRetry</bpmn:incoming>
+      <bpmn:incoming>f_waitingRerun</bpmn:incoming>
       <bpmn:incoming>f_ackRetry</bpmn:incoming>
       <bpmn:incoming>f_revise</bpmn:incoming>
       <bpmn:incoming>f_captureRetry</bpmn:incoming>
@@ -921,6 +958,10 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="adversarialMinor" />
+          <zeebe:input source="=null" target="roundFeedbackBrief" />
+          <zeebe:input source="=null" target="roundFeedbackHead" />
+          <zeebe:input source="=null" target="roundWaitingBrief" />
+          <zeebe:input source="=null" target="convergeBlockReason" />
           <zeebe:input source="=(if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
@@ -1050,6 +1091,9 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="PrProgressCheckIn" />
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrProgressCheckOut" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="waitingRerunCapable" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_roundWait</bpmn:incoming>
       <bpmn:outgoing>f_checkGate</bpmn:outgoing>
@@ -1065,6 +1109,7 @@
       <bpmn:outgoing>f_huskRetry</bpmn:outgoing>
       <bpmn:outgoing>f_ciRed</bpmn:outgoing>
       <bpmn:outgoing>f_convergedHead</bpmn:outgoing>
+      <bpmn:outgoing>f_waitingRerun</bpmn:outgoing>
       <bpmn:outgoing>f_huskEscalate</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:serviceTask id="converge-fix-ci" name="Fix CI (agent)">
@@ -1380,6 +1425,7 @@
           <zeebe:output source="=reviewWaitCutoff" target="reviewWaitCutoff" />
           <zeebe:output source="=if assessmentPending = true then readinessWaitKey else &#34;&#34;" target="readinessWaitKey" />
           <zeebe:output source="=operatorFeedbackBrief" target="operatorFeedbackBrief" />
+          <zeebe:output source="=null" target="feedbackBriefHead" />
           <zeebe:output source="=if assessmentPending = true then true else false" target="assessmentPending" />
           <zeebe:output source="=if assessorNeeded = true then true else false" target="assessorNeeded" />
           <zeebe:output source="=if assessorNeeded = true then assessorHead else null" target="assessorHead" />
@@ -1566,6 +1612,7 @@
           <zeebe:output source="=if convergeAckOnly = true then true else false" target="convergeAckOnly" />
           <zeebe:output source="=operatorFeedbackBrief" target="operatorFeedbackBrief" />
           <zeebe:output source="=assessorDecision" target="assessorDecision" />
+          <zeebe:output source="=if (operatorFeedbackBrief != null and operatorFeedbackBrief != &#34;&#34;) then assessorHead else null" target="feedbackBriefHead" />
           <zeebe:output source="=if (is defined(followUpUrl)) then followUpUrl else null" target="followUpUrl" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
@@ -1942,6 +1989,9 @@
     <bpmn:sequenceFlow id="f_ciFixed" sourceRef="converge-fix-ci" targetRef="gw-guard" />
     <bpmn:sequenceFlow id="f_prGone" name="PR merged / closed" sourceRef="gw-progress" targetRef="lock-release-gone">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prGone = "merged" or prGone = "closed"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_waitingRerun" name="waiting on a reviewed head — re-run with its open threads" sourceRef="gw-husk" targetRef="capture-head">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=waitingRerun = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_huskEscalate" name="escalate" sourceRef="gw-husk" targetRef="persist-escalation-noprogress" />
     <bpmn:sequenceFlow id="f_progressOk" name="progress / default" sourceRef="gw-progress" targetRef="gw-guard" />
@@ -3264,7 +3314,20 @@
         <di:waypoint x="1516" y="82" />
         <di:waypoint x="1516" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4449" y="425" width="82" height="28" />
+          <dc:Bounds x="4250" y="905" width="82" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_waitingRerun" bpmnElement="f_waitingRerun">
+        <di:waypoint x="3941" y="1135" />
+        <di:waypoint x="3941" y="1122" />
+        <di:waypoint x="4046" y="1122" />
+        <di:waypoint x="4046" y="900" />
+        <di:waypoint x="4536" y="900" />
+        <di:waypoint x="4536" y="82" />
+        <di:waypoint x="1516" y="82" />
+        <di:waypoint x="1516" y="320" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="4442" y="456" width="89" height="70" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reviewReconciledExtend" bpmnElement="f_reviewReconciledExtend">

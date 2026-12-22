@@ -279,15 +279,19 @@ export function deliveredIssueEscalationRef(userTaskKey: string, baseUrl: string
   return { userTaskKey, url: `${baseUrl.replace(/\/+$/, "")}/app/pages/tasks` };
 }
 
+/** Closing the target releases only a gate that waits for it to CLOSE: a `closed-by-pr-merged` gate also
+ *  needs a merged closing-PR reference, so the note never promises that closing alone releases it (#1748). */
+export const CLOSE_RELEASE_CAVEAT = "Closing the issue releases a gate waiting for it to close; a gate that requires a merged closing PR stays blocked until one is linked.";
+
 /** The sentence appended to a readiness-gate timeout escalation about its target issue, or null when the
  *  target has a live run with nothing to say (the generic timeout text then stands). */
 export function readinessTargetNote(t: GateTargetState): string | null {
   if (t.openEscalation) {
     const where = t.openEscalation.url ? ` (${t.openEscalation.url})` : "";
-    return `Target ${t.handle} is still open after its run delivered: answer that run's "issue still open after delivery" escalation, task ${t.openEscalation.userTaskKey}${where}, to release this gate.`;
+    return `Target ${t.handle} is still open after its run delivered: answer that run's "issue still open after delivery" escalation, task ${t.openEscalation.userTaskKey}${where}. ${CLOSE_RELEASE_CAVEAT}`;
   }
   if (t.liveRun) return null;
-  return `Target ${t.handle} has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts: close ${t.handle}, start a run for it, or abandon this gate.`;
+  return `Target ${t.handle} has no live run of its own, so unless a run on one of its sub-issues closes it this gate is unsatisfiable until someone acts: close ${t.handle}, start a run for it, or abandon this gate. ${CLOSE_RELEASE_CAVEAT}`;
 }
 
 /** Is the gate target `handle` still being settled automatically? A merged run's `issue-delivery-settle`
@@ -485,6 +489,22 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
   return h ? [{ handle: h, confirmedIssue: isIssueUrl(v) }] : [];
 }
 
+/** The settle instance an interrupted start created under claim `token` (it carries the token as its
+ *  `settleClaim` variable), for {@link DeliveredIssuePassDeps.adopt}. The search is narrowed by VALUE, so
+ *  it is one engine read whose answer does not depend on how many settle instances are live: an unfiltered
+ *  name-only search fills its 100-row page once 100 settles are live, cannot prove absence, and would leave
+ *  every stale claim unrecoverable (#1534). `null` = no such instance; `undefined` = cannot tell. */
+export async function adoptSettleInstance(
+  engine: { searchVariables: (f: { name: string; value: string }) => Promise<readonly { name: string; value: string; processInstanceKey: string }[]> },
+  token: string,
+): Promise<string | null | undefined> {
+  const value = JSON.stringify(token);
+  const rows = await engine.searchVariables({ name: "settleClaim", value });
+  const hit = rows.find((r) => r.name === "settleClaim" && r.value === value);
+  if (hit) return String(hit.processInstanceKey);
+  return rows.length >= 100 ? undefined : null;
+}
+
 // ── `feature_issue_settles` store (db/migrations/254) ────────────────────────────────────────────
 
 /** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap), plus
@@ -646,11 +666,17 @@ export async function settleRunStillOwns(data: DataLayer, featureKey: string, ru
 /** The `feature_escalations.job_key` a settle instance records its question under: prefixed with the settle
  *  instance key, so its human task reads ITS OWN question — never a successor run's newer escalation on the
  *  same feature. */
-export const settleEscalationJobKey = (settleInstanceKey: string, jobKey: string): string => `settle:${settleInstanceKey}:${jobKey}`;
+export const SETTLE_ESCALATION_JOB_KEY_PREFIX = "settle:";
+export const settleEscalationJobKey = (settleInstanceKey: string, jobKey: string): string => `${SETTLE_ESCALATION_JOB_KEY_PREFIX}${settleInstanceKey}:${jobKey}`;
+
+/** Is this `feature_escalations` row a settle instance's own question (issue #1748)? Such rows live in the
+ *  feature's escalation log but belong ONLY to their settle task: ordinary feature-task lookups must skip
+ *  them, or an older settlement's re-escalation would replace a successor run's implementation question. */
+export const isSettleEscalationJobKey = (jobKey: unknown): boolean => typeof jobKey === "string" && jobKey.startsWith(SETTLE_ESCALATION_JOB_KEY_PREFIX);
 
 /** The newest question a settle instance recorded (rows of the feature's escalation log), or null. */
 export function settleEscalationQuestion(rows: readonly { id?: number | null; job_key?: string | null; question?: string | null }[], settleInstanceKey: string): string | null {
-  const prefix = `settle:${settleInstanceKey}:`;
+  const prefix = `${SETTLE_ESCALATION_JOB_KEY_PREFIX}${settleInstanceKey}:`;
   const own = rows.filter((r) => typeof r.job_key === "string" && r.job_key.startsWith(prefix) && typeof r.question === "string" && r.question.trim() !== "");
   own.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
   return own.at(-1)?.question ?? null;
