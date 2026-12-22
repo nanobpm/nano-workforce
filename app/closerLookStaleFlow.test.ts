@@ -30,6 +30,8 @@ const ALL_JOB_TYPES = [
   "pr.answer-escalation",
   "pr.workspace-fault",
   "pr.review-timeout-reconcile",
+  "senior:adversarial-review",
+  "pr.adversarial-triage",
 ] as const;
 
 const HEAD = "abcdef0123456789abcdef0123456789abcdef01";
@@ -120,7 +122,7 @@ async function openWaitAnswer(engine: WasmEngineClient): Promise<boolean> {
 const SEND_BACK = {
   "pr.converge-gate": [GATE_ASSESS, GATE_CLEAR],
   "senior:closer-look-assess": { closerLookDecision: "send-back", closerLookCategory: "fixable", closerLookReason: "bounded wait missing", closerLookInstruction: "Bound the wait." },
-  "pr.apply-closer-look-assessment": { convergeBlocked: true, convergeBlockReason: "sent back", convergeAckOnly: true, operatorFeedbackBrief: "## narrow fix", assessorDecision: "send-back" },
+  "pr.apply-closer-look-assessment": { convergeBlocked: true, convergeBlockReason: "Convergence blocked: the closer-look assessor sent abc back for a narrow fix (fixable): Bound the wait.", convergeAckOnly: true, operatorFeedbackBrief: "## narrow fix", assessorDecision: "send-back" },
 };
 const CLOSER_LOOK_VARS = ["closerLookDecision", "closerLookCategory", "closerLookReason", "closerLookInstruction", "assessorHead", "assessorVerdict"] as const;
 
@@ -157,6 +159,7 @@ test("send-back → the fix round pushes → a new review with findings: the nex
     assert(seen[2]![name] == null, `the consumed retry snapshot ${name} must not reach a later round; saw ${JSON.stringify(seen[2]![name])}`);
   }
   assert(!String(seen[2]!.appendPrompt ?? "").includes("## narrow fix"), "the stale instruction must not ride the prompt");
+  assert(!String(seen[2]!.convergeBlockReason ?? "").includes("Bound the wait."), "the consumed block reason must not carry the narrow-fix instruction into a later round");
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
   assert(!(await openWaitAnswer(engine)));
 });
@@ -281,5 +284,37 @@ test("a send-back retry whose head read fails (empty captured head) keeps the in
   assert(briefs.length >= 3, `the husked round is retried; saw ${JSON.stringify(briefs)}`);
   assertEquals(briefs[1], "## narrow fix");
   assertEquals(briefs[2], "## narrow fix", "an empty (failed) head read must not discard the saved brief");
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+});
+
+test("send-back → fix push → adversarial findings back-edge: neither agent sees the stale narrow-fix instruction", async () => {
+  const rounds: Record<string, unknown>[] = [];
+  const adversary: Record<string, unknown>[] = [];
+  const heads = [HEAD, HEAD, "fedcba9876543210fedcba9876543210fedcba98"];
+  const engine = await boot(
+    {
+      ...SEND_BACK,
+      "pr.capture-head": () => ({ roundEntryHead: heads.length > 1 ? heads.shift()! : heads[0]! }),
+      "senior:pr-review": (job) => {
+        rounds.push({ ...job.variables });
+        return rounds.length === 1 ? { status: "converged", summary: "done" } : { status: "addressed", summary: "fixed" };
+      },
+      "senior:adversarial-review": (job) => {
+        adversary.push({ ...job.variables });
+        return adversary.length === 1 ? { adversarialFindings: "a finding" } : { adversarialFindings: "" };
+      },
+      "pr.adversarial-triage": (job) => ({ adversarialFindings: job.variables.adversarialFindings ?? "", adversarialMinorCount: 0 }),
+    },
+    { advMax: 1, advPass: 0 },
+  );
+  await settle();
+  assert(adversary.length >= 1, `the adversarial pass ran; saw ${adversary.length}`);
+  assert(rounds.length >= 3, `the findings back-edge re-dispatched the round; saw ${rounds.length}`);
+  for (const vars of [adversary[0]!, rounds[2]!]) {
+    for (const name of ["roundFeedbackBrief", "roundFeedbackHead", "roundWaitingBrief", "operatorFeedbackBrief"]) {
+      assert(vars[name] == null, `${name} must not reach an agent past the send-back round; saw ${JSON.stringify(vars[name])}`);
+    }
+    assert(!String(vars.convergeBlockReason ?? "").includes("Bound the wait."), "the narrow-fix instruction must not ride convergeBlockReason");
+  }
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
 });

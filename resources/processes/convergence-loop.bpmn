@@ -413,6 +413,10 @@
           <zeebe:input source="=null" target="scopeRulingEvidence" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="agent" />
+          <zeebe:input source="=null" target="roundFeedbackBrief" />
+          <zeebe:input source="=null" target="roundFeedbackHead" />
+          <zeebe:input source="=null" target="roundWaitingBrief" />
+          <zeebe:input source="=null" target="convergeBlockReason" />
           <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(waitingRerunBrief) = false or waitingRerunBrief = null) then &#34;&#34; else waitingRerunBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
@@ -742,6 +746,7 @@
           <zeebe:output source="=null" target="roundFeedbackBrief" />
           <zeebe:output source="=null" target="roundFeedbackHead" />
           <zeebe:output source="=null" target="roundWaitingBrief" />
+          <zeebe:output source="=null" target="convergeBlockReason" />
           <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookDecision) then closerLookDecision else null)" target="closerLookDecision" />
           <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookCategory) then closerLookCategory else null)" target="closerLookCategory" />
           <zeebe:output source="=if (is defined(assessorHead) and assessorHead != null and is defined(roundEntryHead) and roundEntryHead != null and roundEntryHead != &#34;&#34; and roundEntryHead != assessorHead) then null else (if is defined(closerLookReason) then closerLookReason else null)" target="closerLookReason" />
@@ -933,6 +938,10 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="adversarialMinor" />
+          <zeebe:input source="=null" target="roundFeedbackBrief" />
+          <zeebe:input source="=null" target="roundFeedbackHead" />
+          <zeebe:input source="=null" target="roundWaitingBrief" />
+          <zeebe:input source="=null" target="convergeBlockReason" />
           <zeebe:input source="=(if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
