@@ -1,3 +1,9 @@
+## [0.330.0](https://github.com/nanobpm/nano-workforce/compare/v0.329.1...v0.330.0) (2026-12-22)
+
+### Features
+
+* **merge:** replace the reopen-marker protocol with a close-intent state machine ([#1791](https://github.com/nanobpm/nano-workforce/issues/1791)) ([652491d](https://github.com/nanobpm/nano-workforce/commit/652491d5e335761f38c99d57c1cefd23fe6a4ec2)), closes [#1782](https://github.com/nanobpm/nano-workforce/issues/1782)
+
 ## [0.329.1](https://github.com/nanobpm/nano-workforce/compare/v0.329.0...v0.329.1) (2026-12-21)
 
 ### Bug Fixes
