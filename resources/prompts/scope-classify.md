@@ -191,7 +191,9 @@ the worker fence says held), and do not bother writing a result.
    means this PR's repository), as well as its material scope; a ruling for one
    repository never clears an issue in another. Evaluate every closing reference independently, then
    aggregate into **one** verdict: `scopeBlocked: true` when **any** closing issue has a
-   **confirmed** delivery gap not covered by an `operator` ruling; otherwise, when some issue's
+   **confirmed** delivery gap not covered by an `operator` ruling **that permits closing it** (a
+   ruling that the issue must stay open never clears a confirmed gap while its closing keyword
+   remains); only when no closing issue is blocked, if some issue's
    delivery is only **uncertain**, apply the uncertainty policy below (`scopeUncertain`) instead
    of blocking; `scopeBlocked: false` (with no uncertainty) only when **every** closing issue is
    either fully delivered or covered by an `operator` ruling that permits closing it.

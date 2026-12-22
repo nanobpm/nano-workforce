@@ -10,6 +10,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { prAdjudications, rebuildScopeRulings } from "../../app/adjudications.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parseScopeRulings } from "../../app/scopeRuling.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.scope-rulings"];
@@ -22,13 +23,18 @@ interface Out extends Record<string, unknown> {
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { prKey, scopeRulings, scopeAnswer, scopeAnsweredBy } = job.variables;
-  const rows = await prAdjudications(app.data).find({ pr_key: prKey });
-  const escs = await app.data.table<{ id: number; pr_key: string; question: string | null }>("escalations", "id").find({ pr_key: prKey });
+  // Both reads hold the process-wide serial queue, so neither sees another handler's UNCOMMITTED
+  // transaction (e.g. a `revertAgentCompletion` tombstone that may still roll back).
+  const { rows, escs } = await serialSection(async () => ({
+    rows: await prAdjudications(app.data).find({ pr_key: prKey }),
+    // Project only the question text in id order: never load every escalation's full transcript.
+    escs: await app.data.open().query<{ question: unknown }>(`SELECT "question" FROM "escalations" WHERE "pr_key" = ? ORDER BY "id" ASC`, [prKey]),
+  }));
   // Both only supply decided QUESTION text (the store keeps a fingerprint, not the text); every answer
   // comes from the live adjudication row. Escalations go last, oldest to newest, so the newest wording wins.
   const questions = [
     ...parseScopeRulings(scopeRulings).map((e) => e.question),
-    ...[...escs].sort((a, b) => a.id - b.id).map((e) => e.question ?? ""),
+    ...escs.map((e) => (typeof e.question === "string" ? e.question : "")),
   ];
   const view = rebuildScopeRulings(rows, questions, { scopeAnswer: scopeAnswer ?? null, scopeAnsweredBy: scopeAnsweredBy ?? null });
   return { ...view };

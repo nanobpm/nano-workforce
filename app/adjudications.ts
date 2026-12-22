@@ -445,9 +445,13 @@ export function rebuildScopeRulings(
     if (!isScope) continue;
     const row = live.get(adjudicationFingerprint(question));
     if (row === undefined || row.adjudicated_kind !== "human" || typeof row.answer !== "string") continue;
+    // Dedupe by the DURABLE fingerprint (case/whitespace-normalised), so two historical wordings of one
+    // decided question yield ONE entry — the newest wording, carrying its own ledger key.
+    const fp = adjudicationFingerprint(question);
     const key = scopeRulingKey(question);
     const marker = parseScopeRulingMarker(question);
-    entries.set(key, { key, issue: marker?.issue ?? null, material: marker?.material ?? null, answer: row.answer.trim(), answeredBy: "operator", question });
+    entries.delete(fp);
+    entries.set(fp, { key, issue: marker?.issue ?? null, material: marker?.material ?? null, answer: row.answer.trim(), answeredBy: "operator", question });
   }
   const ledger = [...entries.values()];
   let scopeAnswer = typeof prior.scopeAnswer === "string" && prior.scopeAnswer.trim() !== "" ? prior.scopeAnswer : null;

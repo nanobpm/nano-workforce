@@ -98,3 +98,12 @@ test("a question with a RETIRED/unsupported marker is rejected in the ledger and
   assertEquals(parseScopeRulings(kept.scopeRulings).map((e) => e.answer), ["close it"]);
   assertEquals(kept.scopeAnswer, ctx("close it", plain));
 });
+
+test("two historical wordings of one markerless question (case/whitespace only) yield ONE entry, the newest wording", () => {
+  const older = "Scope integrity: may this PR close o/r#12 while the CLI is deferred?";
+  const newer = "Scope integrity:  MAY this PR close o/r#12 while the CLI is deferred?";
+  const view = rebuildScopeRulings([row(older, "close it")], [older, newer], {});
+  const entries = parseScopeRulings(view.scopeRulings);
+  assertEquals(entries.length, 1);
+  assertEquals(entries[0]?.question, newer);
+});
