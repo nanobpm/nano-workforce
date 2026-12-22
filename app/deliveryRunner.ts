@@ -65,6 +65,9 @@ export interface DeliveryRunTimeouts {
   probePollEvery?: string;
   /** Optional explicit assignee for `human` nodes + escalation tasks (else candidate-group routed). */
   escalationAssignee?: string | null;
+  /** Optional candidate group for the run's escalation tasks (issue #1189), seeded as the run-root
+   *  `escalationCandidateGroup` the canonical candidateGroups FEEL reads (absent → `operators`). */
+  escalationCandidateGroup?: string | null;
   /** Opt-in escalation steward (issue #889): when true, this run's escalations (human nodes, service
    * node escalation twins, and any `converge*` connector's enrolled PR) become eligible for steward
    * auto-resolution. Seeded as a run-root variable and persisted on the `delivery_graph_runs` row. */
@@ -123,7 +126,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   activationGuidance?: (nodeId: string, repo: string | null, element: string) => { text: string };
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -587,6 +590,7 @@ async function deployAndStart(
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
     autoResolveEscalations: options.autoResolveEscalations === true,
     autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
+    ...(options.escalationCandidateGroup?.trim() ? { escalationCandidateGroup: options.escalationCandidateGroup.trim() } : {}),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and

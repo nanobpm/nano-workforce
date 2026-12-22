@@ -18,8 +18,8 @@ function fakeApp(vars: Record<string, unknown>, fail = false): AppApi {
 const delivery = (row: Record<string, unknown> = {}) => ({ table: "delivery_graph_runs", row });
 
 test("a delivery-graph root resolves every step's repository from its seeded nodeInputs", async () => {
-  const app = fakeApp({ nodeInputs: { a: { lock: { repo: "acme/api" } }, b: { lock: { repo: null }, claimRepo: "acme/web" }, c: { lock: { repo: "acme/api" } } } });
-  assert.deepEqual((await runRepos(app, "1", delivery()))?.sort(), ["acme/api", "acme/web"]);
+  const app = fakeApp({ nodeInputs: { a: { lock: { repo: "acme/api" } }, b: { lock: { repo: null }, claim: { repo: "acme/web", targets: [{ repo: "acme/web" }, { repo: "acme/docs" }] } }, c: { lock: { repo: "acme/api" } } } });
+  assert.deepEqual((await runRepos(app, "1", delivery()))?.sort(), ["acme/api", "acme/docs", "acme/web"]);
 });
 
 test("a repoless delivery-graph run is genuinely repository-free", async () => {

@@ -877,6 +877,22 @@ test("#1059 runDeliveryGraph echoes `effective` derived from the EXACT seeded va
   }
 });
 
+test("issue #1189 review: the staged escalation candidate group is seeded at the run root (absent → not seeded)", async () => {
+  for (const escalationCandidateGroup of [undefined, "acme:api"]) {
+    let captured: Record<string, unknown> | undefined;
+    const engine = {
+      deployResources: async () => [],
+      createInstance: async (args: { variables: Record<string, unknown> }) => {
+        captured = args.variables;
+        return { processInstanceKey: "557" };
+      },
+    };
+    const r = await runDeliveryGraph(engine, GRAPH, { repoless: true, escalationCandidateGroup });
+    assert(r.ok && captured, "launched");
+    assertEquals(captured.escalationCandidateGroup, escalationCandidateGroup);
+  }
+});
+
 test("two runs of the same graph get DISTINCT agent branches; a relaunch of one run re-derives the SAME branch (#1175)", async () => {
   const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
   const a = await prepareOk(GRAPH);

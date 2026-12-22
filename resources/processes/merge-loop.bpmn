@@ -30,6 +30,9 @@
           <nano:extend name="repo" type="string" />
           <nano:extend name="prNumber" type="integer" />
           <nano:extend name="prUrl" type="string" />
+          <nano:extend name="submittedBy" type="string" optional="true" />
+          <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="prKey" type="string" />
           <nano:extend name="round" type="integer" />
           <nano:extend name="ciFixRound" type="integer" optional="true" />

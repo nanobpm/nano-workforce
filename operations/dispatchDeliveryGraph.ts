@@ -20,7 +20,7 @@ import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { recordedOwnership, requireOperator, stagedSubjectKey, transferSubmitter } from "../app/identity.ts";
+import { recordedOwnership, recordSubmitter, requireOperator, stagedSubjectKey } from "../app/identity.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -357,9 +357,12 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     launchFence,
     ...timeouts,
     ...(stagedOwner.escalationAssignee !== null ? { escalationAssignee: stagedOwner.escalationAssignee } : {}),
+    escalationCandidateGroup: stagedOwner.escalationCandidateGroup,
   });
   if (dispatched.ok && !dispatched.alreadyRunning) {
-    await transferSubmitter(app.data, stagedRef, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey ?? null });
+    // Record the SAME ownership snapshot the instance was launched with — never reread the mutable
+    // `staged:<digest>` row, which a concurrent re-stage may have overwritten during the dispatch.
+    await recordSubmitter(app.data, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey ?? null }, stagedOwner);
   }
   if (!dispatched.ok && dispatched.fenced) {
     return {

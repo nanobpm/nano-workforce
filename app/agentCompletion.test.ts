@@ -358,6 +358,17 @@ test("issue #1189: only the assignee, a candidate, or an operator answers; answe
   assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
 });
 
+test("issue #1189 review: the human completer records the verified caller, never a mismatched operatorId", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine } = fakeEngine([{ userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice" } } as any]);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  // e.g. acceptAssessment passes the GitHub marker author (the posting account) as operatorId.
+  const ok = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-1", operatorId: "app-bot", caller: alice, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
+});
+
 test("issue #1189: a machine client answering via the human door is recorded as an agent and held to the agent policy", async () => {
   const stores = { task_completions: { rows: [] as any[], key: "id" } };
   const data = memData(stores);

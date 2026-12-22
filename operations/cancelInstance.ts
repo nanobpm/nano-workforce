@@ -110,8 +110,20 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
         const lock: unknown = Reflect.get(input, "lock");
         const lockRepo = lock && typeof lock === "object" ? repoOrNull(Reflect.get(lock, "repo")) : null;
         if (lockRepo) repos.add(lockRepo);
-        const claimRepo = repoOrNull(Reflect.get(input, "claimRepo"));
-        if (claimRepo) repos.add(claimRepo);
+        // The runner seeds the claim as `claim.repo` + `claim.targets[*].repo` (app/deliveryRunner.ts
+        // agentStepClaim) — read that nested shape, so every claimed repository is access-checked.
+        const claim: unknown = Reflect.get(input, "claim");
+        if (claim && typeof claim === "object") {
+          const claimRepo = repoOrNull(Reflect.get(claim, "repo"));
+          if (claimRepo) repos.add(claimRepo);
+          const targets: unknown = Reflect.get(claim, "targets");
+          if (Array.isArray(targets)) {
+            for (const t of targets) {
+              const tr = t && typeof t === "object" ? repoOrNull(Reflect.get(t, "repo")) : null;
+              if (tr) repos.add(tr);
+            }
+          }
+        }
       }
     }
     return [...repos];

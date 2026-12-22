@@ -8,7 +8,7 @@
 import { completeEscalationAsHuman, escalationTaskGate, taskCompletions } from "../app/agentCompletion.ts";
 import { type AcceptAssessmentIo, acceptAssessment } from "../app/assessmentAcceptance.ts";
 import { fetchLatestCopilotReview, fetchPrHead, fetchReviewThreads } from "../app/github.ts";
-import { attributionOf, isAuthenticated } from "../app/identity.ts";
+import { attributionOf, completionActorKind, isAuthenticated } from "../app/identity.ts";
 import { listIssueComments, postIssueComment } from "../app/issuePrLink.ts";
 import { userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
@@ -29,6 +29,12 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
     return { status: 401, body: { ok: false, error: "unauthorized" } };
   }
   if (!body || typeof body !== "object") return { status: 400, body: { ok: false, error: "request body is required" } };
+  // Assessment acceptance is human-only: reject a verified machine client BEFORE posting the GitHub
+  // acceptance marker, which (posted by a trusted account) would otherwise stand as a human decision.
+  if (completionActorKind(caller) === "agent") {
+    app.log.warn("accept-assessment: machine client refused");
+    return { status: 403, body: { ok: false, error: "forbidden: assessment acceptance requires a human caller" } };
+  }
   // Issue #1189: authorize the verified caller on the task BEFORE any side effect (the GitHub comment,
   // the completion). Anonymous (auth disabled) skips the lookup — behaviour unchanged.
   const userTaskKey = str(body.userTaskKey);

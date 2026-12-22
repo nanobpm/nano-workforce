@@ -14,7 +14,7 @@ import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, rebindSubmitter, recordedOwnership } from "./identity.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -485,7 +485,13 @@ export async function submitPr(
   return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
     recordStep("lock-wait", Date.now() - lockWaitStart);
     try {
-      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, ownership);
+      // Issue #1189: an internal handoff (merge → reconverge) continues the SAME submission — carry the
+      // recorded submitter's ownership onto the successor instead of starting it unowned.
+      const owner = ownership ?? (handoffFrom != null ? recordedOwnership(data, { kind: "pr", subjectKey: parsed.prKey }, parsed.repo) : null);
+      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner);
+      if (handoffFrom != null && "processKey" in result && typeof result.processKey === "string" && result.processKey !== "") {
+        await rebindSubmitter(data, { kind: "pr", subjectKey: parsed.prKey }, result.processKey);
+      }
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
       // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
       // risks hiding a LATER accidental loss of this PR — log it rather than fail a started loop.
@@ -1507,6 +1513,9 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       const rootRequestKey = createRow?.root_request_key ?? fallbackRootRequestKey;
       const runToken = createRow?.abandon_token ?? prepToken;
       if (!createRow?.abandon_token) await prs(data).update(pr.prKey, { abandon_token: runToken, updated_at: now() });
+      // Issue #1189: the merge stage continues the PR's submission — seed the recorded ownership so
+      // merge escalations stay assigned to the submitter and offered to the repo's team.
+      const owner = recordedOwnership(data, { kind: "pr", subjectKey: pr.prKey }, pr.repo);
       const abUrl = abandonUrl(runToken);
       return engine.createInstance({
         processDefinitionId: MERGE_PROCESS_ID,
@@ -1552,6 +1561,9 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       reviewHead: null,
       // Lineage (issue #245): thread the origin identity onto the merge instance (see startMerge).
       rootRequestKey,
+      submittedBy: owner.submittedBy,
+      escalationAssignee: owner.escalationAssignee,
+      escalationCandidateGroup: owner.escalationCandidateGroup,
       // Operator steering (issue #956 review): the run's durable custom instructions, so the merge
       // stage's agents and a `pr.reconverge` re-entry keep the steering the convergence loop ran with.
       customInstructions,
@@ -1724,6 +1736,8 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       throw err;
     }
   }
+  // Issue #1189: the attribution follows the PR's live owner across the handoff (the same submission).
+  if (processInstanceKey != null) await rebindSubmitter(data, { kind: "pr", subjectKey: pr.prKey }, String(processInstanceKey));
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
   }, "merge-handoff");
 }

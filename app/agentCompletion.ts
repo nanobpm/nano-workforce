@@ -30,7 +30,7 @@ import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDelivery
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
-import { completionActorKind, isAuthenticated, mayCompleteTask, principalOf, taskOwnership } from "./identity.ts";
+import { attributionOf, completionActorKind, isAuthenticated, mayCompleteTask, principalOf, taskOwnership } from "./identity.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
@@ -960,7 +960,9 @@ export async function completeEscalationAsHuman(
     data,
     engine,
     { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
-    { kind: actorKind, id: operatorId },
+    // The ledger records the VERIFIED caller when authenticated; `operatorId` is only the fallback for
+    // anonymous (auth disabled) or trusted internal calls.
+    { kind: actorKind, id: isAuthenticated(input.caller) ? attributionOf(input.caller) : operatorId },
   );
   return { ok: true, completionId, userTaskKey, elementId: resolved.elementId };
 }

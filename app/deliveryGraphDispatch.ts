@@ -491,6 +491,7 @@ export async function dispatchDeliveryGraphRun(
       escalationSlaTimeout: options.escalationSlaTimeout,
       probePollEvery: options.probePollEvery,
       escalationAssignee: options.escalationAssignee,
+      escalationCandidateGroup: options.escalationCandidateGroup,
       // Host-git provisioning (#684/#686/#729): forward the run-level repo/base so the runner seeds the
       // `io.nanobpm.agentTask.repository` isolation envelope onto every agent cell's job. The envelope is
       // REQUIRED unless the run is EXPLICITLY `repoless` — an unresolved repo/base on a non-`repoless`

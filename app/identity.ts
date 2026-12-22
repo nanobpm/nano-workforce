@@ -232,6 +232,12 @@ export interface RunRef {
   processKey?: string | null;
 }
 
+/** The stored subject key: GitHub references (`owner/repo#N`) are case-insensitive and normalised to
+ *  lowercase; a delivery run key is opaque and case-sensitive, so it is kept verbatim. */
+function subjectKeyOf(run: RunRef): string {
+  return run.kind === "delivery" ? run.subjectKey : run.subjectKey.toLowerCase();
+}
+
 function processKeyOf(v: string | null | undefined): string | null {
   return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
 }
@@ -250,7 +256,7 @@ export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: E
         .db.run(
           "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?, ?) " +
             "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
-          [run.kind, run.subjectKey.toLowerCase(), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
+          [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
         ),
     );
   } catch (err) {
@@ -263,16 +269,17 @@ export function stagedSubjectKey(digest: string): string {
   return `staged:${digest}`;
 }
 
-/** Move a staged attribution (e.g. a sequence staged under its digest) onto the run it launched. */
-export async function transferSubmitter(data: DataLayer, from: RunRef, to: RunRef): Promise<void> {
-  const row = submitterRow(data, from);
-  if (!row) return;
-  const who = row.submitted_by ?? null;
-  await recordSubmitter(data, to, {
-    submittedBy: who,
-    escalationAssignee: row.caller_kind === "user" ? who : null,
-    escalationCandidateGroup: DEFAULT_ESCALATION_GROUP,
-  });
+/** Re-point a recorded attribution at a successor stage instance (issue #1189): a PR's convergence →
+ *  merge → reconverge handoffs are ONE submission, so the attribution follows the live instance rather
+ *  than being orphaned on the retired one. Best-effort, like {@link recordSubmitter}. */
+export async function rebindSubmitter(data: DataLayer, run: RunRef, processKey: string): Promise<void> {
+  try {
+    await serialSync(() =>
+      data.source().db.run("UPDATE run_submitters SET process_key = ? WHERE kind = ? AND subject_key = ?", [processKey, run.kind, subjectKeyOf(run)]),
+    );
+  } catch (err) {
+    console.error(`[identity] rebind submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 function submitterRow(data: DataLayer, run: RunRef): { submitted_by: string | null; caller_kind: string | null } | undefined {
@@ -282,7 +289,7 @@ function submitterRow(data: DataLayer, run: RunRef): { submitted_by: string | nu
       .source()
       .db.all<{ submitted_by: string | null; caller_kind: string | null; process_key: string | null }>(
         "SELECT submitted_by, caller_kind, process_key FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
-        [run.kind, run.subjectKey.toLowerCase()],
+        [run.kind, subjectKeyOf(run)],
       )[0];
   } catch {
     return undefined; // no default source / table → unknown
