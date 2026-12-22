@@ -222,6 +222,17 @@ test("client fetchPrFiles: exactly 500 files with no next page is complete", asy
   assert.equal((await fetchPrFiles("o/r", 1, "", 5_000))?.length, 500);
 });
 
+test("client fetchPrFiles: rejects a non-array page instead of returning a partial list", async () => {
+  const fake = await fakeServer((req, res) => {
+    const page = Number(new URL(req.url ?? "", "http://x").searchParams.get("page") ?? "1");
+    if (page === 1) json(res, 200, filesPage(100, 1), { link: '<http://x/?page=2>; rel="next"' });
+    else json(res, 200, { message: "not a list" });
+  });
+  cleanups.push(() => fake.close());
+  useSharedClient(fake);
+  await assert.rejects(() => fetchPrFiles("o/r", 1, "", 5_000), /malformed/);
+});
+
 test("client reads retry a transient 503 inside a worker's read-retry scope", async () => {
   let n = 0;
   const fake = await fakeServer((_req, res) => (n++ === 0 ? json(res, 503, { message: "unavailable" }) : json(res, 200, { title: "t", body: "", head: { ref: "h", sha: "s", repo: { full_name: "o/r" } }, base: { ref: "main" } })));

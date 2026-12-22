@@ -2788,7 +2788,11 @@ export async function fetchPrFiles(
     const files: string[] = [];
     for (let page = 1; page <= 5; page++) {
       const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
-      const batch = r !== undefined && Array.isArray(r.json) ? r.json : [];
+      // Fail CLOSED on an unavailable or malformed page: treating it as empty would silently return a
+      // partial list (e.g. a 401-refresh that lost the token mid-pager) and miss an overlap.
+      if (r === undefined) throw new Error(`github pr files unavailable: ${repo}#${number} page ${page} could not be read`);
+      if (!Array.isArray(r.json)) throw new Error(`github pr files malformed: ${repo}#${number} page ${page} is not an array`);
+      const batch: unknown[] = r.json;
       for (const f of batch) if (typeof f === "object" && f !== null && "filename" in f && typeof f.filename === "string" && f.filename !== "") files.push(f.filename);
       // Fail CLOSED on truncation, exactly like the token pager: the cap still advertising `rel="next"`
       // means files beyond 500 were not read, and an incomplete list could miss an overlap.
