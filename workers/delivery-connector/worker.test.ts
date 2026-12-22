@@ -417,3 +417,29 @@ test("handler: a launch-in-flight run row (process_key not yet stamped) is retri
     );
   });
 });
+
+test("handler: re-entering the shared delivery-connector cell (a NEW child instance) derives the SAME caller-keyed dedupe key and dispatches once (issue #1815)", async () => {
+  await withGithubOff(async () => {
+    const { app, stores, created } = fakeApp();
+    // Two distinct child cell instances (a retry / re-entry) of ONE graph node, both called by graph PI-graph.
+    const parents: Record<string, string> = { "PI-child-1": "PI-graph", "PI-child-2": "PI-graph" };
+    const engine = Object.assign(app.engine, {
+      searchProcessInstances: (q: { processInstanceKeys: string[] }) =>
+        Promise.resolve(q.processInstanceKeys.map((k) => ({ processInstanceKey: k, parentProcessInstanceKey: parents[k] }))),
+    });
+    assert(engine === app.engine);
+    const jobFor = (child: string) =>
+      ({
+        variables: { target: "converge-merge", payload: { pr: "owner/repo#9" }, callerElement: "n2_task" },
+        processInstanceKey: child,
+        elementId: "connector_dispatch",
+      }) as never;
+    const first = await handler(jobFor("PI-child-1"), app);
+    const second = await handler(jobFor("PI-child-2"), app);
+    assertEquals(first.connectorDedupeKey, "PI-graph:n2_task", "first entry keys on the CALLER graph instance");
+    assertEquals(second.connectorDedupeKey, "PI-graph:n2_task", "re-entry derives the same key, not the child's");
+    assertEquals(second.connectorOutcome, "deduped", "the re-entered cell is deduped by the ledger fence");
+    assertEquals(stores.delivery_connector_dispatches.rows.length, 1, "exactly one ledger dispatch row");
+    assertEquals(created.length, 1, "the PR is enrolled exactly once");
+  });
+});
