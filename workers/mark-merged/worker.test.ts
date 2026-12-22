@@ -5,6 +5,10 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { CONFIRM_READ_TIMEOUT_MS, makeHandler, maxConfirmReads, worstCaseSleepMs } from "./worker.ts";
 
+// Issue #1872: every handler gets a stubbed closing-issue lookup, so the merge wake never reads GitHub
+// over the network (that real read made the adapter test exceed its wall-clock budget under load).
+const noNetwork = { closingIssues: async () => [] };
+
 function fakeApp() {
   const updates: unknown[] = [];
   const app = {
@@ -26,7 +30,7 @@ function fakeApp() {
 test("#1221/#1222 mark-merged throws (incident) and writes nothing unless GitHub explicitly confirms", async () => {
   for (const verdict of [false, null]) {
     const { app, updates } = fakeApp();
-    const h = makeHandler(async () => verdict, { sleep: async () => {} });
+    const h = makeHandler(async () => verdict, { sleep: async () => {} }, noNetwork);
     // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
     await assert.rejects(h({ variables: { prKey: "o/r#1137" } } as any, app as any), verdict === null ? /could not read o\/r#1137/ : /refusing to mark o\/r#1137 merged/);
     assert.deepEqual(updates, []);
@@ -36,7 +40,7 @@ test("#1221/#1222 mark-merged throws (incident) and writes nothing unless GitHub
 test("#1221 mark-merged records merged when GitHub confirms", async () => {
   for (const verdict of [true]) {
     const { app, updates } = fakeApp();
-    const h = makeHandler(async () => verdict);
+    const h = makeHandler(async () => verdict, {}, noNetwork);
     // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
     await h({ variables: { prKey: "o/r#1137" } } as any, app as any).catch(() => undefined);
     // The GitHub confirmation is persisted durably first (fences a stale OPEN repair, #1222)…
@@ -61,7 +65,7 @@ test("#1713 a null (unreadable) read is retried with backoff and records merged 
   const { app, updates } = fakeApp();
   const { confirm, calls } = seq([null, null, true]);
   const sleeps: number[] = [];
-  const h = makeHandler(confirm, { sleep: async (ms) => void sleeps.push(ms), nullBaseDelayMs: 100 });
+  const h = makeHandler(confirm, { sleep: async (ms) => void sleeps.push(ms), nullBaseDelayMs: 100 }, noNetwork);
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
   await h({ variables: { prKey: "o/r#1" } } as any, app as any).catch(() => undefined);
   assert.equal(calls.n, 3);
@@ -72,7 +76,7 @@ test("#1713 a null (unreadable) read is retried with backoff and records merged 
 test("#1713 a persistently null read fails the job as unreadable (retryable), not as 'not merged'", async () => {
   const { app, updates } = fakeApp();
   const { confirm, calls } = seq([null]);
-  const h = makeHandler(confirm, { sleep: async () => {} });
+  const h = makeHandler(confirm, { sleep: async () => {} }, noNetwork);
   await assert.rejects(
     // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
     h({ variables: { prKey: "o/r#1" } } as any, app as any),
@@ -86,7 +90,7 @@ test("#1713 a definite false is re-read once after a delay (read-after-merge lag
   const { app, updates } = fakeApp();
   const { confirm, calls } = seq([false, true]);
   const sleeps: number[] = [];
-  const h = makeHandler(confirm, { sleep: async (ms) => void sleeps.push(ms), notMergedRecheckDelayMs: 50 });
+  const h = makeHandler(confirm, { sleep: async (ms) => void sleeps.push(ms), notMergedRecheckDelayMs: 50 }, noNetwork);
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
   await h({ variables: { prKey: "o/r#1" } } as any, app as any).catch(() => undefined);
   assert.equal(calls.n, 2);
@@ -97,7 +101,7 @@ test("#1713 a definite false is re-read once after a delay (read-after-merge lag
 test("#1713 a false confirmed by the re-read raises the not-merged incident after exactly two reads", async () => {
   const { app, updates } = fakeApp();
   const { confirm, calls } = seq([false, false]);
-  const h = makeHandler(confirm, { sleep: async () => {} });
+  const h = makeHandler(confirm, { sleep: async () => {} }, noNetwork);
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
   await assert.rejects(h({ variables: { prKey: "o/r#1" } } as any, app as any), /refusing to mark o\/r#1 merged/);
   assert.equal(calls.n, 2);
@@ -163,7 +167,7 @@ test("#1713 adapter: persistent null fails with retries left, writes nothing, an
   const { app, updates } = fakeApp();
   // GitHub stays unreadable for the whole first delivery (3 reads), then confirms on redelivery.
   const { confirm } = seq([null, null, null, true]);
-  const h = makeHandler(confirm, { sleep: async () => {} });
+  const h = makeHandler(confirm, { sleep: async () => {} }, noNetwork);
   const updatesAfterFailure: unknown[][] = [];
   try {
     await engine.registerWorker("pr.mark-merged", async (job) => {
@@ -210,4 +214,17 @@ test("pr.mark-merged's default confirmer bounds each whole read (issue #1713 rev
   assert.match(src, /confirmMergedOnGitHub\(repo, number, token, \{ timeoutMs: CONFIRM_READ_TIMEOUT_MS \}\)/);
   assert.equal(typeof boundedConfirmMerged, "function");
   assert.equal(CONFIRM_READ_TIMEOUT_MS, 30_000);
+});
+
+test("#1872 the merge wake's closing-issue lookup is injectable, so tests never read GitHub", async () => {
+  const { app, updates } = fakeApp();
+  const looked: string[] = [];
+  const h = makeHandler(async () => true, {}, { closingIssues: async (repo, n) => {
+    looked.push(`${repo}#${n}`);
+    return [];
+  } });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
+  await h({ variables: { prKey: "o/r#7" } } as any, app as any);
+  assert.deepEqual(looked, ["o/r#7"]);
+  assert.equal((updates[1] as { status?: string } | undefined)?.status, "merged");
 });

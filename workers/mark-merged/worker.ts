@@ -13,7 +13,7 @@ import { confirmMergedOnGitHub } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
-import { wakeOnMerge } from "../../app/readinessWake.ts";
+import { type ClosingIssuesLookup, wakeOnMerge } from "../../app/readinessWake.ts";
 import { releasePrRunLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -98,7 +98,13 @@ export function maxConfirmReads(opts: ConfirmRetryOpts = {}): number {
 export const boundedConfirmMerged: ConfirmMerged = (repo, number, token) =>
   confirmMergedOnGitHub(repo, number, token, { timeoutMs: CONFIRM_READ_TIMEOUT_MS });
 
-export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry: ConfirmRetryOpts = {}): AppJobHandler<In> {
+/** Injectable side effects beyond the merge confirmation (issue #1872): tests pass a stub so the
+ * handler never reads GitHub's closing-issue references over the network. */
+export interface MarkMergedDeps {
+  closingIssues?: ClosingIssuesLookup;
+}
+
+export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry: ConfirmRetryOpts = {}, deps: MarkMergedDeps = {}): AppJobHandler<In> {
   return async (job, app) => {
     const prKey = job.variables.prKey;
     const pr = parsePr(prKey);
@@ -137,7 +143,7 @@ export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry
     // Issue #1808: wake every run waiting on this PR (or the issue it closed) now, instead of on its
     // next backed-off probe. Last, after the lock release: its closing-issue lookup is a GitHub read
     // that must never delay freeing the repo lock. Best-effort: the probe timer stays the backstop.
-    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m));
+    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m), deps.closingIssues);
 
     return {};
   };
