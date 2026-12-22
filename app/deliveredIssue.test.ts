@@ -700,4 +700,10 @@ test("#1748: a converged (auto-merge off) or raise-only run whose PR merges late
   await promoteLateMergedFeatureRuns(data, isMerged, now + 1, 1);
   assert.equal(asked.length, 2, "a throttled row does not consume the next pass's budget");
   assert.notEqual(asked[0], asked[1]);
+  // Fairness: once both are due again, the budget rotates — the least-recently-checked goes first, so
+  // newer PRs never starve an older one (the newest-first order alone would re-pick asked[0] forever).
+  const later = now + LATE_MERGE_RECHECK_MS + 10;
+  await promoteLateMergedFeatureRuns(data, isMerged, later, 1);
+  await promoteLateMergedFeatureRuns(data, isMerged, later + LATE_MERGE_RECHECK_MS + 10, 1);
+  assert.deepEqual(asked.slice(2), [asked[0], asked[1]], "the budget rotates over least-recently-checked PRs");
 });

@@ -447,9 +447,13 @@ export async function promoteLateMergedFeatureRuns(
   ));
   const promoted: string[] = [];
   let probed = 0;
-  for (const run of rows) {
-    const last = lateMergeCheckedAt.get(run.pr_key);
-    if (last !== undefined && nowMs - last < LATE_MERGE_RECHECK_MS) continue;
+  // Fair budget: drop throttled rows, then probe never-checked PRs first and the least-recently-checked
+  // next (stable on the newest-first query order), so a burst of newer PRs cannot starve an older one.
+  const due = rows
+    .map((run, idx) => ({ run, idx, last: lateMergeCheckedAt.get(run.pr_key) }))
+    .filter((c) => c.last === undefined || nowMs - c.last >= LATE_MERGE_RECHECK_MS)
+    .sort((a, b) => (a.last ?? -1) - (b.last ?? -1) || a.idx - b.idx);
+  for (const { run } of due) {
     if (probed >= maxPerPass) break;
     probed++;
     lateMergeCheckedAt.set(run.pr_key, nowMs);
