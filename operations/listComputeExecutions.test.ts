@@ -5,6 +5,7 @@ import type { AppApi } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { noopLog } from "../test/log.ts";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
+import { encodeCursor } from "../app/computeExecutions.ts";
 import executions from "./listComputeExecutions.ts";
 
 function app(): AppApi {
@@ -27,6 +28,11 @@ test("listComputeExecutions returns a page and rejects invalid range, sort, limi
   assertEquals(ok.status, 200);
   assertEquals([ok.body.sort, ok.body.page, ok.body.filters, ok.body.items], ["wall", { totalItems: 0, limit: 10, nextCursor: null }, { status: "COMMITTED" }, []]);
   for (const q of [{ since: "1y" }, { sort: "memory" }, { limit: "500" }, { cursor: "%%" }, { limit: "" }, { cursor: "" }, { status: "DONE" }, { repoSource: "x" }]) assertEquals((await call(q)).status, 400, JSON.stringify(q));
+  // A cursor is bound to the sort it was minted under: reusing a cpu cursor with sort=wall/rss is a 400.
+  const day = 86_400_000;
+  const cpu = encodeCursor({ v: 5, a: "A", h: "h", sort: "cpu", fromMs: 1_000_000, toMs: 1_000_000 + day });
+  assertEquals((await call({ since: "24h", sort: "cpu", cursor: cpu })).status, 200);
+  for (const sort of ["wall", "rss"]) assertEquals((await call({ since: "24h", sort, cursor: cpu })).body, { error: "cursor does not match sort" });
 });
 
 test("listComputeExecutions requires the shared secret when one is set", async () => {

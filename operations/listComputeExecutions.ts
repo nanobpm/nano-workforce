@@ -22,6 +22,7 @@ export default defineOperation("listComputeExecutions", ({ req, query }, app) =>
   // A cursor carries page 1's window; one minted for another range is a stale cursor, not a page.
   const span = windowOf(since, 0);
   if (cursor.value && cursor.value.toMs - cursor.value.fromMs !== span.toMs - span.fromMs) return { status: 400, body: { error: "cursor does not match since" } };
+  if (cursor.value && cursor.value.sort !== sort) return { status: 400, body: { error: "cursor does not match sort" } };
   const filters = parseExecutionFilters(query);
   if (!filters.ok) return { status: 400, body: { error: filters.error } };
   return { status: 200, body: listComputeExecutions(app.data.source().db, { since, nowMs: Date.now(), filters: filters.value, sort, limit, cursor: cursor.value }) };

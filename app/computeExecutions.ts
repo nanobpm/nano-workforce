@@ -79,6 +79,8 @@ interface CursorKey {
 /** A page cursor: the last row's sort key plus the time window page 1 was read over, so every later
  *  page reads the SAME window (a clock-relative window would drop rows aging out between pages). */
 export interface ExecutionsCursor extends CursorKey {
+  /** The sort the cursor's `v` was ranked by; a cursor is only valid for that sort. */
+  sort: ExecutionSort;
   fromMs: number;
   toMs: number;
 }
@@ -94,19 +96,22 @@ function compareKeys(x: CursorKey, y: CursorKey): number {
 }
 
 export function encodeCursor(k: ExecutionsCursor): string {
-  return Buffer.from(JSON.stringify([k.v, k.a, k.h, k.fromMs, k.toMs]), "utf8").toString("base64url");
+  return Buffer.from(JSON.stringify([k.v, k.a, k.h, k.sort, k.fromMs, k.toMs]), "utf8").toString("base64url");
 }
 
-const isInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n);
+/** ±8.64e15 ms is the JavaScript Date range; a timestamp outside it throws at toISOString(). */
+const MAX_DATE_MS = 8.64e15;
+const isDateMs = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && Math.abs(n) <= MAX_DATE_MS;
 
 /** Absent (null/undefined) is page 1; anything else — including a blank string — must decode. */
 export function decodeCursor(raw: string | null | undefined): ParseResult<ExecutionsCursor | null> {
   if (raw === null || raw === undefined) return { ok: true, value: null };
   try {
     const parsed: unknown = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
-    if (Array.isArray(parsed) && parsed.length === 5) {
-      const [v, a, h, fromMs, toMs] = parsed;
-      if ((v === null || (typeof v === "number" && Number.isFinite(v))) && typeof a === "string" && typeof h === "string" && isInt(fromMs) && isInt(toMs) && fromMs < toMs) return { ok: true, value: { v, a, h, fromMs, toMs } };
+    if (Array.isArray(parsed) && parsed.length === 6) {
+      const [v, a, h, sort, fromMs, toMs] = parsed;
+      const s = EXECUTION_SORTS.find((x) => x === sort);
+      if ((v === null || (typeof v === "number" && Number.isFinite(v))) && typeof a === "string" && typeof h === "string" && s !== undefined && isDateMs(fromMs) && isDateMs(toMs) && fromMs < toMs) return { ok: true, value: { v, a, h, sort: s, fromMs, toMs } };
     }
   } catch {
     // fall through
@@ -163,6 +168,8 @@ export function listComputeExecutions(
   const sort = opts.sort ?? "cpu";
   const limit = Math.min(Math.max(1, opts.limit ?? DEFAULT_EXECUTIONS_LIMIT), MAX_EXECUTIONS_LIMIT);
   const cursor = opts.cursor ?? null;
+  // A cursor's `v` is a value of ITS sort's metric; comparing it against another metric skips/repeats rows.
+  if (cursor && cursor.sort !== sort) throw new Error(`cursor was minted for sort=${cursor.sort}, not sort=${sort}`);
   // Later pages reuse page 1's window (carried in the cursor), never a window re-derived from the clock.
   const { fromMs, toMs } = cursor ? { fromMs: cursor.fromMs, toMs: cursor.toMs } : windowOf(opts.since, opts.nowMs);
   const from = new Date(fromMs).toISOString();
@@ -182,7 +189,7 @@ export function listComputeExecutions(
     filters,
     sort,
     items: page.map((e) => toExecution(e.r, opts.nowMs)),
-    page: { totalItems: keyed.length, limit, nextCursor: more && last ? encodeCursor({ ...last.k, fromMs, toMs }) : null },
+    page: { totalItems: keyed.length, limit, nextCursor: more && last ? encodeCursor({ ...last.k, sort, fromMs, toMs }) : null },
     collection: computeCollection(db, opts.nowMs),
   };
 }

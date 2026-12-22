@@ -1327,11 +1327,12 @@ export function mountCockpit(host, opts = {}) {
       // only after its detail actually renders (viewAgentHistory), so a read that failed or timed out
       // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
       // request stacking on the one already outstanding (#834).
-      const preferred = preferredAgentInstanceKey == null ? undefined : sessions.sessions.find((x) => x.agentInstanceKey === preferredAgentInstanceKey);
-      const newest = preferred ?? sessions.sessions[0];
-      if (!isHidden() && key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
-        autoHistoryKey = newest.agentInstanceKey;
-        void viewAgentHistory(newest.agentInstanceKey);
+      // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
+      // older but still-retained run may be absent from it and must not fall back to an unrelated run.
+      const target = preferredAgentInstanceKey ?? sessions.sessions[0]?.agentInstanceKey;
+      if (!isHidden() && key != null && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
+        autoHistoryKey = target;
+        void viewAgentHistory(target);
       }
     } finally {
       agentRefreshing = false;

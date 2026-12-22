@@ -76,7 +76,13 @@ test("parsers validate sort, limit, cursor and closed-domain filters", () => {
   // A cursor without its window bounds (or with an inverted window) is rejected.
   assertEquals(decodeCursor(Buffer.from('[5,"A","h"]').toString("base64url")).ok, false);
   assertEquals(decodeCursor(Buffer.from('[5,"A","h",10,5]').toString("base64url")).ok, false);
-  const k = { v: 5, a: "A", h: "h", fromMs: 1, toMs: 2 };
+  // A cursor must name a known sort, and its window must lie inside the JavaScript Date range.
+  assertEquals(decodeCursor(Buffer.from('[5,"A","h",1,2]').toString("base64url")).ok, false);
+  assertEquals(decodeCursor(Buffer.from('[5,"A","h","memory",1,2]').toString("base64url")).ok, false);
+  const max = Number.MAX_SAFE_INTEGER;
+  assertEquals(decodeCursor(encodeCursor({ v: 5, a: "A", h: "h", sort: "cpu", fromMs: max - 86_400_000, toMs: max })).ok, false);
+  assertEquals(decodeCursor(encodeCursor({ v: 5, a: "A", h: "h", sort: "cpu", fromMs: -max, toMs: -max + 1 })).ok, false);
+  const k = { v: 5, a: "A", h: "h", sort: "cpu" as const, fromMs: 1, toMs: 2 };
   assertEquals(decodeCursor(encodeCursor(k)), { ok: true, value: k });
   assertEquals(parseExecutionFilters({ status: "COMMITTED", repo: "o/r", since: "7d" }), { ok: true, value: { status: "COMMITTED", repo: "o/r" } });
   assertEquals(parseExecutionFilters({ status: "unknown" }).ok, true);
