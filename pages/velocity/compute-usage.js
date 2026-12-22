@@ -384,6 +384,13 @@ export function mountComputeUsage(host, opts = {}) {
   let drill = null;
   let executions;
   let execSeq = 0;
+  // The pending executions read's controller: a newer drill/sort/page, drill-close, a filter change
+  // that clears the drill, or dispose aborts it so a superseded read never keeps running.
+  let execInflight = null;
+  const abortExecutions = () => {
+    execInflight?.abort();
+    execInflight = null;
+  };
   // The in-flight refresh's controller: a newer refresh (filter change / poll) or dispose aborts it,
   // so a superseded request never keeps running and never lands after teardown.
   let inflight = null;
@@ -459,10 +466,14 @@ export function mountComputeUsage(host, opts = {}) {
   async function loadExecutions(cursor) {
     if (disposed || !drill) return;
     const mine = ++execSeq;
+    abortExecutions();
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    execInflight = ctl;
     executions = undefined;
     draw();
-    const body = await getJson(executionsUrl(base, sel, drill, cursor)).catch((e) => ({ error: String(e?.message ?? e) }));
-    if (disposed || mine !== execSeq) return;
+    const body = await getJson(executionsUrl(base, sel, drill, cursor), ctl?.signal).catch((e) => ({ error: String(e?.message ?? e) }));
+    if (disposed || mine !== execSeq || ctl?.signal.aborted) return;
+    if (execInflight === ctl) execInflight = null;
     executions = body;
     draw();
   }
@@ -474,7 +485,11 @@ export function mountComputeUsage(host, opts = {}) {
     const key = ev?.target?.dataset?.filter;
     if (!key) return;
     sel[key === "range" ? "since" : key] = ev.target.value;
-    if (key !== "repo") drill = null;
+    if (key !== "repo" && drill) {
+      drill = null;
+      execSeq++;
+      abortExecutions();
+    }
     draw();
     if (key === "range" && drill) loadExecutions();
     refresh();
@@ -489,6 +504,7 @@ export function mountComputeUsage(host, opts = {}) {
     if (d.drillClose !== undefined) {
       drill = null;
       execSeq++;
+      abortExecutions();
       draw();
       return;
     }
@@ -530,6 +546,7 @@ export function mountComputeUsage(host, opts = {}) {
     clearTimeout(timer);
     inflight?.abort();
     inflight = null;
+    abortExecutions();
     host.removeEventListener?.("change", onChange);
     host.removeEventListener?.("click", onClick);
     host.removeEventListener?.("toggle", onToggle, true);

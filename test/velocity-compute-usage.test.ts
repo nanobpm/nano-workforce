@@ -598,3 +598,52 @@ test("focus survives a redraw that replaces an executions control (#1560)", () =
   // The fallback target is focusable.
   assert(renderExecutions(undefined, { by: "agent", key: "x" }, { since: "24h" }).includes('data-part="executions" tabindex="-1"'));
 });
+
+async function mountPendingExecutions() {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const execSignals: (AbortSignal | undefined)[] = [];
+  const fetchFn = (url: string, init: { signal?: AbortSignal }) => {
+    if (url.includes("/executions")) {
+      execSignals.push(init?.signal);
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : url.includes("/tests") ? { error: "n/a" } : summary()) });
+  };
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  await settle();
+  const click = (attrs: string) => {
+    const b = document.createElement("button");
+    b.setAttribute(attrs.split("=")[0], attrs.split("=")[1] ?? "");
+    host.appendChild(b);
+    b.dispatchEvent(new document.defaultView.Event("click", { bubbles: true }));
+  };
+  click("data-drill=npm");
+  await settle();
+  return { execSignals, click, settle, stop };
+}
+
+for (const second of ["data-drill=npm", "data-exec-sort=rss", "data-exec-next=c2", "data-drill-close="]) {
+  test(`issue #1560: ${second.split("=")[0]} aborts the pending executions read`, async () => {
+    const { execSignals, click, settle, stop } = await mountPendingExecutions();
+    try {
+      assert(execSignals[0] && !execSignals[0].aborted, "executions read pending with a signal");
+      click(second);
+      await settle();
+      assert(execSignals[0]?.aborted, "superseded executions read is aborted");
+    } finally {
+      stop();
+    }
+  });
+}
+
+test("issue #1560: dispose aborts a still-pending executions read", async () => {
+  const { execSignals, stop } = await mountPendingExecutions();
+  assert(execSignals[0] && !execSignals[0].aborted, "executions read pending");
+  stop();
+  assert(execSignals[0]?.aborted, "dispose aborts the still-pending executions read");
+});
