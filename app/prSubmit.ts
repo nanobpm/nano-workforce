@@ -1405,14 +1405,29 @@ export interface MergeStartPrep {
  *  find the successor installed while the row is still `converging` (which no pass would repair). */
 export type MergeHandoffFields = Partial<Pick<PullRequest, "status" | "current_round" | "outcome" | "converged_at">>;
 
+/** Raised (inside the ownership transaction) when the caller's `fence` reports that the facts the
+ *  handoff was decided on moved while the instance was being created (issue #1821 review): the
+ *  transaction commits nothing and the created successor is rolled back like any failed handoff. */
+export class MergeHandoffFencedError extends Error {
+  constructor(prKey: string) {
+    super(`merge handoff for ${prKey} fenced: its decision inputs changed during the handoff`);
+    this.name = "MergeHandoffFencedError";
+  }
+}
+
+/** A last re-check run INSIDE the ownership transaction (serialised with every other DB writer):
+ *  resolve `true` to abort the handoff with {@link MergeHandoffFencedError}. */
+export type MergeHandoffFence = () => Promise<boolean>;
+
 export async function startMerge(
   data: DataLayer,
   engine: EngineClient,
   pr: MergeStartInput,
   prep?: MergeStartPrep,
   handoffFields?: MergeHandoffFields,
+  fence?: MergeHandoffFence,
 ) {
-  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)), handoffFields);
+  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)), handoffFields, fence);
 }
 
 /** Whether a failed `createInstance` is a CONFIRMED rejection (PR #1613 review): only an HTTP 4xx answer
@@ -1610,7 +1625,7 @@ export async function clearRollbackPending(data: DataLayer, prKey: string, ...va
  *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
  *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
  *  successor is being created, only to have the rebind then skip the released row. */
-async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep, handoffFields?: MergeHandoffFields) {
+async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep, handoffFields?: MergeHandoffFields, fence?: MergeHandoffFence) {
   const pr = prep.pr;
   // Every repo a lock row keyed by the PR or its current owner lives in (issue #1366 review): the
   // rebind moves rows across repos, so all those mutexes are held (sorted) across the creation.
@@ -1659,6 +1674,9 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       // review): reconciliation (which decides each repo under the same mutex) can never observe the
       // successor-bound hold with the old, terminated owner still on the PR row.
       await serialTx(data.open(), async (q) => {
+      // The caller's decision fence (issue #1821 review), re-checked under the DB queue so no
+      // concurrent writer (e.g. a ruling revert) can land between this check and the owner commit.
+      if (fence !== undefined && (await fence())) throw new MergeHandoffFencedError(pr.prKey);
       const priorRow = await prs(data).get(pr.prKey);
       const prior = priorRow?.process_key;
       // A lock row may have appeared in another repo while `prep.create()` awaited the engine (PR #1613

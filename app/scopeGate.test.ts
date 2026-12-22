@@ -33,6 +33,7 @@ const JOB_TYPES = [
   "pr.converge-gate",
   "senior:scope-classify",
   "pr.scope-rulings",
+  "pr.scope-rulings-check",
   "pr.finalize",
   "pr.persist-escalation",
   "pr.answer-escalation",
@@ -51,6 +52,7 @@ const DEFAULTS: Record<string, Responder> = {
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
   "pr.scope-rulings": {},
+  "pr.scope-rulings-check": { scopeRulingsChanged: false },
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
@@ -369,4 +371,22 @@ test("#1794 review: the classifier reads the LIVE view pr.scope-rulings rebuilds
   const cls = seen["senior:scope-classify"][0];
   assertEquals(cls?.scopeAnswer ?? null, null);
   assertEquals(cls?.scopeRulings ?? null, null);
+});
+
+// ── Issue #1821: the ruling set is re-checked at the convergence commit ────────────────────────────
+
+test("#1821: a ruling set that changed after classification re-runs the rebuild + classifier before committing convergence", async () => {
+  const { engine, seen } = await boot({ "pr.scope-rulings-check": [{ scopeRulingsChanged: true }, { scopeRulingsChanged: false }] });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings-check"].length, 2, "re-checked at each commit attempt");
+  assertEquals(seen["senior:scope-classify"].length, 2, "the classifier re-runs on the changed ruling set");
+  assertEquals(completions(engine, "persist-converged"), 1, "converges once the set is stable");
+});
+
+test("#1821: an unchanged ruling set commits convergence without re-classifying", async () => {
+  const { engine, seen } = await boot({});
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings-check"].length, 1);
+  assertEquals(seen["senior:scope-classify"].length, 1);
+  assertEquals(completions(engine, "persist-converged"), 1);
 });
