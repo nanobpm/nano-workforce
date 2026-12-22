@@ -1326,17 +1326,22 @@ async function enrichClosingPrStates(
   env: Record<string, string | undefined>,
   payload: unknown,
   issueRepo: string,
-): Promise<void> {
-  if (!isRecord(payload)) return;
+): Promise<boolean> {
+  if (!isRecord(payload)) return false;
+  let complete = true;
   for (const r of closingRefs(payload)) {
     if (str(r.state).trim() !== "") continue;
     const ref = closingRefTarget(r, issueRepo);
-    if (ref === null) continue;
+    if (ref === null) {
+      complete = false;
+      continue;
+    }
     const out = await exec.run(prStateCommand(ref.repo, String(ref.number)), env);
-    if (out.code !== 0) continue;
-    const pr = parseJson(out.stdout);
-    if (isRecord(pr)) r.state = str(pr.state);
+    const pr = out.code === 0 ? parseJson(out.stdout) : undefined;
+    if (isRecord(pr) && str(pr.state).trim() !== "") r.state = str(pr.state);
+    else complete = false;
   }
+  return complete;
 }
 
 /** The `gh pr view` read of the issues a PR declares it closes (issue #1884). */
@@ -1364,9 +1369,11 @@ export async function findMergedReplacement(
   if (out.code !== 0) return { kind: "unreadable", detail: "gh pr view (closing issues) failed" };
   const j = parseJson(out.stdout);
   if (!isRecord(j) || !Array.isArray(j.closingIssuesReferences)) return { kind: "unreadable", detail: "closing issues read malformed" };
-  for (const raw of j.closingIssuesReferences.filter(isRecord)) {
+  for (const raw of j.closingIssuesReferences) {
+    // A malformed entry is an unreadable response, not proof of "no replacement" (#1885 review).
+    if (!isRecord(raw)) return { kind: "unreadable", detail: "closing issue entry malformed" };
     const n = Number(raw.number);
-    if (!Number.isInteger(n) || n <= 0) continue;
+    if (!Number.isInteger(n) || n <= 0) return { kind: "unreadable", detail: "closing issue entry has no number" };
     const r = isRecord(raw.repository) ? raw.repository : undefined;
     const owner = r && isRecord(r.owner) ? str(r.owner.login).trim() : "";
     const name = r ? str(r.name).trim() : "";
@@ -1374,9 +1381,13 @@ export async function findMergedReplacement(
     const iv = await exec.run(issueViewCommand(issueRepo, String(n)), env);
     if (iv.code !== 0) return { kind: "unreadable", detail: `gh issue view ${issueRepo}#${n} failed` };
     const payload = parseJson(iv.stdout);
-    if (!isRecord(payload)) return { kind: "unreadable", detail: `issue ${issueRepo}#${n} read malformed` };
+    if (!isRecord(payload) || str(payload.state).trim() === "" || !Array.isArray(payload.closedByPullRequestsReferences)) {
+      return { kind: "unreadable", detail: `issue ${issueRepo}#${n} read malformed` };
+    }
     if (!matchIssue({ issueState: "completed" }, payload).ready) continue;
-    await enrichClosingPrStates(exec, env, payload, issueRepo);
+    if (!(await enrichClosingPrStates(exec, env, payload, issueRepo))) {
+      return { kind: "unreadable", detail: `closing PR state read for ${issueRepo}#${n} failed` };
+    }
     const m = matchIssue({ issueState: "closed-by-pr-merged" }, payload, issueRepo);
     const closing = m.bind?.closingPr;
     if (!m.ready || closing === undefined) continue;
@@ -1384,7 +1395,9 @@ export async function findMergedReplacement(
     if (!target || (target.repo === repo && target.number === number)) continue;
     const pv = await exec.run(prViewCommand(target.repo, target.number), env);
     if (pv.code !== 0) return { kind: "unreadable", detail: `gh pr view ${closing} failed` };
-    const obs = parsePrView(parseJson(pv.stdout));
+    const pj = parseJson(pv.stdout);
+    if (!isRecord(pj) || str(pj.state).trim() === "") return { kind: "unreadable", detail: `pr ${closing} read malformed` };
+    const obs = parsePrView(pj);
     if (!obs.merged) continue;
     return { kind: "found", ref: closing, repo: target.repo, pr: obs };
   }

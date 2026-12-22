@@ -75,3 +75,25 @@ test("#1884 an unreadable GitHub response is not a closed PR: stays not-ready, n
   );
   assertEquals(r4.ready, false);
 });
+
+test("#1885 review: every unreadable replacement-lookup stage stays not-ready, never a no-replacement incident", async () => {
+  const issue1560 = ok({ closingIssuesReferences: [{ number: 1560 }] });
+  const closedIssue = ok({ state: "CLOSED", stateReason: "COMPLETED", closedByPullRequestsReferences: [{ number: 1855, url: "https://github.com/o/r/pull/1855" }] });
+  const cases: Array<Array<[RegExp, Reply]>> = [
+    // malformed closing-issue entries
+    [[awaited, closedPr], [closingIssues, ok({ closingIssuesReferences: ["x"] })]],
+    [[awaited, closedPr], [closingIssues, ok({ closingIssuesReferences: [{ number: "nope" }] })]],
+    // incomplete issue object
+    [[awaited, closedPr], [closingIssues, issue1560], [issueView, ok({ stateReason: "COMPLETED" })]],
+    [[awaited, closedPr], [closingIssues, issue1560], [issueView, ok({ state: "CLOSED", stateReason: "COMPLETED" })]],
+    // failed closing-PR state read (previously swallowed by enrichment)
+    [[awaited, closedPr], [closingIssues, issue1560], [issueView, closedIssue], [/--json 'state'$/, { code: 1, stdout: "", stderr: "HTTP 502" }]],
+    [[awaited, closedPr], [closingIssues, issue1560], [issueView, closedIssue], [/--json 'state'$/, ok({})]],
+    // garbled final PR view
+    [[awaited, closedPr], [closingIssues, issue1560], [issueView, closedIssue], [/--json 'state'$/, ok({ state: "MERGED" })], [/gh pr view '1855' --repo 'o\/r' --json 'state,mergedAt/, { code: 0, stdout: "garbage", stderr: "" }]],
+  ];
+  for (const routes of cases) {
+    const res = await probeOnce(probe(), routedExec(routes), {});
+    assertEquals(res.ready, false);
+  }
+});
