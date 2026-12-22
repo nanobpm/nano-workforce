@@ -38,3 +38,18 @@ test("the run's repo variable, else the tracked row's repo, is used; a non-deliv
   assert.equal(await runRepos(fakeApp({}), "1", { table: "pull_requests", row: {} }), undefined);
   assert.equal(await runRepos(fakeApp({ repo: "not a repo" }), "1", null), undefined);
 });
+
+test("issue #1189 review: a connector-only graph targeting an existing PR access-checks the PR's repository", async () => {
+  const app = fakeApp({ nodeInputs: { a: { target: "converge-merge", payload: { pr: "https://github.com/acme/api/pull/7" } } } });
+  assert.deepEqual(await runRepos(app, "1", delivery()), ["acme/api"]);
+  const ref = fakeApp({ nodeInputs: { a: { target: "merge-main", payload: { pr: "acme/web#3" } } } });
+  assert.deepEqual(await runRepos(ref, "1", delivery()), ["acme/web"]);
+});
+
+test("issue #1189 review: an unresolved converge target is a failed lookup, not a repository-free run", async () => {
+  assert.equal(await runRepos(fakeApp({ nodeInputs: { a: { target: "converge", payload: { pr: "build.pr" } } } }), "1", delivery()), undefined);
+  assert.equal(await runRepos(fakeApp({ nodeInputs: { a: { target: "converge-merge", payload: null } } }), "1", delivery()), undefined);
+  // Covered when the run's agent steps resolve the repository the late-bound PR is opened in.
+  const covered = fakeApp({ nodeInputs: { b: { lock: { repo: "acme/api" } }, a: { target: "converge-merge", payload: { pr: "b.pr" } } } });
+  assert.deepEqual(await runRepos(covered, "1", delivery()), ["acme/api"]);
+});

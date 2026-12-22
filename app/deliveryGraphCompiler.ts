@@ -4099,7 +4099,9 @@ function escalationTaskLines(
     "        <bpmn:extensionElements>",
     `          <zeebe:formDefinition formId="${form}" />`,
     "          <zeebe:userTask />",
-    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} />`,
+    // Bind the canonical submitter assignee too (issue #1189): timeout / queue / contract escalations
+    // must carry the run's `escalationAssignee` exactly like an explicit `human` node does.
+    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} ${attr("assignee", ESCALATION_ASSIGNEE_FEEL)} />`,
     "          <zeebe:ioMapping>",
     ...inputs,
     ...outputs,

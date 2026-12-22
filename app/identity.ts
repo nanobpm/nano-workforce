@@ -273,9 +273,22 @@ export function stagedSubjectKey(digest: string): string {
  *  merge → reconverge handoffs are ONE submission, so the attribution follows the live instance rather
  *  than being orphaned on the retired one. Best-effort, like {@link recordSubmitter}. */
 export async function rebindSubmitter(data: DataLayer, run: RunRef, processKey: string): Promise<void> {
+  // `run.processKey`, when given, is the EXPECTED predecessor: only an attribution still bound to that
+  // instance (or to no instance yet) follows the handoff, so a stale row from an unrelated earlier
+  // launch is never re-pointed at — and so never claims — the new run.
+  const expected = processKeyOf(run.processKey);
   try {
     await serialSync(() =>
-      data.source().db.run("UPDATE run_submitters SET process_key = ? WHERE kind = ? AND subject_key = ?", [processKey, run.kind, subjectKeyOf(run)]),
+      expected === null
+        ? data.source().db.run("UPDATE run_submitters SET process_key = ? WHERE kind = ? AND subject_key = ?", [processKey, run.kind, subjectKeyOf(run)])
+        : data
+            .source()
+            .db.run("UPDATE run_submitters SET process_key = ? WHERE kind = ? AND subject_key = ? AND (process_key IS NULL OR process_key = ?)", [
+              processKey,
+              run.kind,
+              subjectKeyOf(run),
+              expected,
+            ]),
     );
   } catch (err) {
     console.error(`[identity] rebind submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
@@ -307,6 +320,12 @@ export function recordedOwnership(data: DataLayer, run: RunRef, repo: string | n
   const row = submitterRow(data, run);
   const who = row?.submitted_by ?? null;
   return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo) };
+}
+
+/** The ownerless attribution: unknown submitter, unassigned, offered to the repo's group. Recording it
+ *  on a fresh unattended enrollment clears a previous launch's stale submitter (issue #1189 review). */
+export function ownerlessOwnership(repo: string | null): EscalationOwnership {
+  return { submittedBy: null, escalationAssignee: null, escalationCandidateGroup: candidateGroupFor(repo) };
 }
 
 /** Who submitted this run, or null (unknown, a different launch, or auth disabled). */

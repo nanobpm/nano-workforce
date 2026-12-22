@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { rebindSubmitter, recordSubmitter, recordedOwnership, submitterOf } from "./identity.ts";
+import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
@@ -44,4 +44,23 @@ test("a PR's attribution follows its merge-stage successor instance", async () =
   assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "2" }), "alice");
   assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }), null);
   assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3" }, "acme/api").escalationAssignee, "alice");
+});
+
+test("issue #1189 review: a rebind scoped to the expected predecessor never re-points a stale launch's row", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "old" }, owner("alice"));
+  await rebindSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "pred" }, "succ");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "succ" }), null);
+  // The scoped handoff lookup reads a different launch's row as unknown → unassigned.
+  assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "pred" }, "acme/api").escalationAssignee, null);
+  await rebindSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "old" }, "succ");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "succ" }), "alice");
+});
+
+test("issue #1189 review: a fresh ownerless enrollment clears the previous launch's submitter", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }, owner("alice"));
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "2" }, ownerlessOwnership("acme/api"));
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
+  assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3" }, "acme/api").escalationAssignee, null);
 });

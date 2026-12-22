@@ -40,6 +40,7 @@
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
+import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { parseIssue } from "../app/issueParse.ts";
@@ -102,6 +103,9 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
     const rows = await app.engine.searchVariables({ processInstanceKey, name: "nodeInputs" });
     if (rows.length === 0) return undefined;
     const repos = new Set<string>();
+    // A converge connector whose PR is late-bound (a fact reference / bound from an upstream agent) has
+    // no static repository: it is UNRESOLVED, never proof that the run is repository-free.
+    let unresolvedTarget = false;
     for (const r of rows) {
       const v: unknown = JSON.parse(r.value);
       if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
@@ -112,6 +116,16 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
         if (lockRepo) repos.add(lockRepo);
         // The runner seeds the claim as `claim.repo` + `claim.targets[*].repo` (app/deliveryRunner.ts
         // agentStepClaim) — read that nested shape, so every claimed repository is access-checked.
+        // A connector-only graph targeting an existing PR carries no lock or claim: its repository is
+        // the connector's `payload.pr` (app/deliveryRunner.ts buildNodeInput) — access-check it too.
+        const target: unknown = Reflect.get(input, "target");
+        if (typeof target === "string" && isConvergeTarget(target)) {
+          const payload: unknown = Reflect.get(input, "payload");
+          const pr: unknown = payload && typeof payload === "object" ? Reflect.get(payload, "pr") : undefined;
+          const prRepo = typeof pr === "string" ? (parsePr(pr.trim())?.repo ?? null) : null;
+          if (prRepo) repos.add(prRepo);
+          else unresolvedTarget = true;
+        }
         const claim: unknown = Reflect.get(input, "claim");
         if (claim && typeof claim === "object") {
           const claimRepo = repoOrNull(Reflect.get(claim, "repo"));
@@ -126,6 +140,9 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
         }
       }
     }
+    // An unresolved converge target is covered only when the run's agent steps resolve a repository (the
+    // late-bound PR is opened by those agents); with none, the lookup FAILED — fail closed.
+    if (unresolvedTarget && repos.size === 0) return undefined;
     return [...repos];
   } catch {
     return undefined;

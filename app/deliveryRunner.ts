@@ -591,6 +591,9 @@ async function deployAndStart(
     autoResolveEscalations: options.autoResolveEscalations === true,
     autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
     ...(options.escalationCandidateGroup?.trim() ? { escalationCandidateGroup: options.escalationCandidateGroup.trim() } : {}),
+    // Seed the submitter assignee at the run root too (issue #1189) so agent / connector / wait-node
+    // escalations inherit it, not only `human` nodes whose inputs copy it explicitly.
+    ...(options.escalationAssignee?.trim() ? { escalationAssignee: options.escalationAssignee.trim() } : {}),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and

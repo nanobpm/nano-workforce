@@ -14,7 +14,7 @@ import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, rebindSubmitter, recordedOwnership } from "./identity.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, ownerlessOwnership, rebindSubmitter, recordedOwnership, recordSubmitter } from "./identity.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -487,10 +487,22 @@ export async function submitPr(
     try {
       // Issue #1189: an internal handoff (merge → reconverge) continues the SAME submission — carry the
       // recorded submitter's ownership onto the successor instead of starting it unowned.
-      const owner = ownership ?? (handoffFrom != null ? recordedOwnership(data, { kind: "pr", subjectKey: parsed.prKey }, parsed.repo) : null);
+      // The handoff lookup is SCOPED to the predecessor (`handoffFrom`): a row recorded for a different
+      // launch reads as unknown, so a stale submitter never claims the successor (issue #1189 review).
+      // The keyless poller recovery (`PERSISTED_MAX_ROUNDS`) continues the PR's current submission.
+      const continuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
+      const prRef = { kind: "pr" as const, subjectKey: parsed.prKey, processKey: handoffFrom };
+      const owner = ownership ?? (continuation ? recordedOwnership(data, prRef, parsed.repo) : null);
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner);
-      if (handoffFrom != null && "processKey" in result && typeof result.processKey === "string" && result.processKey !== "") {
-        await rebindSubmitter(data, { kind: "pr", subjectKey: parsed.prKey }, result.processKey);
+      const ownerKey = "processKey" in result && typeof result.processKey === "string" && result.processKey !== "" ? result.processKey : null;
+      const startedKey = "alreadyRunning" in result && result.alreadyRunning === true ? null : ownerKey;
+      if (continuation && ownership == null) {
+        // Scoped to the predecessor: only that launch's attribution follows the live owner.
+        if (ownerKey !== null) await rebindSubmitter(data, prRef, ownerKey);
+      } else if (startedKey !== null) {
+        // A fresh enrollment is a NEW submission: record its owner (the originating run's, for an
+        // automated enrollment) or, when ownerless, clear a previous launch's stale attribution.
+        await recordSubmitter(data, { kind: "pr", subjectKey: parsed.prKey, processKey: startedKey }, ownership ?? ownerlessOwnership(parsed.repo));
       }
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
       // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
@@ -1515,7 +1527,8 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       if (!createRow?.abandon_token) await prs(data).update(pr.prKey, { abandon_token: runToken, updated_at: now() });
       // Issue #1189: the merge stage continues the PR's submission — seed the recorded ownership so
       // merge escalations stay assigned to the submitter and offered to the repo's team.
-      const owner = recordedOwnership(data, { kind: "pr", subjectKey: pr.prKey }, pr.repo);
+      // Scoped to the predecessor convergence instance (issue #1189 review): a stale row from another launch reads as unknown.
+      const owner = recordedOwnership(data, { kind: "pr", subjectKey: pr.prKey, processKey: createRow?.process_key != null ? String(createRow.process_key) : null }, pr.repo);
       const abUrl = abandonUrl(runToken);
       return engine.createInstance({
         processDefinitionId: MERGE_PROCESS_ID,
@@ -1657,6 +1670,8 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
   // fails, the sentinel still blocks further starts instead of leaving a live successor untracked.
   await prs(data).update(pr.prKey, { rollback_pending_key: ROLLBACK_PENDING_CREATING, updated_at: now() });
   let processInstanceKey: string | null | undefined;
+  // The convergence instance the merge loop succeeds: the attribution rebinds only from it.
+  let predecessorKey: string | null = null;
   try {
     ({ processInstanceKey } = await prep.create());
   } catch (err) {
@@ -1691,6 +1706,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       if (fence !== undefined && (await fence())) throw new MergeHandoffFencedError(pr.prKey);
       const priorRow = await prs(data).get(pr.prKey);
       const prior = priorRow?.process_key;
+      predecessorKey = prior != null ? String(prior) : null;
       // A lock row may have appeared in another repo while `prep.create()` awaited the engine (PR #1613
       // review): never rebind a row whose repo mutex is not held — fail (rolling the instance back) so
       // the outermost lock set re-takes the widened set and retries.
@@ -1737,7 +1753,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
     }
   }
   // Issue #1189: the attribution follows the PR's live owner across the handoff (the same submission).
-  if (processInstanceKey != null) await rebindSubmitter(data, { kind: "pr", subjectKey: pr.prKey }, String(processInstanceKey));
+  if (processInstanceKey != null) await rebindSubmitter(data, { kind: "pr", subjectKey: pr.prKey, processKey: predecessorKey }, String(processInstanceKey));
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
   }, "merge-handoff");
 }

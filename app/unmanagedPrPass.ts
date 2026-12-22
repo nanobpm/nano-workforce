@@ -9,7 +9,7 @@ import { readEnv } from "./contracts.ts";
 import { clearFollowUpPolicy } from "./followUps.ts";
 import { classifyPrHead, forkRefusal } from "./forkPr.ts";
 import { fetchPrHead } from "./github.ts";
-import { type EscalationOwnership, recordSubmitter } from "./identity.ts";
+import type { EscalationOwnership } from "./identity.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { ingestLeaveAnswers, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -177,10 +177,6 @@ export async function adoptUnmanagedPr(
     );
     if (!("alreadyRunning" in admitted.result && admitted.result.alreadyRunning === true)) {
       await clearFollowUpPolicy(data, parsed.prKey);
-      if (ownership) {
-        const r = admitted.result;
-        await recordSubmitter(data, { kind: "pr", subjectKey: parsed.prKey, processKey: "processKey" in r ? r.processKey : null }, ownership);
-      }
     }
     return admitted.result;
   });

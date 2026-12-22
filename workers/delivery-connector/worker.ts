@@ -20,6 +20,7 @@ import {
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { recordedOwnership } from "../../app/identity.ts";
 import { type ParsedPr, parsePr } from "../../app/prParse.ts";
 import { isPrSettled } from "../../app/prProjection.ts";
 import { submitPr } from "../../app/prSubmit.ts";
@@ -302,7 +303,9 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
           // run_key`, which the run read model, lineage and compute evaluation join on), so the PR is
           // attributed to its run whatever the connector's dedupe key looks like. Falls back to the
           // stable dedupe key only when no run owns this instance (a hand-started connector).
-          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, run?.runKey ?? dedupeKey, false, autoResolve, !converge.convergeOnly);
+          // Issue #1189 review: the PR continues the delivery run's submission — carry its ownership.
+          const ownership = run?.runKey ? recordedOwnership(app.data, { kind: "delivery", subjectKey: run.runKey }, converge.parsed.repo) : null;
+          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, run?.runKey ?? dedupeKey, false, autoResolve, !converge.convergeOnly, null, null, null, null, false, true, ownership);
           app.log.info("delivery-connector: enrolled PR into convergence loop", {
             target,
             dedupeKey,
