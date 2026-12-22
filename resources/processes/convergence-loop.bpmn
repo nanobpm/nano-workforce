@@ -244,6 +244,8 @@
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="convergeOnly" type="boolean" optional="true" />
           <nano:extend name="abandonUrl" type="string" optional="true" />
+          <nano:extend name="scopeRulings" type="string" optional="true" />
+          <nano:extend name="scopeAdvisories" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrFinalizeOut" name="Mark converged — result">
           <nano:extend name="finalizeStatus" type="string" />
@@ -283,8 +285,17 @@
         </nano:shape>
         <nano:shape id="PrScopeRulingsOut" name="Scope rulings refresh — live view">
           <nano:extend name="scopeRulings" type="string" optional="true" />
+          <nano:extend name="scopeAdvisories" type="string" optional="true" />
           <nano:extend name="scopeAnswer" type="string" optional="true" />
           <nano:extend name="scopeAnsweredBy" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="PrScopeRulingsCheckIn" name="Scope rulings re-check at commit — input">
+          <nano:extend name="prKey" type="string" />
+          <nano:extend name="scopeRulings" type="string" optional="true" />
+          <nano:extend name="scopeAdvisories" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="PrScopeRulingsCheckOut" name="Scope rulings re-check at commit — verdict">
+          <nano:extend name="scopeRulingsChanged" type="boolean" />
         </nano:shape>
         <nano:shape id="PrScopeClassifyIn" name="Scope classifier — input">
           <nano:extend name="prUrl" type="string" />
@@ -293,6 +304,7 @@
           <nano:extend name="scopeAnswer" type="string" optional="true" />
           <nano:extend name="scopeAnsweredBy" type="string" optional="true" />
           <nano:extend name="scopeRulings" type="string" optional="true" />
+          <nano:extend name="scopeAdvisories" type="string" optional="true" />
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="humanApproval" type="boolean" optional="true" />
         </nano:shape>
@@ -1390,10 +1402,30 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrFinalizeOut" />
         </zeebe:properties>
       </bpmn:extensionElements>
-      <bpmn:incoming>f_noApproval</bpmn:incoming>
-      <bpmn:incoming>f_approve</bpmn:incoming>
+      <bpmn:incoming>f_rulingsUnchanged</bpmn:incoming>
       <bpmn:outgoing>f_finalize</bpmn:outgoing>
     </bpmn:serviceTask>
+    <bpmn:serviceTask id="recheck-scope-rulings" name="Re-check scope rulings at commit">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.scope-rulings-check" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="PrScopeRulingsCheckIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrScopeRulingsCheckOut" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=scopeRulingsChanged" target="scopeRulingsChanged" />
+          <zeebe:output source="=null" target="answer" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_noApproval</bpmn:incoming>
+      <bpmn:incoming>f_approve</bpmn:incoming>
+      <bpmn:outgoing>f_toRulingsGate</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-rulings-changed" name="ruling set changed?" default="f_rulingsUnchanged">
+      <bpmn:incoming>f_toRulingsGate</bpmn:incoming>
+      <bpmn:outgoing>f_rulingsChanged</bpmn:outgoing>
+      <bpmn:outgoing>f_rulingsUnchanged</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
     <bpmn:serviceTask id="check-converge" name="Check review comments">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.converge-gate" />
@@ -1647,6 +1679,7 @@
         </zeebe:properties>
       </bpmn:extensionElements>
       <bpmn:incoming>f_convergeOk</bpmn:incoming>
+      <bpmn:incoming>f_rulingsChanged</bpmn:incoming>
       <bpmn:outgoing>f_toLivenessScope</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:serviceTask id="classify-scope" name="Scope classifier (agent)">
@@ -1691,11 +1724,13 @@
           <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(scopeAdvisories) then scopeAdvisories else null" target="guardScopeAdvisories" />
           <zeebe:input source="=null" target="scopeRewordable" />
           <zeebe:input source="=null" target="scopeUncertain" />
           <zeebe:output source="=null" target="scopeAnswer" />
           <zeebe:output source="=null" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardScopeAdvisories" target="scopeAdvisories" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />
@@ -1772,6 +1807,7 @@
       <bpmn:incoming>f_finalize</bpmn:incoming>
       <bpmn:outgoing>f_mergeHandoff</bpmn:outgoing>
       <bpmn:outgoing>f_finalizedTerminal</bpmn:outgoing>
+      <bpmn:outgoing>f_finalizeRulingsChanged</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:serviceTask id="lock-release-converged" name="Release repo lock (converged)">
       <bpmn:extensionElements>
@@ -1817,6 +1853,9 @@
     <bpmn:sequenceFlow id="f_goneReleased" sourceRef="lock-release-gone" targetRef="EndPrGone" />
     <bpmn:sequenceFlow id="f_mergeHandoff" name="handed to merge loop (lock held)" sourceRef="gw-finalized" targetRef="End">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=finalizeStatus = "waiting_deps"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_finalizeRulingsChanged" name="rulings changed at commit — reclassify" sourceRef="gw-finalized" targetRef="scope-rulings">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=finalizeStatus = "rulings_changed"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_finalizedTerminal" name="terminal" sourceRef="gw-finalized" targetRef="lock-release-converged" />
     <bpmn:sequenceFlow id="f_convergedReleased" sourceRef="lock-release-converged" targetRef="End" />
@@ -1916,9 +1955,14 @@
     <bpmn:sequenceFlow id="f_needApproval" name="approval required" sourceRef="gw-approval" targetRef="merge-approval">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=humanApproval = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_noApproval" name="no approval / default" sourceRef="gw-approval" targetRef="persist-converged" />
+    <bpmn:sequenceFlow id="f_noApproval" name="no approval / default" sourceRef="gw-approval" targetRef="recheck-scope-rulings" />
+    <bpmn:sequenceFlow id="f_toRulingsGate" sourceRef="recheck-scope-rulings" targetRef="gw-rulings-changed" />
+    <bpmn:sequenceFlow id="f_rulingsChanged" name="rulings changed — reclassify" sourceRef="gw-rulings-changed" targetRef="scope-rulings">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=scopeRulingsChanged = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_rulingsUnchanged" name="unchanged / default" sourceRef="gw-rulings-changed" targetRef="persist-converged" />
     <bpmn:sequenceFlow id="f_toApproved" sourceRef="merge-approval" targetRef="gw-approved" />
-    <bpmn:sequenceFlow id="f_approve" name="approved" sourceRef="gw-approved" targetRef="persist-converged">
+    <bpmn:sequenceFlow id="f_approve" name="approved" sourceRef="gw-approved" targetRef="recheck-scope-rulings">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeApproved = true</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_revise" name="changes requested / default" sourceRef="gw-approved" targetRef="capture-head" />
@@ -2028,7 +2072,7 @@
       <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
         <dc:Bounds x="80" y="342" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="63" y="383" width="70" height="28" />
+          <dc:Bounds x="83" y="383" width="70" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_review-round" bpmnElement="review-round">
@@ -2040,7 +2084,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-pr-claim" bpmnElement="gw-pr-claim" isMarkerVisible="true">
         <dc:Bounds x="416" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="404" y="288" width="74" height="42" />
+          <dc:Bounds x="344" y="390" width="74" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_issue-claim-escalation" bpmnElement="issue-claim-escalation">
@@ -2067,7 +2111,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-lock-join" bpmnElement="gw-lock-join" isMarkerVisible="true">
         <dc:Bounds x="1116" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1099" y="302" width="85" height="28" />
+          <dc:Bounds x="1159" y="390" width="85" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-wait" bpmnElement="lock-wait">
@@ -2292,7 +2336,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-approval" bpmnElement="gw-approval" isMarkerVisible="true">
         <dc:Bounds x="6977" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7009" y="390" width="67" height="28" />
+          <dc:Bounds x="7009" y="450" width="67" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_merge-approval" bpmnElement="merge-approval">
@@ -2305,7 +2349,16 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_persist-converged" bpmnElement="persist-converged">
+        <dc:Bounds x="7852" y="320" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_recheck-scope-rulings" bpmnElement="recheck-scope-rulings">
         <dc:Bounds x="7502" y="320" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-rulings-changed" bpmnElement="gw-rulings-changed" isMarkerVisible="true">
+        <dc:Bounds x="7702" y="335" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="7692" y="302" width="71" height="28" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_check-converge" bpmnElement="check-converge">
         <dc:Bounds x="5652" y="320" width="100" height="80" />
@@ -2385,25 +2438,25 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-scope-gate" bpmnElement="gw-scope-gate" isMarkerVisible="true">
         <dc:Bounds x="6802" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6790" y="390" width="74" height="28" />
+          <dc:Bounds x="6790" y="450" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_persist-escalation-scope" bpmnElement="persist-escalation-scope">
         <dc:Bounds x="6952" y="640" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-finalized" bpmnElement="gw-finalized" isMarkerVisible="true">
-        <dc:Bounds x="7702" y="335" width="50" height="50" />
+        <dc:Bounds x="8052" y="335" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7687" y="302" width="81" height="28" />
+          <dc:Bounds x="8037" y="302" width="81" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release-converged" bpmnElement="lock-release-converged">
-        <dc:Bounds x="7852" y="320" width="100" height="80" />
+        <dc:Bounds x="8202" y="320" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
-        <dc:Bounds x="8052" y="342" width="36" height="36" />
+        <dc:Bounds x="8402" y="342" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="8036" y="323" width="69" height="14" />
+          <dc:Bounds x="8386" y="323" width="69" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_pr_claim_wait" bpmnElement="be_pr_claim_wait">
@@ -2445,15 +2498,15 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_finalizedTerminal" bpmnElement="f_finalizedTerminal">
-        <di:waypoint x="7752" y="360" />
-        <di:waypoint x="7852" y="360" />
+        <di:waypoint x="8102" y="360" />
+        <di:waypoint x="8202" y="360" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7771" y="368" width="63" height="14" />
+          <dc:Bounds x="8121" y="368" width="63" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_convergedReleased" bpmnElement="f_convergedReleased">
-        <di:waypoint x="7952" y="360" />
-        <di:waypoint x="8052" y="360" />
+        <di:waypoint x="8302" y="360" />
+        <di:waypoint x="8402" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_mcp_start" bpmnElement="f_mcp_start">
         <di:waypoint x="116" y="120" />
@@ -2533,6 +2586,17 @@
           <dc:Bounds x="7158" y="327" width="89" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toRulingsGate" bpmnElement="f_toRulingsGate">
+        <di:waypoint x="7602" y="360" />
+        <di:waypoint x="7702" y="360" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_rulingsUnchanged" bpmnElement="f_rulingsUnchanged">
+        <di:waypoint x="7752" y="360" />
+        <di:waypoint x="7852" y="360" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="7763" y="365" width="78" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_addressed" bpmnElement="f_addressed">
         <di:waypoint x="3941" y="385" />
         <di:waypoint x="3941" y="1045" />
@@ -2594,8 +2658,8 @@
         <di:waypoint x="5477" y="1000" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_finalize" bpmnElement="f_finalize">
-        <di:waypoint x="7602" y="360" />
-        <di:waypoint x="7702" y="360" />
+        <di:waypoint x="7952" y="360" />
+        <di:waypoint x="8052" y="360" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_prClaimWait" bpmnElement="f_prClaimWait">
         <di:waypoint x="816" y="5480" />
@@ -2691,7 +2755,7 @@
         <di:waypoint x="1516" y="300" />
         <di:waypoint x="1516" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7063" y="253" width="78" height="42" />
+          <dc:Bounds x="6715" y="305" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_blockedGate" bpmnElement="f_blockedGate">
@@ -2866,7 +2930,7 @@
         <di:waypoint x="6452" y="520" />
         <di:waypoint x="6602" y="520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6457" y="439" width="82" height="28" />
+          <dc:Bounds x="6457" y="459" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_fixCiGone" bpmnElement="f_fixCiGone">
@@ -2954,7 +3018,7 @@
         <di:waypoint x="6932" y="680" />
         <di:waypoint x="6952" y="680" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6856" y="479" width="71" height="42" />
+          <dc:Bounds x="6856" y="639" width="71" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_needApproval" bpmnElement="f_needApproval">
@@ -2962,7 +3026,7 @@
         <di:waypoint x="7002" y="520" />
         <di:waypoint x="7152" y="520" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7007" y="439" width="60" height="28" />
+          <dc:Bounds x="6937" y="459" width="60" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_approve" bpmnElement="f_approve">
@@ -2970,7 +3034,7 @@
         <di:waypoint x="7377" y="360" />
         <di:waypoint x="7502" y="360" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7382" y="421" width="60" height="14" />
+          <dc:Bounds x="7382" y="401" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_advDue" bpmnElement="f_advDue">
@@ -3037,7 +3101,7 @@
         <di:waypoint x="3941" y="1320" />
         <di:waypoint x="4066" y="1320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3946" y="1232" width="81" height="42" />
+          <dc:Bounds x="3963" y="1273" width="81" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_convergedHead" bpmnElement="f_convergedHead">
@@ -3133,12 +3197,12 @@
         <di:waypoint x="6809" y="520" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_mergeHandoff" bpmnElement="f_mergeHandoff">
-        <di:waypoint x="7727" y="385" />
-        <di:waypoint x="7727" y="420" />
-        <di:waypoint x="8070" y="420" />
-        <di:waypoint x="8070" y="378" />
+        <di:waypoint x="8077" y="385" />
+        <di:waypoint x="8077" y="420" />
+        <di:waypoint x="8420" y="420" />
+        <di:waypoint x="8420" y="378" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7860" y="425" width="78" height="42" />
+          <dc:Bounds x="8210" y="425" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_captureEscGate" bpmnElement="f_captureEscGate">
@@ -3220,6 +3284,15 @@
           <dc:Bounds x="497" y="5518" width="64" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_finalizeRulingsChanged" bpmnElement="f_finalizeRulingsChanged">
+        <di:waypoint x="8077" y="385" />
+        <di:waypoint x="8077" y="440" />
+        <di:waypoint x="6052" y="440" />
+        <di:waypoint x="6052" y="400" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="7268" y="445" width="74" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_captureRetry" bpmnElement="f_captureRetry">
         <di:waypoint x="1866" y="538" />
         <di:waypoint x="1866" y="558" />
@@ -3267,11 +3340,20 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeFix" bpmnElement="f_scopeFix">
         <di:waypoint x="6827" y="335" />
-        <di:waypoint x="6827" y="300" />
-        <di:waypoint x="3366" y="300" />
+        <di:waypoint x="6827" y="260" />
+        <di:waypoint x="3366" y="260" />
         <di:waypoint x="3366" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3371" y="462" width="88" height="56" />
+          <dc:Bounds x="5053" y="199" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_rulingsChanged" bpmnElement="f_rulingsChanged">
+        <di:waypoint x="7727" y="385" />
+        <di:waypoint x="7727" y="420" />
+        <di:waypoint x="6052" y="420" />
+        <di:waypoint x="6052" y="400" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="6713" y="373" width="74" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_scopeEscGate" bpmnElement="f_scopeEscGate">
@@ -3290,29 +3372,25 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_huskRetry" bpmnElement="f_huskRetry">
-        <di:waypoint x="3941" y="1135" />
-        <di:waypoint x="3941" y="1122" />
-        <di:waypoint x="4046" y="1122" />
-        <di:waypoint x="4046" y="900" />
-        <di:waypoint x="4536" y="900" />
-        <di:waypoint x="4536" y="82" />
-        <di:waypoint x="1516" y="82" />
+        <di:waypoint x="3941" y="1185" />
+        <di:waypoint x="3941" y="5558" />
+        <di:waypoint x="60" y="5558" />
+        <di:waypoint x="60" y="315" />
+        <di:waypoint x="1516" y="315" />
         <di:waypoint x="1516" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4250" y="905" width="82" height="28" />
+          <dc:Bounds x="-27" y="2923" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_waitingRerun" bpmnElement="f_waitingRerun">
-        <di:waypoint x="3941" y="1135" />
-        <di:waypoint x="3941" y="1122" />
-        <di:waypoint x="4046" y="1122" />
-        <di:waypoint x="4046" y="900" />
-        <di:waypoint x="4536" y="900" />
-        <di:waypoint x="4536" y="82" />
-        <di:waypoint x="1516" y="82" />
+        <di:waypoint x="3941" y="1185" />
+        <di:waypoint x="3941" y="5558" />
+        <di:waypoint x="60" y="5558" />
+        <di:waypoint x="60" y="315" />
+        <di:waypoint x="1516" y="315" />
         <di:waypoint x="1516" y="320" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4442" y="456" width="89" height="70" />
+          <dc:Bounds x="65" y="2902" width="89" height="70" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reviewReconciledExtend" bpmnElement="f_reviewReconciledExtend">
@@ -3339,8 +3417,9 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_prClaimWaitTimeout" bpmnElement="f_prClaimWaitTimeout">
         <di:waypoint x="966" y="5538" />
         <di:waypoint x="966" y="5558" />
-        <di:waypoint x="616" y="5558" />
-        <di:waypoint x="616" y="5520" />
+        <di:waypoint x="686" y="5558" />
+        <di:waypoint x="686" y="5480" />
+        <di:waypoint x="666" y="5480" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

@@ -191,6 +191,10 @@
       "handler": "workers/scope-rulings/worker.ts"
     },
     {
+      "taskType": "pr.scope-rulings-check",
+      "handler": "workers/scope-rulings-check/worker.ts"
+    },
+    {
       "taskType": "pr.workspace-fault",
       "handler": "workers/workspace-fault/worker.ts"
     },
