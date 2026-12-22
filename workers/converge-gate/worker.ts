@@ -611,8 +611,20 @@ export function makeHandler(deps: {
           if (!autoAccepted && store && nextCloserLookStep(closerState, headSha) === "already-escalated") {
             const step = await afterAnsweredEscalation(deps, ghRepo, ghNumber, threadsRead);
             if (step === null) return await nullReadBlock();
-            if (step.kind === "round") return step.out;
-            answeredNote = answeredEscalationNote(job.variables.answer, headSha);
+            if (step.kind === "round") {
+              // A superseded delivery must never dispatch a round against the replacement run's branch
+              // (PR #1882 review): recheck live ownership and route a lost owner through persist-escalation.
+              if (!(await ownsLive(closerKey))) {
+                return {
+                  convergeBlocked: true,
+                  convergeBlockReason: `Convergence blocked: ${SUPERSEDED_GATE_REASON}`,
+                  convergeAckOnly: false,
+                  reviewStale: false,
+                };
+              }
+              return step.out;
+            }
+            answeredNote = answeredEscalationNote(job.variables.lastEscalationAnswer, headSha);
           }
           if (autoAccepted || accepted) {
             // The acceptance comment is on the PR: reconcile a still-pending decision row (its comment's

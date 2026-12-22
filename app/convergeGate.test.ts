@@ -1909,7 +1909,7 @@ test("converge-gate #1881: an answered closer-look with no push raises one NEW e
   assertStringIncludes(first.convergeBlockReason ?? "", "Do NOT dispatch a fix round");
   assertEquals((first.convergeBlockReason ?? "").includes("already escalated"), false);
   // The token returns from the answered escalation; the round pushed nothing (same head, same verdict).
-  const again = await gate({ ...JOB, jobKey: "J2", variables: { ...JOB.variables, answer: "looks fine, merge it" } }, {} as any);
+  const again = await gate({ ...JOB, jobKey: "J2", variables: { ...JOB.variables, answer: null, lastEscalationAnswer: "looks fine, merge it" } }, {} as any);
   assertEquals(isEscalation(again), true);
   assertEquals(again.assessmentPending, undefined);
   assertStringIncludes(again.convergeBlockReason ?? "", 'the answer "looks fine, merge it" was given');
@@ -2716,4 +2716,37 @@ test("record-answer hands the review agent the decided scope question with the a
   // question must not be read as a `yes` to the agent's own opposite-phrased question.
   assertStringIncludes(task[0], 'source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\\n\\n---\\nDecided question');
   assertStringIncludes(task[0], '+ question else answer)" target="answer"');
+});
+
+test("converge-gate #1881: a superseded delivery never returns a feedback/conflict round", async () => {
+  const mem = memoryCloserLookStore();
+  const { makeHandler } = await import("../workers/converge-gate/worker.ts");
+  let owner = true;
+  const gate = makeHandler({
+    readThreads: async () => [],
+    readReview: async () => ({ body: CLOSER_LOOK, commitId: ASSESS_HEAD }),
+    readHeadSha: async () => ASSESS_HEAD,
+    readComments: async () => [],
+    closerLook: () => mem.store,
+    readConflicting: async () => true,
+    ownsRun: async () => owner,
+  });
+  assertEquals(isEscalation(await gate({ ...JOB, jobKey: "J1" }, {} as any)), true);
+  owner = false;
+  const next = await gate({ ...JOB, jobKey: "J2" }, {} as any);
+  assertEquals(isFixRound(next), false);
+  assertStringIncludes(next.convergeBlockReason ?? "", "superseded");
+});
+
+test("record-answer preserves the escalation answer in lastEscalationAnswer for the converge gate (#1881)", () => {
+  const task = flat.match(/<bpmn:serviceTask\b[^>]*\bid="record-answer"[^>]*>.*?<\/bpmn:serviceTask>/);
+  assert(task, "record-answer task missing");
+  assertStringIncludes(task[0], '<zeebe:output source="=answer" target="lastEscalationAnswer" />');
+  const shape = flat.match(/<nano:shape id="PrConvergeGateIn".*?<\/nano:shape>/);
+  assert(shape, "gate shape missing");
+  assertStringIncludes(shape[0], 'name="lastEscalationAnswer"');
+  // review-round must not clear it (it clears `answer`).
+  const rr = flat.match(/<bpmn:serviceTask\b[^>]*\bid="review-round"[^>]*>.*?<\/bpmn:serviceTask>/);
+  assert(rr, "review-round missing");
+  assert(!/target="lastEscalationAnswer"/.test(rr[0]));
 });
