@@ -1,3 +1,9 @@
+## [0.333.2](https://github.com/nanobpm/nano-workforce/compare/v0.333.1...v0.333.2) (2026-12-22)
+
+### Bug Fixes
+
+* **agentic:** scope fresh relay streams before the attempt ledger catches up ([#1877](https://github.com/nanobpm/nano-workforce/issues/1877)) ([efce4fd](https://github.com/nanobpm/nano-workforce/commit/efce4fda5ba2707e0336ae9d8a58a9a98abff98e)), closes [#1874](https://github.com/nanobpm/nano-workforce/issues/1874)
+
 ## [0.333.1](https://github.com/nanobpm/nano-workforce/compare/v0.333.0...v0.333.1) (2026-12-22)
 
 ### Bug Fixes
