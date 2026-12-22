@@ -25,7 +25,9 @@
 // already-running plan (returning `alreadyRunning`), and `recordPlanDep` collapses a duplicate edge.
 // Because the probes are seeded once at instance creation, a re-run that finds the plan already
 // running never creates a second instance — so the gate is seeded exactly once.
+
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { recordedOwnership } from "./identity.ts";
 import {
   type AdmittedEpic,
   admittedEpics,
@@ -174,6 +176,8 @@ export async function lowerAdmittedSet(
       autoResolveEscalations: staged.auto_resolve_escalations === 1,
       // Preserve the staged source (issue #1357): a default-derived 0/1 must not be re-labelled explicit.
       autoResolveEscalationsSource: staged.auto_resolve_escalations_source === "default" ? "default" : "explicit",
+      // Issue #1189: the submitter recorded at admission owns this epic's escalations.
+      ownership: recordedOwnership(data, parsed.planKey, parsed.repo),
     });
   }
 

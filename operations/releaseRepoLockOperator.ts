@@ -7,6 +7,7 @@
 // rows it released/granted. An implicit (legacy) holder
 // is released by recording a released tombstone for it (`releaseImplicit`). Operator-only: excluded from the MCP surface (agents escalate instead).
 
+import { requireOperator } from "../app/identity.ts";
 import { releaseRepoLock } from "../app/repoLockStore.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -15,7 +16,11 @@ const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-export default defineOperation("releaseRepoLockOperator", async ({ req, body }, app) => {
+export default defineOperation("releaseRepoLockOperator", async ({ req, body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
     app.log.warn("releaseRepoLockOperator rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };

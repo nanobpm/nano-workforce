@@ -20,6 +20,7 @@ import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
+import { requireOperator } from "../app/identity.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -475,4 +476,9 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   return { status: 202, body: outBody };
 }
 
-export default defineOperation("dispatchDeliveryGraph", async ({ body }, app) => dispatchStagedProposal(app, body));
+export default defineOperation("dispatchDeliveryGraph", async ({ body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: { ok: false, error: operator.body.detail } };
+  return dispatchStagedProposal(app, body);
+});

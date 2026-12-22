@@ -45,6 +45,8 @@
           <nano:extend name="escalationSlaTimeout" type="string" />
           <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
+          <nano:extend name="submittedBy" type="string" optional="true" />
           <nano:extend name="autoResolveEscalations" type="boolean" optional="true" />
           <nano:extend name="autoResolveEscalationsSource" type="string" optional="true" />
           <nano:extend name="autoMerge" type="boolean" optional="true" />
@@ -326,7 +328,7 @@
         <bpmn:extensionElements>
           <zeebe:formDefinition formId="readiness-escalation" />
           <zeebe:userTask />
-          <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+          <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
           <zeebe:ioMapping>
             <zeebe:input source="=probe" target="escalatedProbe" />
             <zeebe:output source="=resolution" target="readinessResolution" />
@@ -533,7 +535,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="lock-drain-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="lockDrainResolution" />
           <zeebe:output source="=null" target="resolution" />
@@ -627,7 +629,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="empty-plan-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=(if planFindings = null then &#34;&#34; else planFindings) + (if (notes = null or notes = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Human guidance:&#10;&#34; + notes)" target="planFindings" />
           <zeebe:output source="=directive" target="planDirective" />
@@ -677,7 +679,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="plan-review-decision" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=(if planReviewEpoch = null then 0 else planReviewEpoch) + 1" target="planReviewEpoch" />
           <zeebe:output source="=(if planFindings = null then &#34;&#34; else planFindings) + (if (notes = null or notes = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Human guidance:&#10;&#34; + notes)" target="planFindings" />
@@ -832,7 +834,7 @@
         <bpmn:extensionElements>
           <zeebe:formDefinition formId="feature-escalation" />
           <zeebe:userTask />
-          <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+          <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
           <zeebe:ioMapping>
             <zeebe:output source="=resolution" target="taskResolution" />
             <zeebe:output source="=null" target="resolution" />
@@ -935,7 +937,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="trial-merge-decision" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=action" target="trialAction" />
           <zeebe:output source="=null" target="action" />

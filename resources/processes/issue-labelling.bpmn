@@ -90,7 +90,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="issue-labelling-review" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
       </bpmn:extensionElements>
       <bpmn:incoming>it_toReview</bpmn:incoming>
       <bpmn:outgoing>it_reviewed</bpmn:outgoing>

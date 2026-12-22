@@ -17,7 +17,7 @@ import { after, test } from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
-import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
+import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 
 const engines: WasmEngineClient[] = [];
@@ -123,4 +123,47 @@ test("the delivery-graph compiler's human node uses the canonical ESCALATION_ASS
   const exprs = assigneeExpressions(r.bpmn);
   assert(exprs.length > 0, "the compiled human node carries an assignee");
   for (const e of exprs) assertEquals(e, ESCALATION_ASSIGNEE_FEEL);
+});
+
+// Issue #1189: escalations are offered to the repo's team. Every candidate-group expression is the ONE
+// canonical ESCALATION_CANDIDATE_GROUPS_FEEL, and it never raises an incident (unset → `operators`).
+function candidateGroupExpressions(xml: string): string[] {
+  return [...xml.matchAll(/\bcandidateGroups=(?:"([^"]*)"|'([^']*)')/g)].map((m) => unescapeXmlAttr(m[1] ?? m[2] ?? ""));
+}
+
+function groupProbe(): string {
+  const attr = ESCALATION_CANDIDATE_GROUPS_FEEL.replaceAll("&", "&amp;").replaceAll('"', "&#34;");
+  return probeProcess("groupProbe", ESCALATION_ASSIGNEE_FEEL).replace(/candidateGroups="operators"/, `candidateGroups="${attr}"`);
+}
+
+for (const shape of [
+  { label: "absent", vars: {}, group: "operators" },
+  { label: "null", vars: { escalationCandidateGroup: null }, group: "operators" },
+  { label: "blank", vars: { escalationCandidateGroup: "  " }, group: "operators" },
+  { label: "set", vars: { escalationCandidateGroup: "nanobpm:nwf" }, group: "nanobpm:nwf" },
+]) {
+  test(`canonical escalation candidate group (${shape.label}) offers the task to ${shape.group}, never an incident`, async () => {
+    const engine = await bootWith(groupProbe(), "group-probe.bpmn");
+    await engine.createInstance({ processDefinitionId: "groupProbe", awaitCompletion: false, variables: shape.vars });
+    await settle(engine, async () => (await engine.openUserTasks()).length > 0 || (await engine.searchIncidents()).length > 0);
+    assertEquals((await engine.searchIncidents()).length, 0, "no incident");
+    assertEquals((await engine.searchUserTasks({ candidateGroup: shape.group })).length, 1, `offered to ${shape.group}`);
+  });
+}
+
+test("every candidate-group expression (hand-authored and compiled) is the canonical ESCALATION_CANDIDATE_GROUPS_FEEL", async () => {
+  const dir = "resources/processes";
+  let n = 0;
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".bpmn"))) {
+    for (const expr of candidateGroupExpressions(readFileSync(`${dir}/${f}`, "utf8"))) {
+      n++;
+      assertEquals(expr, ESCALATION_CANDIDATE_GROUPS_FEEL, `${f}: candidateGroups drifted`);
+    }
+  }
+  assert(n >= 10, `expected the escalation tasks to be scanned; found ${n}`);
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }], edges: [] });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  const exprs = candidateGroupExpressions(r.bpmn);
+  assert(exprs.length > 0, "the compiled human node carries candidate groups");
+  for (const e of exprs) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
 });

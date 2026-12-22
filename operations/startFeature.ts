@@ -26,6 +26,7 @@ import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags 
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
+import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
 import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
@@ -72,7 +73,7 @@ export default defineOperation("startFeature", async (input, app) => {
   return value;
 });
 
-async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
+async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -91,6 +92,12 @@ async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureAp
   if (!parsed) {
     app.log.warn("start-feature rejected: unparseable issue reference", { raw });
     return { status: 400, body: { error: "could not parse issue (use owner/repo#123 or an issue URL)" } };
+  }
+  // Issue #1189: the caller must have write access to the repo on GitHub (auth off → unchanged).
+  const admitted = await admitSubmitter(caller, parsed.repo);
+  if (!admitted.ok) {
+    app.log.warn("start-feature rejected: repo access", { repo: parsed.repo, status: admitted.status });
+    return { status: admitted.status, body: admitted.body };
   }
   // Base branch (ADR 0003): admit the launch through the same fail-fast `admitPlan` gate the epic
   // path uses BEFORE starting the run. A feature run also raises a PR against a base, so it honors
@@ -372,7 +379,7 @@ async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureAp
     exclusive,
     // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
     // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
-    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings },
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings, ownership: admitted.ownership },
   ),
     (r) => r.outcome === "started",
   );
@@ -380,6 +387,7 @@ async function startFeatureOnce({ body }: StartFeatureInput, app: StartFeatureAp
   // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
   if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
   if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
+  if (r.outcome === "started") recordSubmitter(app.data, parsed.planKey, "feature", admitted.ownership);
   return r;
   });
   } catch (err) {

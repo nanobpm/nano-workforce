@@ -40,6 +40,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
+import { requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -60,7 +61,11 @@ const INCIDENT_CLEARED = {
   incident_since: null,
 } as const;
 
-export default defineOperation("retryIncident", async ({ body }, app) => {
+export default defineOperation("retryIncident", async ({ body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (!app.data) {
     app.log.warn("retryIncident: no data source configured — cannot resolve the record");
     return { status: 503, body: { error: "no data source configured" } };

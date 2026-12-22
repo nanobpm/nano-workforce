@@ -1,0 +1,242 @@
+// Multi-player identity (issue #1189): the ONE place nwf turns Urban's verified caller (ADR 0069,
+// nano-ide#673) into who-did-what, operator-role and repo-access decisions.
+//
+// Zero-config is unchanged: with Urban auth disabled every request is `ANONYMOUS_CALLER`, which is
+// treated as the single operator — no role gate, no GitHub access check, attribution `operator`.
+//
+// Identity is ALWAYS taken from the verified caller, never from a request body.
+
+import type { DataLayer } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
+import { callerHasRole } from "@nanobpm/urban/runtime";
+import { readEnv, readEnvOr } from "./contracts.ts";
+import { runGh } from "./github.ts";
+
+/** The attribution recorded when auth is disabled (the single, anonymous operator). */
+export const SINGLE_OPERATOR = "operator";
+
+/** The default escalation candidate group (the historical `candidateGroups="operators"`). */
+export const DEFAULT_ESCALATION_GROUP = "operators";
+
+/** True when the request carries a verified identity (auth enabled and a credential presented). */
+export function isAuthenticated(caller: Caller | undefined): caller is Caller {
+  return caller !== undefined && caller.kind !== "anonymous";
+}
+
+/** The principal name recorded as `submittedBy` / `answeredBy`: the username for a user, the client
+ *  id for a machine, else the GitHub login or subject. `null` for the anonymous caller. */
+export function principalOf(caller: Caller | undefined): string | null {
+  if (!isAuthenticated(caller)) return null;
+  const pick = (v: string | undefined): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
+  if (caller.kind === "user") return pick(caller.username) ?? pick(caller.login) ?? pick(caller.clientId) ?? pick(caller.subject);
+  return pick(caller.clientId) ?? pick(caller.subject) ?? pick(caller.username);
+}
+
+/** The attribution string for an action: the principal, or {@link SINGLE_OPERATOR} with auth off. */
+export function attributionOf(caller: Caller | undefined): string {
+  return principalOf(caller) ?? SINGLE_OPERATOR;
+}
+
+/** The configured operator roles (any-of), from `NANO_WORKFORCE_OPERATOR_ROLES`. */
+export function operatorRoles(env: Record<string, string | undefined> = process.env): string[] {
+  return readEnvOr("NANO_WORKFORCE_OPERATOR_ROLES", "operator", env)
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "");
+}
+
+/** A Camunda-shaped RFC 9457 problem body (`title` = upper-snake status name), matching Urban's own
+ *  `problem()` so a 401/403 from nwf reads the same as one from the runtime and the engine. */
+// `ok: false` + `error` (mirroring `detail`) so nwf's own `{ error }` response contract still carries the reason.
+export function problemBody(status: 401 | 403, detail: string, instance = ""): { type: string; title: string; status: number; detail: string; instance: string; ok: false; error: string } {
+  return { type: "about:blank", title: status === 401 ? "UNAUTHORIZED" : "FORBIDDEN", status, detail, instance, ok: false, error: detail };
+}
+
+export type Gate = { ok: true } | { ok: false; status: 401 | 403; body: ReturnType<typeof problemBody> };
+
+/** Operator-only commands (ack, cancel, cancel-pr, incident retry, admin). Anonymous (auth off) is
+ *  the single operator and passes; a verified caller must hold an operator role or group. */
+export function requireOperator(caller: Caller | undefined, env: Record<string, string | undefined> = process.env): Gate {
+  if (!isAuthenticated(caller)) return { ok: true };
+  const roles = operatorRoles(env);
+  if (callerHasRole(caller, roles)) return { ok: true };
+  return {
+    ok: false,
+    status: 403,
+    body: problemBody(403, `Insufficient permissions to perform this operator command: requires one of the roles [${roles.join(", ")}]`),
+  };
+}
+
+/** The escalation candidate group for a repo, from `NANO_WORKFORCE_REPO_GROUPS` (exact
+ *  `owner/repo` wins over `owner/*`), else {@link DEFAULT_ESCALATION_GROUP}. */
+export function candidateGroupFor(repo: string | null | undefined, env: Record<string, string | undefined> = process.env): string {
+  const raw = readEnv("NANO_WORKFORCE_REPO_GROUPS", env);
+  if (!raw || !repo) return DEFAULT_ESCALATION_GROUP;
+  let map: unknown;
+  try {
+    map = JSON.parse(raw);
+  } catch {
+    return DEFAULT_ESCALATION_GROUP;
+  }
+  if (!map || typeof map !== "object" || Array.isArray(map)) return DEFAULT_ESCALATION_GROUP;
+  const lower = new Map<string, unknown>(Object.entries(map).map(([k, v]) => [k.trim().toLowerCase(), v]));
+  const r = repo.trim().toLowerCase();
+  const owner = r.split("/")[0] ?? "";
+  for (const key of [r, `${owner}/*`]) {
+    const v = lower.get(key);
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return DEFAULT_ESCALATION_GROUP;
+}
+
+/** The escalation ownership seeded onto every submitted run: the submitter is the assignee and the
+ *  repo's team is the candidate group. Auth off → unassigned, `operators` (unchanged). */
+export interface EscalationOwnership {
+  submittedBy: string | null;
+  escalationAssignee: string | null;
+  escalationCandidateGroup: string;
+}
+
+export function escalationOwnership(caller: Caller | undefined, repo: string | null | undefined, env: Record<string, string | undefined> = process.env): EscalationOwnership {
+  const who = principalOf(caller);
+  return { submittedBy: who, escalationAssignee: caller?.kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo, env) };
+}
+
+/** The ownership a parked escalation carries in its variables (seeded at submit by
+ *  {@link escalationOwnership}). A run submitted before #1189 has none → the `operators` group. */
+export function taskOwnership(variables: Record<string, unknown> | undefined): { assignee: string | null; candidateGroups: string[] } {
+  const str = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
+  return {
+    assignee: str(variables?.escalationAssignee),
+    candidateGroups: [str(variables?.escalationCandidateGroup) ?? DEFAULT_ESCALATION_GROUP],
+  };
+}
+
+/** Whether `caller` may answer a user task with this assignee / candidate groups — the Camunda
+ *  task-worker rule: the assignee, a member of a candidate group, or an operator. Anonymous passes. */
+export function mayCompleteTask(
+  caller: Caller | undefined,
+  task: { assignee?: string | null; candidateGroups?: readonly string[] | null },
+  env: Record<string, string | undefined> = process.env,
+): Gate {
+  if (!isAuthenticated(caller)) return { ok: true };
+  const who = principalOf(caller);
+  if (task.assignee && who && task.assignee === who) return { ok: true };
+  if (callerHasRole(caller, operatorRoles(env))) return { ok: true };
+  const groups = (task.candidateGroups ?? []).filter((g) => g.trim() !== "");
+  if (groups.length > 0 && callerHasRole(caller, groups)) return { ok: true };
+  return {
+    ok: false,
+    status: 403,
+    body: problemBody(403, "Insufficient permissions to perform operation 'UPDATE_USER_TASK' on resource 'PROCESS_DEFINITION': not the assignee or a candidate"),
+  };
+}
+
+/** Reads a GitHub user's permission on a repo (`admin`/`maintain`/`write`/`triage`/`read`/`none`). */
+export type RepoPermissionReader = (repo: string, login: string) => Promise<string>;
+
+const ghPermissionReader: RepoPermissionReader = async (repo, login) => {
+  const out = await runGh(["api", `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`, "--jq", ".permission"], {
+    site: "identity.repo-permission",
+    timeoutMs: 15_000,
+  });
+  return out.trim();
+};
+
+const WRITE_LEVELS = new Set(["admin", "maintain", "write"]);
+
+/** A cached GitHub write-access check (Camunda has no "repo" resource, so nwf keeps it). */
+export class RepoAccessChecker {
+  private readonly cache = new Map<string, { at: number; ok: boolean }>();
+  private readonly reader: RepoPermissionReader;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+  constructor(opts: { reader?: RepoPermissionReader; ttlMs?: number; now?: () => number } = {}) {
+    this.reader = opts.reader ?? ghPermissionReader;
+    const ttl = opts.ttlMs ?? Number(readEnvOr("NANO_WORKFORCE_REPO_ACCESS_TTL_MS", "300000"));
+    this.ttlMs = Number.isFinite(ttl) && ttl >= 0 ? ttl : 300_000;
+    this.now = opts.now ?? Date.now;
+  }
+
+  /** Anonymous (auth off) and machine clients pass (a worker/client is authorized by its engine
+   *  role). A user needs a GitHub login claim and write access to `repo`. */
+  async check(caller: Caller | undefined, repo: string): Promise<Gate> {
+    if (!isAuthenticated(caller) || caller.kind !== "user") return { ok: true };
+    const login = caller.login?.trim();
+    if (!login) {
+      return { ok: false, status: 403, body: problemBody(403, "Insufficient permissions: the caller has no GitHub login claim, so write access to the repository cannot be verified") };
+    }
+    const key = `${repo.toLowerCase()}\u0000${login.toLowerCase()}`;
+    const hit = this.cache.get(key);
+    let ok: boolean;
+    if (hit && this.now() - hit.at < this.ttlMs) ok = hit.ok;
+    else {
+      try {
+        ok = WRITE_LEVELS.has(await this.reader(repo, login));
+      } catch {
+        // Fail closed; a failure is not cached so the next call retries.
+        return { ok: false, status: 403, body: problemBody(403, `Insufficient permissions: could not verify write access to ${repo} for ${login}`) };
+      }
+      this.cache.set(key, { at: this.now(), ok });
+    }
+    return ok ? { ok: true } : { ok: false, status: 403, body: problemBody(403, `Insufficient permissions: ${login} has no write access to ${repo}`) };
+  }
+}
+
+/** The submit admission shared by every submit door: the repo write-access check, then the
+ *  ownership (submitter + escalation assignee/group) to seed onto the run. */
+export async function admitSubmitter(
+  caller: Caller | undefined,
+  repo: string,
+  checker: RepoAccessChecker = repoAccess,
+): Promise<{ ok: true; ownership: EscalationOwnership } | { ok: false; status: 401 | 403; body: ReturnType<typeof problemBody> }> {
+  const gate = await checker.check(caller, repo);
+  if (!gate.ok) return gate;
+  return { ok: true, ownership: escalationOwnership(caller, repo) };
+}
+
+/** The process-wide checker used by the submit and cancel operations. */
+export const repoAccess = new RepoAccessChecker();
+
+/** The submit kinds recorded in `run_submitters` (issue #1189). */
+export type SubmitKind = "feature" | "epic" | "converge" | "sequence";
+
+/** Record who submitted a run (idempotent per subject; a re-submit overwrites with the latest). */
+export function recordSubmitter(data: DataLayer, subjectKey: string, kind: SubmitKind, ownership: EscalationOwnership): void {
+  const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
+  // Best-effort: attribution must never fail a run that has already started.
+  try {
+    data
+    .source()
+    .db.run(
+      "INSERT INTO run_submitters (subject_key, kind, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(subject_key) DO UPDATE SET kind = excluded.kind, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
+      [subjectKey.toLowerCase(), kind, ownership.submittedBy, callerKind, new Date().toISOString()],
+    );
+  } catch (err) {
+    console.error(`[identity] record submitter of ${subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function submitterRow(data: DataLayer, subjectKey: string): { submitted_by: string | null; caller_kind: string | null } | undefined {
+  try {
+    return data
+      .source()
+      .db.all<{ submitted_by: string | null; caller_kind: string | null }>("SELECT submitted_by, caller_kind FROM run_submitters WHERE subject_key = ? LIMIT 1", [subjectKey.toLowerCase()])[0];
+  } catch {
+    return undefined; // no default source / table → unknown
+  }
+}
+
+/** The ownership of a run recorded earlier (a deferred start, e.g. an epic-set member lowered after
+ *  its admission). Unrecorded → unassigned, the repo's group. */
+export function recordedOwnership(data: DataLayer, subjectKey: string, repo: string): EscalationOwnership {
+  const row = submitterRow(data, subjectKey);
+  const who = row?.submitted_by ?? null;
+  return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo) };
+}
+
+/** Who submitted the run for `subjectKey`, or null (unknown / auth disabled). */
+export function submitterOf(data: DataLayer, subjectKey: string): string | null {
+  return submitterRow(data, subjectKey)?.submitted_by ?? null;
+}

@@ -16,10 +16,15 @@
 import { acknowledgeVia } from "../app/acknowledge.ts";
 import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
+import { requireOperator } from "../app/identity.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
-export default defineOperation("acknowledgeDone", async ({ body }, app) => {
+export default defineOperation("acknowledgeDone", async ({ body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (!body || typeof body !== "object") {
     app.log.warn("acknowledge-done rejected: missing request body");
     return { status: 400, body: { ok: false, error: "featureKey is required" } };

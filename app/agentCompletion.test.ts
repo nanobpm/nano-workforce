@@ -328,6 +328,35 @@ test("a HUMAN operator completes a feature escalation via the SAME attributed re
   assertEquals(row.reversible, 0, "a human completion is the authority (not reversible)");
 });
 
+test("issue #1189: only the assignee, a candidate, or an operator answers; answeredBy is the verified caller", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine, completed } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice", escalationCandidateGroup: "acme:api" } } as any,
+  ]);
+  const bob = { kind: "user" as const, username: "bob", roles: [], groups: [], claims: {} };
+  const refused = await completeEscalationAsHuman(data, engine, {
+    userTaskKey: "ut-1",
+    operatorId: "bob",
+    caller: bob,
+    variables: { resolution: "answer", answer: "x" },
+  });
+  assertEquals(refused.ok, false);
+  assertEquals(refused.forbidden?.status, 403);
+  assertEquals(completed.length, 0, "a stranger never resumes the run");
+  assertEquals(stores.task_completions.rows.length, 0, "nor is attributed");
+
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  const ok = await completeEscalationAsHuman(data, engine, {
+    userTaskKey: "ut-1",
+    operatorId: "alice",
+    caller: alice,
+    variables: { resolution: "answer", answer: "use v2" },
+  });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
+});
+
 test("feature-blocked is HUMAN-completable but NOT agent-completable (issue #332)", async () => {
   // Issue #332 folded the bespoke `acknowledge-blocked` door onto the canonical human completer, so a
   // HUMAN operator retires a blocked run through `completeEscalationAsHuman`. It stays OUTSIDE the agent

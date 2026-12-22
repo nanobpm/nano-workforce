@@ -22,6 +22,7 @@
 
 import { readFileSync } from "node:fs";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
@@ -29,6 +30,7 @@ import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDelivery
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
+import { mayCompleteTask, taskOwnership } from "./identity.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
@@ -702,6 +704,8 @@ export interface AgentCompleteResult {
   completionId?: number;
   userTaskKey?: string;
   elementId?: string;
+  /** Issue #1189: the verified caller is not the task's assignee, a candidate, or an operator. */
+  forbidden?: { status: 403; body: Record<string, unknown> };
 }
 
 /** Resolve a parked escalation user task by key: return its `elementId` if it is one of the `allowed`
@@ -768,7 +772,7 @@ async function resolveEscalationTask(
   userTaskKey: string,
   allowed: ReadonlySet<string> = ESCALATION_TASK_ELEMENTS,
   processInstanceKey?: string,
-): Promise<{ ok: true; elementId: string; processInstanceKey: string | null } | { ok: false; reason: string }> {
+): Promise<{ ok: true; elementId: string; processInstanceKey: string | null; variables: Record<string, unknown> } | { ok: false; reason: string }> {
   // Issue #1194: an UNFILTERED `openUserTasks()` returns only the engine's first search page (100), so
   // on an engine carrying >100 unrelated open user tasks a newer escalation is never found and a bare-key
   // door 404s. Never rely on the unscoped scan when the owning instance is knowable: a bare-key caller's
@@ -792,7 +796,7 @@ async function resolveEscalationTask(
   if (!match.elementId || !isCompletableElement(match.elementId, allowed)) {
     return { ok: false, reason: "not a completable task" };
   }
-  return { ok: true, elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null };
+  return { ok: true, elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null, variables: match.variables ?? {} };
 }
 
 /** The owning process instance the poller projected for a user task (`user_tasks.process_key`), or
@@ -903,7 +907,7 @@ export async function completeEscalationAsAgent(
 export async function completeEscalationAsHuman(
   data: DataLayer,
   engine: EngineClient,
-  input: { userTaskKey: string; variables: Record<string, unknown>; operatorId: string; processInstanceKey?: string },
+  input: { userTaskKey: string; variables: Record<string, unknown>; operatorId: string; processInstanceKey?: string; caller?: Caller },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
   if (!userTaskKey) return { ok: false, reason: "userTaskKey is required" };
@@ -912,6 +916,11 @@ export async function completeEscalationAsHuman(
 
   const resolved = await resolveEscalationTask(data, engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
   if (!resolved.ok) return resolved;
+
+  // Issue #1189: an escalation is owned by people — the assignee (the submitter), a member of the
+  // repo's candidate group, or an operator may answer it. Anonymous (auth disabled) is unchanged.
+  const gate = mayCompleteTask(input.caller, taskOwnership(resolved.variables));
+  if (!gate.ok) return { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };

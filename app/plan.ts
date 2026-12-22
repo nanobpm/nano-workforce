@@ -34,6 +34,7 @@ import {
   fetchDefaultBranch,
   fetchIssueTitle,
 } from "./github.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
@@ -951,6 +952,8 @@ function assertAcyclic(adjacency: Map<string, Set<string>>): void {
  * the preflight's timers fire off (derived once, via {@link readinessTimeout}, from the same probes)
  * so a never-publishing producer escalates in bounded time instead of wedging the dependent. */
 export interface StartPlanOptions {
+  /** Issue #1189: who submitted the run and who owns its escalations (from the verified caller). */
+  ownership?: EscalationOwnership;
   readinessProbes?: ReadinessProbe[];
   probeTimeout?: string;
   probePollEvery?: string;
@@ -1129,7 +1132,10 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
     // Bound on the repo-lock wait (issue #1318): the `lock-wait` subprocess's drain-timeout boundary.
     lockDrainTimeout: LOCK_DRAIN_TIMEOUT,
-    escalationAssignee: null,
+    escalationAssignee: opts.ownership?.escalationAssignee ?? null,
+    // Issue #1189: the submitter and the repo team that may answer this run's escalations.
+    submittedBy: opts.ownership?.submittedBy ?? null,
+    escalationCandidateGroup: opts.ownership?.escalationCandidateGroup ?? DEFAULT_ESCALATION_GROUP,
     // Opt-in escalation steward (issue #889): carried on the instance so child processes inherit it,
     // AND persisted on the `plans` row (the durable source the steward's eligibility reads), so an
     // agent-completion clobber of the variable can never silently opt an epic in or out (#887/#888).

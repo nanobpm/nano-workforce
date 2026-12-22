@@ -198,6 +198,10 @@ components:
             Why the app (or an operator) last cancelled this PR's current loop instance (issue #943),
             naming the successor/outcome; null when never. An `orphaned` status means the loop ended
             with no recorded reason, successor, or escalation.
+        submittedBy:
+          type: string
+          nullable: true
+          description: "Who submitted this PR's convergence loop (issue #1189): the verified caller's username or client id. Null when auth is disabled, the run predates it, or the PR came from a feature/epic (see the run's own submittedBy)."
         prKey:
           type: string
         repo:
@@ -453,6 +457,10 @@ components:
       properties:
         key:
           type: string
+        submittedBy:
+          type: string
+          nullable: true
+          description: "Who submitted the run (issue #1189): the verified caller's username or client id. Null when auth is disabled or the run predates it."
         kind:
           type: string
           enum: [feature, epic, pr, delivery]
@@ -1364,6 +1372,10 @@ components:
         - prs
         - processInstanceKey
       properties:
+        submittedBy:
+          type: string
+          nullable: true
+          description: "Who submitted the origin request (issue #1189): the verified caller's username or client id. Null when auth is disabled or the run predates it."
         processInstanceKey:
           type: string
           nullable: true
@@ -4952,7 +4964,7 @@ components:
             - $ref: "#/components/schemas/EscalationAnswerTrialMergeDecision"
         operator:
           type: string
-          description: Optional operator handle recorded in the attribution ledger; defaults to "operator".
+          description: "Deprecated and ignored (issue #1189) — the answerer recorded in the attribution ledger is the verified caller (username or client id), or \"operator\" when auth is disabled."
     WorkersView:
       type: object
       description: Per-job-type worker supply and demand (issue 989), in the list envelope.
@@ -12725,7 +12737,7 @@ paths:
                           type: string
                 operator:
                   type: string
-                  description: Optional operator handle recorded in the attribution ledger; defaults to "operator".
+                  description: 'Deprecated and ignored (issue #1189) — the answerer recorded in the attribution ledger is the verified caller (username or client id), or "operator" when auth is disabled.'
               # END generated:mcp-body
       responses:
         "200":

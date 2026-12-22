@@ -59,7 +59,7 @@ import {
 } from "./deliveryGraph.ts";
 import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
-import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
+import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
@@ -3788,7 +3788,7 @@ function humanBodyLines(el: string, displayName: string, formId: string, singleE
     // before it ever reaches here, so this is defence in depth, not the only gate.
     `          <zeebe:formDefinition ${attr("formId", formId)} />`,
     "          <zeebe:userTask />",
-    `          <zeebe:assignmentDefinition candidateGroups="operators" ${attr("assignee", assignee)} />`,
+    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} ${attr("assignee", assignee)} />`,
     "          <zeebe:ioMapping>",
     `            <zeebe:output ${attr("source", '="completed"')} target="humanOutcome" />`,
     `            <zeebe:output ${attr("source", valueSource)} target="humanEmitValue" />`,
@@ -4099,7 +4099,7 @@ function escalationTaskLines(
     "        <bpmn:extensionElements>",
     `          <zeebe:formDefinition formId="${form}" />`,
     "          <zeebe:userTask />",
-    '          <zeebe:assignmentDefinition candidateGroups="operators" />',
+    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} />`,
     "          <zeebe:ioMapping>",
     ...inputs,
     ...outputs,

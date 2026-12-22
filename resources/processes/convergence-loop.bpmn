@@ -28,6 +28,9 @@
           <nano:extend name="prNumber" type="integer" />
           <nano:extend name="prUrl" type="string" />
           <nano:extend name="prKey" type="string" />
+          <nano:extend name="submittedBy" type="string" optional="true" />
+          <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="round" type="integer" />
           <nano:extend name="maxRounds" type="integer" />
@@ -543,7 +546,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="issue-claim-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="claimResolution" />
           <zeebe:output source="=resolution = &#34;takeover&#34;" target="claimTakeover" />
@@ -698,7 +701,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="lock-drain-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="lockDrainResolution" />
           <zeebe:output source="=null" target="resolution" />

@@ -31,6 +31,7 @@
 
 import { type AutoResolveEscalationsSource, explicitAutoResolveEscalations, resolveAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { fetchDefaultBranch } from "../app/github.ts";
+import { admitSubmitter, escalationOwnership, recordSubmitter } from "../app/identity.ts";
 import {
   admitPlan,
   admitPlanErrorResponse,
@@ -57,7 +58,7 @@ interface EpicMember {
   autoResolveEscalationsSource: AutoResolveEscalationsSource;
 }
 
-export default defineOperation("startEpicSet", async ({ body }, app) => {
+export default defineOperation("startEpicSet", async ({ body, caller }, app) => {
   // A directly-invoked delegate (or a missing body) leaves `body` undefined — guard so that is a 400,
   // not a 500 from destructuring. The runtime validates a well-formed body against openapi.yaml.
   if (!body || typeof body !== "object" || !Array.isArray(body.epics)) {
@@ -183,6 +184,17 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
       throw err;
     }
   }
+
+  // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
+  // checked before anything is staged, and the submitter is recorded for the deferred lowering.
+  for (const a of admitted) {
+    const access = await admitSubmitter(caller, a.parsed.repo);
+    if (!access.ok) {
+      app.log.warn("start-epic-set rejected: repo access", { repo: a.parsed.repo, status: access.status });
+      return { status: access.status, body: access.body };
+    }
+  }
+  for (const a of admitted) recordSubmitter(app.data, a.parsed.planKey, "epic", escalationOwnership(caller, a.parsed.repo));
 
   // ── Step 4: STAGE the admitted set + validated edges FK-free (idempotent), THEN lower it (step 5).
   // Staging first keeps the door crash-safe: `admitted_epics` / `admitted_plan_deps` carry exactly

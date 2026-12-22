@@ -14,6 +14,7 @@ import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -463,6 +464,8 @@ export async function submitPr(
   /** Issue #1379: `false` ONLY for automatic orphan adoption — an unattended enrollment must never write
    *  a convergence cutoff that would void an operator's `leave:` answer recorded around it. */
   clearRelease = true,
+  /** Issue #1189: the submitter and escalation owner from the verified caller (operator doors only). */
+  ownership: EscalationOwnership | null = null,
 ) {
   // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
   // reconciler can never grant between this admission being decided and being recorded.
@@ -482,7 +485,7 @@ export async function submitPr(
   return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
     recordStep("lock-wait", Date.now() - lockWaitStart);
     try {
-      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
+      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, ownership);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
       // Best-effort: the loop is already live (a live loop is never an orphan), so a failed clear only
       // risks hiding a LATER accidental loss of this PR — log it rather than fail a started loop.
@@ -518,6 +521,7 @@ async function submitPrCritical(
   customInstructions: string | null = null,
   agentSlaArg: ResolvedAgentSla | null = null,
   releaseHold = false,
+  ownership: EscalationOwnership | null = null,
 ) {
   // Merge intent (issue #916): `autoMerge` is the CANONICAL positive form end to end — the same name
   // the feature/convergence-loop/plan-fanout doors accept. The legacy inverted `convergeOnly`
@@ -1058,6 +1062,11 @@ async function submitPrCritical(
     // "## Operator custom instructions" block the implement cell uses. Null when none was supplied;
     // persists on the instance, so reconverge re-dispatches and later rounds keep carrying it.
     customInstructions: instructions,
+    // Issue #1189: who submitted the run; its escalations are assigned to them and offered to the
+    // repo's team. Absent (auto-enrolled/internal) → unassigned, `operators` (unchanged).
+    submittedBy: ownership?.submittedBy ?? null,
+    escalationAssignee: ownership?.escalationAssignee ?? null,
+    escalationCandidateGroup: ownership?.escalationCandidateGroup ?? DEFAULT_ESCALATION_GROUP,
     // Host-git provisioning (c8ctl): deliver the repository envelope so the `senior:pr-review`
     // harness clones an isolated workspace checked out on the PR head branch. Spread last so an
     // unresolved head (`{}`) leaves the other vars untouched.

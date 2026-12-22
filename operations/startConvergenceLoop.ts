@@ -20,6 +20,7 @@ import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
+import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
 import { submitPr } from "../app/prSubmit.ts";
 import { clampRounds } from "../app/rounds.ts";
@@ -38,7 +39,7 @@ export default defineOperation("startConvergenceLoop", async (input, app) =>
 
 type Handler = Parameters<typeof defineOperation<"startConvergenceLoop">>[1];
 
-async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
+async function startConvergence(...[{ body, caller }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -50,6 +51,12 @@ async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promis
   if (!parsed) {
     app.log.warn("start-convergence rejected: unparseable PR reference", { raw });
     return { status: 400, body: { error: "could not parse PR (use owner/repo#123 or a PR URL)" } };
+  }
+  // Issue #1189: the caller must have write access to the repo on GitHub (auth off → unchanged).
+  const access = await admitSubmitter(caller, parsed.repo);
+  if (!access.ok) {
+    app.log.warn("start-convergence rejected: repo access", { prKey: parsed.prKey, status: access.status });
+    return { status: access.status, body: access.body };
   }
   // Fork preflight (issues #969, #1441): a cross-repo (fork) PR is converged by cloning (and pushing
   // to) the fork, which needs the author to allow maintainer edits. A fork without that permission, or
@@ -128,7 +135,7 @@ async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promis
       app.data,
       parsed.prKey,
       autoAccept.value,
-      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true),
+      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, access.ownership),
       (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
     );
     autoAcceptBefore = admitted.before;
@@ -137,6 +144,7 @@ async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promis
     // a failed request's policy active), inside serialized admission (issue #1259 review).
     if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
+    if (!("alreadyRunning" in r && r.alreadyRunning === true)) recordSubmitter(app.data, parsed.prKey, "converge", access.ownership);
     return r;
   });
   app.log.info("convergence loop started", {

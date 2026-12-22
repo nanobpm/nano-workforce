@@ -39,6 +39,8 @@
 
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
+import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/prTermination.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
@@ -72,13 +74,31 @@ async function readEngineLiveness(app: AppApi, processInstanceKey: string): Prom
   }
 }
 
-export default defineOperation("cancelInstance", async ({ req, body }, app) => {
+export default defineOperation("cancelInstance", async ({ req, body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
     app.log.warn("cancelInstance rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  return cancelTrackedRun(app, body, "/actions/cancel");
+  return cancelTrackedRun(app, body, "/actions/cancel", caller);
 });
+
+/** The `owner/repo` a run instance works on (its `repo` process variable), or null when unknown. */
+async function instanceRepo(app: AppApi, processInstanceKey: string): Promise<string | null> {
+  try {
+    const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });
+    for (const r of rows) {
+      const v: unknown = JSON.parse(r.value);
+      if (typeof v === "string" && /^[^/\s]+\/[^/\s]+$/.test(v.trim())) return v.trim();
+    }
+  } catch {
+    // Unreadable → no repo check; the operator-role gate still applies.
+  }
+  return null;
+}
 
 /** The ONE record-consistent cancel implementation shared by every cancel door (this guarded API/MCP
  * door and the unguarded page door `/actions/cancel-pr`, operations/cancelPrRun.ts), so both stamp
@@ -87,6 +107,7 @@ export async function cancelTrackedRun(
   app: AppApi,
   body: unknown,
   door: string,
+  caller?: Caller,
 ): Promise<{ status: number; body: CancelInstanceResponse }> {
   if (!app.data) {
     app.log.warn("cancelInstance: no data source configured — cannot reconcile the record");
@@ -101,6 +122,16 @@ export async function cancelTrackedRun(
   const processInstanceKey = typeof raw === "string" ? raw.trim() : "";
   if (!processInstanceKey) {
     return { status: 400, body: { error: "processInstanceKey is required and must be a string" } };
+  }
+
+  // Issue #1189: a verified user must also have write access to the run's repo on GitHub (Camunda has
+  // no "repo" resource). The repo is the instance's `repo` variable; auth off → skipped, unchanged.
+  if (caller && caller.kind === "user") {
+    const repo = await instanceRepo(app, processInstanceKey);
+    if (repo) {
+      const access = await repoAccess.check(caller, repo);
+      if (!access.ok) return { status: access.status, body: access.body };
+    }
   }
 
   // Resolve which tracked aggregate (PR / plan / feature run / …) this key belongs to BEFORE we touch
