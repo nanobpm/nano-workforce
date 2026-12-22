@@ -162,6 +162,24 @@ test("liveness-check: a CLOSED read refreshed to MERGED publishes prGone=merged"
   assert.equal(updates.some(([, p]) => p.status === "abandoned"), false);
 });
 
+// PR #1864 review: the gate's false verdict wins even when the confirming read itself is CLOSED — a close
+// intent recorded during that read means the nudge is pending, so the run must not be abandoned.
+test("liveness-check: a close intent appearing during a CLOSED confirming read is not gone", async () => {
+  const rows = [{ pr_key: "o/r#1", process_key: "PI-1", status: "converging" }];
+  const { app, updates } = fakeApp(rows);
+  let intentReads = 0;
+  const base = (app as { data: { table: (n: string, k: string) => unknown; open: unknown } }).data;
+  const withIntent = {
+    ...(app as object),
+    data: { ...base, table: (n: string, k: string) => (n === "pr_close_intents" ? { get: async () => (intentReads++ === 0 ? undefined : { pr_key: "o/r#1", state: "closed-observed", head: "h1", requested_at: "t", updated_at: "t" }) } : base.table(n, k)) },
+  };
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "closed" }) });
+  // biome-ignore lint/plugin: test double
+  assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), withIntent as never)).prGone, "");
+  assert.equal(rows[0].status, "converging");
+  assert.equal(updates.length, 0);
+});
+
 // PR #1791 review: abandonment is OWNER-bound. A resubmission that replaces the sampled run after the
 // liveness read (here: right after persistGone samples the owner) is a live run, so the straggler's
 // abandon must write nothing onto the replacement's row.
