@@ -1,3 +1,10 @@
+## [0.334.1](https://github.com/nanobpm/nano-workforce/compare/v0.334.0...v0.334.1) (2026-12-22)
+
+### Bug Fixes
+
+* **readiness:** settle an issue left open after its feature run delivered ([#1527](https://github.com/nanobpm/nano-workforce/issues/1527)) ([e72f67e](https://github.com/nanobpm/nano-workforce/commit/e72f67e0d75cba66827c5a7e2d6ea351289ec416)), closes [#1511](https://github.com/nanobpm/nano-workforce/issues/1511)
+* **scope:** pass all live operator rulings to the scope classifier ([#1809](https://github.com/nanobpm/nano-workforce/issues/1809)) ([f99cef5](https://github.com/nanobpm/nano-workforce/commit/f99cef5b428255cf217e1cc769e2cc3bb8aa13f5)), closes [#1794](https://github.com/nanobpm/nano-workforce/issues/1794)
+
 ## [0.334.0](https://github.com/nanobpm/nano-workforce/compare/v0.333.5...v0.334.0) (2026-12-22)
 
 ### Features
