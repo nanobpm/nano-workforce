@@ -18,10 +18,10 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, type Mergeability, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
-import { replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
+import { MANUAL_DEQUEUE_STATE, replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { mergeLaneDecisionForPr, parseTogglePending, trackConflictHotspot } from "../../app/mergeStage.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
@@ -274,7 +274,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
-  let mergeState = classifyMergeability(st, protocol ?? undefined);
+  let mergeState: Mergeability | typeof MANUAL_DEQUEUE_STATE = classifyMergeability(st, protocol ?? undefined);
 
   // Issue #951 review: a `blocked` verdict on the OLD head while an accepted update-branch is still
   // pending is a stale-read, not a real block — the poller's behind-base remedy is holding that head
@@ -289,12 +289,23 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // merge-group skew/cap decision must enter fix-ci, not `ready` → attempt-merge (re-enqueue).
   // Retry-safe (issue #1391 review): a marker this SAME job wrote before a failed completion replays.
   let skewOverride: ReturnType<typeof replayableSkewRoute> = null;
-  if (mergeState === "ready" && st.headRefOid) {
-    const rows = await Promise.resolve()
-      .then(() => app.data.table("merges", "id").find({ pr_key: job.variables.prKey }))
-      .catch(() => []);
-    skewOverride = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
-    if (skewOverride !== null) mergeState = "blocked";
+  // Issue #1465: a person's pending queue removal overrides ANY verdict (escalate, never remediate
+  // behind them); check-failure routes still only override `ready`.
+  if (st.headRefOid) {
+    // An unreadable audit is NOT "no manual removal": let it fail the job (retried) rather than
+    // return `ready` and re-queue a PR a person removed (issue #1465 review).
+    const rows = await app.data.table("merges", "id").find({ pr_key: job.variables.prKey });
+    const o = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
+    if (o !== null && o.route.decision === "manual") {
+      skewOverride = o;
+      mergeState = MANUAL_DEQUEUE_STATE;
+    } else if (o !== null && (mergeState === "ready" || (o.route.decision === "own-failure" && (mergeState === "waiting" || mergeState === "blocked")))) {
+      // A confirmed own failure routes to fix-ci from a `waiting` verdict too (a token-mode read can
+      // classify a red head `waiting`), and from `blocked` so the decision is consumed rather than
+      // replayed after a later green reattempt; the update-pending hold below still defers it (issue #1465 review).
+      skewOverride = o;
+      mergeState = "blocked";
+    }
   }
 
   // PR #1480 review: an app-owned draft toggle (fresh-head-run nudge) stranded in draft on THIS head
@@ -343,7 +354,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     mergeStateStatus: st.mergeStateStatus,
   });
 
-  if (skewOverride !== null && mergeState === "blocked" && !skewOverride.alreadyRouted) {
+  if (skewOverride !== null && (mergeState === "blocked" || mergeState === MANUAL_DEQUEUE_STATE) && !skewOverride.alreadyRouted) {
     // The job's completion IS the handoff to fix-ci: consume the decision, keyed by this job so a
     // retry after a failed completion replays `blocked` instead of re-enqueueing (best-effort).
     await Promise.resolve()

@@ -134,4 +134,7 @@ test("unexplainedQueueAbsence: only a non-conflict confirmed absence with no mer
   assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "DIRTY" }, null), false);
   assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, { decision: "skew" }), false);
   assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: null, mergeStateStatus: "BLOCKED" }, null), false);
+  // #1465 review: an unclassified automated removal is unexplained; known reasons are not.
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, { decision: null, removal: "other" }), true);
+  assertEquals(unexplainedQueueAbsence({ mergeQueueEntry: false, mergeStateStatus: "BLOCKED" }, { decision: null, removal: "base_changed" }), false);
 });

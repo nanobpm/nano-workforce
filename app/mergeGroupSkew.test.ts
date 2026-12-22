@@ -1,15 +1,18 @@
 // Issue #1391: a deterministic merge-group failure (skew vs main) must route to a fix round instead
-// of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate is never counted.
+import assert from "node:assert/strict";
+// of re-enqueueing forever; a transient one still re-enqueues; an innocent batch-mate re-enqueues
+// but still spends the retry budget (issue #1465).
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import {
+  disambiguateByTrialMerge,
+  INNOCENT_CYCLE_CAP,
+  isMergeGroupPending,
   attributeFailure,
   replayableSkewRoute,
   routedRow,
   skewRouteOverride,
   decideEviction,
-  disambiguateByTrialMerge,
-  INNOCENT_CYCLE_CAP,
   EVICTION_CYCLE_CAP,
   evictionRecord,
   MERGE_GROUP_FAILED_OUTCOME,
@@ -20,7 +23,6 @@ import {
   skewFixBrief,
   type EvictionDecision,
   type MergeGroupFailure,
-  isMergeGroupPending,
 } from "./mergeGroupSkew.ts";
 
 const HEAD = "a".repeat(40);
@@ -36,7 +38,7 @@ function row(id: number, failures: MergeGroupFailure[], decision: EvictionDecisi
 }
 
 test("first deterministic eviction re-enqueues; the second with the same check on a green, unchanged head is skew", () => {
-  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "culprit" as const };
+  const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" as const };
   assertEquals(decideEviction([], cur), "transient");
   assertEquals(decideEviction([row(1, [mig], "transient")], cur), "skew");
 });
@@ -55,13 +57,28 @@ test("the evict→re-enqueue cycle is capped without a head change", () => {
   assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
 });
 
-test("innocent batch-mates are neither counted nor routed; a routing marker resets the count", () => {
+test("innocent batch-mates re-enqueue but spend the retry budget; they are no skew evidence; a routing marker resets", () => {
   const cur = { head: HEAD, headGreen: true, failures: [mig], attribution: "innocent" as const };
   assertEquals(decideEviction([row(1, [mig], "transient")], cur), "innocent");
-  // Innocent rows don't count towards a later skew.
+  // Issue #1465 review: repeated innocent evictions count toward the cap — never re-queue forever.
+  assertEquals(decideEviction([row(1, [mig], "innocent"), row(2, [mig], "innocent")], cur), "cap");
+  // Innocent rows are no evidence of a skew on this PR.
   const counted = { ...cur, attribution: "unattributed" as const };
-  assertEquals(decideEviction([row(1, [mig], "innocent"), row(2, [mig], "innocent")], counted), "transient");
+  assertEquals(decideEviction([row(1, [mig], "innocent")], counted), "transient");
   assertEquals(decideEviction([row(1, [mig], "transient"), { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], counted), "transient");
+});
+
+test("own-head failure wins over an innocent attribution (issue #1465 review)", () => {
+  const cur = { head: HEAD, headGreen: false, failures: [mig], attribution: "innocent" as const, ownFailing: ["check-migrations"] };
+  assertEquals(decideEviction([], cur), "own-failure");
+});
+
+test("a manual dequeue stays pending across a head change until routed (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  assertEquals(pendingSkewRoute([manual], "b".repeat(40))?.decision, "manual");
+  assertEquals(pendingSkewRoute([manual, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], "b".repeat(40)), null);
+  // A check-failure decision still expires on a head change.
+  assertEquals(pendingSkewRoute([row(1, [mig], "skew")], "b".repeat(40)), null);
 });
 
 test("attribution: the log naming our file is culprit; naming a batch-mate's, or another PR's group, is innocent", () => {
@@ -101,7 +118,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
     lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: `gh-readonly-queue/main/pr-1-g${rows.length}` }),
-    prFiles: async () => ["db/migrations/175_foo.sql"],
+    prFiles: async () => ["app/x.ts"],
     otherPrFiles: async () => [],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
       rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
@@ -117,7 +134,7 @@ test("recordMergeGroupEviction: two deterministic evictions of a green head reco
   assertEquals(rows.length, 2);
 });
 
-test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and never routes", async () => {
+test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent, then caps the re-queues", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   const ports = {
     lockKey: "t",
@@ -130,8 +147,9 @@ test("recordMergeGroupEviction: a batch-mate's failure is recorded innocent and 
     },
   };
   const st = { headRefOid: HEAD, failingCheckNames: [] };
-  for (let i = 0; i < INNOCENT_CYCLE_CAP - 1; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
+  for (let i = 0; i < EVICTION_CYCLE_CAP - 1; i++) assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "innocent");
   assertEquals(pendingSkewRoute(rows, HEAD), null);
+  assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "cap");
 });
 
 test("recordMergeGroupEviction: a retried classification of the SAME merge group never double-counts (PR #1395 review)", async () => {
@@ -140,7 +158,7 @@ test("recordMergeGroupEviction: a retried classification of the SAME merge group
     lockKey: "t",
     readRows: async () => rows,
     fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-abc" }),
-    prFiles: async () => ["db/migrations/175_foo.sql"],
+    prFiles: async () => ["app/x.ts"],
     otherPrFiles: async () => [],
     insert: async (r: { outcome: string; method: string; detail: string }) => {
       rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
@@ -202,19 +220,238 @@ test("recordMergeGroupEviction: concurrent classifiers of one merge group (polle
   const st = { headRefOid: HEAD, failingCheckNames: [] };
   const [a, b] = await Promise.all([recordMergeGroupEviction(ports, st, null), recordMergeGroupEviction(ports, st, null)]);
   assertEquals(rows.length, 1);
-  assertEquals([a?.decision, b?.decision], ["transient", "transient"]);
+  // The log names the PR's own file → its own failure (issue #1465), recorded once.
+  assertEquals([a?.decision, b?.decision], ["own-failure", "own-failure"]);
+});
+
+
+test("cap: counted evictions accumulate per PR across retries with new heads (#1395 answer)", () => {
+  const mig = { name: "check-migrations", excerpt: "" };
+  const rows = [row(1, [mig], "transient", "b".repeat(40)), row(2, [mig], "transient", "c".repeat(40))];
+  assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
+});
+
+test("an unconsumed manual dequeue is not masked by a LATER check-failure record (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  assertEquals(pendingSkewRoute([manual, row(2, [mig], "transient")], HEAD)?.decision, "manual");
+  assertEquals(pendingSkewRoute([manual, row(2, [mig], "transient", "b".repeat(40))], HEAD)?.decision, "manual");
+  // A routing marker after the manual still consumes it.
+  assertEquals(pendingSkewRoute([manual, { id: 2, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }, row(3, [mig], "transient")], HEAD), null);
+});
+
+test("recordMergeGroupEviction: a confirmed check-failure removal with no readable job is still recorded and capped (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "t-nojob",
+    readRows: async () => rows,
+    fetchFailures: async () => null,
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.decision, "transient");
+  // The same removal event re-classified never re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t2"))?.decision, "cap");
+  // Zero retry budget: the first unreadable check-failure removal already caps.
+  rows.length = 0;
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 1, "removal:t3"))?.decision, "cap");
+});
+
+test("recordMergeGroupEviction: a confirmed removal whose diagnostic read REJECTS is still counted (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "rej",
+    readRows: async () => rows,
+    fetchFailures: async (): Promise<null> => {
+      throw new Error("Actions API timeout");
+    },
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 1, "removal:t1"))?.decision, "cap");
+  assertEquals(rows.length, 1);
+  // Without a confirmed removal the rejection still propagates (nothing to count).
+  await assert.rejects(recordMergeGroupEviction({ ...ports, lockKey: "rej2" }, st, null));
+});
+
+test("recordMergeGroupEviction: one removal keeps one identity whether or not its jobs are readable (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "stable",
+    readRows: async () => rows,
+    fetchFailures: async () => (readable ? { failures: [mig], group: "gh-readonly-queue/main/pr-1-x" } : null),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, true);
+  readable = true;
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, false);
+  assertEquals(rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length, 1);
+  // Readable first, then a ref-only observation (no removal identity) of the same drop: deduped via `ref`.
+  const rows2: typeof rows = [];
+  const p2 = { ...ports, lockKey: "stable2", readRows: async () => rows2, insert: async (r: { outcome: string; method: string; detail: string }) => void rows2.push({ id: rows2.length + 1, outcome: r.outcome, detail: r.detail }) };
+  assertEquals((await recordMergeGroupEviction(p2, st, null, 10, "removal:t2"))?.fresh, true);
+  assertEquals((await recordMergeGroupEviction(p2, st, null, 10))?.fresh, false);
+  assertEquals(rows2.length, 1);
+});
+
+test("decideEviction: the evidence-free placeholder is never same-check skew evidence (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "placeholder",
+    readRows: async () => rows,
+    fetchFailures: async () => null,
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:a"))?.decision, "transient");
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:b"))?.decision, "transient");
+});
+
+test("recordMergeGroupEviction: distinct confirmed removals sharing a merge-group ref each count (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "shared-ref",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-x" }),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: ["other"] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.decision, "transient");
+  const second = await recordMergeGroupEviction(ports, st, null, 2, "removal:t2");
+  assertEquals(second?.fresh, true);
+  assertEquals(second?.decision, "cap");
+});
+
+test("recordMergeGroupEviction: a ref-only record that already learned a confirmed removal never absorbs a DISTINCT removal (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "ref-first",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "G" }),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: ["other"] };
+  // G recorded before its timeline event (ref-only), then the event t1 is learned (alias, not counted).
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2))?.decision, "transient");
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  // A distinct removal t2 sharing ref G is a new eviction and reaches the cap.
+  const third = await recordMergeGroupEviction(ports, st, null, 2, "removal:t2");
+  assertEquals(third?.fresh, true);
+  assertEquals(third?.decision, "cap");
+  // Replaying t1 or t2 never re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t2"))?.fresh, false);
+});
+
+test("recordMergeGroupEviction: an evidence-free decision is promoted to own-failure once evidence names our file, counted once (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "promote",
+    readRows: async () => rows,
+    fetchFailures: async () => (readable ? { failures: [mig], group: "gh-readonly-queue/main/pr-1-y" } : null),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const promoted = await recordMergeGroupEviction(ports, st, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "own-failure");
+  // A further replay neither re-promotes nor re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, false);
+  assertEquals(rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length, 2);
+  // The promoted removal still counts ONCE against the budget: cap=3 allows one more re-queue.
+  assertEquals((await recordMergeGroupEviction({ ...ports, prFiles: async () => [] }, { ...st, failingCheckNames: ["x"] }, null, 3, "removal:t2"))?.decision, "transient");
+});
+
+test("replayableSkewRoute: a decision the job's marker did NOT consume is new, not a replay (issue #1465 review)", () => {
+  const skew = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "unattributed", "skew"), group: "G" }) };
+  const manual = { id: 2, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const skewRec = JSON.parse(skew.detail);
+  const rows = [skew, manual, { id: 3, ...routedRow(HEAD, skewRec, "42") }];
+  const retry = replayableSkewRoute(rows, HEAD, "main", "42");
+  assertEquals(retry?.route.decision, "manual");
+  assertEquals(retry?.alreadyRouted, false);
+});
+
+test("pendingSkewRoute: a marker consumes the NEWEST (promoted) record of its group, not the original (issue #1465 review)", () => {
+  const rec = (id: number, decision: EvictionDecision) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", decision), group: "R" }) });
+  const promoted = JSON.parse(rec(2, "own-failure").detail);
+  const rows = [rec(1, "transient"), rec(2, "own-failure"), { id: 3, ...routedRow(HEAD, promoted, "42") }];
+  assertEquals(pendingSkewRoute(rows, HEAD), null);
+});
+
+test("replayableSkewRoute: a retry replays the job's NEWEST marker, not its first (issue #1465 review)", () => {
+  const skew = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "unattributed", "skew"), group: "G" }) };
+  const manual = { id: 3, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const rows = [skew, { id: 2, ...routedRow(HEAD, JSON.parse(skew.detail), "42") }, manual, { id: 4, ...routedRow(HEAD, JSON.parse(manual.detail), "42") }];
+  const retry = replayableSkewRoute(rows, HEAD, "main", "42");
+  assertEquals(retry?.route.decision, "manual");
+  assertEquals(retry?.alreadyRouted, true);
+});
+
+test("pendingSkewRoute: a marker bound to the ORIGINAL record never consumes a removal recorded before a later promotion (issue #1465 review)", () => {
+  const rec = (id: number, decision: EvictionDecision) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", decision), group: "R" }) });
+  const cap = rec(1, "cap");
+  const manual = { id: 2, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const handed = pendingSkewRoute([cap], HEAD);
+  assertEquals(handed?.decision, "cap");
+  if (handed === null) return;
+  const rows = [cap, manual, rec(3, "own-failure"), { id: 4, ...routedRow(HEAD, handed, "42") }];
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "manual");
+});
+
+test("replayableSkewRoute: a retry keeps the job's routed MANUAL decision over a later own-failure record (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const handed = pendingSkewRoute([manual], HEAD);
+  if (handed === null) throw new Error("expected manual");
+  const own = (id: number) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", "own-failure"), group: "G2" }) });
+  // Appended AFTER the marker.
+  const after = replayableSkewRoute([manual, { id: 2, ...routedRow(HEAD, handed, "42") }, own(3)], HEAD, "main", "42");
+  assertEquals(after?.route.decision, "manual");
+  assertEquals(after?.alreadyRouted, true);
+  // Appended BEFORE the marker (between the read and the marker write).
+  const before = replayableSkewRoute([manual, own(2), { id: 3, ...routedRow(HEAD, handed, "42") }], HEAD, "main", "42");
+  assertEquals(before?.route.decision, "manual");
+  assertEquals(before?.alreadyRouted, true);
 });
 
 test("attribution: an unattributed failure stays unattributed with or without batch-mates (#1472 supersedes #1395)", () => {
   const failures = [{ name: "check-migrations", excerpt: "duplicate prefix" }];
   assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [["app/y.ts"]] }), "unattributed");
   assertEquals(attributeFailure({ failures, prFiles: ["app/x.ts"], otherPrFiles: [] }), "unattributed");
-});
-
-test("cap: counted evictions accumulate per PR across retries with new heads (#1395 answer)", () => {
-  const mig = { name: "check-migrations", excerpt: "" };
-  const rows = [row(1, [mig], "transient", "b".repeat(40)), row(2, [mig], "transient", "c".repeat(40))];
-  assertEquals(decideEviction(rows, { head: HEAD, headGreen: true, failures: [mig], attribution: "unattributed" }), "cap");
 });
 
 // Issue #1472: a whole-repo guard test (e.g. serialTx.test.ts flagging this PR's new `db.tx(`) names
@@ -257,13 +494,13 @@ function trialPorts(trial: "clean" | "suite-failed" | null, calls: string[][]) {
   };
 }
 
-test("recordMergeGroupEviction: the 1270 case — trial merge fails alone → culprit, counted, routes to skew (#1472)", async () => {
+test("recordMergeGroupEviction: the 1270 case — trial merge fails alone → culprit, an own failure routed at once (#1472, #1465)", async () => {
   const calls: string[][] = [];
   const { rows, ports } = trialPorts("suite-failed", calls);
   const st = { headRefOid: HEAD, failingCheckNames: [] };
   const first = await recordMergeGroupEviction(ports, st, null);
-  assertEquals([first?.record.attribution, first?.decision], ["culprit", "transient"]);
-  assertEquals((await recordMergeGroupEviction(ports, st, null))?.decision, "skew");
+  // Issue #1465: a culprit attribution is the PR's own failure — no re-queue round trip first.
+  assertEquals([first?.record.attribution, first?.decision], ["culprit", "own-failure"]);
   assertEquals(pendingSkewRoute(rows, HEAD)?.checks, ["typecheck + test (Node)"]);
   assertEquals(calls[0], ["typecheck + test (Node)@ci", HEAD]);
 });
@@ -288,14 +525,10 @@ test("liveness: INNOCENT_CYCLE_CAP innocent evictions of one unchanged head beco
   assertEquals(decideEviction(innocents, cur), "cap");
   const capRow = { id: 99, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify(evictionRecord(HEAD, [mig], "innocent", "cap")) };
   assertEquals(pendingSkewRoute([...innocents, capRow], HEAD)?.decision, "cap");
-  // A head change, or a routing marker, starts the innocent budget afresh.
-  assertEquals(decideEviction(innocents, { ...cur, head: "d".repeat(40) }), "innocent");
+  // Issue #1465: only a routing marker starts the budget afresh — a head change does not, so
+  // re-pushing can never reset the cap.
+  assertEquals(decideEviction(innocents, { ...cur, head: "d".repeat(40) }), "cap");
   assertEquals(decideEviction([...innocents, { id: 50, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: HEAD }], cur), "innocent");
-  // Returning to an earlier head after an intervening one also starts afresh: A…, B, then back to A.
-  const other = "d".repeat(40);
-  assertEquals(decideEviction([...innocents, row(60, [mig], "innocent", other)], cur), "innocent");
-  // A counted (non-innocent) eviction of another head in between resets it too.
-  assertEquals(decideEviction([...innocents, row(61, [mig], "transient", other)], cur), "innocent");
 });
 
 // Issue #1433: on 2026-12-17 PR 1268 (the culprit) and its batch-mate 1270 were BOTH recorded
@@ -370,4 +603,21 @@ test("recordMergeGroupEviction: an incomplete group's innocence is provisional �
   const got = await recordMergeGroupEviction(ports, st, null);
   assertEquals(rows.length, 1);
   assertEquals(got !== null && !isMergeGroupPending(got) && got.record.attribution === "innocent", false);
+});
+
+test("recordMergeGroupEviction: a check red on both the PR head and an incomplete group is a final own-failure (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "t-incomplete-own",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-own", complete: false }),
+    prFiles: async () => ["app/mine.ts"],
+    otherPrFiles: async () => [["db/migrations/175_foo.sql"]],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const got = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null);
+  assertEquals(got !== null && !isMergeGroupPending(got) ? got.decision : "pending", "own-failure");
+  assertEquals(rows.length, 1);
 });

@@ -116,19 +116,42 @@ test("landed-probe: a timer-won non-conflict eviction is recorded through the ca
   const seen: PrState[] = [];
   const rec = async (st: PrState) => {
     seen.push(st);
+    return null;
   };
   const dropped = { ...base, mergeQueueEntry: false };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, rec)).landedVerdict, "evicted");
   assertEquals(seen.length, 1);
-  // A conflict / closed PR is not a merge-group failure: not recorded.
+  // A conflicting departure is classified too (a person may have removed it; issue #1465) — the
+  // classifier itself skips the failed-job lookup for a DIRTY head. A closed PR is not recorded.
   await probe("a/b", 1, "", fake({ ...dropped, mergeStateStatus: "DIRTY" }), noComments, 0, rec);
   await probe("a/b", 1, "", fake({ ...base, state: "closed" }), noComments, 0, rec);
-  assertEquals(seen.length, 1);
+  assertEquals(seen.length, 2);
   // A recorder failure still re-arms.
   const boom = async () => {
     throw new Error("x");
   };
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, boom)).landedVerdict, "evicted");
+});
+
+test("landed-probe: an eviction (conflicting too) is classified and reports the dequeued mergeStatus (#1465)", async () => {
+  const seen: string[] = [];
+  const rec = async (st: PrState) => {
+    seen.push(st.mergeStateStatus ?? "");
+    return { classification: { decision: "manual" }, mergeStatus: "dequeued:manual" };
+  };
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeStateStatus: "DIRTY" }), noComments, 0, rec);
+  assertEquals(out.landedVerdict, "evicted");
+  assertEquals(out.mergeStatus, "dequeued:manual");
+  assertEquals(seen, ["DIRTY"]);
+});
+
+test("landed-probe: an evicted PR whose removal reason is unreadable escalates, never re-arms (#1465 review)", async () => {
+  const { RemovalReasonUnreadableError } = await import("../../app/mergeStage.ts");
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: false }), noComments, 0, async () => {
+    throw new RemovalReasonUnreadableError("a/b#1");
+  });
+  assertEquals(out.landedVerdict, "waiting");
+  assertEquals(out.mergeStatus, "dequeued:unknown");
 });
 
 test("an unexplained confirmed queue absence charges the shared recovery budget, then escalates once spent (#1474 review)", async () => {
@@ -144,9 +167,24 @@ test("an unexplained confirmed queue absence charges the shared recovery budget,
   assertEquals(second.landedVerdict, "waiting");
   assertEquals(charges.length, 1);
   // A classified merge-group failure is explained: it re-arms without touching the budget.
-  const explained = await probe("a/b", 1, "", absent, noComments, 0, async () => ({ decision: "skew" }), budget);
+  const explained = await probe("a/b", 1, "", absent, noComments, 0, async () => ({ classification: { decision: "skew" }, mergeStatus: null }), budget);
   assertEquals(explained.landedVerdict, "evicted");
   assertEquals(charges.length, 1);
+});
+
+test("repeated unclassified `other` queue removals spend the recovery budget, then escalate (#1465 review)", async () => {
+  const charges: string[] = [];
+  const max = 3;
+  const budget = { chargedByThisJob: async () => false, exhausted: async () => charges.length >= max, charge: async (d: string) => void charges.push(d) };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  const other = async () => ({ classification: { decision: null, removal: "other" }, mergeStatus: "dequeued:other" });
+  const verdicts: string[] = [];
+  for (let i = 0; i < max + 1; i++) verdicts.push((await probe("a/b", 1, "", absent, noComments, 0, other, budget)).landedVerdict);
+  assertEquals(verdicts, ["evicted", "evicted", "evicted", "waiting"]);
+  assertEquals(charges.length, max);
+  // The exhausted escalation still reports the departure, so the instance never stays `queued`.
+  assertEquals((await probe("a/b", 1, "", absent, noComments, 0, other, budget)).mergeStatus, "dequeued:other");
+  assertEquals((await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget)).mergeStatus, "dequeued:unknown");
 });
 
 test("a failed recovery-budget charge never re-arms an unexplained absence (#1474 closer look)", async () => {

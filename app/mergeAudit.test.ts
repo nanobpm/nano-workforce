@@ -2,7 +2,7 @@
 import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, queueObservationGeneration, recordDequeued, recordMergedOnce, recordUnlessRepeat } from "./mergeAudit.ts";
+import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, queueObservationGeneration, recordDequeued, recordMergedOnce, recordUnlessRepeat, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -218,4 +218,18 @@ test("hasOutstandingQueueEntry: an unknown or failing probe (or none) keeps an e
   assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", async () => null, later)) !== null, true);
   assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", () => Promise.reject(new Error("x")), later)) !== null, true);
   assertEquals((await hasOutstandingQueueEntry(seed(), "o/r#1", undefined, later)) !== null, true);
+});
+
+test("unpublishedDependencyWithdrawal: only the app's own newest dependency withdrawal replays (issue #1465 review)", () => {
+  const q = { id: 1, outcome: "queued", detail: "enqueued" };
+  const w = { id: 2, outcome: DEQUEUED_OUTCOME, detail: `${DEPENDENCY_WITHDRAWAL_PREFIX}o/r#9 open (removed)` };
+  assertEquals(unpublishedDependencyWithdrawal([q, w]), true);
+  // Unrelated audit noise after it does not end the window.
+  assertEquals(unpublishedDependencyWithdrawal([q, w, { id: 3, outcome: "review-pending", detail: "" }]), true);
+  // A later enqueue, or a recorded removal, does.
+  assertEquals(unpublishedDependencyWithdrawal([q, w, { id: 3, outcome: "queued", detail: "re-enqueued" }]), false);
+  assertEquals(unpublishedDependencyWithdrawal([q, w, { id: 3, outcome: "merge-group-failed", detail: "{}" }]), false);
+  // Any other dequeue is not ours to replay.
+  assertEquals(unpublishedDependencyWithdrawal([q, { id: 2, outcome: DEQUEUED_OUTCOME, detail: "merge intent withdrawn" }]), false);
+  assertEquals(unpublishedDependencyWithdrawal([q]), false);
 });

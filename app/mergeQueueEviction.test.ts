@@ -85,6 +85,8 @@ interface Fixture {
   enrolled: boolean;
   /** GitHub auto-merge request state: armed (and whether a disable sticks). Default: none armed. */
   autoMerge?: "none" | "armed-disarmable" | "armed-stuck";
+  /** `RemovedFromMergeQueueEvent` timeline nodes (issue #1465). Default: none recorded. */
+  removals?: unknown[];
 }
 function githubFetch(fx: Fixture) {
   return (url: string | URL | Request, _init?: RequestInit): Promise<Response> => {
@@ -96,6 +98,10 @@ function githubFetch(fx: Fixture) {
       if (q.includes("disablePullRequestAutoMerge")) {
         if (fx.autoMerge === "armed-disarmable") fx.autoMerge = "none";
         return json({ data: { disablePullRequestAutoMerge: { clientMutationId: null } } });
+      }
+      if (q.includes("REMOVED_FROM_MERGE_QUEUE_EVENT")) {
+        // The removal-timeline read: answered explicitly (an unreadable timeline fails closed).
+        return json({ data: { repository: { pullRequest: { timelineItems: { nodes: fx.removals ?? [] } } } } });
       }
       if (q.includes("autoMergeRequest")) {
         const armed = fx.autoMerge === "armed-disarmable" || fx.autoMerge === "armed-stuck";
@@ -398,6 +404,38 @@ test("PR #1314 review: a held queued PR whose PR-state read FAILS still attempts
   assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0, "unconfirmed → not recorded");
 });
 
+test("issue #1465 review: a person's removal while a dependency is pending is classified as manual, not a dependency withdrawal", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100), { ...queuedRow("o/r#200", 200), status: "reviewing" }];
+  stores["pr_dependencies"] = [{ id: 1, pr_key: "o/r#100", depends_on_key: "o/r#200", source: "declared" }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const removals = [{ __typename: "RemovedFromMergeQueueEvent", reason: "MANUAL", actor: { __typename: "User", login: "alice" }, createdAt: "2026-08-21T00:00:00Z" }];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false, removals }, () => pollMerges(data, engine, "tok"));
+  const outcomes = stores["merges"].map((r) => `${r.outcome}:${r.method ?? r.detail ?? ""}`);
+  assertEquals(outcomes.some((o) => o.includes("withdrawn: dependency")), false, `no dependency withdrawal: ${outcomes}`);
+  assertEquals(stores["merges"].some((r) => JSON.stringify(r).includes("manual")), true, `manual removal recorded: ${JSON.stringify(stores["merges"])}`);
+});
+
+test("issue #1465 review: a DIRTY PR still enrolled with a pending dependency is withdrawn, not treated as departed", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100), { ...queuedRow("o/r#200", 200), status: "reviewing" }];
+  stores["pr_dependencies"] = [{ id: 1, pr_key: "o/r#100", depends_on_key: "o/r#200", source: "declared" }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const withdrawals: string[] = [];
+  await withGithub({ mergeableState: "dirty", hasQueue: true, enrolled: true }, async () => {
+    const base = globalThis.fetch;
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const body = String(init?.body ?? "");
+      if (body.includes("dequeuePullRequest")) withdrawals.push("dequeue");
+      if (body.includes("autoMergeRequest")) withdrawals.push("disarm");
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok");
+  });
+  assertEquals(withdrawals.length > 0, true, "the still-enrolled PR is withdrawn ahead of its dependency");
+});
 // Issue #1474 review: poller-level coverage of the overdue missing-entry recovery and its bounded
 // budget. A seeded enqueue (`queued` ledger row) plus a controlled clock drives `pollMerges` itself,
 // not just the helpers it composes. Each test uses its own prKey: the unconfirmed-entry window is
