@@ -402,3 +402,16 @@ test("PR #1314 review: a held queued PR whose PR-state read FAILS still attempts
   assertEquals(withdrawals.length > 0, true, "the withdrawal is attempted despite the failed state read");
   assertEquals((stores["merges"] ?? []).filter((r) => r.outcome === "dequeued").length, 0, "unconfirmed → not recorded");
 });
+
+test("issue #1465 review: a person's removal while a dependency is pending is classified as manual, not a dependency withdrawal", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100), { ...queuedRow("o/r#200", 200), status: "reviewing" }];
+  stores["pr_dependencies"] = [{ id: 1, pr_key: "o/r#100", depends_on_key: "o/r#200", source: "declared" }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const removals = [{ __typename: "RemovedFromMergeQueueEvent", reason: "MANUAL", actor: { __typename: "User", login: "alice" }, createdAt: "2026-08-21T00:00:00Z" }];
+  await withGithub({ mergeableState: "blocked", hasQueue: true, enrolled: false, removals }, () => pollMerges(data, engine, "tok"));
+  const outcomes = stores["merges"].map((r) => `${r.outcome}:${r.method ?? r.detail ?? ""}`);
+  assertEquals(outcomes.some((o) => o.includes("withdrawn: dependency")), false, `no dependency withdrawal: ${outcomes}`);
+  assertEquals(stores["merges"].some((r) => JSON.stringify(r).includes("manual")), true, `manual removal recorded: ${JSON.stringify(stores["merges"])}`);
+});

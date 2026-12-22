@@ -64,3 +64,13 @@ for (const [label, insert, head] of [
     assertEquals(caught instanceof RemovalReasonUnreadableError, true);
   });
 }
+
+// Issue #1465 review: the prerequisite ledger read failing is as unreadable as the timeline itself.
+test("classifyMergeGroupEviction: a rejected ledger read throws RemovalReasonUnreadableError", async () => {
+  const data: any = { table: () => ({ find: async () => { throw new Error("db locked"); }, insert: async () => undefined }) };
+  let caught: unknown = null;
+  await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => []).catch((e) => {
+    caught = e;
+  });
+  assertEquals(caught instanceof RemovalReasonUnreadableError, true);
+});

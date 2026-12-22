@@ -5044,7 +5044,17 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // lock; if one is pending, pull it from the merge queue and re-arm (`merge-evicted` →
       // arm-merge), where `pr.merge`'s land-time dependency check parks it at `wait-deps`.
       const pendingDep = await withDependencyLock(prKey, () => firstPendingDependency(data, prKey, token));
-      if (pendingDep !== null) {
+      // An already-observed queue departure is classified FIRST (issue #1465 review): a person's
+      // removal during a pending dependency must reach the removal classification below, not be
+      // recorded as a dependency withdrawal and re-queued once the dependency clears. The same
+      // open-subscription guard applies before that path publishes.
+      const departed = queuedVerdict(st) === "evicted";
+      if (pendingDep !== null && departed && rest) {
+        const owner = pr.process_key != null ? String(pr.process_key) : "";
+        if (owner === "") continue;
+        if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+      }
+      if (pendingDep !== null && !departed) {
         // Only act into an OPEN `merge-evicted` subscription (PR #1137 review): `pr.merge` writes
         // `queued` BEFORE its job completes and the token reaches `wait-landed`. Dequeuing+flipping in
         // that window drops `merge-evicted` and strands the row at unscanned `merging`. Mirrors the
@@ -5161,7 +5171,10 @@ export async function classifyMergeGroupEviction(
 ): Promise<ClassifiedEviction | null> {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
-  const rows = await merges.find({ pr_key: prKey });
+  // The ledger read is a prerequisite of the removal timeline: its failure is just as unreadable.
+  const rows = await merges.find({ pr_key: prKey }).catch(() => {
+    throw new RemovalReasonUnreadableError(prKey);
+  });
   const since = outstandingQueueEntry(rows)?.since ?? null;
   // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable → reason-agnostic path.
