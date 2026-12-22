@@ -394,6 +394,11 @@ function normalize(seg: string[]): string[] {
     if (valueOpts === undefined) break;
     // `ionice -p PID` / `taskset -p MASK PID` act on an existing process: there is no wrapped command.
     if ((head === "ionice" || head === "taskset") && pidMode(argv.slice(1), valueOpts)) break;
+    // `command -v|-V NAME` only looks a command up; it never runs it.
+    if (head === "command") {
+      const own = argv.slice(1, argv.length - skipOptions(argv.slice(1), valueOpts).length);
+      if (own.some((a) => /^-[a-zA-Z]*[vV]/.test(a))) return [];
+    }
     let j = 1;
     // skip this wrapper's own options (and a timeout duration)
     while (j < argv.length && (argv[j].startsWith("-") || ENV_ASSIGN.test(argv[j]))) {
@@ -516,7 +521,9 @@ function cargo(args: string[]): Partial {
   let scope: CommandScope;
   if (has(rest, "-p", "--package")) scope = "package";
   else if (has(rest, "--workspace", "--all")) scope = "workspace";
-  else if (kind === "test" && (has(rest, "--test", "--lib", "--bin", "--example", "--bench") || operands(rest, CARGO_VALUE_OPTS).length > 0))
+  else if (
+    kind === "test" &&
+    (has(rest, "--test", "--lib", "--bin", "--example", "--bench", "--partition", "-E", "--filterset", "--skip") || operands(rest, CARGO_VALUE_OPTS).length > 0))
     scope = "targeted";
   else scope = kind === "query" || kind === "other" || kind === "unknown" ? "unknown" : "workspace";
   return { family: "cargo", kind, scope };
@@ -547,6 +554,12 @@ function npmLike(args: string[]): Partial {
   let rest = skipOptions(args, NPM_VALUE_OPTS);
   let sub = rest[0] ?? "";
   rest = rest.slice(1);
+  // `yarn workspace <name> <script…>`: a single-package invocation of the script.
+  const yarnWorkspace = sub === "workspace" && rest.length >= 2;
+  if (yarnWorkspace) {
+    sub = rest[1];
+    rest = rest.slice(2);
+  }
   if (sub === "run" || sub === "run-script") {
     rest = skipOptions(rest, NPM_VALUE_OPTS);
     sub = rest[0] ?? "";
@@ -577,7 +590,7 @@ function npmLike(args: string[]): Partial {
     else if (sub !== "") kind = "other";
   }
   let scope: CommandScope;
-  if (pkg) scope = "package";
+  if (pkg || yarnWorkspace) scope = "package";
   else if (all) scope = "workspace";
   else if (kind === "test" && operands(rest, NPM_VALUE_OPTS).length > 0) scope = "targeted";
   else if (kind === "query" || kind === "other" || kind === "unknown") scope = "unknown";
