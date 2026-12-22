@@ -224,12 +224,17 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // join — and be rolled back with — another handler's suspended `serialTx` transaction, because
     // `pr.scope-rulings` trusts only a COMMITTED adjudication once the escalation is retired.
     if (isConvergence) {
-      await serialSection(() => recordAdjudication(app.data, {
+      await serialSection(async () => {
+        // Re-read the attribution INSIDE the same serial section as the write (#1809 review): a ledger
+        // row seen earlier could have belonged to a since-rolled-back transaction, so only an
+        // attribution that is COMMITTED now may stamp an operator ruling.
+        const committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
+        await recordAdjudication(app.data, {
         prKey,
         question: target.question,
         answer,
-        adjudicatedBy: adjudicator?.id,
-        adjudicatedKind: adjudicator?.kind,
+        adjudicatedBy: committed?.id,
+        adjudicatedKind: committed?.kind,
         // Link the decision to the winning completion (issue #806 review) so a later revert of that
         // completion can tombstone it even when it is a FIRST-HAND agent answer with no
         // `source_adjudication_id`. INSERT-if-absent, so it pins to the original first-hand winner.
@@ -240,7 +245,8 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         // resurrect a stale adjudication after the reset (issue #806, Copilot review). Undefined when the
         // job carries no instance key — the fence then fails open, exactly like the staleness gate above.
         expectedProcessKey: jobProcessKey,
-      }));
+      });
+      });
     }
     // Fence the escalation/PR transitions on the run generation too (Copilot review of #806). The
     // ownership check above is READ-TIME — not atomic with these writes — so in the window between it

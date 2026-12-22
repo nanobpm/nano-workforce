@@ -29,6 +29,7 @@ import {
   type TaskCompletion,
   validateEscalationVariables,
 } from "./agentCompletion.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** A minimal in-memory `Table<T>`: AUTOINCREMENT ids on insert, structural `find`, `get`, `update`. */
 function memTable(rows: any[], key: string) {
@@ -665,6 +666,37 @@ test("reverting a FIRST-HAND agent completion tombstones the adjudication it pro
     typeof stores.pr_adjudications.rows[0].invalidated_at === "string" && stores.pr_adjudications.rows[0].invalidated_at.length > 0,
     "reverting the first-hand agent completion tombstoned the adjudication it produced so the poller cannot re-apply it",
   );
+});
+
+test("the ledger insert is queued behind an open serialTx and lands BEFORE the engine resume (#1809 review)", async () => {
+  // A ledger insert issued while another handler's transaction is suspended would join it and be rolled
+  // back with it AFTER the engine already resumed with its id — a record-answer could then attribute an
+  // operator ruling to a completion that no longer exists. Hold the serial queue and prove neither the
+  // insert nor the resume happens until it is released.
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const order: string[] = [];
+  const engine = {
+    completeUserTask: () => {
+      order.push(`resume rows=${stores.task_completions.rows.length}`);
+      return Promise.resolve();
+    },
+  } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(stores.task_completions.rows.length, 0, "the insert waits for the held transaction to finish");
+  assertEquals(order.length, 0, "the engine is not resumed while the insert is pending");
+  release();
+  await held;
+  await done;
+  assertEquals(order, ["resume rows=1"], "the committed ledger row exists before the engine resumes");
 });
 
 test("the ledger rolls back when the engine completion fails (never claims a completion that did not happen)", async () => {

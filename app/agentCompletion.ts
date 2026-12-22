@@ -32,7 +32,7 @@ import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSection, serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
 import { ACP_PERMISSION_ELEMENT, EMPTY_PLAN_ELEMENT, ISSUE_CLAIM_ESCALATION_ELEMENT, LOCK_DRAIN_ESCALATION_ELEMENT, PR_MERGE_APPROVAL_ELEMENT, PR_WAIT_ANSWER_ELEMENT, PR_WAIT_MERGE_ANSWER_ELEMENT, READINESS_ESCALATION_ELEMENT, READINESS_ESCALATION_PF_ELEMENT, userTasks } from "./userTasks.ts";
 
@@ -545,7 +545,10 @@ export async function completeUserTaskAttributed(
   // per-task enrichment deadline) must not write the ledger or complete the engine task late.
   const live = opts?.live ?? (() => true);
   if (!live()) throw new CompletionFenceLostError();
-  const id = await taskCompletions(data).insert({
+  // Queued through the process-wide serial queue BEFORE the engine resume (#1809 review): the insert
+  // autocommits and can never join (and be rolled back with) another handler's suspended `serialTx`
+  // transaction, so the resumed token's `completedCompletionId` always names a COMMITTED ledger row.
+  const id = await serialSection(() => taskCompletions(data).insert({
     user_task_key: userTaskKey,
     process_instance_key: target.processInstanceKey ?? null,
     element_id: target.elementId ?? null,
@@ -562,7 +565,7 @@ export async function completeUserTaskAttributed(
     reverted_note: null,
     reverted_at: null,
     created_at: now(),
-  });
+  }));
   const completionId = Number(id);
   // A follow-up review completion always carries all three decision lists (issue #1259 review): an
   // omitted list must not inherit the start's Dispatch seed.
