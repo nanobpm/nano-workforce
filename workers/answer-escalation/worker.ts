@@ -233,6 +233,11 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         // row seen earlier could have belonged to a since-rolled-back transaction, so only an
         // attribution that is COMMITTED now may stamp an operator ruling.
         committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
+        // Re-check the target is STILL open inside this serial section (#1899 review): a delayed duplicate
+        // delivery that read it open before another delivery retired it — and a later answer replaced its
+        // ruling and tombstoned its decision — must not record (and so revive) the replaced decision. A
+        // crash-retry before retirement still finds it open; after retirement the decision is durable.
+        if (!(await escs.find({ pr_key: prKey, status: "open" })).some((e) => e.id === target.id)) return;
         await recordAdjudication(app.data, {
         prKey,
         question: target.question,

@@ -145,8 +145,8 @@ export async function liveDesignRulings(data: DataLayer | RulingReader, prKey: s
  *  it explicitly names as replaced. A no-op unless the answerer is a FIRST-HAND HUMAN (`adjudicatorKind`
  *  from the completion's auth identity, and not an auto-applied replay — never text or agent output).
  *  A design-kind question always records a ruling; any other question (e.g. a round's free-form
- *  ruling-conflict `needs_input`) records one only when its answer actually replaces a live ruling of
- *  this PR. Only a live ruling on the SAME PR, older than this one, can be replaced, and its replayable
+ *  ruling-conflict `needs_input`) records one when its question names a live ruling of this PR (kept
+ *  alongside it) or its answer explicitly replaces one. Only a live ruling on the SAME PR, older than this one, can be replaced, and its replayable
  *  adjudication is tombstoned with it. Runs on the caller's transaction so it commits with the
  *  escalation's retirement. */
 export async function recordDesignRuling(
@@ -198,7 +198,11 @@ export async function recordDesignRuling(
     }
     replaced++;
   }
-  const kind = designRulingKind(input.question) ?? (replaced > 0 ? "design" : undefined);
+  // A ruling-conflict escalation (a round's free-form `needs_input` naming a live ruling it cannot
+  // follow) is a design decision too: its answer is kept as a ruling ALONGSIDE the original, so the
+  // conflicting decision is never lost; only an explicit directive retires the original (#1899 review).
+  const conflict = replaced === 0 && (await namesLiveRuling(db, input.prKey, input.escalationId, input.question));
+  const kind = designRulingKind(input.question) ?? (replaced > 0 || conflict ? "design" : undefined);
   if (kind === undefined) return false;
   await db.exec(`UPDATE "escalations" SET "ruling_by" = ?, "ruling_kind" = ?, "ruling_file" = ? WHERE "id" = ? AND "pr_key" = ?`, [
     by,
@@ -208,6 +212,19 @@ export async function recordDesignRuling(
     input.prKey,
   ]);
   return true;
+}
+
+/** Whether the CURRENT question (its live-rulings section stripped) names a live, older ruling of `prKey`. */
+async function namesLiveRuling(db: GatewayDataSource, prKey: string, escalationId: number, question: string): Promise<boolean> {
+  const ids = [...stripDesignRulings(question).matchAll(/\bR(\d+)\b/gu)].map((m) => Number(m[1])).filter((n) => Number.isSafeInteger(n) && n > 0 && n < escalationId);
+  for (const id of new Set(ids)) {
+    const rows = await db.query<{ id: unknown }>(
+      `SELECT "id" FROM "escalations" WHERE "id" = ? AND "pr_key" = ? AND "ruling_by" IS NOT NULL AND "ruling_superseded_by" IS NULL`,
+      [id, prKey],
+    );
+    if (rows.length > 0) return true;
+  }
+  return false;
 }
 
 function describe(r: DesignRuling): string {

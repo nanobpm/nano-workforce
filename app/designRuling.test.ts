@@ -225,3 +225,18 @@ test("superseding a ruling on the SAME question installs the replacement as its 
     assertEquals(rows.map((r) => [r.answer, r.invalidated_at ?? null]), [[`Use B.\nsupersedes R${first}`, null]]);
   });
 });
+
+test("a ruling-conflict answer WITHOUT a supersede directive is kept as a ruling alongside the original", async () => {
+  await withData(async (data, escalate) => {
+    const first = await escalate(CHURN_Q, 3);
+    await answer(data, first, CHURN_Q, "Use approach A.");
+    const conflictQ = `R${first} cannot be followed: CI requires B. Which design?`;
+    const second = await escalate(conflictQ, 5);
+    assert(await answer(data, second, conflictQ, "Use B"));
+    assertEquals((await liveDesignRulings(data, PR)).map((r) => [r.id, r.kind]), [[first, "churn"], [second, "design"]]);
+    // A question naming an unknown / newer / replaced id is not a conflict escalation.
+    const q3 = `R999 and R${second + 50} cannot be followed. Which?`;
+    const third = await escalate(q3, 6);
+    assertEquals(await answer(data, third, q3, "eu"), false);
+  });
+});

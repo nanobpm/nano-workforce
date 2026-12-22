@@ -840,3 +840,20 @@ test("#1870 review: an AUTO-APPLIED replay of a human answer records no new desi
   await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
   assertEquals(rows[0].ruling_by, undefined);
 });
+
+test("#1899 review: a delayed duplicate delivery whose target was retired meanwhile records no adjudication", async () => {
+  const { serialSection } = await import("../app/serialTx.ts");
+  const rows: Record<string, unknown>[] = [{ id: 7, pr_key: "o/r#1", status: "open", question: "Which retry cap?" }];
+  const { app, adjudications } = fakeApp(rows);
+  let release: () => void = () => {};
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "Cap at 5.", answerContext: "convergence" } };
+  const run = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  // Another delivery retires the escalation while this one waits on the queue.
+  rows[0].status = "answered";
+  release();
+  await held;
+  await run;
+  assertEquals(adjudications.length, 0, "a retired target's delayed delivery must not record (or revive) a decision");
+});
