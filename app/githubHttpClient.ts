@@ -221,8 +221,9 @@ export class GithubHttpClient {
       accept: accept ?? "application/vnd.github+json",
       "user-agent": "nano-workforce",
       "x-github-api-version": "2022-11-28",
+      // GitHub (not engine) credential: only ever passed for the client's own API origin (see request()).
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
     };
-    if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       headers["content-length"] = String(Buffer.byteLength(body));
