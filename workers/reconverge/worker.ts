@@ -14,7 +14,6 @@
 // loop cleanly instead of restarting convergence against a deleted head branch.
 
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { classifyPrLiveness, fetchPrHead, fetchPrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergedOnce } from "../../app/mergeAudit.ts";
@@ -34,14 +33,8 @@ export type FetchPrHead = typeof fetchPrHead;
  * merged/closed/open matrix without a transport; the default binds the canonical `fetchPrState`. */
 export type ReadLiveness = (repo: string, prNumber: number) => Promise<"open" | "merged" | "closed" | "unknown">;
 
-/** Build the production liveness reader. ALWAYS an uncached (`fresh: true`) read (PR #1791 review):
- * the CLOSED re-confirmation feeding `closedPrIsGone` must never reuse the first CLOSED snapshot, or a
- * PR reopened between the two reads is abandoned while open. Exported so a test pins the flag. */
-export function makeReadLiveness(fetchState: typeof fetchPrState = fetchPrState): ReadLiveness {
-  return async (repo, prNumber) => classifyPrLiveness(await fetchState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { fresh: true }));
-}
-
-const defaultReadLiveness: ReadLiveness = makeReadLiveness();
+const defaultReadLiveness: ReadLiveness = async (repo, prNumber) =>
+  classifyPrLiveness(await fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? ""));
 
 export function makeHandler(
   submit: Submit,
@@ -122,15 +115,7 @@ export function makeHandler(
     // `abandonClosedPr` (row + plan tasks + idempotent audit) and end the loop — never start a
     // replacement convergence run on a closed PR.
     if (liveness === "closed") {
-      // Fenced through the ONE shared gate (PR #1791 review): a CLOSED read may be nwf's own close+reopen
-      // nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and bound to THIS
-      // job's run — and abandon for that same owner. Not gone yet → throw so the hand-off stays retryable
-      // while the nudge's recovery is pending, instead of completing the merge loop on a live PR.
-      const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
-      const reconfirm = async () => (await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const)) === "closed";
-      const gone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
-      if (!gone) throw new Error(`reconverge: ${prKey} read CLOSED but its closure is not confirmed terminal yet (close-intent recovery pending) — retrying`);
-      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
+      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off");
       return {};
     }
     // The PR was already merging (merge intent on, any human approval already given), so the fresh

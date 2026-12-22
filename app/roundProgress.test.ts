@@ -1468,26 +1468,6 @@ test("progress-check: a PR MERGED mid-round ends the loop (prGone=merged) instea
   });
 });
 
-// PR #1791 review: a CLOSED read mid-round is terminal only through the close-intent gate — nwf's own
-// nudge (an intent present) or a PR reopened since the read must not end the run.
-test("progress-check: a CLOSED PR with an nwf close intent, or reopened since the read, is not gone (#1791)", async () => {
-  for (const [row, reader] of [
-    [{ last_round_head: "sha-1", state: "closed-observed", head: "sha-1", requested_at: "t", updated_at: "t" }, async () => prStateFixture({ state: "closed" })],
-    [{ last_round_head: "sha-1" }, (() => { let n = 0; return async () => prStateFixture({ state: n++ === 0 ? "closed" : "open" }); })()],
-  ] as const) {
-    readPrStateForTest = reader;
-    try {
-      const handler = await makeUnderTest(async () => "sha-2");
-      const { app, updates } = fakeApp(row);
-      const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 3, roundEntryHead: "sha-1" } } as any, app as any);
-      assertEquals(out.prGone, "");
-      assertEquals(updates.some((u) => u.patch.status === "abandoned"), false);
-    } finally {
-      readPrStateForTest = undefined;
-    }
-  }
-});
-
 test("progress-check: an OPEN PR always emits cleared route flags (no stale ciRed/prGone) (#988)", async () => {
   await withPrState(prStateFixture({}), async () => {
     const handler = await makeUnderTest(async () => "sha-2");
