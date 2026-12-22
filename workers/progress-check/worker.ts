@@ -23,9 +23,11 @@ import {
   compareCommits,
   type FirstPushDraftPromotion,
   fetchBranchHead,
+  fetchLatestCopilotReview,
   fetchPrHead,
   fetchPrState,
   fetchReviewFindingHistory,
+  fetchReviewThreads,
   type PrState,
   promoteFirstPushDraft,
   updateBranchRef,
@@ -42,7 +44,12 @@ import {
   convergedHeadRoute,
   decideProgress,
   isAddressedStatus,
+  type ReviewedHeadView,
   redCiRoute,
+  waitingOnReviewedHead,
+  waitingRerunBrief,
+  waitingRerunQuestion,
+  waitingRerunRoute,
 } from "../../app/roundProgress.ts";
 import { serialSection } from "../../app/serialTx.ts";
 import { WorldStore } from "../../app/world/index.ts";
@@ -295,6 +302,22 @@ export type RoundsReader = (prKey: string, processInstanceKey: string | null | u
 /** Reads the PR's inline review-finding history (#1869). `null` = unreadable → churn fails open. */
 export type FindingsReader = (repo: string, prNumber: number) => Promise<ReviewFindingHistory | null>;
 
+/** Reads the current head's review picture (issue #1880): the newest Copilot review's commit and the
+ * PR's open review threads. `null` = unreadable → the waiting-on-reviewed-head check fails open. */
+export type ReviewedHeadReader = (repo: string, prNumber: number) => Promise<ReviewedHeadView | null>;
+
+const defaultReadReviewedHead: ReviewedHeadReader = async (repo, prNumber) => {
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const review = await fetchLatestCopilotReview(repo, prNumber, token);
+  if (review === null) return null;
+  const threads = await fetchReviewThreads(repo, prNumber, token);
+  if (threads === null) return null;
+  return {
+    reviewCommit: review.commitId,
+    openThreads: threads.filter((t) => !t.isResolved).map((t) => ({ path: t.path, body: t.bodies[0] ?? "" })),
+  };
+};
+
 const defaultReadFindings: FindingsReader = (repo, prNumber) =>
   fetchReviewFindingHistory(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 
@@ -413,9 +436,10 @@ export function makeHandler(deps: {
   readEscalations?: EscalationsReader;
   readPrState?: PrStateReader;
   promoteDraft?: DraftPromoter;
+  readReviewedHead?: ReviewedHeadReader;
 }): AppJobHandler<In, Out> {
   return async (job, app) => {
-    const { prKey, status, repo, prNumber, round, huskRetries, roundEntryHead, reviewWaitCutoff, ciFixRound } =
+    const { prKey, status, repo, prNumber, round, huskRetries, roundEntryHead, reviewWaitCutoff, ciFixRound, waitingRerunHead } =
       job.variables;
     const jobKey = job.jobKey;
 
@@ -703,6 +727,44 @@ export function makeHandler(deps: {
     // Park it for review (persist-round no longer does), but still advance the attempt watermark so a
     // following addressed husk isn't masked by this round's own review instance (Copilot #789).
     if (!isAddressedStatus(status)) {
+      // WAITING ON AN ALREADY-REVIEWED HEAD (issue #1880). A `waiting` round that pushed nothing while
+      // the current head already has a Copilot review with open threads is waiting for a review that
+      // already landed: parking for another one loops until the round cap. Re-run the round once with
+      // the open threads in its prompt (no review request — the row stays `converging`), then escalate.
+      if (status === "waiting" && currentHead) {
+        const view = await (deps.readReviewedHead ?? defaultReadReviewedHead)(ghRepo, ghNumber).catch(() => null);
+        if (waitingOnReviewedHead(status, previousHead, currentHead, view) && view) {
+          // The re-run is keyed by head: a head already re-run once escalates; a new head starts afresh.
+          if (waitingRerunRoute(waitingRerunHead, currentHead) === "rerun") {
+            app.log.info("waiting round on an already-reviewed head — re-running with its open threads (#1880)", {
+              prKey,
+              round: roundNo,
+              openThreads: view.openThreads.length,
+            });
+            return commit(
+              {
+                progressed: false,
+                huskRetries: 0,
+                huskRetry: false,
+                waitingRerun: true,
+                waitingRerunHead: currentHead,
+                waitingRerunBrief: waitingRerunBrief(currentHead, view.openThreads),
+              },
+              { head: currentHead, status: "converging", agentWatermark },
+            );
+          }
+          return commit(
+            {
+              progressed: false,
+              huskRetries: 0,
+              huskRetry: false,
+              noProgressReason: "waiting-reviewed-head",
+              noProgressQuestion: waitingRerunQuestion(currentHead, view.openThreads.length),
+            },
+            { head: currentHead, agentWatermark },
+          );
+        }
+      }
       return commit(
         { progressed: true, huskRetries: 0 },
         {
