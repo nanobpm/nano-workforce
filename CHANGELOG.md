@@ -1,3 +1,9 @@
+## [0.330.1](https://github.com/nanobpm/nano-workforce/compare/v0.330.0...v0.330.1) (2026-12-22)
+
+### Bug Fixes
+
+* **convergence:** never replay a round-cap answer and bound adjudication replays ([#1861](https://github.com/nanobpm/nano-workforce/issues/1861)) ([56d303a](https://github.com/nanobpm/nano-workforce/commit/56d303a9362c259fe8a9adb2c5dd9aab7f2ffcb9)), closes [#1860](https://github.com/nanobpm/nano-workforce/issues/1860)
+
 ## [0.330.0](https://github.com/nanobpm/nano-workforce/compare/v0.329.1...v0.330.0) (2026-12-22)
 
 ### Features
