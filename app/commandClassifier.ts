@@ -548,14 +548,15 @@ const NPM_VALUE_OPTS: ReadonlySet<string> = new Set([
   "--script-shell",
 ]);
 
-function npmLike(args: string[]): Partial {
+function npmLike(manager: string, args: string[]): Partial {
   const pkg = has(args, "-w", "--workspace", "--filter", "-F", "--prefix", "-C", "--dir", "--cwd");
   const all = has(args, "--workspaces", "-ws", "-r", "--recursive");
   let rest = skipOptions(args, NPM_VALUE_OPTS);
   let sub = rest[0] ?? "";
   rest = rest.slice(1);
-  // `yarn workspace <name> <script…>`: a single-package invocation of the script.
-  const yarnWorkspace = sub === "workspace" && rest.length >= 2;
+  // `yarn workspace <name> <script…>`: a single-package invocation of the script. Yarn-only —
+  // for npm/pnpm/bun `workspace` is just a custom script name with arguments.
+  const yarnWorkspace = manager === "yarn" && sub === "workspace" && rest.length >= 2;
   if (yarnWorkspace) {
     sub = rest[1];
     rest = rest.slice(2);
@@ -995,7 +996,7 @@ function classifyArgv(argv: string[]): Partial {
     case "pnpm":
     case "yarn":
     case "bun":
-      return npmLike(args);
+      return npmLike(head, args);
     case "npx":
       return npx(args);
     case "node":
