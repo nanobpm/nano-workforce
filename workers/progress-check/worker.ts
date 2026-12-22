@@ -273,7 +273,18 @@ const confirmReadPrState: PrStateReader = (repo, prNumber) =>
 export interface ChurnRound {
   readonly roundNo: number;
   readonly at: string | null;
+  /** When the round started; the earliest one marks the start of the run. */
+  readonly startedAt?: string | null;
 }
+
+/** One escalation on the PR, projected to the times the churn cutoff needs. */
+export interface ChurnEscalation {
+  readonly askedAt: string | null;
+  readonly answeredAt: string | null;
+}
+
+/** Reads a PR's escalations (any kind). Used to restart the churn window after a human answer. */
+export type EscalationsReader = (prKey: string) => Promise<ChurnEscalation[]>;
 
 /** Reads a PR's durable round history SCOPED to one convergence run. Used only to turn the run's
  * churn-reset watermark (`churn_escalated_round`) into a time. Injectable for tests. */
@@ -299,7 +310,44 @@ export function projectRunScopedRounds(
 ): ChurnRound[] {
   const key = processInstanceKey != null ? String(processInstanceKey) : null;
   const scoped = key === null ? rows : rows.filter((r) => r.process_instance_key === key);
-  return scoped.map((r) => ({ roundNo: r.round_no, at: r.ended_at ?? r.started_at ?? null }));
+  return scoped.map((r) => ({ roundNo: r.round_no, at: r.ended_at ?? r.started_at ?? null, startedAt: r.started_at ?? null }));
+}
+
+/** The churn window's lower bound: only findings created after it count (#1869). It is the latest of
+ * (a) the start of this convergence run (earliest run-scoped round start), so a resubmission never
+ * counts findings from an earlier run, (b) the churn-reset watermark time, and (c) the latest human
+ * answer to any escalation raised during this run, so an answered `needs_input`/`blocked` hold also
+ * restarts the window. `null` when a watermark is set but its time cannot be found (fail OPEN). Pure. */
+export function churnCutoffMs(
+  rounds: readonly ChurnRound[],
+  watermarkRound: number,
+  escalations: readonly ChurnEscalation[],
+): number | null {
+  const reset = churnResetAfterMs(rounds, watermarkRound);
+  if (reset === null) return null;
+  let runStart: number | null = null;
+  for (const r of rounds) {
+    const t = Date.parse(r.startedAt ?? "");
+    if (!Number.isNaN(t) && (runStart === null || t < runStart)) runStart = t;
+  }
+  let cutoff = Math.max(reset, runStart ?? 0);
+  for (const e of escalations) {
+    const asked = Date.parse(e.askedAt ?? "");
+    const answered = Date.parse(e.answeredAt ?? "");
+    if (Number.isNaN(answered)) continue;
+    // Only an escalation raised in THIS run; with an unknown run start every answer counts.
+    if (runStart !== null && (Number.isNaN(asked) || asked < runStart)) continue;
+    if (answered > cutoff) cutoff = answered;
+  }
+  return cutoff;
+}
+
+function defaultReadEscalations(app: AppApi): EscalationsReader {
+  return async (prKey) => {
+    const tbl = app.data.table<{ pr_key: string; asked_at?: string | null; answered_at?: string | null }>("escalations", "id");
+    const rows = await tbl.find({ pr_key: prKey });
+    return rows.map((r) => ({ askedAt: r.asked_at ?? null, answeredAt: r.answered_at ?? null }));
+  };
 }
 
 /** The churn-reset time: the latest recorded time of any round at or before the watermark round (the
@@ -353,6 +401,7 @@ export function makeHandler(deps: {
   selfHeal?: SelfHealFn;
   readRounds?: RoundsReader;
   readFindings?: FindingsReader;
+  readEscalations?: EscalationsReader;
   readPrState?: PrStateReader;
   promoteDraft?: DraftPromoter;
 }): AppJobHandler<In, Out> {
@@ -695,11 +744,9 @@ export function makeHandler(deps: {
         // The signal is the PR's review findings per reviewed head (#1869); the round history is read
         // only to time the post-answer reset. Every read fails OPEN to no-churn.
         const watermark = row?.churn_escalated_round ?? 0;
-        let resetAfterMs: number | null = 0;
-        if (watermark > 0) {
-          const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => []);
-          resetAfterMs = churnResetAfterMs(rounds, watermark);
-        }
+        const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => []);
+        const escalations = await (deps.readEscalations ?? defaultReadEscalations(app))(prKey).catch(() => []);
+        const resetAfterMs = churnCutoffMs(rounds, watermark, escalations);
         const history =
           resetAfterMs === null || typeof repo !== "string" || typeof prNumber !== "number"
             ? null

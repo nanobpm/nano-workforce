@@ -253,7 +253,11 @@ async function makeUnderTest(
     stillOwns: () => Promise<boolean>,
   ) => Promise<{ healed: boolean; sha?: string; reason?: string }>,
   readFindings?: (repo: string, prNumber: number) => Promise<unknown>,
-  readRounds?: (prKey: string, processInstanceKey: string | null | undefined) => Promise<{ roundNo: number; at: string | null }[]>,
+  readRounds?: (
+    prKey: string,
+    processInstanceKey: string | null | undefined,
+  ) => Promise<{ roundNo: number; at: string | null; startedAt?: string | null }[]>,
+  readEscalations?: (prKey: string) => Promise<{ askedAt: string | null; answeredAt: string | null }[]>,
 ) {
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
   // Default the self-heal OFF (always `{ healed: false }`) so the existing escalation tests keep
@@ -275,6 +279,7 @@ async function makeUnderTest(
     readRounds: rounds as any,
     // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
     readFindings: (readFindings ?? (async () => null)) as any,
+    readEscalations: readEscalations ?? (async () => []),
     readPrState: readPrStateForTest ?? (async () => null),
     promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
   });
@@ -629,6 +634,60 @@ test("progress-check: the churn-reset watermark SUPPRESSES re-escalation on the 
   assertEquals(out.progressed, true, "the answered churn window never re-escalates — the loop continues");
   assertEquals(out.noProgressReason, undefined);
   assertEquals(updates.at(-1)!.patch.status, "waiting_review");
+});
+
+test("progress-check: a resubmission (null watermark) never counts findings from an EARLIER run (#1869 review)", async () => {
+  // submitPr clears churn_escalated_round on resubmission; four same-file heads reviewed during the
+  // PREVIOUS run must not escalate the first addressed round of the new run.
+  const file = "src/hot.ts";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => churnHistory(4, file), // Jan 1..4
+    async () => [{ roundNo: 1, at: null, startedAt: "2026-02-01T00:00:00Z" }], // this run starts later
+  );
+  const { app, updates } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 1, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.progressed, true, "prior-run findings are outside the window");
+  assertEquals(out.noProgressReason, undefined);
+  assertEquals(updates.at(-1)!.patch.status, "waiting_review");
+});
+
+test("progress-check: an answered needs_input/blocked escalation in this run restarts the churn window (#1869 review)", async () => {
+  // Three same-file heads before an answered human hold plus one after it must not churn.
+  const file = "src/hot.ts";
+  const history = churnHistory(4, file); // Jan 1..4
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => history,
+    async () => [{ roundNo: 1, at: null, startedAt: "2025-12-01T00:00:00Z" }],
+    async () => [{ askedAt: "2026-01-03T06:00:00Z", answeredAt: "2026-01-03T12:00:00Z" }],
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1" });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 5, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.progressed, true, "the answered hold restarts the window");
+  assertEquals(out.noProgressReason, undefined);
+
+  // An escalation answered in an EARLIER run (asked before this run started) does not move the cutoff.
+  const { churnCutoffMs } = await import("../workers/progress-check/worker.ts");
+  const runStart = Date.parse("2026-01-02T00:00:00Z");
+  assertEquals(
+    churnCutoffMs(
+      [{ roundNo: 1, at: null, startedAt: "2026-01-02T00:00:00Z" }],
+      0,
+      [{ askedAt: "2026-01-01T00:00:00Z", answeredAt: "2026-01-05T00:00:00Z" }],
+    ),
+    runStart,
+  );
 });
 
 test("progress-check: normal convergence (findings trending down across different files) does NOT escalate early (#870)", async () => {
