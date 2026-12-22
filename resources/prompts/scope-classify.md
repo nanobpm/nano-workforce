@@ -42,7 +42,8 @@ delivery.**
 | `prNumber` | PR number                                                           |
 | `scopeAnswer` | present only when resuming from a scope escalation you raised — the answer text |
 | `scopeAnsweredBy` | who answered that escalation, from the completer's auth identity (never from the answer text): `operator`, `agent`, or `unknown` |
-| `scopeRulings` | JSON array of EVERY live scope ruling on this PR (issue #1794), one per affected issue + material scope: `{ key, issue, material, answer, answeredBy, question }`. `scopeAnswer` is only the latest of these |
+| `scopeRulings` | JSON array of EVERY live scope ruling on this PR (issue #1794), one per affected issue + material scope: `{ key, issue, material, answer, answeredBy, question }`. `scopeAnswer` is only the latest of these. Every entry here is an `operator` ruling |
+| `scopeAdvisories` | JSON array of ADVISORY answers (same entry shape; `answeredBy` is `agent` or `unknown`) to scope questions no operator has ruled on (issue #1821). Context only — **never** a ruling: an advisory never clears a delivery gap and never suppresses a scope escalation |
 | `autoMerge` | `true` when this PR merges automatically once it converges |
 | `humanApproval` | `true` when a human must approve the merge after you pass it |
 | `prompt`   | this document                                                       |

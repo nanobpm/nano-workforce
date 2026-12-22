@@ -1364,7 +1364,22 @@ test("gw-scope-gate default arm continues to the optional merge approval, whose 
   assertStringIncludes(approval[0], 'default="f_noApproval"');
   const noApproval = flowElement("f_noApproval");
   assert(noApproval, "f_noApproval flow missing");
-  assertStringIncludes(noApproval, 'targetRef="persist-converged"');
+  // Issue #1821: the default arm finalizes through the commit-time scope-ruling re-check.
+  assertStringIncludes(noApproval, 'targetRef="recheck-scope-rulings"');
+  const unchanged = flowElement("f_rulingsUnchanged");
+  assert(unchanged, "f_rulingsUnchanged flow missing");
+  assertStringIncludes(unchanged, 'targetRef="persist-converged"');
+});
+
+test("#1821: every path into persist-converged passes through the scope-ruling re-check; a change re-runs the rebuild", () => {
+  const persist = flat.match(/<bpmn:serviceTask\b[^>]*\bid="persist-converged"[\s\S]*?<\/bpmn:serviceTask>/);
+  assert(persist, "persist-converged missing");
+  assertEquals((persist[0].match(/<bpmn:incoming>/g) ?? []).length, 1);
+  assertStringIncludes(persist[0], "<bpmn:incoming>f_rulingsUnchanged</bpmn:incoming>");
+  assertStringIncludes(flowElement("f_approve") ?? "", 'targetRef="recheck-scope-rulings"');
+  const changed = flowElement("f_rulingsChanged") ?? "";
+  assertStringIncludes(changed, 'targetRef="scope-rulings"');
+  assertStringIncludes(changed, "scopeRulingsChanged = true");
 });
 
 test("the scope escalation routes through gw-escalated with the classifier's specific reason", () => {
