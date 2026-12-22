@@ -1,7 +1,7 @@
 // Tests for app/activationPasses.ts — split out of app/service.test.ts (issue #1473).
 
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { latestLeasedJob, pollFeatureJobActivationImpl, pollIncidentsImpl, pollJobActivationImpl } from "./activationPasses.ts";
+import { fetchActiveDeliveryIncident, latestLeasedJob, pollFeatureJobActivationImpl, pollIncidentsImpl, pollJobActivationImpl } from "./activationPasses.ts";
 import { assertEquals } from "#test-assert";
 import { test } from "node:test";
 import { featureActivationFetch, featureLeaseFixture, incidentFetch, jobActivationData, jobActivationFetch, memOpen, memTable } from "../test/serviceHarness.ts";
@@ -658,6 +658,61 @@ test("pollIncidents mirrors a delivery run's agent-work-sla CHILD incident onto 
   }
   assertEquals(running.incident_key, "INC-SLA");
   assertEquals(running.incident_message, "sla check failed");
+});
+
+// PR #1907 review: enrollment runs in a CHILD `converge-cell` instance; an exhausted enrollment parks
+// its incident there — the run's mirror (and the retry door, same reader) must still surface it.
+test("pollIncidents mirrors a delivery run's converge-cell CHILD incident onto the run row", async () => {
+  const running = {
+    run_key: "dg-1",
+    status: "running",
+    process_key: "PI-DG-1",
+    incident_key: null as string | null,
+    incident_type: null as string | null,
+    incident_message: null as string | null,
+    incident_since: null as string | null,
+    updated_at: "t0",
+  };
+  const stores: Record<string, { rows: unknown[]; key: string }> = {
+    delivery_graph_runs: { rows: [running], key: "run_key" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = incidentFetch(
+    {
+      "PI-DG-1": [],
+      "PI-CELL-1": [{ incidentKey: "INC-ENROLL", errorType: "JOB_NO_RETRIES", errorMessage: "enroll failed", state: "ACTIVE", creationTime: "2026-11-09T05:00:00.000Z" }],
+    },
+    {},
+    {},
+    { "PI-DG-1": ["PI-CELL-1"] },
+  ) as typeof fetch;
+  try {
+    await pollIncidentsImpl(data, "http://engine/v2", { "content-type": "application/json" });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(running.incident_key, "INC-ENROLL");
+  assertEquals(running.incident_message, "enroll failed");
+});
+
+test("fetchActiveDeliveryIncident walks every delivery child process (converge-cell included)", async () => {
+  const seen: string[] = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (String(url).endsWith("/process-instances/search")) seen.push(body.filter.processDefinitionId);
+    return new Response(JSON.stringify({ items: [] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    assertEquals(await fetchActiveDeliveryIncident("http://engine/v2", { "content-type": "application/json" }, "PI-X"), null);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  assertEquals(seen, ["wait-probe", "agent-work-sla", "converge-cell"]);
 });
 
 // PR #1839 closer-look: the wait-probe child lookup must page past the first 100 ACTIVE children.

@@ -259,6 +259,7 @@ export function incidentFetch(
   byInstance: Record<string, unknown[]>,
   waitProbeChildren: Record<string, string[]> = {},
   agentWorkSlaChildren: Record<string, string[]> = {},
+  convergeCellChildren: Record<string, string[]> = {},
 ) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
@@ -273,7 +274,7 @@ export function incidentFetch(
       const from = body.page?.from ?? 0;
       const limit = body.page?.limit ?? 100;
       // Issue #1814: and its ACTIVE `agent-work-sla` children (an agent node's SLA-check incidents).
-      const byDefinition: Record<string, Record<string, string[]>> = { "wait-probe": waitProbeChildren, "agent-work-sla": agentWorkSlaChildren };
+      const byDefinition: Record<string, Record<string, string[]>> = { "wait-probe": waitProbeChildren, "agent-work-sla": agentWorkSlaChildren, "converge-cell": convergeCellChildren };
       const children = byDefinition[f.processDefinitionId ?? ""];
       const items =
         children !== undefined && f.state === "ACTIVE"
