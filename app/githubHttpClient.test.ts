@@ -7,6 +7,7 @@ import { inspect } from "node:util";
 import { fetchBaseRequiresLinearHistory, fetchPrFiles, fetchPrHead, fetchPrMeta } from "./github.ts";
 import { classifyGithubError, withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
 import { GithubHttpClient, setSharedGithubHttpClientForTests } from "./githubHttpClient.ts";
+import { drainGithubCalls, resetGithubUsageForTests } from "./githubUsage.ts";
 
 const FAKE_TOKEN = "ghp_FAKEfakeFAKEfake0123456789";
 
@@ -340,3 +341,32 @@ for (const status of [429, 403, 503]) {
     assert.equal(fake.requests.length, 1);
   });
 }
+
+test("a connect timeout records exactly one call with a null status", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, {}));
+  cleanups.push(() => fake.close());
+  const c = client(fake, { connectTimeoutMs: 30, connectRetries: 1, createConnection: () => hangingSocket() });
+  resetGithubUsageForTests();
+  await assert.rejects(c.request({ path: "x", site: "test.fail-connect" }), /timed out/);
+  const calls = drainGithubCalls().filter((r) => r.site === "test.fail-connect");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.status, null);
+  assert.equal(calls[0]?.transport, "token");
+  assert.equal(calls[0]?.rateLimited, false);
+  assert.ok(typeof calls[0]?.durationMs === "number" && calls[0].durationMs >= 0);
+});
+
+test("an aborted request records exactly one call with a null status", async () => {
+  const fake = await fakeServer(() => {
+    /* never answers */
+  });
+  cleanups.push(() => fake.close());
+  const c = client(fake);
+  resetGithubUsageForTests();
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  await assert.rejects(c.request({ path: "x", site: "test.fail-abort", signal: ac.signal }));
+  const calls = drainGithubCalls().filter((r) => r.site === "test.fail-abort");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.status, null);
+});

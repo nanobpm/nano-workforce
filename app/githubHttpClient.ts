@@ -185,7 +185,15 @@ export class GithubHttpClient {
     let body = req.body;
     for (let hops = 0; ; ) {
       const sameOrigin = url.origin === this.#base.origin;
-      const res = await this.#withConnectRetry(url, method, body, sameOrigin ? token : null, req.accept, signal);
+      let res: GithubHttpResponse;
+      try {
+        res = await this.#withConnectRetry(url, method, body, sameOrigin ? token : null, req.accept, signal);
+      } catch (err) {
+        // A transport failure (connect timeout, socket error, abort) is still a call: record it
+        // once, with no status, exactly as githubFetchOnce does, then rethrow.
+        recordGithubCall({ ts: new Date(started).toISOString(), site: attributedSite(site), pool: urlPool(url.href, null), transport: "token", status: null, rateLimited: false, cost: null, durationMs: Date.now() - started });
+        throw err;
+      }
       if (sameOrigin) recordGithubQuota(res.headers);
       if (res.status === 401 && sameOrigin && token !== null && !refreshed) {
         // Discard the cached token, fetch it once more, retry once.
