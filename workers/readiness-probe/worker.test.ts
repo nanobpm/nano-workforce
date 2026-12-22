@@ -5,6 +5,8 @@ import type { CommandResult, HttpResponse, ProbeExec, ReadinessProbe } from "../
 import { capabilityUpstream, capabilityUpstreamState, MAX_EVERY_MS, nextPollEvery, ProbeUnobservableError, parseProbe, probeOnce } from "../../app/readiness.ts";
 import handler, { __setProbeExecForTest, assertWellFormedTarget, proofProbeExec, probeSingleShot, READINESS_READY_MESSAGE, probeResultVars, readGateKey, readGateVars, safeBind, skippedTargetDetail, withDependencyStates, watchesUpstream, acknowledgedVerify, withLineage } from "./worker.ts";
 import { DependencyStateBatcher } from "../../app/dependencyStates.ts";
+import { issueStateCommand } from "../../app/readiness.ts";
+import { READINESS_WAKE_MESSAGE } from "../../app/readinessWake.ts";
 
 function execReturning(seq: Array<HttpResponse>, counts: { http: number } = { http: 0 }): ProbeExec {
   let i = 0;
@@ -765,5 +767,54 @@ test("#1808 handler: a not-ready poll backs off the loop's cadence; a ready poll
     // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
     const held = await handler(fixed as any, app as any);
     assertEquals(held.probePollEvery, "PT60S", `backoff ${JSON.stringify(backoff)} keeps the cadence constant`);
+  }
+});
+
+test("#1808: every poll returns the loop's wake key; a green dependency read wakes the other runs waiting on it", async () => {
+  let closed = false;
+  const exec: ProbeExec = {
+    async run(): Promise<CommandResult> {
+      return { code: 0, stdout: closed ? "closed\n" : "pending\n", stderr: "" };
+    },
+    async httpGet(): Promise<HttpResponse> {
+      throw new Error("not an http probe");
+    },
+    async readDependencyState() {
+      return closed ? "closed" : "pending";
+    },
+  };
+  const restore = __setProbeExecForTest(exec);
+  const published: { name: string; correlationKey?: string }[] = [];
+  try {
+    const job = {
+      variables: {
+        probe: { kind: "command", target: issueStateCommand("octo/cat", 7), match: { stdoutIncludes: "closed" } },
+        gateKey: "g1",
+        probeTimeout: "PT30M",
+        probePollEvery: "PT15S",
+      },
+    };
+    const app = {
+      log: { info() {}, warn() {} },
+      engine: {
+        async publishMessage(msg: { name: string; correlationKey?: string }) {
+          published.push({ name: msg.name, correlationKey: msg.correlationKey });
+        },
+      },
+    };
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const pending = await handler(job as any, app as any);
+    assertEquals([pending.ready, pending.wakeKey], [false, "dependency:octo/cat#7"]);
+    assertEquals(published, [], "a pending poll wakes nobody");
+    closed = true;
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    const ready = await handler(job as any, app as any);
+    assertEquals([ready.ready, ready.wakeKey], [true, "dependency:octo/cat#7"]);
+    assertEquals(published, [
+      { name: READINESS_READY_MESSAGE, correlationKey: "g1" },
+      { name: READINESS_WAKE_MESSAGE, correlationKey: "dependency:octo/cat#7" },
+    ]);
+  } finally {
+    __setProbeExecForTest(restore);
   }
 });

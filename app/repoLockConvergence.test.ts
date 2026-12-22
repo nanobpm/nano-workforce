@@ -397,7 +397,8 @@ test("merge: pr.mark-merged releases the PR run's lock and grants the next waite
   await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#2", mode: "exclusive", processKey: "f2" });
   await makeMarkMerged(async () => true)(job({ prKey: "o/r#50" }, "m1"), app);
   assertEquals(lockRow(raw, "o/r#50")?.state, "released");
-  assertEquals(published, ["o/r#2"]);
+  // The merge also wakes the runs waiting on the PR (issue #1808) before it grants the lock.
+  assertEquals(published, ["dependency:o/r#50", "o/r#2"]);
 });
 
 test("abandon: abandonClosedPr releases the PR run's lock", async () => {

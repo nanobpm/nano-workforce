@@ -13,6 +13,7 @@ import { confirmMergedOnGitHub } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { wakeOnMerge } from "../../app/readinessWake.ts";
 import { releasePrRunLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -124,6 +125,10 @@ export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry
       merged_at: now,
       updated_at: now,
     });
+
+    // Issue #1808: wake every run waiting on this PR (or the issue it closed) now, instead of on its
+    // next backed-off probe. Best-effort: the probe timer stays the backstop.
+    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m));
 
     // If this PR was the last of its epic to land, kick off the retrospective. Best-effort: a
     // failure here (or no epic) must never fail marking the PR merged — the retro is advisory.

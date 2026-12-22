@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_feature" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:message id="Message_readinessWake" name="readiness-wake">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=if (is defined(wakeKey)) and wakeKey != null then wakeKey else &#34;readiness-wake:none&#34;" />
+    </bpmn:extensionElements>
+  </bpmn:message>
   <bpmn:message id="Message_startFeature" name="start-feature">
     <bpmn:extensionElements>
       <zeebe:properties>
@@ -197,6 +202,7 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="readinessResolution" />
           <zeebe:input source="=probePollEvery" target="probePollEvery" />
+          <zeebe:input source="=&#34;readiness-wake:none&#34;" target="wakeKey" />
           <zeebe:input source="=null" target="upstreamClosed" />
           <zeebe:input source="=null" target="upstreamClosedAtAck" />
           <zeebe:input source="=if probeTimeout = null then null else if matches(trim(probeTimeout), &#34;^P[0-9]+W[0-9]+D(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7 + number(substring before(substring after(trim(probeTimeout), &#34;W&#34;), &#34;D&#34;))) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;D&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+W(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;W&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+M$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;M&#34;)) * 30) + &#34;D&#34; else if matches(trim(probeTimeout), &#34;^P[0-9]+Y$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;Y&#34;)) * 365) + &#34;D&#34; else trim(probeTimeout)" target="probeTimeout" />
@@ -256,10 +262,12 @@
                 <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
                 <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
                 <zeebe:output source="=probePollEvery" target="probePollEvery" />
+                <zeebe:output source="=if (is defined(wakeKey)) then wakeKey else &#34;readiness-wake:none&#34;" target="wakeKey" />
               </zeebe:ioMapping>
             </bpmn:extensionElements>
             <bpmn:incoming>pf_loop_toProbe</bpmn:incoming>
             <bpmn:incoming>pf_pollBack</bpmn:incoming>
+            <bpmn:incoming>pf_wait_poll_woken</bpmn:incoming>
             <bpmn:outgoing>pf_loop_probed</bpmn:outgoing>
           </bpmn:serviceTask>
           <bpmn:exclusiveGateway id="pf_loop_gw" name="ready?" default="pf_notReady">
@@ -268,8 +276,18 @@
             <bpmn:outgoing>pf_loop_upstreamClosed</bpmn:outgoing>
             <bpmn:outgoing>pf_notReady</bpmn:outgoing>
           </bpmn:exclusiveGateway>
-          <bpmn:intermediateCatchEvent id="pf_wait_poll" name="Wait poll interval">
+          <bpmn:eventBasedGateway id="pf_wait_poll-or-wake" name="Poll interval or prerequisite landed">
             <bpmn:incoming>pf_notReady</bpmn:incoming>
+            <bpmn:outgoing>pf_wait_poll_toTimer</bpmn:outgoing>
+            <bpmn:outgoing>pf_wait_poll_toWake</bpmn:outgoing>
+          </bpmn:eventBasedGateway>
+          <bpmn:intermediateCatchEvent id="pf_wait_poll-wake" name="Prerequisite landed (wake)">
+            <bpmn:incoming>pf_wait_poll_toWake</bpmn:incoming>
+            <bpmn:outgoing>pf_wait_poll_woken</bpmn:outgoing>
+            <bpmn:messageEventDefinition id="med_pf_wait_poll_wake" messageRef="Message_readinessWake" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="pf_wait_poll" name="Wait poll interval">
+            <bpmn:incoming>pf_wait_poll_toTimer</bpmn:incoming>
             <bpmn:outgoing>pf_pollBack</bpmn:outgoing>
             <bpmn:timerEventDefinition id="ted_pf_probe_poll">
               <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probePollEvery</bpmn:timeDuration>
@@ -289,8 +307,11 @@
           <bpmn:sequenceFlow id="pf_loop_upstreamClosed" name="acknowledged and upstream observed open, now closed" sourceRef="pf_loop_gw" targetRef="pf_loop_closed_end">
             <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready != true and readinessResolution = "acknowledge" and upstreamClosed = true and upstreamClosedAtAck = false</bpmn:conditionExpression>
           </bpmn:sequenceFlow>
-          <bpmn:sequenceFlow id="pf_notReady" name="not ready" sourceRef="pf_loop_gw" targetRef="pf_wait_poll" />
+          <bpmn:sequenceFlow id="pf_notReady" name="not ready" sourceRef="pf_loop_gw" targetRef="pf_wait_poll-or-wake" />
           <bpmn:sequenceFlow id="pf_pollBack" sourceRef="pf_wait_poll" targetRef="preflight-probe" />
+          <bpmn:sequenceFlow id="pf_wait_poll_toTimer" sourceRef="pf_wait_poll-or-wake" targetRef="pf_wait_poll" />
+          <bpmn:sequenceFlow id="pf_wait_poll_toWake" sourceRef="pf_wait_poll-or-wake" targetRef="pf_wait_poll-wake" />
+          <bpmn:sequenceFlow id="pf_wait_poll_woken" sourceRef="pf_wait_poll-wake" targetRef="preflight-probe" />
         </bpmn:subProcess>
         <bpmn:boundaryEvent id="be_pf_probe_timeout" name="Verification due (probe bound)" attachedToRef="preflight-probe-loop">
           <bpmn:outgoing>pf_probeTimedOut</bpmn:outgoing>
@@ -319,6 +340,7 @@
               <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
               <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
               <zeebe:output source="=probePollEvery" target="probePollEvery" />
+              <zeebe:output source="=if (is defined(wakeKey)) then wakeKey else &#34;readiness-wake:none&#34;" target="wakeKey" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_probeTimedOut</bpmn:incoming>
@@ -378,6 +400,7 @@
             <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
             <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
             <zeebe:output source="=probePollEvery" target="probePollEvery" />
+            <zeebe:output source="=if (is defined(wakeKey)) then wakeKey else &#34;readiness-wake:none&#34;" target="wakeKey" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>pf_reescalateDue</bpmn:incoming>
@@ -443,6 +466,7 @@
               <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />
               <zeebe:output source="=if (is defined(upstreamState)) then upstreamState else null" target="upstreamState" />
               <zeebe:output source="=probePollEvery" target="probePollEvery" />
+              <zeebe:output source="=if (is defined(wakeKey)) then wakeKey else &#34;readiness-wake:none&#34;" target="wakeKey" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>pf_esc_toRecheck</bpmn:incoming>
@@ -1740,22 +1764,34 @@
           <dc:Bounds x="418" y="76" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll" bpmnElement="pf_wait_poll">
-        <dc:Bounds x="566" y="422" width="36" height="36" />
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll-or-wake" bpmnElement="pf_wait_poll-or-wake" isMarkerVisible="true">
+        <dc:Bounds x="566" y="415" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="550" y="389" width="68" height="28" />
+          <dc:Bounds x="547" y="354" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll-wake" bpmnElement="pf_wait_poll-wake">
+        <dc:Bounds x="716" y="582" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="689" y="535" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll" bpmnElement="pf_wait_poll">
+        <dc:Bounds x="716" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="700" y="389" width="68" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_loop_end" bpmnElement="pf_loop_end">
-        <dc:Bounds x="566" y="102" width="36" height="36" />
+        <dc:Bounds x="573" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="544" y="143" width="80" height="14" />
+          <dc:Bounds x="551" y="143" width="80" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_loop_closed_end" bpmnElement="pf_loop_closed_end">
-        <dc:Bounds x="566" y="262" width="36" height="36" />
+        <dc:Bounds x="573" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="551" y="303" width="67" height="70" />
+          <dc:Bounds x="558" y="187" width="67" height="70" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_loop_toProbe" bpmnElement="pf_loop_toProbe">
@@ -1768,17 +1804,27 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_loop_ready" bpmnElement="pf_loop_ready">
         <di:waypoint x="466" y="120" />
-        <di:waypoint x="566" y="120" />
+        <di:waypoint x="573" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="497" y="98" width="39" height="14" />
+          <dc:Bounds x="500" y="98" width="39" height="14" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_pollBack" bpmnElement="pf_pollBack">
+        <di:waypoint x="734" y="458" />
+        <di:waypoint x="734" y="485" />
+        <di:waypoint x="266" y="485" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_toTimer" bpmnElement="pf_wait_poll_toTimer">
+        <di:waypoint x="616" y="440" />
+        <di:waypoint x="716" y="440" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_loop_upstreamClosed" bpmnElement="pf_loop_upstreamClosed">
         <di:waypoint x="441" y="145" />
         <di:waypoint x="441" y="280" />
-        <di:waypoint x="566" y="280" />
+        <di:waypoint x="573" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="462" y="191" width="84" height="84" />
+          <dc:Bounds x="446" y="171" width="84" height="84" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_notReady" bpmnElement="pf_notReady">
@@ -1789,10 +1835,15 @@
           <dc:Bounds x="446" y="353" width="64" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_pollBack" bpmnElement="pf_pollBack">
-        <di:waypoint x="584" y="458" />
-        <di:waypoint x="584" y="478" />
-        <di:waypoint x="266" y="478" />
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_toWake" bpmnElement="pf_wait_poll_toWake">
+        <di:waypoint x="591" y="465" />
+        <di:waypoint x="591" y="600" />
+        <di:waypoint x="716" y="600" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_woken" bpmnElement="pf_wait_poll_woken">
+        <di:waypoint x="734" y="618" />
+        <di:waypoint x="734" y="638" />
+        <di:waypoint x="266" y="638" />
         <di:waypoint x="266" y="160" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>

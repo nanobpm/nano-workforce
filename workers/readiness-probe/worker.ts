@@ -32,6 +32,7 @@ import {
   type UpstreamState,
   WAIT_SKIPPED_DETAIL_PREFIX,
 } from "../../app/readiness.ts";
+import { wakeKeyOfProbe, wakeKeys } from "../../app/readinessWake.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input/output typed off the model data envelopes (`ReadinessProbeIn` / `ReadinessProbeOut`), the
@@ -305,7 +306,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const gateKey = readGateKey(job.variables);
     await app.engine.publishMessage({ name: READINESS_READY_MESSAGE, correlationKey: gateKey, variables: { ready: true, detail: skipped, waitSkipped: true } });
     // `waitSkipped` is the TYPED skip signal; `detail` is a diagnostic only and is never read as a value.
-    return { ready: true, detail: skipped, observed: "", waitSkipped: true };
+    return { ready: true, detail: skipped, observed: "", waitSkipped: true, wakeKey: wakeKeyOfProbe(job.variables.probe) };
   }
   const unresolved = unresolvedTargetDetail(job.variables.probe);
   if (unresolved !== null) {
@@ -318,7 +319,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const msg = `readiness gate not ready: ${unresolved}`;
     if (job.variables.lastAttempt === true && !acknowledgedVerify(job.variables)) app.log.warn(msg);
     else app.log.info(msg);
-    return { ready: false, detail: unresolved, probePollEvery: nextPollEvery(job.variables.probePollEvery, rawBackoff(job.variables.probe)) };
+    return { ready: false, detail: unresolved, wakeKey: wakeKeyOfProbe(job.variables.probe), probePollEvery: nextPollEvery(job.variables.probePollEvery, rawBackoff(job.variables.probe)) };
   }
   const probe = parseProbe(job.variables.probe);
   const { gateKey } = readGateVars(job.variables);
@@ -352,10 +353,16 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     ? await readUpstream()
     : "";
   const vars = probeResultVars({ ...result, upstreamState });
+  // Issue #1808: the loop's event-based gateway subscribes on this key, so a merge the app observes
+  // wakes it at once (the backed-off timer is the backstop).
+  const wakeKey = wakeKeyOfProbe(job.variables.probe);
+  // Share a green dependency read: every other run waiting on the same prerequisite re-probes now
+  // (and hits the batched read's permanent `closed` cache) instead of waiting out its back-off.
+  if (vars.ready) await wakeKeys(app.engine, [wakeKey], (m) => app.log.warn(m));
   // Issue #1808: a not-ready poll backs off the loop's engine cadence (the wait-poll timer reads
   // `=probePollEvery`), so a run blocked for days stops re-probing every 15s. A ready poll ends the
   // loop and leaves the cadence alone.
-  return vars.ready ? vars : { ...vars, probePollEvery: nextPollEvery(job.variables.probePollEvery, probe.poll?.backoff) };
+  return vars.ready ? { ...vars, wakeKey } : { ...vars, wakeKey, probePollEvery: nextPollEvery(job.variables.probePollEvery, probe.poll?.backoff) };
 };
 
 /** Issue #1376: does this not-ready probe read its upstream issue/PR state? An ACKNOWLEDGED preflight
