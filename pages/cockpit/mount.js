@@ -46,6 +46,15 @@ const AGENT_HISTORY_BACKOFF_FACTOR = 5;
  * The delay before the next agent-history refresh (#1368) — pure, so the policy is pinned by tests.
  * @param {{ baseMs: number, maxMs: number, prevDelayMs: number, durationMs: number, failed: boolean }} p
  */
+/**
+ * The run whose history the Cockpit auto-opens: the exact run the host route names (kept even when
+ * it is absent from the bounded, newest-first session list), else the newest session. A focus change
+ * clears the preference, so the next pick falls back to the newest session.
+ */
+export function chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions) {
+  return preferredAgentInstanceKey ?? sessions?.[0]?.agentInstanceKey;
+}
+
 export function nextAgentHistoryDelay({ baseMs, maxMs, prevDelayMs, durationMs, failed }) {
   const wanted = failed ? Math.max(baseMs, prevDelayMs * 2) : Math.max(baseMs, AGENT_HISTORY_BACKOFF_FACTOR * durationMs);
   return Math.min(maxMs, wanted);
@@ -1329,7 +1338,7 @@ export function mountCockpit(host, opts = {}) {
       // request stacking on the one already outstanding (#834).
       // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
       // older but still-retained run may be absent from it and must not fall back to an unrelated run.
-      const target = preferredAgentInstanceKey ?? sessions.sessions[0]?.agentInstanceKey;
+      const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
       if (!isHidden() && key != null && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
         autoHistoryKey = target;
         void viewAgentHistory(target);
