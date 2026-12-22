@@ -609,8 +609,11 @@ export async function completeUserTaskAttributed(
     // flight, and that reverted row is the operator's veto (review r4991208087) — deleting it would let
     // a later reconcile re-attribute and replay the acknowledgement. One atomic statement, no
     // read-then-delete window.
+    // Queued through the SAME serial queue as the insert (#1809 review): an autocommitted DELETE issued
+    // while another handler's `serialTx` is open would join that transaction, and its rollback would
+    // RESTORE the rejected row — leaving the ledger claiming a completion the engine never took.
     try {
-      await data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [completionId]);
+      await serialSection(() => data.open().exec(`DELETE FROM "task_completions" WHERE "id" = ? AND "reverted" = 0`, [completionId]));
     } catch {
       // swallow — never let a rollback failure mask the original engine error
     }
