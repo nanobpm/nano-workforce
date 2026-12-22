@@ -257,3 +257,23 @@ test("a waiting re-run retried after a lost worker (husk) still receives the ope
   assert(prompts[2]!.includes("Open review threads on the current head"), "the husk retry of the re-run keeps the threads");
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
 });
+
+test("a send-back retry whose head read fails (empty captured head) keeps the instruction — unknown is not a change", async () => {
+  const briefs: unknown[] = [];
+  let captures = 0;
+  let checks = 0;
+  const engine = await boot({
+    ...SEND_BACK,
+    "pr.capture-head": () => (++captures <= 2 ? { roundEntryHead: HEAD } : { roundEntryHead: "" }),
+    "pr.progress-check": () => (++checks === 1 ? { progressed: false, huskRetries: 1, huskRetry: true } : { progressed: true }),
+    "senior:pr-review": (job) => {
+      briefs.push(job.variables.operatorFeedbackBrief);
+      return briefs.length === 1 ? { status: "converged", summary: "done" } : { status: "addressed", summary: "fixed" };
+    },
+  });
+  await settle();
+  assert(briefs.length >= 3, `the husked round is retried; saw ${JSON.stringify(briefs)}`);
+  assertEquals(briefs[1], "## narrow fix");
+  assertEquals(briefs[2], "## narrow fix", "an empty (failed) head read must not discard the saved brief");
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+});
