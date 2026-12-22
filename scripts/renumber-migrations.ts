@@ -36,7 +36,10 @@ function main(): void {
     git(["mv", `${DIR}/${from}`, `${DIR}/${to}`]);
     console.log(`renumber-migrations: ${from} -> ${to}`);
   }
+  const baseMigrations = new Set(baseFiles.map((f) => `${DIR}/${f}`));
   for (const path of git(["ls-files", "-z"]).split("\0").filter(Boolean)) {
+    // A migration already on the base is immutable (issue #357): never rewrite its contents.
+    if (baseMigrations.has(path)) continue;
     let text: string;
     try {
       text = readFileSync(join(REPO_ROOT, path), "utf8");

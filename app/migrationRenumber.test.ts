@@ -26,10 +26,33 @@ test("several own migrations keep their relative order above every used prefix",
   ]);
 });
 
-test("a non-colliding own migration keeps its prefix and the renumbered one goes above it", () => {
-  const base = ["287_b.sql"];
-  const branch = ["287_b.sql", "287_one.sql", "288_two.sql"];
-  assertEquals(planMigrationRenumber(base, branch), [{ from: "287_one.sql", to: "289_one.sql" }]);
+test("every own migration from the first collision on moves, keeping dependency order", () => {
+  const base = ["287_base.sql"];
+  const branch = ["287_base.sql", "287_create_table.sql", "288_add_column.sql"];
+  assertEquals(planMigrationRenumber(base, branch), [
+    { from: "287_create_table.sql", to: "288_create_table.sql" },
+    { from: "288_add_column.sql", to: "289_add_column.sql" },
+  ]);
+});
+
+test("own migrations before the first collision keep their prefix", () => {
+  const base = ["286_a.sql", "288_b.sql"];
+  const branch = [...base, "287_early.sql", "288_late.sql"];
+  assertEquals(planMigrationRenumber(base, branch), [{ from: "288_late.sql", to: "289_late.sql" }]);
+});
+
+test("an overlapping longer name is not rewritten", () => {
+  const renames = [{ from: "287_pr_adjudications.sql", to: "290_pr_adjudications.sql" }];
+  const text = "287_pr_adjudications.sql 287_pr_adjudications_question.sql x287_pr_adjudications";
+  assertEquals(rewriteMigrationReferences(text, renames), "290_pr_adjudications.sql 287_pr_adjudications_question.sql x287_pr_adjudications");
+});
+
+test("chained renames apply in one pass", () => {
+  const renames = [
+    { from: "288_a.sql", to: "289_a.sql" },
+    { from: "289_a.sql", to: "290_a.sql" },
+  ];
+  assertEquals(rewriteMigrationReferences("288_a 289_a", renames), "289_a 290_a");
 });
 
 test("running out of 3-digit prefixes throws", () => {

@@ -26,10 +26,11 @@ function prefixOf(file: string): number | null {
 /**
  * Plan the renames for a branch whose migration listing is `branchFiles`, against the base whose
  * listing is `baseFiles` (both bare filenames). Only files the branch adds (absent from the base) are
- * ever renamed, and only when their prefix is already taken by a base file or by an earlier
- * branch-added file. Each one moves to the next prefix above every prefix in use, in name order, so
- * the PR's own migrations keep their relative apply order after the base's. Pure; returns `[]` when
- * nothing collides.
+ * ever renamed. From the FIRST branch-added file (in name order) whose prefix is already taken by a
+ * base file or an earlier branch-added file, that file AND every later branch-added file move, in
+ * order, to consecutive prefixes above every prefix still in use — so a later non-colliding migration
+ * that depends on a renumbered one (e.g. an ALTER on its table) never ends up applying before it.
+ * Pure; returns `[]` when nothing collides.
  */
 export function planMigrationRenumber(baseFiles: readonly string[], branchFiles: readonly string[]): MigrationRename[] {
   const base = new Set(baseFiles);
@@ -39,16 +40,20 @@ export function planMigrationRenumber(baseFiles: readonly string[], branchFiles:
     if (p !== null) used.add(p);
   }
   const own = branchFiles.filter((f) => !base.has(f) && prefixOf(f) !== null).sort();
-  const colliding: string[] = [];
-  for (const f of own) {
-    const p = prefixOf(f);
+  let first = -1;
+  for (let i = 0; i < own.length; i++) {
+    const p = prefixOf(own[i] ?? "");
     if (p === null) continue;
-    if (used.has(p)) colliding.push(f);
-    else used.add(p);
+    if (used.has(p)) {
+      first = i;
+      break;
+    }
+    used.add(p);
   }
+  if (first < 0) return [];
   let next = Math.max(0, ...used) + 1;
   const renames: MigrationRename[] = [];
-  for (const f of colliding) {
+  for (const f of own.slice(first)) {
     if (next > 999) throw new Error(`no free 3-digit migration prefix left for ${f}`);
     const m = PREFIX.exec(f);
     if (!m) continue;
@@ -58,14 +63,20 @@ export function planMigrationRenumber(baseFiles: readonly string[], branchFiles:
   return renames;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** Rewrite every reference to a renamed migration in `text`: the full filename and its stem (the name
- * without `.sql`). Returns the text unchanged when it names none of them. */
+ * without `.sql`). Only COMPLETE names match (not preceded/followed by a word character), so
+ * `287_x` never rewrites inside `287_x_more`, and all renames apply in ONE pass, so a chained plan
+ * (288→289 alongside 289→290) cannot re-rewrite an already-renamed reference. Returns the text
+ * unchanged when it names none of them. */
 export function rewriteMigrationReferences(text: string, renames: readonly MigrationRename[]): string {
-  let out = text;
-  for (const { from, to } of renames) {
-    const fromStem = from.slice(0, -".sql".length);
-    const toStem = to.slice(0, -".sql".length);
-    out = out.split(fromStem).join(toStem);
-  }
-  return out;
+  if (renames.length === 0) return text;
+  const map = new Map<string, string>();
+  for (const { from, to } of renames) map.set(from.slice(0, -".sql".length), to.slice(0, -".sql".length));
+  const alts = [...map.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  const re = new RegExp(`(?<![A-Za-z0-9_])(${alts.join("|")})(?![A-Za-z0-9_])`, "g");
+  return text.replace(re, (stem: string) => map.get(stem) ?? stem);
 }
