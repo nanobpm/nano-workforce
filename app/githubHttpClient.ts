@@ -31,7 +31,7 @@ const MAX_REDIRECTS = 3;
 export type TokenSource = () => Promise<string | null>;
 
 /** The default token source: `GITHUB_TOKEN` when set, else `gh auth token` (output captured, never logged). */
-export const defaultTokenSource: TokenSource = async () => {
+const defaultTokenSource: TokenSource = async () => {
   const env = readEnv("GITHUB_TOKEN");
   if (env) return env;
   return await new Promise<string | null>((resolve) => {
