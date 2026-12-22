@@ -37,6 +37,10 @@ export interface ReviewFinding {
   readonly author: string | null | undefined;
   /** True for a reply inside an existing thread (not a new finding). */
   readonly isReply: boolean;
+  /** True for a dedicated `nano-ack:` acknowledgement root (the canonical recognizer, `isAckBody`).
+   * On a contributor-authored PR the agent posts acks under the operator's login, so the PR-author
+   * filter cannot exclude them; they are never reviewer findings. Optional: absent = not an ack. */
+  readonly isAck?: boolean;
 }
 
 /** The PR's review-finding history as read from GitHub. A reader returns `null` when unreadable. */
@@ -71,7 +75,7 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): 
   const author = (history.prAuthor ?? "").toLowerCase();
   const byCommit = new Map<string, { firstAt: number; files: Map<string, number> }>();
   for (const c of history.comments) {
-    if (c.isReply) continue;
+    if (c.isReply || c.isAck === true) continue;
     if (author !== "" && (c.author ?? "").toLowerCase() === author) continue;
     const path = typeof c.path === "string" ? c.path.trim() : "";
     const commit = typeof c.commit === "string" ? c.commit.trim() : "";

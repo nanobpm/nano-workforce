@@ -156,3 +156,19 @@ test("churnQuestion: frames an actionable scope decision with counts", () => {
   assertStringIncludes(q, "last 4 reviewed heads");
   assertStringIncludes(q, "follow-up issue");
 });
+
+test("detectChurn: canonical nano-ack roots are not findings, even under a non-PR-author login (contributor PR)", () => {
+  const ack = (c: string) =>
+    toReviewFinding({
+      path: "src/a.ts",
+      original_commit_id: c,
+      created_at: new Date((clock += 60_000)).toISOString(),
+      user: { login: "operator" },
+      in_reply_to_id: null,
+      body: "Declined. nano-ack: src/a.ts :: Some advisory\n<!-- nano-agent -->",
+    });
+  const comments = ["h1", "h2", "h3", "h4"].map(ack);
+  assertEquals(comments[0].isAck, true);
+  assertEquals(detectChurn(hist(comments)).churning, false);
+  assertEquals(toReviewFinding({ body: "nano-ack: src/a.ts:12" }).isAck, false);
+});

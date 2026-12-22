@@ -383,6 +383,7 @@ export function toReviewFinding(c: unknown): ReviewFinding {
     createdAt: str(c.created_at),
     author: isRecord(c.user) ? str(c.user.login) : null,
     isReply: c.in_reply_to_id !== undefined && c.in_reply_to_id !== null,
+    isAck: isAckBody(str(c.body) ?? ""),
   };
 }
 
@@ -830,6 +831,12 @@ function canonicalAckKeys(body: string): string[] {
     if (nw) keys.push(advisoryStableKey(nw[1], nw[2]));
   }
   return keys;
+}
+
+/** True when a single comment body carries a canonical `nano-ack: <path> :: <text>` marker — the
+ * per-comment form of {@link canonicalAckKeys}, used by the churn detector to drop ack roots. */
+export function isAckBody(body: string): boolean {
+  return canonicalAckKeys(body).length > 0;
 }
 
 /** True when a review thread is a DEDICATED `nano-ack:` acknowledgement thread — one whose ROOT
