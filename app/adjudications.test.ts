@@ -15,6 +15,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { scopeRulingQuestion } from "./scopeRuling.ts";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion, matchAdjudication, prAdjudications, type PrAdjudicationRow, recordAdjudication, resetAdjudications } from "./adjudications.ts";
 import { revertAgentCompletion, taskCompletions } from "./agentCompletion.ts";
+import { CAP_QUESTION_PREFIX } from "./capReconcile.ts";
 import { questionFingerprint } from "./github.ts";
 
 function row(over: Partial<PrAdjudicationRow>): PrAdjudicationRow {
@@ -139,6 +140,16 @@ test("recordAdjudication: a blank answer is not a decision and is not recorded",
   await withData(async (data, seedPr) => {
     await seedPr("o/r#1");
     await recordAdjudication(data, { prKey: "o/r#1", question: "Which retry cap?", answer: "   ", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    assertEquals((await findAdj(data, "o/r#1")).length, 0);
+  });
+});
+
+test("recordAdjudication: a round-cap answer is never persisted, so it cannot disable the cap (#1860)", async () => {
+  await withData(async (data, seedPr) => {
+    await seedPr("o/r#1");
+    const question = `${CAP_QUESTION_PREFIX}20 rounds. Continue?`;
+    await recordAdjudication(data, { prKey: "o/r#1", question, answer: "Continue.", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    await recordAdjudication(data, { prKey: "o/r#1", question: `  ${question}`, answer: "Continue.", adjudicatedBy: "alice", adjudicatedKind: "human" });
     assertEquals((await findAdj(data, "o/r#1")).length, 0);
   });
 });
