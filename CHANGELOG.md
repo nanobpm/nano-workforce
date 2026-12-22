@@ -1,3 +1,9 @@
+## [0.336.0](https://github.com/nanobpm/nano-workforce/compare/v0.335.0...v0.336.0) (2026-12-22)
+
+### Features
+
+* **compute:** persist implement-cell child process to plan-task link for attribution ([#1906](https://github.com/nanobpm/nano-workforce/issues/1906)) ([b6e2214](https://github.com/nanobpm/nano-workforce/commit/b6e2214cedd4df6f83e11b5985f7496232c1f17b)), closes [#1624](https://github.com/nanobpm/nano-workforce/issues/1624)
+
 ## [0.335.0](https://github.com/nanobpm/nano-workforce/compare/v0.334.3...v0.335.0) (2026-12-22)
 
 ### Features
