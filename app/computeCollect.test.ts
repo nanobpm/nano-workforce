@@ -9,7 +9,7 @@ import { assert, assertEquals } from "#test-assert";
 import { applyMigrationSet, readMigrationSetFromDisk } from "../test/migrations.ts";
 import { type ComputeEngine, collectComputeUsage, activationKey, compareHistoryKeys, computeCollectEnabled, errCode } from "./computeCollect.ts";
 
-const MIGRATIONS = new Set(["230_compute_usage.sql", "276_compute_usage_memory_sample.sql", "288_compute_collect_runs_first_seen.sql"]);
+const MIGRATIONS = new Set(["230_compute_usage.sql", "276_compute_usage_memory_sample.sql", "290_compute_collect_runs_first_seen.sql"]);
 
 function freshDb(failOn?: { pattern: RegExp; times: number }): { db: SqliteDb; raw: DatabaseSync } {
   const raw = new DatabaseSync(":memory:");
