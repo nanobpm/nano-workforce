@@ -28,7 +28,7 @@ function prefixOf(file: string): number | null {
  * listing is `baseFiles` (both bare filenames). Only files the branch adds (absent from the base) are
  * ever renamed. From the FIRST branch-added file (in name order) whose prefix is already taken by a
  * base file or an earlier branch-added file, that file AND every later branch-added file move, in
- * order, to consecutive prefixes above every prefix still in use — so a later non-colliding migration
+ * order, to consecutive prefixes above every base AND branch prefix — so a later non-colliding migration
  * that depends on a renumbered one (e.g. an ALTER on its table) never ends up applying before it.
  * Pure; returns `[]` when nothing collides.
  */
@@ -51,6 +51,13 @@ export function planMigrationRenumber(baseFiles: readonly string[], branchFiles:
     used.add(p);
   }
   if (first < 0) return [];
+  // Allocate above EVERY base and branch prefix (not just those seen before the collision): a
+  // destination below a later branch file's prefix could already be occupied (sequential `git mv`
+  // aborts) or equal its own source (a self-move), leaving a half-applied plan.
+  for (const f of own) {
+    const p = prefixOf(f);
+    if (p !== null) used.add(p);
+  }
   let next = Math.max(0, ...used) + 1;
   const renames: MigrationRename[] = [];
   for (const f of own.slice(first)) {

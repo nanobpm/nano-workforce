@@ -30,8 +30,8 @@ test("every own migration from the first collision on moves, keeping dependency 
   const base = ["287_base.sql"];
   const branch = ["287_base.sql", "287_create_table.sql", "288_add_column.sql"];
   assertEquals(planMigrationRenumber(base, branch), [
-    { from: "287_create_table.sql", to: "288_create_table.sql" },
-    { from: "288_add_column.sql", to: "289_add_column.sql" },
+    { from: "287_create_table.sql", to: "289_create_table.sql" },
+    { from: "288_add_column.sql", to: "290_add_column.sql" },
   ]);
 });
 
@@ -39,6 +39,40 @@ test("own migrations before the first collision keep their prefix", () => {
   const base = ["286_a.sql", "288_b.sql"];
   const branch = [...base, "287_early.sql", "288_late.sql"];
   assertEquals(planMigrationRenumber(base, branch), [{ from: "288_late.sql", to: "289_late.sql" }]);
+});
+
+/** Every destination must be free when its sequential `git mv` runs, and never a self-move. */
+function assertSequentiallyApplicable(branch: readonly string[], renames: readonly { from: string; to: string }[]): void {
+  const present = new Set(branch);
+  for (const { from, to } of renames) {
+    assertEquals(from !== to, true);
+    assertEquals(present.has(to), false);
+    present.delete(from);
+    present.add(to);
+  }
+}
+
+test("a repeated suffix never targets an occupied later branch file", () => {
+  const base = ["287_base.sql"];
+  const branch = [...base, "287_update_view.sql", "288_update_view.sql"];
+  const plan = planMigrationRenumber(base, branch);
+  assertEquals(plan, [
+    { from: "287_update_view.sql", to: "289_update_view.sql" },
+    { from: "288_update_view.sql", to: "290_update_view.sql" },
+  ]);
+  assertSequentiallyApplicable(branch, plan);
+});
+
+test("gapped branch prefixes never produce a self-move", () => {
+  const base = ["287_base.sql"];
+  const branch = [...base, "287_a.sql", "290_b.sql", "288_c.sql"];
+  const plan = planMigrationRenumber(base, branch);
+  assertEquals(plan, [
+    { from: "287_a.sql", to: "291_a.sql" },
+    { from: "288_c.sql", to: "292_c.sql" },
+    { from: "290_b.sql", to: "293_b.sql" },
+  ]);
+  assertSequentiallyApplicable(branch, plan);
 });
 
 test("an overlapping longer name is not rewritten", () => {
