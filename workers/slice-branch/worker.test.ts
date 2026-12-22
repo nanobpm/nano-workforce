@@ -95,3 +95,18 @@ test("sliceClaimsOf: an epic slice claims every issue its brief closes, never th
   assert.deepEqual(sliceClaimsOf({ task, repo: "o/r", issue: "o/r#7", claimIssue: true }), [], "a single-issue feature run already claimed its issue");
   assert.deepEqual(sliceClaimsOf({ task: { id: "t", prompt: "Part of #8" }, repo: "o/r" }), [], "no close, no claim");
 });
+
+test("a feature run (claimIssue) never records a plan-task process link (PR 1906 review)", async () => {
+  const runs: string[] = [];
+  const data = { source: () => ({ db: { run: (sql: string) => (runs.push(sql), Promise.resolve({})) } }) };
+  await makeHandler(async () => null)(
+    { processInstanceKey: "P1", variables: { task: { id: "issue-5" }, subjectKey: "o/r#5", claimIssue: true } } as any,
+    { data } as any,
+  );
+  assert.deepEqual(runs, []);
+  await makeHandler(async () => null)(
+    { processInstanceKey: "P2", variables: { task: { id: "issue-5" }, subjectKey: "o/r#5" } } as any,
+    { data } as any,
+  );
+  assert.equal(runs.length, 1);
+});

@@ -127,6 +127,7 @@ test("re-plan of a finished issue clears stale plan_reviews rows", async () => {
     plan_task_deps: { rows: [], key: "plan_key" },
   };
   const data = {
+    source: memSource(),
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
   } as any;
@@ -328,8 +329,21 @@ test("restoring planning is a CAS: a retry resetting the row in between is not c
   assertEquals(stores.plans.rows[0].process_key, null);
 });
 
+/** A `source()` stub modelling only the re-plan link purge (issue #1624); any other SQL fails loudly. */
+function memSource() {
+  return () => ({
+    db: {
+      run: (sql: string) => {
+        if (!/^DELETE FROM plan_task_processes WHERE plan_key = \?$/.test(sql)) throw new Error(`memSource: unexpected SQL ${sql}`);
+        return Promise.resolve({ changes: 0 });
+      },
+    },
+  });
+}
+
 function memData(stores: Record<string, { rows: any[]; key: string }>, beforeExec?: (sql: string) => void) {
   return {
+    source: memSource(),
     // Models only the two plan-status CASes: UPDATE plans SET status, updated_at WHERE plan_key = ?
     // AND process_key IS NULL AND status = ? (dispatch-failure fold), or AND process_key = ? AND
     // status = ? (bound-launch restore).

@@ -53,6 +53,15 @@ type Stores = Record<string, { rows: any[]; key: string }>;
 
 function memData(stores: Stores) {
   return {
+    // Models only the re-plan slice-link purge (issue #1624); any other SQL fails loudly.
+    source: () => ({
+      db: {
+        run: (sql: string) => {
+          if (!/^DELETE FROM plan_task_processes WHERE plan_key = \?$/.test(sql)) throw new Error(`source stub: unexpected SQL ${sql}`);
+          return Promise.resolve({ changes: 0 });
+        },
+      },
+    }),
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
     // Emulates the atomic bulk `DELETE FROM "pr_adjudications" WHERE "pr_key" = ?` submitPr issues via
