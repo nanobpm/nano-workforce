@@ -22,6 +22,7 @@ import { trackingTargetFor } from "./instanceTracking.ts";
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner } from "./issueOwnership.ts";
 import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
+import type { Plan } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { handleOfIssueStateCommand } from "./readiness.ts";
 import { serialSection } from "./serialTx.ts";
@@ -152,7 +153,7 @@ export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, p
 /** Does the delivery evidence PREDATE the issue's latest reopen (#1527 review)? A human who reopened the
  *  issue while classification was pending wants more work: a classifier verdict over the old merge must
  *  not close it again (the reopen-epoch rule `splitParents.ts` applies). Never reopened → fresh. Fresh
- *  only when some delivered PR merged into this repo strictly after the reopen; unreadable reads throw
+ *  only when some delivered PR merged into its own repo strictly after the reopen; unreadable reads throw
  *  (retryable). */
 export async function deliveryPredatesReopen(rest: Rest, repo: string, n: number, prUrls: readonly string[]): Promise<boolean> {
   let reopened: number;
@@ -167,7 +168,9 @@ export async function deliveryPredatesReopen(rest: Rest, repo: string, n: number
     if (!pr) continue;
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
     if (!pull) throw new DeliveredIssueUnreadableError(pr.url);
-    if (deliveredInto(pull, repo, reopened, undefined)) return false;
+    // Freshness is judged against the repository the PR merged INTO (a cross-repo delivery, e.g. issue
+    // `o/tracker#7` delivered by `o/code#101`), against the issue's own reopen time.
+    if (deliveredInto(pull, pr.repo, reopened, undefined)) return false;
   }
   return true;
 }
@@ -586,7 +589,16 @@ export async function activePlanOwnsIssue(data: DataLayer, issueKey: string): Pr
       [issueKey],
     );
   }
-  return (conv[0]?.n ?? 0) > 0;
+  if ((conv[0]?.n ?? 0) > 0) return true;
+  // A `done` plan can still be delivering through a follow-up run that JOINED it (`epic_member_runs`, #1409),
+  // which the slice-only rollup above cannot see: reuse the canonical delivery derivation, which counts joined
+  // runs and their PRs (#1527 review).
+  // Loaded lazily: `deliveryPasses.ts` transitively imports this module (a static import is a load-order cycle).
+  const { derivePlanDelivery } = await import("./deliveryPasses.ts");
+  for (const plan of await db.query<Plan>(`SELECT * FROM plans WHERE plan_key = ? COLLATE NOCASE AND status = 'done'`, [issueKey])) {
+    if ((await derivePlanDelivery(data, plan)) === "converging") return true;
+  }
+  return false;
 }
 
 /** Does the run incarnation `runProcessKey` still own `featureKey` (its current, merged incarnation)? A
@@ -689,4 +701,20 @@ export async function isRetiredSettle(data: DataLayer, settleInstanceKey: string
   if (keys.length === 0) return false;
   const rows = await data.open().query<{ n: number }>(`SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key IN (${keys.map(() => "?").join(", ")})`, keys);
   return (rows[0]?.n ?? 0) > 0;
+}
+
+/** The settle job's target lookup AND retirement check in ONE `serialSection` (#1527 review): outside the
+ *  process-wide queue they could read a false-merge retraction's uncommitted (later rolled back) ledger
+ *  release and retire a live settlement for good. */
+export function lookupSettleTarget(data: DataLayer, settleInstanceKey: string, settleClaim = ""): Promise<{ target: SettleTarget | null; retired: boolean }> {
+  return serialSection(async () => {
+    const target = await resolveSettleTarget(data, settleInstanceKey, settleClaim);
+    return { target, retired: target ? false : await isRetiredSettle(data, settleInstanceKey, settleClaim) };
+  });
+}
+
+/** {@link settleRunStillOwns} (ownership + claim match, DB-only) inside the process-wide queue, so it never
+ *  reads state another handler's open transaction may still roll back (#1527 review). */
+export function settleRunStillOwnsQueued(data: DataLayer, featureKey: string, runProcessKey: string, settleInstanceKey = "", settleClaim = ""): Promise<boolean> {
+  return serialSection(() => settleRunStillOwns(data, featureKey, runProcessKey, settleInstanceKey, settleClaim));
 }

@@ -4,6 +4,7 @@ import {
   checkDeliveredIssue,
   claimIssueSettle,
   resolveSettleTarget,
+  deliveryPredatesReopen,
   isRetiredSettle,
   settleRunStillOwns,
   installIssueSettle,
@@ -394,6 +395,12 @@ test("store: merged incarnations are listed once, claimed once, installed, relea
   db.prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, title, status, pr_key, created_at, updated_at) VALUES ('O/R#1', 0, 't0', 'x', 'opened', 'O/R#55', 't', 't')`).run();
   assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), false, "a done plan with a slice PR in flight owns the issue");
   db.prepare(`DELETE FROM plan_tasks WHERE plan_key = 'O/R#1'`).run();
+  // Review (#1527): a `done` plan whose slices merged still delivers through a JOINED follow-up run that is live.
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('o/r#77', 'o/r', 77, 'u', 'main', 'running', 'p77', 't', 't')`).run();
+  db.prepare(`INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#77', 'O/R#1', 't')`).run();
+  assert.equal(await settleRunStillOwns(data, "o/r#1", "p1"), false, "a done plan with a live joined follow-up owns the issue");
+  db.prepare(`DELETE FROM epic_member_runs`).run();
+  db.prepare(`DELETE FROM feature_runs WHERE feature_key = 'o/r#77'`).run();
   db.prepare(`DELETE FROM plans WHERE plan_key = 'O/R#1'`).run();
   // A re-dispatched incarnation (new process_key) that merges again earns its own settle.
   db.prepare(`UPDATE feature_runs SET process_key = 'p1b' WHERE feature_key = 'o/r#1'`).run();
@@ -555,4 +562,43 @@ test("#1527 review: settle-ledger writes queue behind the shared serialTx queue 
     await pending;
     assert.deepEqual(rows().map((r) => ({ ...r })), expected, name);
   }
+});
+
+test("#1527 review: the settle lookup and ownership check queue behind the shared serialTx queue", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { serialSection } = await import("./serialTx.ts");
+  const { lookupSettleTarget, settleRunStillOwnsQueued } = await import("./deliveredIssue.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url)).filter((f) => f.endsWith(".sql")).sort();
+  const { data, db } = memDataFor(files);
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  db.prepare(`INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) VALUES ('o/r#1', 'p1', '900', 't', 'o/r', 1, 'o/r#9')`).run();
+  for (const [name, read] of [
+    ["lookup", () => lookupSettleTarget(data, "900")],
+    ["ownership", () => settleRunStillOwnsQueued(data, "o/r#1", "p1", "900")],
+  ] as const) {
+    let release!: () => void;
+    const held = serialSection(() => new Promise<void>((r) => (release = r)));
+    // While the queue is held (another handler's open transaction), the row is released uncommitted…
+    db.prepare(`DELETE FROM feature_issue_settles`).run();
+    const pending = read();
+    await new Promise((r) => setTimeout(r, 20));
+    // …and rolled back before the holder lets go: the queued read must see the restored row.
+    db.prepare(`INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) VALUES ('o/r#1', 'p1', '900', 't', 'o/r', 1, 'o/r#9')`).run();
+    release();
+    await held;
+    const got = await pending;
+    if (name === "lookup") assert.equal((got as { target: unknown }).target !== null, true, name);
+    else assert.equal(got, true, name);
+  }
+});
+
+test("#1527 review: delivery freshness is read from the delivered PR's repository (cross-repo delivery)", async () => {
+  const rest: Rest = async (_m, path) => {
+    const p = path.split("?")[0];
+    if (p === "repos/o/tracker/issues/7/timeline") return [{ event: "reopened", created_at: "2026-01-01T00:00:00Z" }];
+    if (p === "repos/o/code/pulls/101") return { merged: true, state: "closed", merged_at: "2026-02-01T00:00:00Z", base: { repo: { full_name: "o/code" } } };
+    return [];
+  };
+  assert.equal(await deliveryPredatesReopen(rest, "o/tracker", 7, ["https://github.com/o/code/pull/101"]), false);
 });
