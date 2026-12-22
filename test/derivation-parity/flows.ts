@@ -339,6 +339,15 @@ export const PORTS: readonly PortEntry[] = [
       "whole-model parity (its user-task form binding and ioMappings need a faithful port).",
   },
   {
+    model: "issue-delivery-settle",
+    blockedReason:
+      "blocked (boundary events + agent-task marker): single top-level start/end, but the golden " +
+      "attaches boundary events to its activities (not expressible with the published " +
+      "@nanobpm/workflow builder, whose FlowNode union has no boundary event) and carries the " +
+      "<zeebe:agentDefinition agentType=\"external\" /> marker on its senior:scope-classify " +
+      "agent task, which the published compiler cannot emit (see AGENT_MARKER_BLOCK).",
+  },
+  {
     model: "release-gate",
     blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
   },

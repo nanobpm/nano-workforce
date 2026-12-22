@@ -106,6 +106,22 @@ export async function retractFalseMerge(
     changed += (
       await q.exec(`UPDATE "pull_requests" SET "merged_at" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "merged_at" IS NOT NULL`, [ts, prKey])
     ).changed;
+    // Issue #1511: a settle started on the FALSE landing saw an unmerged PR and ended, but its ledger row
+    // would exclude the incarnation forever (the anti-join keys on the unchanged `process_key`), so a
+    // genuine merge later would never settle the issue. Release it with the landing it was keyed on.
+    // Record the released instance keys first, so a delayed job of a retired instance can tell "retired"
+    // from unexpected missing state and end without GitHub writes. The DELETE also drops a `pre-1511`
+    // sentinel of THIS retracted incarnation (#1527 review): kept, it would exclude a later genuine merge
+    // of the same incarnation from settlement forever. The `EXISTS` keeps every unrelated sentinel. A
+    // sentinel names no instance, so it is never recorded as retired.
+    await q.exec(
+      `INSERT OR IGNORE INTO "feature_issue_settle_retirements" ("settle_key", "feature_key", "retired_at") SELECT "settle_key", "feature_key", ? FROM "feature_issue_settles" WHERE "settle_key" <> 'pre-1511' AND EXISTS (SELECT 1 FROM "feature_runs" fr WHERE fr."pr_key" = ? AND fr."status" = 'merged' AND fr."feature_key" = "feature_issue_settles"."feature_key" AND fr."process_key" = "feature_issue_settles"."run_process_key")`,
+      [ts, prKey],
+    );
+    await q.exec(
+      `DELETE FROM "feature_issue_settles" WHERE EXISTS (SELECT 1 FROM "feature_runs" fr WHERE fr."pr_key" = ? AND fr."status" = 'merged' AND fr."feature_key" = "feature_issue_settles"."feature_key" AND fr."process_key" = "feature_issue_settles"."run_process_key")`,
+      [prKey],
+    );
     // A feature run's `merged` is a projection of its PR's status (`deriveFeatureDelivery`); put it back
     // on the `converging` reconcile path so `pollFeatureDelivery` re-derives it from the corrected row.
     // Guarded on `status = 'merged'` AND this `pr_key` in the SAME statement: a re-seeded run is skipped.

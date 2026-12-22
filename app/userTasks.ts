@@ -19,6 +19,7 @@
 // it open.
 import type { DataLayer } from "@nanobpm/urban";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
+import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscalationRow } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT } from "./followUps.ts";
@@ -278,6 +279,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [FEATURE_ESCALATION_ELEMENT]: "Feature escalation",
   [HUMAN_ESCALATION_ELEMENT]: "Feature escalation",
   [FEATURE_BLOCKED_ELEMENT]: "Blocked feature run",
+  // Issue #1511: a merged run whose issue is still open and not judged fully delivered.
+  [ISSUE_OPEN_AFTER_DELIVERY_ELEMENT]: "Issue open after delivery",
   [PLAN_REVIEW_ELEMENT]: "Plan review",
   [EMPTY_PLAN_ELEMENT]: "Empty plan",
   [TRIAL_MERGE_ELEMENT]: "Trial merge",

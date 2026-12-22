@@ -96,6 +96,8 @@ export const STEWARD_NEVER_RESOLVE_ELEMENTS: ReadonlySet<string> = new Set([
   "feature-blocked",
   "conformance-escalation",
   "empty-plan-escalation",
+  // Issue #1511: closing an issue (or naming its remaining scope) after delivery is an operator call.
+  "issue-open-after-delivery",
   // Release approval (issue #1359) — shipping a release past open deferred follow-ups is a human call.
   "release-approval",
 ]);

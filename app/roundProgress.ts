@@ -310,3 +310,69 @@ export function convergedHeadRoute(state: CiView | null): boolean {
   if (!state) return false;
   return state.unresolvedThreads === 0 && state.failingChecks === 0;
 }
+
+// ── `waiting` on an already-reviewed head (issue #1880) ─────────────────────────────────────────
+/** One open review thread, projected to what the re-run brief lists. */
+export interface OpenThread {
+  readonly path: string | null;
+  readonly body: string;
+}
+
+/** The current head's review picture: the commit the newest Copilot review was submitted against
+ * (`null` = none / unknown) and the PR's unresolved review threads. */
+export interface ReviewedHeadView {
+  readonly reviewCommit: string | null;
+  readonly openThreads: readonly OpenThread[];
+}
+
+/** Pure: did a `waiting` round wait for a review the current head ALREADY has? True only when the
+ * round pushed nothing (head equals the round-entry head), the newest Copilot review was submitted
+ * against that head, and at least one review thread is still open. Waiting for another review there
+ * loops forever: the reviewer has nothing new to look at. Any unknown input fails OPEN (false). */
+export function waitingOnReviewedHead(
+  status: string | null | undefined,
+  entryHead: string | null | undefined,
+  currentHead: string | null | undefined,
+  view: ReviewedHeadView | null,
+): boolean {
+  if (status !== "waiting" || !view) return false;
+  const head = (currentHead ?? "").trim();
+  const entry = (entryHead ?? "").trim();
+  const reviewed = (view.reviewCommit ?? "").trim();
+  if (head === "" || entry === "" || reviewed === "") return false;
+  return head === entry && reviewed === head && view.openThreads.length > 0;
+}
+
+/** Where a `waiting` round on an already-reviewed head routes: re-run ONCE per head (the head the
+ * previous re-run was for is `rerunHead`), then escalate. A new head starts afresh. */
+export function waitingRerunRoute(rerunHead: string | null | undefined, currentHead: string): "rerun" | "escalate" {
+  return (rerunHead ?? "").trim() === currentHead.trim() ? "escalate" : "rerun";
+}
+
+const THREAD_BODY_CAP = 600;
+
+/** Pure: the prompt section handed to the re-run round — the open threads on the reviewed head. */
+export function waitingRerunBrief(head: string, threads: readonly OpenThread[]): string {
+  const items = threads.map((t, i) => {
+    const body = t.body.trim().replace(/\s+/g, " ");
+    const clipped = body.length > THREAD_BODY_CAP ? `${body.slice(0, THREAD_BODY_CAP)}…` : body;
+    return `${i + 1}. ${t.path ? `\`${t.path}\`: ` : ""}${clipped}`;
+  });
+  return (
+    "\n\n---\n\n## Open review threads on the current head\n\n" +
+    `Your last round returned \`waiting\`, but head \`${head.slice(0, 12)}\` already has a Copilot review ` +
+    `and these ${threads.length} review thread(s) are still open. Do NOT wait for another review: ` +
+    "address each thread now (fix and push, or reply with a reason), then return `addressed`.\n\n" +
+    items.join("\n") +
+    "\n"
+  );
+}
+
+/** Pure: the human question when the re-run also returned `waiting`. */
+export function waitingRerunQuestion(head: string, openThreads: number): string {
+  return (
+    `The review round returned \`waiting\` twice on head \`${head.slice(0, 12)}\`, which Copilot has already ` +
+    `reviewed, with ${openThreads} review thread(s) still open. The agent did not act on them. ` +
+    "Answer with guidance for the next round, or resolve the threads yourself."
+  );
+}

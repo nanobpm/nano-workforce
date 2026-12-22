@@ -286,6 +286,32 @@ test("#1222 review: isAmbiguousMergeSignal flags partial/contradictory merge rea
   assertEquals(isAmbiguousMergeSignal({ state: "CLOSED", mergedAt: null }), false);
 });
 
+test("#1511 review: retracting a false landing restores the run's issue-settle eligibility", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1511");
+  raw.prepare("UPDATE feature_runs SET process_key = 'p1' WHERE pr_key = ?").run("o/r#1511");
+  // A settle started on the false landing (its check then saw an unmerged PR and ended), plus an
+  // unrelated pre-release sentinel that must survive.
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, 'p1', 'k-settle', 't')").run("o/r#1511-feature");
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES ('o/r#1-feature', 'p0', 'pre-1511', 't')").run();
+  assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE settle_key = 'pre-1511'").n, 1);
+  // Review (#1527): the released instance is recorded as retired, so its delayed job ends quietly.
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'k-settle'").n, 1);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
+});
+
+test("#1527 review: retracting a false landing also releases THAT incarnation's pre-1511 sentinel", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1511");
+  raw.prepare("UPDATE feature_runs SET process_key = 'p1' WHERE pr_key = ?").run("o/r#1511");
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, 'p1', 'pre-1511', 't')").run("o/r#1511-feature");
+  assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
+});
+
 test("#1235 red: a failed ground-truth read is retried soon, not parked for the full recheck window", async () => {
   const { data, raw } = freshData();
   seedFalselyMerged(raw, "o/r#1137");

@@ -4,6 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { isSettleClaim } from "./deliveredIssue.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRunsTracking, effectiveDeliveryRunStatus, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { PR_ACTIVE_STATUSES } from "./deliveryPasses.ts";
@@ -361,6 +362,12 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
   const units = db.all<{ k: string }>(
     "SELECT DISTINCT process_key AS k FROM delivery_units WHERE process_key IS NOT NULL AND (dispatch_status IS NULL OR dispatch_status != 'settled')",
   );
+  // Issue #1511: an unsettled issue-delivery-settle instance is Workforce-owned too — a settle job that
+  // exhausts its retries on a GitHub-transient failure must stay revivable. Claims and the pre-1511
+  // sentinel are not instance keys; settled rows hold no live instance.
+  const settles = db
+    .all<{ k: string }>("SELECT DISTINCT settle_key AS k FROM feature_issue_settles WHERE settled_at IS NULL AND settle_key <> 'pre-1511'")
+    .filter((r) => !isSettleClaim(r.k));
   // Release gates (issue #1359 review): a transient GitHub incident on the collect step must stay
   // revivable. Selected by the ADR-0065 DERIVED status so a terminated gate is never revived.
   const gateActive = activeStatusesFor("release_gates");
@@ -368,7 +375,7 @@ export function workforceOwnedProcessKeys(data: DataLayer): string[] {
     `SELECT DISTINCT process_key AS k FROM "${trackingTargetFor("release_gates").view}" WHERE process_key IS NOT NULL AND derived_status IN (${gateActive.map(() => "?").join(",")})`,
     [...gateActive],
   );
-  return [...new Set([...prs, ...units, ...gates].map((r) => r.k))];
+  return [...new Set([...prs, ...units, ...settles, ...gates].map((r) => r.k))];
 }
 
 /** Issue #1344: the PRs this pass's stages will read — every PR row on an active status. */
