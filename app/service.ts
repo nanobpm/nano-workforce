@@ -285,7 +285,18 @@ async function pollOncePass(
     // whether any dependency edge remains or the PR still waits on one.
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
   }
-  await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
+  await withGithubStage("feature-delivery", () =>
+    pollFeatureDelivery(data, engine, {
+      github,
+      // Issue #1748: confirm a late merge of a `converged` / raise-only run so its issue gets settled.
+      isMerged: async (prKey) => {
+        const pr = parsePr(prKey);
+        if (!pr) return null;
+        const state = await fetchPrState(pr.repo, pr.number, token);
+        return state ? state.merged === true : null;
+      },
+    }),
+  );
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
   // Issue #1511: a merged run whose issue is still open is closed (classifier) or escalated on the run.

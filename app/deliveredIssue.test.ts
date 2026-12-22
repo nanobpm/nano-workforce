@@ -621,3 +621,74 @@ test("#1527 review: delivery freshness is read from the delivered PR's repositor
   };
   assert.equal(await deliveryPredatesReopen(rest, "o/tracker", 7, ["https://github.com/o/code/pull/101"]), false);
 });
+
+test("#1748: the gate note never promises that closing alone releases a gate requiring a merged closing PR", () => {
+  for (const note of [readinessTargetNote({ handle: "o/r#7", liveRun: false }), readinessTargetNote({ handle: "o/r#7", liveRun: false, openEscalation: { userTaskKey: "555" } })]) {
+    assert.ok(note && !/to release this gate/.test(note), note ?? "");
+    assert.match(note ?? "", /a gate that requires a merged closing PR stays blocked until one is linked/);
+  }
+});
+
+test("#1748: a desugared blockedOn PR dependency is never labelled an unsatisfiable issue gate", async () => {
+  // `featureReadiness` desugars a `blockedOn` PR handle through `issueStateCommand`: the `/issues/<n>`
+  // path alone cannot tell it from an issue, so the target stays unconfirmed.
+  const [target] = gateTargetsFromProbeVar({ value: JSON.stringify({ kind: "command", target: issueStateCommand("o/r", 9) }) });
+  assert.deepEqual(target, { handle: "o/r#9", confirmedIssue: false });
+  const readers = {
+    plan: async () => null,
+    run: async () => null,
+    pr: async () => ({ derived_status: "converging", process_key: "1" }),
+    planActive: ["running"],
+    runActive: ["running"],
+    prActive: ["converging"],
+  };
+  if (!target) throw new Error("no target");
+  const live = await gateTargetLive(target.handle, [], () => gateTargetOwner(target, readers));
+  assert.equal(readinessTargetNote({ handle: target.handle, liveRun: live }), null);
+});
+
+test("#1748: a converged (auto-merge off) or raise-only run whose PR merges later is promoted and then settled (real migrations)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { promoteLateMergedFeatureRuns, resetLateMergeThrottle, LATE_MERGE_RECHECK_MS } = await import("./deliveryPasses.ts");
+  resetLateMergeThrottle();
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const recent = new Date(now - 60_000).toISOString();
+  const ins = (k: string, status: string, pr: string, converge: number, completed: string | null, updated = recent) =>
+    db
+      .prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, converge, engine_completed_at, created_at, updated_at) VALUES (?, 'o/r', 1, 'u', 'main', ?, ?, ?, ?, ?, 't', ?)`)
+      .run(k, status, `p-${k}`, pr, converge, completed, updated);
+  ins("o/r#1", "converged", "o/r#11", 1, recent); // auto-merge off; a human merged it later
+  ins("o/r#2", "opened", "o/r#12", 0, recent); // raise-only; merged later
+  ins("o/r#3", "opened", "o/r#13", 1, null); // mid-handoff: edge (3)'s, never promoted here
+  ins("o/r#4", "converged", "o/r#14", 1, recent); // not merged
+  ins("o/r#5", "opened", "o/r#15", 0, null); // raise-only instance still running
+  ins("o/r#6", "converged", "o/r#16", 1, recent, new Date(now - 40 * 86_400_000).toISOString()); // historical
+  const merged = new Set(["o/r#11", "o/r#12", "o/r#13", "o/r#15", "o/r#16"]);
+  const asked: string[] = [];
+  const isMerged = async (k: string) => {
+    asked.push(k);
+    return merged.has(k);
+  };
+  assert.deepEqual(await listUnsettledMergedRuns(data), [], "nothing reaches settlement before the promotion");
+  assert.deepEqual((await promoteLateMergedFeatureRuns(data, isMerged, now)).sort(), ["o/r#1", "o/r#2"]);
+  assert.deepEqual(asked.sort(), ["o/r#11", "o/r#12", "o/r#14"]);
+  assert.deepEqual(
+    (await listUnsettledMergedRuns(data)).map((r) => r.feature_key).sort(),
+    ["o/r#1", "o/r#2"],
+    "the promoted runs now start the once-per-incarnation settlement",
+  );
+  // The unmerged one is re-read only after the throttle window.
+  asked.length = 0;
+  await promoteLateMergedFeatureRuns(data, isMerged, now + 1000);
+  assert.deepEqual(asked, []);
+  await promoteLateMergedFeatureRuns(data, isMerged, now + LATE_MERGE_RECHECK_MS + 1);
+  assert.deepEqual(asked, ["o/r#14"]);
+  // An unknown verdict never promotes.
+  resetLateMergeThrottle();
+  assert.deepEqual(await promoteLateMergedFeatureRuns(data, async () => null, now), []);
+});

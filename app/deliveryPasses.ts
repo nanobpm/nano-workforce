@@ -177,7 +177,15 @@ export async function pollFeatureDelivery(
   engine: EngineClient,
   // `github: false` (issue #1183): the re-enroll edge calls `submitPr`, which reads GitHub metadata, so
   // it is withheld while quota pacing defers GitHub passes; the engine-only fold edges still run.
-  opts: { missingPrNotFound?: Set<string>; missingPrUnverified?: Set<string>; github?: boolean } = {},
+  opts: {
+    missingPrNotFound?: Set<string>;
+    missingPrUnverified?: Set<string>;
+    github?: boolean;
+    /** Edge (5) (issue #1748): GitHub's confirmed merge verdict for a PR key (`true` only on a confirmed
+     *  merge; `false`/`null` leave the run alone). Absent → edge (5) is skipped. */
+    isMerged?: (prKey: string) => Promise<boolean | null>;
+    nowMs?: number;
+  } = {},
 ) {
   const githubAllowed = opts.github !== false;
   const notFound = opts.missingPrNotFound ?? missingPrNotFound;
@@ -400,6 +408,54 @@ export async function pollFeatureDelivery(
       console.error(`[poller] feature engine-completion ${run.feature_key}: ${err}`);
     }
   }
+  if (githubAllowed && opts.isMerged) await promoteLateMergedFeatureRuns(data, opts.isMerged, opts.nowMs ?? Date.now());
+}
+
+/** How long after its last write a `converged` / raise-only `opened` run is still watched for a late merge. */
+export const LATE_MERGE_WATCH_MS = 30 * 24 * 60 * 60 * 1000;
+/** Minimum spacing between GitHub merge reads of one PR by edge (5). */
+export const LATE_MERGE_RECHECK_MS = 10 * 60 * 1000;
+const lateMergeCheckedAt = new Map<string, number>();
+
+/** Edge (5) of {@link pollFeatureDelivery} (issue #1748): a run whose PR merged AFTER the run settled on a
+ *  non-merged terminal — `converged` (auto-merge off; a human merged it later) or a raise-only `opened`
+ *  (`converge != 1`, no PR loop at all) — was never revisited by edges (1)–(4), so it never reached
+ *  `merged` and the post-merge issue settlement (`listUnsettledMergedRuns`, status `merged` only) never
+ *  started. This promotes such a run to `merged` on a CONFIRMED GitHub merge, so the ONE settlement pass
+ *  then settles its issue exactly once per incarnation. Bounded to recently-written runs and throttled per
+ *  PR so historical rows cost nothing. Guarded CAS on status + incarnation (`pr_key`/`process_key`). A
+ *  raise-only `opened` row is only considered once its instance finished (`engine_completed_at`). */
+export async function promoteLateMergedFeatureRuns(data: DataLayer, isMerged: (prKey: string) => Promise<boolean | null>, nowMs: number): Promise<string[]> {
+  const db = data.open();
+  const cutoff = new Date(nowMs - LATE_MERGE_WATCH_MS).toISOString();
+  const rows = await db.query<{ feature_key: string; status: string; pr_key: string; process_key: string | null }>(
+    `SELECT "feature_key", "status", "pr_key", "process_key" FROM "feature_runs"
+       WHERE "pr_key" IS NOT NULL AND "updated_at" >= ?
+         AND ("status" = 'converged' OR ("status" = 'opened' AND "converge" IS NOT 1 AND "engine_completed_at" IS NOT NULL))`,
+    [cutoff],
+  );
+  const promoted: string[] = [];
+  for (const run of rows) {
+    const last = lateMergeCheckedAt.get(run.pr_key);
+    if (last !== undefined && nowMs - last < LATE_MERGE_RECHECK_MS) continue;
+    lateMergeCheckedAt.set(run.pr_key, nowMs);
+    try {
+      if ((await isMerged(run.pr_key)) !== true) continue;
+      const res = await db.exec(
+        `UPDATE "feature_runs" SET "status" = 'merged', "delivery_label" = 'merged', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ? AND "pr_key" IS ? AND "process_key" IS ?`,
+        [new Date(nowMs).toISOString(), run.feature_key, run.status, run.pr_key, run.process_key],
+      );
+      if (res.changed > 0) promoted.push(run.feature_key);
+    } catch (err) {
+      console.error(`[poller] feature late merge ${run.feature_key}: ${err}`);
+    }
+  }
+  return promoted;
+}
+
+/** Test seam: forget edge (5)'s per-PR throttle. */
+export function resetLateMergeThrottle(): void {
+  lateMergeCheckedAt.clear();
 }
 
 /** The `pull_requests` statuses a PR instance can be parked-and-active on, DERIVED from the single
