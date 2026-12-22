@@ -267,6 +267,11 @@ export function designRulingsBrief(history: readonly DesignRuling[]): string {
 /** The heading of the class-mode section (issue #1871) — a fixed string tests and prompts key on. */
 export const CLASS_MODE_HEADING = "## Class mode — address the class of defect, not single findings";
 
+/** The role scope of the class-mode section: the rulings brief is also the read-only closer-look
+ *  assessor's appendPrompt, which must not edit the PR or change its result contract (#1913 review). */
+export const CLASS_MODE_SCOPE =
+  "This section applies ONLY to a review-round agent (`senior:pr-review`). A read-only role (e.g. the closer-look assessor) must ignore it: make no edits and keep its own result contract — the rulings above still bind it.";
+
 /** Pure: the class-mode lines added to the rulings brief once a churn escalation has been answered
  *  (issue #1871). After churn, patching each reported form only feeds the reviewer more to find, so the
  *  round must name the defect class and either remove it by design or state the limit it accepts. Empty
@@ -279,6 +284,8 @@ export function classModeBrief(live: readonly DesignRuling[]): string[] {
   return [
     "",
     CLASS_MODE_HEADING,
+    "",
+    CLASS_MODE_SCOPE,
     "",
     `A churn escalation on this PR was answered${where}, so this round runs in CLASS mode. Before editing:`,
     "1. State the CLASS of defect behind the recent findings (the shared cause, not the individual reported forms).",
