@@ -604,3 +604,20 @@ test("recordMergeGroupEviction: an incomplete group's innocence is provisional â
   assertEquals(rows.length, 1);
   assertEquals(got !== null && !isMergeGroupPending(got) && got.record.attribution === "innocent", false);
 });
+
+test("recordMergeGroupEviction: a check red on both the PR head and an incomplete group is a final own-failure (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "t-incomplete-own",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-own", complete: false }),
+    prFiles: async () => ["app/mine.ts"],
+    otherPrFiles: async () => [["db/migrations/175_foo.sql"]],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const got = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null);
+  assertEquals(got !== null && !isMergeGroupPending(got) ? got.decision : "pending", "own-failure");
+  assertEquals(rows.length, 1);
+});

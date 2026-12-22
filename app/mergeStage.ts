@@ -1480,6 +1480,14 @@ export async function pollMerges(
         if (owner === "") continue;
         if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
       }
+      // A departed entry can still carry an armed native auto-merge that would re-enroll and land the
+      // PR ahead of its dependency: withdraw that landing request and require confirmation BEFORE any
+      // classification read that may fail and exit the pass (issue #1465 review). `false` = the
+      // cancellation is unconfirmed (unreadable or still armed) → retry next pass.
+      if (pendingDep !== null && departed && (await cancelPendingAutoMerge(repo, number, token).catch(() => false)) === false) {
+        console.log(`[poller] departed PR awaits auto-merge cancellation (dependency ${pendingDep} open) -> ${prKey}`);
+        continue;
+      }
       // Our OWN recorded dependency withdrawal whose `merge-evicted` publish failed (row restored to
       // `queued`): replay the wake-up instead of classifying the absence it caused as a person's
       // removal (issue #1465 review). A later enqueue or removal row ends the replay window.

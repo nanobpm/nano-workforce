@@ -608,11 +608,11 @@ async function recordMergeGroupEvictionLocked(
   }
   const { decision, attribution } = await evaluateEviction(ports, st, head, rows, got.failures, cap);
   // Incomplete group (issue #1433 review): a still-running sibling may yet fail in this PR's files.
-  // Only a `culprit` attribution is final now; anything else stays provisional — record nothing, so
+  // Only a `culprit` attribution or a confirmed `own-failure` decision is final now; anything else stays provisional — record nothing, so
   // a later pass re-reads the finished group (the ledger is keyed per group, so no double count).
   // Return the distinct PENDING sentinel (not null): callers must DEFER the re-arm, since a re-enqueue
   // moves the enqueue timestamp past this group and its eventual failure would go uncounted.
-  if (evidence !== null && evidence.complete === false && attribution !== "culprit") return MERGE_GROUP_PENDING;
+  if (evidence !== null && evidence.complete === false && attribution !== "culprit" && decision !== "own-failure") return MERGE_GROUP_PENDING;
   const record: EvictionRecord = { ...evictionRecord(head, got.failures, attribution, decision, got.group), ...(ref !== undefined ? { ref } : {}) };
   await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
   return { decision, record, fresh: true, failures: got.failures };
