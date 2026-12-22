@@ -344,6 +344,28 @@ Notes:
     the PR body was later reworded to `Part of #N`. Such a PR — body `Part of #N`,
     a commit body still `Closes #N`, part of #N undelivered and untracked — is a
     genuine under-delivery the gate blocks (naming the offending commit to reword).
+  - **Operator design rulings (issue #1870, `app/designRuling.ts`).** A human's
+    answer to a churn, "needs a closer look" or round-cap escalation is a design
+    ruling: `pr.answer-escalation` stamps it on the retired `escalations` row
+    (`ruling_by` from the completion's auth identity — only a `human` kind records
+    one, and never an auto-applied replay — plus `ruling_kind`, `ruling_file`; round and time are the row's). No
+    parallel store. `pr.capture-head` (every round) and `record-answer` publish the
+    live rulings as `designRulingsBrief`, appended to every review round and to the
+    closer-look assessor as BINDING; a round that cannot follow one escalates
+    naming it. `pr.persist-escalation` shows the live rulings on every new
+    escalation (stripped again before adjudication fingerprinting). An answer
+    replaces a ruling only by an affirmative directive on a line of its own
+    (`supersedes R<id>`; prose, negated or quoted mentions never count) — on any
+    convergence escalation, including a round's ruling-conflict question, provided
+    the named ruling is live on the same PR; the replaced ruling's adjudication is
+    tombstoned so it cannot be replayed. An unnamed conflict leaves both live. Each
+    ruling renders with its decided question so a terse answer stays interpretable. `designRulingsBrief` is a reserved completion variable and
+    guarded on every agent task, so an agent cannot forge or clear it.
+    **Trust boundary:** the `human` kind is the completion ledger's self-reported
+    attribution (`completeUserTask` takes the answerer from the request body), not a
+    verified caller identity. With auth disabled, as deployed today, every caller is
+    the operator, so this adds no new exposure; gating rulings on the verified caller
+    is tracked in issue #1910.
   - **Canonical operator scope ruling (issue #1704, `app/scopeRuling.ts`).** A
     closing-scope question is never asked as free text: the review-round agent (or
     the classifier) returns the typed request `scopeRulingIssue` /

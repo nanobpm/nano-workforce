@@ -33,7 +33,9 @@
 // no-progress (husk) path. These OUTPUT vars are reset on ENTRY (here) rather than on the review-round's
 // own output — a same-task output-clear would clobber the agent's real verdict — mirroring the merge
 // loop's `arm-merge`, which clears `status` on entry before its agent runs.
-import type { AppJobHandler } from "@nanobpm/urban";
+
+import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
+import { designRulingHistory, designRulingsBrief } from "../../app/designRuling.ts";
 import { classifyPrHead, forkRefusal, workspaceRepoFor } from "../../app/forkPr.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead, fetchPrHead } from "../../app/github.ts";
@@ -116,7 +118,23 @@ export const CAPTURE_RETRY_MAX = 3;
 /** The reset values every NON-transient result carries, so a recovered round clears the counter. */
 const NO_RETRY = { captureTransient: false, captureEscalate: false, captureRetryRound: 0 } as const;
 
-export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
+/** Reads the PR's binding design-rulings brief (issue #1870); production derives it from the durable rows. */
+export type RulingsBriefReader = (data: DataLayer, prKey: string) => Promise<string>;
+const readRulingsBrief: RulingsBriefReader = async (data, prKey) => designRulingsBrief(await designRulingHistory(data, prKey));
+
+export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader; readRulingsBrief?: RulingsBriefReader }): AppJobHandler<In, Out & Record<string, unknown>> {
+  const capture = captureHandler(deps);
+  const rulings = deps.readRulingsBrief;
+  if (rulings === undefined) return capture;
+  // Issue #1870: every round starts here, so re-derive the PR's binding design-rulings brief from the
+  // durable rows each round — a fresh run on a PR with earlier rulings still binds its first round.
+  return async (job, app) => {
+    const out = await capture(job, app);
+    return { ...out, designRulingsBrief: await rulings(app.data, job.variables.prKey) };
+  };
+}
+
+function captureHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReader }): AppJobHandler<In, Out & Record<string, unknown>> {
   return async (job, app) => {
     // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
     await captureFrictionFromJob(app.data, job);
@@ -223,5 +241,5 @@ export function makeHandler(deps: { readHead: HeadReader; readRefs?: PrRefsReade
   };
 }
 
-const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs });
+const handler = makeHandler({ readHead: defaultReadHead, readRefs: defaultReadRefs, readRulingsBrief });
 export default retryingGithubWorker(handler);
