@@ -485,6 +485,7 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "scopeAnswer",
   "scopeAnsweredBy",
   "scopeRulings",
+  "scopeAdvisories",
   "nextScopeRulings",
   "scopeFixRound",
   "answeredBy",

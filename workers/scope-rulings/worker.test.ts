@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { assertEquals } from "#test-assert";
-import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings } from "../../app/adjudications.ts";
+import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings, recordAdjudication, scopeAdvisoryFingerprint } from "../../app/adjudications.ts";
 import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../../app/scopeRuling.ts";
 import { completeEscalationAsHuman } from "../../app/agentCompletion.ts";
 import { makeAnswerEscalationHandler } from "../answer-escalation/worker.ts";
@@ -36,13 +36,13 @@ test("a reverted (tombstoned) ruling is dropped from the ledger AND the legacy s
     scopeAnswer: ctx("close it", q(12)),
     scopeAnsweredBy: "operator",
   });
-  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  assertEquals(view, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
 });
 
 test("a ruling with no adjudication row at all is dropped (fails closed)", () => {
   const ledger = recordScopeRuling(null, { question: q(12), answer: "close it", answeredBy: "operator" });
   const view = rebuildScopeRulings([], parseScopeRulings(ledger).map((e) => e.question), { scopeAnswer: "close it", scopeAnsweredBy: "operator" });
-  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  assertEquals(view, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
 });
 
 test("a live legacy scopeAnswer is kept verbatim", () => {
@@ -83,7 +83,7 @@ test("non-scope escalation questions never enter the ledger", () => {
 
 test("a cached legacy scopeAnswer is dropped when the live row is agent-authored", () => {
   const view = rebuildScopeRulings([row(q(12), "close it", { adjudicated_kind: "agent" })], [], { scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" });
-  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  assertEquals(view, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
 });
 
 test("a cached legacy scopeAnswer is dropped when the live operator row decided a different answer", () => {
@@ -92,28 +92,45 @@ test("a cached legacy scopeAnswer is dropped when the live operator row decided 
   assertEquals(view.scopeAnsweredBy, null);
 });
 
-test("a question with a RETIRED/unsupported marker is rejected in the ledger and the scopeAnswer fallback, but a markerless one is kept", () => {
+test("a question with a RETIRED/unsupported marker is rejected in the ledger and the scopeAnswer fallback", () => {
   const fresh = q(12);
   const retired = fresh.replace(/nwf:scope-ruling v=\d+/, "nwf:scope-ruling v=1");
   assertEquals(retired === fresh, false, "fixture must carry a retired marker version");
   const view = rebuildScopeRulings([row(retired, "close it")], [retired], { scopeAnswer: ctx("close it", retired), scopeAnsweredBy: "operator" });
-  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  assertEquals(view, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
   assertEquals(recordScopeRuling(null, { question: retired, answer: "close it", answeredBy: "operator" }), undefined);
+});
+
+test("#1821: a bare `Scope integrity:` prefix without the canonical marker is never a ruling", () => {
   const plain = "Scope integrity: may this PR close #12?";
-  const kept = rebuildScopeRulings([row(plain, "close it")], [plain], { scopeAnswer: ctx("close it", plain), scopeAnsweredBy: "operator" });
-  assertEquals(parseScopeRulings(kept.scopeRulings).map((e) => e.answer), ["close it"]);
-  assertEquals(kept.scopeAnswer, ctx("close it", plain));
+  const view = rebuildScopeRulings([row(plain, "close it", { question: plain })], [plain], {});
+  assertEquals(view.scopeRulings, null);
+  assertEquals(view.scopeAdvisories, null);
 });
 
-test("two historical wordings of one markerless question (case/whitespace only) yield ONE entry, the newest wording", () => {
-  const older = "Scope integrity: may this PR close o/r#12 while the CLI is deferred?";
-  const newer = "Scope integrity:  MAY this PR close o/r#12 while the CLI is deferred?";
-  const view = rebuildScopeRulings([row(older, "close it")], [older, newer], {});
-  const entries = parseScopeRulings(view.scopeRulings);
-  assertEquals(entries.length, 1);
-  assertEquals(entries[0]?.question, newer);
+test("#1821: the row's STORED decided question wins over a newer escalation wording with the same fingerprint", () => {
+  const decided = scopeRulingQuestion({ repo: "o/r", prNumber: 1, lead: "first wording", req: { issue: 12, remainder: "CLI deferred", evidence: [] } });
+  const later = scopeRulingQuestion({ repo: "o/r", prNumber: 1, lead: "a later re-raise", req: { issue: 12, remainder: "CLI deferred", evidence: [] } });
+  assertEquals(adjudicationFingerprint(decided), adjudicationFingerprint(later), "fixture: same material fingerprint");
+  const view = rebuildScopeRulings([row(decided, "close it", { question: decided })], [decided, later], {});
+  assertEquals(parseScopeRulings(view.scopeRulings).map((e) => e.question), [decided]);
+  // A legacy row (no stored question) still falls back to the escalation history.
+  const legacy = rebuildScopeRulings([row(decided, "close it")], [decided, later], {});
+  assertEquals(parseScopeRulings(legacy.scopeRulings).map((e) => e.question), [later]);
 });
 
+test("#1821: an advisory (agent) answer is kept SEPARATE from rulings, dropped when revoked or when an operator ruled", () => {
+  const adv = (over: Partial<PrAdjudicationRow> = {}) =>
+    row(q(12), "agent says close", { question_fingerprint: scopeAdvisoryFingerprint(adjudicationFingerprint(q(12)), 7), adjudicated_kind: "agent", source_completion_id: 7, question: q(12), ...over });
+  const view = rebuildScopeRulings([adv()], [], {});
+  assertEquals(view.scopeRulings, null);
+  assertEquals(parseScopeRulings(view.scopeAdvisories).map((e) => [e.issue, e.answer, e.answeredBy]), [[12, "agent says close", "agent"]]);
+  assertEquals(rebuildScopeRulings([adv()], [], {}, { revokedCompletions: new Set([7]) }).scopeAdvisories, null);
+  assertEquals(rebuildScopeRulings([adv({ invalidated_at: "2026-01-02T00:00:00Z" })], [], {}).scopeAdvisories, null);
+  const both = rebuildScopeRulings([adv(), row(q(12), "operator: part of", { question: q(12) })], [], {});
+  assertEquals(both.scopeAdvisories, null);
+  assertEquals(parseScopeRulings(both.scopeRulings).map((e) => e.answer), ["operator: part of"]);
+});
 test("the pr.scope-rulings handler reads only the requested PR's adjudications and escalations", async () => {
   const dir = testTmpDir("nwf-scope-rulings-");
   const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
@@ -206,7 +223,76 @@ test("with no human adjudication the handler skips the history read: the PR yiel
       { jobKey: "J", type: "pr.scope-rulings", processInstanceKey: "PI", variables: { prKey: "o/r#9", scopeRulings: null, scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" } } as never,
       { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never,
     )) as Record<string, unknown>;
-    assertEquals(out, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+    assertEquals(out, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("#1821 SQLite: an operator CORRECTION of the same ruling supersedes the earlier row (real answer + refresh workers)", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-supersede-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const ts = "2026-01-01T00:00:00Z";
+    const prKey = "o/r#1";
+    const pik = "PI-1";
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: prKey, repo: "o/r", number: 1, url: "u", status: "escalated", process_key: pik, current_round: 1, created_at: ts, updated_at: ts });
+    const open: { userTaskKey: string; elementId: string; processInstanceKey: string }[] = [];
+    const engine = {
+      openUserTasks: async () => open.slice(),
+      completeUserTask: async (key: string) => {
+        open.splice(open.findIndex((t) => t.userTaskKey === key), 1);
+      },
+    };
+    const noNote = { prReferenceText: async () => "", comment: async () => {}, isOpenIssue: async () => false, hasNote: async () => true };
+    const answerHandler = makeAnswerEscalationHandler(noNote);
+    const appCtx = { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never;
+    const answers: string[] = [];
+    for (const [i, answer] of [[1, "Keep #1960 open"], [2, "Correction: close #1960, rest is a non-goal"]] as const) {
+      const escalationId = Number(await app.db.table("escalations", "id").insert({ pr_key: prKey, round_no: i, kind: "question", question: q(1960), status: "open", asked_at: ts }));
+      open.push({ userTaskKey: `ut-${i}`, elementId: "wait-answer", processInstanceKey: pik });
+      const done = await completeEscalationAsHuman(app.db, engine as never, { userTaskKey: `ut-${i}`, variables: { answer }, operatorId: "op", processInstanceKey: pik });
+      assertEquals(done.ok, true, JSON.stringify(done));
+      await answerHandler(
+        { jobKey: `A-${i}`, type: "pr.answer-escalation", processInstanceKey: pik, variables: { prKey, answer, answerContext: "convergence", completedCompletionId: done.ok ? done.completionId : undefined, escalationId, scopePending: true, repo: "o/r", prNumber: 1 } } as never,
+        appCtx,
+      );
+      const out = (await handler({ jobKey: `R-${i}`, type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
+      answers.push(...parseScopeRulings(out.scopeRulings).map((e) => e.answer));
+    }
+    assertEquals(answers, ["Keep #1960 open", "Correction: close #1960, rest is a non-goal"]);
+    // An auto-applied replay of the OLD ruling (a machine re-application) never overwrites the correction.
+    const replay = Number(await app.db.table("task_completions", "id").insert({ user_task_key: "ut-3", process_instance_key: pik, element_id: "wait-answer", actor_kind: "human", actor_id: "op", variables_json: "{}", auto_applied: 1, created_at: ts }));
+    await recordAdjudication(app.db, { prKey, question: q(1960), answer: "Keep #1960 open", adjudicatedBy: "op", adjudicatedKind: "human", sourceCompletionId: replay, expectedProcessKey: pik });
+    const after = (await handler({ jobKey: "R-3", type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
+    assertEquals(parseScopeRulings(after.scopeRulings).map((e) => e.answer), ["Correction: close #1960, rest is a non-goal"]);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("#1821 SQLite: an agent answer reaches the REAL refresh worker as an advisory, never a ruling, and is revoked with its completion", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-advisory-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const ts = "2026-01-01T00:00:00Z";
+    const prKey = "o/r#1";
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: prKey, repo: "o/r", number: 1, url: "u", status: "converging", process_key: "PI", current_round: 1, created_at: ts, updated_at: ts });
+    const completion = Number(await app.db.table("task_completions", "id").insert({ user_task_key: "ut-1", process_instance_key: "PI", element_id: "wait-answer", actor_kind: "agent", actor_id: "steward", variables_json: "{}", reversible: 1, created_at: ts }));
+    await recordAdjudication(app.db, { prKey, question: q(12), answer: "agent: close it", adjudicatedBy: "steward", adjudicatedKind: "agent", sourceCompletionId: completion, expectedProcessKey: "PI" });
+    const appCtx = { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never;
+    const run = async () =>
+      (await handler({ jobKey: "R", type: "pr.scope-rulings", processInstanceKey: "PI", variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null; scopeAdvisories: string | null };
+    const live = await run();
+    assertEquals(live.scopeRulings, null);
+    assertEquals(parseScopeRulings(live.scopeAdvisories).map((e) => [e.issue, e.answer, e.answeredBy]), [[12, "agent: close it", "agent"]]);
+    // The advisory never occupies the operator-only ruling key: an operator can still rule.
+    assertEquals((await app.db.table<PrAdjudicationRow>("pr_adjudications", "id").find({ pr_key: prKey, question_fingerprint: adjudicationFingerprint(q(12)) })).length, 0);
+    // Reverting the source completion revokes the advisory (checked against the completion itself).
+    await app.db.open().exec(`UPDATE "task_completions" SET "reverted" = 1 WHERE "id" = ?`, [completion]);
+    assertEquals((await run()).scopeAdvisories, null);
   } finally {
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });
