@@ -1249,7 +1249,9 @@ test("capture-head runs BEFORE review-round on EVERY round entry (round-entry he
   for (const [id, src] of [
     // Start → lock-wait (acquire → granted; drain-bounded, issue #1318) → capture-head (issue #1316).
     ["f_start", "lock-wait"],
-    ["f_reviewLoop", "wait-review"],
+    // wait-review / the timeout reconcile → gw-cap-route → (default) capture-head; the review of the
+    // head at the round cap goes to the converge gate instead and dispatches no round (#1876).
+    ["f_capRouteLoop", "gw-cap-route"],
     // record-answer → gw-answer-route → (default) capture-head; the assessment-accept arm (#1037)
     // re-checks the gate instead and dispatches no round, so it never reaches capture-head.
     ["f_answerLoop", "gw-answer-route"],

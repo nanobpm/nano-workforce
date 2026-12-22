@@ -73,9 +73,13 @@ test("capture-head still precedes review-round on every loop entry (the reset is
   const el = serviceTask("capture-head");
   assert(el, "capture-head service task must exist");
   const incoming = [...el!.matchAll(/<bpmn:incoming>([^<]+)<\/bpmn:incoming>/g)].map((m) => m[1]);
-  for (const flow of ["f_start", "f_reviewLoop", "f_answerLoop", "f_huskRetry", "f_ackRetry", "f_revise"]) {
+  for (const flow of ["f_start", "f_capRouteLoop", "f_answerLoop", "f_huskRetry", "f_ackRetry", "f_revise"]) {
     assert(incoming.includes(flow), `capture-head must be the entry join for ${flow} so the reset covers that re-entry (issue #822)`);
   }
+  // Issue #1876: a landed review reaches capture-head via gw-cap-route (no output mapping) unless it
+  // is the review of the head at the round cap, which goes to the converge gate instead (no new round).
+  assert(/<bpmn:sequenceFlow[^>]*\bid="f_reviewLoop"[^>]*targetRef="gw-cap-route"/.test(flat), "f_reviewLoop must flow into gw-cap-route");
+  assert(/<bpmn:sequenceFlow[^>]*\bid="f_capRouteLoop"[^>]*sourceRef="gw-cap-route"[^>]*targetRef="capture-head"/.test(flat), "gw-cap-route defaults to capture-head");
   const capture = flat.match(/<bpmn:sequenceFlow[^>]*\bid="f_capture"[^>]*\/>/);
   assert(capture, "f_capture flow missing");
   // Issue #1252: capture-head → gw-capture (transient-retry gate, no output mapping) → f_capture.

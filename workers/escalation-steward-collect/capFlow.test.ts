@@ -33,6 +33,9 @@ function mockLoop(app: TestApp): void {
   app.mockWorker("pr.progress-check").completeWith({ progressed: true });
   app.mockWorker("senior:pr-review").completeWith({ status: "addressed", summary: REPEATED, question: null });
   // The review wait times out each round and the reconcile finds the review: the loop advances a round.
+  // Issue #1876: at the cap the loop reviews the final head, then the converge gate decides; open
+  // findings escalate as the cap task.
+  app.mockWorker("pr.converge-gate").completeWith({ convergeBlocked: true, convergeBlockReason: REPEATED, convergeAckOnly: false });
   app.mockWorker("pr.review-timeout-reconcile").completeWith({ reviewFound: true, reviewExtend: false, reviewWaitExtensions: 0, reviewReconcileDetail: "" });
 }
 

@@ -1228,7 +1228,8 @@ test("wait-review clears reviewStale when a fresh review lands, so the marker ca
   // a stale marker would persist and disable the round cap for a subsequent addressed round.
   const wr = flat.match(/<bpmn:intermediateCatchEvent\b[^>]*\bid="wait-review"[^>]*>.*?<\/bpmn:intermediateCatchEvent>/);
   assert(wr, "wait-review catch event missing");
-  assertStringIncludes(wr[0], '<zeebe:output source="=round + 1" target="round" />');
+  // Issue #1876: the review wait at the round cap does not advance the round (the cap limits fix rounds).
+  assertStringIncludes(wr[0], '<zeebe:output source="=if round &#62;= maxRounds then round else round + 1" target="round" />');
   assertStringIncludes(wr[0], '<zeebe:output source="=false" target="reviewStale" />');
 });
 
