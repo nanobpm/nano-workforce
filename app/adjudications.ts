@@ -20,6 +20,7 @@
 //     the completion `auto_applied`/`reversible` (never laundering the replay into a first-class human
 //     decision) — attributed to the prior adjudicator.
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
+import { isCapEscalationQuestion } from "./capReconcile.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
 import { scopeAdjudicationFingerprint } from "./scopeRuling.ts";
@@ -80,6 +81,9 @@ export function matchAdjudication(
 ): PrAdjudicationRow | undefined {
   // An infrastructure retry answer is per-occurrence, never a replayable decision (issue #1548 review).
   if (isWorkspaceFaultQuestion(question)) return undefined;
+  // A round-cap answer decides one occurrence (this head, this review state): never replay it, including
+  // rows recorded before this guard existed (issue #1860).
+  if (isCapEscalationQuestion(question)) return undefined;
   const fp = adjudicationFingerprint(question);
   return rows.find(
     (r) =>
@@ -193,6 +197,8 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   // Never persist an infrastructure retry answer: replaying it onto a later fault streak would retry an
   // unresolved provisioning failure forever without re-escalating (issue #1548 review).
   if (isWorkspaceFaultQuestion(question)) return;
+  // Never persist a round-cap answer: replaying it disables the cap for the rest of the run (issue #1860).
+  if (isCapEscalationQuestion(question)) return;
   const fp = adjudicationFingerprint(question);
   // A canonical scope question's key is a MATERIAL identity shared across rounds: only a human ruling
   // may occupy it, or an agent answer would claim the immutable row and block the operator's ruling

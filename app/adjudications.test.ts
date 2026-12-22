@@ -747,3 +747,8 @@ test("healBlankProvenance: an uncorrelated heal (no completion id) preserves an 
     assertEquals(healed[0].source_completion_id, 7, "an uncorrelated heal preserves the original completion link");
   });
 });
+
+test("matchAdjudication: a round-cap question is never matched, even against a stored row (#1860)", () => {
+  const q = "Not converged after 10 rounds. A human must decide how to proceed.";
+  assertEquals(matchAdjudication([row({ question_fingerprint: questionFingerprint(q), answer: "retry" })], q), undefined);
+});
