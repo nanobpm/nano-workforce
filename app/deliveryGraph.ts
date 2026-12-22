@@ -2571,7 +2571,8 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       nodeFactTypes.set(id, factTypes);
     }
 
-    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a
+    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a `wait[pr]` (the observed
+    // or adopted replacement PR, #1887) or a
     // `wait[issue]` with `match.issueState: "closed-by-pr-merged"` produces (#997). On any other wait it
     // would publish null (or, before the dedicated name, a stale enclosing `pr`) — fail closed here.
     // The reserved names `mergedSha`/`prCount` are sourced from their OWN (non-PR) outputs by
@@ -2593,11 +2594,11 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       const cfg = isRecord(rawNode.wait) ? rawNode.wait : {};
       const waitKind = typeof cfg.kind === "string" ? cfg.kind.trim() : "";
       const issueState = isRecord(cfg.match) && typeof cfg.match.issueState === "string" ? cfg.match.issueState.trim() : "";
-      if (waitKind !== "issue" || issueState !== "closed-by-pr-merged") {
+      if (waitKind !== "pr" && (waitKind !== "issue" || issueState !== "closed-by-pr-merged")) {
         errors.push({
           path: `${path}.emits`,
           message:
-            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[issue]\` with ` +
+            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[pr]\` or a \`wait[issue]\` with ` +
             "`match.issueState: \"closed-by-pr-merged\"` binds a PR — any other wait would publish null. " +
             "Change the probe to that shape or retype the fact.",
           code: "invalid-fact-type",

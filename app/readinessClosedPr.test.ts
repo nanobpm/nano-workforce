@@ -38,6 +38,7 @@ test("#1884 closed-unmerged PR with a merged replacement that closed its issue: 
   const res = await probeOnce(probe(), exec, {});
   assert(res.ready);
   assertEquals(res.bind?.pr, "o/r#1855");
+  assertEquals(res.bind?.closingPr, "o/r#1855", "#1887: the replacement is the bound pr fact source");
   assertEquals(res.bind?.mergedSha, "beef");
   assertStringIncludes(res.detail, "replacement o/r#1855");
 });
@@ -96,4 +97,15 @@ test("#1885 review: every unreadable replacement-lookup stage stays not-ready, n
     const res = await probeOnce(probe(), routedExec(routes), {});
     assertEquals(res.ready, false);
   }
+});
+
+test("#1887 a merged awaited PR binds itself as closingPr (the node's bound pr fact)", async () => {
+  const res = await probeOnce(
+    probe(),
+    routedExec([[awaited, ok({ state: "MERGED", mergedAt: "2026-12-22T10:00:00Z", mergeCommit: { oid: "cafe" } })]], []),
+    {},
+  );
+  assertEquals(res.ready, true);
+  assertEquals(res.bind?.closingPr, "o/r#1618");
+  assertEquals(res.bind?.mergedSha, "cafe");
 });
