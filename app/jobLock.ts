@@ -86,6 +86,11 @@ export function noteJobLockOverrun(jobKey: string): void {
   }
 }
 
+/** Forget any overrun record for `jobKey` (a new delivery starts, or the handler failed). */
+export function discardJobLockOverrun(jobKey: string): void {
+  overrunJobKeys.delete(jobKey);
+}
+
 /** Classify one failed completion from its HTTP status and job key (consumes the overrun record). */
 export function classifyCompleteFailure(status: number | undefined, jobKey: string): CompleteFailureCause {
   const overran = overrunJobKeys.delete(jobKey);

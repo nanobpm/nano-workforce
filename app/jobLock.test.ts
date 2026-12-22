@@ -188,3 +188,33 @@ test("withCompleteFailureClassifier hooks every registered worker and keeps the 
   assertEquals(seen, [404, 404]);
   assertEquals(logs[0], "complete pr.finalize failed (lock-expired)");
 });
+
+test("an overlong FAILED handler leaves no overrun marker for a fast redelivery of the same key (#1727)", async () => {
+  resetCompleteFailureCounts();
+  resetJobLockOverrunCounts();
+  const clock = virtualClock();
+  let slow = true;
+  const handler = retryingGithubWorker(
+    async () => {
+      if (slow) {
+        await clock.sleep(61_000);
+        throw new Error("handler failed");
+      }
+      return { ok: true };
+    },
+    { now: clock.now },
+  );
+  const app = { log: { warn: () => {} } };
+  await assertRejects(() => handler({ jobType: "lock.release", jobKey: "dup" }, app));
+  slow = false;
+  await handler({ jobType: "lock.release", jobKey: "dup" }, app);
+  assertEquals(classifyCompleteFailure(404, "dup"), "not-found");
+});
+
+test("a stale overrun marker is dropped when a new delivery of the key starts (#1727)", async () => {
+  resetCompleteFailureCounts();
+  noteJobLockOverrun("again");
+  const handler = retryingGithubWorker(async () => ({ ok: true }));
+  await handler({ jobType: "lock.release", jobKey: "again" }, { log: { warn: () => {} } });
+  assertEquals(classifyCompleteFailure(404, "again"), "not-found");
+});

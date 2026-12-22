@@ -18,7 +18,7 @@ import { setTimeout as sleepTimer } from "node:timers/promises";
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
 import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
-import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, noteJobLockOverrun, recordJobLockOverrun } from "./jobLock.ts";
+import { classifyJobRun, discardJobLockOverrun, jobLockTimeoutMs, jobRetryDeadline, noteJobLockOverrun, recordJobLockOverrun } from "./jobLock.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -889,20 +889,29 @@ export function retryingGithubWorker<J, A, R>(
     const now = opts.now ?? Date.now;
     const jobType = jobTypeOf(job);
     const startedAt = now();
+    const rawKey = job !== null && typeof job === "object" ? Reflect.get(job, "jobKey") : undefined;
+    const jobKey = typeof rawKey === "string" && rawKey !== "" ? rawKey : null;
+    // Issue #1727: an overrun marker belongs to ONE delivery. Drop any marker an earlier delivery of
+    // this key left behind, so a fast redelivery is never classified by a predecessor's overrun.
+    if (jobKey !== null) discardJobLockOverrun(jobKey);
+    let succeeded = false;
     try {
-      return await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
+      const result = await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
         ...opts,
         deadline: opts.deadline ?? jobRetryDeadline(jobType, startedAt),
       });
+      succeeded = true;
+      return result;
     } finally {
       // Issue #1724: a run past its job lock has lost the job — the engine re-activated it and this
       // completion will 404. Classify and count it so the rate is visible, not just an upstream log line.
       const elapsedMs = now() - startedAt;
       if (jobType !== null && classifyJobRun(jobType, elapsedMs) === "lock-expired") {
         const total = recordJobLockOverrun(jobType);
-        // Issue #1727: let the completion seam classify this job's 404 as `lock-expired`.
-        const jobKey = job !== null && typeof job === "object" ? Reflect.get(job, "jobKey") : undefined;
-        if (typeof jobKey === "string" && jobKey !== "") noteJobLockOverrun(jobKey);
+        // Issue #1727: let the completion seam classify this job's 404 as `lock-expired`. Only a
+        // successful handler reaches the completion seam; a rejected one never completes, so its
+        // marker would only leak onto a later delivery of the same key.
+        if (jobKey !== null && succeeded) noteJobLockOverrun(jobKey);
         logJobLockOverrun(app, { jobType, elapsedMs, lockTimeoutMs: jobLockTimeoutMs(jobType), overrunsForType: total });
       }
     }

@@ -83,7 +83,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",
     "@nanobpm/engine-wasm": "0.27.0",
-    "@nanobpm/urban-testkit": "^1.14.0",
+    "@nanobpm/urban-testkit": "^1.14.5",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^7.0.0",
     "@semantic-release/exec": "^7.1.0",
