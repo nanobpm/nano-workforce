@@ -10,6 +10,7 @@ import { ensurePr, MergeHandoffFencedError, MergeRollbackUnconfirmedError, type 
 import { RepoLockSetWidenedError, withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 import { loadLiveScopeRulings, loadLiveScopeRulingsInQueue } from "../scope-rulings/worker.ts";
@@ -164,14 +165,20 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
     // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage
     // rather than resting at `converged`, so the merge poller starts watching immediately.
-    await app.data.table("pull_requests", "pr_key").update(prKey, {
-      status,
-      current_round: round,
-      outcome: summary,
-      converged_at: now,
-      updated_at: now,
+    const bookkeeping = { status, current_round: round, outcome: summary, converged_at: now, updated_at: now };
+    // A merge handoff (`waiting_deps`) was already fenced inside `startMerge`'s ownership transaction.
+    if (status === "waiting_deps") {
+      await app.data.table("pull_requests", "pr_key").update(prKey, bookkeeping);
+      return status;
+    }
+    // Every TERMINAL `converged` write (review-only, failed preparation, rejected/keyless creation)
+    // re-checks the live rulings and commits in ONE section of the shared queue (#1821 review): a
+    // revert landing after the fence above (e.g. while engine creation was pending) can't slip past.
+    return serialSection(async () => {
+      if (await rulingsMovedInQueue()) return RULINGS_CHANGED;
+      await app.data.table("pull_requests", "pr_key").update(prKey, bookkeeping);
+      return status;
     });
-    return status;
   };
   const decide = async (prRow: Awaited<ReturnType<typeof readPolicyRow>>): Promise<string> => {
     const mergeRequested =
@@ -242,7 +249,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
     app.log.warn(`finalize: ${prKey} scope rulings changed since classification; reclassifying instead of committing convergence`);
     // Withdraw this run's provisional converged round: the PR has not converged on the live rulings.
     if (runKey != null) {
-      await app.data.open().exec(`DELETE FROM "rounds" WHERE "pr_key" = ? AND "round_no" = ? AND "status" = 'converged' AND "process_instance_key" = ?`, [prKey, round, runKey]);
+      // Through the shared queue (#1821 review): never join, and roll back with, another handler's open tx.
+      await serialSection(() =>
+        app.data.open().exec(`DELETE FROM "rounds" WHERE "pr_key" = ? AND "round_no" = ? AND "status" = 'converged' AND "process_instance_key" = ?`, [prKey, round, runKey]),
+      );
     }
     return { finalizeStatus: RULINGS_CHANGED };
   }

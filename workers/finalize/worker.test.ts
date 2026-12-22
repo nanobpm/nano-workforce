@@ -627,3 +627,64 @@ test("a RETRY whose earlier attempt inserted a round then failed withdraws it on
     assertEquals(stores.rounds.length, 0);
   });
 });
+
+// Revoke the ruling right AFTER the handoff's locked fence reads it, so only the terminal-write fence can see it.
+function revokeAfterFirstFence(app: ReturnType<typeof fakeApp>["app"], ruling: { invalidated_at: string | null }) {
+  const table = app.data.table.bind(app.data);
+  let reads = 0;
+  app.data.table = (name: string, key: string) => {
+    const t = table(name, key);
+    if (name !== "pr_adjudications") return t;
+    return {
+      ...t,
+      find: async (q: Record<string, unknown>) => {
+        const rows = await t.find(q);
+        if (++reads === 2) ruling.invalidated_at = "2026-01-02T00:00:00Z";
+        return rows.map((r) => ({ ...r }));
+      },
+    };
+  };
+}
+
+test("a ruling revoked after the locked fence never lets REVIEW-ONLY mode commit converged (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 0, process_key: "LOOP-1", status: "converging" });
+    const ruling = operatorRuling(1);
+    stores.pr_adjudications = [ruling];
+    const { loadLiveScopeRulings } = await import("../scope-rulings/worker.ts");
+    const classified = await loadLiveScopeRulings(app.data as never, { prKey: BASE_VARS.prKey, scopeRulings: null });
+    revokeAfterFirstFence(app, ruling);
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: false, scopeRulings: classified.scopeRulings, scopeAdvisories: classified.scopeAdvisories } } as never,
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "rulings_changed" });
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(stores.rounds.length, 0);
+  });
+});
+
+test("a ruling revoked while a REJECTED merge creation is pending never commits converged (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    const ruling = operatorRuling(1);
+    stores.pr_adjudications = [ruling];
+    const { loadLiveScopeRulings } = await import("../scope-rulings/worker.ts");
+    const classified = await loadLiveScopeRulings(app.data as never, { prKey: BASE_VARS.prKey, scopeRulings: null });
+    app.engine.createInstance = () => {
+      ruling.invalidated_at = "2026-01-02T00:00:00Z";
+      return Promise.reject(Object.assign(new Error("creation rejected"), { status: 400 }));
+    };
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: classified.scopeRulings, scopeAdvisories: classified.scopeAdvisories } } as never,
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "rulings_changed" });
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(stores.rounds.length, 0);
+  });
+});
