@@ -1779,10 +1779,130 @@ components:
         agentByCommand: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         agentByJobType: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
         agentByHost: { type: array, items: { $ref: "#/components/schemas/GithubUsageKeyTotal" } }
-    ComputeReport:
+    ComputeAttributionCoverage:
       type: object
-      description: A compute-attribution read (issue 1558, app/computeAttribution.ts). CPU/wall figures are null when nothing in the bucket was measured (unknown, not zero); `coverage` states measured vs unmeasured executions; `model` is always null (not recorded by any existing identifier).
-      additionalProperties: true
+      description: Coverage of a compute-attribution bucket (issue 1558) — how many executions carried a measurement, and why the others did not.
+      additionalProperties: false
+      required: [executions, measured, unmeasured]
+      properties:
+        executions: { type: integer }
+        measured: { type: integer }
+        unmeasured:
+          type: object
+          additionalProperties: false
+          required: [absent, unknown_version, malformed]
+          properties:
+            absent: { type: integer }
+            unknown_version: { type: integer }
+            malformed: { type: integer }
+    ComputeAttributionTotals:
+      type: object
+      description: A compute-attribution bucket total. `cpuUs`/`wallUs`/`maxRssBytes` are null when no execution in it was measured (unknown, not zero). `maxRssBytes` is the largest single-command OS max RSS, never a sum.
+      required: [executions, cpuUs, wallUs, maxRssBytes, coverage]
+      properties:
+        executions: { type: integer }
+        cpuUs: { type: [integer, "null"] }
+        wallUs: { type: [integer, "null"] }
+        maxRssBytes: { type: [integer, "null"] }
+        coverage: { $ref: "#/components/schemas/ComputeAttributionCoverage" }
+    ComputeAttributionBucket:
+      description: One keyed bucket of a compute-attribution breakdown.
+      allOf:
+        - $ref: "#/components/schemas/ComputeAttributionTotals"
+        - type: object
+          required: [key]
+          properties:
+            key: { type: string }
+    ComputeAttributionBreakdown:
+      type: object
+      description: One delivery's (or one agent's) compute-attribution breakdown. `topCommands` buckets command CLASSES (family / kind / scope), never raw commands.
+      required: [totals, activations, agentInstances, byStage, byPurpose, byAttemptStatus, byRound, byHost, topCommands]
+      properties:
+        totals: { $ref: "#/components/schemas/ComputeAttributionTotals" }
+        activations: { type: integer }
+        agentInstances: { type: integer }
+        byStage: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+        byPurpose: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+        byAttemptStatus: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+        byRound: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+        byHost: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+        topCommands: { type: array, items: { $ref: "#/components/schemas/ComputeAttributionBucket" } }
+    ComputeDeliveryRef:
+      type: object
+      description: A delivery reference — a delivery unit (`feature:…`, `epic:…`, `delivery-graph:…`) or a bare PR (`pr:owner/repo#N`).
+      required: [deliveryId, kind, repo, title, prKey, status, state]
+      properties:
+        deliveryId: { type: string }
+        kind: { type: string }
+        repo: { type: [string, "null"] }
+        title: { type: [string, "null"] }
+        prKey: { type: [string, "null"] }
+        status: { type: [string, "null"], description: The source status, verbatim. }
+        state: { type: string, enum: [in_flight, completed] }
+    ComputeDeliveryTotals:
+      description: A delivery reference with its compute totals.
+      allOf:
+        - $ref: "#/components/schemas/ComputeDeliveryRef"
+        - $ref: "#/components/schemas/ComputeAttributionTotals"
+    ComputeCohort:
+      type: object
+      description: A completion cohort over the window with an explicit denominator. `cpuUsPer` is `cpuUs / measured`, null when nothing completed was measured.
+      required: [completed, withExecutions, measured, cpuUs, cpuUsPer, coverage]
+      properties:
+        completed: { type: integer }
+        withExecutions: { type: integer }
+        measured: { type: integer }
+        cpuUs: { type: [integer, "null"] }
+        cpuUsPer: { type: [number, "null"] }
+        coverage: { $ref: "#/components/schemas/ComputeAttributionCoverage" }
+    ComputeDeliveryReport:
+      description: One delivery's compute attribution (issue 1558, app/computeAttribution.ts). `model` is always null (not recorded by any existing identifier).
+      allOf:
+        - $ref: "#/components/schemas/ComputeDeliveryRef"
+        - $ref: "#/components/schemas/ComputeAttributionBreakdown"
+        - type: object
+          required: [model]
+          properties:
+            model: { type: "null" }
+    ComputeAgentReport:
+      description: One agent instance's compute attribution (issue 1558) — its breakdown, the deliveries it contributed to, and its unattributed executions. `model` is always null.
+      allOf:
+        - $ref: "#/components/schemas/ComputeAttributionBreakdown"
+        - type: object
+          required: [agentInstanceKey, processDefinitionId, elementId, model, deliveries, unattributed]
+          properties:
+            agentInstanceKey: { type: string }
+            processDefinitionId: { type: [string, "null"] }
+            elementId: { type: [string, "null"] }
+            model: { type: "null" }
+            deliveries: { type: array, items: { $ref: "#/components/schemas/ComputeDeliveryTotals" } }
+            unattributed: { $ref: "#/components/schemas/ComputeAttributionTotals" }
+    ComputeDeliveriesReport:
+      type: object
+      description: The per-delivery compute list (issue 1558) — deliveries with executions, unattributed executions kept apart, and CPU per merged PR / per completed feature cohorts. Unmeasured is unknown, not zero; `model` is always null.
+      required: [since, window, deliveries, unattributed, perMergedPr, perCompletedFeature, model]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        window:
+          type: object
+          required: [from, to]
+          properties:
+            from: { type: string }
+            to: { type: string }
+        deliveries:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/ComputeDeliveryTotals"
+              - type: object
+                required: [activations, lastExecutionAt]
+                properties:
+                  activations: { type: integer }
+                  lastExecutionAt: { type: [string, "null"] }
+        unattributed: { $ref: "#/components/schemas/ComputeAttributionTotals" }
+        perMergedPr: { $ref: "#/components/schemas/ComputeCohort" }
+        perCompletedFeature: { $ref: "#/components/schemas/ComputeCohort" }
+        model: { type: "null" }
     GithubUsageSummary:
       type: object
       description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
@@ -8496,7 +8616,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ComputeReport"
+                $ref: "#/components/schemas/ComputeDeliveriesReport"
         "400":
           description: Unknown window.
           content:
@@ -8532,7 +8652,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ComputeReport"
+                $ref: "#/components/schemas/ComputeDeliveryReport"
         "400":
           description: Missing id.
           content:
@@ -8662,7 +8782,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ComputeReport"
+                $ref: "#/components/schemas/ComputeAgentReport"
         "400":
           description: Missing key.
           content:
