@@ -1237,6 +1237,8 @@ async function submitPrCritical(
           const priorKey = prior?.process_key ? String(prior.process_key) : null;
           // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
           // back) together with the rebind.
+          // Set before the tx: a failure inside it (e.g. the adjudication reset) must restore the prior owner.
+          reopened = true;
           await serialTx(data.open(), async (q) => {
             // Snapshot the rows the rebind moves, so a failed handoff restores each lock to its ORIGINAL
             // identity (issue #1366) instead of rekeying every PR-keyed hold onto the old process key.
@@ -1246,9 +1248,11 @@ async function submitPrCritical(
             if (priorKey) await assertRepoLocksHeldIn(q, [priorKey, parsed.prKey, processKey ?? null]);
             if (priorKey) lockSnapshot = await snapshotLockRowsIn(q, [priorKey, parsed.prKey]);
             await table.update(parsed.prKey, reopenRow);
+            // PR #1809 review: clear the replaced run's adjudications in the SAME tx, right after it publishes the new
+            // owner, so a crash between the two writes can never let the fresh run reuse an old approval.
+            await resetAdjudications(data, parsed.prKey); // same synchronous handle → joins this tx
             if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
           });
-          reopened = true;
           if (priorKey) rebound = true;
           await recordAutoResolveEscalationsSource(data, `pr:${parsed.prKey}`, autoResolve.source);
           // Issue #1222: a fresh loop on a PR recorded `merged` resets the terminal row. The reopen above
