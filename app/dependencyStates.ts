@@ -108,8 +108,6 @@ const CACHE_MAX = 5000;
 interface Waiter {
   readonly ref: DependencyRef;
   readonly resolve: (s: DependencyState | null) => void;
-  /** The handle's fence generation when this waiter was queued. */
-  readonly gen: number;
 }
 
 /** Coalesces dependency-state reads into one batched query per window, with a per-handle cache. */
@@ -123,9 +121,6 @@ export class DependencyStateBatcher {
   /** Per-handle promise for a lookup queued or in flight; later callers join it until it settles. */
   readonly #inflight = new Map<string, Promise<DependencyState | null>>();
   #timer: ReturnType<typeof setTimeout> | undefined;
-  /** Per-handle (lower-cased) fence bumped by {@link forget}: a read started before it must neither be
-   * joined by later lookups nor repopulate the cache (PR #1867 review). */
-  readonly #generation = new Map<string, number>();
 
   constructor(post: DependencyGraphqlPost, options: DependencyStateBatcherOptions = {}) {
     this.#post = post;
@@ -144,7 +139,7 @@ export class DependencyStateBatcher {
     if (joined !== undefined) return joined;
     const p = new Promise<DependencyState | null>((resolve) => {
       const waiters = this.#queue.get(handle) ?? [];
-      waiters.push({ ref, resolve, gen: this.#gen(handle) });
+      waiters.push({ ref, resolve });
       this.#queue.set(handle, waiters);
       if (this.#timer === undefined) {
         this.#timer = setTimeout(() => void this.#flush(), this.#windowMs);
@@ -162,15 +157,9 @@ export class DependencyStateBatcher {
     this.#cache.delete(want);
     // Fence a read already SENT: later lookups start a fresh read instead of joining it, and its
     // (pre-wake) answer is never cached. A read still queued (unsent) will read post-wake state anyway.
-    if (this.#inflight.has(want) && !this.#queue.has(want)) {
-      this.#inflight.delete(want);
-      if (this.#generation.size >= CACHE_MAX) this.#generation.clear();
-      this.#generation.set(want, this.#gen(want) + 1);
-    }
-  }
-
-  #gen(handle: string): number {
-    return this.#generation.get(handle) ?? 0;
+    // The fence is read IDENTITY (the sent read's promise no longer owns `#inflight`), so no
+    // unbounded or evictable per-handle counter can desync from an outstanding read (PR #1867 review).
+    if (!this.#queue.has(want)) this.#inflight.delete(want);
   }
 
   async #flush(): Promise<void> {
@@ -178,6 +167,8 @@ export class DependencyStateBatcher {
     const queue = this.#queue;
     this.#queue = new Map();
     const refs = [...queue.values()].map((w) => w[0].ref);
+    // The promise each sent read owns; `forget` fences a read by removing it from `#inflight`.
+    const owners = new Map([...queue.keys()].map((h) => [h, this.#inflight.get(h)]));
     let states = new Map<string, DependencyState | null>();
     try {
       const { query, aliases } = dependencyStatesQuery(refs);
@@ -189,7 +180,7 @@ export class DependencyStateBatcher {
     if (this.#cache.size >= CACHE_MAX) this.#cache.clear();
     for (const [handle, waiters] of queue) {
       const state = states.get(handle) ?? null;
-      const fenced = waiters.some((w) => w.gen !== this.#gen(handle));
+      const fenced = this.#inflight.get(handle) !== owners.get(handle);
       if (state !== null && !fenced) this.#cache.set(handle, { state, at });
       if (!fenced) this.#inflight.delete(handle);
       for (const w of waiters) w.resolve(state);

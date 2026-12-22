@@ -200,3 +200,32 @@ test("#1808 mixed-case handles share one key: a forget() during a sent read neve
   releases[2]({ data: { r0: { n1: { __typename: "Issue", state: "CLOSED" } } } });
   assertEquals(await later, "closed");
 });
+
+test("#1808 forgetting thousands of other handles during a sent read never strands its in-flight promise", async () => {
+  let now = 0;
+  const releases: Array<(v: unknown) => void> = [];
+  const post = () => new Promise<unknown>((r) => releases.push(r));
+  const batcher = new DependencyStateBatcher(post, { windowMs: 1, ttlMs: 100, now: () => now });
+  void batcher.lookup({ repo: "o/r", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  batcher.forget("o/r", 1);
+  const fresh = batcher.lookup({ repo: "o/r", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(releases.length, 2);
+  // Churn far past any internal bound while both reads are outstanding.
+  for (let i = 0; i < 6000; i++) {
+    const p = batcher.lookup({ repo: "o/x", number: i + 2 });
+    void p;
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 6000; i++) batcher.forget("o/x", i + 2);
+  const open = { data: { r0: { n1: { __typename: "Issue", state: "OPEN" } } } };
+  releases[1](open); // the stale pre-forget read (releases[0]) stays outstanding
+  assertEquals(await fresh, "pending");
+  now = 1000;
+  const later = batcher.lookup({ repo: "o/r", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  const last = releases.at(-1);
+  last?.({ data: { r0: { n1: { __typename: "Issue", state: "CLOSED" } } } });
+  assertEquals(await later, "closed", "after the TTL a new read is issued, not a stale in-flight pending");
+});
