@@ -1282,19 +1282,75 @@ export async function isCopilotReviewInFlight(
 ): Promise<boolean | null> {
   const read = await readPrTimeline(repo, number, token, opts);
   if (read === null || !read.complete) return null;
-  return copilotReviewInFlight(read.events);
+  return copilotReviewInFlight(read.events, Date.now());
 }
 
-/** Pure half of {@link isCopilotReviewInFlight}. */
-export function copilotReviewInFlight(events: readonly TimelineEvent[]): boolean {
+/** Pure half of {@link isCopilotReviewInFlight}. Issue #1914: when `nowMs` is given, a review that
+ * started longer ago than {@link COPILOT_REVIEW_DEAD_AFTER_MS} with no `reviewed` event is DEAD, not
+ * in flight (normal reviews take 3–5 minutes). */
+export function copilotReviewInFlight(events: readonly TimelineEvent[], nowMs?: number): boolean {
+  const s = classifyCopilotReview(events, nowMs ?? Number.NEGATIVE_INFINITY);
+  return s.kind === "running" || (nowMs === undefined && s.kind === "dead");
+}
+
+/** Issue #1914: how long a Copilot review request may stay pending with no `copilot_work_started`
+ * before it counts as stuck (e.g. made while the PR had conflicts, so Copilot never started). */
+export const COPILOT_REVIEW_START_WINDOW_MS = 120_000;
+/** Issue #1914: a review started longer ago than this with no `reviewed` event has died. */
+export const COPILOT_REVIEW_DEAD_AFTER_MS = 20 * 60_000;
+
+/** Issue #1914: the Copilot review lifecycle as read from the PR timeline.
+ * - `idle` — no open request and nothing running (none ever, or the last one finished/was withdrawn);
+ * - `pending` — requested, not started yet, still inside the start window;
+ * - `stuck-pending` — requested longer than the start window ago and never started;
+ * - `running` — started, no review yet, inside the dead-after limit;
+ * - `dead` — started longer than the dead-after limit ago and never posted a review. */
+export type CopilotReviewState =
+  | { kind: "idle" }
+  | { kind: "pending" | "stuck-pending" | "running" | "dead"; sinceMs: number };
+
+/** Pure classifier behind {@link readCopilotReviewState} — the ONE reading of the timeline both the
+ * convergence and the merge stages use to decide whether to withdraw and re-request (issue #1914). */
+export function classifyCopilotReview(
+  events: readonly TimelineEvent[],
+  nowMs: number,
+  opts: { startWindowMs?: number; deadAfterMs?: number } = {},
+): CopilotReviewState {
+  const startWindowMs = opts.startWindowMs ?? COPILOT_REVIEW_START_WINDOW_MS;
+  const deadAfterMs = opts.deadAfterMs ?? COPILOT_REVIEW_DEAD_AFTER_MS;
   const ts = (e: TimelineEvent) => Date.parse(e.created_at ?? e.submitted_at ?? "") || 0;
+  const forCopilot = (e: TimelineEvent) => isCopilot(e.requested_reviewer?.login) || /copilot/i.test(e.requested_reviewer?.login ?? "");
   let started = 0;
   let reviewed = 0;
+  let requested = 0;
+  let removed = 0;
   for (const e of events) {
     if (e.event === "copilot_work_started") started = Math.max(started, ts(e));
     else if (e.event === "reviewed" && /copilot/i.test(e.user?.login ?? "")) reviewed = Math.max(reviewed, ts(e));
+    else if (e.event === "review_requested" && forCopilot(e)) requested = Math.max(requested, ts(e));
+    else if (e.event === "review_request_removed" && forCopilot(e)) removed = Math.max(removed, ts(e));
   }
-  return started > 0 && started > reviewed;
+  if (started > 0 && started > reviewed && started >= requested) {
+    return { kind: nowMs - started >= deadAfterMs ? "dead" : "running", sinceMs: started };
+  }
+  if (requested > 0 && requested > reviewed && requested > removed && requested > started) {
+    return { kind: nowMs - requested >= startWindowMs ? "stuck-pending" : "pending", sinceMs: requested };
+  }
+  return { kind: "idle" };
+}
+
+/** Issue #1914: read the PR timeline and classify the Copilot review lifecycle. `null` when the
+ * timeline is unreadable or incomplete (unknown — callers must not act on it). */
+export async function readCopilotReviewState(
+  repo: string,
+  number: number | string,
+  token: string,
+  nowMs: number,
+  opts: { timeoutMs?: number } = {},
+): Promise<CopilotReviewState | null> {
+  const read = await readPrTimeline(repo, number, token, opts);
+  if (read === null || !read.complete) return null;
+  return classifyCopilotReview(read.events, nowMs);
 }
 
 export interface TimelineEvent {
@@ -1302,6 +1358,7 @@ export interface TimelineEvent {
   created_at?: string;
   submitted_at?: string;
   user?: { login?: string };
+  requested_reviewer?: { login?: string };
 }
 
 /** Reads the PR's whole issue timeline. `complete: false` when the REST page cap was hit with more
