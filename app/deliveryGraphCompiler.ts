@@ -51,6 +51,7 @@ import {
   exclusiveSplitNodes,
   HUMAN_RESULT_LOCAL_VARS,
   hasXmlInvalidChars,
+  isWaitReservedFactName,
   redactConnectorValue,
   resolveDeliveryFrom,
   stripXmlInvalidChars,
@@ -542,7 +543,8 @@ function byCodeUnit(a: string, b: string): number {
  *   • `wait` (readiness-gate) — a `mergedSha` fact reads the merge oid; a `prCount` fact reads the
  *     epic-match `prCount` bind (how many slice PRs a `wait[epic]` landed); a `releasedTag` fact reads the
  *     `wait[pr released]` tag bind (#1493); a `pr` fact reads the
- *     dedicated `closingPr` bind (the closing PR a `wait[issue, closed-by-pr-merged]` gate hands downstream, #997);
+ *     dedicated `closingPr` bind (the closing PR a `wait[issue, closed-by-pr-merged]` gate hands downstream, #997,
+ *     or the PR a `wait[pr]` observed — the adopted replacement when the awaited one closed unmerged, #1887);
  *     an `artifact` fact reads the `resolvedArtifact` bind (mirroring the `capability`/`pr` probe
  *     binds); anything else reads the probe's `detail`.
  *   • `human` (delivery-human) — an `artifact` fact reads `humanEmitArtifact`; anything else reads
@@ -552,13 +554,9 @@ function byCodeUnit(a: string, b: string): number {
 function factSourceVar(kind: DeliveryNode["kind"], fact: DeliveryFact): string {
   switch (kind) {
     case "wait":
-      return fact.name === "mergedSha"
-        ? "mergedSha"
-        : fact.name === "prCount"
-          ? "prCount"
-          : fact.name === "releasedTag"
-            ? "releasedTag"
-          : fact.type === "pr"
+      return isWaitReservedFactName(fact.name)
+        ? fact.name
+        : fact.type === "pr"
             ? "closingPr"
             : fact.type === "artifact"
               ? "resolvedArtifact"
@@ -3603,7 +3601,9 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
     ...(node.wait.kind.trim() === "pr" ? ['            <zeebe:output source="=if (is defined(releasedTag)) then releasedTag else null" target="releasedTag" />'] : []),
     // The `issue` kind's `closed-by-pr-merged` match (#997) binds the closing PR under the DEDICATED
     // `closingPr` name (never the bare shared `pr`), lifted ONLY for an `issue` wait.
-    ...(node.wait.kind.trim() === "issue" ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />'] : []),
+    // Issue #1887: a `pr` wait lifts it too — the PR it observed (or the adopted replacement for an awaited
+    // PR closed unmerged), so a `pr`-typed emit carries the replacement as the node's bound pr fact.
+    ...(node.wait.kind.trim() === "issue" || node.wait.kind.trim() === "pr" ? ['            <zeebe:output source="=if (is defined(closingPr)) then closingPr else null" target="closingPr" />'] : []),
     '            <zeebe:output source="=if (is defined(observed)) then observed else null" target="observed" />',
     '            <zeebe:output source="=if (is defined(waitSkipped)) then waitSkipped else null" target="waitSkipped" />',
     "          </zeebe:ioMapping>",

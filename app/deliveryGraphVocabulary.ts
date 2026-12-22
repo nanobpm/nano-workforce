@@ -226,7 +226,7 @@ const WAIT_PROBE_DETAIL: Record<string, Omit<WaitProbeEntry, "kind">> = {
       "`match.package`: the newest release of that package in the PR's repo must contain the merge commit " +
       "(prerelease tags are ignored unless `match.includePrereleases` is true, default false) — " +
       "bind it to the upstream node's emitted `<node>.pr`, never to whatever closed an issue (a hand-closed issue has no closing PR).",
-    binds: ["mergedSha", "releasedTag"],
+    binds: ["mergedSha", "releasedTag", "closingPr"],
   },
   epic: {
     target:

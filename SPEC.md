@@ -218,6 +218,17 @@ The **stale-review re-solicitation** path (below) likewise bypasses the cap: its
 `f_guardMax` arm is gated on `round ≥ maxRounds and reviewStale != true`, so a
 stale review received on the final configured round re-solicits a fresh review
 instead of escalating (the review-wait timeout remains the backstop).
+The cap limits **fix rounds, not reviews** (issue #1876): when the cap is
+reached and the current head has not been reviewed at the cap yet
+(`capReviewDone != true`), `gw-guard` takes the normal review wait instead of
+escalating. That wait does not advance `round`; when the review lands,
+`gw-cap-route` sends it to the converge gate (`check-converge`) rather than a
+new round — a clean head converges without asking, open findings escalate
+("not converged after N rounds: …" plus the open threads with links), and a
+review timeout escalates saying the head is unreviewed. One review wait per
+head at the cap: `capReviewDone` is set by the wait and cleared only by an
+operator answer, so a `retry:` grants one fix round plus the review of the
+head it leaves before the cap can escalate again.
 ```
 
 Notes:

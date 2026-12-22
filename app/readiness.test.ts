@@ -1733,7 +1733,7 @@ test("#1493 pr released: ready when the newest package release contains the PR's
   const p = parseProbe({ kind: "pr", target: "nanobpm/nano-ide#700", match: { prState: "released", package: "@nanobpm/urban" } });
   const res = await probeOnce(p, exec, {});
   assertEquals(res.ready, true);
-  assertEquals(res.bind, { mergedSha: "65ee8d25", releasedTag: "@nanobpm/urban@0.104.0" });
+  assertEquals(res.bind, { mergedSha: "65ee8d25", releasedTag: "@nanobpm/urban@0.104.0", closingPr: "nanobpm/nano-ide#700" });
   assert(calls.some((c) => c.includes("compare/65ee8d25...%40nanobpm%2Furban%400.104.0")), "compares the merge commit to the newest package tag");
   assert(!calls.some((c) => c.includes("issue")), "never reads an issue closer");
 });
