@@ -755,7 +755,6 @@ test("#1794 review: pr.answer-escalation is not a second ledger writer (pr.scope
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
   completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const job = scopeJob(41);
-  job.variables.question = q(1961);
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
   assertEquals(out, { answeredBy: "operator" });
 });
