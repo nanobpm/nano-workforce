@@ -5088,10 +5088,20 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       if (queuedVerdict(st) === "evicted") {
         // Issue #1465: classify EVERY confirmed queue departure (a person may dequeue a conflicting PR
         // too), then apply the ONE shared set of effects the landed probe also applies.
-        const skew = await classifyMergeGroupEviction(data, pr, st, token).catch((err) => {
+        let skew: ClassifiedEviction | null;
+        try {
+          skew = await classifyMergeGroupEviction(data, pr, st, token);
+        } catch (err) {
+          // A person's removal must never be re-queued behind them: when the removal reason cannot be
+          // read, keep the PR parked and retry next pass. The landing-timeout probe bounds this — it
+          // escalates an unreadable removal to a human instead of re-arming.
+          if (err instanceof RemovalReasonUnreadableError) {
+            console.warn(`[poller] ${prKey}: ${err.message} — retrying next pass`);
+            continue;
+          }
           console.warn(`[poller] merge-group eviction classification ${prKey} (re-enqueues as before): ${err}`);
-          return null;
-        });
+          skew = null;
+        }
         const { reason, dequeuedAs } = await applyEvictionEffects(repo, number, token, st, skew);
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review), but ONLY when the
         // queue authoritatively reports the entry absent: a `DIRTY` verdict alone is not confirmation
@@ -5118,6 +5128,15 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
   }
 }
 
+/** The queue-removal timeline could not be read, so WHY the PR left the queue is unknown (issue #1465
+ *  review). Thrown by `classifyMergeGroupEviction` so no caller re-queues a possibly-manual removal. */
+export class RemovalReasonUnreadableError extends Error {
+  constructor(prKey: string) {
+    super(`merge-queue removal reason for ${prKey} could not be read`);
+    this.name = "RemovalReasonUnreadableError";
+  }
+}
+
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
  * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
 /** Exported so the landed probe records a timer-won eviction through the SAME canonical path
@@ -5135,7 +5154,11 @@ export async function classifyMergeGroupEviction(
   const since = outstandingQueueEntry(rows)?.since ?? null;
   // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable → reason-agnostic path.
-  const removal = latestRemovalSince((await readRemovals(repo, number, token).catch(() => null)) ?? [], since);
+  // Unreadable (null / thrown) is NOT "no removal": treating it as empty would re-queue a PR a person
+  // removed before its reason is known. Fail closed — callers defer (poller) or escalate (landed probe).
+  const events = await readRemovals(repo, number, token).catch(() => null);
+  if (events === null) throw new RemovalReasonUnreadableError(prKey);
+  const removal = latestRemovalSince(events, since);
   const kind = removal === null ? null : classifyQueueRemoval(removal);
   if (removal !== null && kind === "manual") {
     const manual = await recordManualRemoval(

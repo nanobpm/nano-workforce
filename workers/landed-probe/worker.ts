@@ -17,7 +17,7 @@ import { fetchPrState } from "../../app/github.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
-import { applyEvictionEffects, classifyMergeGroupEviction, queuedVerdict } from "../../app/service.ts";
+import { applyEvictionEffects, classifyMergeGroupEviction, queuedVerdict, RemovalReasonUnreadableError } from "../../app/service.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];
@@ -92,7 +92,13 @@ async function verdict(
   // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
   // Every confirmed departure is classified (a person may dequeue a conflicting PR too; issue #1465).
   if (v === "evicted" && recordEviction !== null) {
-    const mergeStatus = await recordEviction(st).catch(() => null);
+    let mergeStatus: string | null = null;
+    try {
+      mergeStatus = await recordEviction(st);
+    } catch (err) {
+      // Unknown removal reason: a person may have dequeued it — escalate, never re-arm (issue #1465).
+      if (err instanceof RemovalReasonUnreadableError) return { landedVerdict: "waiting", landedDetail: err.message };
+    }
     if (mergeStatus !== null) return { landedVerdict: v, landedDetail: v, mergeStatus };
   }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
@@ -111,7 +117,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const { repo, prNumber, prKey, landedExtensions } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const record: EvictionRecorder = async (st) => {
-    const skew = await classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token).catch(() => null);
+    const skew = await classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token).catch((err) => {
+      if (err instanceof RemovalReasonUnreadableError) throw err;
+      return null;
+    });
     return dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs);
   };
   const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record);

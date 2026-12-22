@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { classifyMergeGroupEviction } from "./service.ts";
+import { classifyMergeGroupEviction, RemovalReasonUnreadableError } from "./service.ts";
 
 const st = { headRefOid: "abc", mergeStateStatus: "BLOCKED", failingCheckNames: [], failingChecks: 0 } as unknown as PrState;
 
@@ -21,6 +21,26 @@ for (const [reason, kind] of [
       { reason, actorLogin: "github-merge-queue", actorType: "Bot", createdAt: "2026-01-01T00:00:00Z" },
     ]);
     assertEquals(out, { decision: null, removal: kind });
+    assertEquals(inserted.length, 0);
+  });
+}
+
+// Issue #1465 review: an UNREADABLE removal timeline is not "no removal" — a person's dequeue must not
+// be re-queued before its reason is known. Both a null read and a thrown read fail closed.
+for (const [label, read] of [
+  ["null", async () => null],
+  ["thrown", async () => { throw new Error("timeout"); }],
+] as const) {
+  test(`classifyMergeGroupEviction: a ${label} removal-timeline read throws RemovalReasonUnreadableError`, async () => {
+    const inserted: unknown[] = [];
+    const data: any = {
+      table: () => ({ find: async () => [], insert: async (r: unknown) => void inserted.push(r) }),
+    };
+    let caught: unknown = null;
+    await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", read).catch((e) => {
+      caught = e;
+    });
+    assertEquals(caught instanceof RemovalReasonUnreadableError, true);
     assertEquals(inserted.length, 0);
   });
 }

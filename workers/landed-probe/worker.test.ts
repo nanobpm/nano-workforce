@@ -142,3 +142,12 @@ test("landed-probe: an eviction (conflicting too) is classified and reports the 
   assertEquals(out.mergeStatus, "dequeued:manual");
   assertEquals(seen, ["DIRTY"]);
 });
+
+test("landed-probe: an evicted PR whose removal reason is unreadable escalates, never re-arms (#1465 review)", async () => {
+  const { RemovalReasonUnreadableError } = await import("../../app/service.ts");
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: false }), noComments, 0, async () => {
+    throw new RemovalReasonUnreadableError("a/b#1");
+  });
+  assertEquals(out.landedVerdict, "waiting");
+  assertEquals(out.mergeStatus, undefined);
+});
