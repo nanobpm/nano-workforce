@@ -16,7 +16,8 @@ import { afterEach, beforeEach, mock, test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { closeIntentDb } from "../test/closeIntentDb.ts";
 import { CLOSE_REQUEST_LEASE_MS, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
-import type { PrState } from "./github.ts";
+import { FRESH_HEAD_RUN_TIMEOUT_MS, type PrState } from "./github.ts";
+import { GITHUB_CALL_DEADLINE_MS } from "./githubTransient.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { maybeEnsureFreshHeadRun } from "./mergeStage.ts";
 import type { PullRequest } from "./prSubmit.ts";
@@ -238,12 +239,20 @@ test("a delayed OPEN read (taken before the close applied) inside the lease neve
   assertEquals([none.n, b.gh.reopens, (await readCloseIntent(b.data, KEY))?.state], [0, 0, "close-requested"]);
 });
 
-// The lease (CLOSE_REQUEST_LEASE_MS) bounds how long after `requestClose` an OPEN read may still predate the
-// close. `gh pr close` is one synchronous REST mutation: GitHub applies the state change before it responds,
-// and observed read-after-write lag on the PR state is a few seconds. The nudge's own in-flight window is the
-// close call plus the timeline (closer) read, each bounded by the GitHub client's deadline. Ten minutes is
-// two orders of magnitude above that, while still letting a crashed request retry within one poll cycle
-// budget. This sweep pins the boundary behaviour so a change to the lease is a deliberate one.
+// The lease (CLOSE_REQUEST_LEASE_MS, 10 min) bounds how long after `requestClose` an OPEN read may still
+// predate the close. It is a CONSERVATIVE BOUND DERIVED FROM THE CLIENT DEADLINES, not from measured GitHub
+// latency (none has been recorded yet): `requestClose` is persisted immediately before `gh pr close`, which
+// runs under FRESH_HEAD_RUN_TIMEOUT_MS (30 s, the kill deadline of every `gh` write in the nudge), and the
+// fresh confirming read runs under GITHUB_CALL_DEADLINE_MS (120 s, the default deadline of every GitHub call).
+// A close still in flight when the lease ends would have to outlive both deadlines several times over. Whether
+// the bound fits real close->CLOSED read latency is to be checked against the recorded `pr_close_attempts`
+// timings once that table has production data (issue #1865). This sweep pins the boundary behaviour so
+// a change to the lease is a deliberate one.
+test("lease bound: well above the client deadlines that bound an in-flight close", () => {
+  assertEquals(CLOSE_REQUEST_LEASE_MS, 10 * 60 * 1000);
+  assertEquals(CLOSE_REQUEST_LEASE_MS >= 4 * (FRESH_HEAD_RUN_TIMEOUT_MS + GITHUB_CALL_DEADLINE_MS), true);
+});
+
 test("lease boundary: every OPEN read before the lease keeps the request; the first one at the lease drops it", async () => {
   assertEquals(CLOSE_REQUEST_LEASE_MS, 10 * 60 * 1000);
   for (const ageMs of [0, 1_000, 5_000, 30_000, 60_000, 5 * 60_000, CLOSE_REQUEST_LEASE_MS - 1, CLOSE_REQUEST_LEASE_MS]) {
