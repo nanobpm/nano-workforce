@@ -8,9 +8,12 @@
 // Data access goes through the record-oriented gateway (`data.table<T>(name, pk)` — the RAD
 // `Table<T>` surface), not hand-written SQL. Row shapes are declared inline here.
 
+import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
+import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
@@ -285,6 +288,33 @@ async function pollOncePass(
   await withGithubStage("feature-delivery", () => pollFeatureDelivery(data, engine, { github }));
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
+  // Issue #1511: a merged run whose issue is still open is closed (classifier) or escalated on the run.
+  try {
+    await pollDeliveredIssueSettle({
+      listMerged: () => listUnsettledMergedRuns(data),
+      claim: (run, token) => claimIssueSettle(data, run, token),
+      adopt: async (token) => {
+        // The instance an interrupted start created carries its claim token as `settleClaim`. A full page
+        // cannot prove absence: answer "unknown" so the claim is left alone rather than re-created.
+        const rows = await engine.searchVariables({ name: "settleClaim" });
+        const hit = rows.find((r) => r.name === "settleClaim" && r.value === JSON.stringify(token));
+        if (hit) return String(hit.processInstanceKey);
+        return rows.length >= 100 ? undefined : null;
+      },
+      start: async (v) => {
+        const { processInstanceKey } = await engine.createInstance({
+          processDefinitionId: ISSUE_DELIVERY_SETTLE_PROCESS_ID,
+          variables: { featureKey: v.featureKey, repo: v.repo, issue: v.issue, issueNumber: v.issueNumber, prKey: v.prKey, agentSlaTimeout: v.agentSlaTimeout, runProcessKey: v.runProcessKey, settleClaim: v.settleClaim, [SETTLE_SCOPE_REPOS_VAR]: settleScopeRepos(v.repo, v.prKey) },
+        });
+        return String(processInstanceKey);
+      },
+      install: (run, token, key) => installIssueSettle(data, run, token, key),
+      newToken: () => randomUUID(),
+      agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    });
+  } catch (err) {
+    console.error(`[poller] issue-delivery settle: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Issue #1349: release the issue claims of ended runs (any door: cancel, supersede, abandon) and retry
   // failed releases until GitHub confirms them.
   if (github) {
@@ -376,3 +406,5 @@ async function pollOncePass(
     await pollIncidents(data, engineRest, plan.incidentFinisher);
   }
 }
+
+export { caseInsensitiveOwnerReaders } from "./deliveryOwnerReaders.ts";

@@ -254,3 +254,19 @@ test("revival: descendant discovery walks past a full root-filter page of proces
   assert.deepEqual(await pollGithubTransientIncidents(engine, later(5), () => 0.5, OWN), ["c1"]);
   assert.deepEqual(calls, ["retries cj", "resolve c1"]);
 });
+
+test("revival (#1527 review): an unreadable-GitHub-response incident from either settle worker is revived, bounded", async () => {
+  const { runDeliveredIssueCheck } = await import("../workers/delivered-issue-check/worker.ts");
+  const { runDeliveredIssueSettle } = await import("../workers/delivered-issue-settle/worker.ts");
+  const thrown = [
+    await runDeliveredIssueCheck(async () => null, { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }).then(() => null, (e: unknown) => e),
+    await runDeliveredIssueSettle({ rest: async () => null, recordQuestion: async () => {}, stillOwns: async () => true }, { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/r/pull/9", issueDeliveryComplete: true }).then(() => null, (e: unknown) => e),
+  ];
+  for (const [i, err] of thrown.entries()) {
+    assert.ok(err instanceof Error, `handler ${i} threw`);
+    resetIncidentRevivalForTests();
+    const incident = inc({ errorMessage: err.message });
+    assert.deepEqual(decideRevival(incident, t0), { revive: false, reason: "waiting" }, `handler ${i}: transient, not permanent`);
+    assert.equal(decideRevival(incident, later(10)).revive, true, `handler ${i}`);
+  }
+});

@@ -9,11 +9,14 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { matchAdjudication, prAdjudications } from "./adjudications.ts";
 import { completeEscalationAsHuman, completeEscalationAutoApplied, escalationFormId } from "./agentCompletion.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
+import { publicBaseUrl } from "./blackboard.ts";
 import { activeConformanceReviews, CONFORMANCE_ESCALATION_ELEMENT, conformanceEscalationQuestion } from "./conformance.ts";
 import { readEnvOr } from "./contracts.ts";
+import { deliveredIssueEscalationRef, type GateTarget, gateTargetLive, gateTargetOwner, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { deliveryGraphRuns, parseHumanLabels } from "./deliveryGraphRun.ts";
-import { decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { caseInsensitiveOwnerReaders, deliveryOwnerReaders } from "./deliveryOwnerReaders.ts";
 import { FEATURE_ACTIVE_STATUSES, type OpenUserTask, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, PROBE_POSITION_LOOKUP_DEADLINE_MS, type UserTaskSearchItem } from "./deliveryPasses.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
@@ -542,9 +545,15 @@ async function reconcileEscalationInboxPass(
     releaseApproval?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
+  // Issue #1511: a run's post-merge `issue-delivery-settle` instance escalates ON the run.
+  const settleKeysByFeature = new Map<string, string[]>();
+  for (const [settleKey, featureKey] of await issueSettleSubjects(data)) settleKeysByFeature.set(featureKey, [...(settleKeysByFeature.get(featureKey) ?? []), settleKey]);
   for (const run of await featureRuns(data).all()) {
     if (run.process_key) {
       subjectByInstance.set(run.process_key, { type: "feature", key: run.feature_key, title: run.title, url: run.issue_url, deliveryLabel: run.delivery_label, waitGateLabel: run.delivery_label });
+    }
+    for (const settleKey of settleKeysByFeature.get(run.feature_key) ?? []) {
+      subjectByInstance.set(settleKey, { type: "feature", key: run.feature_key, title: run.title, url: run.issue_url, deliveryLabel: run.delivery_label });
     }
   }
   for (const plan of await plans(data).all()) {
@@ -613,6 +622,7 @@ async function reconcileEscalationInboxPass(
     [FEATURE_ESCALATION_ELEMENT]: "feature",
     [HUMAN_ESCALATION_ELEMENT]: "feature",
     [FEATURE_BLOCKED_ELEMENT]: "feature",
+    [ISSUE_OPEN_AFTER_DELIVERY_ELEMENT]: "feature",
     [PLAN_REVIEW_ELEMENT]: "plan",
     [TRIAL_MERGE_ELEMENT]: "plan",
     [CONFORMANCE_ESCALATION_ELEMENT]: "plan",
@@ -686,6 +696,53 @@ async function reconcileEscalationInboxPass(
   const waitStatesByInstance = new Map<string, Promise<readonly { waitStateType?: string; userTaskKey?: string | number | null; elementInstanceKey?: string | number | null }[]>>();
   const configuredLabelsByInstance = new Map<string, Promise<string | null>>();
   const configuredProbesByInstance = new Map<string, Promise<{ list: unknown[]; index: Map<string, number[]> } | null>>();
+  // Issue #1511: what the app knows about a readiness/delivery gate's target issue — is a run still live
+  // for it, and does its run carry an open "issue still open after delivery" escalation? Read through the
+  // tracking views (the same owner predicate the unowned-skip pass uses); an UNKNOWN liveness reads as
+  // live, so a gate is never called unsatisfiable on a guess.
+  const openDeliveredIssueTasks = new Map<string, string>();
+  // GitHub owner/repo names are case-insensitive: key by the lowercased handle so a probe on
+  // `owner/repo#7` finds an escalation or run stored as `Owner/Repo#7`.
+  for (const t of await userTasks(data).find({ element_id: ISSUE_OPEN_AFTER_DELIVERY_ELEMENT })) openDeliveredIssueTasks.set(t.subject_key.toLowerCase(), t.user_task_key);
+  const ownerReaders = caseInsensitiveOwnerReaders(data, deliveryOwnerReaders(data));
+  const targetNoteCache = new Map<string, string | null>();
+  const withGateTargetNotes = async (base: string, targets: readonly GateTarget[]): Promise<string> => {
+    const notes: (string | null)[] = [];
+    for (const target of targets) {
+      const { handle } = target;
+      const id = `${target.confirmedIssue ? "issue" : "ref"}:${handle.toLowerCase()}`;
+      if (!targetNoteCache.has(id)) {
+        const escKey = openDeliveredIssueTasks.get(handle.toLowerCase());
+        // A merged run whose post-merge settle instance is still deciding (it may close the issue) is live;
+        // an unknown or failed ownership lookup also reads as live (never a guessed "unsatisfiable").
+        const liveRun = await gateTargetLive(handle, settleKeysByFeature.keys(), () => gateTargetOwner(target, ownerReaders), (err) =>
+          console.error(`[poller] gate target ${handle}: ${err}`),
+        );
+        targetNoteCache.set(id, readinessTargetNote({ handle, liveRun, openEscalation: escKey ? deliveredIssueEscalationRef(escKey, publicBaseUrl()) : null }));
+      }
+      notes.push(targetNoteCache.get(id) ?? null);
+    }
+    return withReadinessTargetNotes(base, notes);
+  };
+  // The parked task's OWN scoped variable (its effective-variable chain: the MI child's `probe`, or a
+  // standalone gate's root `probe`) — never the run's whole probe list, which would also name siblings
+  // that are already satisfied.
+  const taskScopedTargets = async (userTaskKey: string, name: string, parse: (row: { value: string; isTruncated?: boolean } | undefined) => GateTarget[]): Promise<GateTarget[]> => {
+    try {
+      // Optional enrichment: bound it well below the whole enrichment deadline so a stalled read drops
+      // only the target notes, never the gate's already-derived question and subject.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bound = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("gate target variables timed out")), Math.floor(escalationEnrichmentTimeout.ms / 3));
+      });
+      bound.catch(() => {});
+      const rows = await Promise.race([Promise.resolve().then(() => engine.searchVariables({ userTaskKey, name })), bound]).finally(() => clearTimeout(timer));
+      return parse(rows.find((r) => r.name === name));
+    } catch (err) {
+      console.error(`[poller] gate targets (${userTaskKey}/${name}): ${err}`);
+      return [];
+    }
+  };
   // Issue #1520: ONE time budget shared by every preflight blocker lookup in this pass. It starts at the
   // FIRST lookup (not pass start), so slow discovery/enrichment never pre-spends it.
   let preflightDeadline: number | null = null;
@@ -727,6 +784,12 @@ async function reconcileEscalationInboxPass(
           latestFeatureEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey })) ??
           subj?.deliveryLabel ??
           blockedFeatureQuestion({});
+        break;
+      case ISSUE_OPEN_AFTER_DELIVERY_ELEMENT:
+        // Issue #1511: `delivered-issue-settle` appends the question (naming the merged PRs) before parking.
+        // Read by THIS settle instance: a redispatched successor's newer feature escalation must not
+        // replace this delivery decision's question.
+        question = settleEscalationQuestion(await featureEscalations(data).find({ feature_key: subjectKey }), processInstanceKey) ?? issueOpenAfterDeliveryQuestion(subjectKey, []);
         break;
       case PLAN_REVIEW_ELEMENT:
         question = latestPlanReviewFindings(await planReviews(data).find({ plan_key: subjectKey }));
@@ -801,6 +864,9 @@ async function reconcileEscalationInboxPass(
         } else {
           question = readinessEscalationQuestion(subj?.waitGateLabel ?? null, "readiness-gate");
         }
+        // Issue #1511: say when a target issue has no live run (unsatisfiable until someone acts), and
+        // link the target run's open "issue still open after delivery" escalation.
+        question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probe", gateTargetsFromProbeVar));
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
@@ -840,6 +906,11 @@ async function reconcileEscalationInboxPass(
         }
       }
       question = deliveryHumanContextQuestion(subj?.humanLabels, elementId, livePrompt);
+      if (elementId.endsWith(DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX) && question) {
+        // The structured `probeTarget` the compiler seeds on the escalation task — not the prompt prose,
+        // which carries only diagnostics (no target) for an ordinary issue wait.
+        question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probeTarget", gateTargetsFromProbeTargetVar));
+      }
       deliverySubjectUrl = deliveryHumanContextUrl(subj?.humanLabels, elementId);
     }
     return { userTaskKey, elementId, subjectType, subjectKey, subjectTitle: subj?.title ?? null, subjectUrl: subj?.url ?? deliverySubjectUrl, question, processKey: processInstanceKey, formKey: resolvedFormKey };
@@ -1032,6 +1103,9 @@ async function reconcileEscalationInboxPass(
     for (const status of PLAN_ACTIVE_STATUSES) for (const plan of await plans(data).find({ status })) await scanInstance(plan.process_key);
     for (const status of PR_ACTIVE_STATUSES) for (const pr of await prs(data).find({ status })) await scanInstance(pr.process_key);
     for (const review of await activeConformanceReviews(data)) await scanInstance(review.process_key);
+    // Issue #1511: a merged run's post-merge settle is its OWN top-level instance (the run row is already
+    // `merged`, so the active-run scan above never reaches it) — scan every recorded settle instance.
+    for (const settleKey of (await issueSettleSubjects(data)).keys()) await scanInstance(settleKey);
     // A delivery-graph `human` node parks on its RUNNING run's engine instance (an awaiting-approval run
     // has no instance yet — mirrors `pollDeliveryGraphPhase`). Scan it too so the inlined
     // `delivery-human-task__<node>` gate surfaces on this reduced-capability path exactly as it does on

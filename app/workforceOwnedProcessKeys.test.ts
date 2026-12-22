@@ -34,6 +34,22 @@ test("workforceOwnedProcessKeys: includes live feature runs and excludes settled
   assertEquals(keys.includes("feat-done"), false, "a settled feature run is not scanned");
 });
 
+test("workforceOwnedProcessKeys: includes unsettled issue-settle instances, never settled rows, claims or the sentinel (#1511)", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON;");
+  applyMigrationSet(db, readMigrationSetFromDisk());
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
+  const ins = db.prepare("INSERT INTO feature_issue_settles(feature_key,run_process_key,settle_key,created_at,settled_at) VALUES(?,?,?,?,?)");
+  ins.run("o/r#1", "run-1", "settle-live", NOW, null);
+  ins.run("o/r#2", "run-2", "settle-done", NOW, NOW);
+  ins.run("o/r#3", "run-3", "starting", NOW, null);
+  ins.run("o/r#4", "run-4", "starting:tok", NOW, null);
+  ins.run("o/r#5", "run-5", "pre-1511", NOW, null);
+  const keys = workforceOwnedProcessKeys(fakeData(db));
+  assertEquals(keys.includes("settle-live"), true, "an unsettled settle instance is owned (revivable)");
+  for (const k of ["settle-done", "starting", "starting:tok", "pre-1511"]) assertEquals(keys.includes(k), false, `${k} is not owned`);
+});
+
 test("workforceOwnedProcessKeys: includes live release gates (by derived status) so a collect incident is revivable", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON;");

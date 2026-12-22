@@ -381,6 +381,14 @@
       "handler": "workers/delivery-precheck/worker.ts"
     },
     {
+      "taskType": "pr.delivered-issue-check",
+      "handler": "workers/delivered-issue-check/worker.ts"
+    },
+    {
+      "taskType": "pr.delivered-issue-settle",
+      "handler": "workers/delivered-issue-settle/worker.ts"
+    },
+    {
       "taskType": "pr.record-feature-abandoned",
       "handler": "workers/record-feature-abandoned/worker.ts"
     },

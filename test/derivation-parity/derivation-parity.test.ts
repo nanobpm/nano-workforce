@@ -64,6 +64,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "prerequisite-wait",
     "issue-labelling",
     "followup-review",
+    "issue-delivery-settle",
     "release-gate",
     "issue-claim-gate",
     "wait-probe",

@@ -25,6 +25,7 @@ import { capsWaitTimeout, DEFAULT_CAPS_WAIT_TIMEOUT } from "./capsWait.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { EPIC_PHASE } from "./epicPhase.ts";
 import { DEFAULT_ESCALATION_SLA_TIMEOUT, escalationSlaTimeout } from "./escalationSla.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import {
   BaseBranchMustExistError,
   coalesceTitle,
@@ -988,13 +989,13 @@ export function canonicalProbeTimeout(raw: string): string {
 
 /** Register a plan row (if new) and start the plan-fanout process. Idempotent on
  * planKey: a plan already in flight is not restarted. */
-export async function startPlan(
-  data: DataLayer,
-  engine: EngineClient,
-  parsed: ParsedIssue,
-  baseBranch: string,
-  opts: StartPlanOptions = {},
-) {
+export function startPlan(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions = {}) {
+  // Serialised on the issue's (lower-cased) launch lock — the same lock automated delivered-issue settlement
+  // holds across its ownership check and closure (#1527), so an epic can never be admitted in between.
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () => startPlanSerialized(data, engine, parsed, baseBranch, opts));
+}
+
+async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions) {
   // A gated dependent must carry BOTH its probes and the bound its preflight timers fire off:
   // `pr.readiness-probe` rejects a blank `probeTimeout` (worker.ts) and the preflight escalation
   // timers read `=probeTimeout`, so a non-empty probe set with a null/blank bound would incident at
