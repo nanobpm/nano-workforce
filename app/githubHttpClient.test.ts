@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { Duplex } from "node:stream";
 import { afterEach, test } from "node:test";
 import { inspect } from "node:util";
@@ -283,4 +283,44 @@ test("a mid-response disconnect keeps its network code so it classifies as trans
   assert.ok(err instanceof Error);
   assert.match(err.message, /ECONNRESET/);
   assert.equal(classifyGithubError(err).transient, true);
+});
+
+test("https: a server that accepts TCP but never completes TLS is abandoned at the connect timeout and retried as not sent", async () => {
+  const sockets: net.Socket[] = [];
+  const server = net.createServer((s) => sockets.push(s)); // accepts TCP, never answers the TLS ClientHello
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  );
+  const port = (server.address() as AddressInfo).port;
+  const c = new GithubHttpClient({ baseUrl: `https://127.0.0.1:${port}`, tokenSource: async () => FAKE_TOKEN, connectTimeoutMs: 100, connectRetries: 2 });
+  cleanups.push(() => c.close());
+  const t0 = Date.now();
+  // A POST is retried only when it is known not to have been sent: a stalled handshake must count as not sent.
+  await assert.rejects(c.request({ path: "x", method: "POST", body: "{}", site: "test.tls", timeoutMs: 10_000 }), /timed out/);
+  assert.ok(Date.now() - t0 < 2_000, "abandoned at the connect timeout, not the overall deadline");
+  assert.equal(sockets.length, 3, "the stalled handshake was retried");
+});
+
+test("a failed token lookup is not cached: the next request looks the token up again", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, {}));
+  cleanups.push(() => fake.close());
+  let lookups = 0;
+  const c = client(fake, {
+    tokenSource: async () => {
+      lookups++;
+      if (lookups === 1) throw new Error("gh auth token failed");
+      return lookups === 2 ? null : FAKE_TOKEN;
+    },
+  });
+  await c.getJson("a", { site: "test.token" });
+  await c.getJson("b", { site: "test.token" });
+  await c.getJson("c", { site: "test.token" });
+  await c.getJson("d", { site: "test.token" });
+  assert.equal(lookups, 3, "only the successful lookup is cached");
+  assert.deepEqual(fake.requests.map((r) => r.auth), [undefined, undefined, `Bearer ${FAKE_TOKEN}`, `Bearer ${FAKE_TOKEN}`]);
 });

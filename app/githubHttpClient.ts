@@ -158,7 +158,15 @@ export class GithubHttpClient {
 
   #getToken(): Promise<string | null> {
     if (!this.#token) {
-      this.#token = this.#tokenSource().catch(() => null);
+      const lookup: Promise<string | null> = this.#tokenSource()
+        .catch(() => null)
+        .then((t) => {
+          // Never cache a failed lookup: one failed `gh auth token` must not disable the client
+          // for the life of the process. The next request looks the token up again.
+          if (t === null && this.#token === lookup) this.#token = null;
+          return t;
+        });
+      this.#token = lookup;
     }
     return this.#token;
   }
@@ -279,7 +287,12 @@ export class GithubHttpClient {
         connectTimer = null;
       };
       req.on("socket", (socket) => {
-        const reused = this.#connected.has(socket) || ("connecting" in socket && socket.connecting === false && typeof socket.remoteAddress === "string");
+        // On https the connection is only established once the TLS handshake completes, so a socket
+        // whose TCP connect finished but whose handshake has not is NOT reused/connected.
+        const tls = url.protocol === "https:";
+        const reused =
+          this.#connected.has(socket) ||
+          (!tls && "connecting" in socket && socket.connecting === false && typeof socket.remoteAddress === "string");
         if (reused) {
           connected = true;
           return;
@@ -287,7 +300,9 @@ export class GithubHttpClient {
         connectTimer = setTimeout(() => {
           req.destroy(new NotSentError(`connect to ${url.host} timed out after ${this.#connectTimeoutMs}ms`, true));
         }, this.#connectTimeoutMs);
-        socket.once("connect", () => {
+        // https: the connect timer covers the TLS handshake too — a stalled handshake is abandoned at
+        // the connect timeout and (having sent nothing) is retried like a dropped SYN.
+        socket.once(tls ? "secureConnect" : "connect", () => {
           connected = true;
           this.#connected.add(socket);
           clear();
