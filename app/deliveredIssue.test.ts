@@ -705,5 +705,14 @@ test("#1748: a converged (auto-merge off) or raise-only run whose PR merges late
   const later = now + LATE_MERGE_RECHECK_MS + 10;
   await promoteLateMergedFeatureRuns(data, isMerged, later, 1);
   await promoteLateMergedFeatureRuns(data, isMerged, later + LATE_MERGE_RECHECK_MS + 10, 1);
-  assert.deepEqual(asked.slice(2), [asked[0], asked[1]], "the budget rotates over least-recently-checked PRs");
+  assert.deepEqual(asked.slice(2), [asked[0], asked[1]], "the budget rotates over least-recently-checked PRs");  // Runs sharing one PR (`pr_key` is non-unique) reuse ONE verdict per pass: one probe, one budget slot,
+  // and every run of that merged PR is promoted.
+  ins("o/r#8", "converged", "o/r#18", 1, recent);
+  ins("o/r#9", "opened", "o/r#18", 0, recent);
+  merged.add("o/r#18");
+  resetLateMergeThrottle();
+  asked.length = 0;
+  const shared = await promoteLateMergedFeatureRuns(data, isMerged, now);
+  assert.equal(asked.filter((k) => k === "o/r#18").length, 1, "a shared PR is probed once per pass");
+  assert.deepEqual(shared.sort(), ["o/r#8", "o/r#9"]);
 });

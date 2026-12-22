@@ -447,6 +447,8 @@ export async function promoteLateMergedFeatureRuns(
   ));
   const promoted: string[] = [];
   let probed = 0;
+  // One verdict per PR per pass: `pr_key` is non-unique, so runs sharing a PR reuse one probe.
+  const verdicts = new Map<string, Promise<boolean | null>>();
   // Fair budget: drop throttled rows, then probe never-checked PRs first and the least-recently-checked
   // next (stable on the newest-first query order), so a burst of newer PRs cannot starve an older one.
   const due = rows
@@ -454,11 +456,16 @@ export async function promoteLateMergedFeatureRuns(
     .filter((c) => c.last === undefined || nowMs - c.last >= LATE_MERGE_RECHECK_MS)
     .sort((a, b) => (a.last ?? -1) - (b.last ?? -1) || a.idx - b.idx);
   for (const { run } of due) {
-    if (probed >= maxPerPass) break;
-    probed++;
-    lateMergeCheckedAt.set(run.pr_key, nowMs);
+    let verdict = verdicts.get(run.pr_key);
+    if (verdict === undefined) {
+      if (probed >= maxPerPass) continue;
+      probed++;
+      lateMergeCheckedAt.set(run.pr_key, nowMs);
+      verdict = isMerged(run.pr_key);
+      verdicts.set(run.pr_key, verdict);
+    }
     try {
-      if ((await isMerged(run.pr_key)) !== true) continue;
+      if ((await verdict) !== true) continue;
       const res = await serialSection(() =>
         db.exec(
           `UPDATE "feature_runs" SET "status" = 'merged', "delivery_label" = 'merged', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ? AND "pr_key" IS ? AND "process_key" IS ?`,
