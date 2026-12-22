@@ -1845,6 +1845,15 @@ test("sideEffects: agent + connector only; connector carries its dedupeKey", asy
   assert(!r.sideEffects.some((s) => s.nodeId === "publish"));
 });
 
+test("an authored inline connector shadows any inherited deliveryRunKey with a local null (PR #1907 review)", async () => {
+  const r = await compileOk(RELEASE_RUNBOOK);
+  const el = elementForNode(r.bpmn, "consume");
+  const start = r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`);
+  assert(start >= 0, "the connector subProcess exists");
+  const body = r.bpmn.slice(start, r.bpmn.indexOf("</bpmn:subProcess>", start));
+  assert(body.includes('<zeebe:input source="=null" target="deliveryRunKey" />'), "an upstream deliveryRunKey cannot reach the inline connector job");
+});
+
 test("converge-merge worked graph: agent → connector[converge-merge] → wait[pr,merged] compiles with NO human node (retires the manual land gate, #500)", async () => {
   const graph = {
     name: "open → converge+merge → wait merged",
