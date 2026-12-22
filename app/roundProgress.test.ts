@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { rejects } from "node:assert/strict";
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
-import { convergedHeadRoute, decideProgress, MAX_HUSK_RETRIES, noProgressQuestion, routeProgress } from "./roundProgress.ts";
+import { convergedHeadRoute, decideProgress, MAX_HUSK_RETRIES, noProgressQuestion, type ReviewedHeadView, routeProgress, waitingOnReviewedHead, waitingRerunRoute } from "./roundProgress.ts";
 import { applyWaitTransition } from "../test/waitTransition.ts";
 
 // ── The canonical router ────────────────────────────────────────────────────
@@ -233,6 +233,8 @@ function fakeApp(
 // biome-ignore lint/suspicious/noExplicitAny: test-only PR-state double (#988).
 let readPrStateForTest: ((repo: string, n: number) => Promise<any>) | undefined;
 
+let readReviewedHeadForTest: ((repo: string, n: number) => Promise<ReviewedHeadView | null>) | undefined;
+
 let promoteDraftForTest: ((repo: string, n: number, stillOwns: () => Promise<boolean>) => Promise<"promoted" | "not-applicable" | "failed">) | undefined;
 
 async function makeUnderTest(
@@ -282,6 +284,8 @@ async function makeUnderTest(
     readEscalations: readEscalations ?? (async () => []),
     readPrState: readPrStateForTest ?? (async () => null),
     promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
+    // Default the #1880 reviewed-head read to UNREADABLE (null → fail open) so no test hits GitHub.
+    readReviewedHead: readReviewedHeadForTest ?? (async () => null),
   });
 }
 
@@ -1862,4 +1866,81 @@ test("progress-check: findings are read from the target resolved from prKey when
   );
   assertEquals(target, "o/r#1");
   assertEquals(out.noProgressReason, "churn");
+});
+
+// ── `waiting` on an already-reviewed head (issue #1880) ──────────────────────────────────────────
+
+const REVIEWED: ReviewedHeadView = {
+  reviewCommit: "sha-2",
+  openThreads: [{ path: "src/a.ts", body: "Bound this wait." }, { path: null, body: "Add a test." }],
+};
+
+async function runWaiting(view: ReviewedHeadView | null, vars: Record<string, unknown> = {}) {
+  readReviewedHeadForTest = async () => view;
+  try {
+    const handler = await makeUnderTest(async () => "sha-2", async () => ({ work: true, consumedKey: "9" }));
+    const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double.
+      { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "waiting", repo: "o/r", prNumber: 1, roundEntryHead: "sha-2", waitingRerunCapable: true, ...vars } } as any,
+      // biome-ignore lint/suspicious/noExplicitAny: test-only app double.
+      app as any,
+    );
+    return { out, updates };
+  } finally {
+    readReviewedHeadForTest = undefined;
+  }
+}
+
+test("progress-check #1880: a waiting round on a reviewed head with open threads re-runs once with the threads, without a review request", async () => {
+  const { out, updates } = await runWaiting(REVIEWED);
+  assertEquals(out.progressed, false);
+  assertEquals(out.huskRetry, false);
+  assertEquals(out.waitingRerun, true);
+  assertEquals(out.waitingRerunHead, "sha-2");
+  assertStringIncludes(String(out.waitingRerunBrief), "`src/a.ts`: Bound this wait.");
+  assertStringIncludes(String(out.waitingRerunBrief), "2. Add a test.");
+  assertEquals(updates.at(-1)!.patch.status, "converging", "a re-run must not park on waiting_review (no review request)");
+});
+
+test("progress-check #1880: the second waiting round on the same reviewed head escalates", async () => {
+  const { out, updates } = await runWaiting(REVIEWED, { waitingRerunHead: "sha-2" });
+  assertEquals(out.progressed, false);
+  assertEquals(out.huskRetry, false);
+  assertEquals(out.waitingRerun, undefined);
+  assertEquals(out.noProgressReason, "waiting-reviewed-head");
+  assertStringIncludes(String(out.noProgressQuestion), "2 review thread(s) still open");
+  assert(updates.every((u) => u.patch.status !== "waiting_review"), "an escalation must not park for another review");
+});
+
+test("progress-check #1880: waiting stays a plain review wait when the head is unreviewed, threads are closed, or the read fails", async () => {
+  for (const view of [
+    { ...REVIEWED, reviewCommit: "sha-1" },
+    { ...REVIEWED, openThreads: [] },
+    { ...REVIEWED, reviewCommit: null },
+    null,
+  ]) {
+    const { out, updates } = await runWaiting(view);
+    assertEquals(out.progressed, true, JSON.stringify(view));
+    assertEquals(updates.at(-1)!.patch.status, "waiting_review");
+  }
+  // A round that pushed (head moved past the round-entry head) is not waiting on the reviewed head.
+  const { out } = await runWaiting(REVIEWED, { roundEntryHead: "sha-0" });
+  assertEquals(out.progressed, true);
+});
+
+test("progress-check #1880: a legacy definition without waitingRerunCapable keeps the plain review wait", async () => {
+  const { out, updates } = await runWaiting(REVIEWED, { waitingRerunCapable: undefined });
+  assertEquals(out.progressed, true);
+  assertEquals(out.waitingRerun, undefined);
+  assertEquals(updates.at(-1)!.patch.status, "waiting_review");
+});
+
+test("waitingOnReviewedHead / waitingRerunRoute (#1880)", () => {
+  assertEquals(waitingOnReviewedHead("waiting", "h", "h", { reviewCommit: "h", openThreads: [{ path: null, body: "x" }] }), true);
+  assertEquals(waitingOnReviewedHead("addressed", "h", "h", { reviewCommit: "h", openThreads: [{ path: null, body: "x" }] }), false);
+  assertEquals(waitingOnReviewedHead("waiting", "", "h", { reviewCommit: "h", openThreads: [{ path: null, body: "x" }] }), false);
+  assertEquals(waitingRerunRoute(null, "h"), "rerun");
+  assertEquals(waitingRerunRoute("g", "h"), "rerun");
+  assertEquals(waitingRerunRoute("h", "h"), "escalate");
 });
