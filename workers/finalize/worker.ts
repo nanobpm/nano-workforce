@@ -6,13 +6,13 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
-import { ensurePr, MergeRollbackUnconfirmedError, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
+import { ensurePr, MergeHandoffFencedError, MergeRollbackUnconfirmedError, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
 import { RepoLockSetWidenedError, withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
-import { loadLiveScopeRulings } from "../scope-rulings/worker.ts";
+import { loadLiveScopeRulings, loadLiveScopeRulingsInQueue } from "../scope-rulings/worker.ts";
 import { scopeRulingsChanged } from "../scope-rulings-check/worker.ts";
 
 // Input typed off the model data envelope (`PrFinalizeIn` in convergence-loop.bpmn) — ADR 0040.
@@ -48,10 +48,15 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // Ruling fence (issue #1821 review): the classifier decided against `scopeRulings`/`scopeAdvisories`;
   // an operator can correct or revoke a ruling after the `pr.scope-rulings-check` task returned (while
   // this job is queued, during the merge preparation's network calls, or before a retry). Re-derive the
-  // live set through the ONE canonical loader here AND again under the handoff locks right before the
-  // commit; a mismatch commits nothing and routes back to classification (`rulings_changed`).
+  // live set through the ONE canonical loader under the handoff locks AFTER the ownership/cancellation
+  // checks (so a retried, already-handed-off or cancelled run stays STALE), and again inside the merge
+  // handoff's ownership transaction; a mismatch commits nothing, withdraws this run's provisional round
+  // and routes back to classification (`rulings_changed`). No unlocked early return: it would bypass
+  // both the ownership checks and the provisional-round cleanup.
   const rulingsMoved = async () => scopeRulingsChanged({ scopeRulings, scopeAdvisories }, await loadLiveScopeRulings(app.data, { prKey, scopeRulings }));
-  if (await rulingsMoved()) return { finalizeStatus: RULINGS_CHANGED };
+  // The same check from INSIDE the handoff's ownership `serialTx` (the queue is already held there).
+  const rulingsMovedInQueue = async () =>
+    scopeRulingsChanged({ scopeRulings, scopeAdvisories }, await loadLiveScopeRulingsInQueue(app.data, { prKey, scopeRulings }));
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds` insert.
   await ensurePr(app.data, {
@@ -153,7 +158,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
     // The authoritative ruling fence: under the locks, after every slow preparation, before any commit.
     if (await rulingsMoved()) return RULINGS_CHANGED;
     const status = await decide(prRow);
-    if (status === NEEDS_PREP) return status;
+    if (status === NEEDS_PREP || status === RULINGS_CHANGED) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
     // cancel/resubmit could re-own the PR before this write and have its status overwritten.
     // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
@@ -186,7 +191,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
         current_round: round,
         outcome: summary,
         converged_at: now,
-      });
+      }, rulingsMovedInQueue);
       // `startMerge` can resolve without throwing yet with a null key (mirroring the engine's
       // nullable `processInstanceKey`). Only park the PR in the merge-stage `waiting_deps` status
       // when merge-loop is actually running — otherwise leave it terminal as `converged` so a
@@ -199,6 +204,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
       // An unconfirmed rollback may leave the successor running (PR #1613 review): fail the job — no
       // terminal bookkeeping, no lock release — and retry once the poller has retired it.
       if (err instanceof MergeRollbackUnconfirmedError) throw err;
+      // The ruling fence tripped inside the ownership transaction: the successor was rolled back.
+      if (err instanceof MergeHandoffFencedError) return RULINGS_CHANGED;
       app.log.error(`finalize: could not start merge-loop for ${prKey}; leaving PR converged`, {
         err: String(err),
       });

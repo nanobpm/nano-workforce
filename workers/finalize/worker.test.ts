@@ -23,7 +23,9 @@ function fakeApp() {
   };
   const createdProcesses: string[] = [];
   const engineStates: Record<string, string> = {};
+  const cancelled: string[] = [];
   return {
+    cancelled,
     createdProcesses,
     engineStates,
     stores,
@@ -31,7 +33,17 @@ function fakeApp() {
       data: {
         // startMerge commits the lock rebind + owner update in one `serialTx` (PR #1331); this double
         // has no lock rows, so the raw SQL surface is inert (no prior owner → no rebind query runs).
-        open: () => ({ tx: <T>(fn: (q: unknown) => Promise<T>) => fn({ exec: async () => ({ changed: 0 }), query: async () => [] }), exec: async () => ({ changed: 0 }), query: async () => [] }),
+        // The provisional-round withdrawal (#1821 review) is the one raw DELETE finalize issues: emulate it.
+        open: () => ({
+          tx: <T>(fn: (q: unknown) => Promise<T>) => fn({ exec: async () => ({ changed: 0 }), query: async () => [] }),
+          exec: async (sql: string, args: unknown[] = []) => {
+            if (!sql.startsWith(`DELETE FROM "rounds"`)) return { changed: 0 };
+            const before = stores.rounds.length;
+            stores.rounds = stores.rounds.filter((r) => !(r.pr_key === args[0] && r.round_no === args[1] && r.status === "converged" && r.process_instance_key === args[2]));
+            return { changed: before - stores.rounds.length };
+          },
+          query: async () => [],
+        }),
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
           return {
@@ -58,6 +70,10 @@ function fakeApp() {
         createInstance: (req: { processDefinitionId: string }) => {
           createdProcesses.push(req.processDefinitionId);
           return Promise.resolve({ processInstanceKey: "MERGE-1" });
+        },
+        cancelInstance: (req: { processInstanceKey: string }) => {
+          cancelled.push(req.processInstanceKey);
+          return Promise.resolve();
         },
         // Engine liveness for a provisional cancellation (PR #1613 review): absent = not found.
         searchProcessInstances: (req: { processInstanceKeys: string[] }) => {
@@ -545,5 +561,69 @@ test("a ruling REVOKED while finalize waits on the handoff locks commits nothing
     assertEquals(await finalizing, { finalizeStatus: "rulings_changed" });
     assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
     assertEquals(stores.pull_requests[0].status, "converging");
+  });
+});
+
+test("a ruling revoked while the merge instance is being CREATED rolls the successor back (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses, cancelled } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    const ruling = operatorRuling(1);
+    stores.pr_adjudications = [ruling];
+    const { loadLiveScopeRulings } = await import("../scope-rulings/worker.ts");
+    const classified = await loadLiveScopeRulings(app.data as never, { prKey: BASE_VARS.prKey, scopeRulings: null });
+    const createInstance = app.engine.createInstance;
+    app.engine.createInstance = (req) => {
+      // The revert takes only the DB queue, not the handoff locks: it lands mid-creation.
+      ruling.invalidated_at = "2026-01-02T00:00:00Z";
+      return createInstance(req);
+    };
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: classified.scopeRulings, scopeAdvisories: classified.scopeAdvisories } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "rulings_changed" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), true);
+    assertEquals(cancelled, ["MERGE-1"]);
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(stores.pull_requests[0].process_key, "LOOP-1");
+    assertEquals(stores.rounds.length, 0);
+  });
+});
+
+test("a RETRY after a completed merge handoff with changed rulings stays stale, never reclassifies (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    // The earlier attempt handed off (owner re-pointed at the merge loop) but its completion was lost.
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "MERGE-1", status: "waiting_deps" });
+    stores.pr_adjudications = [operatorRuling(1)];
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: null } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "converged" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "waiting_deps");
+  });
+});
+
+test("a RETRY whose earlier attempt inserted a round then failed withdraws it on changed rulings (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    stores.rounds.push({ pr_key: BASE_VARS.prKey, round_no: BASE_VARS.round, status: "converged", process_instance_key: "LOOP-1" });
+    stores.pr_adjudications = [operatorRuling(1)];
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: null } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "rulings_changed" });
+    assertEquals(stores.rounds.length, 0);
   });
 });

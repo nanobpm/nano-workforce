@@ -31,10 +31,28 @@ export async function loadLiveScopeRulings(
   data: DataLayer,
   input: { prKey: string; scopeRulings?: string | null; scopeAnswer?: string | null; scopeAnsweredBy?: string | null },
 ): Promise<ScopeRulingsView> {
+  return readLiveScopeRulings(data, input, serialSection);
+}
+
+/** {@link loadLiveScopeRulings} for a caller that ALREADY holds the process-wide serial queue (inside a
+ *  `serialTx`, e.g. the merge handoff's ownership fence — issue #1821 review): re-entering the queue
+ *  there would deadlock, and holding it already gives the same committed-only view. */
+export async function loadLiveScopeRulingsInQueue(
+  data: DataLayer,
+  input: { prKey: string; scopeRulings?: string | null; scopeAnswer?: string | null; scopeAnsweredBy?: string | null },
+): Promise<ScopeRulingsView> {
+  return readLiveScopeRulings(data, input, (fn) => fn());
+}
+
+async function readLiveScopeRulings(
+  data: DataLayer,
+  input: { prKey: string; scopeRulings?: string | null; scopeAnswer?: string | null; scopeAnsweredBy?: string | null },
+  section: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<ScopeRulingsView> {
   const { prKey } = input;
   // Every read holds the process-wide serial queue, so none sees another handler's UNCOMMITTED
   // transaction (e.g. a `revertAgentCompletion` tombstone that may still roll back).
-  const { rows, escs, revoked } = await serialSection(async () => {
+  const { rows, escs, revoked } = await section(async () => {
     const rows = await prAdjudications(data).find({ pr_key: prKey });
     // Escalation history is only a fallback for LEGACY operator rows recorded without their question.
     const needLegacy = rows.some((r) => r.adjudicated_kind === "human" && (typeof r.question !== "string" || r.question.trim() === ""));
