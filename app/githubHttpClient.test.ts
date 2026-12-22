@@ -5,7 +5,7 @@ import { Duplex } from "node:stream";
 import { afterEach, test } from "node:test";
 import { inspect } from "node:util";
 import { fetchBaseRequiresLinearHistory, fetchPrFiles, fetchPrHead, fetchPrMeta } from "./github.ts";
-import { withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
+import { classifyGithubError, withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
 import { GithubHttpClient, setSharedGithubHttpClientForTests } from "./githubHttpClient.ts";
 
 const FAKE_TOKEN = "ghp_FAKEfakeFAKEfake0123456789";
@@ -241,4 +241,35 @@ test("client reads honour the ambient cancellation scope (a stalled response doe
   const ac = new AbortController();
   setTimeout(() => ac.abort(), 50);
   await assert.rejects(() => withGithubCancel(ac.signal, () => fetchPrFiles("o/r", 1, "")));
+});
+
+test("a slow token lookup counts against the caller's cancellation, without cancelling the shared lookup", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, { ok: true }));
+  cleanups.push(() => fake.close());
+  let release: (t: string) => void = () => {};
+  let lookups = 0;
+  const c = client(fake, { tokenSource: () => (lookups++, new Promise<string>((r) => { release = r; })) });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  const started = Date.now();
+  await assert.rejects(() => c.request({ path: "x", site: "test.token-wait", signal: ac.signal }), /aborted/);
+  assert.ok(Date.now() - started < 2_000);
+  await assert.rejects(() => c.hasToken(AbortSignal.timeout(20)), /aborted/);
+  release(FAKE_TOKEN);
+  assert.equal(await c.hasToken(), true);
+  assert.equal(lookups, 1);
+});
+
+test("a mid-response disconnect keeps its network code so it classifies as transient", async () => {
+  const fake = await fakeServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+    res.write("{");
+    setTimeout(() => res.socket?.destroy(), 10);
+  });
+  cleanups.push(() => fake.close());
+  const c = client(fake, { connectRetries: 0 });
+  const err = await c.getJson("x", { site: "test.reset" }).then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /ECONNRESET/);
+  assert.equal(classifyGithubError(err).transient, true);
 });

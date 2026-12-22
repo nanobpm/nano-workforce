@@ -1346,12 +1346,16 @@ export async function readViaHttpClient(apiPath: string, opts: { site: string; t
 export async function readViaHttpClientPage(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ json: unknown; hasNext: boolean } | undefined> {
   if (!githubHttpClientEnabled()) return undefined;
   const client = sharedGithubHttpClient();
-  if (!(await client.hasToken())) return undefined;
+  // The token lookup counts against the caller's deadline and cancellation (it can wait on `gh auth token`).
+  const started = Date.now();
+  const lookupSignal = githubCancelSignal(AbortSignal.any([AbortSignal.timeout(githubDeadlineMs(opts.timeoutMs)), ...(opts.signal ? [opts.signal] : [])]));
+  if (!(await client.hasToken(lookupSignal))) return undefined;
+  const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? Math.max(1, opts.timeoutMs - (Date.now() - started)) : opts.timeoutMs;
   return await scopedReadRetry(
     true,
     async (left) => {
       const signal = githubCancelSignal(opts.signal);
-      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? opts.timeoutMs), ...(signal ? { signal } : {}) });
+      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? timeoutMs), ...(signal ? { signal } : {}) });
       if (r.status < 200 || r.status > 299) throw githubHttpError(r, r.body);
       let json: unknown;
       try {
@@ -1363,7 +1367,7 @@ export async function readViaHttpClientPage(apiPath: string, opts: { site: strin
     },
     undefined,
     opts.signal,
-    opts.timeoutMs,
+    timeoutMs,
   );
 }
 
@@ -2780,7 +2784,7 @@ export async function fetchPrFiles(
   // AbortSignal spans every token-mode page request and body read (#1137 review: the overlap pass
   // awaits this under the repo-wide overlap lock, so a stalled request must not hold it).
   const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
-  if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken())) {
+  if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken(signal))) {
     const files: string[] = [];
     for (let page = 1; page <= 5; page++) {
       const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });

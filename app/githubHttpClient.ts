@@ -124,8 +124,31 @@ export class GithubHttpClient {
   }
 
   /** Whether a token is available (resolves it once). Never returns the token itself. */
-  async hasToken(): Promise<boolean> {
-    return (await this.#getToken()) !== null;
+  async hasToken(signal?: AbortSignal): Promise<boolean> {
+    return (await this.#awaitToken(signal)) !== null;
+  }
+
+  /** Wait for the shared token lookup, bounded by THIS caller's signal: an abort rejects only this
+   *  caller's wait (as a timed-out {@link GithubReadError}) and never cancels the shared lookup. */
+  #awaitToken(signal: AbortSignal | undefined): Promise<string | null> {
+    const lookup = this.#getToken();
+    if (!signal) return lookup;
+    const aborted = (): GithubReadError => new GithubReadError("github request aborted: token lookup", { timedOut: true });
+    if (signal.aborted) return Promise.reject(aborted());
+    return new Promise((resolve, reject) => {
+      const onAbort = (): void => reject(aborted());
+      signal.addEventListener("abort", onAbort, { once: true });
+      lookup.then(
+        (t) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(t);
+        },
+        (e: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
   }
 
   /** Close idle keep-alive sockets (tests / shutdown). */
@@ -147,7 +170,7 @@ export class GithubHttpClient {
     const deadline = req.timeoutMs && req.timeoutMs > 0 ? AbortSignal.timeout(req.timeoutMs) : undefined;
     const signal = deadline && req.signal ? AbortSignal.any([deadline, req.signal]) : (deadline ?? req.signal);
     const started = Date.now();
-    let token = await this.#getToken();
+    let token = await this.#awaitToken(signal);
     let refreshed = false;
     let url = req.path.startsWith("http://") || req.path.startsWith("https://") ? new URL(req.path) : new URL(req.path.replace(/^\/+/, ""), `${this.#base.origin}/`);
     let method = (req.method ?? "GET").toUpperCase();
@@ -160,7 +183,7 @@ export class GithubHttpClient {
         // Discard the cached token, fetch it once more, retry once.
         refreshed = true;
         this.#token = null;
-        token = await this.#getToken();
+        token = await this.#awaitToken(signal);
         continue;
       }
       const location = res.headers.get("location");
@@ -208,7 +231,7 @@ export class GithubHttpClient {
         const retriable = attempt < this.#connectRetries && (err instanceof NotSentError || idempotent);
         if (!retriable) {
           if (err instanceof GithubReadError) throw err;
-          throw new GithubReadError(`github transport error: ${method} ${url.pathname}: ${err instanceof Error ? err.message : String(err)}`, {
+          throw new GithubReadError(`github transport error: ${method} ${url.pathname}: ${errorText(err)}`, {
             timedOut: err instanceof NotSentError && err.timedOut,
           });
         }
@@ -235,7 +258,7 @@ export class GithubHttpClient {
       const req = mod.request(url, { method, headers, agent: this.#agent, ...(signal ? { signal } : {}) }, (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("error", (e) => reject(new GithubReadError(`github body read failed: ${e.message}`)));
+        res.on("error", (e) => reject(new GithubReadError(`github body read failed: ${errorText(e)}`)));
         res.on("end", () => {
           const h = res.headers;
           resolve({
@@ -302,4 +325,12 @@ export function sharedGithubHttpClient(): GithubHttpClient {
 export function setSharedGithubHttpClientForTests(client: GithubHttpClient | null): void {
   shared?.close();
   shared = client;
+}
+
+/** An error's message plus its node network `code` (e.g. `aborted (ECONNRESET)`), so a wrapped
+ *  transport failure stays classifiable as transient by `classifyGithubError`. */
+export function errorText(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = "code" in err && typeof err.code === "string" ? err.code : "";
+  return code && !err.message.includes(code) ? `${err.message} (${code})` : err.message;
 }
