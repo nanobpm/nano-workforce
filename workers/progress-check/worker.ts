@@ -18,6 +18,7 @@
 import type { AgentInstanceSummary, AppApi, AppJobHandler } from "@nanobpm/urban";
 import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { designRulingFile, designRulingKind } from "../../app/designRuling.ts";
 import {
   classifyPrLiveness,
   compareCommits,
@@ -290,6 +291,20 @@ export interface ChurnRound {
 export interface ChurnEscalation {
   readonly askedAt: string | null;
   readonly answeredAt: string | null;
+  /** The escalation question. Optional: used only to find earlier churn escalations' files (#1871). */
+  readonly question?: string | null;
+}
+
+/** The files earlier ANSWERED churn escalations on this PR named (issue #1871). A new churn on one of
+ * them is a repeat: the escalation then asks the changed question instead of offering a retry. Pure. */
+export function answeredChurnFiles(escalations: readonly ChurnEscalation[]): Set<string> {
+  const out = new Set<string>();
+  for (const e of escalations) {
+    if (!e.answeredAt || designRulingKind(e.question) !== "churn") continue;
+    const f = designRulingFile(e.question);
+    if (f !== undefined) out.add(f);
+  }
+  return out;
 }
 
 /** Reads a PR's escalations (any kind). Used to restart the churn window after a human answer. */
@@ -376,9 +391,12 @@ export function churnCutoffMs(
 
 function defaultReadEscalations(app: AppApi): EscalationsReader {
   return async (prKey) => {
-    const tbl = app.data.table<{ pr_key: string; asked_at?: string | null; answered_at?: string | null }>("escalations", "id");
+    const tbl = app.data.table<{ pr_key: string; asked_at?: string | null; answered_at?: string | null; question?: string | null }>(
+      "escalations",
+      "id",
+    );
     const rows = await tbl.find({ pr_key: prKey });
-    return rows.map((r) => ({ askedAt: r.asked_at ?? null, answeredAt: r.answered_at ?? null }));
+    return rows.map((r) => ({ askedAt: r.asked_at ?? null, answeredAt: r.answered_at ?? null, question: r.question ?? null }));
   };
 }
 
@@ -824,7 +842,7 @@ export function makeHandler(deps: {
         const resetAfterMs = rounds === null || escalations === null ? null : churnCutoffMs(rounds, watermark, escalations);
         const history =
           resetAfterMs === null ? null : await (deps.readFindings ?? defaultReadFindings)(ghRepo, ghNumber).catch(() => null);
-        const churn = detectChurn(history, CHURN_WINDOW, resetAfterMs ?? 0);
+        const churn = detectChurn(history, CHURN_WINDOW, resetAfterMs ?? 0, answeredChurnFiles(escalations ?? []));
         if (churn.churning && churn.question) {
           app.log.info("non-converging churn detected — escalating for a human scope decision (#870)", {
             prKey,
@@ -832,6 +850,7 @@ export function makeHandler(deps: {
             file: churn.file,
             heads: churn.heads,
             findings: churn.findings,
+            repeat: churn.repeat === true,
           });
           // Route to the SAME human escalation path the no-advance guard uses (gw-husk → default →
           // persist-escalation-noprogress, which renders `noProgressQuestion`): progressed:false with

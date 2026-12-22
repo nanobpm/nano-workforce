@@ -14,6 +14,9 @@ import {
   designRulingFile,
   designRulingHistory,
   designRulingKind,
+  CLASS_MODE_HEADING,
+  CLASS_MODE_SCOPE,
+  classModeBrief,
   designRulingsBrief,
   liveDesignRulings,
   recordDesignRuling,
@@ -239,4 +242,25 @@ test("a ruling-conflict answer WITHOUT a supersede directive is kept as a ruling
     const third = await escalate(q3, 6);
     assertEquals(await answer(data, third, q3, "eu"), false);
   });
+});
+
+// ── Class mode after churn (issue #1871) ─────────────────────────────────────
+
+test("a live churn ruling puts the brief in class mode; other rulings do not", () => {
+  const churn = { id: 4, kind: "churn", round: 5, file: "src/redact.ts", by: "o", at: null, answer: "(a)", question: "q", supersededBy: null };
+  const cap = { ...churn, id: 5, kind: "round-cap", file: null };
+  const brief = designRulingsBrief([churn]);
+  assert(brief.includes(CLASS_MODE_HEADING), "class-mode section present");
+  assert(brief.includes("`src/redact.ts`"), "names the churned file");
+  assert(brief.includes("Defect class:") && brief.includes("Choice:"), "asks the summary to record class and choice");
+  assert(brief.includes("nano-scope-limit:"), "tells the round how to answer an out-of-limit finding");
+  assert(brief.includes("## Accepted limits"), "tells the round to persist an accepted limit in the PR body");
+  // The same brief is the closer-look assessor's appendPrompt: the editing instructions must be scoped
+  // to review-round agents, and a read-only role told to skip them while the rulings stay binding.
+  const section = brief.slice(brief.indexOf(CLASS_MODE_HEADING));
+  assert(section.includes(CLASS_MODE_SCOPE), "class mode is scoped to review-round agents");
+  assert(section.indexOf(CLASS_MODE_SCOPE) < section.indexOf("gh pr edit"), "the scope precedes any editing instruction");
+  assert(!designRulingsBrief([cap]).includes(CLASS_MODE_HEADING), "a non-churn ruling is not class mode");
+  assertEquals(classModeBrief([{ ...churn, supersededBy: 9 }].filter((r) => r.supersededBy === null)), []);
+  assert(!designRulingsBrief([{ ...churn, supersededBy: 9 }, { ...cap, id: 9 }]).includes(CLASS_MODE_HEADING), "a replaced churn ruling ends class mode");
 });

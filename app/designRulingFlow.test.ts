@@ -13,7 +13,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import { designRulingHistory, designRulingsBrief, liveDesignRulings, recordDesignRuling, withDesignRulings } from "./designRuling.ts";
+import { CLASS_MODE_HEADING, designRulingHistory, designRulingsBrief, liveDesignRulings, recordDesignRuling, withDesignRulings } from "./designRuling.ts";
 import { churnQuestion } from "./roundChurn.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -144,7 +144,10 @@ test("a ruling binds every later round and is shown on the next escalation; a fo
     for (const [i, p] of later.entries()) {
       assert(p.includes("Binding operator design rulings") && p.includes(RULING), `round ${i + 2} must receive the ruling; got ${JSON.stringify(p)}`);
       assert(!p.includes("R99"), `round ${i + 2} must not see a forged ruling`);
+      // Issue #1871: the answered churn escalation runs every later round in CLASS mode.
+      assert(p.includes(CLASS_MODE_HEADING) && p.includes("Defect class:"), `round ${i + 2} must run in class mode`);
     }
+    assert(!prompts[0]?.includes(CLASS_MODE_HEADING), "the round before the churn answer is not in class mode");
     const windowTypes = new Set(windowSeen.map((w) => w.type));
     for (const t of ["pr.converge-gate", "senior:closer-look-assess", "pr.persist-escalation"]) {
       assert(windowTypes.has(t), `${t} ran between a forged completion and the next refresh; saw ${[...windowTypes].join(", ")}`);

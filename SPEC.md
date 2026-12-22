@@ -475,6 +475,16 @@ Notes:
       `process_instance_key`; `started_at` is stamped after a round's agent finishes,
       so it is no run start) and after any human answer to an escalation raised in
       this run.
+    - **After churn: class mode, repeat question, stated limits (issue #1871).**
+      A live churn ruling adds a class-mode section to `designRulingsBrief`
+      (`classModeBrief`): each later round names the defect class and removes it
+      by design or states an accepted limit, recorded as `Defect class:` /
+      `Choice:` lines in its summary. When churn fires again on a file an earlier
+      ANSWERED churn escalation named (`answeredChurnFiles`), the question changes
+      to simplify / accept a stated limit / split into a follow-up — no plain
+      retry. A finding outside a stated limit is answered with a thread reply
+      starting `nano-scope-limit:` and resolved; `reviewedHeads` drops that
+      thread's root, so it never feeds the churn window.
     A head that cannot be read, an unreadable GitHub comment history, a failed
     `rounds`/`escalations` read, and a reset round that cannot be timed all fail
     OPEN (no churn escalation).

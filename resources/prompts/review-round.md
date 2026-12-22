@@ -297,6 +297,27 @@ finding or CI can only be fixed by going against a ruling, do not choose another
 `status: "needs_input"` with a `question` that names the ruling (e.g. `R12`) and why it cannot be
 followed. Only the operator can replace a ruling; you cannot create, change, or clear one.
 
+## Class mode after a churn ruling (issue #1871)
+
+When your rulings section carries **"Class mode — address the class of defect, not single findings"**,
+a churn escalation on this PR was answered: patching each reported form one at a time is what made the
+loop churn. Before editing, name the **class** of defect behind the recent findings, then either
+**remove the class by design** (so no other form of it can exist) or **accept a stated limit** (threat
+model / scope boundary) and say why. Fixing only the reported form is not a valid result. Your `summary`
+must record both, each on a line of its own: `Defect class: <class>` and `Choice: removed — <how>` or
+`Choice: accepted limit — <limit and why>`. Your `summary` is not carried into later rounds, so also
+record an accepted limit in the PR body under a `## Accepted limits` section (`gh pr edit <n> --repo <repo> --body-file`),
+and read that section at the start of every later round: it is the stated limit later rounds respect.
+
+## Findings outside a stated threat model or scope limit (issue #1871)
+
+When the issue, the PR body, or a binding ruling states what is **out of scope** (a threat model, a
+scope boundary, an accepted limit), a finding that falls OUTSIDE it is not fixed. Reply on its thread
+with a line STARTING with `nano-scope-limit: <the limit, quoted or cited by where it is stated>`, then
+resolve the thread. Such a finding does not keep the loop going: it is not a reason to return
+`addressed`, and the churn detector does not count it. A finding INSIDE the limit is handled as usual.
+Never use the marker to dodge a finding the stated limit does not cover.
+
 ## "Needs a closer look" with no open thread
 
 A Copilot verdict of **"Needs a closer look"** with no open review thread and no
