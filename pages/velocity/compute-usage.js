@@ -54,6 +54,23 @@ export function computeUrls(base, sel) {
   return { summary: s.href, breakdown: b.href, tests: t.href };
 }
 
+/** The listComputeExecutions URL for a drilled breakdown row (issue #1560): the same range, the row's
+ *  dimension as a filter, most expensive first, optionally from a page cursor. */
+export function executionsUrl(base, sel, drill, cursor) {
+  const u = new URL(`${base.replace(/\/$/, "")}/executions`);
+  u.searchParams.set("since", sel.since ?? "24h");
+  u.searchParams.set(drill.by, drill.key);
+  u.searchParams.set("sort", drill.sort ?? "cpu");
+  if (cursor) u.searchParams.set("cursor", cursor);
+  return u.href;
+}
+
+/** The app root a row's app-relative `transcriptPath` resolves against (the compute API base minus
+ *  `/app/api/compute`), so the link survives a gateway path prefix. */
+export function appRootOf(base) {
+  return base.replace(/\/app\/api\/compute\/?$/, "");
+}
+
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
 function num(v, digits = 1) {
@@ -144,7 +161,7 @@ function breakdownTable(b, sort) {
   const rows = sortGroups(groups, sort.key, sort.dir)
     .map(
       (g) =>
-        `<tr><th scope="row">${esc(g.key)}</th><td>${esc(g.commands)}</td><td>${esc(pct(g.coverage))}</td><td>${esc(num(g.cpuSeconds))}</td><td>${esc(num(g.cpuSecondsPerCommand, 3))}</td><td>${esc(num(g.wallSeconds))}</td><td>${esc(bytes(g.p95RssBytes))}</td><td>${esc(bytes(g.maxRssBytes))}</td><td>${esc(gibS(g.gibSeconds, g.partialGibSeconds))}</td><td>${esc(pct(g.memoryCoverage))}</td></tr>`,
+        `<tr><th scope="row"><button type="button" data-drill="${esc(g.key)}" title="${esc(`Show the ${b.by}=${g.key} executions`)}">${esc(g.key)}</button></th><td>${esc(g.commands)}</td><td>${esc(pct(g.coverage))}</td><td>${esc(num(g.cpuSeconds))}</td><td>${esc(num(g.cpuSecondsPerCommand, 3))}</td><td>${esc(num(g.wallSeconds))}</td><td>${esc(bytes(g.p95RssBytes))}</td><td>${esc(bytes(g.maxRssBytes))}</td><td>${esc(gibS(g.gibSeconds, g.partialGibSeconds))}</td><td>${esc(pct(g.memoryCoverage))}</td></tr>`,
     )
     .join("");
   return `<section class="compute-breakdown quota-table"><table><caption>${esc(`Compute by ${b.by}`)}</caption><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></section>`;
@@ -221,7 +238,42 @@ export function renderComputeUsage(s, b, opts = {}) {
     )}${renderChartDisclosure(CHART_ID, CHART_TITLE, opts.tableOpen ? renderChartTable(CHART_TITLE, axis.times, [{ name: "CPU s", values }]) : "", Boolean(opts.tableOpen))}</section>`;
   }
   const testsHtml = opts.tests === undefined ? "" : renderTestEconomics(opts.tests, { since, repo: opts.repo ?? "", trendOpen: Boolean(opts.trendOpen) });
-  return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}${testsHtml}</div>`;
+  const execHtml = opts.drill ? renderExecutions(opts.executions, opts.drill, { since, appRoot: opts.appRoot ?? "" }) : "";
+  return `<div class="velocity capacity compute">${filters}${health}${tileHtml}${coverage}${chart}${breakdownTable(b, sort)}${execHtml}${testsHtml}</div>`;
+}
+
+const EXEC_SORTS = [
+  ["cpu", "CPU"],
+  ["wall", "wall time"],
+  ["rss", "max RSS"],
+];
+
+/**
+ * The executions behind one breakdown row (issue #1560) from the listComputeExecutions body. Pure.
+ * Identifiers, classification and counters only; the transcript is linked, never copied.
+ * @param {any} e the listComputeExecutions body, `{ error }`, or undefined while loading
+ * @param {{ by: string, key: string, sort?: string }} drill
+ * @param {{ since: string, appRoot?: string }} ctx
+ */
+export function renderExecutions(e, drill, ctx) {
+  const title = `Executions where ${drill.by} = ${drill.key}`;
+  const sorts = EXEC_SORTS.map(([k, h]) => `<button type="button" data-exec-sort="${esc(k)}" aria-pressed="${(drill.sort ?? "cpu") === k}">${esc(h)}</button>`).join("");
+  const head = `<h3>${esc(title)}</h3><div class="capacity-filters">most expensive by ${sorts} <button type="button" data-drill-close="1">close</button></div>`;
+  const wrap = (inner) => `<section class="compute-executions quota-table" data-part="executions">${head}${inner}</section>`;
+  if (e === undefined || (e && !e.error && (e.since !== ctx.since || e.filters?.[drill.by] !== drill.key || e.sort !== (drill.sort ?? "cpu")))) return wrap(`<p class="muted" data-state="loading">Loading executions…</p>`);
+  if (e?.error) return wrap(`<p class="err">${esc(`Could not load executions: ${e.error}`)}</p>`);
+  const items = e.items ?? [];
+  if (!items.length) return wrap(`<p class="muted">No executions in this range.</p>`);
+  const rows = items
+    .map((i) => {
+      const link = i.transcriptPath ? `<a href="${esc(`${ctx.appRoot ?? ""}${i.transcriptPath}`)}" target="_top">transcript</a>` : `<span class="muted">${esc(i.history === "expired" ? "history expired" : "unlinked")}</span>`;
+      return `<tr><td>${esc(i.producedAt)}</td><td>${esc(`${i.command} · ${i.kind} · ${i.scope}`)}</td><td>${esc(i.repo)}</td><td>${esc(i.agent)}</td><td>${esc(i.stage)}</td><td>${esc(i.status)}</td><td>${esc(sec(i.cpuSeconds))}</td><td>${esc(sec(i.wallSeconds))}</td><td>${esc(bytes(i.maxRssBytes))}</td><td><code>${esc(`${i.agentInstanceKey}/${i.historyItemKey}`)}</code></td><td>${link}</td></tr>`;
+    })
+    .join("");
+  const more = e.page?.nextCursor ? `<button type="button" data-exec-next="${esc(e.page.nextCursor)}">next ${esc(e.page.limit)}</button>` : "";
+  return wrap(
+    `<p class="muted">${esc(`${items.length} of ${e.page?.totalItems ?? items.length} execution(s); unmeasured figures are unknown (—), not zero.`)}</p><table><thead><tr><th scope="col">at</th><th scope="col">command</th><th scope="col">repo</th><th scope="col">agent</th><th scope="col">stage</th><th scope="col">status</th><th scope="col">CPU</th><th scope="col">wall</th><th scope="col">max RSS</th><th scope="col">history item</th><th scope="col">Agent History</th></tr></thead><tbody>${rows}</tbody></table>${more}`,
+  );
 }
 
 const SCOPES = ["workspace", "package", "targeted", "unknown"];
@@ -304,6 +356,10 @@ export function mountComputeUsage(host, opts = {}) {
   let lastBody = null;
   let tableOpen = false;
   let trendOpen = false;
+  /** The drilled breakdown row ({ by, key, sort }) and its executions page (issue #1560). */
+  let drill = null;
+  let executions;
+  let execSeq = 0;
   // The in-flight refresh's controller: a newer refresh (filter change / poll) or dispose aborts it,
   // so a superseded request never keeps running and never lands after teardown.
   let inflight = null;
@@ -334,7 +390,7 @@ export function mountComputeUsage(host, opts = {}) {
     if (trend) trendOpen = isOpen(trend);
     const stale = (lastBody.summary?.since && lastBody.summary.since !== sel.since) || (lastBody.breakdown?.by && lastBody.breakdown.by !== sel.by);
     announce(stale ? `Loading compute usage for ${sel.since}…` : freshness(lastBody.summary?.collection).text);
-    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen, trendOpen, tests: lastBody.tests, repo: sel.repo }));
+    render(renderComputeUsage(lastBody.summary, lastBody.breakdown, { width, since: sel.since, by: sel.by, sort, tableOpen, trendOpen, tests: lastBody.tests, repo: sel.repo, drill, executions, appRoot: appRootOf(base) }));
   };
   async function getJson(url, signal) {
     const res = await fetchFn(url, { ...init, signal });
@@ -376,6 +432,16 @@ export function mountComputeUsage(host, opts = {}) {
     // `inflight` stays set after usage lands: the economics read may still be pending, and the next
     // refresh or dispose must still be able to abort it (aborting a settled controller is a no-op).
   }
+  async function loadExecutions(cursor) {
+    if (disposed || !drill) return;
+    const mine = ++execSeq;
+    executions = undefined;
+    draw();
+    const body = await getJson(executionsUrl(base, sel, drill, cursor)).catch((e) => ({ error: String(e?.message ?? e) }));
+    if (disposed || mine !== execSeq) return;
+    executions = body;
+    draw();
+  }
   async function loop() {
     await refresh();
     if (!disposed) timer = setTimeout(loop, pollMs);
@@ -384,10 +450,33 @@ export function mountComputeUsage(host, opts = {}) {
     const key = ev?.target?.dataset?.filter;
     if (!key) return;
     sel[key === "range" ? "since" : key] = ev.target.value;
+    if (key !== "repo") drill = null;
     draw();
+    if (key === "range" && drill) loadExecutions();
     refresh();
   };
   const onClick = (ev) => {
+    const d = ev?.target?.closest?.("[data-drill],[data-drill-close],[data-exec-sort],[data-exec-next]")?.dataset ?? ev?.target?.dataset ?? {};
+    if (d.drill !== undefined) {
+      drill = { by: sel.by, key: d.drill, sort: "cpu" };
+      loadExecutions();
+      return;
+    }
+    if (d.drillClose !== undefined) {
+      drill = null;
+      execSeq++;
+      draw();
+      return;
+    }
+    if (d.execSort !== undefined && drill) {
+      drill = { ...drill, sort: d.execSort };
+      loadExecutions();
+      return;
+    }
+    if (d.execNext !== undefined && drill) {
+      loadExecutions(d.execNext);
+      return;
+    }
     const btn = ev?.target?.closest?.("[data-sort]") ?? ev?.target;
     const key = btn?.dataset?.sort;
     if (!key) return;
