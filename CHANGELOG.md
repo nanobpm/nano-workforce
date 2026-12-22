@@ -1,3 +1,9 @@
+## [0.333.4](https://github.com/nanobpm/nano-workforce/compare/v0.333.3...v0.333.4) (2026-12-22)
+
+### Bug Fixes
+
+* **convergence:** re-escalate an answered closer-look instead of parking the run taskless ([#1882](https://github.com/nanobpm/nano-workforce/issues/1882)) ([49b2a81](https://github.com/nanobpm/nano-workforce/commit/49b2a8129d87f3eba6d8c4f64e48aec419d1265b)), closes [#1881](https://github.com/nanobpm/nano-workforce/issues/1881)
+
 ## [0.333.3](https://github.com/nanobpm/nano-workforce/compare/v0.333.2...v0.333.3) (2026-12-22)
 
 ### Bug Fixes
