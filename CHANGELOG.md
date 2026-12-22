@@ -1,3 +1,9 @@
+## [0.334.3](https://github.com/nanobpm/nano-workforce/compare/v0.334.2...v0.334.3) (2026-12-22)
+
+### Bug Fixes
+
+* **issue-settle:** close the open findings deferred from PR 1527 ([#1898](https://github.com/nanobpm/nano-workforce/issues/1898)) ([374a0b5](https://github.com/nanobpm/nano-workforce/commit/374a0b515cd701068b2fed139f81031892b8bbf7)), closes [#1748](https://github.com/nanobpm/nano-workforce/issues/1748)
+
 ## [0.334.2](https://github.com/nanobpm/nano-workforce/compare/v0.334.1...v0.334.2) (2026-12-22)
 
 ### Bug Fixes
