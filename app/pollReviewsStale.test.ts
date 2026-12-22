@@ -62,6 +62,8 @@ function reviewFetch(opts: { reviewCommitId: string; branchHead: string; posts: 
       Promise.resolve(
         new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }),
       );
+    // Issue #1914: an empty (readable) timeline — no stuck Copilot request to recover.
+    if (u.includes(`/issues/${NUMBER}/timeline`)) return json([]);
     if (u.includes(`/pulls/${NUMBER}/requested_reviewers`)) {
       if (method !== "GET") {
         opts.posts.push(`${method} ${u}`);

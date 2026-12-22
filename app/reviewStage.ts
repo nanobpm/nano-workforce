@@ -10,7 +10,7 @@ import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, i
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
+import { type CopilotReviewState, classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, readCopilotReviewState, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -23,7 +23,7 @@ import { wakeOnMerge } from "./readinessWake.ts";
 import { recordRebaseDecision } from "./rebaseReviewCarry.ts";
 import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
 import { maybeStartRetro } from "./retro.ts";
-import { isReviewStale, isReviewWaitOpen, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "./reviewWait.ts";
+import { isReviewStale, isReviewWaitOpen, REVIEW_RECOVERED_OUTCOME, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "./reviewWait.ts";
 import { serialSection, serialTx } from "./serialTx.ts";
 import { now, REVIEW_NUDGE_MS } from "./serviceConfig.ts";
 
@@ -91,6 +91,8 @@ export interface ReviewTimeoutReads {
   /** Issue #1470: (re-)request the Copilot review. Called only when `reviewPending` is a definite
    * `false` — the loop is waiting on a review that was never (successfully) requested. */
   requestReview?(repo: string, number: number, timeoutMs: number): Promise<"requested" | "unavailable" | null>;
+  /** Issue #1914: the Copilot review lifecycle state, named in the escalation question. */
+  reviewState?(repo: string, number: number): Promise<CopilotReviewState | null>;
 }
 
 export interface ReviewTimeoutVerdict {
@@ -116,6 +118,7 @@ export function defaultReviewTimeoutReads(token: string): ReviewTimeoutReads {
     },
     // `timeoutMs` is the REMAINING shared reconcile budget (issue #1470 review), never a fresh one.
     requestReview: (repo, number, timeoutMs) => requestCopilotReview(repo, number, token, { timeoutMs }),
+    reviewState: (repo, number) => readCopilotReviewState(repo, number, token, Date.now(), { timeoutMs: REVIEW_TIMEOUT_RECONCILE_DEADLINE_MS }),
   };
 }
 
@@ -273,7 +276,14 @@ export async function reconcileReviewTimeout(
     const held = await recheck();
     if (held !== "held") return held;
     if (rerequested === "requested") return none("no review request on record — re-requested the Copilot review", true);
-    return none(pending === true ? "Copilot review in flight" : "no fresh review", pending === true);
+    // Issue #1914: name the Copilot review state in the escalation question (stuck pending vs died).
+    // Read BEFORE the final ownership recheck: no network await may follow it (a review consumed or a
+    // wait re-armed during this read must not yield a stale verdict).
+    const reviewState = reads.reviewState ? await bounded(reads.reviewState(repo, number)).catch(() => null) : undefined;
+    const finalHeld = await recheck();
+    if (finalHeld !== "held") return finalHeld;
+    const stateNote = reviewState === undefined ? "" : `; ${describeCopilotReviewState(reviewState)}`;
+    return none(`${pending === true ? "Copilot review in flight" : "no fresh review"}${stateNote}`, pending === true);
   } catch (err) {
     const held = await recheck().catch(() => "held" as const);
     if (held !== "held") return held;
@@ -706,6 +716,8 @@ export interface ReviewNudgeOps {
   hasPending(repo: string, number: number): Promise<boolean | null>;
   inFlight(repo: string, number: number): Promise<boolean | null>;
   request(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
+  /** Issue #1914: stuck-review recovery + conflict reads. Absent → the nudge skips both. */
+  stuck?: StuckReviewOps & { head(repo: string, number: number): Promise<string | null> };
 }
 
 /** Bound on each GitHub call of a review nudge (issue #1470): a hung request must not stall the poller. */
@@ -716,6 +728,7 @@ function defaultReviewNudgeOps(token: string): ReviewNudgeOps {
     hasPending: (repo, n) => hasPendingCopilotReviewer(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
     inFlight: (repo, n) => isCopilotReviewInFlight(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
     request: (repo, n) => requestCopilotReview(repo, n, token, { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS }),
+    stuck: { ...defaultStuckReviewOps(token), head: (repo, n) => readCurrentHead(repo, n, token) },
   };
 }
 
@@ -749,10 +762,46 @@ export async function maybeRerequestReview(
   token: string,
   ops: ReviewNudgeOps = defaultReviewNudgeOps(token),
   callTimeoutMs: number = REVIEW_NUDGE_CALL_TIMEOUT_MS,
+  nowMs: number = Date.now(),
 ): Promise<void> {
   const since = pr.last_nudge_at ? Date.parse(pr.last_nudge_at) : 0;
-  if (Number.isFinite(since) && Date.now() - since < REVIEW_NUDGE_MS) return; // within cooldown
+  if (Number.isFinite(since) && nowMs - since < REVIEW_NUDGE_MS) return; // within cooldown
   try {
+    if (ops.stuck) {
+      // Issue #1914: a request that never started (e.g. asked while the PR had conflicts) or a review
+      // that started and died is withdrawn and asked again; a second plain POST is a no-op on GitHub.
+      const stuck = ops.stuck;
+      const head = await withTimeout(stuck.head(pr.repo, pr.number), callTimeoutMs, "head read").catch(() => null);
+      const r = await recoverStuckCopilotReview(data, pr.pr_key, pr.repo, pr.number, head, stuck, nowMs);
+      const what = describeCopilotReviewState(r.state);
+      if (r.action === "retried" || r.action === "unavailable") {
+        await prs(data).update(pr.pr_key, { last_nudge_at: now() });
+        console.log(`[poller] ${what} -> withdrew and re-requested Copilot review (${r.action}) on ${pr.pr_key}`);
+        return;
+      }
+      if (r.action === "failed" || r.action === "unknown" || r.action === "unregistered") {
+        // A failed withdrawal, an unreadable timeline/conflict check, or a replacement request that did
+        // not register: never fall through to a plain POST (it would bypass the recovery safeguards), and
+        // leave the cooldown unspent so the next pass re-checks.
+        console.warn(`[poller] ${what} on ${pr.pr_key}; stuck-review recovery ${r.action} — retrying next pass`);
+        return;
+      }
+      if (r.action === "capped") {
+        await prs(data).update(pr.pr_key, { last_nudge_at: now() });
+        console.warn(`[poller] ${what} on ${pr.pr_key}; recovery cap reached for this head — leaving it to the review-wait escalation`);
+        return;
+      }
+      if (r.state?.kind === "running") {
+        // GitHub empties `requested_reviewers` once Copilot starts: a fresh ask would duplicate it.
+        await prs(data).update(pr.pr_key, { last_nudge_at: now() });
+        return;
+      }
+      if (r.action === "conflicted" || (await stuck.conflicted(pr.repo, pr.number).catch(() => null)) === true) {
+        // Copilot does not review a conflicted PR: asking now would not count. Resolve the conflict first.
+        console.warn(`[poller] ${pr.pr_key} has merge conflicts — not requesting a Copilot review until they are resolved`);
+        return;
+      }
+    }
     const pending = await withTimeout(ops.hasPending(pr.repo, pr.number), callTimeoutMs, "pending-reviewer read");
     if (pending === null) return; // no usable transport → don't spend the cooldown
     if (pending) {
@@ -782,6 +831,123 @@ export async function maybeRerequestReview(
   } catch (err) {
     console.error(`[poller] ${pr.pr_key} re-request: ${err}`);
   }
+}
+
+/** Issue #1914: at most this many withdraw-and-re-request recoveries per head; past it the stage
+ *  escalates as before (the review-wait timeout / merge-stage escalation). */
+export const COPILOT_REVIEW_RECOVERIES_PER_HEAD = 2;
+
+/** GitHub operations {@link recoverStuckCopilotReview} needs — injectable so tests never touch the network. */
+export interface StuckReviewOps {
+  readState(repo: string, number: number, nowMs: number): Promise<CopilotReviewState | null>;
+  /** Does the PR currently have merge conflicts? Copilot does not review a conflicted PR. */
+  conflicted(repo: string, number: number): Promise<boolean | null>;
+  /** `"removed"` on success; `null`/throw = the withdrawal failed and recovery must stop. */
+  withdraw(repo: string, number: number): Promise<"removed" | null>;
+  request(repo: string, number: number): Promise<"requested" | "unavailable" | null>;
+  /** Did the replacement request REGISTER (pending reviewer or running review)? Unreadable = false. */
+  registered(repo: string, number: number): Promise<boolean>;
+}
+
+export function defaultStuckReviewOps(token: string): StuckReviewOps {
+  const opts = { timeoutMs: REVIEW_NUDGE_CALL_TIMEOUT_MS };
+  return {
+    readState: (repo, n, nowMs) => readCopilotReviewState(repo, n, token, nowMs, opts),
+    conflicted: async (repo, n) => {
+      const st = await fetchPrState(repo, n, token, { fresh: true });
+      return st === null ? null : /^dirty$/i.test(st.mergeStateStatus);
+    },
+    withdraw: (repo, n) => removeCopilotReviewer(repo, n, token),
+    request: (repo, n) => requestCopilotReview(repo, n, token, opts),
+    registered: (repo, n) =>
+      reviewRequestRegistered(
+        {
+          hasPending: (r, num) => hasPendingCopilotReviewer(r, num, token, opts),
+          inFlight: (r, num) => isCopilotReviewInFlight(r, num, token, opts),
+        },
+        repo,
+        n,
+      ),
+  };
+}
+
+export { REVIEW_RECOVERED_OUTCOME, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME };
+
+export type StuckReviewAction = "none" | "unknown" | "conflicted" | "capped" | "retried" | "unavailable" | "failed" | "unregistered";
+
+/** Human-readable name of a stuck state, for logs, audit rows and escalation questions. */
+export function describeCopilotReviewState(state: CopilotReviewState | null): string {
+  if (state === null) return "unknown (timeline unreadable)";
+  switch (state.kind) {
+    case "idle":
+      return "no Copilot review requested or running";
+    case "pending":
+      return "Copilot review requested, not started yet";
+    case "stuck-pending":
+      return `Copilot review requested at ${new Date(state.sinceMs).toISOString()} but never started`;
+    case "running":
+      return `Copilot review running since ${new Date(state.sinceMs).toISOString()}`;
+    case "dead":
+      return `Copilot review started at ${new Date(state.sinceMs).toISOString()} and never posted a review`;
+  }
+}
+
+/** Issue #1914: the ONE stuck-review recovery shared by the convergence stage
+ * ({@link maybeRerequestReview}) and the merge stage ({@link ensureHeadReviewRequested}).
+ *
+ * Reads the timeline ({@link classifyCopilotReview}); when the request is `stuck-pending` (asked, never
+ * started past the start window — whoever asked, for whatever head, even while the PR was conflicted) or
+ * `dead` (started past the dead-after limit, never reviewed), it withdraws Copilot and requests again.
+ * A conflicted PR is never asked (Copilot does not review it, so the ask would not count): the conflict
+ * must be resolved first. Recoveries are capped per head via {@link REVIEW_RECOVERED_OUTCOME} audit rows;
+ * past the cap it reports `capped` and leaves escalation to the stage. */
+export async function recoverStuckCopilotReview(
+  data: DataLayer,
+  prKey: string,
+  repo: string,
+  number: number,
+  head: string | null,
+  ops: StuckReviewOps,
+  nowMs: number,
+): Promise<{ action: StuckReviewAction; state: CopilotReviewState | null }> {
+  const state = await ops.readState(repo, number, nowMs).catch(() => null);
+  if (state === null) return { action: "unknown", state };
+  if (state.kind !== "stuck-pending" && state.kind !== "dead") return { action: "none", state };
+  const conflicted = await ops.conflicted(repo, number).catch(() => null);
+  if (conflicted === null) return { action: "unknown", state };
+  if (conflicted) return { action: "conflicted", state };
+  const audit = data.table("merges", "id");
+  const marker = head ? reviewHeadToken(head) : null;
+  const prior = [
+    ...(await audit.find({ pr_key: prKey, outcome: REVIEW_RECOVERED_OUTCOME })),
+    ...(await audit.find({ pr_key: prKey, outcome: REVIEW_RECOVERY_UNAVAILABLE_OUTCOME })),
+  ].filter(
+    (r) => marker === null || (typeof r.detail === "string" && r.detail.includes(marker)),
+  );
+  if (prior.length >= COPILOT_REVIEW_RECOVERIES_PER_HEAD) return { action: "capped", state };
+  // A failed withdrawal leaves the stuck request in place: a POST would be a no-op on GitHub, so stop
+  // before asking again or spending the recovery budget.
+  const withdrawn = await ops.withdraw(repo, number).catch(() => null);
+  if (withdrawn !== "removed") return { action: "failed", state };
+  const res = await ops.request(repo, number).catch(() => null);
+  if (res === null) return { action: "failed", state };
+  // Verify the replacement registered (issue #1470's check) before counting it as a recovery: an
+  // unregistered ask is still recorded (so the per-head cap bounds repeats) but under the NON-wait
+  // outcome, and reported as `unregistered` so callers never spend the cooldown on it.
+  const registered = res === "requested" ? await ops.registered(repo, number).catch(() => false) : false;
+  const action: StuckReviewAction = res === "unavailable" ? "unavailable" : registered ? "retried" : "unregistered";
+  // Serialised through the process-wide queue: an autocommitted insert must never join (and be rolled
+  // back with) another handler's suspended transaction — the GitHub I/O above stays outside it.
+  await serialSection(() =>
+    audit.insert({
+      pr_key: prKey,
+      outcome: action === "retried" ? REVIEW_RECOVERED_OUTCOME : REVIEW_RECOVERY_UNAVAILABLE_OUTCOME,
+      method: "review-request",
+      detail: `poller withdrew and re-requested a ${state.kind} Copilot review (${describeCopilotReviewState(state)}) -> ${res}${action === "unregistered" ? " (unregistered)" : ""}${marker ? ` ${marker}` : ""}`,
+      at: new Date(nowMs).toISOString(),
+    }),
+  );
+  return { action, state };
 }
 
 /** Is a dependency PR merged? Prefer our own tracked row (cheap, authoritative once we've
@@ -844,6 +1010,7 @@ export async function ensureHeadReviewRequested(
   number: number,
   token: string,
   nowMs: number = Date.now(),
+  stuckOps?: StuckReviewOps,
 ): Promise<"none" | "adopted" | "requested" | "retried" | "unavailable" | "skipped" | "ended"> {
   const audit = data.table("merges", "id");
   const state = await headReviewState(repo, number, token);
@@ -878,6 +1045,24 @@ export async function ensureHeadReviewRequested(
     });
     if (!recorded) return "skipped";
   }
+  // Issue #1914: the shared stuck-review recovery — a request (ours, adopted, or made for an older head
+  // or while the PR was conflicted) that the timeline proves never started, or a review that started
+  // and died, is withdrawn and re-requested, capped per head.
+  const recovery = await recoverStuckCopilotReview(data, prKey, repo, number, head, stuckOps ?? defaultStuckReviewOps(token), nowMs);
+  if (recovery.action === "retried" || recovery.action === "unavailable") {
+    console.log(`[poll] ${describeCopilotReviewState(recovery.state)} -> withdrew and re-requested Copilot review on ${prKey}`);
+    return recovery.action;
+  }
+  if (
+    recovery.action === "conflicted" ||
+    recovery.action === "capped" ||
+    recovery.action === "failed" ||
+    recovery.action === "unknown" ||
+    recovery.action === "unregistered"
+  ) {
+    console.warn(`[poll] ${describeCopilotReviewState(recovery.state)} on ${prKey} (${recovery.action}) — not re-requesting`);
+    return "skipped";
+  }
   const marker = reviewHeadToken(head);
   // An `unavailable` ask (Copilot not assignable) is recorded under a NON-wait outcome: no review
   // was requested and none can arrive, so it must not open a /status `waiting_review` wait.
@@ -899,6 +1084,9 @@ export async function ensureHeadReviewRequested(
   if (prior.length > 0) {
     // Verify the last ask actually STARTED; retry once if it was silently ignored.
     if (prior.length >= POLLER_REVIEW_ASKS_PER_HEAD) return "skipped";
+    // Issue #1914: the shared classifier is authoritative — a request still inside its start window
+    // (e.g. a replacement the recovery just issued) or a running review is never withdrawn here.
+    if (recovery.state === null || recovery.state.kind === "pending" || recovery.state.kind === "running") return "skipped";
     const last = prior[prior.length - 1];
     if (typeof last.detail === "string" && last.detail.includes(" unavailable ")) return "skipped";
     // An ADOPTED request was issued by someone else at an unknown time: its `copilot_work_started` may
@@ -919,10 +1107,9 @@ export async function ensureHeadReviewRequested(
   // by the convergence stage just before CI went green) reads as "not pending". Check the timeline
   // too and ADOPT a running review: a fresh ask would duplicate it, and the retry path would later
   // withdraw it as "never started since our ask" (#1043 review).
-  const [pending, inFlight] = await Promise.all([
-    hasPendingCopilotReviewer(repo, number, token).catch(() => null),
-    isCopilotReviewInFlight(repo, number, token).catch(() => null),
-  ]);
+  // The in-flight reading is the recovery's own timeline classification (issue #1914), on the caller's clock.
+  const pending = await hasPendingCopilotReviewer(repo, number, token).catch(() => null);
+  const inFlight = recovery.state === null ? null : recovery.state.kind === "running";
   if (pending === null || inFlight === null) return "skipped";
   let result: "adopted" | "requested" | "unavailable";
   if (pending || inFlight) result = "adopted";
