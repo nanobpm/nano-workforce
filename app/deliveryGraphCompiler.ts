@@ -40,6 +40,7 @@ import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
   AGENT_RESULT_LOCAL_VARS,
   analyzeExclusiveTopology,
+  CONNECTOR_CELL_INPUT_VARS,
   CONNECTOR_RESULT_LOCAL_VARS,
   canonicalJson,
   type DeliveryGraphError,
@@ -3227,10 +3228,11 @@ function connectorHandoffReleaseLines(el: string, incoming: readonly string[], s
  * node in graph progress. */
 function connectorCellInputLines(el: string, mode: "dispatch" | "handoff", indent: string): string[] {
   const guardedVar = (v: string) => `=if (is defined(${v})) then ${v} else null`;
+  const [modeVar, callerVar, nodeVar] = CONNECTOR_CELL_INPUT_VARS;
   return [
-    `${indent}<zeebe:input ${attr("source", `=${feelStr(mode)}`)} target="connectorMode" />`,
-    `${indent}<zeebe:input ${attr("source", `=${feelStr(`${el}_task`)}`)} target="callerElement" />`,
-    `${indent}<zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(mode)}`)} target="${modeVar}" />`,
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(`${el}_task`)}`)} target="${callerVar}" />`,
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(el)}`)} target="${nodeVar}" />`,
     ...["target", "dedupeKey", "payload", "boundFacts", "handoffLocks", "deliveryRunKey"].map(
       (v) => `${indent}<zeebe:input ${attr("source", guardedVar(v))} target="${v}" />`,
     ),

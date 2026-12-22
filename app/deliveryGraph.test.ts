@@ -618,6 +618,14 @@ test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config
     nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "handoffLocks", type: "string" }] }],
   });
   assertEquals(hasCode(connectorHandoff, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting 'handoffLocks' is rejected");
+  // Issue #1815 review: the shared delivery-connector cell call seeds compiler-generated inputs; an emit of
+  // one would publish the compiler's value as the worker's fact.
+  for (const name of ["connectorMode", "callerElement", "nodeElement"]) {
+    const errs = validateDeliveryGraph({
+      nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name, type: "string" }] }],
+    });
+    assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", `a connector emitting '${name}' is rejected`);
+  }
 });
 
 test("invalid-fact-name does NOT apply a config restriction to wait/human emits, whose source is a fixed intermediate (r4181322008)", () => {
