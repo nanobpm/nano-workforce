@@ -1901,7 +1901,7 @@ components:
         jobKey: { type: string, nullable: true }
         elementInstanceKey: { type: string, nullable: true }
         history: { type: string, enum: [available, expired] }
-        transcriptPath: { type: string, nullable: true, description: "App-relative Cockpit route focused on the owning process; null once the history expired or the row is unlinked." }
+        transcriptPath: { type: string, nullable: true, description: "App-relative Cockpit route focused on the owning process and this row's agent run; null once the history expired or the row is unlinked." }
     ComputeExecutionsPage:
       type: object
       required: [since, from, to, filters, sort, items, page, collection]
@@ -8252,13 +8252,13 @@ paths:
           required: false
           schema: { type: string }
           example: "50"
-          description: "Page size, 1-200 (default 50)."
+          description: "Page size, 1-200 (default 50). A blank value is rejected (400)."
         - name: cursor
           in: query
           required: false
           schema: { type: string }
           example: "WzEwMDAsIkEiLCJoIl0"
-          description: "The `page.nextCursor` of the previous page."
+          description: "The `page.nextCursor` of the previous page; it carries page 1's time window, so later pages read the same window. A blank or foreign-range cursor is rejected (400)."
         - name: command
           in: query
           required: false

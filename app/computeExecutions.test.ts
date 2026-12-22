@@ -67,11 +67,16 @@ test("parsers validate sort, limit, cursor and closed-domain filters", () => {
   assertEquals(parseExecutionSort("memory"), null);
   assertEquals(parseExecutionsLimit(undefined), 50);
   assertEquals(parseExecutionsLimit("200"), 200);
-  for (const bad of ["0", "201", "-1", "1.5", "x"]) assertEquals(parseExecutionsLimit(bad), null);
+  for (const bad of ["0", "201", "-1", "1.5", "x", "", "  "]) assertEquals(parseExecutionsLimit(bad), null);
   assertEquals(decodeCursor(undefined), { ok: true, value: null });
   assertEquals(decodeCursor("not-a-cursor").ok, false);
   assertEquals(decodeCursor(Buffer.from('["x","a","h"]').toString("base64url")).ok, false);
-  const k = { v: 5, a: "A", h: "h" };
+  // A blank cursor is not "no cursor": it must not silently restart at page 1.
+  for (const blank of ["", "  "]) assertEquals(decodeCursor(blank).ok, false);
+  // A cursor without its window bounds (or with an inverted window) is rejected.
+  assertEquals(decodeCursor(Buffer.from('[5,"A","h"]').toString("base64url")).ok, false);
+  assertEquals(decodeCursor(Buffer.from('[5,"A","h",10,5]').toString("base64url")).ok, false);
+  const k = { v: 5, a: "A", h: "h", fromMs: 1, toMs: 2 };
   assertEquals(decodeCursor(encodeCursor(k)), { ok: true, value: k });
   assertEquals(parseExecutionFilters({ status: "COMMITTED", repo: "o/r", since: "7d" }), { ok: true, value: { status: "COMMITTED", repo: "o/r" } });
   assertEquals(parseExecutionFilters({ status: "unknown" }).ok, true);
@@ -135,7 +140,7 @@ test("carries identifiers and a transcript link, never command text; expired or 
   const p = listComputeExecutions(db, { since: "7d", nowMs: NOW });
   const by = new Map(p.items.map((i) => [i.historyItemKey, i]));
   const fresh = by.get("fresh");
-  assertEquals([fresh?.history, fresh?.transcriptPath, fresh?.agentInstanceKey, fresh?.jobKey, fresh?.rootProcessInstanceKey, fresh?.stage], ["available", "/app/pages/cockpit#/cockpit/P1", "A", "J1", "P1", "implement"]);
+  assertEquals([fresh?.history, fresh?.transcriptPath, fresh?.agentInstanceKey, fresh?.jobKey, fresh?.rootProcessInstanceKey, fresh?.stage], ["available", "/app/pages/cockpit#/cockpit/P1/agent/A", "A", "J1", "P1", "implement"]);
   assertEquals([by.get("old")?.history, by.get("old")?.transcriptPath], ["expired", null]);
   assertEquals([by.get("orphan")?.history, by.get("orphan")?.transcriptPath], ["available", null]);
   for (const i of p.items) for (const k of Object.keys(i)) assert(!/output|argv|stdout|stderr|env|commandLine/i.test(k), `unexpected field ${k}`);
@@ -144,4 +149,19 @@ test("carries identifiers and a transcript link, never command text; expired or 
 test("an empty window returns an empty last page", () => {
   const p = listComputeExecutions(freshDb(), { since: "24h", nowMs: NOW });
   assertEquals([p.page.totalItems, p.items, p.page.nextCursor], [0, [], null]);
+});
+
+test("later pages keep page 1's time window even as the clock advances", () => {
+  const db = freshDb();
+  const DAY = 24 * 3600_000;
+  // h-old sits just inside the 24h window at page 1 and would age out by page 2 on a clock-relative window.
+  insert(db, { key: "h-new", cpuUs: 9_000_000, at: iso(60_000) });
+  insert(db, { key: "h-old", cpuUs: 1_000_000, at: iso(DAY - 1000) });
+  const p1 = listComputeExecutions(db, { since: "24h", nowMs: NOW, limit: 1 });
+  assertEquals(p1.items.map((i) => i.historyItemKey), ["h-new"]);
+  const d = decodeCursor(p1.page.nextCursor);
+  assert(d.ok);
+  const p2 = listComputeExecutions(db, { since: "24h", nowMs: NOW + 3600_000, limit: 1, cursor: d.value });
+  assertEquals(p2.items.map((i) => i.historyItemKey), ["h-old"]);
+  assertEquals([p2.from, p2.to], [p1.from, p1.to]);
 });

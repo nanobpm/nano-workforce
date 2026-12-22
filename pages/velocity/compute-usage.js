@@ -259,7 +259,7 @@ export function renderExecutions(e, drill, ctx) {
   const title = `Executions where ${drill.by} = ${drill.key}`;
   const sorts = EXEC_SORTS.map(([k, h]) => `<button type="button" data-exec-sort="${esc(k)}" aria-pressed="${(drill.sort ?? "cpu") === k}">${esc(h)}</button>`).join("");
   const head = `<h3>${esc(title)}</h3><div class="capacity-filters">most expensive by ${sorts} <button type="button" data-drill-close="1">close</button></div>`;
-  const wrap = (inner) => `<section class="compute-executions quota-table" data-part="executions">${head}${inner}</section>`;
+  const wrap = (inner) => `<section class="compute-executions quota-table" data-part="executions" tabindex="-1">${head}${inner}</section>`;
   if (e === undefined || (e && !e.error && (e.since !== ctx.since || e.filters?.[drill.by] !== drill.key || e.sort !== (drill.sort ?? "cpu")))) return wrap(`<p class="muted" data-state="loading">Loading executions…</p>`);
   if (e?.error) return wrap(`<p class="err">${esc(`Could not load executions: ${e.error}`)}</p>`);
   const items = e.items ?? [];
@@ -274,6 +274,30 @@ export function renderExecutions(e, drill, ctx) {
   return wrap(
     `<p class="muted">${esc(`${items.length} of ${e.page?.totalItems ?? items.length} execution(s); unmeasured figures are unknown (—), not zero.`)}</p><table><thead><tr><th scope="col">at</th><th scope="col">command</th><th scope="col">repo</th><th scope="col">agent</th><th scope="col">stage</th><th scope="col">status</th><th scope="col">CPU</th><th scope="col">wall</th><th scope="col">max RSS</th><th scope="col">history item</th><th scope="col">Agent History</th></tr></thead><tbody>${rows}</tbody></table>${more}`,
   );
+}
+
+/** A CSS attribute-selector value literal (quotes and backslashes escaped). */
+const attr = (v) => `"${String(v).replace(/["\\]/g, "\\$&")}"`;
+
+/**
+ * Where keyboard focus goes after a redraw replaces `active` (issue #1560): its re-rendered twin first,
+ * then a stable fallback — the executions region for an executions control that disappeared (a
+ * consumed `next` cursor, a sort while loading), the breakdown row for a closed drill. Pure.
+ * @param {any} active the focused element before the redraw
+ * @returns {string[] | undefined} selectors in preference order
+ */
+export function focusSelectorFor(active) {
+  const d = active?.dataset ?? {};
+  const region = `[data-part="executions"]`;
+  if (d.filter) return [`[data-filter=${attr(d.filter)}]`];
+  if (d.sort) return [`[data-sort=${attr(d.sort)}]`];
+  if (d.drill !== undefined) return [`[data-drill=${attr(d.drill)}]`, region];
+  if (d.execSort !== undefined) return [`[data-exec-sort=${attr(d.execSort)}]`, region];
+  if (d.execNext !== undefined) return [`[data-exec-next]`, region];
+  if (d.drillClose !== undefined) return [`[data-drill-close]`, `[data-drill]`];
+  if (d.part === "executions") return [region];
+  if (active?.tagName === "SUMMARY") return [active.parentElement?.dataset?.part === "test-trend" ? `details[data-part="test-trend"] > summary` : `details[data-chart="${CHART_ID}"] > summary`];
+  return undefined;
 }
 
 const SCOPES = ["workspace", "package", "targeted", "unknown"];
@@ -376,9 +400,9 @@ export function mountComputeUsage(host, opts = {}) {
     if (disposed || html === last) return;
     last = html;
     const active = host.ownerDocument?.activeElement;
-    const focused = active && host.contains?.(active) ? (active.dataset?.filter ? `[data-filter="${active.dataset.filter}"]` : active.dataset?.sort ? `[data-sort="${active.dataset.sort}"]` : active.tagName === "SUMMARY" ? (active.parentElement?.dataset?.part === "test-trend" ? `details[data-part="test-trend"] > summary` : `details[data-chart="${CHART_ID}"] > summary`) : undefined) : undefined;
+    const focused = active && host.contains?.(active) ? focusSelectorFor(active) : undefined;
     body.innerHTML = html;
-    if (focused) (host.querySelector?.(focused) ?? body).focus?.();
+    if (focused) (focused.map((q) => host.querySelector?.(q)).find(Boolean) ?? body).focus?.();
   }
   const draw = (width = chartWidthFor(host)) => {
     if (disposed || !lastBody) return;

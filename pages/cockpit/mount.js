@@ -84,22 +84,32 @@ function parseCockpitRoute(hash) {
 // Mirrors app/agentic/cockpit/cockpit-route.ts `parseHostCockpitParam` (#833): the process key an
 // "Agent" grid link put on the HOST page's `#/cockpit/<param>` route.
 function parseHostCockpitParam(hash) {
+  return parseHostCockpitTarget(hash)?.processInstanceKey;
+}
+
+// Mirrors app/agentic/cockpit/cockpit-route.ts `parseHostCockpitTarget` (#1560): `<process>` or
+// `<process>/agent/<agentInstanceKey>`, so a compute execution's link opens that exact agent run.
+function parseHostCockpitTarget(hash) {
   const route = hash.startsWith("#") ? hash.slice(1) : hash;
   const prefix = "/cockpit/";
   if (!route.startsWith(prefix)) return undefined;
-  const raw = route.slice(prefix.length);
-  if (raw.includes("/")) return undefined;
-  return decodeSegment(raw);
+  const parts = route.slice(prefix.length).split("/");
+  if (parts.length !== 1 && !(parts.length === 3 && parts[1] === "agent")) return undefined;
+  const processInstanceKey = decodeSegment(parts[0] ?? "");
+  if (processInstanceKey === undefined) return undefined;
+  if (parts.length === 1) return { processInstanceKey };
+  const agentInstanceKey = decodeSegment(parts[2] ?? "");
+  return agentInstanceKey === undefined ? undefined : { processInstanceKey, agentInstanceKey };
 }
 
-// The host page's cockpit param, when this module runs in a same-origin App-View iframe. A
+// The host page's cockpit target, when this module runs in a same-origin App-View iframe. A
 // cross-origin parent throws on `location` access — no focus then.
-function hostCockpitParam() {
+function hostCockpitTarget() {
   try {
     const parent = window.parent;
     if (parent == null || parent === window) return undefined;
     const hash = parent.location?.hash;
-    return typeof hash === "string" ? parseHostCockpitParam(hash) : undefined;
+    return typeof hash === "string" ? parseHostCockpitTarget(hash) : undefined;
   } catch {
     return undefined;
   }
@@ -744,6 +754,8 @@ export function mountCockpit(host, opts = {}) {
   // (in viewAgentHistory) means a failed/timed-out read leaves `shown` unset so a later poll retries —
   // while this in-flight key still prevents a duplicate request stacking on the one outstanding (#834).
   let autoHistoryKey;
+  // The agent run a host link asked for (#1560); dropped on any focus change.
+  let preferredAgentInstanceKey;
   // Process focus (#833). `focusKey` is the linked process instance; `focusKeys` grows to every
   // process instance in its tree that hosts one of its agents (a call-activity CHILD runs the agent
   // job, so its correlation carries the child key). While `focusAuto` holds, the terminal follows the
@@ -917,6 +929,7 @@ export function mountCockpit(host, opts = {}) {
     focusScanAt = 0;
     shownAgentInstanceKey = undefined;
     autoHistoryKey = undefined;
+    preferredAgentInstanceKey = undefined;
     // Clear the agent-history LIST alongside the detail: leaving the old focus's list up until the new
     // focus's reads land would let a click on a stale row start a detail read under the new focus's
     // generation, surfacing A's history beneath B's banner (review #834).
@@ -1314,7 +1327,8 @@ export function mountCockpit(host, opts = {}) {
       // only after its detail actually renders (viewAgentHistory), so a read that failed or timed out
       // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
       // request stacking on the one already outstanding (#834).
-      const newest = sessions.sessions[0];
+      const preferred = preferredAgentInstanceKey == null ? undefined : sessions.sessions.find((x) => x.agentInstanceKey === preferredAgentInstanceKey);
+      const newest = preferred ?? sessions.sessions[0];
       if (!isHidden() && key != null && shownAgentInstanceKey == null && newest != null && autoHistoryKey !== newest.agentInstanceKey) {
         autoHistoryKey = newest.agentInstanceKey;
         void viewAgentHistory(newest.agentInstanceKey);
@@ -1428,7 +1442,10 @@ export function mountCockpit(host, opts = {}) {
   }
   doc.addEventListener("visibilitychange", onVisibilityChange);
 
-  const initialFocus = route.kind === "process" ? route.processInstanceKey : hostCockpitParam();
+  const hostTarget = route.kind === "process" ? undefined : hostCockpitTarget();
+  const initialFocus = route.kind === "process" ? route.processInstanceKey : hostTarget?.processInstanceKey;
+  // A link naming one agent run (#1560) opens that run once, instead of the newest under the focus.
+  preferredAgentInstanceKey = hostTarget?.agentInstanceKey;
   if (initialFocus != null) {
     focusKey = initialFocus;
     focusKeys = new Set([initialFocus]);

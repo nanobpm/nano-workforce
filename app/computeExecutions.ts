@@ -40,7 +40,7 @@ export function parseExecutionSort(raw: string | null | undefined): ExecutionSor
 }
 
 export function parseExecutionsLimit(raw: string | null | undefined): number | null {
-  if (raw === null || raw === undefined || raw.trim() === "") return DEFAULT_EXECUTIONS_LIMIT;
+  if (raw === null || raw === undefined) return DEFAULT_EXECUTIONS_LIMIT;
   if (!/^\d+$/.test(raw.trim())) return null;
   const n = Number(raw.trim());
   return n >= 1 && n <= MAX_EXECUTIONS_LIMIT ? n : null;
@@ -76,6 +76,13 @@ interface CursorKey {
   h: string;
 }
 
+/** A page cursor: the last row's sort key plus the time window page 1 was read over, so every later
+ *  page reads the SAME window (a clock-relative window would drop rows aging out between pages). */
+export interface ExecutionsCursor extends CursorKey {
+  fromMs: number;
+  toMs: number;
+}
+
 /** Total order: value desc with nulls last, then (agentInstanceKey, historyItemKey) asc. */
 function compareKeys(x: CursorKey, y: CursorKey): number {
   if (x.v !== y.v) {
@@ -86,17 +93,20 @@ function compareKeys(x: CursorKey, y: CursorKey): number {
   return x.a < y.a ? -1 : x.a > y.a ? 1 : x.h < y.h ? -1 : x.h > y.h ? 1 : 0;
 }
 
-export function encodeCursor(k: CursorKey): string {
-  return Buffer.from(JSON.stringify([k.v, k.a, k.h]), "utf8").toString("base64url");
+export function encodeCursor(k: ExecutionsCursor): string {
+  return Buffer.from(JSON.stringify([k.v, k.a, k.h, k.fromMs, k.toMs]), "utf8").toString("base64url");
 }
 
-export function decodeCursor(raw: string | null | undefined): ParseResult<CursorKey | null> {
-  if (raw === null || raw === undefined || raw.trim() === "") return { ok: true, value: null };
+const isInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n);
+
+/** Absent (null/undefined) is page 1; anything else — including a blank string — must decode. */
+export function decodeCursor(raw: string | null | undefined): ParseResult<ExecutionsCursor | null> {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
   try {
     const parsed: unknown = JSON.parse(Buffer.from(raw.trim(), "base64url").toString("utf8"));
-    if (Array.isArray(parsed) && parsed.length === 3) {
-      const [v, a, h] = parsed;
-      if ((v === null || (typeof v === "number" && Number.isFinite(v))) && typeof a === "string" && typeof h === "string") return { ok: true, value: { v, a, h } };
+    if (Array.isArray(parsed) && parsed.length === 5) {
+      const [v, a, h, fromMs, toMs] = parsed;
+      if ((v === null || (typeof v === "number" && Number.isFinite(v))) && typeof a === "string" && typeof h === "string" && isInt(fromMs) && isInt(toMs) && fromMs < toMs) return { ok: true, value: { v, a, h, fromMs, toMs } };
     }
   } catch {
     // fall through
@@ -104,9 +114,13 @@ export function decodeCursor(raw: string | null | undefined): ParseResult<Cursor
   return { ok: false, error: "cursor is invalid" };
 }
 
-/** The Cockpit focus route for a row (the same route app/friction.ts `cockpitUrlFor` links to). */
-export function transcriptPathFor(processInstanceKey: string | null): string | null {
-  return processInstanceKey ? `/app/pages/cockpit#/cockpit/${encodeURIComponent(processInstanceKey)}` : null;
+/** The Cockpit focus route for a row (the route app/friction.ts `cockpitUrlFor` links to), naming the
+ *  row's agent run (`…/agent/<agentInstanceKey>`, parseHostCockpitTarget) so the Cockpit opens THAT
+ *  run's history, not the newest one under the process. */
+export function transcriptPathFor(processInstanceKey: string | null, agentInstanceKey?: string | null): string | null {
+  if (!processInstanceKey) return null;
+  const base = `/app/pages/cockpit#/cockpit/${encodeURIComponent(processInstanceKey)}`;
+  return agentInstanceKey ? `${base}/agent/${encodeURIComponent(agentInstanceKey)}` : base;
 }
 
 function toExecution(r: ComputeRow, nowMs: number): ComputeExecution {
@@ -138,24 +152,25 @@ function toExecution(r: ComputeRow, nowMs: number): ComputeExecution {
     jobKey: r.jobKey,
     elementInstanceKey: r.elementInstanceKey,
     history: expired ? "expired" : "available",
-    transcriptPath: expired ? null : transcriptPathFor(focus),
+    transcriptPath: expired ? null : transcriptPathFor(focus, r.agentInstanceKey),
   };
 }
 
 export function listComputeExecutions(
   db: SqliteDb,
-  opts: { since: ComputeRange; nowMs: number; filters?: ComputeFilters; sort?: ExecutionSort; limit?: number; cursor?: CursorKey | null },
+  opts: { since: ComputeRange; nowMs: number; filters?: ComputeFilters; sort?: ExecutionSort; limit?: number; cursor?: ExecutionsCursor | null },
 ): ComputeExecutionsPage {
   const sort = opts.sort ?? "cpu";
   const limit = Math.min(Math.max(1, opts.limit ?? DEFAULT_EXECUTIONS_LIMIT), MAX_EXECUTIONS_LIMIT);
-  const { fromMs, toMs } = windowOf(opts.since, opts.nowMs);
+  const cursor = opts.cursor ?? null;
+  // Later pages reuse page 1's window (carried in the cursor), never a window re-derived from the clock.
+  const { fromMs, toMs } = cursor ? { fromMs: cursor.fromMs, toMs: cursor.toMs } : windowOf(opts.since, opts.nowMs);
   const from = new Date(fromMs).toISOString();
   const to = new Date(toMs).toISOString();
   const filters = opts.filters ?? {};
   const keyed = applyFilters(computeRows(db, from, to), filters)
     .map((r) => ({ r, k: { v: sortValue(r, sort), a: r.agentInstanceKey, h: r.historyItemKey } }))
     .sort((x, y) => compareKeys(x.k, y.k));
-  const cursor = opts.cursor ?? null;
   const start = cursor === null ? 0 : keyed.findIndex((e) => compareKeys(e.k, cursor) > 0);
   const page = start < 0 ? [] : keyed.slice(start, start + limit);
   const last = page[page.length - 1];
@@ -167,7 +182,7 @@ export function listComputeExecutions(
     filters,
     sort,
     items: page.map((e) => toExecution(e.r, opts.nowMs)),
-    page: { totalItems: keyed.length, limit, nextCursor: more && last ? encodeCursor(last.k) : null },
+    page: { totalItems: keyed.length, limit, nextCursor: more && last ? encodeCursor({ ...last.k, fromMs, toMs }) : null },
     collection: computeCollection(db, opts.nowMs),
   };
 }

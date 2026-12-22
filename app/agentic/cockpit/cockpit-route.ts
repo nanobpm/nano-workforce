@@ -37,10 +37,23 @@ export function parseCockpitRoute(hash: string): CockpitRoute {
  * parent. Only a single, decodable segment counts; anything else is undefined (no focus).
  */
 export function parseHostCockpitParam(hash: string): string | undefined {
+  return parseHostCockpitTarget(hash)?.processInstanceKey;
+}
+
+/**
+ * The HOST page's cockpit target: `#/cockpit/<process>` or `#/cockpit/<process>/agent/<agentInstanceKey>`
+ * (issue #1560 — a compute execution's transcript link names the exact agent run, so the cockpit opens
+ * THAT run's history instead of the newest one under the process). Any other shape is undefined.
+ */
+export function parseHostCockpitTarget(hash: string): { processInstanceKey: string; agentInstanceKey?: string } | undefined {
   const route = hash.startsWith("#") ? hash.slice(1) : hash;
   const prefix = "/cockpit/";
   if (!route.startsWith(prefix)) return undefined;
-  const raw = route.slice(prefix.length);
-  if (raw.includes("/")) return undefined;
-  return decodeSegment(raw);
+  const parts = route.slice(prefix.length).split("/");
+  if (parts.length !== 1 && !(parts.length === 3 && parts[1] === "agent")) return undefined;
+  const processInstanceKey = decodeSegment(parts[0] ?? "");
+  if (processInstanceKey === undefined) return undefined;
+  if (parts.length === 1) return { processInstanceKey };
+  const agentInstanceKey = decodeSegment(parts[2] ?? "");
+  return agentInstanceKey === undefined ? undefined : { processInstanceKey, agentInstanceKey };
 }

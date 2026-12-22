@@ -197,10 +197,11 @@ d8ctl … compute executions --since=7d --repo=owner/name --status=DISCARDED --s
   `repoSource` one of `process`, `root`, `ambiguous`, `unlinked`; a blank or unknown value is a 400.
 - Each row carries identifiers (agent instance, history item, process, root process, definition,
   job, element instance), classification and counters. It never carries the command, its output or
-  environment. `transcriptPath` is the Cockpit route focused on the owning process, which reads the
+  environment. `transcriptPath` is the Cockpit route focused on the owning process and the row's agent run
+  (`#/cockpit/<process>/agent/<agentInstanceKey>`, which opens that run's history), which reads the
   history through its own guarded door. Once the item is older than the engine's history retention
   (`history: "expired"`) or the row has no process, the link is null.
-- Velocity: click a breakdown row's value to list its executions, re-sort them, page through them
+- Velocity: click a breakdown row's value to list its executions, re-sort them, page through them (a cursor keeps page 1's time window)
   and open the transcript.
 
 ## Attribution (issue #1558)

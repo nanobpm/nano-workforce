@@ -26,7 +26,7 @@ test("listComputeExecutions returns a page and rejects invalid range, sort, limi
   const ok = await call({ since: "7d", sort: "wall", limit: "10", status: "COMMITTED" });
   assertEquals(ok.status, 200);
   assertEquals([ok.body.sort, ok.body.page, ok.body.filters, ok.body.items], ["wall", { totalItems: 0, limit: 10, nextCursor: null }, { status: "COMMITTED" }, []]);
-  for (const q of [{ since: "1y" }, { sort: "memory" }, { limit: "500" }, { cursor: "%%" }, { status: "DONE" }, { repoSource: "x" }]) assertEquals((await call(q)).status, 400, JSON.stringify(q));
+  for (const q of [{ since: "1y" }, { sort: "memory" }, { limit: "500" }, { cursor: "%%" }, { limit: "" }, { cursor: "" }, { status: "DONE" }, { repoSource: "x" }]) assertEquals((await call(q)).status, 400, JSON.stringify(q));
 });
 
 test("listComputeExecutions requires the shared secret when one is set", async () => {
