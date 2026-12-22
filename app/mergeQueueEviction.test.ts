@@ -415,3 +415,23 @@ test("issue #1465 review: a person's removal while a dependency is pending is cl
   assertEquals(outcomes.some((o) => o.includes("withdrawn: dependency")), false, `no dependency withdrawal: ${outcomes}`);
   assertEquals(stores["merges"].some((r) => JSON.stringify(r).includes("manual")), true, `manual removal recorded: ${JSON.stringify(stores["merges"])}`);
 });
+
+test("issue #1465 review: a DIRTY PR still enrolled with a pending dependency is withdrawn, not treated as departed", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores["pull_requests"] = [queuedRow("o/r#100", 100), { ...queuedRow("o/r#200", 200), status: "reviewing" }];
+  stores["pr_dependencies"] = [{ id: 1, pr_key: "o/r#100", depends_on_key: "o/r#200", source: "declared" }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "queued", at: "2026-08-20T00:00:00Z" }];
+  const withdrawals: string[] = [];
+  await withGithub({ mergeableState: "dirty", hasQueue: true, enrolled: true }, async () => {
+    const base = globalThis.fetch;
+    globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+      const body = String(init?.body ?? "");
+      if (body.includes("dequeuePullRequest")) withdrawals.push("dequeue");
+      if (body.includes("autoMergeRequest")) withdrawals.push("disarm");
+      return base(url, init);
+    }) as typeof fetch;
+    await pollMerges(data, engine, "tok");
+  });
+  assertEquals(withdrawals.length > 0, true, "the still-enrolled PR is withdrawn ahead of its dependency");
+});

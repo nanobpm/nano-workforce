@@ -5048,7 +5048,9 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // removal during a pending dependency must reach the removal classification below, not be
       // recorded as a dependency withdrawal and re-queued once the dependency clears. The same
       // open-subscription guard applies before that path publishes.
-      const departed = queuedVerdict(st) === "evicted";
+      // Only a CONFIRMED absence skips the withdrawal: a `DIRTY` PR still enrolled (or of unknown
+      // membership) must still be withdrawn, or resolving the conflict could land it before its dependency.
+      const departed = st.mergeQueueEntry === false;
       if (pendingDep !== null && departed && rest) {
         const owner = pr.process_key != null ? String(pr.process_key) : "";
         if (owner === "") continue;

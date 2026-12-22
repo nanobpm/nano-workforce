@@ -423,3 +423,14 @@ test("replayableSkewRoute: a retry replays the job's NEWEST marker, not its firs
   assertEquals(retry?.route.decision, "manual");
   assertEquals(retry?.alreadyRouted, true);
 });
+
+test("pendingSkewRoute: a marker bound to the ORIGINAL record never consumes a removal recorded before a later promotion (issue #1465 review)", () => {
+  const rec = (id: number, decision: EvictionDecision) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", decision), group: "R" }) });
+  const cap = rec(1, "cap");
+  const manual = { id: 2, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const handed = pendingSkewRoute([cap], HEAD);
+  assertEquals(handed?.decision, "cap");
+  if (handed === null) return;
+  const rows = [cap, manual, rec(3, "own-failure"), { id: 4, ...routedRow(HEAD, handed, "42") }];
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "manual");
+});

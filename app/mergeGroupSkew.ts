@@ -66,6 +66,10 @@ export interface EvictionRecord {
   /** The merge-group ref, when the record's `group` is a removal-event identity (issue #1465 review):
    *  lets a later ref-only observation of the same removal dedupe against it. */
   ref?: string;
+  /** The audit row id this record was read from (never serialised): binds a routing marker to the
+   *  EXACT record version it consumed, so a later promotion of the same group cannot move the
+   *  consumed boundary past a removal recorded in between (issue #1465 review). */
+  auditId?: number;
 }
 
 /** Placeholder check name for a confirmed removal whose failed jobs were unreadable. It counts toward
@@ -114,6 +118,7 @@ function byIdDesc(rows: readonly AuditRow[]): AuditRow[] {
 }
 
 const GROUP_TAG = /\[group ([^\]]+)\]/;
+const RECORD_TAG = /\[record (\d+)\]/;
 
 /** Pure: the id up to which routing markers have consumed eviction records. A marker tagged with the
  *  group of the decision it consumed consumes THAT record and everything older — never a record that
@@ -126,7 +131,11 @@ function consumedBoundary(rows: readonly AuditRow[]): number {
     const markerId = Number(r.id ?? 0);
     const tag = typeof r.detail === "string" ? GROUP_TAG.exec(r.detail)?.[1] : undefined;
     let at = markerId;
-    if (tag !== undefined) {
+    const recordTag = typeof r.detail === "string" ? RECORD_TAG.exec(r.detail)?.[1] : undefined;
+    if (recordTag !== undefined) {
+      // Bound to the exact record the marker consumed: never a newer promotion of the same group.
+      at = Math.min(markerId, Number(recordTag));
+    } else if (tag !== undefined) {
       // The NEWEST matching record preceding the marker: a promoted decision re-records the same
       // group, and the marker consumed the promoted one, not the original.
       const hit = byIdDesc(rows).find((x) => {
@@ -156,7 +165,8 @@ function unconsumedRecords(rows: readonly AuditRow[]): EvictionRecord[] {
       if (groups.has(rec.group)) continue;
       groups.add(rec.group);
     }
-    out.push(rec);
+    const auditId = Number(r.id);
+    out.push(Number.isFinite(auditId) && r.id != null ? { ...rec, auditId } : rec);
   }
   return out;
 }
@@ -317,7 +327,8 @@ export function skewRouteOverride(
 export function routedRow(head: string | null, route: EvictionRecord, jobKey?: string): { outcome: string; method: string; detail: string } {
   const job = jobKey ? `${routedJobTag(jobKey)} ` : "";
   const consumed = route.group !== undefined && !route.group.includes("]") ? `[group ${route.group}] ` : "";
-  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `${job}${consumed}[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
+  const record = route.auditId !== undefined && Number.isInteger(route.auditId) ? `[record ${route.auditId}] ` : "";
+  return { outcome: MERGE_GROUP_ROUTED_OUTCOME, method: "queue", detail: `${job}${consumed}${record}[head ${head}] ${route.decision}: ${route.checks.join(", ")}` };
 }
 
 function routedJobTag(jobKey: string): string {
@@ -345,7 +356,10 @@ export function replayableSkewRoute(
   // marker did NOT consume (e.g. a person's removal recorded before it) is new — not a replay.
   const tag = typeof mine.detail === "string" ? GROUP_TAG.exec(mine.detail)?.[1] : undefined;
   const now = skewRouteOverride(rows, head, base);
-  if (now !== null && tag !== undefined && now.route.group !== tag && now.route.ref !== tag) return { ...now, alreadyRouted: false };
+  const recordTag = typeof mine.detail === "string" ? RECORD_TAG.exec(mine.detail)?.[1] : undefined;
+  if (now !== null && recordTag !== undefined && now.route.auditId !== undefined) {
+    if (now.route.auditId !== Number(recordTag)) return { ...now, alreadyRouted: false };
+  } else if (now !== null && tag !== undefined && now.route.group !== tag && now.route.ref !== tag) return { ...now, alreadyRouted: false };
   const before = rows.filter((r) => Number(r.id ?? 0) < Number(mine.id ?? 0));
   const o = skewRouteOverride(before, head, base);
   return o === null ? null : { ...o, alreadyRouted: true };
