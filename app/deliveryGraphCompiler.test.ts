@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -149,10 +149,11 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   // engine, so delegation is an inlined subProcess sharing the parent scope). The ONE allowlisted
   // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
   // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
-  // agent node's work-SLA check loop calls (issue #1814) — never a caller-chosen process.
+  // agent node's work-SLA check loop calls (issue #1814) and the shared `delivery-connector` cell each
+  // connector node's dispatch + lock hand-off calls (issue #1815) — never a caller-chosen process.
   const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
-  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
   assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
@@ -164,7 +165,7 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
   assert(types.has("senior:feature"), "agent delegates to its named job type");
   assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "wait delegates to the shared wait-probe cell (pr.readiness-probe)");
-  assert(types.has("pr.delivery-connector"), "connector delegates to the connector worker");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}"`), "connector delegates to the shared delivery-connector cell (pr.delivery-connector)");
   // The human node inlines the S3 user-task body under the per-node convention id, and the bounded
   // service nodes inline a human-completable escalation userTask under the same convention.
   assert(/<bpmn:userTask id="delivery-human-task__n\d+"/.test(r.bpmn), "human node inlines its per-node user task");
@@ -3516,7 +3517,8 @@ test("#778 the compiled connector inner task carries the descriptive display nam
   };
   const r = await compileOk(graph);
   const el = elementForNode(r.bpmn, "land");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_task" name="Converge &amp; merge PR · land">`), "the connector inner task shares the descriptive display name");
+  // Issue #1815: the connector's `<el>_task` is a callActivity into the shared `delivery-connector` cell.
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_task" name="Converge &amp; merge PR · land">`), "the connector inner task shares the descriptive display name");
   assert(!r.bpmn.includes('name="connector: land"'), "no bare kind:id connector task name remains");
 });
 
