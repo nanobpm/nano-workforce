@@ -19,7 +19,7 @@ import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
 import { type Plan, plans, plansTracking, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { PR_TRACKING_VIEW, prsTracking, submitPr, type TrackedPullRequest } from "./prSubmit.ts";
-import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
+import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS, RECONCILE_VANISHED_REASON } from "./reconcile.ts";
 import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
 import { now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 
@@ -780,9 +780,18 @@ export async function settleCompletedOrphanedRun(
 ): Promise<boolean> {
   const processKey = run.process_key;
   if (!processKey || String(run.status) !== ORPHANED_STATUS) return false;
+  // PR #1885 review: an engine reset can re-mint this process key for an UNRELATED instance. Only an
+  // orphan the instance reconciler folded because the instance VANISHED from view is a settle candidate —
+  // a row orphaned by an engine-reset (epoch regression) or any other reason may point at a reused key.
+  if (!(await orphanedOnlyByVanish(data, run.run_key, processKey))) return false;
   const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
-  const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
+  const snapshot = snapshots.find((s) => String(s.processInstanceKey) === processKey);
+  const state = snapshot?.state ?? null;
   if (state !== "COMPLETED") return false;
+  // Ownership: the instance must run THIS graph's own (digest-keyed) process definition. Fail closed when
+  // either side cannot name it — a reused key on another definition must never settle this run.
+  const ownDefinition = run.process_definition_id;
+  if (!ownDefinition || snapshot?.processDefinitionId !== ownDefinition) return false;
   if ((await activeElementIdsOf(engine, processKey, state)).length > 0) return false;
   const derived = deriveDeliveryPhase(state, [], {});
   const lock = await releaseGraphRunLocksConfirmed(data, engine, run.run_key, 3, processKey);
@@ -794,6 +803,19 @@ export async function settleCompletedOrphanedRun(
       [derived.status, derived.phase, now(), run.run_key, ORPHANED_STATUS, processKey],
     );
   return res.changed > 0;
+}
+
+/** Whether every `reconcile_provenance` record of this run's orphaning names the vanished-instance reason
+ * for this exact process key (and at least one exists). An engine-reset orphaning — or provenance for a
+ * different key — means the key may since have been re-minted for an unrelated instance. */
+async function orphanedOnlyByVanish(data: DataLayer, runKey: string, processKey: string): Promise<boolean> {
+  const rows = await data
+    .open()
+    .query<{ reason: string; key_value: string | null }>(
+      `SELECT "reason", "key_value" FROM "reconcile_provenance" WHERE "source_table" = 'delivery_graph_runs' AND "pk_value" = ?`,
+      [runKey],
+    );
+  return rows.length > 0 && rows.every((r) => r.reason === RECONCILE_VANISHED_REASON && r.key_value === processKey);
 }
 
 /** Poll pass (ADR 0005 Decision 7): age out staged delivery-graph proposals whose TTL has elapsed by

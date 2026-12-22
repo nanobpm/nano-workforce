@@ -33,7 +33,8 @@ import {
   reopenMisclassifiedTerminalRun,
   settleEndedRunningRun,
 } from "./deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
+import { pollDeliveryGraphPhase, settleCompletedOrphanedRun } from "./deliveryPasses.ts";
+import { RECONCILE_VANISHED_REASON } from "./reconcile.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
@@ -862,14 +863,36 @@ test("#1494 settleEndedRunningRun: throws (fail closed) when the mismatch CAS lo
   });
 });
 
+/** Fold the claimed run to `orphaned` the way the instance reconciler does: status + one provenance row. */
+async function orphanRun(data: DataLayer, opts: { reason?: string; key?: string; definition?: string | null } = {}) {
+  const { reason = RECONCILE_VANISHED_REASON, key = "PI-1", definition = "delivery-graph-D" } = opts;
+  await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned', "process_definition_id" = ? WHERE "run_key" = 'rk'`, [definition]);
+  await data
+    .open()
+    .exec(
+      `INSERT INTO "reconcile_provenance" (run_id, source_table, pk_value, key_value, from_status, to_status, reason, observed_epoch, at) VALUES ('r1', 'delivery_graph_runs', 'rk', ?, 'running', 'orphaned', ?, NULL, '2026-01-01T00:00:00Z')`,
+      [key, reason],
+    );
+}
+
+function completedEngine(processDefinitionId: string | undefined, instance = "COMPLETED") {
+  return {
+    searchElementInstances: async () => [],
+    searchProcessInstances: async () => [{ processInstanceKey: "PI-1", state: instance, processDefinitionId }],
+    searchElementInstanceWaitStates: async () => [],
+    searchVariables: async () => [],
+    publishMessage: async () => ({}),
+    cancelInstance: async () => ({}),
+  };
+}
+
 test("#1884 pollDeliveryGraphPhase: an orphaned run whose instance COMPLETED settles to done and leaves the active list", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
     await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
     // The instance reconciler folded the row to `orphaned` before the phase pass saw the completion.
-    await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned' WHERE "run_key" = 'rk'`);
-    const { engine } = waitStateEngine({ instance: "COMPLETED", parks: [] });
-    await pollDeliveryGraphPhase(data, engine as never);
+    await orphanRun(data);
+    await pollDeliveryGraphPhase(data, completedEngine("delivery-graph-D") as never);
     const row = await runs.get("rk");
     assertEquals(row?.status, "done");
     assertEquals(row?.phase, DELIVERY_PHASE.COMPLETED);
@@ -880,9 +903,31 @@ test("#1884 pollDeliveryGraphPhase: an orphaned run whose instance is not COMPLE
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);
     await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
-    await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned' WHERE "run_key" = 'rk'`);
-    const { engine } = waitStateEngine({ instance: "TERMINATED", parks: [] });
-    await pollDeliveryGraphPhase(data, engine as never);
+    await orphanRun(data);
+    await pollDeliveryGraphPhase(data, completedEngine("delivery-graph-D", "TERMINATED") as never);
     assertEquals(String((await runs.get("rk"))?.status), "orphaned");
   });
 });
+
+// PR #1885 review: an engine reset can re-mint the run's process key for an UNRELATED instance. A
+// COMPLETED instance under that key must never settle the original run (nor release its locks).
+for (const [label, opts, engineDef] of [
+  ["orphaned by an engine reset (epoch regression)", { reason: "engine-reset/epoch-regression" }, "delivery-graph-D"],
+  ["orphaned with no provenance", null, "delivery-graph-D"],
+  ["provenance recorded for a different key", { key: "PI-OLD" }, "delivery-graph-D"],
+  ["reused key runs another process definition", {}, "unrelated-process"],
+  ["engine omits the process definition", {}, undefined],
+  ["run has no recorded process definition", { definition: null }, "delivery-graph-D"],
+] as const) {
+  test(`#1885 settleCompletedOrphanedRun: a reused-key COMPLETED instance does not settle the run — ${label}`, async () => {
+    await withData(async (data) => {
+      const runs = deliveryGraphRuns(data);
+      await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
+      if (opts) await orphanRun(data, opts);
+      else await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned', "process_definition_id" = 'delivery-graph-D' WHERE "run_key" = 'rk'`);
+      const row = await runs.get("rk");
+      assertEquals(await settleCompletedOrphanedRun(data, completedEngine(engineDef) as never, row as never), false);
+      assertEquals(String((await runs.get("rk"))?.status), "orphaned");
+    });
+  });
+}
