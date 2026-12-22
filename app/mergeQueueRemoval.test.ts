@@ -164,6 +164,19 @@ test("applyEvictionEffects: one shared effect set — a fresh re-queue comments 
   assertEquals((await applyEvictionEffects("o/r", 1, "", { mergeStateStatus: "DIRTY" }, null, post)).dequeuedAs, "conflict");
 });
 
+test("applyEvictionEffects: a stalled re-queue comment POST is bounded and never blocks the eviction handoff (#1465 review)", async () => {
+  const { applyEvictionEffects } = await import("./service.ts");
+  const record = { head: "a", checks: ["ci"], attribution: "unattributed" as const, decision: "transient" as const, excerpt: "" };
+  const skew = { decision: "transient" as const, record, fresh: true, failures: [{ name: "ci", excerpt: "" }], removal: "failed_checks" as const };
+  const hang = () => new Promise<unknown>(() => {});
+  const out = await applyEvictionEffects("o/r", 1, "", {}, skew, hang, 20);
+  assertEquals(out.dequeuedAs, "failed_checks");
+  const thrown = () => {
+    throw new Error("sync boom");
+  };
+  assertEquals((await applyEvictionEffects("o/r", 1, "", {}, skew, thrown, 20)).dequeuedAs, "failed_checks");
+});
+
 test("applyEvictionEffects: a known removal reason with no recorded eviction keeps its reason (issue #1465 review)", async () => {
   const { applyEvictionEffects } = await import("./service.ts");
   const post = async () => undefined;

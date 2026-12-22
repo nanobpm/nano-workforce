@@ -5244,6 +5244,7 @@ export async function applyEvictionEffects(
   st: { mergeStateStatus?: string | null },
   skew: ClassifiedEviction | null,
   post: (repo: string, number: number | string, token: string, body: string) => Promise<unknown> = enqueueViaComment,
+  commentTimeoutMs = 15_000,
 ): Promise<{ reason: string; dequeuedAs: string }> {
   const dirty = st.mergeStateStatus === "DIRTY";
   if (skew === null) return { reason: dirty ? "conflict" : "dropped from queue", dequeuedAs: dirty ? "conflict" : "dropped" };
@@ -5251,9 +5252,24 @@ export async function applyEvictionEffects(
   const dequeuedAs = skew.removal ?? (skew.decision === "manual" ? "manual" : "failed_checks");
   const reason = skew.decision === "manual" ? `removed by a person (${skew.record.excerpt})` : `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
   if (skew.fresh && (skew.decision === "transient" || skew.decision === "innocent")) {
-    await post(repo, number, token, requeueComment(skew.failures, skew.decision)).catch((err) => {
-      console.warn(`[merge] re-queue comment ${repo}#${number}: ${err}`);
+    // Best-effort and BOUNDED: a stalled POST must never block the self-scheduling poll loop (and
+    // with it the dequeue record + `merge-evicted` handoff), so it races a deadline.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        console.warn(`[merge] re-queue comment ${repo}#${number}: timed out after ${commentTimeoutMs}ms`);
+        resolve();
+      }, commentTimeoutMs);
     });
+    const sent = Promise.resolve()
+      .then(() => post(repo, number, token, requeueComment(skew.failures, skew.decision)))
+      .then(
+        () => undefined,
+        (err) => {
+          console.warn(`[merge] re-queue comment ${repo}#${number}: ${err}`);
+        },
+      );
+    await Promise.race([sent, deadline]).finally(() => clearTimeout(timer));
   }
   return { reason, dequeuedAs };
 }
