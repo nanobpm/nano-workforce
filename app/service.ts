@@ -113,7 +113,7 @@ import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDec
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { type IssueComment, listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
-import { DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
+import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, type NativeArmProbe, outstandingQueueEntry, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { type EvictionOutcome, MANUAL_DEQUEUE_STATE, mergeGroupWaitReason, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 
@@ -4834,9 +4834,13 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       // Issue #1391: a CLEAN head whose merge group failed deterministically (skew vs base) or hit the
       // eviction cycle cap must not be re-enqueued again — route it to the `blocked` → fix-ci arm
       // (merge base + fix), which escalates with the same evidence once fix rounds are exhausted.
-      if (verdict === "ready") {
-        const auditRows = await data.table("merges", "id").find({ pr_key: prKey });
-        const brief = pendingSkewRoute(auditRows, st.headRefOid) === null
+      // A confirmed own failure on a head that already reads `blocked` consumes its decision too
+      // (issue #1465 review): left pending, a later green `reattempt` on the same SHA would replay it
+      // into another fix round. Reached only after the behind-base guard above.
+      const auditRows = verdict === "ready" || verdict === "blocked" ? await data.table("merges", "id").find({ pr_key: prKey }) : [];
+      const pendingRoute = pendingSkewRoute(auditRows, st.headRefOid);
+      if (verdict === "ready" || (verdict === "blocked" && pendingRoute?.decision === "own-failure")) {
+        const brief = pendingRoute === null
           ? null
           : skewRouteOverride(auditRows, st.headRefOid, (await fetchPrMeta(repo, number, token).catch(() => null))?.baseRef ?? "main");
         if (brief !== null) {
@@ -5056,6 +5060,19 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         if (owner === "") continue;
         if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
       }
+      // Our OWN recorded dependency withdrawal whose `merge-evicted` publish failed (row restored to
+      // `queued`): replay the wake-up instead of classifying the absence it caused as a person's
+      // removal (issue #1465 review). A later enqueue or removal row ends the replay window.
+      if (departed && unpublishedDependencyWithdrawal(await data.table("merges", "id").find({ pr_key: prKey }))) {
+        if (rest) {
+          const owner = pr.process_key != null ? String(pr.process_key) : "";
+          if (owner === "") continue;
+          if ((await messageSubscriptionOpen(rest.base, rest.headers, owner, "merge-evicted", prKey)) !== true) continue;
+        }
+        await flipToMergingThenPublish(data, engine, prKey, "queued", { name: "merge-evicted", correlationKey: prKey, variables: {} });
+        console.log(`[poller] replayed unpublished dependency withdrawal -> ${prKey}`);
+        continue;
+      }
       if (pendingDep !== null && !departed) {
         // Only act into an OPEN `merge-evicted` subscription (PR #1137 review): `pr.merge` writes
         // `queued` BEFORE its job completes and the token reaches `wait-landed`. Dequeuing+flipping in
@@ -5084,7 +5101,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
         // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
         // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
-        await recordDequeued(data, prKey, `withdrawn: dependency ${pendingDep} open (${eviction.detail})`, now());
+        await recordDequeued(data, prKey, `${DEPENDENCY_WITHDRAWAL_PREFIX}${pendingDep} open (${eviction.detail})`, now());
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,

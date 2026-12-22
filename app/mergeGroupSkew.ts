@@ -357,12 +357,30 @@ export function replayableSkewRoute(
   const tag = typeof mine.detail === "string" ? GROUP_TAG.exec(mine.detail)?.[1] : undefined;
   const now = skewRouteOverride(rows, head, base);
   const recordTag = typeof mine.detail === "string" ? RECORD_TAG.exec(mine.detail)?.[1] : undefined;
-  if (now !== null && recordTag !== undefined && now.route.auditId !== undefined) {
-    if (now.route.auditId !== Number(recordTag)) return { ...now, alreadyRouted: false };
-  } else if (now !== null && tag !== undefined && now.route.group !== tag && now.route.ref !== tag) return { ...now, alreadyRouted: false };
-  const before = rows.filter((r) => Number(r.id ?? 0) < Number(mine.id ?? 0));
-  const o = skewRouteOverride(before, head, base);
-  return o === null ? null : { ...o, alreadyRouted: true };
+  // The EXACT record the marker consumed (when bound): a record appended between the job's read and
+  // its marker write must never be mistaken for the decision this job routed.
+  const consumedRow = recordTag === undefined ? undefined : rows.find((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME && Number(r.id) === Number(recordTag));
+  const consumedRec = consumedRow === undefined ? null : parseEvictionRecord(consumedRow.detail);
+  const replay = (() => {
+    if (consumedRec !== null) {
+      if (consumedRec.decision !== "manual" && consumedRec.head !== head) return null;
+      const route: EvictionRecord = { ...consumedRec, auditId: Number(recordTag) };
+      return { route, failingChecks: Math.max(1, route.checks.length), failingChecksList: skewFixBrief(route, base), alreadyRouted: true };
+    }
+    const before = rows.filter((r) => Number(r.id ?? 0) < Number(mine.id ?? 0));
+    const o = skewRouteOverride(before, head, base);
+    return o === null ? null : { ...o, alreadyRouted: true };
+  })();
+  let fresh = false;
+  if (now !== null && recordTag !== undefined && now.route.auditId !== undefined) fresh = now.route.auditId !== Number(recordTag);
+  else if (now !== null && tag !== undefined) fresh = now.route.group !== tag && now.route.ref !== tag;
+  if (fresh && now !== null) {
+    // A person's removal this job already routed stays in force on a retry: only ANOTHER manual
+    // removal supersedes it, never a check-failure record a concurrent classifier appended.
+    if (replay?.route.decision === "manual" && now.route.decision !== "manual") return replay;
+    return { ...now, alreadyRouted: false };
+  }
+  return replay;
 }
 
 /** The `failingChecksList` handed to the fix-ci agent (and quoted by the escalation question). */

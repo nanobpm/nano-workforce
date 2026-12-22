@@ -281,3 +281,25 @@ test("merge-stall-probe: an unreadable merges audit fails the job instead of ret
   };
   await assert.rejects(handler(job, app), /db unavailable/);
 });
+
+test("merge-stall-probe: a confirmed own failure on a `blocked` head consumes its decision (issue #1465 review)", async () => {
+  const rows: Record<string, unknown>[] = [
+    { id: 1, outcome: "merge-group-failed", detail: JSON.stringify({ head: "abc", checks: ["build"], attribution: "culprit", decision: "own-failure", excerpt: "" }) },
+  ];
+  const red = state({ mergeStateStatus: "BLOCKED", failingChecks: 1, failingCheckNames: ["build"] });
+  assertEquals((await run(red, DEFAULT_MERGE_PROTOCOL)).mergeState, "blocked");
+  const handler = makeHandler({
+    readState: () => Promise.resolve(red),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { jobKey: "41", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: async () => rows, insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }) }) },
+  };
+  const out = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "blocked");
+  assertEquals(rows.length, 2);
+});

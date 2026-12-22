@@ -77,6 +77,24 @@ export async function recordUnlessRepeat(data: DataLayer, row: MergeAuditRow): P
 export const DEQUEUED_OUTCOME = "dequeued";
 
 /** Record that `prKey`'s landing-queue entry is confirmed gone (PR #1137 review). */
+/** Detail prefix of the poller's own dependency withdrawal (a `dequeued` row). */
+export const DEPENDENCY_WITHDRAWAL_PREFIX = "withdrawn: dependency ";
+
+/** Pure (issue #1465 review): is the NEWEST queue lifecycle row the app's OWN dependency withdrawal,
+ *  with no later enqueue, landing, other dequeue, or recorded removal? Then a confirmed queue absence
+ *  is that withdrawal's unfinished wake-up (its `merge-evicted` publish failed), to be replayed —
+ *  never a new external removal to classify (which would mistake our dequeue for a person's). */
+export function unpublishedDependencyWithdrawal(rows: readonly { id?: unknown; outcome?: unknown; detail?: unknown }[]): boolean {
+  const LIFECYCLE = new Set(["queued", "enqueue-posted", DEQUEUED_OUTCOME, "merged", "merge-group-failed"]);
+  let newest: { id: number; outcome: unknown; detail: unknown } | null = null;
+  for (const r of rows) {
+    const id = Number(r.id);
+    if (!Number.isFinite(id) || !LIFECYCLE.has(String(r.outcome ?? ""))) continue;
+    if (newest === null || id > newest.id) newest = { id, outcome: r.outcome, detail: r.detail };
+  }
+  return newest !== null && newest.outcome === DEQUEUED_OUTCOME && typeof newest.detail === "string" && newest.detail.startsWith(DEPENDENCY_WITHDRAWAL_PREFIX);
+}
+
 export async function recordDequeued(data: DataLayer, prKey: string, detail: string, at: string): Promise<void> {
   await data.table("merges", "id").insert({ pr_key: prKey, outcome: DEQUEUED_OUTCOME, method: "queue", detail, at });
 }

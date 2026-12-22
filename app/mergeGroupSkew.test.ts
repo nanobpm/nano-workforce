@@ -434,3 +434,18 @@ test("pendingSkewRoute: a marker bound to the ORIGINAL record never consumes a r
   const rows = [cap, manual, rec(3, "own-failure"), { id: 4, ...routedRow(HEAD, handed, "42") }];
   assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "manual");
 });
+
+test("replayableSkewRoute: a retry keeps the job's routed MANUAL decision over a later own-failure record (issue #1465 review)", () => {
+  const manual = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const handed = pendingSkewRoute([manual], HEAD);
+  if (handed === null) throw new Error("expected manual");
+  const own = (id: number) => ({ id, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "culprit", "own-failure"), group: "G2" }) });
+  // Appended AFTER the marker.
+  const after = replayableSkewRoute([manual, { id: 2, ...routedRow(HEAD, handed, "42") }, own(3)], HEAD, "main", "42");
+  assertEquals(after?.route.decision, "manual");
+  assertEquals(after?.alreadyRouted, true);
+  // Appended BEFORE the marker (between the read and the marker write).
+  const before = replayableSkewRoute([manual, own(2), { id: 3, ...routedRow(HEAD, handed, "42") }], HEAD, "main", "42");
+  assertEquals(before?.route.decision, "manual");
+  assertEquals(before?.alreadyRouted, true);
+});
