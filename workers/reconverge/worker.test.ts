@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
-import { makeHandler, type FetchPrHead, type ReadLiveness, type Submit } from "./worker.ts";
+import { makeHandler, makeReadLiveness, type FetchPrHead, type ReadLiveness, type Submit } from "./worker.ts";
 
 // Deterministic liveness stub for hand-off tests: never reach the real GitHub transport.
 const openLive: ReadLiveness = async () => "open";
@@ -288,25 +288,36 @@ test("a PR row with no stored instructions hands off with null (no steering)", a
 
 // A PR closed WITHOUT merging before the hand-off must be settled abandoned via the canonical
 // `abandonClosedPr` (row + plan tasks + audit) — never resubmitted into a replacement run.
-test("a closed-unmerged PR is abandoned and no replacement run is submitted", async () => {
+function closedApp(intent: Record<string, unknown> | undefined = undefined) {
   const merges: Record<string, unknown>[] = [];
   const prUpdates: Record<string, unknown>[] = [];
   const app = {
     data: {
       table: (name: string) => ({
-        get: async () => (name === "pull_requests" ? { pr_key: "acme/w#7", auto_resolve_escalations: 0 } : undefined),
+        get: async () =>
+          name === "pull_requests" ? { pr_key: "acme/w#7", process_key: "4242", auto_resolve_escalations: 0 } : name === "pr_close_intents" ? intent : undefined,
         find: async () => [],
         findOne: async () => null,
         insert: async (r: Record<string, unknown>) => (name === "merges" && merges.push(r), 1),
         update: async (_k: string, patch: Record<string, unknown>) => (name === "pull_requests" && prUpdates.push(patch), undefined),
         upsert: async () => undefined,
       }),
-      // Raw SQL surface: abandonClosedPr releases the PR run's repo lock (issue #1316); no lock rows here.
-      open: () => ({ exec: async () => ({ changed: 0 }), query: async () => [] }),
+      // Raw SQL surface: the terminal claim (closedPrIsGone) + repo-lock release (issue #1316). The
+      // claim is held for job 4242, which owns the row.
+      open: () => ({
+        exec: async () => ({ changed: 1 }),
+        tx: async <T>(fn: (t: unknown) => Promise<T>): Promise<T> => fn(undefined),
+        query: async (_sql: string, params: unknown[] = []) => (params[0] === "acme/w#7" && params[1] === "4242" ? [{ held: 1 }] : []),
+      }),
     },
     engine: {},
     log: noopLog(),
   } as any;
+  return { app, merges, prUpdates };
+}
+
+test("a closed-unmerged PR is abandoned and no replacement run is submitted", async () => {
+  const { app, merges, prUpdates } = closedApp();
   let submitted = false;
   const submit = (async () => {
     submitted = true;
@@ -318,6 +329,46 @@ test("a closed-unmerged PR is abandoned and no replacement run is submitted", as
   assertEquals(out, {});
   assert(merges.some((m) => m.outcome === "abandoned" && m.method === "pr-closed"), "closed audit row written");
   assert(prUpdates.some((u) => u.status === "abandoned"), "row settled abandoned");
+});
+
+// PR #1791 review: a CLOSED read during nwf's own close+reopen nudge must NOT abandon the owner — the
+// hand-off routes through the shared `closedPrIsGone` gate and CONTINUES the hand-off (never parks the
+// merge loop on an incident that close-intent recovery would not resume).
+test("a CLOSED read with an in-flight close intent is not abandoned; the hand-off continues", async () => {
+  const intent = { pr_key: "acme/w#7", state: "closed-observed", head: "abc", requested_at: "t", updated_at: "t" };
+  const { app, merges, prUpdates } = closedApp(intent);
+  let submitted = false;
+  const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
+  const live: ReadLiveness = async () => "closed";
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, true, "the hand-off proceeds instead of throwing");
+  assert(!merges.some((m) => m.outcome === "abandoned"), "no abandon audit");
+  assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
+});
+
+// A CLOSED first read that a fresh re-read finds reopened is not terminal either.
+test("a CLOSED read that the fresh re-read finds OPEN is not abandoned", async () => {
+  const { app, prUpdates } = closedApp();
+  const reads: Array<"open" | "closed"> = ["closed", "open"];
+  const live: ReadLiveness = async () => reads.shift() ?? "open";
+  let submitted = false;
+  const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, true, "a reopened PR reconverges normally");
+  assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
+});
+
+// PR #1864 review: CLOSED refreshed to MERGED takes the merged exit — no replacement run.
+test("a CLOSED read that the fresh re-read finds MERGED settles merged, never reconverges", async () => {
+  const { app, prUpdates } = closedApp();
+  const reads: Array<"merged" | "closed"> = ["closed", "merged"];
+  const live: ReadLiveness = async () => reads.shift() ?? "merged";
+  let submitted = false;
+  const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, false, "no reconverge on a merged PR");
+  assert(prUpdates.some((u) => u.status === "merged"), "row settled merged");
+  assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
 });
 
 test("a human assessment `fix:` answer rides the hand-off as instructions (#1037)", async () => {
@@ -344,4 +395,18 @@ test("a human assessment `fix:` answer rides the hand-off as instructions (#1037
   const text = String(args[12]);
   assertEquals(text.startsWith("base\n\n"), true);
   assertEquals(text.includes("fix: bound the pool"), true);
+});
+
+// PR #1791 review: the production liveness reader must bypass the snapshot cache on EVERY read, so
+// the CLOSED re-confirmation never reuses the first CLOSED snapshot of a PR reopened in between.
+test("the production liveness reader always reads fresh (uncached)", async () => {
+  const seen: unknown[] = [];
+  const read = makeReadLiveness((async (_r: string, _n: number, _t: string, opts?: unknown) => {
+    seen.push(opts);
+    return null;
+  }) as never);
+  await read("o/r", 1);
+  await read("o/r", 1);
+  assertEquals(seen.length, 2);
+  for (const o of seen) assertEquals((o as { fresh?: boolean }).fresh, true);
 });

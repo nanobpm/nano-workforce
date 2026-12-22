@@ -16,6 +16,7 @@
 // could not read fails OPEN — the round cap and the review-wait timeout stay the safety nets so a
 // transient GitHub hiccup can never fabricate a no-progress escalation.
 import type { AgentInstanceSummary, AppApi, AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import {
   classifyPrLiveness,
@@ -260,6 +261,11 @@ export type PrStateReader = (repo: string, prNumber: number) => Promise<PrState 
 
 const defaultReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true });
+
+/** The CLOSED confirmation re-read bypasses the snapshot cache (PR #1791 review), so it cannot reuse the
+ * initial read's snapshot. An injected reader is used as-is. */
+const confirmReadPrState: PrStateReader = (repo, prNumber) =>
+  fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true, fresh: true });
 
 /** Reads a PR's durable round history (its `rounds` rows) projected to the fields {@link detectChurn}
  * consumes, SCOPED to one convergence run. Injectable so churn tests never touch the datasource; the
@@ -535,14 +541,32 @@ export function makeHandler(deps: {
     const prState = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
     diag.headRead = currentHead ? "ok" : "failed";
     diag.prStateRead = prState ? "ok" : "failed";
-    const liveness = classifyPrLiveness(prState);
+    const readLiveness = classifyPrLiveness(prState);
+    // PR #1791 review: a CLOSED read is terminal only through the ONE close-intent gate — nwf's own
+    // close+reopen nudge (an intent present), or a PR reopened since the read, must not end the run and
+    // block its recovery. An intent-read failure propagates (job retried), never abandons.
+    // The confirming re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED ends as merged.
+    let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
+    const closedGone =
+      readLiveness === "closed" &&
+      (await closedPrIsGone(app.data, prKey, async () => {
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        return refreshed === "closed";
+      }, String(job.processInstanceKey)));
+    const liveness = readLiveness !== "closed" || closedGone ? readLiveness : refreshed === "merged" ? "merged" : "open";
     if (liveness === "merged" || liveness === "closed") {
       app.log.info(`PR ${liveness} mid-round — ending the convergence loop without escalating (#988)`, {
         prKey,
         round,
       });
       if (liveness === "closed" && !(await isSuperseded())) {
-        await abandonClosedPr(app.data, prKey, "PR closed without merging during a convergence round").catch(() => {});
+        // OWNER-bound (PR #1791 review): a resubmission landing after `isSuperseded` must not be abandoned.
+        await abandonClosedPr(
+          app.data,
+          prKey,
+          "PR closed without merging during a convergence round",
+          job.processInstanceKey != null ? { expectedOwner: String(job.processInstanceKey) } : {},
+        ).catch(() => {});
       }
       return commit(
         { progressed: true, huskRetries: 0, prGone: liveness },

@@ -547,3 +547,50 @@ test("pollCapabilityGatesImpl: scopes the barrier subscription search server-sid
   assertEquals(published.length, 1, "the scoped search still finds THIS task's subscription and releases it");
   assertEquals(published[0]?.correlationKey, barrierKey);
 });
+
+test("pollWaveGatesImpl keeps the wave pending when a resubmission replaced the closed member's owner (PR #1791 review)", async () => {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevTok = process.env["GITHUB_TOKEN"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "test-token";
+  try {
+    const PLAN_KEY = "owner/repo#67";
+    const PI = "PI-13794";
+    const member = { pr_key: "owner/repo#70", status: "converging", process_key: "p1" };
+    const task = { id: "owner/repo#67:b", plan_key: PLAN_KEY, wave: 2, status: "opened", pr_key: "owner/repo#70" };
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      plans: { rows: [{ plan_key: PLAN_KEY, process_key: PI, gate_wave: 2, updated_at: "t0" }], key: "plan_key" },
+      plan_tasks: { rows: [task], key: "id" },
+      pull_requests: { rows: [member], key: "pr_key" },
+      merges: { rows: [], key: "id" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      open: () => memOpen(stores),
+    } as any;
+    const published: unknown[] = [];
+    const engine = { publishMessage: (m: unknown) => { published.push(m); return Promise.resolve(); } } as any;
+    const prevFetch = globalThis.fetch;
+    const inner = closedMemberFetch(new Set([PI]), new Set([70]));
+    // The closed observation is taken for p1; a resubmission re-points the row to p2 right after it.
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      const res = await inner(...args);
+      if (String(args[0]).includes("/pulls/70")) member.process_key = "p2";
+      return res;
+    }) as typeof fetch;
+    try {
+      await pollWaveGatesImpl(data, engine, "test-token", "http://engine/v2", { "content-type": "application/json" });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+    assertEquals(published.length, 0, "a replaced (live) member keeps the wave barrier armed");
+    assertEquals(member.status, "converging");
+    assertEquals(task.status, "opened");
+    assertEquals(stores.merges.rows.length, 0);
+  } finally {
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
+    else delete process.env["GITHUB_TOKEN"];
+  }
+});
