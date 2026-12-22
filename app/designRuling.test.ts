@@ -253,6 +253,7 @@ test("a live churn ruling puts the brief in class mode; other rulings do not", (
   assert(brief.includes("`src/redact.ts`"), "names the churned file");
   assert(brief.includes("Defect class:") && brief.includes("Choice:"), "asks the summary to record class and choice");
   assert(brief.includes("nano-scope-limit:"), "tells the round how to answer an out-of-limit finding");
+  assert(brief.includes("## Accepted limits"), "tells the round to persist an accepted limit in the PR body");
   assert(!designRulingsBrief([cap]).includes(CLASS_MODE_HEADING), "a non-churn ruling is not class mode");
   assertEquals(classModeBrief([{ ...churn, supersededBy: 9 }].filter((r) => r.supersededBy === null)), []);
   assert(!designRulingsBrief([{ ...churn, supersededBy: 9 }, { ...cap, id: 9 }]).includes(CLASS_MODE_HEADING), "a replaced churn ruling ends class mode");

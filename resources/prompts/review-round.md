@@ -305,7 +305,9 @@ loop churn. Before editing, name the **class** of defect behind the recent findi
 **remove the class by design** (so no other form of it can exist) or **accept a stated limit** (threat
 model / scope boundary) and say why. Fixing only the reported form is not a valid result. Your `summary`
 must record both, each on a line of its own: `Defect class: <class>` and `Choice: removed — <how>` or
-`Choice: accepted limit — <limit and why>`.
+`Choice: accepted limit — <limit and why>`. Your `summary` is not carried into later rounds, so also
+record an accepted limit in the PR body under a `## Accepted limits` section (`gh pr edit --body-file`),
+and read that section at the start of every later round: it is the stated limit later rounds respect.
 
 ## Findings outside a stated threat model or scope limit (issue #1871)
 

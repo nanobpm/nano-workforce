@@ -286,6 +286,9 @@ export function classModeBrief(live: readonly DesignRuling[]): string[] {
     "   limit (threat model / scope boundary) and why it is acceptable.",
     "Patching only the reported form is NOT a valid result. Record both in your `summary` on lines of their own:",
     "`Defect class: <the class>` and `Choice: removed — <how>` or `Choice: accepted limit — <the limit and why>`.",
+    "Your `summary` is NOT carried into later rounds, so an accepted limit must also be PERSISTED: add it to",
+    "the PR body under a `## Accepted limits` section (edit it with `gh pr edit --body-file`), and read that",
+    "section at the start of every later round — it is the binding statement later rounds respect.",
     "A later finding outside an accepted limit is answered by a reply citing the limit (a line starting",
     "`nano-scope-limit: <the limit>`) and its thread resolved — it does not need another fix.",
   ];

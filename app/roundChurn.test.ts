@@ -209,6 +209,34 @@ test("isScopeLimitBody needs a line starting with the marker and a cited limit",
   assert(!isScopeLimitBody("see nano-scope-limit: mid-sentence"));
   assert(!isScopeLimitBody("nano-scope-limit:   "));
   assert(!isScopeLimitBody(null));
-  const f = toReviewFinding({ id: 7, in_reply_to_id: 3, path: "a.ts", body: "nano-scope-limit: out of scope" });
+  const f = toReviewFinding({ id: 7, in_reply_to_id: 3, path: "a.ts", body: "nano-scope-limit: out of scope", user: { login: "op" }, author_association: "OWNER" });
   assertEquals([f.id, f.inReplyTo, f.scopeLimit], [7, 3, true]);
+});
+
+test("isScopeLimitBody ignores markers in code blocks, HTML comments and quote blocks", () => {
+  assert(!isScopeLimitBody("Example:\n```\nnano-scope-limit: out of scope\n```"));
+  assert(!isScopeLimitBody("Example:\n\n    nano-scope-limit: out of scope"));
+  assert(!isScopeLimitBody("<!--\nnano-scope-limit: out of scope\n-->"));
+  assert(!isScopeLimitBody("<blockquote>\nnano-scope-limit: out of scope\n</blockquote>"));
+  assert(!isScopeLimitBody("<pre>\nnano-scope-limit: out of scope\n</pre>"));
+});
+
+test("toReviewFinding honours a scope-limit marker only from a trusted human author", () => {
+  const body = "nano-scope-limit: out of scope";
+  const mk = (login: string, assoc?: string) =>
+    toReviewFinding({ id: 7, in_reply_to_id: 3, path: "a.ts", body, user: { login }, ...(assoc ? { author_association: assoc } : {}) }).scopeLimit;
+  for (const a of ["OWNER", "MEMBER", "COLLABORATOR"]) assertEquals(mk("op", a), true, a);
+  for (const a of ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "NONE"]) assertEquals(mk("someone", a), false, a);
+  assertEquals(mk("someone"), false, "no association");
+  assertEquals(mk("copilot-pull-request-reviewer[bot]", "OWNER"), false, "bots never");
+});
+
+test("a declined finding keeps its head in the window, so it breaks a streak (A,A,A,B,A)", () => {
+  const comments: ReviewFinding[] = [];
+  for (let i = 1; i <= 5; i++) {
+    const file = i === 4 ? "src/b.ts" : "src/a.ts";
+    comments.push(finding(`h-${i}`, file, { id: i * 10 }));
+    if (i === 4) comments.push(finding(`h-${i}`, file, { id: 41, isReply: true, inReplyTo: 40, author: "pr-author", scopeLimit: true }));
+  }
+  assertEquals(detectChurn(hist(comments)).churning, false, "the B head still separates the A heads");
 });

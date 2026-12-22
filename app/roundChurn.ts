@@ -1,6 +1,8 @@
 // Non-converging churn guard — the canonical, testable detector the `pr.progress-check` worker uses
 // to escalate a review loop that is making head-advancing "progress" every round yet never reaches a
 // fixed point (issue #870, reworked by issue #1869).
+
+import { markdownProseLines } from "./operatorFeedback.ts";
 //
 // The no-progress guard in app/roundProgress.ts catches the OTHER failure mode: an `addressed` round
 // whose PR head did NOT advance. Churn is the opposite shape — EVERY round pushes a commit, yet the
@@ -46,7 +48,9 @@ export interface ReviewFinding {
   /** The thread root a reply belongs to (REST `in_reply_to_id`). Optional. */
   readonly inReplyTo?: number | null;
   /** True for a reply that declines its thread as OUTSIDE a stated threat model / scope limit
-   * ({@link isScopeLimitBody}, issue #1871). Its thread's root is then not a churn finding. */
+   * ({@link isScopeLimitBody}, issue #1871) AND was posted by a trusted human account (owner / member /
+   * collaborator — the agent posts under the operator's login; `toReviewFinding` enforces this from
+   * GitHub's `author_association`). Its thread's root is then not a churn finding. */
   readonly scopeLimit?: boolean;
 }
 
@@ -55,10 +59,12 @@ export interface ReviewFinding {
 export const SCOPE_LIMIT_MARKER = "nano-scope-limit:";
 
 /** Pure: whether a review-comment body declines its thread as out of a stated limit — a line that STARTS
- * with {@link SCOPE_LIMIT_MARKER} followed by the cited limit (a quoted `>` line never counts). */
+ * with {@link SCOPE_LIMIT_MARKER} followed by the cited limit. Only rendered PROSE counts: a marker in a
+ * `>` quote, a fenced/indented code block, an HTML comment or a `<blockquote>`/`<pre>` block is an
+ * illustration, not a declaration (the canonical {@link markdownProseLines} filter). */
 export function isScopeLimitBody(body: string | null | undefined): boolean {
   if (typeof body !== "string") return false;
-  return body.split(/\r?\n/u).some((l) => {
+  return markdownProseLines(body).some((l) => {
     const t = l.trimStart();
     return t.toLowerCase().startsWith(SCOPE_LIMIT_MARKER) && t.slice(SCOPE_LIMIT_MARKER.length).trim() !== "";
   });
@@ -105,18 +111,21 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): 
   const byCommit = new Map<string, { firstAt: number; files: Map<string, number> }>();
   for (const c of history.comments) {
     if (c.isReply || c.isAck === true) continue;
-    if (typeof c.id === "number" && declined.has(c.id)) continue;
     if (author !== "" && (c.author ?? "").toLowerCase() === author) continue;
     const path = typeof c.path === "string" ? c.path.trim() : "";
     const commit = typeof c.commit === "string" ? c.commit.trim() : "";
     const at = Date.parse(c.createdAt ?? "");
     if (path === "" || commit === "" || Number.isNaN(at) || at <= resetAfterMs) continue;
+    // The head is registered even when its finding is declined: a reviewed head stays in the window
+    // (with no finding on that file), so declining it BREAKS a streak instead of hiding the head and
+    // letting the heads either side of it look consecutive (A,A,A,B,A must not read as four A heads).
     let head = byCommit.get(commit);
     if (head === undefined) {
       head = { firstAt: at, files: new Map() };
       byCommit.set(commit, head);
     }
     head.firstAt = Math.min(head.firstAt, at);
+    if (typeof c.id === "number" && declined.has(c.id)) continue;
     head.files.set(path, (head.files.get(path) ?? 0) + 1);
   }
   return [...byCommit.entries()]
