@@ -289,6 +289,15 @@ export const PORTS: readonly PortEntry[] = [
       "a @nanobpm/workflow `defineFlow`.",
   },
   {
+    model: "delivery-connector",
+    blockedReason:
+      "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +
+      "cell that runs a delivery-graph connector node (two service tasks and an exclusive gateway) " +
+      "called by the compiled delivery graph through callActivity; not yet ported to a " +
+      "@nanobpm/workflow `defineFlow` with whole-model parity (its ioMappings and task headers " +
+      "need a faithful port).",
+  },
+  {
     model: "merge-cell",
     blockedReason: `${MULTI_START_END_BLOCK} (merge-cell: 1 start, 2 ends)`,
   },
