@@ -1,3 +1,9 @@
+## [0.331.0](https://github.com/nanobpm/nano-workforce/compare/v0.330.1...v0.331.0) (2026-12-22)
+
+### Features
+
+* **urban:** classify completeJob failures at the completion seam ([#1862](https://github.com/nanobpm/nano-workforce/issues/1862)) ([625447f](https://github.com/nanobpm/nano-workforce/commit/625447ffbe58d6a71ddeed6c45d278e0aff1167f)), closes [#1727](https://github.com/nanobpm/nano-workforce/issues/1727)
+
 ## [0.330.1](https://github.com/nanobpm/nano-workforce/compare/v0.330.0...v0.330.1) (2026-12-22)
 
 ### Bug Fixes
