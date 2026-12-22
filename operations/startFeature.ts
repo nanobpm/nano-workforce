@@ -26,7 +26,7 @@ import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags 
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
-import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
+import { admitSubmitter, callerFingerprint, recordSubmitter } from "../app/identity.ts";
 import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
@@ -66,7 +66,7 @@ function inFlightFor(app: StartFeatureApp): Map<string, Promise<StartFeatureOutc
 // of re-running admission. This is the server-side guard; it holds for every client (CLI, MCP, page,
 // batch). A replay that arrives after the first finished is already idempotent (`already-active`).
 export default defineOperation("startFeature", async (input, app) => {
-  const { value, joined } = await coalesceInFlight(inFlightFor(app), requestFingerprint(input.body), () =>
+  const { value, joined } = await coalesceInFlight(inFlightFor(app), requestFingerprint({ body: input.body, caller: callerFingerprint(input.caller) }), () =>
     startFeatureOnce(input, app),
   );
   if (joined) app.log.info("feature run intake replay coalesced", { featureKey: startFeatureKey(input.body) });
@@ -387,7 +387,7 @@ async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartF
   // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
   if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
   if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
-  if (r.outcome === "started") recordSubmitter(app.data, parsed.planKey, "feature", admitted.ownership);
+  if (r.outcome === "started") await recordSubmitter(app.data, parsed.planKey, "feature", admitted.ownership);
   return r;
   });
   } catch (err) {

@@ -74,7 +74,7 @@ export default defineOperation("startPlanFanout", async ({ body, caller }, app) 
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
   const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: admitted.ownership });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
-  if (!alreadyRunning) recordSubmitter(app.data, parsed.planKey, "epic", admitted.ownership);
+  if (!alreadyRunning) await recordSubmitter(app.data, parsed.planKey, "epic", admitted.ownership);
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,
     // The base the caller requested. When `alreadyRunning`, `startPlan` short-circuits before this

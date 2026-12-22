@@ -10,7 +10,8 @@ import type { DataLayer } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { callerHasRole } from "@nanobpm/urban/runtime";
 import { readEnv, readEnvOr } from "./contracts.ts";
-import { runGh } from "./github.ts";
+import { githubRest, runGh } from "./github.ts";
+import { serialSync } from "./serialTx.ts";
 
 /** The attribution recorded when auth is disabled (the single, anonymous operator). */
 export const SINGLE_OPERATOR = "operator";
@@ -21,6 +22,12 @@ export const DEFAULT_ESCALATION_GROUP = "operators";
 /** True when the request carries a verified identity (auth enabled and a credential presented). */
 export function isAuthenticated(caller: Caller | undefined): caller is Caller {
   return caller !== undefined && caller.kind !== "anonymous";
+}
+
+/** The caller identity component of a request-coalescing key: requests from different callers must
+ *  never share one caller's admission result or ownership. */
+export function callerFingerprint(caller: Caller | undefined): string | null {
+  return isAuthenticated(caller) ? `${caller.kind}:${principalOf(caller) ?? ""}:${caller.login ?? ""}` : null;
 }
 
 /** The principal name recorded as `submittedBy` / `answeredBy`: the username for a user, the client
@@ -135,7 +142,16 @@ export function mayCompleteTask(
 /** Reads a GitHub user's permission on a repo (`admin`/`maintain`/`write`/`triage`/`read`/`none`). */
 export type RepoPermissionReader = (repo: string, login: string) => Promise<string>;
 
+/** Transport-aware (README: a token-only deployment has no `gh` CLI): the REST seam when a
+ *  `GITHUB_TOKEN` is configured, else the `gh` CLI. Both bounded and fail closed via the caller. */
 const ghPermissionReader: RepoPermissionReader = async (repo, login) => {
+  const token = process.env.GITHUB_TOKEN?.trim();
+  if (token) {
+    const res = await githubRest("identity.repo-permission", token, 15_000)("GET", `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+    const perm = res && typeof res === "object" && "permission" in res ? res.permission : undefined;
+    if (typeof perm !== "string") throw new Error("permission lookup returned no permission");
+    return perm;
+  }
   const out = await runGh(["api", `repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`, "--jq", ".permission"], {
     site: "identity.repo-permission",
     timeoutMs: 15_000,
@@ -202,17 +218,19 @@ export const repoAccess = new RepoAccessChecker();
 export type SubmitKind = "feature" | "epic" | "converge" | "sequence";
 
 /** Record who submitted a run (idempotent per subject; a re-submit overwrites with the latest). */
-export function recordSubmitter(data: DataLayer, subjectKey: string, kind: SubmitKind, ownership: EscalationOwnership): void {
+export async function recordSubmitter(data: DataLayer, subjectKey: string, kind: SubmitKind, ownership: EscalationOwnership): Promise<void> {
   const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
   // Best-effort: attribution must never fail a run that has already started.
+  // Through the process-wide SQLite queue (app/serialTx.ts): a bare write could join, and be rolled
+  // back with, another handler's suspended transaction on the same connection.
   try {
-    data
+    await serialSync(() => data
     .source()
     .db.run(
       "INSERT INTO run_submitters (subject_key, kind, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?) " +
         "ON CONFLICT(subject_key) DO UPDATE SET kind = excluded.kind, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
       [subjectKey.toLowerCase(), kind, ownership.submittedBy, callerKind, new Date().toISOString()],
-    );
+    ));
   } catch (err) {
     console.error(`[identity] record submitter of ${subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
   }

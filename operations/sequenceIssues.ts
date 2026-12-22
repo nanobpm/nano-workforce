@@ -47,7 +47,7 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
   }
 
   // Issue #1189: record who staged the sequence (dispatch stays the operator-only cockpit action).
-  recordSubmitter(app.data, `staged:${staged.digest}`, "sequence", escalationOwnership(caller, null));
+  await recordSubmitter(app.data, `staged:${staged.digest}`, "sequence", escalationOwnership(caller, null));
   app.log.info("sequence-issues staged", {
     submittedBy: principalOf(caller),
     digest: staged.digest,

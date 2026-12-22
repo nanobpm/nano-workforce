@@ -504,6 +504,11 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "autoMerge",
   "convergeOnly",
   "humanApproval",
+  // Escalation ownership (issue #1189): seeded at submit and read to authorize later answers, so a
+  // completion must not be able to rewrite who may answer the run's subsequent escalations.
+  "submittedBy",
+  "escalationAssignee",
+  "escalationCandidateGroup",
 ];
 
 /** The reserved process-owned keys present on a completion payload (empty when clean). */

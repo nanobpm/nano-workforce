@@ -6,6 +6,7 @@ import { assert, assertEquals } from "#test-assert";
 import {
   admitSubmitter,
   attributionOf,
+  callerFingerprint,
   candidateGroupFor,
   escalationOwnership,
   mayCompleteTask,
@@ -105,4 +106,20 @@ test("repo write check: cached per repo+login, fail closed without caching, need
   assert((await checker.check(worker, "acme/api")).ok, "a machine client is authorized by its role");
   const admitted = await admitSubmitter(alice, "acme/web", checker);
   assert(admitted.ok && admitted.ownership.submittedBy === "alice");
+});
+
+test("coalescing key: different callers never share one admission; anonymous stays one key", () => {
+  assert(callerFingerprint(user("alice")) !== callerFingerprint(user("bob")));
+  assert(callerFingerprint(user("alice")) !== callerFingerprint(worker));
+  assertEquals(callerFingerprint(ANONYMOUS_CALLER), null);
+  assertEquals(callerFingerprint(undefined), null);
+});
+
+test("escalation ownership keys are process-owned: a completion cannot rewrite who may answer", async () => {
+  const { reservedCompletionKeys } = await import("./agentCompletion.ts");
+  assertEquals(reservedCompletionKeys({ submittedBy: "x", escalationAssignee: "x", escalationCandidateGroup: "g", ok: 1 }), [
+    "submittedBy",
+    "escalationAssignee",
+    "escalationCandidateGroup",
+  ]);
 });

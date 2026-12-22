@@ -142,6 +142,16 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
     autoResolveEscalations: boolean;
     autoResolveEscalationsSource: AutoResolveEscalationsSource;
   }[] = [];
+  // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
+  // checked BEFORE any admission step (admitPlan may create an `epic/*` branch on GitHub with the
+  // server credentials, so an unauthorized request must be refused first), and the submitter is recorded for the deferred lowering.
+  for (const member of members) {
+    const access = await admitSubmitter(caller, member.parsed.repo);
+    if (!access.ok) {
+      app.log.warn("start-epic-set rejected: repo access", { repo: member.parsed.repo, status: access.status });
+      return { status: access.status, body: access.body };
+    }
+  }
   // Intra-set shared-base guard: admitPlan's rule 4 only inspects DURABLE `plans` rows, and S2
   // materializes none, so two members of THIS set reaching for the same custom integration branch
   // would both slip past it and silently defeat ADR 0003 rule 4. Track each admitted member's
@@ -185,16 +195,7 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
     }
   }
 
-  // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
-  // checked before anything is staged, and the submitter is recorded for the deferred lowering.
-  for (const a of admitted) {
-    const access = await admitSubmitter(caller, a.parsed.repo);
-    if (!access.ok) {
-      app.log.warn("start-epic-set rejected: repo access", { repo: a.parsed.repo, status: access.status });
-      return { status: access.status, body: access.body };
-    }
-  }
-  for (const a of admitted) recordSubmitter(app.data, a.parsed.planKey, "epic", escalationOwnership(caller, a.parsed.repo));
+  for (const a of admitted) await recordSubmitter(app.data, a.parsed.planKey, "epic", escalationOwnership(caller, a.parsed.repo));
 
   // ── Step 4: STAGE the admitted set + validated edges FK-free (idempotent), THEN lower it (step 5).
   // Staging first keeps the door crash-safe: `admitted_epics` / `admitted_plan_deps` carry exactly

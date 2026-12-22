@@ -86,18 +86,21 @@ export default defineOperation("cancelInstance", async ({ req, body, caller }, a
   return cancelTrackedRun(app, body, "/actions/cancel", caller);
 });
 
-/** The `owner/repo` a run instance works on (its `repo` process variable), or null when unknown. */
-async function instanceRepo(app: AppApi, processInstanceKey: string): Promise<string | null> {
+/** The `owner/repo` a run instance works on (its `repo` process variable): `null` when the run is
+ *  genuinely repository-free (no `repo` variable), `undefined` when the lookup FAILED or the value is
+ *  malformed — the caller then fails closed rather than skipping the access check. */
+async function instanceRepo(app: AppApi, processInstanceKey: string): Promise<string | null | undefined> {
   try {
     const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });
+    if (rows.length === 0) return null;
     for (const r of rows) {
       const v: unknown = JSON.parse(r.value);
       if (typeof v === "string" && /^[^/\s]+\/[^/\s]+$/.test(v.trim())) return v.trim();
     }
+    return undefined;
   } catch {
-    // Unreadable → no repo check; the operator-role gate still applies.
+    return undefined;
   }
-  return null;
 }
 
 /** The ONE record-consistent cancel implementation shared by every cancel door (this guarded API/MCP
@@ -128,6 +131,9 @@ export async function cancelTrackedRun(
   // no "repo" resource). The repo is the instance's `repo` variable; auth off → skipped, unchanged.
   if (caller && caller.kind === "user") {
     const repo = await instanceRepo(app, processInstanceKey);
+    if (repo === undefined) {
+      return { status: 403, body: { error: "Insufficient permissions: could not establish the run's repository to verify write access" } };
+    }
     if (repo) {
       const access = await repoAccess.check(caller, repo);
       if (!access.ok) return { status: access.status, body: access.body };
