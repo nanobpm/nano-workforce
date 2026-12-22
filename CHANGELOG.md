@@ -1,3 +1,9 @@
+## [0.338.0](https://github.com/nanobpm/nano-workforce/compare/v0.337.0...v0.338.0) (2026-12-22)
+
+### Features
+
+* **convergence:** after churn, address the class of defect instead of single findings ([#1913](https://github.com/nanobpm/nano-workforce/issues/1913)) ([6b70fd8](https://github.com/nanobpm/nano-workforce/commit/6b70fd83fc5336c7fc666c45b4d065af0987c1f2)), closes [#1871](https://github.com/nanobpm/nano-workforce/issues/1871)
+
 ## [0.337.0](https://github.com/nanobpm/nano-workforce/compare/v0.336.0...v0.337.0) (2026-12-22)
 
 ### Features
