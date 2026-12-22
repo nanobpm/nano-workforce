@@ -23,7 +23,7 @@
     {
       "type": "textarea",
       "key": "note",
-      "label": "Remaining scope (required to keep it open) or a closing note"
+      "label": "Remaining scope (if kept open) or closing note"
     }
   ]
 }

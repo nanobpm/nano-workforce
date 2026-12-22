@@ -937,7 +937,7 @@ components:
       title: issue-claim-escalation
       type: object
       additionalProperties: true
-      description: "Answer variables for an escalation whose form is `issue-claim-escalation` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      description: "Answer variables for an escalation whose form is `issue-claim-escalation` (see Escalation.formKey). Human-only: agents and the steward cannot answer it."
       required: [resolution]
       properties:
         resolution:
@@ -951,7 +951,7 @@ components:
       title: issue-labelling-review
       type: object
       additionalProperties: true
-      description: "Answer variables for an escalation whose form is `issue-labelling-review` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      description: "Answer variables for an escalation whose form is `issue-labelling-review` (see Escalation.formKey). Human-only: agents and the steward cannot answer it."
       required: [decision]
       properties:
         decision:
@@ -965,7 +965,7 @@ components:
       title: issue-open-after-delivery
       type: object
       additionalProperties: true
-      description: "Answer variables for an escalation whose form is `issue-open-after-delivery` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
+      description: "Answer variables for an escalation whose form is `issue-open-after-delivery` (see Escalation.formKey). Human-only: agents and the steward cannot answer it."
       required: [resolution]
       properties:
         resolution:
@@ -974,7 +974,7 @@ components:
           description: "Resolution"
         note:
           type: string
-          description: "Remaining scope (required to keep it open) or a closing note"
+          description: "Remaining scope (if kept open) or closing note"
     EscalationAnswerMergeApproval:
       title: merge-approval
       type: object
