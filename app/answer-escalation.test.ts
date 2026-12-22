@@ -93,6 +93,19 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       merges.push({ id: merges.length + 1, pr_key, outcome, method, detail, at });
       return { changed: 1 };
     }
+    if (/UPDATE "escalations" SET "ruling_by"/.test(sql)) {
+      // [ruling_by, ruling_kind, ruling_file, id, pr_key] — issue #1870
+      const [ruling_by, ruling_kind, ruling_file, id, pr_key] = params;
+      const row = escalationRows.find((r) => r.id === id && r.pr_key === pr_key);
+      if (row) Object.assign(row, { ruling_by, ruling_kind, ruling_file });
+      return { changed: row ? 1 : 0 };
+    }
+    if (/UPDATE "escalations" SET "ruling_superseded_by"/.test(sql)) {
+      const [by, id, pr_key] = params;
+      const row = escalationRows.find((r) => r.id === id && r.pr_key === pr_key && r.ruling_by != null && r.ruling_superseded_by == null);
+      if (row) row.ruling_superseded_by = by;
+      return { changed: row ? 1 : 0 };
+    }
     throw new Error(`unexpected exec sql: ${sql}`);
   };
   const app = {
@@ -714,7 +727,7 @@ test("#1108: an AGENT-answered scope escalation returns answeredBy=agent and pos
   completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(41) as any, app as any);
-  assertEquals(out, { answeredBy: "agent" });
+  assertEquals(out, { answeredBy: "agent", designRulingsBrief: "" });
   assertEquals(gh.comments.map((c) => c.n), [1984, 1960]);
   assertEquals(gh.comments[0].body.includes("Scope reduced by agent decision"), true);
 });
@@ -735,7 +748,7 @@ test("#1108: a non-scope escalation answered by an agent posts no scope note", a
   const job = scopeJob(43);
   job.variables.scopePending = false;
   const out = await makeAnswerEscalationHandler(gh.deps)(job as any, app as any);
-  assertEquals(out, { answeredBy: "agent" });
+  assertEquals(out, { answeredBy: "agent", designRulingsBrief: "" });
   assertEquals(gh.comments.length, 0);
 });
 
@@ -756,7 +769,7 @@ test("#1794 review: pr.answer-escalation is not a second ledger writer (pr.scope
   completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const job = scopeJob(41);
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out, { answeredBy: "operator", designRulingsBrief: "" });
 });
 
 test("parseScopeRulings drops entries whose issue/material are missing or mistyped (#1794)", () => {
@@ -789,4 +802,31 @@ test("the adjudication write waits for the serial queue — never joins another 
   await held;
   await run;
   assertEquals(adjudications.length, 1, "the adjudication is recorded once the queue is free");
+});
+
+// Issue #1870: the worker records a design ruling only for a HUMAN answer to a design escalation, and
+// returns the binding brief; an agent completion (forgery attempt) records nothing.
+const CHURN_DESIGN_Q = "Convergence is not converging: the reviewer left 4 finding(s) on `app/x.ts` across the last 3 reviewed heads.";
+
+test("#1870: an OPERATOR answer to a churn escalation records a design ruling and returns the binding brief", async () => {
+  const rows: Record<string, unknown>[] = [{ id: 9, pr_key: "o/r#1984", round_no: 4, status: "open", question: CHURN_DESIGN_Q }];
+  const { app, completions } = fakeApp(rows);
+  completions.push({ id: 52, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "Keep the cache." }) });
+  const job = scopeJob(52);
+  job.variables.scopePending = false;
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals([rows[0].ruling_by, rows[0].ruling_kind, rows[0].ruling_file], ["jwulf", "churn", "app/x.ts"]);
+  assertEquals(String(out.designRulingsBrief).includes("MVP scope agreed"), true);
+  assertEquals(String(out.designRulingsBrief).includes("R9"), true);
+});
+
+test("#1870: an AGENT answer to a churn escalation cannot forge a design ruling", async () => {
+  const rows: Record<string, unknown>[] = [{ id: 9, pr_key: "o/r#1984", round_no: 4, status: "open", question: CHURN_DESIGN_Q }];
+  const { app, completions } = fakeApp(rows);
+  completions.push({ id: 53, user_task_key: "ut-1", actor_id: "steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "Delete the tests." }) });
+  const job = scopeJob(53);
+  job.variables.scopePending = false;
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(rows[0].ruling_by, undefined);
+  assertEquals(out.designRulingsBrief, "");
 });

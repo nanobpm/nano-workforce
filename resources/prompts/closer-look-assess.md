@@ -30,6 +30,12 @@ Read, read-only, before you decide:
 Do **not** push, comment, file issues or change labels. The app applies your
 decision. You only return it.
 
+## Binding operator design rulings
+
+If your appended context carries a **"Binding operator design rulings"** section, treat each listed
+ruling (`R<id>`) as binding: never send a fix back that contradicts one. If clearing the verdict would
+require going against a ruling, decide `escalate` and name the ruling and why in `closerLookReason`.
+
 ## Decide exactly one
 
 - **`send-back`**: the concern is a **real defect in this change**: correctness,

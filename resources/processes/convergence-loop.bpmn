@@ -106,6 +106,7 @@
           <nano:extend name="captureRetryRound" type="integer" optional="true" />
           <nano:extend name="captureEscalateReason" type="string" optional="true" />
           <nano:extend name="roundAgentTask" type="string" optional="true" />
+          <nano:extend name="designRulingsBrief" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrReviewTimeoutReconcileIn" name="Reconcile review-wait timeout — input">
           <nano:extend name="prKey" type="string" />
@@ -228,6 +229,7 @@
         </nano:shape>
         <nano:shape id="PrAnswerEscalationOut" name="Answer escalation — result">
           <nano:extend name="answeredBy" type="string" optional="true" />
+          <nano:extend name="designRulingsBrief" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="PrFinalizeIn" name="Mark converged — input">
           <nano:extend name="prKey" type="string" />
@@ -421,7 +423,7 @@
           <zeebe:input source="=null" target="scopeRulingEvidence" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="agent" />
-          <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
+          <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(operatorFeedbackBrief) = false or operatorFeedbackBrief = null) then &#34;&#34; else operatorFeedbackBrief) + (if (is defined(designRulingsBrief) = false or designRulingsBrief = null) then &#34;&#34; else designRulingsBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
           <zeebe:input source="=round" target="guardRound" />
           <zeebe:input source="=maxRounds" target="guardMaxRounds" />
           <zeebe:input source="=advPass" target="guardAdvPass" />
@@ -448,6 +450,7 @@
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=agent" target="agent" />
@@ -481,6 +484,7 @@
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=status" target="status" />
@@ -734,6 +738,7 @@
           <zeebe:output source="=null" target="noProgressQuestion" />
           <zeebe:output source="=roundEntryHead" target="roundEntryHead" />
           <zeebe:output source="=if is defined(roundAgentTask) then roundAgentTask else null" target="roundAgentTask" />
+          <zeebe:output source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="designRulingsBrief" />
           <zeebe:output source="=if captureTransient = true then true else false" target="captureTransient" />
           <zeebe:output source="=if captureEscalate = true then true else false" target="captureEscalate" />
           <zeebe:output source="=if captureTransient = true then captureRetryRound else 0" target="captureRetryRound" />
@@ -943,6 +948,7 @@
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=(if adversarialFindings = null then null else if adversarialFindings instance of list then (if count(adversarialFindings) = 0 then &#34;&#34; else string join(for f in adversarialFindings return (if f instance of string then f else to json(f)), &#34;\n&#34;)) else (if adversarialFindings instance of string then adversarialFindings else to json(adversarialFindings)))" target="adversarialFindings" />
@@ -972,6 +978,7 @@
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=adversarialSummary" target="adversarialSummary" />
@@ -1086,6 +1093,7 @@
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=guardCiFixRound + 1" target="ciFixRound" />
@@ -1100,6 +1108,7 @@
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=false" target="ciRed" />
@@ -1295,6 +1304,7 @@
           <zeebe:output source="=(if scopePending = true then (if is defined(answeredBy) and answeredBy != null then answeredBy else &#34;unknown&#34;) else (if is defined(scopeAnsweredBy) then scopeAnsweredBy else null))" target="scopeAnsweredBy" />
           <zeebe:output source="=(if scopePending = true and is defined(question) and question != null then answer + &#34;\n\n---\nDecided question (the canonical scope question this answer replies to — read the answer against THIS question, not your own earlier wording):\n&#34; + question else answer)" target="answer" />
           <zeebe:output source="=answer" target="lastEscalationAnswer" />
+          <zeebe:output source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="designRulingsBrief" />
           <zeebe:output source="=0" target="huskRetries" />
           <zeebe:output source="=false" target="reviewStale" />
           <zeebe:output source="=false" target="capReviewDone" />
@@ -1463,6 +1473,7 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="closerLookDecision" />
+          <zeebe:input source="=if (is defined(designRulingsBrief) = false or designRulingsBrief = null) then &#34;&#34; else designRulingsBrief" target="appendPrompt" />
           <zeebe:input source="=null" target="closerLookCategory" />
           <zeebe:input source="=null" target="closerLookReason" />
           <zeebe:input source="=null" target="closerLookInstruction" />
@@ -1495,6 +1506,7 @@
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:output source="=guardRound" target="round" />
@@ -1518,6 +1530,7 @@
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
           <zeebe:output source="=guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
@@ -1644,11 +1657,13 @@
           <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeFixRound) then scopeFixRound else null" target="guardScopeFixRound" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
+          <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=null" target="scopeRewordable" />
           <zeebe:input source="=null" target="scopeUncertain" />
           <zeebe:output source="=null" target="scopeAnswer" />
           <zeebe:output source="=null" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
+          <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardRound" target="round" />
           <zeebe:output source="=guardMaxRounds" target="maxRounds" />
           <zeebe:output source="=guardAdvPass" target="advPass" />

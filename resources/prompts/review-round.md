@@ -287,6 +287,16 @@ gh api repos/OWNER/REPO/pulls/PR/comments -f commit_id="$CID" -f path="PATH" -F 
    output you generated outside the tracked tree. Leave the host as you found it —
    the harness will reap the workspace it provisioned.
 
+## Binding operator design rulings
+
+If your appended context carries a **"Binding operator design rulings"** section, each listed ruling
+(`R<id>`) is an operator's answer to an earlier churn / "needs a closer look" / round-cap escalation on
+this PR. They bind **every** round, not just the one after the answer: implement within them, never
+reintroduce an approach a ruling rejected, and never pick a different design to satisfy a reviewer. If a
+finding or CI can only be fixed by going against a ruling, do not choose another design — return
+`status: "needs_input"` with a `question` that names the ruling (e.g. `R12`) and why it cannot be
+followed. Only the operator can replace a ruling; you cannot create, change, or clear one.
+
 ## "Needs a closer look" with no open thread
 
 A Copilot verdict of **"Needs a closer look"** with no open review thread and no

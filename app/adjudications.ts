@@ -22,6 +22,7 @@
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isCapEscalationQuestion } from "./capReconcile.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
+import { stripDesignRulings } from "./designRuling.ts";
 import { questionFingerprint } from "./github.ts";
 import { SCOPE_ESCALATION_PREFIX } from "./scopeDecision.ts";
 import { hasUnsupportedScopeRulingMarker, parseScopeRulingMarker, type ScopeRulingEntry, scopeAdjudicationFingerprint, scopeRulingKey } from "./scopeRuling.ts";
@@ -64,7 +65,10 @@ export interface PrAdjudicationRow {
  *  re-raise reuses the ruling while a changed remainder or a different issue reopens it; every other
  *  question keeps the #806 text fingerprint. */
 export function adjudicationFingerprint(question: string): string {
-  return scopeAdjudicationFingerprint(question) ?? questionFingerprint(question);
+  // The live design-rulings section (issue #1870) is display context, not the question: strip it so a
+  // re-raised question keys the same whatever rulings were live when it was raised.
+  const q = stripDesignRulings(question);
+  return scopeAdjudicationFingerprint(q) ?? questionFingerprint(q);
 }
 
 export const prAdjudications = (data: DataLayer) => data.table<PrAdjudicationRow>("pr_adjudications", "id");

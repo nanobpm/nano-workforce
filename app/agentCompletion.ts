@@ -490,6 +490,9 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "scopeAnsweredBy",
   "scopeRulings",
   "nextScopeRulings",
+  // The binding operator design-rulings brief (issue #1870) is derived from durable answered escalations;
+  // no completion may forge or clear it.
+  "designRulingsBrief",
   "scopeFixRound",
   "answeredBy",
   "completedUserTaskKey",

@@ -20,6 +20,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
+import { designRulingHistory, designRulingsBrief, recordDesignRuling } from "../../app/designRuling.ts";
 import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
@@ -212,6 +213,9 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
   // Whether THIS delivery actually retired the escalation (the guarded UPDATE changed a row) — the
   // fence for the privileged scope note, not the earlier non-atomic read of `open`.
   let retiredNow = false;
+  // The committed attribution of the winning completion (convergence answers only) — the ONE source of
+  // a design ruling's author (issue #1870): only a `human` kind ever records a ruling.
+  let committed: { id: string; kind: string } | undefined;
   if (target !== undefined) {
     const ts = new Date().toISOString();
     // Persist the DURABLE adjudication FIRST, BEFORE the escalation/PR rows transition off `open`
@@ -228,7 +232,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         // Re-read the attribution INSIDE the same serial section as the write (#1809 review): a ledger
         // row seen earlier could have belonged to a since-rolled-back transaction, so only an
         // attribution that is COMMITTED now may stamp an operator ruling.
-        const committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
+        committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
         await recordAdjudication(app.data, {
         prKey,
         question: target.question,
@@ -268,6 +272,11 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         [answer ?? null, ts, target.id, ...guard.params],
       );
       if ((res?.changed ?? 0) === 0) return false;
+      // Issue #1870: an operator's answer to a design escalation (churn, closer look, round cap) is a
+      // ruling binding every later round; it commits with the retirement or not at all.
+      if (isConvergence) {
+        await recordDesignRuling(db, { prKey, escalationId: target.id, question: target.question, answer, adjudicatorId: committed?.id, adjudicatorKind: committed?.kind });
+      }
       // Mark any OTHER still-open row `stale` (a `pr.persist-escalation` retry can leave more than one
       // open for the same question). We retire every open row except the one we just answered so a phantom
       // `activePrs` never keeps deriving while the PR is `escalated`.
@@ -339,7 +348,9 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
   // No ledger fold here (issue #1794 review): `pr.scope-rulings` rebuilds the classifier's ruling ledger
   // from the persisted escalation + adjudication rows before every classification, so this task is not a
   // second writer of `scopeRulings`.
-  return { answeredBy };
+  // The binding rulings brief every later review round and the assessor receive (issue #1870),
+  // re-derived from the durable rows so it reflects this answer and any ruling it replaced.
+  return { answeredBy, designRulingsBrief: designRulingsBrief(await designRulingHistory(app.data, prKey)) };
 }
 
 /** Who just completed this `wait-answer`: the `{ id, kind }` of the `task_completions` row that

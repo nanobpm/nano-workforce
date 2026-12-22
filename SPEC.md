@@ -344,6 +344,19 @@ Notes:
     the PR body was later reworded to `Part of #N`. Such a PR — body `Part of #N`,
     a commit body still `Closes #N`, part of #N undelivered and untracked — is a
     genuine under-delivery the gate blocks (naming the offending commit to reword).
+  - **Operator design rulings (issue #1870, `app/designRuling.ts`).** A human's
+    answer to a churn, "needs a closer look" or round-cap escalation is a design
+    ruling: `pr.answer-escalation` stamps it on the retired `escalations` row
+    (`ruling_by` from the completion's auth identity — only a `human` kind records
+    one — plus `ruling_kind`, `ruling_file`; round and time are the row's). No
+    parallel store. `pr.capture-head` (every round) and `record-answer` publish the
+    live rulings as `designRulingsBrief`, appended to every review round and to the
+    closer-look assessor as BINDING; a round that cannot follow one escalates
+    naming it. `pr.persist-escalation` shows the live rulings on every new
+    escalation (stripped again before adjudication fingerprinting). An answer
+    replaces a ruling only by naming it (`supersedes R<id>`); an unnamed conflict
+    leaves both live. `designRulingsBrief` is a reserved completion variable and
+    guarded on every agent task, so an agent cannot forge or clear it.
   - **Canonical operator scope ruling (issue #1704, `app/scopeRuling.ts`).** A
     closing-scope question is never asked as free text: the review-round agent (or
     the classifier) returns the typed request `scopeRulingIssue` /
