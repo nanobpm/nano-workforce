@@ -1,3 +1,9 @@
+## [0.332.0](https://github.com/nanobpm/nano-workforce/compare/v0.331.0...v0.332.0) (2026-12-22)
+
+### Features
+
+* **compute:** drill from expensive executions to Agent History ([#1855](https://github.com/nanobpm/nano-workforce/issues/1855)) ([9b4d939](https://github.com/nanobpm/nano-workforce/commit/9b4d9393e71d0eea200e85ef684545ff68d2c007)), closes [#1560](https://github.com/nanobpm/nano-workforce/issues/1560)
+
 ## [0.331.0](https://github.com/nanobpm/nano-workforce/compare/v0.330.1...v0.331.0) (2026-12-22)
 
 ### Features
