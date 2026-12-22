@@ -593,6 +593,8 @@ test("focus survives a redraw that replaces an executions control (#1560)", () =
   assertEquals(focusSelectorFor(el({ execSort: "wall" })), ['[data-exec-sort="wall"]', '[data-part="executions"]']);
   assertEquals(focusSelectorFor(el({ execNext: "c2" })), ["[data-exec-next]", '[data-part="executions"]']);
   assertEquals(focusSelectorFor(el({ drillClose: "1" })), ["[data-drill-close]", "[data-drill]"]);
+  // A transcript link keeps focus across a redraw by its stable execution identity, else the region.
+  assertEquals(focusSelectorFor(el({ execTranscript: "ai-1/h-9" })), ['[data-exec-transcript="ai-1/h-9"]', '[data-part="executions"]']);
   assertEquals(focusSelectorFor(el({ part: "executions" }, "SECTION")), ['[data-part="executions"]']);
   assertEquals(focusSelectorFor(el({})), undefined);
   // The fallback target is focusable.

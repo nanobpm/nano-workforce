@@ -266,7 +266,7 @@ export function renderExecutions(e, drill, ctx) {
   if (!items.length) return wrap(`<p class="muted">No executions in this range.</p>`);
   const rows = items
     .map((i) => {
-      const link = i.transcriptPath ? `<a href="${esc(`${ctx.appRoot ?? ""}${i.transcriptPath}`)}" target="_top">transcript</a>` : `<span class="muted">${esc(i.history === "expired" ? "history expired" : "unlinked")}</span>`;
+      const link = i.transcriptPath ? `<a href="${esc(`${ctx.appRoot ?? ""}${i.transcriptPath}`)}" target="_top" data-exec-transcript="${esc(`${i.agentInstanceKey}/${i.historyItemKey}`)}">transcript</a>` : `<span class="muted">${esc(i.history === "expired" ? "history expired" : "unlinked")}</span>`;
       return `<tr><td>${esc(i.producedAt)}</td><td>${esc(`${i.command} · ${i.kind} · ${i.scope}`)}</td><td>${esc(i.repo)}</td><td>${esc(i.agent)}</td><td>${esc(i.stage)}</td><td>${esc(i.status)}</td><td>${esc(sec(i.cpuSeconds))}</td><td>${esc(sec(i.wallSeconds))}</td><td>${esc(bytes(i.maxRssBytes))}</td><td><code>${esc(`${i.agentInstanceKey}/${i.historyItemKey}`)}</code></td><td>${link}</td></tr>`;
     })
     .join("");
@@ -282,7 +282,7 @@ const attr = (v) => `"${String(v).replace(/["\\]/g, "\\$&")}"`;
 /**
  * Where keyboard focus goes after a redraw replaces `active` (issue #1560): its re-rendered twin first,
  * then a stable fallback — the executions region for an executions control that disappeared (a
- * consumed `next` cursor, a sort while loading), the breakdown row for a closed drill. Pure.
+ * consumed `next` cursor, a sort while loading, a transcript link whose row left the page), the breakdown row for a closed drill. Pure.
  * @param {any} active the focused element before the redraw
  * @returns {string[] | undefined} selectors in preference order
  */
@@ -294,6 +294,7 @@ export function focusSelectorFor(active) {
   if (d.drill !== undefined) return [`[data-drill=${attr(d.drill)}]`, region];
   if (d.execSort !== undefined) return [`[data-exec-sort=${attr(d.execSort)}]`, region];
   if (d.execNext !== undefined) return [`[data-exec-next]`, region];
+  if (d.execTranscript !== undefined) return [`[data-exec-transcript=${attr(d.execTranscript)}]`, region];
   if (d.drillClose !== undefined) return [`[data-drill-close]`, `[data-drill]`];
   if (d.part === "executions") return [region];
   if (active?.tagName === "SUMMARY") return [active.parentElement?.dataset?.part === "test-trend" ? `details[data-part="test-trend"] > summary` : `details[data-chart="${CHART_ID}"] > summary`];
@@ -501,7 +502,8 @@ export function mountComputeUsage(host, opts = {}) {
       loadExecutions();
       return;
     }
-    if (d.drillClose !== undefined) {
+    if (d.execTranscript !== undefined) return [`[data-exec-transcript=${attr(d.execTranscript)}]`, region];
+  if (d.drillClose !== undefined) {
       drill = null;
       execSeq++;
       abortExecutions();
