@@ -16,10 +16,10 @@ import { assert, assertEquals } from "#test-assert";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { advanceIfTerminalOutOfBand, pollMerges, reopenClosedMarker } from "./mergeStage.ts";
+import { advanceIfTerminalOutOfBand, pollMerges } from "./mergeStage.ts";
 import { withDependencyLock } from "./overlapOrdering.ts";
 import { classifyWaveTarget } from "./prTermination.ts";
-import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
+import { closeIntentDb } from "../test/closeIntentDb.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -580,80 +580,73 @@ test("waiting_deps: a subscription closed by a deps timeout after the outer chec
   assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
 });
 
-// Issue #1257 (PR #1673 review): the reopen marker must be read from the FRESH tracking row, and the
-// wave gate must not abandon a closed PR a live owner is still waiting to reopen.
-function trackedData(row: Record<string, unknown> | undefined) {
-  const tbl = { get: async () => row, update: async () => {} };
-  const rows = row ? [row as { pr_key: string }] : [];
-  const open = () => ({ exec: async (sql: string, params: unknown[]) => execReopenMarkerSql(rows, sql, params) ?? { changed: 0 } });
-  return { table: () => tbl, open } as any as DataLayer;
+// Issues #1257, #1782: the close intent is read FRESH (never from the scan row), and the wave gate must not
+// abandon a closed PR a live owner is still waiting to reopen.
+// A confirmed close carries its close evidence (PR #1780) unless `since` is null.
+function intentData(state: string | null, status = "waiting_merge", since: number | null = state === "closed-observed" ? 1000 : null) {
+  const d = closeIntentDb([{ pr_key: "o/r#7", process_key: "p1", status }]);
+  if (state) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms) VALUES ('o/r#7', ?, 'h1', 't', 't', ?)`).run(state, since);
+  return d;
 }
-const nwfClosedRow = (marker: string | null, derived = "waiting_merge") => ({
-  pr_key: "o/r#7",
-  repo: "o/r",
-  number: 7,
-  status: "waiting_merge",
-  derived_status: derived,
-  fresh_head_run_head: marker,
-});
+const scanRow = { pr_key: "o/r#7", repo: "o/r", number: 7, status: "waiting_merge" };
 
-test("advanceIfTerminalOutOfBand: a stale scan marker released since the scan never reopens the PR", async () => {
+for (const [state, since] of [[null, null], ["close-requested", null], ["closed-observed", null]] as const) {
+  test(`advanceIfTerminalOutOfBand: no confirmed close intent with evidence (${state}) never reopens the PR`, async () => {
+    const { engine } = recordingEngine();
+    let reopened = 0;
+    await advanceIfTerminalOutOfBand(intentData(state, "waiting_merge", since).data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+      reopened++;
+      return true;
+    }).catch(() => {});
+    assertEquals(reopened, 0);
+  });
+}
+
+test("advanceIfTerminalOutOfBand: a confirmed close intent reopens the PR and settles the intent", async () => {
   const { engine } = recordingEngine();
   let reopened = 0;
-  const scan = nwfClosedRow(reopenClosedMarker("h1", 1000));
-  await advanceIfTerminalOutOfBand(trackedData(nwfClosedRow(null)), engine, scan, "t", { merged: false, state: "closed" } as any, async () => {
+  const d = intentData("closed-observed");
+  const advanced = await advanceIfTerminalOutOfBand(d.data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
     reopened++;
-    return true;
-  }).catch(() => {});
-  assertEquals(reopened, 0);
-});
-
-test("advanceIfTerminalOutOfBand: an intent-only marker never reopens a closed PR — PR #1673 review", async () => {
-  const { engine } = recordingEngine();
-  let reopened = 0;
-  const row = nwfClosedRow("reopen-pending:h1");
-  await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
-    reopened++;
-    return true;
-  }).catch(() => {});
-  assertEquals(reopened, 0);
-});
-
-test("advanceIfTerminalOutOfBand: a fresh live marker reopens the PR", async () => {
-  const { engine } = recordingEngine();
-  let reopened = 0;
-  const row = nwfClosedRow(reopenClosedMarker("h1", 1000));
-  const seen: number[] = [];
-  const advanced = await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async (_r, _n, since) => {
-    reopened++;
-    seen.push(since);
     return true;
   });
-  assertEquals([advanced, reopened, seen], [true, 1, [1000]]);
+  assertEquals([advanced, reopened], [true, 1]);
+  assertEquals(d.intent("o/r#7"), undefined);
+  assertEquals(d.pr("o/r#7")?.fresh_head_run_head, "h1");
 });
 
-test("advanceIfTerminalOutOfBand (PR #1780 review): an evidence-less confirmed marker never reopens", async () => {
+test("advanceIfTerminalOutOfBand: a terminal owner never reopens on a confirmed close intent", async () => {
   const { engine } = recordingEngine();
   let reopened = 0;
-  const row = nwfClosedRow(reopenClosedMarker("h1"));
-  await advanceIfTerminalOutOfBand(trackedData(row), engine, row, "t", { merged: false, state: "closed" } as any, async () => {
+  await advanceIfTerminalOutOfBand(intentData("closed-observed", "abandoned").data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
     reopened++;
     return true;
   }).catch(() => {});
   assertEquals(reopened, 0);
 });
 
-test("classifyWaveTarget: a closed PR whose live owner holds a reopen marker stays pending", async () => {
-  const state = await withGithub(new Map([[7, "closed"]]), () =>
-    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1", 1000))), "o/r#7", "t"),
-  );
-  assertEquals(state, "pending");
+for (const state of ["closed-observed", "close-requested"]) {
+  test(`classifyWaveTarget: a closed PR whose live owner has a ${state} intent stays pending`, async () => {
+    const res = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(state).data, "o/r#7", "t"));
+    assertEquals(res, "pending");
+  });
+}
+
+test("classifyWaveTarget: a closed PR with no intent (or a terminal owner) is closed", async () => {
+  const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  const terminal = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData("closed-observed", "converged").data, "o/r#7", "t"));
+  assert(plain === "closed" && terminal === "closed");
 });
 
-test("classifyWaveTarget: a closed PR with no marker (or a terminal owner) is closed", async () => {
-  const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(trackedData(nwfClosedRow(null)), "o/r#7", "t"));
-  const terminal = await withGithub(new Map([[7, "closed"]]), () =>
-    classifyWaveTarget(trackedData(nwfClosedRow(reopenClosedMarker("h1", 1000), "converged")), "o/r#7", "t"),
-  );
-  assert(plain === "closed" && terminal === "closed");
+// PR #1791 review: recovery can reopen the PR and settle its intent between the CLOSED read and the intent
+// lookup; the wave must not release a member whose fresh re-read is no longer CLOSED.
+test("classifyWaveTarget: a PR reopened after the CLOSED read stays pending", async () => {
+  let reads = 0;
+  const flipping = new (class extends Map<number, Live> {
+    override get(_n: number): Live {
+      return reads++ === 0 ? "closed" : "open";
+    }
+  })();
+  const r = await withGithub(flipping, () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  assert(r === "pending", r);
 });

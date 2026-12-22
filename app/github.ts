@@ -4145,7 +4145,7 @@ async function ensureFreshHeadRunUnfenced(
     } else {
       // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
-      // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
+      // the caller keeps its close intent (issue #1782) and the merge path reopens or escalates.
       // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
       // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
       // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —

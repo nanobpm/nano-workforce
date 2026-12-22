@@ -4,7 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { adoptsAutoResolveEscalations, inheritExplicitAutoResolveEscalations, promotesAutoResolveEscalationsSource, readAutoResolveEscalationsSource, recordAutoResolveEscalationsSource, resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
@@ -17,7 +17,6 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -1095,9 +1094,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
-        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
-        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
-        fresh_head_run_head: existing.fresh_head_run_head ?? null,
+        // `fresh_head_run_head` (nudge state) is deliberately NOT snapshotted: `reopenRow` never writes
+        // it, so restoring a stale copy would erase a nudge completed while this submit was in flight
+        // (PR #1791 review). The close+reopen intent lives in `pr_close_intents`, keyed by PR (#1782).
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -1218,10 +1217,8 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
-            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
-            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
-            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
-            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
+            // Nudge markers (head/toggle) carry over unchanged. The close+reopen intent is keyed by PR in
+            // `pr_close_intents` (issue #1782), so replacing the owner never moves, clears or restores it.
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -1269,7 +1266,18 @@ async function submitPrCritical(
         } else if (processKey != null) {
           // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
           // #704/#497); publish its `process_key` now that the instance exists.
-          await table.update(parsed.prKey, { process_key: processKey });
+          // Through the process-wide queue (PR #1791 review): an unqueued publish could land between an
+          // owner-bound abandon's null-owner check and its terminal writes, so the abandon would retire this
+          // newly enrolled run and its tasks. Serialised, the abandon wins wholly before (→ the row is already
+          // `abandoned`: refuse to enrol onto it, and the catch below cancels the new instance) or wholly after
+          // (→ its null-owner expectation no longer matches and it writes nothing).
+          await serialTx(data.open(), async () => {
+            const row = await table.get(parsed.prKey);
+            if (row?.status === ABANDONED_STATUS) {
+              throw new Error(`submitPr: ${parsed.prKey} was abandoned (closed on GitHub) before its run could enrol`);
+            }
+            await table.update(parsed.prKey, { process_key: processKey });
+          });
         }
         // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
         // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
@@ -1299,7 +1307,13 @@ async function submitPrCritical(
         // still sees the old terminal row as resubmittable.
         if (reopened && prior) {
           try {
-            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+            // Through the process-wide queue (PR #1791 review): an unqueued restore could re-point
+            // `process_key` between an owner-bound abandon's ownership check and its terminal writes (or
+            // join, and roll back with, that abandon's open transaction on the shared connection).
+            const restoreRow = { ...prior, updated_at: now() };
+            await serialTx(data.open(), async () => {
+              await table.update(parsed.prKey, restoreRow);
+            });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }

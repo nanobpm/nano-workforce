@@ -51,6 +51,10 @@ export function memOpen(stores: Record<string, { rows: any[]; key: string }>, op
     // its `repo_locks` statements are no-ops here (also in the `tx` channels below).
     exec: async (sql: string, params: any[] = []) => {
       if (/"repo_locks"/.test(sql)) return { changed: 0 };
+      // The close-intent history (issue #1782: the terminal-claim tombstone) is tested on real SQLite in
+      // app/closeIntent*.test.ts; here it is a no-op write.
+      if (/^INSERT OR IGNORE INTO "pr_close_attempts"/.test(sql)) return { changed: 1 };
+      if (/^UPDATE "pr_close_attempts" SET "requested_at" = \?/.test(sql)) return { changed: 1 };
       // consumeReview's conditional cursor advance (params: id, ts, key, id, owner, since, status).
       if (/^UPDATE pull_requests SET last_review_id = \?/.test(sql)) {
         const r = stores.pull_requests?.rows.find((x) => x.pr_key === params[2]);

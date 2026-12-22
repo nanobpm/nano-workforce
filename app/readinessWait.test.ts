@@ -82,7 +82,9 @@ function memData(prRows: Row[] = []) {
     const r = db.prepare(sql).run(...(p as any[]));
     return Promise.resolve({ changed: Number(r.changes) });
   };
-  const handle = { exec, tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
+  // No close intents in these doubles (issue #1782): every close-intent read is empty.
+  const query = () => Promise.resolve([]);
+  const handle = { exec, query, tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
   const waitsTable = {
     get: (k: unknown) => Promise.resolve(db.prepare(`SELECT * FROM readiness_waits WHERE pr_key = ?`).get(String(k)) ?? null),
   };

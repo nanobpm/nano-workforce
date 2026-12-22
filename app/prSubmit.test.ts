@@ -1160,8 +1160,10 @@ test("submitPr self-roots root_request_key on the pr_key for a human/webhook sub
   });
 });
 
-for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", null], ["h1", "h1"]] as const) {
-  test(`submitPr resubmit clears a replaced run's reopen ownership (${marker}) — PR #1673 review`, async () => {
+// Issue #1782: the close+reopen intent is keyed by PR in `pr_close_intents`, so replacing the owner never
+// moves, clears or restores it, and the run-scoped `fresh_head_run_head` carries over unchanged.
+for (const marker of ["h1", "toggle-pending:h1@2", null] as const) {
+  test(`submitPr resubmit never touches the close intent and keeps fresh_head_run_head (${marker})`, async () => {
     await withGithubOff(async () => {
       const { data, engine, stores } = captureRoot();
       (stores.pull_requests.rows as unknown[]).push({
@@ -1173,9 +1175,12 @@ for (const [marker, kept] of [["reopen-closed:h1", null], ["reopen-pending:h1", 
         current_round: 3,
         fresh_head_run_head: marker,
       });
+      const intent = { pr_key: "owner/repo#8", state: "closed-observed", head: "h1", requested_at: "t", updated_at: "t" };
+      stores.pr_close_intents = { rows: [intent], key: "pr_key" } as (typeof stores)[string];
       await submitPr(data, engine, { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" });
       const pr = stores.pull_requests.rows[0] as Record<string, unknown>;
-      assertEquals(pr.fresh_head_run_head, kept);
+      assertEquals(pr.fresh_head_run_head, marker);
+      assertEquals(stores.pr_close_intents.rows, [intent]);
     });
   });
 }
@@ -2073,6 +2078,54 @@ test("submitPr handoffFrom: a stale hand-off against a settled row is fenced, a 
   });
 });
 
+// PR #1791 review: `reopenRow` never writes `fresh_head_run_head`, so a failed resubmission's rollback
+// must not restore a stale snapshot of it — a nudge completed while the submit was in flight would
+// be erased, and the next waiting pass could close/reopen the same SHA again.
+test("submitPr rollback never restores a stale fresh_head_run_head over a concurrently completed nudge (#1782)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#81";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 81, url: "https://github.com/owner/repo/pull/81", title: "t", status: "waiting_merge", current_round: 4, process_key: "PI-MERGE", fresh_head_run_head: "old-head" }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const open = () => {
+      const real = memOpen(stores);
+      return {
+        ...real,
+        exec: async (sql: string, ...rest: unknown[]) => {
+          if (/DELETE FROM "pr_adjudications"/.test(sql)) {
+            // A nudge completes for the new head while the submission is in flight.
+            stores.pull_requests.rows[0].fresh_head_run_head = "new-head";
+            throw new Error("boom: reset failed");
+          }
+          return (real as any).exec(sql, ...rest);
+        },
+      };
+    };
+    const data = { table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)), open } as any;
+    const engine = {
+      createInstance: async () => ({ processInstanceKey: "PI-CONV-1" }),
+      cancelInstance: async () => {},
+    } as any;
+    const parsed = { repo: "owner/repo", number: 81, url: "https://github.com/owner/repo/pull/81", prKey: PR_KEY };
+    let threw = false;
+    try {
+      await submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE");
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true);
+    const row = stores.pull_requests.rows[0];
+    assertEquals(row.process_key, "PI-MERGE");
+    assertEquals(row.fresh_head_run_head, "new-head", "the completed nudge survives the rollback");
+  });
+});
+
 // Issue #941 review: if the adjudication reset fails AFTER the atomic reopen advanced `process_key`
 // to the new convergence instance, the rollback cancels that instance — but leaving its key on the
 // row would make the cancelled run the row's "owner". Once tracking derives `abandoned`, the stale
@@ -2410,4 +2463,36 @@ test("a lock-set widening whose instance rollback FAILED is not retried (PR #161
   // Any other error passes through unchanged either way.
   const other = new Error("boom");
   assertEquals(nonRetryableUnlessRolledBack(other, false, "a/b#1"), other);
+});
+
+// PR #1791 review: first-owner publication is serialised with an owner-bound abandon. When the abandon wins
+// (the keyless row is already `abandoned` once the instance exists), the run never enrols onto the retired
+// row: the publish is refused and the just-created instance is rolled back.
+test("submitPr first-submit refuses to enrol onto a row abandoned during createInstance and rolls back", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#78";
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: { rows: [], key: "pr_key" },
+      escalations: { rows: [], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const data = {
+      table: withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key)),
+      open: () => memOpen(stores as any),
+    } as any;
+    const cancelled: string[] = [];
+    const engine = {
+      createInstance: () => {
+        for (const r of stores.pull_requests.rows) if (r.pr_key === PR_KEY) r.status = "abandoned";
+        return Promise.resolve({ processInstanceKey: "PI-78" });
+      },
+      cancelInstance: (input: { processInstanceKey: string }) => {
+        cancelled.push(input.processInstanceKey);
+        return Promise.resolve();
+      },
+    } as any;
+    await assertRejects(() => submitPr(data, engine, { repo: "owner/repo", number: 78, url: "https://github.com/owner/repo/pull/78", prKey: PR_KEY }));
+    assertEquals(cancelled, ["PI-78"]);
+    assertEquals(stores.pull_requests.rows[0]?.process_key ?? null, null, "the abandoned row never gains the new owner");
+  });
 });
