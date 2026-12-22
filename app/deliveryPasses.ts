@@ -19,7 +19,7 @@ import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
 import { type Plan, plans, plansTracking, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { PR_TRACKING_VIEW, prsTracking, submitPr, type TrackedPullRequest } from "./prSubmit.ts";
-import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
+import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
 import { now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 
@@ -721,6 +721,23 @@ export async function pollDeliveryGraphPhase(
       console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
     }
   }
+  // Issue #1884: the instance reconciler folds a `running` row whose instance it cannot see to
+  // `orphaned` — including a graph whose instance COMPLETED normally before this pass recorded it. That
+  // row then never leaves the active list (phase still `Running`). Re-read engine truth for orphaned runs
+  // and settle a COMPLETED instance (with no still-active elements) to `done`, like the pass above would.
+  const orphanedRuns = await data
+    .open()
+    .query<DeliveryGraphRun>(`SELECT * FROM "delivery_graph_runs" WHERE "status" = ? AND "process_key" IS NOT NULL`, [ORPHANED_STATUS]);
+  for (const run of orphanedRuns) {
+    try {
+      if (await settleCompletedOrphanedRun(data, engine, run)) {
+        console.error(`[poller] delivery graph ${run.run_key}: settled an orphaned run whose instance ${run.process_key} COMPLETED to done`);
+      }
+    } catch (err) {
+      inconclusive.add(run.run_key);
+      console.error(`[poller] delivery graph ${run.run_key}: ${err}`);
+    }
+  }
   // Issue #1494: a run stored terminal (`done`/`abandoned`) while its instance still had ACTIVE elements
   // — misclassified before the mismatch guard existed — is reopened to `running` so the pass above follows
   // it from the next poll. Scoped to UNACKNOWLEDGED terminal rows (an operator-dismissed run is filed
@@ -750,6 +767,33 @@ export async function pollDeliveryGraphPhase(
   } catch (err) {
     console.error(`[poller] delivery graph lock sweep: ${err}`);
   }
+}
+
+/** Issue #1884: settle ONE `orphaned` delivery-graph run whose engine instance actually COMPLETED to
+ * `done` (phase `Completed`), releasing its steps' repo locks first. Any other engine state (unknown,
+ * TERMINATED, still ACTIVE, or COMPLETED with active elements) leaves the row untouched. CAS on the
+ * observed `orphaned` status + process key. Returns whether the row was settled. */
+export async function settleCompletedOrphanedRun(
+  data: DataLayer,
+  engine: Pick<EngineClient, "searchProcessInstances" | "searchElementInstances" | "searchVariables" | "publishMessage" | "cancelInstance">,
+  run: DeliveryGraphRun,
+): Promise<boolean> {
+  const processKey = run.process_key;
+  if (!processKey || String(run.status) !== ORPHANED_STATUS) return false;
+  const snapshots = await engine.searchProcessInstances({ processInstanceKeys: [processKey] });
+  const state = snapshots.find((s) => String(s.processInstanceKey) === processKey)?.state ?? null;
+  if (state !== "COMPLETED") return false;
+  if ((await activeElementIdsOf(engine, processKey, state)).length > 0) return false;
+  const derived = deriveDeliveryPhase(state, [], {});
+  const lock = await releaseGraphRunLocksConfirmed(data, engine, run.run_key, 3, processKey);
+  if (!lock.confirmed) throw new Error(`could not release the repo locks of graph run ${run.run_key}: ${lock.error ?? "unknown"}`);
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "delivery_graph_runs" SET "status" = ?, "phase" = ?, "phase_node_id" = NULL, "engine_mismatch" = NULL, "updated_at" = ? WHERE "run_key" = ? AND "status" = ? AND "process_key" = ?`,
+      [derived.status, derived.phase, now(), run.run_key, ORPHANED_STATUS, processKey],
+    );
+  return res.changed > 0;
 }
 
 /** Poll pass (ADR 0005 Decision 7): age out staged delivery-graph proposals whose TTL has elapsed by

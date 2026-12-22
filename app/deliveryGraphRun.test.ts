@@ -861,3 +861,28 @@ test("#1494 settleEndedRunningRun: throws (fail closed) when the mismatch CAS lo
     await assertRejects(() => settleEndedRunningRun(data, engine as never, { run_key: "rk", status: "running", process_key: "PI-9" }), Error, "still has active elements");
   });
 });
+
+test("#1884 pollDeliveryGraphPhase: an orphaned run whose instance COMPLETED settles to done and leaves the active list", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
+    // The instance reconciler folded the row to `orphaned` before the phase pass saw the completion.
+    await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned' WHERE "run_key" = 'rk'`);
+    const { engine } = waitStateEngine({ instance: "COMPLETED", parks: [] });
+    await pollDeliveryGraphPhase(data, engine as never);
+    const row = await runs.get("rk");
+    assertEquals(row?.status, "done");
+    assertEquals(row?.phase, DELIVERY_PHASE.COMPLETED);
+  });
+});
+
+test("#1884 pollDeliveryGraphPhase: an orphaned run whose instance is not COMPLETED stays orphaned", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    await runs.insert({ ...claimRow("running"), process_key: "PI-1" });
+    await data.open().exec(`UPDATE "delivery_graph_runs" SET "status" = 'orphaned' WHERE "run_key" = 'rk'`);
+    const { engine } = waitStateEngine({ instance: "TERMINATED", parks: [] });
+    await pollDeliveryGraphPhase(data, engine as never);
+    assertEquals(String((await runs.get("rk"))?.status), "orphaned");
+  });
+});
