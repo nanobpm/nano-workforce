@@ -23,7 +23,6 @@ import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isCapEscalationQuestion } from "./capReconcile.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
-import { SCOPE_ESCALATION_PREFIX } from "./scopeDecision.ts";
 import { hasUnsupportedScopeRulingMarker, parseScopeRulingMarker, type ScopeRulingEntry, scopeAdjudicationFingerprint, scopeRulingKey } from "./scopeRuling.ts";
 import { isWorkspaceFaultQuestion } from "./workspaceFault.ts";
 
@@ -57,6 +56,29 @@ export interface PrAdjudicationRow {
    *  INSERT-if-absent, so it stays pinned to the ORIGINAL first-hand winner. NULL for a legacy/
    *  uncorrelated answer. */
   source_completion_id: number | null;
+  /** The EXACT question this decision settled (issue #1821, migration 285). NULL for a legacy row, which
+   *  falls back to recovering the question from the PR's escalation history by fingerprint. */
+  question?: string | null;
+}
+
+/** Fingerprint namespace of an ADVISORY (agent / unattributed) answer to a canonical scope question
+ *  (issue #1821). Such an answer is never an operator ruling: it is kept in its own key space — so it
+ *  never occupies the material ruling key (which only an operator may claim) and is never matched by
+ *  {@link matchAdjudication} for replay — and handed to the classifier separately as `scopeAdvisories`.
+ *  Keyed per source completion, so a revert of that completion tombstones exactly its advisory. */
+export const SCOPE_ADVISORY_PREFIX = "scope-advisory:";
+
+/** The advisory fingerprint of an agent/unknown answer to a canonical scope question. */
+export function scopeAdvisoryFingerprint(rulingFingerprint: string, sourceCompletionId: number): string {
+  return `${SCOPE_ADVISORY_PREFIX}${sourceCompletionId}:${rulingFingerprint}`;
+}
+
+/** The ruling fingerprint an advisory row refers to, or undefined for a non-advisory row. */
+export function advisoryRulingFingerprint(fp: string): string | undefined {
+  if (!fp.startsWith(SCOPE_ADVISORY_PREFIX)) return undefined;
+  const rest = fp.slice(SCOPE_ADVISORY_PREFIX.length);
+  const at = rest.indexOf(":");
+  return at < 0 ? undefined : rest.slice(at + 1);
 }
 
 /** The durable key of an adjudicated question: a canonical scope-ruling question (issue #1704) keys by
@@ -204,10 +226,26 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   // A canonical scope question's key is a MATERIAL identity shared across rounds: only a human ruling
   // may occupy it, or an agent answer would claim the immutable row and block the operator's ruling
   // (the agent answer stays in the completion audit).
-  if (scopeAdjudicationFingerprint(question) !== undefined && input.adjudicatedKind?.trim() !== "human") return;
+  const isScopeRuling = scopeAdjudicationFingerprint(question) !== undefined;
   const db = data.open();
   const guard = generationGuard(input.prKey, input.expectedProcessKey);
   const revertGuard = notRevertedGuard(input.sourceCompletionId);
+  // Issue #1821: an agent/unattributed answer to a canonical scope question is ADVISORY — recorded in its
+  // own key space (never the operator-only ruling key) and only when its source completion is known, so a
+  // later revert of that completion can revoke it. An unlinkable advisory is not recorded (fails closed).
+  if (isScopeRuling && input.adjudicatedKind?.trim() !== "human") {
+    if (input.sourceCompletionId == null) return;
+    try {
+      await db.exec(
+        `INSERT INTO "pr_adjudications" ("pr_key","question_fingerprint","answer","adjudicated_by","adjudicated_kind","adjudicated_at","source_completion_id","question")
+         SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql} AND ${revertGuard.sql}`,
+        [input.prKey, scopeAdvisoryFingerprint(fp, input.sourceCompletionId), answer, input.adjudicatedBy?.trim() || null, input.adjudicatedKind?.trim() || null, new Date().toISOString(), input.sourceCompletionId, question, ...guard.params, ...revertGuard.params],
+      );
+    } catch (err) {
+      if (!isUniqueConstraintFence(err)) throw err;
+    }
+    return;
+  }
   try {
     // Conditional INSERT-if-absent: the `... SELECT ? … WHERE <generationGuard>` is atomic, so the
     // ownership check and the insert are ONE statement — a stale straggler's guard is false and the
@@ -220,9 +258,9 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
     // LIVE decision linked to an already-reverted completion that the poller re-auto-applies (issue #806
     // review, Copilot — the revert-before-record ordering). Fenced, the insert affects zero rows.
     const res = await db.exec(
-      `INSERT INTO "pr_adjudications" ("pr_key","question_fingerprint","answer","adjudicated_by","adjudicated_kind","adjudicated_at","source_completion_id")
-       SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql} AND ${revertGuard.sql}`,
-      [input.prKey, fp, answer, input.adjudicatedBy?.trim() || null, input.adjudicatedKind?.trim() || null, new Date().toISOString(), input.sourceCompletionId ?? null, ...guard.params, ...revertGuard.params],
+      `INSERT INTO "pr_adjudications" ("pr_key","question_fingerprint","answer","adjudicated_by","adjudicated_kind","adjudicated_at","source_completion_id","question")
+       SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql} AND ${revertGuard.sql}`,
+      [input.prKey, fp, answer, input.adjudicatedBy?.trim() || null, input.adjudicatedKind?.trim() || null, new Date().toISOString(), input.sourceCompletionId ?? null, question, ...guard.params, ...revertGuard.params],
     );
     if (res.changed > 0) return; // fresh insert won under the current generation
   } catch (err) {
@@ -245,7 +283,36 @@ export async function recordAdjudication(data: DataLayer, input: RecordAdjudicat
   // blank-provenance winner falls through to the blank→known heal (the two preconditions are disjoint,
   // but returning early keeps the healer off a row the revive just settled).
   if (await reviveTombstonedDecision(data, winner[0], answer, input)) return;
+  // Issue #1821: an operator CORRECTION of a live scope ruling supersedes the earlier row.
+  if (isScopeRuling && (await supersedeScopeRuling(data, winner[0], answer, question, input))) return;
   await healBlankProvenance(data, winner[0], answer, input);
+}
+
+/** SUPERSEDE a live operator scope ruling with a NEWER direct operator correction (issue #1821). The
+ *  material ruling key is shared across rounds, so without this the `UNIQUE(pr_key, question_fingerprint)`
+ *  fence kept the FIRST ruling forever and an operator who changed their mind was silently ignored. The
+ *  newer decision wins by completion id (monotonic): the compare-and-set applies only when the incoming
+ *  completion is a FIRST-HAND, non-reverted human answer ({@link firstHandRevivableGuard} — an auto-applied
+ *  replay of the old ruling can never overwrite a correction, nor restore the old one) and its id is
+ *  greater than the row's current source completion. Fenced on the run generation like every write.
+ *  Returns whether the row was superseded. */
+async function supersedeScopeRuling(
+  data: DataLayer,
+  prior: PrAdjudicationRow,
+  answer: string,
+  question: string,
+  input: { prKey: string; adjudicatedBy: string | undefined; adjudicatedKind: string | undefined; expectedProcessKey?: string | undefined; sourceCompletionId?: number | undefined },
+): Promise<boolean> {
+  if (input.sourceCompletionId == null || input.adjudicatedKind?.trim() !== "human") return false;
+  if (prior.invalidated_at != null && prior.invalidated_at.trim() !== "") return false;
+  const guard = generationGuard(input.prKey, input.expectedProcessKey);
+  const firstHand = firstHandRevivableGuard(input.sourceCompletionId);
+  const res = await data.open().exec(
+    `UPDATE "pr_adjudications" SET "answer" = ?, "adjudicated_by" = ?, "adjudicated_kind" = 'human', "adjudicated_at" = ?, "source_completion_id" = ?, "question" = ?
+     WHERE "id" = ? AND "invalidated_at" IS NULL AND ("source_completion_id" IS NULL OR "source_completion_id" < ?) AND ${guard.sql} AND ${firstHand.sql}`,
+    [answer, input.adjudicatedBy?.trim() || null, new Date().toISOString(), input.sourceCompletionId, question, prior.id, input.sourceCompletionId, ...guard.params, ...firstHand.params],
+  );
+  return (res?.changed ?? 0) > 0;
 }
 
 /** REVIVE a TOMBSTONED adjudication with a FRESH, non-reverted answer (issue #806 review). After a human
@@ -275,7 +342,7 @@ async function reviveTombstonedDecision(
   data: DataLayer,
   prior: PrAdjudicationRow,
   answer: string,
-  input: { prKey: string; adjudicatedBy: string | undefined; adjudicatedKind: string | undefined; expectedProcessKey?: string | undefined; sourceCompletionId?: number | undefined },
+  input: { prKey: string; question?: string; adjudicatedBy: string | undefined; adjudicatedKind: string | undefined; expectedProcessKey?: string | undefined; sourceCompletionId?: number | undefined },
 ): Promise<boolean> {
   // Only a tombstoned row is revivable; a live row is owned by the INSERT-if-absent / blank→known heal.
   if (prior.invalidated_at == null || prior.invalidated_at.trim() === "") return false;
@@ -291,9 +358,9 @@ async function reviveTombstonedDecision(
   const guard = generationGuard(input.prKey, input.expectedProcessKey);
   const reviveGuard = firstHandRevivableGuard(input.sourceCompletionId);
   const res = await db.exec(
-    `UPDATE "pr_adjudications" SET "answer" = ?, "adjudicated_by" = ?, "adjudicated_kind" = ?, "adjudicated_at" = ?, "source_completion_id" = ?, "invalidated_at" = NULL
+    `UPDATE "pr_adjudications" SET "answer" = ?, "adjudicated_by" = ?, "adjudicated_kind" = ?, "adjudicated_at" = ?, "source_completion_id" = ?, "invalidated_at" = NULL, "question" = COALESCE(?, "question")
      WHERE "id" = ? AND "invalidated_at" IS NOT NULL AND ${guard.sql} AND ${reviveGuard.sql}`,
-    [answer, nowBy, input.adjudicatedKind?.trim() || null, new Date().toISOString(), input.sourceCompletionId ?? null, prior.id, ...guard.params, ...reviveGuard.params],
+    [answer, nowBy, input.adjudicatedKind?.trim() || null, new Date().toISOString(), input.sourceCompletionId ?? null, input.question?.trim() || null, prior.id, ...guard.params, ...reviveGuard.params],
   );
   return res.changed > 0;
 }
@@ -380,10 +447,15 @@ export async function resetAdjudications(data: DataLayer, prKey: string): Promis
  *  Conditional on `invalidated_at IS NULL` so it is idempotent (a second revert/reset is a no-op) and
  *  never overwrites the first invalidation time. The tombstone is cleared only by `resetAdjudications`
  *  on a fresh-run re-submit. */
-export async function invalidateAdjudication(data: DataLayer, id: number, on?: GatewayDataSource): Promise<void> {
+export async function invalidateAdjudication(data: DataLayer, id: number, on?: GatewayDataSource, replayCompletionId?: number): Promise<void> {
+  // Version fence (issue #1821 review): an operator correction supersedes a ruling IN PLACE, re-pointing
+  // `source_completion_id` at the (newer) correcting completion. A replay can only have replayed a
+  // version whose source completion PREDATES the replay itself, so reverting an OLD replay must not
+  // tombstone a correction installed after it — only the version it actually replayed.
+  const versionFence = replayCompletionId == null ? "" : ` AND ("source_completion_id" IS NULL OR "source_completion_id" < ?)`;
   await (on ?? data.open()).exec(
-    `UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "id" = ? AND "invalidated_at" IS NULL`,
-    [new Date().toISOString(), id],
+    `UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "id" = ? AND "invalidated_at" IS NULL${versionFence}`,
+    replayCompletionId == null ? [new Date().toISOString(), id] : [new Date().toISOString(), id, replayCompletionId],
   );
 }
 
@@ -405,8 +477,11 @@ export async function invalidateAdjudicationByCompletion(data: DataLayer, comple
 
 /** The scope-ruling view the `pr.scope-rulings` task hands the classifier (issue #1794). */
 export interface ScopeRulingsView {
-  /** The ledger (`ScopeRulingEntry[]` as JSON), or null when no live ruling remains. */
+  /** The OPERATOR ruling ledger (`ScopeRulingEntry[]` as JSON), or null when no live ruling remains. */
   scopeRulings: string | null;
+  /** ADVISORY answers (agent / unattributed) to canonical scope questions (`ScopeRulingEntry[]` as JSON,
+   *  issue #1821), kept separate from operator rulings: context only, never a ruling. Null when none. */
+  scopeAdvisories: string | null;
   scopeAnswer: string | null;
   scopeAnsweredBy: string | null;
 }
@@ -423,36 +498,61 @@ function isLiveRow(r: PrAdjudicationRow): boolean {
  *  revert an auto-applied answer (tombstoning its row), and an auto-apply or a crash-retry of
  *  `pr.answer-escalation` can re-fold an older answer into the cached ledger. The durable row is the one
  *  source of truth for "what is currently decided", so:
- *   • every ledger entry is re-derived from a live, OPERATOR (`human`-kind) row: its `answer` is the row's
- *     (the newest decision for that fingerprint wins), never the cached one;
- *   • a tombstoned, agent-kind or missing row drops the entry (a revoked ruling never passes the gate);
- *   • a live operator scope row the cache lost (e.g. a crash between retiring the escalation and the
- *     engine persisting the result) is restored, its decided question taken from the escalation it settled;
- *   • the legacy `scopeAnswer` is dropped when the question in its "Ruling context" no longer has a live row.
- *  `questions` are known decided question texts (prior ledger entries + the PR's escalation rows). */
+ *   • every ruling is derived from a live, OPERATOR (`human`-kind) row keyed by a canonical material
+ *     fingerprint: its `answer` is the row's (a newer operator correction supersedes it in place);
+ *   • only a question carrying the canonical scope-ruling MARKER is a ruling (issue #1821) — the bare
+ *     `Scope integrity:` prefix is free text anyone can type, so it is never trusted;
+ *   • the decided question is the one the row STORED (issue #1821, migration 285); only a legacy row
+ *     without one falls back to `questions` (prior ledger entries + the PR's escalation rows), matched by
+ *     its exact fingerprint;
+ *   • a tombstoned, agent-kind or missing row drops the ruling (a revoked ruling never passes the gate);
+ *   • agent / unattributed answers become `scopeAdvisories` — never rulings — and only while their source
+ *     completion is not revoked (`revokedCompletions`) and no operator ruling decides the same scope;
+ *   • the legacy `scopeAnswer` is dropped when the question in its "Ruling context" no longer has a live row. */
 export function rebuildScopeRulings(
   rows: readonly PrAdjudicationRow[],
   questions: readonly string[],
   prior: { scopeAnswer?: string | null; scopeAnsweredBy?: string | null },
+  opts: { revokedCompletions?: ReadonlySet<number> } = {},
 ): ScopeRulingsView {
+  const liveRows = rows.filter(isLiveRow).sort((a, b) => a.id - b.id);
   const live = new Map<string, PrAdjudicationRow>();
-  for (const r of rows) if (isLiveRow(r)) live.set(r.question_fingerprint, r);
-  const entries = new Map<string, ScopeRulingEntry>();
+  for (const r of liveRows) live.set(r.question_fingerprint, r);
+  // Legacy fallback: fingerprint → decided question text (newest wins) for rows recorded before 285.
+  const legacy = new Map<string, string>();
   for (const raw of questions) {
-    const question = raw.trim();
-    if (question === "" || hasUnsupportedScopeRulingMarker(question)) continue;
-    const isScope = question.startsWith(SCOPE_ESCALATION_PREFIX) || scopeAdjudicationFingerprint(question) !== undefined;
-    if (!isScope) continue;
-    const row = live.get(adjudicationFingerprint(question));
-    if (row === undefined || row.adjudicated_kind !== "human" || typeof row.answer !== "string") continue;
-    // Dedupe by the DURABLE fingerprint (case/whitespace-normalised), so two historical wordings of one
-    // decided question yield ONE entry — the newest wording, carrying its own ledger key.
-    const fp = adjudicationFingerprint(question);
-    const key = scopeRulingKey(question);
-    const marker = parseScopeRulingMarker(question);
-    entries.delete(fp);
-    entries.set(fp, { key, issue: marker?.issue ?? null, material: marker?.material ?? null, answer: row.answer.trim(), answeredBy: "operator", question });
+    const q = raw.trim();
+    if (q === "" || hasUnsupportedScopeRulingMarker(q)) continue;
+    const fp = scopeAdjudicationFingerprint(q);
+    if (fp !== undefined) legacy.set(fp, q);
   }
+  const decidedQuestion = (row: PrAdjudicationRow, rulingFp: string): string | undefined => {
+    const stored = typeof row.question === "string" ? row.question.trim() : "";
+    if (stored === "") return legacy.get(rulingFp);
+    return !hasUnsupportedScopeRulingMarker(stored) && scopeAdjudicationFingerprint(stored) === rulingFp ? stored : undefined;
+  };
+  const toEntry = (question: string, answer: string, answeredBy: string): ScopeRulingEntry => {
+    const marker = parseScopeRulingMarker(question);
+    return { key: scopeRulingKey(question), issue: marker?.issue ?? null, material: marker?.material ?? null, answer: answer.trim(), answeredBy, question };
+  };
+  const entries = new Map<string, ScopeRulingEntry>();
+  for (const row of liveRows) {
+    const fp = row.question_fingerprint;
+    if (row.adjudicated_kind !== "human" || typeof row.answer !== "string" || !fp.startsWith("scope-ruling:")) continue;
+    const question = decidedQuestion(row, fp);
+    if (question !== undefined) entries.set(fp, toEntry(question, row.answer, "operator"));
+  }
+  const advisories = new Map<string, ScopeRulingEntry>();
+  for (const row of liveRows) {
+    const rulingFp = advisoryRulingFingerprint(row.question_fingerprint);
+    if (rulingFp === undefined || entries.has(rulingFp) || typeof row.answer !== "string") continue;
+    if (row.source_completion_id == null || opts.revokedCompletions?.has(row.source_completion_id) === true) continue;
+    const question = decidedQuestion(row, rulingFp);
+    if (question === undefined) continue;
+    advisories.delete(rulingFp);
+    advisories.set(rulingFp, toEntry(question, row.answer, row.adjudicated_kind === "agent" ? "agent" : "unknown"));
+  }
+  const scopeAdvisories = advisories.size === 0 ? null : JSON.stringify([...advisories.values()]);
   const ledger = [...entries.values()];
   let scopeAnswer = typeof prior.scopeAnswer === "string" && prior.scopeAnswer.trim() !== "" ? prior.scopeAnswer : null;
   let scopeAnsweredBy = scopeAnswer === null ? null : (prior.scopeAnsweredBy ?? null);
@@ -461,7 +561,10 @@ export function rebuildScopeRulings(
     const ctx = at < 0 ? "" : scopeAnswer.slice(at + RULING_CONTEXT_SEP.length);
     const nl = ctx.indexOf("\n");
     const decided = nl < 0 ? "" : ctx.slice(nl + 1).trim();
-    const row = decided === "" || hasUnsupportedScopeRulingMarker(decided) ? undefined : live.get(adjudicationFingerprint(decided));
+    // Only a CANONICAL scope question (carrying the ruling marker) can keep a cached answer (issue #1821
+    // review): a markerless `Scope integrity:` text is free text, never a ruling.
+    const decidedFp = decided === "" || hasUnsupportedScopeRulingMarker(decided) ? undefined : scopeAdjudicationFingerprint(decided);
+    const row = decidedFp === undefined ? undefined : live.get(decidedFp);
     const cachedAnswer = (at < 0 ? scopeAnswer : scopeAnswer.slice(0, at)).trim();
     // Fail closed: keep the cached answer only when a live OPERATOR row confirms the same answer for the
     // decided question (an agent-authored or differing live row must not revive a cached approval).
@@ -470,5 +573,5 @@ export function rebuildScopeRulings(
       scopeAnsweredBy = null;
     }
   }
-  return { scopeRulings: ledger.length === 0 ? null : JSON.stringify(ledger), scopeAnswer, scopeAnsweredBy };
+  return { scopeRulings: ledger.length === 0 ? null : JSON.stringify(ledger), scopeAdvisories, scopeAnswer, scopeAnsweredBy };
 }

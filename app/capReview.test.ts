@@ -37,6 +37,7 @@ const DEFAULTS: Record<string, Responder> = {
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
   "pr.scope-rulings": {},
+  "pr.scope-rulings-check": {},
 };
 
 const VARS: Record<string, unknown> = {
