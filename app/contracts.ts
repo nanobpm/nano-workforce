@@ -443,6 +443,13 @@ export const ENV_CONTRACTS = {
     semantics: "Whether to merge with admin override (1/0).",
     default: "0",
   },
+  NANO_PR_GITHUB_HTTP_CLIENT: {
+    category: "env",
+    name: "NANO_PR_GITHUB_HTTP_CLIENT",
+    owner: "app/githubHttpClient.ts",
+    semantics: "On the gh transport, serve submit-path GitHub reads from the shared in-process keep-alive client (on|off).",
+    default: "on",
+  },
   NANO_PR_GITHUB_TRANSPORT: {
     category: "env",
     name: "NANO_PR_GITHUB_TRANSPORT",

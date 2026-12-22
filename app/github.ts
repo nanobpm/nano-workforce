@@ -14,7 +14,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -1330,6 +1331,46 @@ export async function useGh(): Promise<boolean> {
   return mode === "gh" || (mode === "auto" && (await isGhAvailable()));
 }
 
+/** On the gh transport, read `apiPath` through the shared keep-alive client (issue #1858) instead of a
+ * `gh` subprocess, so sequential reads reuse one connection and a dropped connect fails fast. Returns
+ * `undefined` when the client is disabled or holds no token — the caller then falls back to `gh`. */
+export async function readViaHttpClient(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<unknown | undefined> {
+  const r = await readViaHttpClientPage(apiPath, opts);
+  return r === undefined ? undefined : r.json;
+}
+
+/** {@link readViaHttpClient} plus whether the response advertised a `Link: rel="next"` page, so a
+ * capped pager can fail closed on truncation. Like `runGh`, the read honours the transport's default
+ * deadline ({@link githubDeadlineMs}), the ambient cancellation scope ({@link githubCancelSignal}) and a
+ * worker's in-job read retry ({@link scopedReadRetry}, whole-call budget). */
+export async function readViaHttpClientPage(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ json: unknown; hasNext: boolean } | undefined> {
+  if (!githubHttpClientEnabled()) return undefined;
+  const client = sharedGithubHttpClient();
+  // The token lookup counts against the caller's deadline and cancellation (it can wait on `gh auth token`).
+  const started = Date.now();
+  const lookupSignal = githubCancelSignal(AbortSignal.any([AbortSignal.timeout(githubDeadlineMs(opts.timeoutMs)), ...(opts.signal ? [opts.signal] : [])]));
+  if (!(await client.hasToken(lookupSignal))) return undefined;
+  const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? Math.max(1, opts.timeoutMs - (Date.now() - started)) : opts.timeoutMs;
+  return await scopedReadRetry(
+    true,
+    async (left) => {
+      const signal = githubCancelSignal(opts.signal);
+      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? timeoutMs), ...(signal ? { signal } : {}) });
+      if (r.status < 200 || r.status > 299) throw githubHttpError(r, r.body);
+      let json: unknown;
+      try {
+        json = JSON.parse(r.body);
+      } catch (err) {
+        throw new GithubReadError(`github malformed JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { json, hasNext: /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "") };
+    },
+    undefined,
+    opts.signal,
+    timeoutMs,
+  );
+}
+
 /** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
  * token transport's per-response `recordGithubQuota` never sees gh traffic. Sample `gh api
  * rate_limit` (free — it does not count against the quota) so poll pacing works in gh mode too.
@@ -1384,6 +1425,12 @@ export async function fetchPrMeta(
   timeoutMs?: number,
 ): Promise<PrMeta | null> {
   if (await useGh()) {
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    if (viaClient !== undefined) {
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const p = viaClient as { title?: string; body?: string | null; head?: { ref?: string | null }; base?: { ref?: string | null }; created_at?: string | null };
+      return { title: p.title ?? null, body: p.body ?? "", headRef: p.head?.ref ?? null, baseRef: p.base?.ref ?? null, createdAt: p.created_at ?? null };
+    }
     const out = await runGh(
       ["pr", "view", String(number), "--repo", repo, "--json", "title,body,headRefName,baseRefName,createdAt"],{ site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? undefined : { timeoutMs }) },
     );
@@ -2737,6 +2784,23 @@ export async function fetchPrFiles(
   // AbortSignal spans every token-mode page request and body read (#1137 review: the overlap pass
   // awaits this under the repo-wide overlap lock, so a stalled request must not hold it).
   const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken(signal))) {
+    const files: string[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
+      // Fail CLOSED on an unavailable or malformed page: treating it as empty would silently return a
+      // partial list (e.g. a 401-refresh that lost the token mid-pager) and miss an overlap.
+      if (r === undefined) throw new Error(`github pr files unavailable: ${repo}#${number} page ${page} could not be read`);
+      if (!Array.isArray(r.json)) throw new Error(`github pr files malformed: ${repo}#${number} page ${page} is not an array`);
+      const batch: unknown[] = r.json;
+      for (const f of batch) if (typeof f === "object" && f !== null && "filename" in f && typeof f.filename === "string" && f.filename !== "") files.push(f.filename);
+      // Fail CLOSED on truncation, exactly like the token pager: the cap still advertising `rel="next"`
+      // means files beyond 500 were not read, and an incomplete list could miss an overlap.
+      if (page === 5 && r?.hasNext) throw new Error(`github pr files truncated: ${repo}#${number} exceeds 500-file paging cap`);
+      if (batch.length < 100 || !r?.hasNext) break;
+    }
+    return files;
+  }
   if (await useGh()) {
     const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "files"], { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2899,6 +2963,9 @@ export async function fetchPrHead(
     maintainerCanModify: j.maintainer_can_modify === true,
   });
   if (await useGh()) {
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    if (viaClient !== undefined) return parse(viaClient as PullHead);
     const out = await runGh(["api", `repos/${repo}/pulls/${number}`, "-H", "Accept: application/vnd.github+json"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     return parse(JSON.parse(out) as PullHead);
@@ -6195,7 +6262,10 @@ export async function fetchBaseRequiresLinearHistory(
   const branchPath = encodeURIComponent(branch);
   const read = async (apiPath: string, site: string): Promise<unknown | undefined> => {
     try {
-      if (await useGh()) return JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      if (await useGh()) {
+        const viaClient = await readViaHttpClient(apiPath, { site, timeoutMs });
+        return viaClient !== undefined ? viaClient : JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      }
       if (!token) return undefined;
       const r = await githubFetch(`https://api.github.com/${apiPath}`, {
         site,
