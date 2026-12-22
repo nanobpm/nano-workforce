@@ -189,11 +189,17 @@ the worker fence says held), and do not bother writing a result.
    merely mentioned in the evidence or context) against the closing reference, comparing the
    `owner/repo` part case-insensitively (a local `#N`
    means this PR's repository), as well as its material scope; a ruling for one
-   repository never clears an issue in another. Evaluate every closing reference independently, then return **one** verdict —
-   `scopeBlocked: false` only when **every** closing issue is either fully delivered or
-   covered by an `operator` ruling that permits closing it.
-   - The answer is followed by a **"Ruling context"** block: the exact scope question it
-     decided (affected issue, undelivered remainder, material evidence). The ruling applies
+   repository never clears an issue in another. Evaluate every closing reference independently, then
+   aggregate into **one** verdict: `scopeBlocked: true` when **any** closing issue has a
+   **confirmed** delivery gap not covered by an `operator` ruling; otherwise, when some issue's
+   delivery is only **uncertain**, apply the uncertainty policy below (`scopeUncertain`) instead
+   of blocking; `scopeBlocked: false` (with no uncertainty) only when **every** closing issue is
+   either fully delivered or covered by an `operator` ruling that permits closing it.
+   - **Where the decided question lives.** A `scopeRulings` ledger entry carries a bare
+     `answer` and its decided question in its own `question` field — read the affected issue
+     and material scope from that field. Only the legacy `scopeAnswer` has the decided question
+     appended after its answer as a **"Ruling context"** block. Either way it is the exact scope
+     question the answer decided (affected issue, undelivered remainder, material evidence). The ruling applies
      **only** to that issue and that material scope. If the PR now closes a different issue,
      or the remainder/evidence has materially changed, the ruling does **not** cover it —
      escalate again with the typed request (step 6).

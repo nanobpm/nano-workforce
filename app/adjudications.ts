@@ -23,7 +23,7 @@ import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { questionFingerprint } from "./github.ts";
 import { SCOPE_ESCALATION_PREFIX } from "./scopeDecision.ts";
-import { parseScopeRulingMarker, type ScopeRulingEntry, scopeAdjudicationFingerprint, scopeRulingKey } from "./scopeRuling.ts";
+import { hasUnsupportedScopeRulingMarker, parseScopeRulingMarker, type ScopeRulingEntry, scopeAdjudicationFingerprint, scopeRulingKey } from "./scopeRuling.ts";
 import { isWorkspaceFaultQuestion } from "./workspaceFault.ts";
 
 /** One durable human adjudication of a convergence question, keyed by `(pr_key, question_fingerprint)`
@@ -434,7 +434,7 @@ export function rebuildScopeRulings(
   const entries = new Map<string, ScopeRulingEntry>();
   for (const raw of questions) {
     const question = raw.trim();
-    if (question === "") continue;
+    if (question === "" || hasUnsupportedScopeRulingMarker(question)) continue;
     const isScope = question.startsWith(SCOPE_ESCALATION_PREFIX) || scopeAdjudicationFingerprint(question) !== undefined;
     if (!isScope) continue;
     const row = live.get(adjudicationFingerprint(question));
@@ -451,7 +451,7 @@ export function rebuildScopeRulings(
     const ctx = at < 0 ? "" : scopeAnswer.slice(at + RULING_CONTEXT_SEP.length);
     const nl = ctx.indexOf("\n");
     const decided = nl < 0 ? "" : ctx.slice(nl + 1).trim();
-    const row = decided === "" ? undefined : live.get(adjudicationFingerprint(decided));
+    const row = decided === "" || hasUnsupportedScopeRulingMarker(decided) ? undefined : live.get(adjudicationFingerprint(decided));
     const cachedAnswer = (at < 0 ? scopeAnswer : scopeAnswer.slice(0, at)).trim();
     // Fail closed: keep the cached answer only when a live OPERATOR row confirms the same answer for the
     // decided question (an agent-authored or differing live row must not revive a cached approval).

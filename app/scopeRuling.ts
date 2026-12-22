@@ -220,6 +220,15 @@ export function parseScopeRulingMarker(question: string | null | undefined): { i
   return m ? { issue: Number(m[1]), material: m[2] } : undefined;
 }
 
+/** Whether a question carries a scope-ruling marker this build does not support (e.g. a retired
+ *  version, or a malformed one). Such a question is NOT markerless: falling back to its text key would
+ *  let a ruling decided under a retired material identity carry into later rounds (issue #1794 review),
+ *  so every ledger/fallback consumer must reject it. A genuinely markerless question returns false. */
+export function hasUnsupportedScopeRulingMarker(question: string | null | undefined): boolean {
+  if (typeof question !== "string") return false;
+  return /<!--\s*nwf:scope-ruling[^>]*-->/u.test(question) && parseScopeRulingMarker(question) === undefined;
+}
+
 /** The adjudication fingerprint of a canonical scope question (material identity), or undefined for
  *  any other question (which keeps the #806 text fingerprint). */
 export function scopeAdjudicationFingerprint(question: string | null | undefined): string | undefined {
@@ -316,7 +325,7 @@ export function recordScopeRuling(prior: unknown, input: { question: string | nu
   const entries = parseScopeRulings(prior);
   const question = typeof input.question === "string" ? input.question.trim() : "";
   const answer = typeof input.answer === "string" ? input.answer.trim() : "";
-  if (question === "" || answer === "") return undefined;
+  if (question === "" || answer === "" || hasUnsupportedScopeRulingMarker(question)) return undefined;
   const key = scopeRulingKey(question);
   // A REPLAY (a redelivered, already-retired answer) never overwrites a live entry for the same key: a
   // newer first-hand correction must not be silently restored to the older decision.

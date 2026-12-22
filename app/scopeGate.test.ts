@@ -323,6 +323,7 @@ test("#1704: a free-form (untyped) needs_input answer is never promoted to a sco
 // ── Issue #1794: every live ruling reaches the classifier, not just the latest ─────────────────────
 
 test("#1794: sequential operator rulings for two closing issues BOTH reach the classifier (scopeRulings)", async () => {
+  const store: { question: string; answer: string }[] = [];
   const req = (issue: number) => ({ issue, remainder: `harnesses for #${issue} deferred`, evidence: [`harness for #${issue}`] });
   const { engine, seen } = await boot({
     "senior:scope-classify": [
@@ -335,11 +336,13 @@ test("#1794: sequential operator rulings for two closing issues BOTH reach the c
       const issue = Number(job.variables.scopeRulingIssue);
       return { escalated: true, scopePending: true, question: scopeRulingQuestion({ repo: "nanobpm/nano-bpm", prNumber: 1984, req: req(issue) }), scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null };
     },
-    // Mirrors the real worker: fold this ruling into the ledger read from process scope.
-    "pr.answer-escalation": (job) => ({
-      answeredBy: "operator",
-      nextScopeRulings: recordScopeRuling(job.variables.scopeRulings, { question: String(job.variables.question), answer: String(job.variables.answer), answeredBy: "operator" }),
-    }),
+    // Mirrors the real workers: pr.answer-escalation only records the answered escalation (the durable
+    // store); pr.scope-rulings rebuilds the ledger from that store before each classification.
+    "pr.answer-escalation": (job) => {
+      store.push({ question: String(job.variables.question), answer: String(job.variables.answer) });
+      return { answeredBy: "operator" };
+    },
+    "pr.scope-rulings": () => ({ scopeRulings: store.reduce<string | null>((l, r) => recordScopeRuling(l, { ...r, answeredBy: "operator" }) ?? l, null) }),
   });
   for (const answer of ["Close #1960, rest is a non-goal", "Close #1961 too"]) {
     const open = await engine.openUserTasks();

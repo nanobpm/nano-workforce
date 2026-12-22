@@ -24,7 +24,6 @@ import { runGh, useGh } from "../../app/github.ts";
 import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
-import { recordScopeRuling } from "../../app/scopeRuling.ts";
 import { serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -328,24 +327,9 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       scopeNoteDeps,
     );
   }
-  // Fold THIS scope ruling into the ledger of every live ruling (issue #1794): `scopeAnswer` carries
-  // only the latest, so with sequential rulings for two closing issues the classifier would lose the
-  // earlier one and re-raise it. The ledger is keyed by affected issue + material fingerprint.
-  // Only an OPERATOR answer is a ruling: a later agent/unattributed answer to the same question must not
-  // replace a live operator entry (it still reaches the classifier via `scopeAnswer`/`scopeAnsweredBy`).
-  // Key the entry on the PERSISTED escalation question (the one the operator actually decided). Only
-  // two deliveries may record: the one whose guarded UPDATE retired the row (a first-hand answer, which
-  // supersedes an older entry for the same key), or an exact-id crash retry whose stored row is
-  // `answered` with THIS answer (a replay, which never overwrites a live entry). A stale escalation, a
-  // row answered with different text, or a missing row records nothing — never the token's question.
-  if (job.variables.scopePending === true && isOperatorDecision(answeredBy)) {
-    const persisted = retiredNow ? target?.question : crashRetry ? (await escs.find({ pr_key: prKey })).find((e) => e.id === escalationId)?.question : undefined;
-    const question = nonBlank(persisted);
-    if (question !== undefined) {
-      const nextScopeRulings = recordScopeRuling(job.variables.scopeRulings, { question, answer, answeredBy }, { replay: !retiredNow });
-      if (nextScopeRulings !== undefined) return { answeredBy, nextScopeRulings };
-    }
-  }
+  // No ledger fold here (issue #1794 review): `pr.scope-rulings` rebuilds the classifier's ruling ledger
+  // from the persisted escalation + adjudication rows before every classification, so this task is not a
+  // second writer of `scopeRulings`.
   return { answeredBy };
 }
 

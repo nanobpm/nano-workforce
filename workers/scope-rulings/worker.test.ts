@@ -85,3 +85,14 @@ test("a cached legacy scopeAnswer is dropped when the live operator row decided 
   assertEquals(view.scopeAnswer, null);
   assertEquals(view.scopeAnsweredBy, null);
 });
+
+test("a question with a RETIRED/unsupported marker is rejected in the ledger and the scopeAnswer fallback, but a markerless one is kept", () => {
+  const retired = q(12).replace("nwf:scope-ruling v=2", "nwf:scope-ruling v=1");
+  const view = rebuildScopeRulings([row(retired, "close it")], [retired], { scopeAnswer: ctx("close it", retired), scopeAnsweredBy: "operator" });
+  assertEquals(view, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  assertEquals(recordScopeRuling(null, { question: retired, answer: "close it", answeredBy: "operator" }), undefined);
+  const plain = "Scope integrity: may this PR close #12?";
+  const kept = rebuildScopeRulings([row(plain, "close it")], [plain], { scopeAnswer: ctx("close it", plain), scopeAnsweredBy: "operator" });
+  assertEquals(parseScopeRulings(kept.scopeRulings).map((e) => e.answer), ["close it"]);
+  assertEquals(kept.scopeAnswer, ctx("close it", plain));
+});

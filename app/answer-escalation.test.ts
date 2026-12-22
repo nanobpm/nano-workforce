@@ -751,67 +751,13 @@ test("#1109: a retry after the escalation was already retired still reports the 
 
 const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, req: { issue, remainder: "rest deferred", evidence: [] } });
 
-test("#1794: a scope answer folds into the prior scopeRulings ledger, keeping the earlier issue's ruling", async () => {
+test("#1794 review: pr.answer-escalation is not a second ledger writer (pr.scope-rulings rebuilds it from storage)", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
   completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const job = scopeJob(41);
   job.variables.question = q(1961);
-  job.variables.scopeRulings = recordScopeRuling(null, { question: q(1960), answer: "close 1960", answeredBy: "operator" });
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(out.answeredBy, "operator");
-  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => [r.issue, r.answer, r.answeredBy]), [[1960, "close 1960", "operator"], [1961, "MVP scope agreed", "operator"]]);
-});
-
-test("#1794 review: a NON-operator scope answer never replaces a live operator ruling in the ledger", async () => {
-  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1960) }]);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
-  const job = scopeJob(41);
-  job.variables.question = q(1960);
-  job.variables.scopeRulings = recordScopeRuling(null, { question: q(1960), answer: "close 1960", answeredBy: "operator" });
-  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(out.answeredBy, "agent");
-  assertEquals(out.nextScopeRulings, undefined, "the ledger is left untouched, so the operator entry survives");
-});
-
-test("#1794 review: the ledger keys the PERSISTED escalation question, not the resumed token's question", async () => {
-  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
-  const job = scopeJob(41);
-  job.variables.question = q(1960); // drifted token question
-  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => r.issue), [1961]);
-});
-
-test("#1794 review: a retry after the row was retired keys the ledger on that escalation's persisted question by id", async () => {
-  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "answered", answer: "MVP scope agreed", question: q(1961) }]);
-  completions.push({ id: 44, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
-  const job = scopeJob(44);
-  job.variables.escalationId = 9;
-  job.variables.question = q(1960);
-  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(parseScopeRulings(out.nextScopeRulings).map((r) => r.issue), [1961]);
-});
-
-test("#1794 review: a stale escalation (or one answered with different text) records no ruling and never falls back to the token question", async () => {
-  for (const row of [{ status: "stale", answer: "MVP scope agreed" }, { status: "answered", answer: "a different answer" }]) {
-    const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", question: q(1961), ...row }]);
-    completions.push({ id: 45, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
-    const job = scopeJob(45);
-    job.variables.escalationId = 9;
-    job.variables.question = q(1960);
-    const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-    assertEquals(out.nextScopeRulings, undefined, row.status);
-  }
-});
-
-test("#1794 review: a replayed (already-retired) operator answer never overwrites a newer ruling for the same key", async () => {
-  const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "answered", answer: "old ruling", question: q(1961) }]);
-  completions.push({ id: 46, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "old ruling" }) });
-  const job = scopeJob(46);
-  job.variables.escalationId = 9;
-  job.variables.scopeRulings = recordScopeRuling(null, { question: q(1961), answer: "corrected ruling", answeredBy: "operator" });
-  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(out.nextScopeRulings, undefined, "the newer correction survives the replay");
+  assertEquals(out, { answeredBy: "operator" });
 });
 
 test("parseScopeRulings drops entries whose issue/material are missing or mistyped (#1794)", () => {
