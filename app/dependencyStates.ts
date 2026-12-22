@@ -34,8 +34,11 @@ export interface DependencyRef {
 export type DependencyGraphqlPost = (query: string) => Promise<unknown>;
 
 
+/** The ONE canonical handle key: GitHub slugs are case-insensitive, so every map (cache, queue,
+ * in-flight, fence) keys on the lower-cased handle — two casings of one dependency never split into
+ * separate entries that a {@link DependencyStateBatcher.forget} fence could leave stranded (PR #1867). */
 function handleOf(ref: DependencyRef): string {
-  return `${ref.repo}#${ref.number}`;
+  return `${ref.repo}#${ref.number}`.toLowerCase();
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -132,7 +135,8 @@ export class DependencyStateBatcher {
   }
 
   /** The state of `ref`: cached, or from the next batched query. `null` = the batch could not say. */
-  lookup(ref: DependencyRef): Promise<DependencyState | null> {
+  lookup(input: DependencyRef): Promise<DependencyState | null> {
+    const ref: DependencyRef = { repo: input.repo.toLowerCase(), number: input.number };
     const handle = handleOf(ref);
     const hit = this.#cache.get(handle);
     if (hit !== undefined && (hit.state === "closed" || this.#now() - hit.at < this.#ttlMs)) return Promise.resolve(hit.state);
@@ -154,20 +158,19 @@ export class DependencyStateBatcher {
   /** Drop the cached state of `repo#number` (case-insensitive) so the next lookup reads fresh — the
    * merge wake calls this so a woken probe never reuses a pre-merge `pending` (PR #1867 review). */
   forget(repo: string, number: number): void {
-    const want = `${repo}#${number}`.toLowerCase();
-    for (const h of [...this.#cache.keys()]) if (h.toLowerCase() === want) this.#cache.delete(h);
+    const want = handleOf({ repo, number });
+    this.#cache.delete(want);
     // Fence a read already SENT: later lookups start a fresh read instead of joining it, and its
     // (pre-wake) answer is never cached. A read still queued (unsent) will read post-wake state anyway.
-    for (const h of [...this.#inflight.keys()]) {
-      if (h.toLowerCase() !== want || this.#queue.has(h)) continue;
-      this.#inflight.delete(h);
+    if (this.#inflight.has(want) && !this.#queue.has(want)) {
+      this.#inflight.delete(want);
       if (this.#generation.size >= CACHE_MAX) this.#generation.clear();
       this.#generation.set(want, this.#gen(want) + 1);
     }
   }
 
   #gen(handle: string): number {
-    return this.#generation.get(handle.toLowerCase()) ?? 0;
+    return this.#generation.get(handle) ?? 0;
   }
 
   async #flush(): Promise<void> {

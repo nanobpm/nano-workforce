@@ -176,3 +176,27 @@ test("#1509 a lookup arriving while the batch is in flight joins it instead of r
   release({ data: { r0: { n1: { __typename: "Issue", state: "CLOSED" } } } });
   assertEquals(await Promise.all([first, second]), ["closed", "closed"]);
 });
+
+test("#1808 mixed-case handles share one key: a forget() during a sent read never strands a cached pending", async () => {
+  let now = 0;
+  const releases: Array<(v: unknown) => void> = [];
+  const post = () => new Promise<unknown>((r) => releases.push(r));
+  const batcher = new DependencyStateBatcher(post, { windowMs: 1, ttlMs: 100, now: () => now });
+  const sent = batcher.lookup({ repo: "O/R", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  const joined = batcher.lookup({ repo: "o/r", number: 1 });
+  assertEquals(releases.length, 1, "both casings join one read");
+  batcher.forget("o/r", 1);
+  const fresh = batcher.lookup({ repo: "o/r", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(releases.length, 2, "post-forget lookup starts a fresh read");
+  releases[0]({ data: { r0: { n1: { __typename: "Issue", state: "OPEN" } } } });
+  releases[1]({ data: { r0: { n1: { __typename: "Issue", state: "OPEN" } } } });
+  assertEquals(await Promise.all([sent, joined, fresh]), ["pending", "pending", "pending"]);
+  now = 1000; // past the TTL: the next lookup must re-read, not reuse a stranded in-flight pending
+  const later = batcher.lookup({ repo: "O/R", number: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(releases.length, 3);
+  releases[2]({ data: { r0: { n1: { __typename: "Issue", state: "CLOSED" } } } });
+  assertEquals(await later, "closed");
+});
