@@ -405,6 +405,26 @@ components:
             description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        friction:
+          type: object
+          additionalProperties: false
+          required:
+            - watermark
+            - lagMs
+          description: >-
+            The friction sweep's catch-up state (issue #1831): the watermark (last swept instant) and
+            how far it lags now. The sweep reads a larger page budget only while the lag exceeds the sweep
+            interval (NANO_FRICTION_INTERVAL) plus 6h, i.e. 18h at the default 12h cadence; a lag of
+            about one interval is normal.
+          properties:
+            watermark:
+              type: string
+              nullable: true
+              description: The last swept instant; null before the first sweep.
+            lagMs:
+              type: integer
+              nullable: true
+              description: now − watermark in milliseconds; null before the first sweep.
         version:
           type: object
           additionalProperties: false
@@ -1769,7 +1789,7 @@ components:
     ComputeMetrics:
       type: object
       description: Compute metrics over a set of foreground Bash commands (issue 1557). CPU/wall/RSS aggregate MEASURED commands only — unmeasured is not zero. RSS is a per-command OS maximum (max and nearest-rank P95), never summed.
-      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState]
+      required: [commands, measured, coverage, cpuSeconds, wallSeconds, cpuSecondsPerCommand, wallSecondsPerCommand, maxRssBytes, p95RssBytes, byStatus, byMeasurementState, gibSeconds, partialGibSeconds, memorySampled, memoryPartial, memoryCoverage, memoryCoveredSeconds, byMemoryState]
       properties:
         commands: { type: integer }
         measured: { type: integer }
@@ -1782,6 +1802,13 @@ components:
         p95RssBytes: { type: number, nullable: true }
         byStatus: { type: object, additionalProperties: { type: integer } }
         byMeasurementState: { type: object, additionalProperties: { type: integer } }
+        gibSeconds: { type: number, nullable: true, description: "Sampled memory-seconds (issue 1825) — the sum of measured rssMiBMs / 1024000 over sampled AND partial commands. Additive per-process RSS (shared pages counted per process), NOT physical host memory; never peak × duration, never extrapolated. Null when commands exist but none was sampled (unknown, not zero)." }
+        partialGibSeconds: { type: number, nullable: true, description: "The part of gibSeconds from partial samples (an undercount of those commands)." }
+        memorySampled: { type: integer, description: "Commands with a complete memory sample." }
+        memoryPartial: { type: integer, description: "Commands with a partial memory sample." }
+        memoryCoverage: { type: number, nullable: true, description: "(memorySampled + memoryPartial) / commands." }
+        memoryCoveredSeconds: { type: number, nullable: true, description: "Sampled time behind gibSeconds." }
+        byMemoryState: { type: object, additionalProperties: { type: integer }, description: "Commands by memory-sample state: sampled, partial, none (no sample: legacy worker, unsupported platform or short command), unknown_version, malformed, unmeasured." }
     ComputeGroup:
       allOf:
         - $ref: "#/components/schemas/ComputeMetrics"
@@ -1791,7 +1818,7 @@ components:
             key: { type: string }
     ComputePoint:
       type: object
-      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes]
+      required: [t, commands, measured, cpuSeconds, wallSeconds, maxRssBytes, gibSeconds, memorySampled, memoryPartial]
       properties:
         t: { type: string }
         commands: { type: integer }
@@ -1799,6 +1826,9 @@ components:
         cpuSeconds: { type: number, nullable: true }
         wallSeconds: { type: number, nullable: true }
         maxRssBytes: { type: number, nullable: true }
+        gibSeconds: { type: number, nullable: true }
+        memorySampled: { type: integer }
+        memoryPartial: { type: integer }
     ComputeCollection:
       type: object
       description: Compute-usage collection health (issue 1557) — distinct from measurement coverage.
@@ -1843,6 +1873,52 @@ components:
         filters: { type: object, additionalProperties: { type: string } }
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeExecution:
+      type: object
+      required: [producedAt, command, kind, scope, repo, repoSource, model, agent, worker, stage, status, measurementState, cpuSeconds, wallSeconds, maxRssBytes, agentInstanceKey, historyItemKey, processInstanceKey, rootProcessInstanceKey, processDefinitionId, jobKey, elementInstanceKey, history, transcriptPath]
+      properties:
+        producedAt: { type: string }
+        command: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        repo: { type: string }
+        repoSource: { type: string }
+        model: { type: string }
+        agent: { type: string }
+        worker: { type: string }
+        stage: { type: string }
+        status: { type: string }
+        measurementState: { type: string }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+        agentInstanceKey: { type: string }
+        historyItemKey: { type: string }
+        processInstanceKey: { type: string, nullable: true }
+        rootProcessInstanceKey: { type: string, nullable: true }
+        processDefinitionId: { type: string, nullable: true }
+        jobKey: { type: string, nullable: true }
+        elementInstanceKey: { type: string, nullable: true }
+        history: { type: string, enum: [available, expired] }
+        transcriptPath: { type: string, nullable: true, description: "App-relative Cockpit route focused on the owning process and this row's agent run; null once the history expired or the row is unlinked." }
+    ComputeExecutionsPage:
+      type: object
+      required: [since, from, to, filters, sort, items, page, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        sort: { type: string, enum: [cpu, wall, rss] }
+        items: { type: array, items: { $ref: "#/components/schemas/ComputeExecution" } }
+        page:
+          type: object
+          required: [totalItems, limit, nextCursor]
+          properties:
+            totalItems: { type: integer, description: "Rows matching the filters in the window (all pages)." }
+            limit: { type: integer }
+            nextCursor: { type: string, nullable: true, description: "Opaque cursor for the next page; null on the last page." }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeTestEconomics:
       type: object
@@ -1941,6 +2017,89 @@ components:
         model: { type: object, additionalProperties: true }
         caveat: { type: string }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    HostMemorySample:
+      type: object
+      description: "One hostMemory v1 sample (issue 1824, wire contract hostMemory.v1 in app/contracts.ts) — a simultaneous host measurement from a worker host's supervisor. Unsupported metrics are null, never zero. workerTreeRssBytes is the summed RSS of the live worker process trees at sampledAt — an ESTIMATE (shared pages are counted once per process)."
+      required: [version, host, sampledAt, source, totalBytes, availableBytes, workerTreeRssBytes, workerCount, missingWorkerCount, swapUsedBytes, swapInBytesPerSec, swapOutBytesPerSec, pressure, pressureSource]
+      properties:
+        version: { type: integer, enum: [1] }
+        host: { type: string, description: "The worker host (must be an enrolled worker host)." }
+        sampledAt: { type: string, description: "UTC ISO timestamp of the measurement." }
+        source: { type: string, description: "Producer token, e.g. c8ctl-plugin-nano." }
+        totalBytes: { type: integer, nullable: true }
+        availableBytes: { type: integer, nullable: true }
+        workerTreeRssBytes: { type: integer, nullable: true }
+        workerCount: { type: integer, nullable: true }
+        missingWorkerCount: { type: integer, nullable: true, description: "Workers whose process tree could not be measured (partial coverage)." }
+        swapUsedBytes: { type: integer, nullable: true }
+        swapInBytesPerSec: { type: number, nullable: true }
+        swapOutBytesPerSec: { type: number, nullable: true }
+        pressure: { type: string, nullable: true, enum: [normal, warning, critical, null] }
+        pressureSource: { type: string, nullable: true, description: "The platform signal pressure was normalised from, e.g. linux-psi or macos-memory-pressure." }
+    HostMemoryBatch:
+      type: object
+      description: A batch of hostMemory v1 samples (at most 1000). Samples are validated one by one; a bad sample is rejected by index without breaking the batch, so items are loosely typed here.
+      required: [samples]
+      properties:
+        samples:
+          type: array
+          maxItems: 1000
+          items:
+            description: A hostMemory v1 sample (see HostMemorySample).
+    HostMemoryIngestResult:
+      type: object
+      required: [accepted, duplicates, rejected]
+      properties:
+        accepted: { type: integer }
+        duplicates: { type: integer, description: "Samples already stored for the same host and sampledAt (ignored)." }
+        rejected: { type: array, items: { $ref: "#/components/schemas/GithubAgentCallRejection" } }
+    HostMemoryPoint:
+      type: object
+      description: One history bucket. A bucket with samples = 0 is a GAP (every value null) — never zero and never bridged.
+      required: [t, samples, workerTreeRssBytesMax, availableBytesMin, totalBytes, swapUsedBytesMax, swapInBytesPerSecMax, swapOutBytesPerSecMax, pressure, partial, coverageUnknown]
+      properties:
+        t: { type: string }
+        samples: { type: integer }
+        workerTreeRssBytesMax: { type: integer, nullable: true }
+        availableBytesMin: { type: integer, nullable: true }
+        totalBytes: { type: integer, nullable: true }
+        swapUsedBytesMax: { type: integer, nullable: true }
+        swapInBytesPerSecMax: { type: number, nullable: true }
+        swapOutBytesPerSecMax: { type: number, nullable: true }
+        pressure: { type: string, nullable: true, description: "The worst normalised pressure sampled in the bucket." }
+        partial: { type: boolean, description: "Some worker trees were not measured in this bucket." }
+        coverageUnknown: { type: boolean, description: "Some samples in this bucket did not report missingWorkerCount, so coverage is unknown (never shown as complete)." }
+    HostMemoryHost:
+      type: object
+      required: [host, status, latestAgeS, latest, currentWorkerTreeRssBytes, peakWorkerTreeRssBytes, peakAt, partialCoverage, unknownCoverage, sampledBuckets, missingBuckets, series]
+      properties:
+        host: { type: string }
+        status: { type: string, enum: [live, stale, offline] }
+        latestAgeS: { type: integer, nullable: true }
+        latest:
+          nullable: true
+          allOf: [{ $ref: "#/components/schemas/HostMemorySample" }]
+        currentWorkerTreeRssBytes: { type: integer, nullable: true }
+        peakWorkerTreeRssBytes: { type: integer, nullable: true }
+        peakAt: { type: string, nullable: true }
+        partialCoverage: { type: boolean }
+        unknownCoverage: { type: boolean, description: "Some samples in range did not report worker coverage (missingWorkerCount null)." }
+        sampledBuckets: { type: integer }
+        missingBuckets: { type: integer }
+        series: { type: array, items: { $ref: "#/components/schemas/HostMemoryPoint" } }
+    HostMemorySummary:
+      type: object
+      description: Host memory pressure, sampled concurrent worker RSS and swap per host (issue 1824).
+      required: [since, generatedAt, bucketSeconds, staleAfterSeconds, offlineAfterSeconds, retentionDays, rssIsEstimate, hosts]
+      properties:
+        since: { type: string }
+        generatedAt: { type: string }
+        bucketSeconds: { type: integer }
+        staleAfterSeconds: { type: integer }
+        offlineAfterSeconds: { type: integer }
+        retentionDays: { type: integer }
+        rssIsEstimate: { type: boolean }
+        hosts: { type: array, items: { $ref: "#/components/schemas/HostMemoryHost" } }
     GithubAgentCallBatch:
       type: object
       description: A batch of agent GitHub-call records from the supervisor's gh broker (issue 1345, wire contract githubUsage.agentCalls in app/contracts.ts). Records are validated one by one — a bad record is rejected without breaking the batch, so `records` items are loosely typed here.
@@ -8062,6 +8221,121 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
+  /compute/executions:
+    get:
+      operationId: listComputeExecutions
+      x-cli:
+        command: [compute, executions]
+        table:
+          columns: [producedAt, command, kind, repo, agent, stage, status, cpuSeconds, wallSeconds, maxRssBytes, agentInstanceKey, historyItemKey, history]
+      summary: The individual foreground Bash commands behind a compute aggregate (issue 1560) — most expensive first by CPU, wall time or max RSS (unmeasured last), with stable keyset pagination. Each row carries workflow/agent/Agent History identifiers, classification and counters (never the command, its output or environment) and a Cockpit link to its transcript while the engine retains the history (`history` is `expired` after). Same window and filters as getComputeSummary.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [cpu, wall, rss]
+          description: "Order by CPU time, wall time or max RSS, descending (default cpu)."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: string }
+          example: "50"
+          description: "Page size, 1-200 (default 50). A blank value is rejected (400)."
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          example: "WzEwMDAsIkEiLCJoIl0"
+          description: "The `page.nextCursor` of the previous page; it carries page 1's time window, so later pages read the same window. A blank or foreign-range cursor is rejected (400)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [PENDING, COMMITTED, DISCARDED, unknown] }
+          description: "Only commands with this commit status."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          description: "Only commands whose repo was resolved this way."
+      responses:
+        "200":
+          description: One page of executions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeExecutionsPage"
+        "400":
+          description: Unknown range, sort, limit, cursor or filter value.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
   /compute/status:
     get:
       operationId: getComputeStatus
@@ -8388,6 +8662,103 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
           description: No execution recorded for the agent instance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /capacity/host-memory:
+    get:
+      operationId: getHostMemory
+      x-cli:
+        command: [capacity, host-memory]
+        audience: operator
+      # x-mcp exclusion: an operator/dashboard capacity read, not an agent tool (tool budget).
+      x-mcp:
+        exclude: true
+      summary: Host memory pressure, sampled concurrent worker RSS and swap activity per worker host (issue 1824) — the latest sample, freshness (live/stale/offline) and a bounded bucketed history. Gaps are null, never zero or bridged.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["1h", "24h", "7d", "30d"]
+          description: "The range (default 24h)."
+        - name: host
+          in: query
+          required: false
+          example: "worker-1"
+          schema:
+            type: string
+          description: "Only this worker host."
+      responses:
+        "200":
+          description: The host memory summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostMemorySummary"
+        "400":
+          description: Unknown range.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /agentic/host-memory:
+    post:
+      operationId: ingestHostMemorySamples
+      x-cli:
+        exclude: true
+      # x-mcp exclusion: a machine ingest door for the worker host's supervisor, not an agent tool.
+      x-mcp:
+        exclude: true
+      summary: Ingest a batch of hostMemory v1 samples from a worker host's supervisor (issue 1824). Worker-authenticated like the other agentic routes — x-hook-secret must match NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. The caller must also present its operator-provisioned per-host key (npm run host-key:issue, issue 1833) via x-host-key, and every sample's host must be that key's host and an enrolled worker host. Duplicates per host/sampledAt are ignored; bad samples are rejected by index without breaking the batch.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: x-host-key
+          in: header
+          required: true
+          schema:
+            type: string
+          description: "The caller's operator-provisioned per-host identity key (npm run host-key:issue). Every sample's host must be this key's host."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HostMemoryBatch"
+      responses:
+        "200":
+          description: The batch was processed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostMemoryIngestResult"
+        "400":
+          description: The body is not a batch, or the batch is too large.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret, or a missing/unknown per-host key (x-host-key).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: The store is busy; nothing was stored — retry the batch.
           content:
             application/json:
               schema:

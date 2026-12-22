@@ -1,0 +1,21 @@
+// Issue #1812 / #1814: a compiled delivery-graph `wait` node calls the shared `wait-probe` cell and an
+// `agent` node calls the shared `agent-work-sla` cell. A production broker has them deployed by
+// convention (`resources/processes/`); a bare testkit engine that runs a compiled graph must deploy
+// them first, exactly as shipped.
+import { readFile } from "node:fs/promises";
+
+export const WAIT_PROBE_BPMN_PATH = new URL("../resources/processes/wait-probe.bpmn", import.meta.url);
+export const AGENT_WORK_SLA_BPMN_PATH = new URL("../resources/processes/agent-work-sla.bpmn", import.meta.url);
+
+/** Deploys every shared cell a compiled delivery graph calls (`wait-probe` + `agent-work-sla`). */
+export async function deployWaitProbeCell(engine: {
+  deployResources(resources: { name: string; content: string; contentType: string }[]): Promise<unknown>;
+}): Promise<void> {
+  for (const [name, path] of [
+    ["wait-probe.bpmn", WAIT_PROBE_BPMN_PATH],
+    ["agent-work-sla.bpmn", AGENT_WORK_SLA_BPMN_PATH],
+  ] as const) {
+    const content = await readFile(path, "utf8");
+    await engine.deployResources([{ name, content, contentType: "application/xml" }]);
+  }
+}

@@ -5,11 +5,13 @@
 //   • timed_out → the last-attempt probe (cell boundary timer) found it still open: escalate
 // The `feature_prerequisites` edge is recorded on every probe and settled on every terminal verdict,
 // so `/status` shows it exactly while the wait instance is parked.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { classifyParent, type ProbeVerdict, prerequisiteQuestion, readSettledReason, recordPrerequisite, resumeNudge, settlePrerequisite } from "../../app/featurePrerequisite.ts";
 import { fetchPrState } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { wakeKeyOfHandle } from "../../app/readinessWake.ts";
 
 interface In {
   prerequisitePr?: unknown;
@@ -41,7 +43,9 @@ export function makeHandler(read: PrReader): AppJobHandler<In, Record<string, un
     const replayed = stored !== "parked";
     const verdict: ProbeVerdict = replayed ? stored : observed;
     app.log.info("prerequisite-probe", { subjectKey, prerequisitePr: parent.prKey, verdict, replayed });
-    if (verdict === "open") return { prerequisiteState: verdict };
+    // Issue #1808: the park loop races its poll timer against `readiness-wake` on this key, so the
+    // app's merge of the parent PR resumes the run at once.
+    if (verdict === "open") return { prerequisiteState: verdict, wakeKey: wakeKeyOfHandle(parent.repo, parent.number) };
     const edge = { subjectKey, dependsOnKey: parent.prKey, processKey };
     if (verdict === "merged") {
       if (!replayed) settlePrerequisite(app.data, { ...edge, state: verdict });

@@ -272,7 +272,8 @@ test("the delivery-human forms render the prompt readonly, so prefill shows it b
 
 test("a timer-boundary repeat visit reopens blank: retro synthesize SLA back to conformance-escalation (#1233)", async () => {
   // Behavioural counterpart of the boundary-exit class guard: the synthesize agent never completes,
-  // its `=agentSlaTimeout` boundary timer fires and routes back to conformance-escalation. The note
+  // its activation-anchored work-SLA boundary (issue #1161: the `pr.agent-sla-check` verdict, stubbed
+  // here as expired) fires and routes back to conformance-escalation. The note
   // submitted on the FIRST visit must not prefill the reopened task.
   const engine = await createWasmEngineClient();
   engines.push(engine);
@@ -288,6 +289,10 @@ test("a timer-boundary repeat visit reopens blank: retro synthesize SLA back to 
     return {};
   });
   // `senior:retro` (synthesize) deliberately has no worker: its job stays open until the SLA fires.
+  await engine.registerWorker("pr.agent-sla-check", (job) => ({
+    agentSlaExpired: (job as { variables: Record<string, unknown> }).variables.jobType === "senior:retro",
+    agentSlaReason: "",
+  }));
   await engine.createInstance({
     processDefinitionId: "retro",
     awaitCompletion: false,
@@ -301,7 +306,7 @@ test("a timer-boundary repeat visit reopens blank: retro synthesize SLA back to 
   const first = await openEscalation();
   await engine.completeUserTask(first.userTaskKey, { note: "Accepted: the deviation is intentional." });
   assertEquals(acks[0], "Accepted: the deviation is intentional.", "the note still reaches the ack worker");
-  await engine.advanceTime(61 * 60_000);
+  await engine.advanceTime(5 * 60_000 + 1); // the first work-SLA check fires
   const second = await openEscalation();
   assert(second.userTaskKey !== first.userTaskKey, "the synthesize SLA boundary reopened the escalation");
   const pik = String(second.processInstanceKey);

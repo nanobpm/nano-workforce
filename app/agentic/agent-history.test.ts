@@ -16,6 +16,7 @@ import type {
   SearchPageInfo,
 } from "@nanobpm/urban";
 import {
+  AGENT_HISTORY_VIEW_MAX_PAGES,
   AGENT_INSTANCES_PAGE_LIMIT,
   type AgentHistoryReader,
   cachedAgentHistoryReader,
@@ -157,7 +158,12 @@ test("readAgentHistory sorts by loopIteration then key, enriches with the owning
   );
   const out = await readAgentHistory(reader, "ai-1", { role: "ASSISTANT", loopIteration: 1, elementInstanceKey: "" });
   assert.equal(reader.historyKey, "ai-1");
-  assert.deepEqual(reader.historyFilter, { role: "ASSISTANT", loopIteration: 1 });
+  // Every commit status: the engine defaults to COMMITTED only, hiding PENDING/DISCARDED runs (#1855 review).
+  assert.deepEqual(reader.historyFilter, {
+    role: "ASSISTANT",
+    loopIteration: 1,
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
   assert.deepEqual(
     out.items.map((r) => r.historyItemKey),
     ["h-0", "h-1", "h-2"],
@@ -354,4 +360,43 @@ test("#1590 review: a complete page (or a page without totals) reports exactly t
   assert.equal((await readAgentHistory(reader, "ai-1")).page.totalItems, 1);
   reader.historyPage = {};
   assert.equal((await readAgentHistory(reader, "ai-1")).page.totalItems, 1);
+});
+
+test("#1560 review: readAgentHistory follows the history cursor so a command beyond page 1 is reachable", async () => {
+  const afters: (string | undefined)[] = [];
+  const pages: Record<string, { items: AgentHistoryRecord[]; next: string | null }> = {
+    start: { items: [record({ historyItemKey: "h-1" })], next: "c1" },
+    c1: { items: [record({ historyItemKey: "h-2" })], next: "c2" },
+    c2: { items: [record({ historyItemKey: "h-3" })], next: null },
+  };
+  const reader: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistoryPage: async (_k, q) => {
+      const after = q?.page?.after;
+      afters.push(after);
+      const p = pages[after ?? "start"];
+      assert.ok(p, `unexpected cursor ${after}`);
+      return { items: p.items, page: { totalItems: 3, ...(p.next ? { endCursor: p.next } : {}) } };
+    },
+    getAgentInstance: async () => null,
+  };
+  const out = await readAgentHistory(reader, "ai-1");
+  assert.deepEqual(afters, [undefined, "c1", "c2"]);
+  assert.deepEqual(out.items.map((r) => r.historyItemKey), ["h-1", "h-2", "h-3"]);
+  assert.equal(out.page?.totalItems, 3);
+});
+
+test("#1560 review: a history read stops at its page bound and stays visibly partial", async () => {
+  let reads = 0;
+  const reader: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistoryPage: async () => {
+      reads += 1;
+      return { items: [record({ historyItemKey: `h-${reads}` })], page: { hasMoreTotalItems: true, endCursor: `c${reads}` } };
+    },
+    getAgentInstance: async () => null,
+  };
+  const out = await readAgentHistory(reader, "ai-1");
+  assert.equal(reads, AGENT_HISTORY_VIEW_MAX_PAGES);
+  assert.ok((out.page?.totalItems ?? 0) > out.items.length);
 });

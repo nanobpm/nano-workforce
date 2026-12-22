@@ -100,6 +100,9 @@ export interface EngineClientOptions {
   restAddress: string;
   transport?: string;
   env?: Env;
+  /** The fetch the client sends REST requests through — urban's measuring fetch, so paged searches
+   *  report transport-measured `responseBytes` (#1536). Defaults to the global fetch. */
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 /** Pure: the oca-js config for a strategy + environment (exported for tests). */
@@ -129,12 +132,59 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
-  const client = decrementRetriesOnFail(createCamundaClient({ config: engineClientConfig(opts) }));
+  const client = decrementRetriesOnFail(
+    createCamundaClient(opts.fetch ? { config: engineClientConfig(opts), fetch: opts.fetch } : { config: engineClientConfig(opts) }),
+  );
   const auth: EngineAuth = {
     strategy,
     headers: async () => lowerKeys(await client.getAuthHeaders()),
   };
   return { client, auth };
+}
+
+/** urban's `createClient` seam options (the measuring `fetch` among them). */
+type CreateClientSeam = NonNullable<Parameters<typeof createNanoSdkEngineClient>[0]["createClient"]>;
+
+/** THE boot path's client factory for urban's `createClient` seam (#1536): builds the ONE
+ *  authenticated client over urban's measuring fetch (so paged searches report `responseBytes`),
+ *  installs its auth as the process-wide header provider, and returns `wrap(client)` (e.g. worker
+ *  transport tracking). Throws when the wrapped client no longer satisfies urban's seam. */
+export function meteredEngineClientFactory(opts: Omit<EngineClientOptions, "fetch">, wrap: (client: SdkClient) => unknown = (c) => c): CreateClientSeam {
+  return ({ fetch }) => {
+    const oauthUrl = (opts.env ?? process.env).CAMUNDA_OAUTH_URL;
+    const unmetered = oauthUrl ? [oauthUrl] : [];
+    const built = createAuthenticatedEngineClient(
+      fetch ? { ...opts, fetch: gatewayOnlyFetch(opts.restAddress, fetch, undefined, unmetered) } : opts,
+    );
+    const client = wrap(built.client);
+    if (!isNanoSdkClient(client)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
+    setEngineAuth(built.auth);
+    return client;
+  };
+}
+
+type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+/** Route ONLY engine-gateway requests (URLs under `restAddress`) through the measuring fetch; any
+ *  other request the SDK sends through the injected fetch — the OAuth token endpoint above all —
+ *  goes through the unmetered global fetch, so it never charges the gateway byte budget (#1536).
+ *  `unmeteredUrls` (the configured OAuth token URL) are excluded FIRST, so a token endpoint a reverse
+ *  proxy serves under the gateway prefix (e.g. `/v2/oauth/token`) is still never metered. */
+export function gatewayOnlyFetch(
+  restAddress: string,
+  metered: FetchFn,
+  plain: FetchFn = (i, n) => globalThis.fetch(i, n),
+  unmeteredUrls: readonly string[] = [],
+): FetchFn {
+  const base = restAddress.replace(/\/+$/, "");
+  const stripQuery = (u: string) => u.replace(/[?#].*$/, "").replace(/\/+$/, "");
+  const excluded = new Set(unmeteredUrls.map(stripQuery).filter((u) => u !== ""));
+  return (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (excluded.has(stripQuery(url))) return plain(input, init);
+    const onGateway = url === base || url.startsWith(`${base}/`) || url.startsWith(`${base}?`);
+    return onGateway ? metered(input, init) : plain(input, init);
+  };
 }
 
 /** Urban's job adapter fails a job WITHOUT a retry count and relies on the SDK to decrement the

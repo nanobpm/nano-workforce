@@ -271,6 +271,17 @@ export const PORTS: readonly PortEntry[] = [
       "S4 fine-grained cell composed into feature/plan-fanout by callActivity.",
   },
   {
+    model: "agent-work-sla",
+    blockedReason:
+      "blocked (timer-headed loop): a hand-authored shared work-SLA cell (issue #1814) called by " +
+      "every delivery-graph agent node. Single top-level start/end, but its loop head is the " +
+      "`sla-check-timer` intermediate timer catch event, which merges the start edge and the " +
+      "`expired?` gateway's default back-edge directly (in=2). The published @nanobpm/workflow " +
+      "builder has no intermediate timer catch node, and loop() always inserts an " +
+      "exclusive-gateway loop head. Awaits a timer-catch node and an explicit-join " +
+      "(named-target) builder upstream in @nanobpm/workflow (nano-ide).",
+  },
+  {
     model: "converge-cell",
     blockedReason:
       "blocked (shared S4 cell): a hand-authored ADR 0006 S4 fine-grained cell " +
@@ -330,5 +341,15 @@ export const PORTS: readonly PortEntry[] = [
   {
     model: "release-gate",
     blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
+  },
+  {
+    model: "issue-claim-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
+  },
+  {
+    model: "wait-probe",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (wait-probe: 2 starts, 2 ends counting its embedded poll-loop ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
   },
 ];

@@ -373,6 +373,10 @@
       "handler": "workers/delivery-connector/worker.ts"
     },
     {
+      "taskType": "pr.delivery-connector-handoff",
+      "handler": "workers/delivery-connector-handoff/worker.ts"
+    },
+    {
       "taskType": "pr.delivery-precheck",
       "handler": "workers/delivery-precheck/worker.ts"
     },
@@ -528,6 +532,9 @@
     "path": "/",
     "label": "Nano Workforce",
     "icon": "assets/icon.svg"
+  },
+  "agentic": {
+    "mode": "secure"
   },
   "api": {
     "spec": "openapi.yaml",

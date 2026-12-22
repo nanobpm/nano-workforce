@@ -18,7 +18,7 @@ import { setTimeout as sleepTimer } from "node:timers/promises";
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
 import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
-import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, recordJobLockOverrun } from "./jobLock.ts";
+import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, noteJobLockOverrun, recordJobLockOverrun } from "./jobLock.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -889,17 +889,23 @@ export function retryingGithubWorker<J, A, R>(
     const now = opts.now ?? Date.now;
     const jobType = jobTypeOf(job);
     const startedAt = now();
+    let succeeded = false;
     try {
-      return await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
+      const result = await withGithubReadRetry(async (): Promise<Awaited<R>> => await Promise.resolve(handler(job, app)), {
         ...opts,
         deadline: opts.deadline ?? jobRetryDeadline(jobType, startedAt),
       });
+      succeeded = true;
+      return result;
     } finally {
       // Issue #1724: a run past its job lock has lost the job — the engine re-activated it and this
       // completion will 404. Classify and count it so the rate is visible, not just an upstream log line.
       const elapsedMs = now() - startedAt;
       if (jobType !== null && classifyJobRun(jobType, elapsedMs) === "lock-expired") {
         const total = recordJobLockOverrun(jobType);
+        // Issue #1727: mark THIS delivery (not its job key) so the completion seam classifies its 404
+        // as `lock-expired`. Only a successful handler reaches the completion seam.
+        if (succeeded) noteJobLockOverrun();
         logJobLockOverrun(app, { jobType, elapsedMs, lockTimeoutMs: jobLockTimeoutMs(jobType), overrunsForType: total });
       }
     }

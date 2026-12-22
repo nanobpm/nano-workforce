@@ -218,6 +218,17 @@ The **stale-review re-solicitation** path (below) likewise bypasses the cap: its
 `f_guardMax` arm is gated on `round ≥ maxRounds and reviewStale != true`, so a
 stale review received on the final configured round re-solicits a fresh review
 instead of escalating (the review-wait timeout remains the backstop).
+The cap limits **fix rounds, not reviews** (issue #1876): when the cap is
+reached and the current head has not been reviewed at the cap yet
+(`capReviewDone != true`), `gw-guard` takes the normal review wait instead of
+escalating. That wait does not advance `round`; when the review lands,
+`gw-cap-route` sends it to the converge gate (`check-converge`) rather than a
+new round — a clean head converges without asking, open findings escalate
+("not converged after N rounds: …" plus the open threads with links), and a
+review timeout escalates saying the head is unreviewed. One review wait per
+head at the cap: `capReviewDone` is set by the wait and cleared only by an
+operator answer, so a `retry:` grants one fix round plus the review of the
+head it leaves before the cap can escalate again.
 ```
 
 Notes:
@@ -343,7 +354,11 @@ Notes:
     from the completion's auth identity. The durable adjudication store keys such a
     question by its **material** scope (issue + normalised evidence items), not its
     wording: an operator ruling auto-replays onto a materially equivalent re-raise,
-    while a changed remainder/evidence or a different issue reopens it. Only human
+    while a changed remainder/evidence or a different issue reopens it. The key is
+    also bound to the PR (its diff carries the closing keyword) and to the fixed
+    decision question (issue #1786, marker `v=3`), and the normaliser keeps
+    material tokens (operators, symbols, digit-grouped numbers, dotfiles, an
+    unanchored trailing `pending`/`to`) so distinct scopes never collide. Only human
     rulings replay (`mayAutoReplayAdjudication`); agent/steward answers never carry
     authority, forged markers in untrusted text are stripped, and the steward
     receives the PR's recorded operator rulings as `scopeRuling` context.
@@ -401,40 +416,46 @@ Notes:
   poller does not solicit a spurious review against the still-running round. The
   round cap and the review-wait timeout remain the outer safety nets.
 
-- **Non-converging same-surface churn guard (issue #870).** The no-progress guard
-  above catches a round that pushed NOTHING. Churn is the opposite failure mode: a
-  loop where EVERY round pushes a commit (so the head advances and the round
+- **Non-converging same-surface churn guard (issues #870, #1869).** The no-progress
+  guard above catches a round that pushed NOTHING. Churn is the opposite failure
+  mode: a loop where EVERY round pushes a commit (so the head advances and the round
   legitimately "progresses") yet never reaches a fixed point — a contested surface
-  (e.g. a fail-closed analyzer whose bypass forms are unbounded) keeps producing new
-  findings in the SAME file round after round, and the loop runs to `maxRounds`
-  without a human ever being asked to make the scope call. So on a head-advancing
-  `addressed` round, BEFORE parking for the next review, `pr.progress-check` reads
-  the PR's durable `rounds` history (`app/roundChurn.ts` `detectChurn`, the single
-  canonical detector) and escalates when the trailing run of CONSECUTIVE `addressed`
-  rounds is at least `CHURN_WINDOW` (4) long AND some single file appears in EVERY
-  round of that window. Requiring the SAME file across the whole window keeps normal
-  convergence — findings that move between areas and trend down — from escalating
-  early. The file names are mined from each round's free-text `summary` (URL spans
-  stripped, so a cited link is never mistaken for a repo path). When it fires, the
-  round routes to the SAME human escalation path the no-advance guard uses (`gw-husk`
-  → `persist-escalation-noprogress`) carrying a `noProgressReason:"churn"` SCOPE
-  question — it never parks at `waiting_review`. Two invariants keep the signal
-  honest across runs and resumes:
-    - **Run-scoped history.** The history read is filtered by the job's
-      `process_instance_key` (the `rounds` table is run-scoped — migration 102), so a
-      prior run's retained rows never leak into this run's window. A legacy NULL-key
-      row is dropped (fail-OPEN: dropping a row only ever reduces the churn signal).
+  (e.g. a fail-closed analyzer whose bypass forms are unbounded) keeps drawing new
+  review findings in the SAME file, and the loop runs to `maxRounds` without a human
+  ever being asked to make the scope call. So on a head-advancing `addressed` round,
+  BEFORE parking for the next review, `pr.progress-check` reads the PR's inline
+  review comments from GitHub (`fetchReviewFindingHistory`) and runs
+  `app/roundChurn.ts` `detectChurn`, the single canonical detector:
+    - **Signal = review findings, not round summaries (#1869).** Each
+      thread-opening inline comment not authored by the PR author is a finding,
+      attributed to the head it was made on (`original_commit_id`) and its file.
+      Resolved and outdated threads count (a churning loop resolves every thread);
+      replies and the PR author's own comments don't.
+    - **Window over reviewed heads, not rounds.** A round that only waits for a
+      review adds no head, so it neither counts toward nor resets the streak.
+      Churn = some single file drew findings on EVERY one of the last
+      `CHURN_WINDOW` (4) reviewed heads. Requiring the same file across the whole
+      window keeps normal convergence — findings that move between areas — from
+      escalating early.
+  When it fires, the round routes to the SAME human escalation path the no-advance
+  guard uses (`gw-husk` → `persist-escalation-noprogress`) carrying a
+  `noProgressReason:"churn"` SCOPE question that states how many findings the file
+  received over how many heads — it never parks at `waiting_review`.
     - **Churn-reset watermark.** A churn escalation writes no `blocked` round
       (`recordRound=false`) and the human-answer resume re-enters the SAME numeric
-      round (the counter only advances at the review-wait gateway), so the escalating
-      round number is persisted as `pull_requests.churn_escalated_round`
-      (migration 117, cleared on re-open with the rest of the per-run state).
-      `detectChurn` drops every round at or before that watermark, so the human's
-      scope decision restarts the churn clock: churn can only fire again after a
-      fresh `CHURN_WINDOW` of same-file rounds accumulates past the decision, exactly
-      as a recorded `needs_input`/`blocked` round would restart it.
-    A head that cannot be read, and a history read that throws, both fail OPEN (no
-    churn escalation) — a transient GitHub/datasource hiccup never fabricates one.
+      round, so the escalating round number is persisted as
+      `pull_requests.churn_escalated_round` (migration 117, cleared on re-open).
+      The worker reads this run's `rounds` rows (scoped by `process_instance_key`,
+      migration 102) to time that round, and `detectChurn` ignores every finding at
+      or before it: churn can only fire again after a fresh window of same-file
+      heads accumulates past the human's decision. The window also starts no earlier
+      than the end of the latest EARLIER run's last round (rows with another
+      `process_instance_key`; `started_at` is stamped after a round's agent finishes,
+      so it is no run start) and after any human answer to an escalation raised in
+      this run.
+    A head that cannot be read, an unreadable GitHub comment history, a failed
+    `rounds`/`escalations` read, and a reset round that cannot be timed all fail
+    OPEN (no churn escalation).
 
 - **Stale-output reset on round entry (issue #822).** `pr.capture-head` — the
   single task every entry into `review-round` routes through first (from `Start`,
@@ -1113,7 +1134,8 @@ durable, in-process backstop — no external watchdog.
   shorter than the human-decision escalation SLA (`NANO_ESCALATION_SLA_TIMEOUT`, PT24H) so a stuck
   agent surfaces quickly without interrupting a legitimately long task.
 - **Bounded today:** the implement-cell (`implement-task`), the merge-cell's trial-merge
-  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, and retro's `conformance` / `synthesize`.
+  (`trial-merge`), the merge-loop's `rebase` / `fix-ci`, retro's `conformance` / `synthesize`, the
+  escalation-steward's `steward-agent`, and the friction-sweep's `analyse`.
   The implement-cell is reached by **both** parents — a standalone `feature` run and a plan-fanout
   wave slice — and each parent's callActivity maps `agentSlaTimeout` into the child explicitly.
 - **Activation-anchored (implement-cell, issue #1159).** A plain timer boundary starts at task ENTRY
@@ -1125,7 +1147,20 @@ durable, in-process backstop — no external watchdog.
   text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
   limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
   activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
-  escalates. The other agent cells still use the entry-anchored timer (follow-up #1161).
+  escalates.
+- **Every bounded agent task is activation-anchored (issue #1161).** The same pattern wraps each
+  other bounded agent task in a `<x>-work` subProcess entered through a `<x>-sla-arm` throw event
+  (which resets `<x>SlaExpired`/`<x>SlaStarved` to `false`, so a rerun gets a fresh budget) and
+  bounded by an interrupting conditional boundary on `=<x>SlaExpired = true`: merge-cell
+  `trial-work`/`be_trial_agent_sla` (`trialMerge*`), merge-loop `fixci-work`/`be_fixci_sla`
+  (`fixCi*`) and `rebase-work`/`be_rebase_sla` (`rebase*`), retro `conformance-work`/
+  `be_conformance_sla` and `synthesize-work`/`be_synthesize_sla`, escalation-steward
+  `steward-work`/`be_steward_sla`, friction-sweep `analyst-work`/`be_analyst_sla`. Each check passes
+  its agent's `jobType` and `watchedElement`, so the activation ledger (`AGENT_SLA_JOB_TYPES`, which
+  now includes `senior:friction-analyst`) anchors it. The boundaries keep their ids and escalation
+  targets, so the recorders, their `agentSlaJobType` pins and the merge-loop's shared-sink scrubbing
+  are unchanged. Flow coverage: `app/mergeLoopBehaviour.test.ts`, `app/activationAnchoredAgentSla.test.ts`,
+  `e2e/agent-sla-boundary.e2e.ts`.
 - **Per-run override (issue #1160).** A start door (`startFeature`, `startConvergenceLoop`, the
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at

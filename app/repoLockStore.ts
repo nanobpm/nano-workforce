@@ -91,6 +91,10 @@ export const normaliseRepo = (repo: string): string => repo.trim().toLowerCase()
 // the normalised repo. It is re-entrant within one async context, so an admission that holds it can
 // call the store (e.g. `admitRepoLock`) without self-deadlocking (PR #1331 review).
 const repoChains = new Map<string, Promise<void>>();
+/** Test seam: drop every held repo mutex, as a host restart does (the map is process memory). */
+export function resetRepoLocksForRestart(): void {
+  repoChains.clear();
+}
 /** The held repos of this async context, and the engine publishes deferred until the OUTERMOST held
  *  lock is left (issue #1366): with an in-process engine `publishMessage` awaits the woken job handler,
  *  which queues on the repo mutex the publisher still holds — so a publish issued inside the critical
@@ -1037,8 +1041,11 @@ export async function releaseRepoLock(
     fencePrOwner?: boolean;
     onlyIfPrSettled?: boolean;
     releaseImplicit?: boolean;
+    /** Hand-off fallback (issue #1372 review): only release while this PR run is NOT live — checked UNDER
+     *  the mutex, so a resubmission landing after the caller's settledness read keeps the hold. */
+    unlessPrLive?: string;
   },
-): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
+): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
   const tracked = await snapshotTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
@@ -1053,6 +1060,7 @@ export async function releaseRepoLock(
     // Settled fence, UNDER the mutex (issue #1364 review): a sweep that read the PR as settled before the
     // mutex must not free a lock (own row or retained parent cover) a resubmitted, now-live successor holds.
     if (input.onlyIfPrSettled && (await isPrRunLive(data, input.runKey))) return { released: false, granted: [] };
+    if (input.unlessPrLive && (await isPrRunLive(data, input.unlessPrLive))) return { released: false, granted: [], prLive: true };
     if (input.retainWhileChildPrLive) {
       const child = await childPrOf(data, input.runKey);
       if (child && child !== input.runKey && prInRepo(child, input.repo) && (await isPrRunLive(data, child))) return { released: false, granted: [], retained: true };
@@ -1116,6 +1124,93 @@ export async function releaseRepoLock(
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed + parents + tombstoned > 0, granted };
   }, "release");
+}
+
+/** Issue #1372 hand-off: ATOMICALLY move a graph agent step's live hold (`runKey`, fenced on the graph
+ *  instance `processKey`) onto the PR run `prKey` it just enrolled, under the mutex of every repo either
+ *  key holds rows in. A plain release would rely on the PR counting as an implicit holder — but a PR whose
+ *  own acquire is queued behind an exclusive has a lock row and so does NOT count, letting that exclusive
+ *  in before the PR settles. Rebinding keeps the step's GRANTED hold as the PR's own hold (a held row
+ *  outranks a queued one in {@link coalesceLockRows}), so protection never gaps. When the PR is not in this
+ *  repo, or is no longer in flight, there is nothing to protect and the hold is simply released. */
+export async function transferRepoLockToPr(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean }> {
+  const repo = normaliseRepo(input.repo);
+  // Bounded retry: the settled fallback below re-checks liveness under the mutex; a PR resubmitted in
+  // the gap between the two critical sections sends us back to the transfer path instead.
+  for (let attempt = 0; ; attempt++) {
+    const r = await transferOnce(data, engine, { ...input, repo });
+    if (r !== "retry") return r;
+    if (attempt >= 3) return { transferred: false, released: false };
+  }
+}
+
+async function transferOnce(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean } | "retry"> {
+  const repo = input.repo;
+  const tracked = await snapshotTrackedRunsFresh(data, repo);
+  const moved = await withRepoLocksOf(
+    data,
+    repo,
+    async () => [input.runKey, input.prKey],
+    async () => {
+      if (!prInRepo(input.prKey, repo) || !(await isPrRunLive(data, input.prKey))) return null;
+      const pk = input.processKey;
+      const own = await data
+        .open()
+        .query<{ process_key: string | null }>(`SELECT "process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+          repo,
+          input.runKey,
+        ]);
+      // Incarnation fence: only this graph instance's (or an unbound) live hold is moved.
+      if (own.length === 0 || own.some((r) => pk !== null && r.process_key != null && String(r.process_key) !== pk)) return false;
+      const prOwner = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]))[0];
+      const owner = prOwner?.process_key == null ? null : String(prOwner.process_key);
+      const outcome = await serialTx(data.open(), async (q) => {
+        // PR #1788 review: either key may have gained a row in ANOTHER repo while the awaits above ran —
+        // never rebind a repo whose mutex is not held; withRepoLocksOf retries with the widened set.
+        await assertRepoLocksHeldIn(q, [input.runKey, input.prKey, owner]);
+        // PR #1788 review: a PR lock explicitly released for its CURRENT incarnation (`nwf lock release`)
+        // is final (as in acquireRepoLock) — never revive it by rebinding the step's hold onto it.
+        const target = await q.query(`SELECT "state","process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, input.prKey]);
+        const live = target.some((r) => isLive(String(r.state)));
+        const finalRelease = !live && target.some((r) => String(r.state) === RELEASED && (r.process_key == null ? null : String(r.process_key)) === owner);
+        if (finalRelease) return "released" as const;
+        await rebindRepoLocksIn(q, input.runKey, input.prKey, owner);
+        return "moved" as const;
+      });
+      if (outcome === "released") {
+        // Release the feeding hold under the SAME mutex, without recreating the PR's released hold.
+        await data
+          .open()
+          .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [repo, input.runKey]);
+        await regrant(data, engine, repo, new Date().toISOString(), tracked);
+        return "released" as const;
+      }
+      await regrant(data, engine, repo, new Date().toISOString(), tracked);
+      return true;
+    },
+    "handoff",
+  );
+  if (moved === true) return { transferred: true, released: true };
+  if (moved === "released") return { transferred: false, released: true };
+  if (moved === false) return { transferred: false, released: false };
+  // The PR is out of repo or settled: release, but only if it is STILL not live under the release's own
+  // mutex — otherwise a resubmitted PR queued behind an exclusive would let that exclusive in.
+  const rel = await releaseRepoLock(data, engine, {
+    repo,
+    runKey: input.runKey,
+    processKey: input.processKey,
+    ...(prInRepo(input.prKey, repo) ? { unlessPrLive: input.prKey } : {}),
+  });
+  if (rel.prLive) return "retry";
+  return { transferred: false, released: rel.released };
 }
 
 /**

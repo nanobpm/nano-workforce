@@ -116,3 +116,35 @@ test("#1768 defaultIssueClosure: open, PR references, malformed responses and fa
     null,
   );
 });
+
+test("#1308 issueOrigin: an untrusted author's marker-bearing body is dropped; the opt-in label still counts", async () => {
+  const body = "<!-- nwf:followup parent=o/r#1 pr=o/r#7 -->";
+  const api = (association: string) => async (): Promise<unknown> => ({ body, user: { login: "someone" }, author_association: association, labels: [{ name: "nwf:auto-dispatch" }] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("NONE")).issueOrigin("o/r", 3), { body: "", labels: ["nwf:auto-dispatch"] });
+  assertEquals(await defaultFollowUpGithub("", merged, api("MEMBER")).issueOrigin("o/r", 3), { body, labels: ["nwf:auto-dispatch"] });
+});
+
+test("#1413 hasComment: reads past 1,000 comments to the real end (no page cap)", async () => {
+  const pages = (markOn: number | null, last: number) => async (_m: string, path: string): Promise<unknown> => {
+    const page = Number(/&page=(\d+)/.exec(path)?.[1] ?? "1");
+    const body = page === markOn ? "<!-- m -->" : "other";
+    return Array.from({ length: page < last ? 100 : 3 }, () => ({ body }));
+  };
+  assertEquals(await defaultFollowUpGithub("", merged, pages(13, 13)).hasComment("o/r", 1, "<!-- m -->"), true);
+  assertEquals(await defaultFollowUpGithub("", merged, pages(null, 13)).hasComment("o/r", 1, "<!-- m -->"), false);
+});
+
+test("#1413 hasComment: finds a marker on a later page, reports absence, and reads an unreadable list as null", async () => {
+  const pages = (marked: boolean) => async (_m: string, path: string): Promise<unknown> => {
+    const page = Number(/&page=(\d+)/.exec(path)?.[1] ?? "1");
+    if (page === 1) return Array.from({ length: 100 }, () => ({ body: "other" }));
+    return [{ body: marked ? "x <!-- m --> y" : "z" }];
+  };
+  assertEquals(await defaultFollowUpGithub("", merged, pages(true)).hasComment("o/r", 1, "<!-- m -->"), true);
+  assertEquals(await defaultFollowUpGithub("", merged, pages(false)).hasComment("o/r", 1, "<!-- m -->"), false);
+  const failing = defaultFollowUpGithub("", merged, async () => {
+    throw new Error("HTTP 502");
+  });
+  assertEquals(await failing.hasComment("o/r", 1, "<!-- m -->"), null);
+  assertEquals(await defaultFollowUpGithub("", merged, async () => ({ message: "x" })).hasComment("o/r", 1, "<!-- m -->"), null);
+});

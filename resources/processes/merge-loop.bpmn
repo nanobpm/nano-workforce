@@ -77,6 +77,8 @@
           <nano:extend name="abandonUrl" type="string" optional="true" />
           <nano:extend name="answer" type="string" optional="true" />
           <nano:extend name="completedCompletionId" type="integer" optional="true" />
+          <nano:extend name="question" type="string" optional="true" />
+          <nano:extend name="completedUserTaskKey" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="MergeAttemptOut" name="Attempt merge — result">
           <nano:extend name="mergeStatus" type="string" />
@@ -307,6 +309,14 @@
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
           <zeebe:input source="=&#34;This PR has waited longer than the dependency-wait timeout for the PR(s) it depends on to merge (declared or agent-discovered). That prerequisite must merge (or have its Depends-on dependency removed) — closing it does not clear the wait. Automatic file-overlap ordering never escalates: it was released when this timeout fired. Then reply to retry; the merge re-checks every recorded dependency before landing.&#34;" target="question" />
           <zeebe:input source="=null" target="agentSlaJobType" />
+          <zeebe:output source="=false" target="mergeEscFixable" />
+          <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
+          <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=if is defined(question) then question else null" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else null" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else null" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_dw_esc</bpmn:incoming>
@@ -334,6 +344,9 @@
           <zeebe:output source="=null" target="deadEndBase" />
           <zeebe:output source="=null" target="deadEndRebaseBrief" />
           <zeebe:output source="=0" target="landedExtensions" />
+          <zeebe:output source="=null" target="mergeStatus" />
+          <zeebe:output source="=false" target="blockedByChecks" />
+          <zeebe:output source="=null" target="ciOutcome" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_deps</bpmn:incoming>
@@ -443,6 +456,7 @@
           <zeebe:output source="=reviewHead" target="reviewHead" />
           <zeebe:output source="=assessmentAnswer" target="assessmentAnswer" />
           <zeebe:output source="=mergeStatus = &#34;blocked&#34; and blockedByChecks = true" target="blockedByChecks" />
+          <zeebe:output source="=null" target="ciOutcome" />
           <zeebe:output source="=if mergeStatus = &#34;blocked&#34; and blockedByChecks = true then attemptFailingChecks else failingChecks" target="failingChecks" />
           <zeebe:output source="=if mergeStatus = &#34;blocked&#34; and blockedByChecks = true then attemptFailingChecksList else failingChecksList" target="failingChecksList" />
         </zeebe:ioMapping>
@@ -593,6 +607,14 @@
         <zeebe:ioMapping>
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
           <zeebe:input source="=if is defined(rebaseFailureQuestion) and rebaseFailureQuestion != null then rebaseFailureQuestion else if agentSlaJobType != null then &#34;An automated merge-stage agent exceeded its time budget (SLA) before this PR could be merged. Check its progress or intervene, then reply to retry.&#34; else if mergeState = &#34;draft&#34; then &#34;This PR is in draft and can&#39;t be merged. Mark it ready (gh pr ready), then reply to retry.&#34; else if mergeState = &#34;conflict&#34; then &#34;This PR has a merge conflict with the base branch (GitHub reports the branch as CONFLICTING / mergeable_state=dirty). GitHub may not have run the pull_request checks on the conflicting head, so their state is unknown from this signal — the conflict alone is what is established. Resolve the conflict on the branch (git rebase / merge the base branch and push) — the rebase re-triggers CI — then reply to retry.&#34; else if mergeState = &#34;blocked&#34; then &#34;GitHub reports failing required checks on this PR, and the merge loop could not get them green automatically. Fix the failing checks on the branch (or reply with guidance), then reply to retry.&#34; + (if is defined(failingChecksList) = false or failingChecksList = null or failingChecksList = &#34;&#34; then &#34;&#34; else &#34;&#10;&#10;Failing checks / evidence:&#10;&#34; + failingChecksList) else if mergeState = &#34;waiting&#34; and pendingTimedOut = true then &#34;Required checks on this PR&#39;s current head have been pending for &#34; + string(pendingMinutes) + &#34; minute(s), past the merge loop&#39;s pending-checks timeout (&#34; + checksPendingTimeout + &#34;). Still pending: &#34; + pendingChecksList + &#34;. Check whether CI is stuck or queued (re-run or cancel the stuck jobs), then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads = 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with every review thread resolved and no failing or pending checks reported. The likely cause is a required review approval (or code-owner review), but that is not verified: the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established. Check the PR on GitHub — approve it (or adjust the review requirement), or resolve any conflict (a rebase re-triggers CI) — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and reviewThreads != null and reviewThreads &#62; 0 and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked with &#34; + string(reviewThreads) + &#34; unresolved review thread(s). Resolve those conversations on GitHub. Separately, no failing or pending checks were reported, but the declared-required checks may never have run on this head (GitHub skips pull_request workflows on a conflicting branch), so their state is not established — the block may also be a merge conflict whose checks never ran, or a required review approval. Resolve the threads, then resolve any conflict (a rebase re-triggers CI) or approve — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; and (reviewThreads = null or reviewThreads &#60; 0) and failingChecks = 0 and pendingChecks = 0 then &#34;This PR is merge-blocked and its GitHub state could not be fully read (the review-thread probe was unreadable or failed), so neither a conflict nor the check/approval state is established. Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else if mergeState = &#34;waiting&#34; then &#34;GitHub never settled this PR&#39;s mergeability (still computing or checks still pending after repeated re-polls, or the state could not be read). Check the PR on GitHub — resolve any conflict or failing required check if present — then reply to retry.&#34; else &#34;This PR is not mergeable (state: &#34; + mergeState + &#34;). Resolve the conflict or failing required check on the branch, then reply to retry.&#34;" target="question" />
+          <zeebe:output source="=is defined(mergeState) and mergeState = &#34;blocked&#34;" target="mergeEscFixable" />
+          <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
+          <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=if is defined(question) then question else null" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else null" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else null" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_mDraft</bpmn:incoming>
@@ -612,6 +634,14 @@
           <zeebe:input source="=status" target="agentVerdict" />
           <zeebe:input source="=if is defined(rebaseFailureQuestion) and rebaseFailureQuestion != null then rebaseFailureQuestion else &#34;This PR cannot be merged and needs a human decision. &#34; + (if mergeState = &#34;conflict&#34; then &#34;The automated rebase agent could not resolve the merge conflicts on this branch. Resolve them manually (or reply with guidance), then reply to retry.&#34; else if mergeStatus = &#34;review-pending&#34; and reviewRequest = &#34;unavailable&#34; then &#34;No head-current Copilot review exists for this PR&#39;s current HEAD (the merge loop&#39;s own rebase/fix push moved it), and the merge loop could not request one: Copilot is not an assignable reviewer on this repository. Get the current HEAD reviewed (or enable Copilot review), then reply to retry.&#34; else if mergeStatus = &#34;review-pending&#34; then &#34;No Copilot review of this PR&#39;s current HEAD&#34; + (if reviewHead = null then &#34;&#34; else &#34; (&#34; + reviewHead + &#34;)&#34;) + &#34; has arrived, so the merge loop cannot land it. The merge loop requested a Copilot review of the current HEAD &#34; + (if reviewRequestRound = null then &#34;0&#34; else string(reviewRequestRound)) + &#34; time(s) (re-requesting when an earlier request was ignored), waiting &#34; + (if reviewRequestWait = null then &#34;the review-request window&#34; else reviewRequestWait) + &#34; after each, but no review arrived (last request result: &#34; + (if reviewRequest = null then &#34;none&#34; else reviewRequest) + &#34;). Decide: merge it by hand to land WITHOUT a review of this head, or get it reviewed (gh pr edit --add-reviewer @copilot) and reply to retry.&#34; else if mergeStatus = &#34;retry&#34; then &#34;The merge kept losing a race with concurrent updates to the base branch and exhausted its automatic retry budget (&#34; + string(mergeRetryMax) + &#34; retries). This is a repeated transient race, not a conflict, failing check, or permissions block. Reply to retry, or investigate why the base branch keeps moving.&#34; else if mergeState = &#34;ready&#34; and mergeStatus = &#34;blocked&#34; and question != null and question != &#34;&#34; then question else if mergeState = &#34;ready&#34; then &#34;The merge attempt did not land (merge result: &#34; + mergeStatus + &#34;). Investigate why GitHub refused the merge, then reply to retry.&#34; else if status = &#34;blocked&#34; then &#34;The automated CI-fix agent could not make the required checks green. Fix the failing checks on the branch (or reply with guidance), then reply to retry.&#34; else &#34;The automated CI-fix agent exceeded its time budget (SLA) before the required checks went green. Check its progress or intervene, then reply to retry.&#34;)" target="question" />
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
+          <zeebe:output source="=(is defined(blockedByChecks) and blockedByChecks = true) or (is defined(ciOutcome) and ciOutcome = &#34;escalate&#34;)" target="mergeEscFixable" />
+          <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
+          <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=if is defined(question) then question else null" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else null" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else null" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_gBlocked</bpmn:incoming>
@@ -633,6 +663,14 @@
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
           <zeebe:input source="=&#34;This PR is merge-blocked by &#34; + string(reviewThreads) + &#34; unresolved review thread(s) (branch protection requires every conversation resolved; all checks are green and there is no conflict). These are review findings the loop already converged, so a fresh review round cannot clear them without a reply. Resolve the threads on the PR (or reply with guidance — e.g. which threads to push back on), then reply to retry.&#34;" target="question" />
           <zeebe:input source="=null" target="agentSlaJobType" />
+          <zeebe:output source="=false" target="mergeEscFixable" />
+          <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
+          <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=if is defined(question) then question else null" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else null" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else null" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_mThreads</bpmn:incoming>
@@ -657,6 +695,14 @@
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
           <zeebe:input source="=&#34;This PR&#34; + (if is defined(prUrl) and prUrl != null and prUrl != &#34;&#34; then &#34; (&#34; + prUrl + &#34;)&#34; else &#34;&#34;) + &#34; was reported as added to the merge queue but did not land within the merge-queue landing timeout (&#34; + landedWaitTimeout + &#34;) and was not confirmed merged; last merge-queue probe result: &#34; + (if landedDetail = null then &#34;no merge-queue status available&#34; else landedDetail) + &#34;. The repository may not have actually enqueued it — e.g. a Mergify repo where a plain merge does not queue and an explicit `@Mergifyio queue` is required, or a native merge queue that dropped it silently. Check its current merge-queue status first; only if it is not queued, add it to the merge queue (or merge it) manually, then reply to retry.&#34;" target="question" />
           <zeebe:input source="=null" target="agentSlaJobType" />
+          <zeebe:output source="=true" target="mergeEscFixable" />
+          <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
+          <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=if is defined(question) then question else null" target="question" />
+          <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
+          <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
+          <zeebe:output source="=if is defined(workspaceFaultHosts) then workspaceFaultHosts else null" target="workspaceFaultHosts" />
+          <zeebe:output source="=if is defined(workspaceFaultCloneError) then workspaceFaultCloneError else null" target="workspaceFaultCloneError" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_landedStalled</bpmn:incoming>
@@ -685,7 +731,7 @@
           <zeebe:input source="=prKey" target="prKey" />
           <zeebe:input source="=answer" target="answer" />
           <zeebe:input source="=&#34;merge&#34;" target="answerContext" />
-          <zeebe:output source="=if answer = null or mergeState = &#34;conflict&#34; then null else (if starts with(lower case(trim(answer)), &#34;fix&#34;) and (string length(trim(answer)) = 3 or not(matches(substring(lower case(trim(answer)), 4, 1), &#34;[a-z0-9_]&#34;))) then trim(answer) else null)" target="mergeFixInstructions" />
+          <zeebe:output source="=if answer = null or mergeState = &#34;conflict&#34; then null else (if starts with(lower case(trim(answer)), &#34;fix&#34;) and (string length(trim(answer)) = 3 or not(matches(substring(lower case(trim(answer)), 4, 1), &#34;[a-z0-9_]&#34;))) then trim(answer) else if not(trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;)) and (is defined(mergeEscFixable) and mergeEscFixable = true) then trim(answer) else null)" target="mergeFixInstructions" />
           <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; then null else (if trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then null else trim(answer))" target="mergeRebaseInstructions" />
           <zeebe:output source="=if answer = null or mergeState != &#34;conflict&#34; or trim(answer) = &#34;&#34; or matches(lower case(trim(answer)), &#34;^(retry|accept)[.!]?$&#34;) then rebaseRound else 0" target="rebaseRound" />
           <zeebe:output source="=null" target="status" />
@@ -720,93 +766,179 @@
       <bpmn:startEvent id="ci_start">
         <bpmn:outgoing>f_ci_s0</bpmn:outgoing>
       </bpmn:startEvent>
-      <bpmn:sequenceFlow id="f_ci_s0" sourceRef="ci_start" targetRef="fix-ci" />
-      <bpmn:serviceTask id="fix-ci" name="Fix CI (agent)">
+      <bpmn:sequenceFlow id="f_ci_s0" sourceRef="ci_start" targetRef="fixci-sla-arm" />
+      <bpmn:intermediateThrowEvent id="fixci-sla-arm" name="Arm agent work SLA">
         <bpmn:extensionElements>
-          <zeebe:taskDefinition type="senior:fix-ci" />
-          <zeebe:agentDefinition agentType="external" />
-          <zeebe:linkedResources>
-            <zeebe:linkedResource resourceId="prompts/fix-ci.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
-          </zeebe:linkedResources>
-          <zeebe:properties>
-            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="FixCiIn" />
-            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="FixCiOut" />
-          </zeebe:properties>
           <zeebe:ioMapping>
-            <zeebe:input source="=null" target="friction" />
-            <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeFixInstructions) = false or mergeFixInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator fix instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions — act on them even if no check is reported failing (a required check may be hung/pending):&#10;&#10;&#34; + mergeFixInstructions) + (if (failingChecksList = null or failingChecksList = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Failing checks to make green:&#10;&#34; + failingChecksList) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
-            <zeebe:input source="=if (is defined(mergeFixInstructions) and mergeFixInstructions != null) then 0 else ciFixRound" target="guardCiFixRound" />
-            <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
-            <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
-            <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
-            <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
-            <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
-            <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
-            <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
-            <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
-            <zeebe:input source="=mergeStallRounds" target="guardMergeStallRounds" />
-            <zeebe:input source="=mergeStallMax" target="guardMergeStallMax" />
-            <zeebe:input source="=prKey" target="guardPrKey" />
-            <zeebe:input source="=repo" target="guardRepo" />
-            <zeebe:input source="=prNumber" target="guardPrNumber" />
-            <zeebe:input source="=prUrl" target="guardPrUrl" />
-            <zeebe:input source="=ciBlockedReconciled" target="guardCiBlockedReconciled" />
-            <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
-            <zeebe:input source="=landedWaitTimeout" target="guardLandedWaitTimeout" />
-            <zeebe:input source="=mergeableWaitTimeout" target="guardMergeableWaitTimeout" />
-            <zeebe:input source="=mergeableRepollInterval" target="guardMergeableRepollInterval" />
-            <zeebe:input source="=round" target="guardRound" />
-            <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
-            <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
-            <zeebe:input source="=reviewRequestRound" target="guardReviewRequestRound" />
-            <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
-            <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
-            <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
-            <zeebe:output source="=guardCiFixRound + 1" target="ciFixRound" />
-            <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
-            <zeebe:output source="=guardRebaseRound" target="rebaseRound" />
-            <zeebe:output source="=guardRebaseMax" target="rebaseMax" />
-            <zeebe:output source="=guardMergeRetryRound" target="mergeRetryRound" />
-            <zeebe:output source="=guardMergeRetryMax" target="mergeRetryMax" />
-            <zeebe:output source="=guardMergeStallRounds" target="mergeStallRounds" />
-            <zeebe:output source="=guardMergeStallMax" target="mergeStallMax" />
-            <zeebe:output source="=guardPrKey" target="prKey" />
-            <zeebe:output source="=guardRepo" target="repo" />
-            <zeebe:output source="=guardPrNumber" target="prNumber" />
-            <zeebe:output source="=guardPrUrl" target="prUrl" />
-            <zeebe:output source="=guardCiBlockedReconciled" target="ciBlockedReconciled" />
-            <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
-            <zeebe:output source="=guardLandedWaitTimeout" target="landedWaitTimeout" />
-            <zeebe:output source="=guardMergeableWaitTimeout" target="mergeableWaitTimeout" />
-            <zeebe:output source="=guardMergeableRepollInterval" target="mergeableRepollInterval" />
-            <zeebe:output source="=guardRound" target="round" />
-            <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
-            <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
-            <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
-            <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
-            <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
-            <zeebe:output source="=guardReviewRequestRound" target="reviewRequestRound" />
-            <zeebe:output source="=guardReviewRequestMax" target="reviewRequestMax" />
-            <zeebe:output source="=guardReviewRequestWait" target="reviewRequestWait" />
-            <zeebe:output source="=guardReviewRequest" target="reviewRequest" />
-            <zeebe:output source="=status" target="status" />
-            <zeebe:output source="=summary" target="summary" />
-            <zeebe:output source="=question" target="question" />
-            <zeebe:output source="=dependsOn" target="dependsOn" />
-            <zeebe:output source="=pushed" target="pushed" />
-            <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+            <zeebe:output source="=false" target="fixCiSlaExpired" />
+            <zeebe:output source="=false" target="fixCiSlaStarved" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>f_ci_s0</bpmn:incoming>
+        <bpmn:outgoing>fixci_toWork</bpmn:outgoing>
+      </bpmn:intermediateThrowEvent>
+      <bpmn:sequenceFlow id="fixci_toWork" sourceRef="fixci-sla-arm" targetRef="fixci-work" />
+      <bpmn:subProcess id="fixci-work" name="Fix CI (work)">
+        <bpmn:incoming>fixci_toWork</bpmn:incoming>
         <bpmn:outgoing>f_ci_done</bpmn:outgoing>
-      </bpmn:serviceTask>
-      <bpmn:boundaryEvent id="be_fixci_sla" name="SLA elapsed" attachedToRef="fix-ci">
+        <bpmn:startEvent id="fixci_w_start">
+          <bpmn:outgoing>fixci_w_toFork</bpmn:outgoing>
+        </bpmn:startEvent>
+        <bpmn:parallelGateway id="fixci_w_fork">
+          <bpmn:incoming>fixci_w_toFork</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_toTask</bpmn:outgoing>
+          <bpmn:outgoing>fixci_w_toCheckTimer</bpmn:outgoing>
+          <bpmn:outgoing>fixci_w_toStarve1</bpmn:outgoing>
+        </bpmn:parallelGateway>
+        <bpmn:serviceTask id="fix-ci" name="Fix CI (agent)">
+          <bpmn:extensionElements>
+            <zeebe:taskDefinition type="senior:fix-ci" />
+            <zeebe:agentDefinition agentType="external" />
+            <zeebe:linkedResources>
+              <zeebe:linkedResource resourceId="prompts/fix-ci.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+            </zeebe:linkedResources>
+            <zeebe:properties>
+              <zeebe:property name="io.nanobpm.dataEnvelope.in" value="FixCiIn" />
+              <zeebe:property name="io.nanobpm.dataEnvelope.out" value="FixCiOut" />
+            </zeebe:properties>
+            <zeebe:ioMapping>
+              <zeebe:input source="=null" target="friction" />
+              <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeFixInstructions) = false or mergeFixInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator fix instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions — act on them even if no check is reported failing (a required check may be hung/pending):&#10;&#10;&#34; + mergeFixInstructions) + (if (failingChecksList = null or failingChecksList = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Failing checks to make green:&#10;&#34; + failingChecksList) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
+              <zeebe:input source="=if (is defined(mergeFixInstructions) and mergeFixInstructions != null) then 0 else ciFixRound" target="guardCiFixRound" />
+              <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+              <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+              <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
+              <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
+              <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
+              <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
+              <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
+              <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
+              <zeebe:input source="=mergeStallRounds" target="guardMergeStallRounds" />
+              <zeebe:input source="=mergeStallMax" target="guardMergeStallMax" />
+              <zeebe:input source="=prKey" target="guardPrKey" />
+              <zeebe:input source="=repo" target="guardRepo" />
+              <zeebe:input source="=prNumber" target="guardPrNumber" />
+              <zeebe:input source="=prUrl" target="guardPrUrl" />
+              <zeebe:input source="=ciBlockedReconciled" target="guardCiBlockedReconciled" />
+              <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
+              <zeebe:input source="=landedWaitTimeout" target="guardLandedWaitTimeout" />
+              <zeebe:input source="=mergeableWaitTimeout" target="guardMergeableWaitTimeout" />
+              <zeebe:input source="=mergeableRepollInterval" target="guardMergeableRepollInterval" />
+              <zeebe:input source="=round" target="guardRound" />
+              <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
+              <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
+              <zeebe:input source="=reviewRequestRound" target="guardReviewRequestRound" />
+              <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
+              <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
+              <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
+              <zeebe:output source="=guardCiFixRound + 1" target="ciFixRound" />
+              <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
+              <zeebe:output source="=guardRebaseRound" target="rebaseRound" />
+              <zeebe:output source="=guardRebaseMax" target="rebaseMax" />
+              <zeebe:output source="=guardMergeRetryRound" target="mergeRetryRound" />
+              <zeebe:output source="=guardMergeRetryMax" target="mergeRetryMax" />
+              <zeebe:output source="=guardMergeStallRounds" target="mergeStallRounds" />
+              <zeebe:output source="=guardMergeStallMax" target="mergeStallMax" />
+              <zeebe:output source="=guardPrKey" target="prKey" />
+              <zeebe:output source="=guardRepo" target="repo" />
+              <zeebe:output source="=guardPrNumber" target="prNumber" />
+              <zeebe:output source="=guardPrUrl" target="prUrl" />
+              <zeebe:output source="=guardCiBlockedReconciled" target="ciBlockedReconciled" />
+              <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
+              <zeebe:output source="=guardLandedWaitTimeout" target="landedWaitTimeout" />
+              <zeebe:output source="=guardMergeableWaitTimeout" target="mergeableWaitTimeout" />
+              <zeebe:output source="=guardMergeableRepollInterval" target="mergeableRepollInterval" />
+              <zeebe:output source="=guardRound" target="round" />
+              <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
+              <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
+              <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+              <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+              <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
+              <zeebe:output source="=guardReviewRequestRound" target="reviewRequestRound" />
+              <zeebe:output source="=guardReviewRequestMax" target="reviewRequestMax" />
+              <zeebe:output source="=guardReviewRequestWait" target="reviewRequestWait" />
+              <zeebe:output source="=guardReviewRequest" target="reviewRequest" />
+              <zeebe:output source="=status" target="status" />
+              <zeebe:output source="=summary" target="summary" />
+              <zeebe:output source="=question" target="question" />
+              <zeebe:output source="=dependsOn" target="dependsOn" />
+              <zeebe:output source="=pushed" target="pushed" />
+              <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>fixci_w_toTask</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_taskDone</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:endEvent id="fixci_w_end" name="Agent done">
+          <bpmn:incoming>fixci_w_taskDone</bpmn:incoming>
+          <bpmn:terminateEventDefinition id="fixci_w_endTerm" />
+        </bpmn:endEvent>
+        <bpmn:intermediateCatchEvent id="fixci_w_check_timer" name="Work SLA check">
+          <bpmn:incoming>fixci_w_toCheckTimer</bpmn:incoming>
+          <bpmn:incoming>fixci_w_checkLoop</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_toCheck</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="fixci_w_check_ted">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT5M</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:serviceTask id="fixci-sla-check" name="Work SLA elapsed since activation?">
+          <bpmn:extensionElements>
+            <zeebe:taskDefinition type="pr.agent-sla-check" />
+            <zeebe:ioMapping>
+              <zeebe:input source="=&#34;senior:fix-ci&#34;" target="jobType" />
+              <zeebe:input source="=agentSlaTimeout" target="nodeTimeout" />
+              <zeebe:input source="=&#34;fix-ci&#34;" target="watchedElement" />
+              <zeebe:input source="=fixCiSlaStarved = true" target="starved" />
+              <zeebe:output source="=agentSlaExpired = true" target="fixCiSlaExpired" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>fixci_w_toCheck</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_checkLoop</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:intermediateCatchEvent id="fixci_w_starve_t1" name="Queue-starvation limit (1/2)">
+          <bpmn:incoming>fixci_w_toStarve1</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_toStarve2</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="fixci_w_starve_ted1">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:intermediateCatchEvent id="fixci_w_starve_t2" name="Queue-starvation limit (2/2)">
+          <bpmn:incoming>fixci_w_toStarve2</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_toStarved</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="fixci_w_starve_ted2">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:intermediateThrowEvent id="fixci_w_starved" name="Mark queue-starved">
+          <bpmn:extensionElements>
+            <zeebe:ioMapping>
+              <zeebe:output source="=true" target="fixCiSlaStarved" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>fixci_w_toStarved</bpmn:incoming>
+          <bpmn:outgoing>fixci_w_toStarveEnd</bpmn:outgoing>
+        </bpmn:intermediateThrowEvent>
+        <bpmn:endEvent id="fixci_w_starve_end">
+          <bpmn:incoming>fixci_w_toStarveEnd</bpmn:incoming>
+        </bpmn:endEvent>
+        <bpmn:sequenceFlow id="fixci_w_toFork" sourceRef="fixci_w_start" targetRef="fixci_w_fork" />
+        <bpmn:sequenceFlow id="fixci_w_toTask" sourceRef="fixci_w_fork" targetRef="fix-ci" />
+        <bpmn:sequenceFlow id="fixci_w_taskDone" sourceRef="fix-ci" targetRef="fixci_w_end" />
+        <bpmn:sequenceFlow id="fixci_w_toCheckTimer" sourceRef="fixci_w_fork" targetRef="fixci_w_check_timer" />
+        <bpmn:sequenceFlow id="fixci_w_toCheck" sourceRef="fixci_w_check_timer" targetRef="fixci-sla-check" />
+        <bpmn:sequenceFlow id="fixci_w_checkLoop" sourceRef="fixci-sla-check" targetRef="fixci_w_check_timer" />
+        <bpmn:sequenceFlow id="fixci_w_toStarve1" sourceRef="fixci_w_fork" targetRef="fixci_w_starve_t1" />
+        <bpmn:sequenceFlow id="fixci_w_toStarve2" sourceRef="fixci_w_starve_t1" targetRef="fixci_w_starve_t2" />
+        <bpmn:sequenceFlow id="fixci_w_toStarved" sourceRef="fixci_w_starve_t2" targetRef="fixci_w_starved" />
+        <bpmn:sequenceFlow id="fixci_w_toStarveEnd" sourceRef="fixci_w_starved" targetRef="fixci_w_starve_end" />
+      </bpmn:subProcess>
+      <bpmn:boundaryEvent id="be_fixci_sla" name="SLA elapsed" attachedToRef="fixci-work">
         <bpmn:outgoing>f_ci_sla</bpmn:outgoing>
-        <bpmn:timerEventDefinition id="ted_fixci_sla">
-          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
-        </bpmn:timerEventDefinition>
+        <bpmn:conditionalEventDefinition id="ced_fixci_sla">
+          <bpmn:condition xsi:type="bpmn:tFormalExpression">=fixCiSlaExpired = true</bpmn:condition>
+        </bpmn:conditionalEventDefinition>
       </bpmn:boundaryEvent>
-      <bpmn:sequenceFlow id="f_ci_done" sourceRef="fix-ci" targetRef="gw-ci-result" />
+      <bpmn:sequenceFlow id="f_ci_done" sourceRef="fixci-work" targetRef="gw-ci-result" />
       <bpmn:exclusiveGateway id="gw-ci-result" name="fixed?" default="f_ci_reconcile">
         <bpmn:incoming>f_ci_done</bpmn:incoming>
         <bpmn:outgoing>f_ci_fixed</bpmn:outgoing>
@@ -947,98 +1079,184 @@
       <bpmn:startEvent id="reb_start">
         <bpmn:outgoing>f_reb_s0</bpmn:outgoing>
       </bpmn:startEvent>
-      <bpmn:sequenceFlow id="f_reb_s0" sourceRef="reb_start" targetRef="rebase" />
-      <bpmn:serviceTask id="rebase" name="Rebase (agent)">
+      <bpmn:sequenceFlow id="f_reb_s0" sourceRef="reb_start" targetRef="rebase-sla-arm" />
+      <bpmn:intermediateThrowEvent id="rebase-sla-arm" name="Arm agent work SLA">
         <bpmn:extensionElements>
-          <zeebe:taskDefinition type="senior:rebase" />
-          <zeebe:agentDefinition agentType="external" />
-          <zeebe:linkedResources>
-            <zeebe:linkedResource resourceId="prompts/rebase.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
-          </zeebe:linkedResources>
-          <zeebe:properties>
-            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RebaseIn" />
-            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="RebaseOut" />
-          </zeebe:properties>
           <zeebe:ioMapping>
-            <zeebe:input source="=null" target="friction" />
-            <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeRebaseInstructions) = false or mergeRebaseInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator resolution instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions for resolving the conflict — they take priority over your own conflict-resolution heuristics:&#10;&#10;&#34; + mergeRebaseInstructions) + (if (is defined(deadEndRebaseBrief) = false or deadEndRebaseBrief = null) then &#34;&#34; else deadEndRebaseBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
-            <zeebe:input source="=ciFixRound" target="guardCiFixRound" />
-            <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
-            <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
-            <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
-            <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
-            <zeebe:input source="=null" target="status" />
-            <zeebe:input source="=null" target="summary" />
-            <zeebe:input source="=null" target="question" />
-            <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
-            <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
-            <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
-            <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
-            <zeebe:input source="=mergeStallRounds" target="guardMergeStallRounds" />
-            <zeebe:input source="=mergeStallMax" target="guardMergeStallMax" />
-            <zeebe:input source="=prKey" target="guardPrKey" />
-            <zeebe:input source="=repo" target="guardRepo" />
-            <zeebe:input source="=prNumber" target="guardPrNumber" />
-            <zeebe:input source="=prUrl" target="guardPrUrl" />
-            <zeebe:input source="=ciBlockedReconciled" target="guardCiBlockedReconciled" />
-            <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
-            <zeebe:input source="=landedWaitTimeout" target="guardLandedWaitTimeout" />
-            <zeebe:input source="=mergeableWaitTimeout" target="guardMergeableWaitTimeout" />
-            <zeebe:input source="=mergeableRepollInterval" target="guardMergeableRepollInterval" />
-            <zeebe:input source="=round" target="guardRound" />
-            <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
-            <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
-            <zeebe:input source="=reviewRequestRound" target="guardReviewRequestRound" />
-            <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
-            <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
-            <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
-            <zeebe:output source="=guardRebaseRound + 1" target="rebaseRound" />
-            <zeebe:output source="=guardCiFixRound" target="ciFixRound" />
-            <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
-            <zeebe:output source="=guardRebaseMax" target="rebaseMax" />
-            <zeebe:output source="=guardMergeRetryRound" target="mergeRetryRound" />
-            <zeebe:output source="=guardMergeRetryMax" target="mergeRetryMax" />
-            <zeebe:output source="=guardMergeStallRounds" target="mergeStallRounds" />
-            <zeebe:output source="=guardMergeStallMax" target="mergeStallMax" />
-            <zeebe:output source="=guardPrKey" target="prKey" />
-            <zeebe:output source="=guardRepo" target="repo" />
-            <zeebe:output source="=guardPrNumber" target="prNumber" />
-            <zeebe:output source="=guardPrUrl" target="prUrl" />
-            <zeebe:output source="=guardCiBlockedReconciled" target="ciBlockedReconciled" />
-            <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
-            <zeebe:output source="=guardLandedWaitTimeout" target="landedWaitTimeout" />
-            <zeebe:output source="=guardMergeableWaitTimeout" target="mergeableWaitTimeout" />
-            <zeebe:output source="=guardMergeableRepollInterval" target="mergeableRepollInterval" />
-            <zeebe:output source="=guardRound" target="round" />
-            <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
-            <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
-            <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
-            <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
-            <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
-            <zeebe:output source="=guardReviewRequestRound" target="reviewRequestRound" />
-            <zeebe:output source="=guardReviewRequestMax" target="reviewRequestMax" />
-            <zeebe:output source="=guardReviewRequestWait" target="reviewRequestWait" />
-            <zeebe:output source="=guardReviewRequest" target="reviewRequest" />
-            <zeebe:output source="=status" target="status" />
-            <zeebe:output source="=summary" target="summary" />
-            <zeebe:output source="=question" target="question" />
-            <zeebe:output source="=dependsOn" target="dependsOn" />
-            <zeebe:output source="=status" target="rebaseLastStatus" />
-            <zeebe:output source="=summary" target="rebaseLastSummary" />
-            <zeebe:output source="=question" target="rebaseLastQuestion" />
-            <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+            <zeebe:output source="=false" target="rebaseSlaExpired" />
+            <zeebe:output source="=false" target="rebaseSlaStarved" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>f_reb_s0</bpmn:incoming>
+        <bpmn:outgoing>rebase_toWork</bpmn:outgoing>
+      </bpmn:intermediateThrowEvent>
+      <bpmn:sequenceFlow id="rebase_toWork" sourceRef="rebase-sla-arm" targetRef="rebase-work" />
+      <bpmn:subProcess id="rebase-work" name="Rebase (work)">
+        <bpmn:incoming>rebase_toWork</bpmn:incoming>
         <bpmn:outgoing>f_reb_done</bpmn:outgoing>
-      </bpmn:serviceTask>
-      <bpmn:boundaryEvent id="be_rebase_sla" name="SLA elapsed" attachedToRef="rebase">
+        <bpmn:startEvent id="rebase_w_start">
+          <bpmn:outgoing>rebase_w_toFork</bpmn:outgoing>
+        </bpmn:startEvent>
+        <bpmn:parallelGateway id="rebase_w_fork">
+          <bpmn:incoming>rebase_w_toFork</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_toTask</bpmn:outgoing>
+          <bpmn:outgoing>rebase_w_toCheckTimer</bpmn:outgoing>
+          <bpmn:outgoing>rebase_w_toStarve1</bpmn:outgoing>
+        </bpmn:parallelGateway>
+        <bpmn:serviceTask id="rebase" name="Rebase (agent)">
+          <bpmn:extensionElements>
+            <zeebe:taskDefinition type="senior:rebase" />
+            <zeebe:agentDefinition agentType="external" />
+            <zeebe:linkedResources>
+              <zeebe:linkedResource resourceId="prompts/rebase.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
+            </zeebe:linkedResources>
+            <zeebe:properties>
+              <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RebaseIn" />
+              <zeebe:property name="io.nanobpm.dataEnvelope.out" value="RebaseOut" />
+            </zeebe:properties>
+            <zeebe:ioMapping>
+              <zeebe:input source="=null" target="friction" />
+              <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeRebaseInstructions) = false or mergeRebaseInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator resolution instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions for resolving the conflict — they take priority over your own conflict-resolution heuristics:&#10;&#10;&#34; + mergeRebaseInstructions) + (if (is defined(deadEndRebaseBrief) = false or deadEndRebaseBrief = null) then &#34;&#34; else deadEndRebaseBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
+              <zeebe:input source="=ciFixRound" target="guardCiFixRound" />
+              <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
+              <zeebe:input source="=if (is defined(conflictStrategy)) then conflictStrategy else null" target="guardConflictStrategy" />
+              <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
+              <zeebe:input source="=ciFixMax" target="guardCiFixMax" />
+              <zeebe:input source="=null" target="status" />
+              <zeebe:input source="=null" target="summary" />
+              <zeebe:input source="=null" target="question" />
+              <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
+              <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
+              <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />
+              <zeebe:input source="=mergeRetryMax" target="guardMergeRetryMax" />
+              <zeebe:input source="=mergeStallRounds" target="guardMergeStallRounds" />
+              <zeebe:input source="=mergeStallMax" target="guardMergeStallMax" />
+              <zeebe:input source="=prKey" target="guardPrKey" />
+              <zeebe:input source="=repo" target="guardRepo" />
+              <zeebe:input source="=prNumber" target="guardPrNumber" />
+              <zeebe:input source="=prUrl" target="guardPrUrl" />
+              <zeebe:input source="=ciBlockedReconciled" target="guardCiBlockedReconciled" />
+              <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
+              <zeebe:input source="=landedWaitTimeout" target="guardLandedWaitTimeout" />
+              <zeebe:input source="=mergeableWaitTimeout" target="guardMergeableWaitTimeout" />
+              <zeebe:input source="=mergeableRepollInterval" target="guardMergeableRepollInterval" />
+              <zeebe:input source="=round" target="guardRound" />
+              <zeebe:input source="=abandonUrl" target="guardAbandonUrl" />
+              <zeebe:input source="=abandonBrief" target="guardAbandonBrief" />
+              <zeebe:input source="=reviewRequestRound" target="guardReviewRequestRound" />
+              <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
+              <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
+              <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
+              <zeebe:output source="=guardRebaseRound + 1" target="rebaseRound" />
+              <zeebe:output source="=guardCiFixRound" target="ciFixRound" />
+              <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
+              <zeebe:output source="=guardRebaseMax" target="rebaseMax" />
+              <zeebe:output source="=guardMergeRetryRound" target="mergeRetryRound" />
+              <zeebe:output source="=guardMergeRetryMax" target="mergeRetryMax" />
+              <zeebe:output source="=guardMergeStallRounds" target="mergeStallRounds" />
+              <zeebe:output source="=guardMergeStallMax" target="mergeStallMax" />
+              <zeebe:output source="=guardPrKey" target="prKey" />
+              <zeebe:output source="=guardRepo" target="repo" />
+              <zeebe:output source="=guardPrNumber" target="prNumber" />
+              <zeebe:output source="=guardPrUrl" target="prUrl" />
+              <zeebe:output source="=guardCiBlockedReconciled" target="ciBlockedReconciled" />
+              <zeebe:output source="=guardAgentSlaTimeout" target="agentSlaTimeout" />
+              <zeebe:output source="=guardLandedWaitTimeout" target="landedWaitTimeout" />
+              <zeebe:output source="=guardMergeableWaitTimeout" target="mergeableWaitTimeout" />
+              <zeebe:output source="=guardMergeableRepollInterval" target="mergeableRepollInterval" />
+              <zeebe:output source="=guardRound" target="round" />
+              <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
+              <zeebe:output source="=guardAbandonBrief" target="abandonBrief" />
+              <zeebe:output source="=guardCustomInstructions" target="customInstructions" />
+              <zeebe:output source="=guardConflictStrategy" target="conflictStrategy" />
+              <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
+              <zeebe:output source="=guardReviewRequestRound" target="reviewRequestRound" />
+              <zeebe:output source="=guardReviewRequestMax" target="reviewRequestMax" />
+              <zeebe:output source="=guardReviewRequestWait" target="reviewRequestWait" />
+              <zeebe:output source="=guardReviewRequest" target="reviewRequest" />
+              <zeebe:output source="=status" target="status" />
+              <zeebe:output source="=summary" target="summary" />
+              <zeebe:output source="=question" target="question" />
+              <zeebe:output source="=dependsOn" target="dependsOn" />
+              <zeebe:output source="=status" target="rebaseLastStatus" />
+              <zeebe:output source="=summary" target="rebaseLastSummary" />
+              <zeebe:output source="=question" target="rebaseLastQuestion" />
+              <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>rebase_w_toTask</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_taskDone</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:endEvent id="rebase_w_end" name="Agent done">
+          <bpmn:incoming>rebase_w_taskDone</bpmn:incoming>
+          <bpmn:terminateEventDefinition id="rebase_w_endTerm" />
+        </bpmn:endEvent>
+        <bpmn:intermediateCatchEvent id="rebase_w_check_timer" name="Work SLA check">
+          <bpmn:incoming>rebase_w_toCheckTimer</bpmn:incoming>
+          <bpmn:incoming>rebase_w_checkLoop</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_toCheck</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="rebase_w_check_ted">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT5M</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:serviceTask id="rebase-sla-check" name="Work SLA elapsed since activation?">
+          <bpmn:extensionElements>
+            <zeebe:taskDefinition type="pr.agent-sla-check" />
+            <zeebe:ioMapping>
+              <zeebe:input source="=&#34;senior:rebase&#34;" target="jobType" />
+              <zeebe:input source="=agentSlaTimeout" target="nodeTimeout" />
+              <zeebe:input source="=&#34;rebase&#34;" target="watchedElement" />
+              <zeebe:input source="=rebaseSlaStarved = true" target="starved" />
+              <zeebe:output source="=agentSlaExpired = true" target="rebaseSlaExpired" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>rebase_w_toCheck</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_checkLoop</bpmn:outgoing>
+        </bpmn:serviceTask>
+        <bpmn:intermediateCatchEvent id="rebase_w_starve_t1" name="Queue-starvation limit (1/2)">
+          <bpmn:incoming>rebase_w_toStarve1</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_toStarve2</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="rebase_w_starve_ted1">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:intermediateCatchEvent id="rebase_w_starve_t2" name="Queue-starvation limit (2/2)">
+          <bpmn:incoming>rebase_w_toStarve2</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_toStarved</bpmn:outgoing>
+          <bpmn:timerEventDefinition id="rebase_w_starve_ted2">
+            <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
+          </bpmn:timerEventDefinition>
+        </bpmn:intermediateCatchEvent>
+        <bpmn:intermediateThrowEvent id="rebase_w_starved" name="Mark queue-starved">
+          <bpmn:extensionElements>
+            <zeebe:ioMapping>
+              <zeebe:output source="=true" target="rebaseSlaStarved" />
+            </zeebe:ioMapping>
+          </bpmn:extensionElements>
+          <bpmn:incoming>rebase_w_toStarved</bpmn:incoming>
+          <bpmn:outgoing>rebase_w_toStarveEnd</bpmn:outgoing>
+        </bpmn:intermediateThrowEvent>
+        <bpmn:endEvent id="rebase_w_starve_end">
+          <bpmn:incoming>rebase_w_toStarveEnd</bpmn:incoming>
+        </bpmn:endEvent>
+        <bpmn:sequenceFlow id="rebase_w_toFork" sourceRef="rebase_w_start" targetRef="rebase_w_fork" />
+        <bpmn:sequenceFlow id="rebase_w_toTask" sourceRef="rebase_w_fork" targetRef="rebase" />
+        <bpmn:sequenceFlow id="rebase_w_taskDone" sourceRef="rebase" targetRef="rebase_w_end" />
+        <bpmn:sequenceFlow id="rebase_w_toCheckTimer" sourceRef="rebase_w_fork" targetRef="rebase_w_check_timer" />
+        <bpmn:sequenceFlow id="rebase_w_toCheck" sourceRef="rebase_w_check_timer" targetRef="rebase-sla-check" />
+        <bpmn:sequenceFlow id="rebase_w_checkLoop" sourceRef="rebase-sla-check" targetRef="rebase_w_check_timer" />
+        <bpmn:sequenceFlow id="rebase_w_toStarve1" sourceRef="rebase_w_fork" targetRef="rebase_w_starve_t1" />
+        <bpmn:sequenceFlow id="rebase_w_toStarve2" sourceRef="rebase_w_starve_t1" targetRef="rebase_w_starve_t2" />
+        <bpmn:sequenceFlow id="rebase_w_toStarved" sourceRef="rebase_w_starve_t2" targetRef="rebase_w_starved" />
+        <bpmn:sequenceFlow id="rebase_w_toStarveEnd" sourceRef="rebase_w_starved" targetRef="rebase_w_starve_end" />
+      </bpmn:subProcess>
+      <bpmn:boundaryEvent id="be_rebase_sla" name="SLA elapsed" attachedToRef="rebase-work">
         <bpmn:outgoing>f_reb_sla</bpmn:outgoing>
-        <bpmn:timerEventDefinition id="ted_rebase_sla">
-          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=agentSlaTimeout</bpmn:timeDuration>
-        </bpmn:timerEventDefinition>
+        <bpmn:conditionalEventDefinition id="ced_rebase_sla">
+          <bpmn:condition xsi:type="bpmn:tFormalExpression">=rebaseSlaExpired = true</bpmn:condition>
+        </bpmn:conditionalEventDefinition>
       </bpmn:boundaryEvent>
-      <bpmn:sequenceFlow id="f_reb_done" sourceRef="rebase" targetRef="gw-rebase-result" />
+      <bpmn:sequenceFlow id="f_reb_done" sourceRef="rebase-work" targetRef="gw-rebase-result" />
       <bpmn:exclusiveGateway id="gw-rebase-result" name="rebased?" default="f_reb_reconcile">
         <bpmn:incoming>f_reb_done</bpmn:incoming>
         <bpmn:outgoing>f_reb_rebased</bpmn:outgoing>
@@ -1302,7 +1520,7 @@
     <bpmn:sequenceFlow id="f_m_answerRebase" name="conflict — operator-directed rebase round" sourceRef="gw-merge-answer" targetRef="SP_rebase">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeRebaseInstructions != null</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_m_answerFix" name="fix: — operator-directed fix round" sourceRef="gw-merge-answer" targetRef="SP_cifix">
+    <bpmn:sequenceFlow id="f_m_answerFix" name="fix: / checks-or-queue guidance — operator-directed fix round" sourceRef="gw-merge-answer" targetRef="SP_cifix">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=mergeFixInstructions != null</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
   </bpmn:process>
@@ -2098,7 +2316,7 @@
         <di:waypoint x="3063" y="1240" />
         <di:waypoint x="3188" y="1240" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3068" y="1305" width="88" height="56" />
+          <dc:Bounds x="3068" y="1324" width="88" height="98" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_rf_attempt" bpmnElement="f_rf_attempt">
@@ -2273,145 +2491,248 @@
       <bpmndi:BPMNShape id="BPMNShape_ci_start" bpmnElement="ci_start">
         <dc:Bounds x="80" y="102" width="36" height="36" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_fix-ci" bpmnElement="fix-ci">
-        <dc:Bounds x="216" y="80" width="100" height="80" />
+      <bpmndi:BPMNShape id="BPMNShape_fixci-sla-arm" bpmnElement="fixci-sla-arm">
+        <dc:Bounds x="216" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="200" y="143" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci-work" bpmnElement="fixci-work">
+        <dc:Bounds x="352" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ci-result" bpmnElement="gw-ci-result" isMarkerVisible="true">
-        <dc:Bounds x="552" y="95" width="50" height="50" />
+        <dc:Bounds x="688" y="95" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="554" y="76" width="46" height="14" />
+          <dc:Bounds x="690" y="76" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-ci-blocked" bpmnElement="gw-ci-blocked" isMarkerVisible="true">
-        <dc:Bounds x="702" y="735" width="50" height="50" />
+        <dc:Bounds x="838" y="735" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="694" y="688" width="67" height="42" />
+          <dc:Bounds x="830" y="688" width="67" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_ci-reconcile" bpmnElement="ci-reconcile">
-        <dc:Bounds x="852" y="880" width="100" height="80" />
+        <dc:Bounds x="988" y="880" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_fixed" bpmnElement="end_ci_fixed">
-        <dc:Bounds x="709" y="262" width="36" height="36" />
+        <dc:Bounds x="845" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="702" y="303" width="50" height="28" />
+          <dc:Bounds x="838" y="303" width="50" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_reattempt" bpmnElement="end_ci_reattempt">
-        <dc:Bounds x="709" y="422" width="36" height="36" />
+        <dc:Bounds x="845" y="422" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="689" y="463" width="77" height="14" />
+          <dc:Bounds x="825" y="463" width="77" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_reconcile" bpmnElement="end_ci_reconcile">
-        <dc:Bounds x="709" y="102" width="36" height="36" />
+        <dc:Bounds x="845" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="687" y="143" width="81" height="42" />
+          <dc:Bounds x="823" y="143" width="81" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_recheck" bpmnElement="end_ci_recheck">
-        <dc:Bounds x="1052" y="902" width="36" height="36" />
+        <dc:Bounds x="1188" y="902" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1028" y="943" width="85" height="42" />
+          <dc:Bounds x="1164" y="943" width="85" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_waiting" bpmnElement="end_ci_waiting">
-        <dc:Bounds x="709" y="582" width="36" height="36" />
+        <dc:Bounds x="845" y="582" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="690" y="623" width="75" height="28" />
+          <dc:Bounds x="826" y="623" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_esc" bpmnElement="end_ci_esc">
-        <dc:Bounds x="884" y="742" width="36" height="36" />
+        <dc:Bounds x="1020" y="742" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="872" y="783" width="60" height="14" />
+          <dc:Bounds x="1008" y="783" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_ci_sla" bpmnElement="end_ci_sla">
-        <dc:Bounds x="416" y="262" width="36" height="36" />
+        <dc:Bounds x="552" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="404" y="303" width="60" height="28" />
+          <dc:Bounds x="540" y="303" width="60" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_fixci_sla" bpmnElement="be_fixci_sla">
-        <dc:Bounds x="248" y="142" width="36" height="36" />
+        <dc:Bounds x="384" y="142" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="164" y="183" width="84" height="14" />
+          <dc:Bounds x="300" y="183" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_s0" bpmnElement="f_ci_s0">
         <di:waypoint x="116" y="120" />
         <di:waypoint x="216" y="120" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_toWork" bpmnElement="fixci_toWork">
+        <di:waypoint x="252" y="120" />
+        <di:waypoint x="352" y="120" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_done" bpmnElement="f_ci_done">
-        <di:waypoint x="316" y="120" />
-        <di:waypoint x="552" y="120" />
+        <di:waypoint x="452" y="120" />
+        <di:waypoint x="688" y="120" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_reconcile" bpmnElement="f_ci_reconcile">
-        <di:waypoint x="602" y="120" />
-        <di:waypoint x="709" y="120" />
+        <di:waypoint x="738" y="120" />
+        <di:waypoint x="845" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="615" y="59" width="82" height="56" />
+          <dc:Bounds x="751" y="59" width="82" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_cib_esc" bpmnElement="f_cib_esc">
-        <di:waypoint x="752" y="760" />
-        <di:waypoint x="884" y="760" />
+        <di:waypoint x="888" y="760" />
+        <di:waypoint x="1020" y="760" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="786" y="713" width="64" height="42" />
+          <dc:Bounds x="922" y="713" width="64" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_fixed" bpmnElement="f_ci_fixed">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="280" />
-        <di:waypoint x="709" y="280" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="280" />
+        <di:waypoint x="845" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="624" y="258" width="39" height="14" />
+          <dc:Bounds x="760" y="258" width="39" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_reattempt" bpmnElement="f_ci_reattempt">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="440" />
-        <di:waypoint x="709" y="440" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="440" />
+        <di:waypoint x="845" y="440" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="599" y="393" width="88" height="42" />
+          <dc:Bounds x="735" y="393" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_wait" bpmnElement="f_ci_wait">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="600" />
-        <di:waypoint x="709" y="600" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="600" />
+        <di:waypoint x="845" y="600" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="606" y="567" width="75" height="28" />
+          <dc:Bounds x="742" y="567" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_blocked" bpmnElement="f_ci_blocked">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="760" />
-        <di:waypoint x="702" y="760" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="760" />
+        <di:waypoint x="838" y="760" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="582" y="673" width="89" height="14" />
+          <dc:Bounds x="718" y="673" width="89" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_cib_recon" bpmnElement="f_cib_recon">
-        <di:waypoint x="727" y="785" />
-        <di:waypoint x="727" y="920" />
-        <di:waypoint x="852" y="920" />
+        <di:waypoint x="863" y="785" />
+        <di:waypoint x="863" y="920" />
+        <di:waypoint x="988" y="920" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="732" y="825" width="67" height="56" />
+          <dc:Bounds x="868" y="825" width="67" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_cib_armed" bpmnElement="f_cib_armed">
-        <di:waypoint x="952" y="920" />
-        <di:waypoint x="1052" y="920" />
+        <di:waypoint x="1088" y="920" />
+        <di:waypoint x="1188" y="920" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_ci_sla" bpmnElement="f_ci_sla">
-        <di:waypoint x="266" y="178" />
-        <di:waypoint x="266" y="280" />
-        <di:waypoint x="416" y="280" />
+        <di:waypoint x="402" y="178" />
+        <di:waypoint x="402" y="280" />
+        <di:waypoint x="552" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="271" y="215" width="70" height="28" />
+          <dc:Bounds x="407" y="215" width="70" height="28" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_fixci-work">
+    <bpmndi:BPMNPlane id="BPMNPlane_fixci-work" bpmnElement="fixci-work">
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_start" bpmnElement="fixci_w_start">
+        <dc:Bounds x="80" y="240" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_fork" bpmnElement="fixci_w_fork" isMarkerVisible="true">
+        <dc:Bounds x="216" y="233" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fix-ci" bpmnElement="fix-ci">
+        <dc:Bounds x="366" y="218" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_end" bpmnElement="fixci_w_end">
+        <dc:Bounds x="598" y="240" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="580" y="281" width="73" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_check_timer" bpmnElement="fixci_w_check_timer">
+        <dc:Bounds x="398" y="400" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="383" y="367" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci-sla-check" bpmnElement="fixci-sla-check">
+        <dc:Bounds x="566" y="378" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_starve_t1" bpmnElement="fixci_w_starve_t1">
+        <dc:Bounds x="398" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="371" y="121" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_starve_t2" bpmnElement="fixci_w_starve_t2">
+        <dc:Bounds x="598" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="571" y="121" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_starved" bpmnElement="fixci_w_starved">
+        <dc:Bounds x="766" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="740" y="121" width="88" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_fixci_w_starve_end" bpmnElement="fixci_w_starve_end">
+        <dc:Bounds x="902" y="80" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toFork" bpmnElement="fixci_w_toFork">
+        <di:waypoint x="116" y="258" />
+        <di:waypoint x="216" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toTask" bpmnElement="fixci_w_toTask">
+        <di:waypoint x="266" y="258" />
+        <di:waypoint x="366" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_taskDone" bpmnElement="fixci_w_taskDone">
+        <di:waypoint x="466" y="258" />
+        <di:waypoint x="598" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toCheckTimer" bpmnElement="fixci_w_toCheckTimer">
+        <di:waypoint x="241" y="283" />
+        <di:waypoint x="241" y="418" />
+        <di:waypoint x="398" y="418" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toStarve1" bpmnElement="fixci_w_toStarve1">
+        <di:waypoint x="241" y="233" />
+        <di:waypoint x="241" y="98" />
+        <di:waypoint x="398" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toCheck" bpmnElement="fixci_w_toCheck">
+        <di:waypoint x="434" y="418" />
+        <di:waypoint x="566" y="418" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toStarve2" bpmnElement="fixci_w_toStarve2">
+        <di:waypoint x="434" y="98" />
+        <di:waypoint x="598" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toStarved" bpmnElement="fixci_w_toStarved">
+        <di:waypoint x="634" y="98" />
+        <di:waypoint x="766" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_toStarveEnd" bpmnElement="fixci_w_toStarveEnd">
+        <di:waypoint x="802" y="98" />
+        <di:waypoint x="902" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_fixci_w_checkLoop" bpmnElement="fixci_w_checkLoop">
+        <di:waypoint x="616" y="458" />
+        <di:waypoint x="616" y="478" />
+        <di:waypoint x="416" y="478" />
+        <di:waypoint x="416" y="436" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>
@@ -2420,97 +2741,200 @@
       <bpmndi:BPMNShape id="BPMNShape_reb_start" bpmnElement="reb_start">
         <dc:Bounds x="80" y="102" width="36" height="36" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_rebase" bpmnElement="rebase">
-        <dc:Bounds x="216" y="80" width="100" height="80" />
+      <bpmndi:BPMNShape id="BPMNShape_rebase-sla-arm" bpmnElement="rebase-sla-arm">
+        <dc:Bounds x="216" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="200" y="143" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase-work" bpmnElement="rebase-work">
+        <dc:Bounds x="352" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-rebase-result" bpmnElement="gw-rebase-result" isMarkerVisible="true">
-        <dc:Bounds x="552" y="95" width="50" height="50" />
+        <dc:Bounds x="688" y="95" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="547" y="76" width="60" height="14" />
+          <dc:Bounds x="683" y="76" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_reb_rebased" bpmnElement="end_reb_rebased">
-        <dc:Bounds x="702" y="262" width="36" height="36" />
+        <dc:Bounds x="838" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="688" y="303" width="64" height="28" />
+          <dc:Bounds x="824" y="303" width="64" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_reb_reconcile" bpmnElement="end_reb_reconcile">
-        <dc:Bounds x="702" y="102" width="36" height="36" />
+        <dc:Bounds x="838" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="680" y="55" width="81" height="42" />
+          <dc:Bounds x="816" y="55" width="81" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_reb_waiting" bpmnElement="end_reb_waiting">
-        <dc:Bounds x="702" y="422" width="36" height="36" />
+        <dc:Bounds x="838" y="422" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="683" y="463" width="75" height="28" />
+          <dc:Bounds x="819" y="463" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_reb_blocked" bpmnElement="end_reb_blocked">
-        <dc:Bounds x="702" y="582" width="36" height="36" />
+        <dc:Bounds x="838" y="582" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="688" y="623" width="64" height="42" />
+          <dc:Bounds x="824" y="623" width="64" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_end_reb_sla" bpmnElement="end_reb_sla">
-        <dc:Bounds x="416" y="262" width="36" height="36" />
+        <dc:Bounds x="552" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="404" y="303" width="60" height="28" />
+          <dc:Bounds x="540" y="303" width="60" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_rebase_sla" bpmnElement="be_rebase_sla">
-        <dc:Bounds x="248" y="142" width="36" height="36" />
+        <dc:Bounds x="384" y="142" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="164" y="183" width="84" height="14" />
+          <dc:Bounds x="300" y="183" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_s0" bpmnElement="f_reb_s0">
         <di:waypoint x="116" y="120" />
         <di:waypoint x="216" y="120" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_toWork" bpmnElement="rebase_toWork">
+        <di:waypoint x="252" y="120" />
+        <di:waypoint x="352" y="120" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_done" bpmnElement="f_reb_done">
-        <di:waypoint x="316" y="120" />
-        <di:waypoint x="552" y="120" />
+        <di:waypoint x="452" y="120" />
+        <di:waypoint x="688" y="120" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_reconcile" bpmnElement="f_reb_reconcile">
-        <di:waypoint x="602" y="120" />
-        <di:waypoint x="702" y="120" />
+        <di:waypoint x="738" y="120" />
+        <di:waypoint x="838" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="611" y="125" width="82" height="56" />
+          <dc:Bounds x="747" y="125" width="82" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_rebased" bpmnElement="f_reb_rebased">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="280" />
-        <di:waypoint x="702" y="280" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="280" />
+        <di:waypoint x="838" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="613" y="258" width="53" height="14" />
+          <dc:Bounds x="749" y="258" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_wait" bpmnElement="f_reb_wait">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="440" />
-        <di:waypoint x="702" y="440" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="440" />
+        <di:waypoint x="838" y="440" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="602" y="407" width="75" height="28" />
+          <dc:Bounds x="738" y="407" width="75" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_blocked" bpmnElement="f_reb_blocked">
-        <di:waypoint x="577" y="145" />
-        <di:waypoint x="577" y="600" />
-        <di:waypoint x="702" y="600" />
+        <di:waypoint x="713" y="145" />
+        <di:waypoint x="713" y="600" />
+        <di:waypoint x="838" y="600" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="582" y="506" width="64" height="28" />
+          <dc:Bounds x="718" y="506" width="64" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_reb_sla" bpmnElement="f_reb_sla">
-        <di:waypoint x="266" y="178" />
-        <di:waypoint x="266" y="280" />
-        <di:waypoint x="416" y="280" />
+        <di:waypoint x="402" y="178" />
+        <di:waypoint x="402" y="280" />
+        <di:waypoint x="552" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="271" y="215" width="70" height="28" />
+          <dc:Bounds x="407" y="215" width="70" height="28" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_rebase-work">
+    <bpmndi:BPMNPlane id="BPMNPlane_rebase-work" bpmnElement="rebase-work">
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_start" bpmnElement="rebase_w_start">
+        <dc:Bounds x="80" y="240" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_fork" bpmnElement="rebase_w_fork" isMarkerVisible="true">
+        <dc:Bounds x="216" y="233" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase" bpmnElement="rebase">
+        <dc:Bounds x="366" y="218" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_end" bpmnElement="rebase_w_end">
+        <dc:Bounds x="598" y="240" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="580" y="281" width="73" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_check_timer" bpmnElement="rebase_w_check_timer">
+        <dc:Bounds x="398" y="400" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="383" y="367" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase-sla-check" bpmnElement="rebase-sla-check">
+        <dc:Bounds x="566" y="378" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_starve_t1" bpmnElement="rebase_w_starve_t1">
+        <dc:Bounds x="398" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="371" y="121" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_starve_t2" bpmnElement="rebase_w_starve_t2">
+        <dc:Bounds x="598" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="571" y="121" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_starved" bpmnElement="rebase_w_starved">
+        <dc:Bounds x="766" y="80" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="740" y="121" width="88" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_rebase_w_starve_end" bpmnElement="rebase_w_starve_end">
+        <dc:Bounds x="902" y="80" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toFork" bpmnElement="rebase_w_toFork">
+        <di:waypoint x="116" y="258" />
+        <di:waypoint x="216" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toTask" bpmnElement="rebase_w_toTask">
+        <di:waypoint x="266" y="258" />
+        <di:waypoint x="366" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_taskDone" bpmnElement="rebase_w_taskDone">
+        <di:waypoint x="466" y="258" />
+        <di:waypoint x="598" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toCheckTimer" bpmnElement="rebase_w_toCheckTimer">
+        <di:waypoint x="241" y="283" />
+        <di:waypoint x="241" y="418" />
+        <di:waypoint x="398" y="418" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toStarve1" bpmnElement="rebase_w_toStarve1">
+        <di:waypoint x="241" y="233" />
+        <di:waypoint x="241" y="98" />
+        <di:waypoint x="398" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toCheck" bpmnElement="rebase_w_toCheck">
+        <di:waypoint x="434" y="418" />
+        <di:waypoint x="566" y="418" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toStarve2" bpmnElement="rebase_w_toStarve2">
+        <di:waypoint x="434" y="98" />
+        <di:waypoint x="598" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toStarved" bpmnElement="rebase_w_toStarved">
+        <di:waypoint x="634" y="98" />
+        <di:waypoint x="766" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_toStarveEnd" bpmnElement="rebase_w_toStarveEnd">
+        <di:waypoint x="802" y="98" />
+        <di:waypoint x="902" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_rebase_w_checkLoop" bpmnElement="rebase_w_checkLoop">
+        <di:waypoint x="616" y="458" />
+        <di:waypoint x="616" y="478" />
+        <di:waypoint x="416" y="478" />
+        <di:waypoint x="416" y="436" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>

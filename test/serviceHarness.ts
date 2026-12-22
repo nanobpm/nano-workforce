@@ -51,6 +51,10 @@ export function memOpen(stores: Record<string, { rows: any[]; key: string }>, op
     // its `repo_locks` statements are no-ops here (also in the `tx` channels below).
     exec: async (sql: string, params: any[] = []) => {
       if (/"repo_locks"/.test(sql)) return { changed: 0 };
+      // The close-intent history (issue #1782: the terminal-claim tombstone) is tested on real SQLite in
+      // app/closeIntent*.test.ts; here it is a no-op write.
+      if (/^INSERT OR IGNORE INTO "pr_close_attempts"/.test(sql)) return { changed: 1 };
+      if (/^UPDATE "pr_close_attempts" SET "requested_at" = \?/.test(sql)) return { changed: 1 };
       // consumeReview's conditional cursor advance (params: id, ts, key, id, owner, since, status).
       if (/^UPDATE pull_requests SET last_review_id = \?/.test(sql)) {
         const r = stores.pull_requests?.rows.find((x) => x.pr_key === params[2]);
@@ -236,9 +240,36 @@ export function reviewPagesFetch(pages: Record<string, unknown>[][], requests: s
 //   2. once the engine reports no active incident, the columns are cleared idempotently,
 //   3. a PR with no live instance (no process_key / terminal status) is never queried and any
 //      stale incident on it is cleared.
-export function incidentFetch(byInstance: Record<string, unknown[]>) {
+export function incidentFetch(
+  byInstance: Record<string, unknown[]>,
+  waitProbeChildren: Record<string, string[]> = {},
+  agentWorkSlaChildren: Record<string, string[]> = {},
+) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = typeof url === "string" ? url : url.toString();
+    if (u.endsWith("/process-instances/search")) {
+      // PR #1839 review: a delivery run's ACTIVE `wait-probe` children (their incidents live there).
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        filter?: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string };
+        page?: { from?: number; limit?: number };
+      };
+      const f = body.filter ?? {};
+      // Honour the `page: { from, limit }` contract so a pagination regression is observable.
+      const from = body.page?.from ?? 0;
+      const limit = body.page?.limit ?? 100;
+      // Issue #1814: and its ACTIVE `agent-work-sla` children (an agent node's SLA-check incidents).
+      const byDefinition: Record<string, Record<string, string[]>> = { "wait-probe": waitProbeChildren, "agent-work-sla": agentWorkSlaChildren };
+      const children = byDefinition[f.processDefinitionId ?? ""];
+      const items =
+        children !== undefined && f.state === "ACTIVE"
+          ? (children[f.parentProcessInstanceKey ?? ""] ?? [])
+              .slice(from, from + limit)
+              .map((k) => ({ processInstanceKey: k }))
+          : [];
+      return Promise.resolve(
+        new Response(JSON.stringify({ items }), { status: 200, headers: { "content-type": "application/json" } }),
+      );
+    }
     if (!u.endsWith("/incidents/search")) {
       throw new Error(`unexpected fetch: ${u}`);
     }

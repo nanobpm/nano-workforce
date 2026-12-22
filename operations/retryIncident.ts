@@ -37,7 +37,7 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
-import { fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
+import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
@@ -91,7 +91,9 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   // 502 (unknown, retry the action); `null` = no active incident → 409 (nothing to retry).
   let active: IncidentSearchItem | null | undefined;
   try {
-    active = await fetchActiveIncident(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
+    // PR #1839 review: a delivery run's wait-probe incidents live on its child instances — read them too.
+    const read = record.table === "delivery_graph_runs" ? fetchActiveDeliveryIncident : fetchActiveIncident;
+    active = await read(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
   } catch (err) {
     app.log.warn("retryIncident: incident search failed", { processInstanceKey, error: String(err) });
     return { status: 502, body: { ok: false, processInstanceKey, error: `incident search failed: ${String(err)}` } };

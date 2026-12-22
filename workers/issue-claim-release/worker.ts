@@ -8,18 +8,28 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ClaimIo, type ClaimLedger, githubClaimIo, releaseIssueClaim } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
+import { lockRunKeyOf } from "../../app/repoLockStore.ts";
+import { ancestorInstanceOf, callerDepthOf, engineParentOf } from "../issue-claim/worker.ts";
 
 interface In {
   repo?: unknown;
   issueNumber?: unknown;
   issueClaimedByUs?: unknown;
   featureKey?: unknown;
+  /** A plan-fanout release (issue #1668) has no `featureKey` in scope: its run key derives from the
+   *  seeded `planKey` via the ONE canonical `lockRunKeyOf` (PR #1792 review) — a task-local ioMapping
+   *  synthesising `featureKey` arrives blank, so the ledger would never settle. */
+  planKey?: unknown;
+  /** Release on behalf of the run `claimCallerDepth` instances above this job's own (issue #1795): an
+   *  implement-cell slice releases its adopted sub-issue claim, which is bound to the PLAN instance. */
+  claimCallerDepth?: unknown;
 }
 
 export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string): Promise<{ issueClaimedByUs: boolean }> {
   const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
   const issueNumber = typeof vars.issueNumber === "number" ? vars.issueNumber : Number(vars.issueNumber);
-  const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
+  const str = (v: unknown): string | null => (typeof v === "string" ? v.trim() : null);
+  const runKey = lockRunKeyOf({ featureKey: str(vars.featureKey), planKey: str(vars.planKey) }) ?? "";
   const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
   const valid = !!repo && Number.isInteger(issueNumber) && issueNumber > 0;
   // Ownership is the variable OR the durable ledger (a claim job whose completion was lost).
@@ -32,7 +42,9 @@ export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, in
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, { issueClaimedByUs: boolean }> {
   return async (job, app) => {
-    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, String(job.processInstanceKey));
+    const depth = callerDepthOf(job.variables.claimCallerDepth, 0);
+    const instance = await ancestorInstanceOf(String(job.processInstanceKey), depth, engineParentOf(app?.engine), "pr.issue-claim-release");
+    const out = await runRelease(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
     app?.log?.info("issue-claim-release", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, stillClaimed: out.issueClaimedByUs });
     return out;
   };

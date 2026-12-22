@@ -127,6 +127,83 @@ engine or transcripts, and never returns raw commands, output or environment.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
 
+## Sampled memory-seconds (issue #1825)
+
+Peak RSS cannot tell a brief spike from sustained load. Workers that implement nano-coder
+[#601](https://github.com/nanobpm/nano-coder/issues/601) add an optional `memorySample` to the
+`nano.toolResources.v1` block:
+
+```json
+{ "kind": "nano.toolResources.v1", "wallUs": 12000000, "userUs": 20000000, "systemUs": 4000000, "maxRssBytes": 1073741824,
+  "memorySample": { "version": 1, "rssMiBMs": 6144000, "coveredMs": 11900, "sampleCount": 119, "intervalMs": 100, "scope": "process-tree", "partial": false } }
+```
+
+The fixture `test/fixtures/agent-history-memory-sample.json` holds real-shaped history items for
+every case, and `app/computeMemory.test.ts` runs it through storage, the API and the UI.
+
+- **Parsing** (`app/toolResources.ts` `parseMemorySample`) keeps only the counters. Sample streams,
+  PIDs, paths and arguments are dropped. Each measured command gets a `memory_state` (migration 276):
+  `sampled`, `partial`, `none` (no sample: a legacy worker, an unsupported platform or a command
+  too short for one interval), `unknown_version` or `malformed`. An invalid sample never invalidates
+  the command's CPU, wall or peak RSS. Rows written before #1825 read as `none`.
+- **Units.** `gibSeconds = Σ rssMiBMs / 1024000`. The MiB·ms integers are summed first and
+  converted once. GiB·s is reported next to CPU seconds.
+- **No invention.** GiB·s sums measured samples only. It is never derived from peak × duration and
+  never extrapolated over gaps or to unsampled commands. `gibSeconds` is `null` when a bucket has
+  commands but none was sampled (unknown, not zero).
+- **Partial data stays visible.** Partial samples (missed intervals, unreadable children) count
+  toward `gibSeconds`, and they are also reported in `partialGibSeconds` and `memoryPartial`. They
+  are an undercount of those commands.
+- **Coverage.** Every metric block (summary totals, breakdown groups, test economics rows) carries
+  `memorySampled`, `memoryPartial`, `memoryCoverage` (`(sampled + partial) / commands`),
+  `memoryCoveredSeconds` and `byMemoryState`. Hourly series points carry `gibSeconds`,
+  `memorySampled` and `memoryPartial`.
+- **Not host memory.** The producer sums the RSS of every process in the command tree, so pages
+  shared between processes count once per process. GiB·s is additive per-process memory over time,
+  **not** physical host consumption. Host memory is a separate series (issue
+  [#1824](https://github.com/nanobpm/nano-workforce/issues/1824)). Peak and P95 RSS are unchanged.
+- Observability only: nothing in admission or scheduling reads these figures.
+
+**How to verify.** Pick a repository whose workers run the upgraded producer, then compare a
+filtered read against the Velocity panel:
+
+```sh
+d8ctl … compute summary --since=24h --repo=owner/name      # totals.gibSeconds, memoryCoverage, byMemoryState
+d8ctl … compute breakdown --since=24h --by=command --repo=owner/name
+d8ctl … compute breakdown --since=24h --by=worker
+d8ctl … compute tests --since=7d --repo=owner/name          # repos[].gibSeconds per test population
+```
+
+`GET /app/api/compute?since=24h&repo=owner/name` returns the same figures. A repository whose
+workers are not upgraded yet shows `memoryCoverage` 0 and `gibSeconds` null, never 0. Use
+`--repo=unknown` to inspect commands with no repository.
+
+## Drilling into executions (issue #1560)
+
+`app/computeExecutions.ts` lists the individual commands behind an aggregate, from the same rows
+and filters as the summary and breakdown, so a filtered list always adds up to the filtered total.
+
+```sh
+d8ctl … compute executions --since=24h --command=npm --sort=cpu --limit=20
+d8ctl … compute executions --since=7d --repo=owner/name --status=DISCARDED --sort=rss --cursor=<page.nextCursor>
+```
+
+- `sort` is `cpu`, `wall` or `rss`, most expensive first. Unmeasured commands (and measured ones
+  with no RSS) sort last: unknown is not zero. Ties break on the Agent History identity
+  (`agentInstanceKey`, `historyItemKey`), so the order is total and stable.
+- Pagination is keyset: pass the previous page's `page.nextCursor`. A command collected between two
+  page reads never shifts or repeats rows. `limit` is 1–200 (default 50).
+- Filter values are validated: `status` must be `PENDING`, `COMMITTED`, `DISCARDED` or `unknown`,
+  `repoSource` one of `process`, `root`, `ambiguous`, `unlinked`; a blank or unknown value is a 400.
+- Each row carries identifiers (agent instance, history item, process, root process, definition,
+  job, element instance), classification and counters. It never carries the command, its output or
+  environment. `transcriptPath` is the Cockpit route focused on the owning process and the row's agent run
+  (`#/cockpit/<process>/agent/<agentInstanceKey>`, which opens that run's history), which reads the
+  history through its own guarded door. Once the item is older than the engine's history retention
+  (`history: "expired"`) or the row has no process, the link is null.
+- Velocity: click a breakdown row's value to list its executions, re-sort them, page through them (a cursor keeps page 1's time window)
+  and open the transcript.
+
 ## Attribution (issue #1558)
 
 `app/computeAttribution.ts` is the ONE read that attributes the projection to deliveries, workflow

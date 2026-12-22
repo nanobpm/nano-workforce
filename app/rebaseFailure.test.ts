@@ -153,3 +153,110 @@ test("prose mentioning 'both modified:' or 'Merge conflict in' mid-sentence yiel
   assert.deepEqual(conflictPathsOf("I checked whether files were both modified: none were."), []);
   assert.deepEqual(conflictPathsOf("There was no Merge conflict in the end, see CONFLICT (content): Merge conflict in x.ts"), []);
 });
+
+// Issue #1733: regression cases from reviewing the classifier against realistic agent summaries.
+test("a bare 5xx-looking number (PR/issue/line number) is not a transient provider error", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "could not rebase onto the changes from #512" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "stopped at line 503 of the plan" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP 503" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "remote returned error 500" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP/1.1 503" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git push failed: HTTP/2 503" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "The requested URL returned error: 502" }), "transient");
+});
+
+test("a negated conflict mention is not a content conflict", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "Rebase applied with no conflicts, but tests fail" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "rebased cleanly without any conflicts; push rejected (non-fast-forward)" }), "unknown");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "no conflict markers left, but one conflict in a.ts remains unresolved" }), "content-conflict");
+});
+
+test("a repository-policy refusal is its own category, never retried", () => {
+  for (const summary of [
+    "remote: error: GH006: Protected branch update failed for refs/heads/feat/x.",
+    "! [remote rejected] feat/x -> feat/x (protected branch hook declined)",
+    "force-push is not allowed on this branch",
+    "remote: error: GH013: Repository rule violations found for refs/heads/feat/x",
+    "push declined: commits must have verified signatures",
+    "remote: error: commits require signed commits on this branch",
+    "push rejected: this branch requires linear history",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+    assert.equal(decideRebaseFailure({ key: "k", category: "policy-refusal", previous: null, canRebuildEnvelope: true }).action, "escalate");
+  }
+  // A satisfied policy followed by a network failure is transient, not a refusal.
+  for (const summary of [
+    "Rebased with signed commits and preserved linear history; git push failed: HTTP 503",
+    "kept verified signatures intact; git push failed: HTTP/2 502",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
+  // Reported conflicts are still the blocker even when a push was also refused.
+  assert.equal(
+    classifyRebaseFailure({ ...base, summary: "CONFLICT (content): Merge conflict in a.ts\nprotected branch hook declined" }),
+    "content-conflict",
+  );
+});
+
+test("a failed-resolution sentence keeps its content-conflict category", () => {
+  for (const summary of [
+    "No conflicts could be resolved automatically; manual intervention required",
+    "no conflicts were resolved",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "content-conflict", summary);
+  }
+});
+
+test("a conflict-absence statement is not a content conflict", () => {
+  for (const summary of ["No conflicts were found; tests failed", "No conflicts remain; tests failed"]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "unknown", summary);
+  }
+});
+
+test("an explicit signing requirement is a refusal, alone or alongside a network failure", () => {
+  for (const summary of ["Push rejected: commits must be signed", "Push rejected: commits must be signed\ngit push failed: HTTP 503"]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+  }
+});
+
+test("a descriptive protected-branch mention needs refusal context", () => {
+  for (const summary of [
+    "Rebased onto protected branch main; git push failed: HTTP 503",
+    "branch protection is enabled on main; git push failed: HTTP 502",
+    "Rebased onto protected branch main; git push failed: connection refused",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
+  assert.equal(classifyRebaseFailure({ ...base, summary: "push rejected by branch protection on main" }), "policy-refusal");
+});
+
+test("GitHub's own protected-ref refusal wordings win over accompanying network noise (issue #1826)", () => {
+  for (const summary of [
+    "remote: error: Cannot update this protected ref.\ngit fetch retry failed: HTTP 503",
+    "remote: error: Cannot force-push to this protected branch\nconnection reset by peer",
+    "remote: error: Changes must be made through a pull request.\ngit push failed: HTTP 502",
+    "remote: error: Required status check \"ci\" is expected.\ngit push failed: connection refused",
+    "remote: error: At least 1 approving review is required by reviewers with write access.\nnetwork is unreachable",
+    "protected branch main; git push failed: HTTP 503 after the remote refused the update",
+    // A causal policy clause stays a refusal when network noise sits in a separate clause.
+    "Cannot push because of branch protection on main; a subsequent fetch failed: HTTP 503",
+    "Failed to push due to branch protection, then git fetch failed: connection reset",
+    "Cannot push because of branch protection on main, a subsequent fetch failed: HTTP 503",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", summary);
+  }
+  // Descriptive mentions with only network failures stay transient (incl. weak refusal verbs).
+  for (const summary of [
+    "Rebased onto protected branch main; push failed: connection refused",
+    "Rebased onto protected branch main; failed to push: connection refused",
+    "Rebased onto protected branch main; cannot push: HTTP 503",
+    "Rebased onto protected branch main; can't push: connection timed out",
+    "Rebased onto protected branch main; failed to update: bad gateway",
+    "Rebased onto protected branch main; failed to push, connection refused",
+    "Rebased onto protected branch main; cannot push, HTTP 503",
+    "Rebased onto protected branch main; cannot push because connection refused",
+    "Rebased onto protected branch main; failed to push due to HTTP 503",
+  ]) {
+    assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
+  }
+});

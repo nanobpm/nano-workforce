@@ -490,6 +490,9 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "answeredBy",
   "completedUserTaskKey",
   "completedCompletionId",
+  // The parked escalation's question is process-owned: the merge loop binds a recovery acknowledgment to
+  // it, so a completion of another task must not be able to spoof it (review r4999426263).
+  "question",
   // Merge-policy inputs: an answer must not flip the merge gate (e.g. `autoMerge: false` letting an
   // uncertain scope verdict skip human approval while the durable merge policy still merges).
   "autoMerge",
@@ -922,6 +925,10 @@ export async function completeEscalationAsHuman(
  *  no matching open escalation task is a 404-style no-op. Pass the poller-known `processInstanceKey` so
  *  the resolve scans that one instance instead of an engine-wide `openUserTasks()` — the resume runs
  *  once per already-adjudicated PR per poll pass, so a global scan there is O(N²) (Copilot review of #806). */
+/** The most times one durable adjudication may be auto-applied in one run (process instance) before the
+ *  recurring question is surfaced to a human again (issue #1860). */
+export const MAX_ADJUDICATION_REPLAYS_PER_RUN = 3;
+
 export async function completeEscalationAutoApplied(
   data: DataLayer,
   engine: EngineClient,
@@ -951,6 +958,19 @@ export async function completeEscalationAutoApplied(
   const replayQuestion = (await userTasks(data).get(userTaskKey))?.question ?? input.question;
   if (!mayAutoReplayAdjudication(replayQuestion, input.actor.kind)) {
     return { ok: false, reason: `${resolved.elementId}: a scope escalation answered by a non-operator is not auto-replayed` };
+  }
+
+  // Bound the replay (issue #1860): one adjudication auto-applies at most MAX_ADJUDICATION_REPLAYS_PER_RUN
+  // times in one run before the question goes back to a human, so no stored answer replays without limit.
+  if (input.adjudicationId != null) {
+    const prior = await taskCompletions(data).find({
+      source_adjudication_id: input.adjudicationId,
+      process_instance_key: resolved.processInstanceKey,
+      auto_applied: 1,
+    });
+    if (prior.length >= MAX_ADJUDICATION_REPLAYS_PER_RUN) {
+      return { ok: false, reason: `adjudication ${input.adjudicationId} already replayed ${prior.length} times in this run; returning to a human` };
+    }
   }
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);

@@ -390,6 +390,7 @@ agent at that URL to author, compile, and submit a graph unaided. See
 | `NANOBPMN_BASE_URL` | `http://localhost:8080` | engine base URL (or set `CAMUNDA_REST_ADDRESS` to the `/v2` REST address directly). See [Engine address & the startup preflight](#engine-address--the-startup-preflight) |
 | `GITHUB_TOKEN` | — | token for the review poller / merge (or use the host `gh` CLI) |
 | `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI, needs gh >= 2.48), `token` (`GITHUB_TOKEN` over HTTP), or `auto` (gh only when present and >= 2.48) |
+| `NANO_PR_GITHUB_HTTP_CLIENT` | `on` | on the gh transport, serve submit-path reads (PR meta, head, files, base rules) from one in-process keep-alive HTTPS client with a 1 s connect timeout; the token comes from `GITHUB_TOKEN` or `gh auth token` and is held in memory only. `off` keeps one `gh` subprocess per read |
 | `NANO_PR_POLL_MS` | `60000` | review-ready poll interval |
 | `NANO_PR_MAX_ROUNDS` | `20` | default cap: escalate after N rounds (per-submit override via the form / the `maxRounds` field on `start/convergence-loop`; clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `GET /app/api/agent`, `/app/api/version`, `/app/api/status`); unset = open |

@@ -16,7 +16,7 @@ import { assertEquals } from "#test-assert";
 import { questionFingerprint } from "../app/github.ts";
 import { reviewWaitReason } from "../app/reviewWait.ts";
 import handler, { makeAnswerEscalationHandler } from "../workers/answer-escalation/worker.ts";
-import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../app/scopeRuling.ts";
+import { parseScopeRulings, scopeRulingQuestion } from "../app/scopeRuling.ts";
 
 function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<string, unknown>[] = [], merges: Record<string, unknown>[] = []) {
   const updates: { key: unknown; patch: Record<string, unknown> }[] = [];

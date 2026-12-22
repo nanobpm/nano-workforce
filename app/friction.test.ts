@@ -60,6 +60,7 @@ import {
   recordSkipped,
   releaseLease,
   redact,
+  stripInjectedNotes,
   normaliseMessage,
   SWEEP_OVERLAP_MS,
   summaryMarkdown,
@@ -727,7 +728,7 @@ test("run links are browser-facing cockpit links, never the protected history JS
     } as any;
     await collectFriction({ data, engine, sweepKey: "SL", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const row = data.source().db.all<{ run_url: string }>("SELECT run_url FROM friction_signals WHERE sweep_key = 'SL'")[0];
-    assertEquals(row?.run_url, "http://h/app/pages/cockpit#/cockpit/P9");
+    assertEquals(row?.run_url, "http://h/#/cockpit/P9");
   });
 });
 
@@ -742,8 +743,8 @@ test("failed-job and incident signals carry cockpit run links for their process 
     await collectFriction({ data, engine, sweepKey: "SJ", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = data.source().db.all<{ kind: string; run_url: string }>("SELECT kind, run_url FROM friction_signals WHERE sweep_key = 'SJ' ORDER BY kind");
     assertEquals(rows.map((r) => [r.kind, r.run_url]), [
-      ["failed_job", "http://h/app/pages/cockpit#/cockpit/P7"],
-      ["incident", "http://h/app/pages/cockpit#/cockpit/P8"],
+      ["failed_job", "http://h/#/cockpit/P7"],
+      ["incident", "http://h/#/cockpit/P8"],
     ]);
   });
 });
@@ -1729,11 +1730,12 @@ test("#1499 review: every page — already swept or not — is charged against t
     const tie = Date.parse("2026-01-01T12:00:00.000Z");
     const total = (AGENT_INSTANCE_MAX_PAGES + 2) * AGENT_INSTANCE_PAGE_SIZE;
     const { engine, requests } = bigEngine(total, tie, { stepMs: 0 });
-    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-01T12:30:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const before = requests.length;
     const warns: { msg: string; meta?: Record<string, unknown> }[] = [];
     const log = { warn: (msg: string, meta?: Record<string, unknown>) => warns.push({ msg, meta }) };
-    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-02T01:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    const second = await collectFriction({ data, engine, sweepKey: "S2", now: new Date("2026-01-01T13:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    // Clocks stay within BACKLOG_LAG_MS (#1831), so this exercises the normal page budget.
     // The re-listed, already-swept tie pages are NOT free: the whole sweep stays within the ceiling.
     assert(requests.length - before <= AGENT_INSTANCE_MAX_PAGES + AGENT_INSTANCE_OVERLAP_MAX_PAGES, `read ${requests.length - before} pages`);
     assertEquals(second.runsSwept, 0);
@@ -2494,3 +2496,21 @@ for (const kind of ["outage", "fixed"] as const) {
     assertEquals(r.calls, ["list", "comments:9", "comment:9"]);
   });
 }
+
+test("injected <system-reminder> memory notes are stripped before classifying (issue #1818)", () => {
+  const reminder =
+    "<system-reminder>\n📌 note from an earlier session (verify; user): [mem-abc] landlock: Permission denied when writing ~/.cache — Exit code: 1\n</system-reminder>";
+  const clean = extractRunSignals("r1", null, [rec("TOOL_RESULT", `ok: 3 files changed\n${reminder}`, [], 0)]);
+  assertEquals(clean.signals.length, 0);
+  const real = extractRunSignals("r2", null, [rec("TOOL_RESULT", `fatal: not a git repository\n${reminder}`, [], 0)]);
+  assertEquals(real.signals.length, 1);
+  assert(!real.signals[0]?.excerpt.includes("mem-abc"));
+  assert(!real.signals[0]?.excerpt.includes("system-reminder"));
+  assertEquals(stripInjectedNotes("out\n<system-reminder>unterminated Permission denied"), "out");
+  assertEquals(stripInjectedNotes("out\n[2 secrets redacted by nano-coder]\nmore"), "out\n\nmore");
+  // The producer's actual notice (nano-coder secretmask.d) carries internal brackets.
+  const producerNotice =
+    "[nano-coder: 2 values redacted from this output as likely secrets (github-token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]";
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}`), "out");
+  assertEquals(stripInjectedNotes(`out\n\n${producerNotice}\nPermission denied`), "out\n\nPermission denied");
+});

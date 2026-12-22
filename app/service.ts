@@ -24,14 +24,15 @@ import { pollCapabilityGatesImpl, pollPromotion, pollWaitGate, pollWaveGatesImpl
 import { approveWorkflowRun, fetchClaimTargetState, fetchIssueState, fetchPrHead, fetchPrState, githubRest, listActionRequiredRuns, prefetchPrSnapshots, prSnapshots, runInPollPass } from "./github.ts";
 import { pollGithubTransientIncidents } from "./githubIncidentRevival.ts";
 import { withGithubStage } from "./githubUsage.ts";
+import { pruneHostMemoryOwned } from "./hostMemory.ts";
 import { refreshIntermittentTests } from "./intermittentTests.ts";
 import { githubClaimIo } from "./issueClaim.ts";
-import { pollIssueClaims } from "./issueClaimStore.ts";
+import { pollIssueClaims, withGraphStepClaimLiveness } from "./issueClaimStore.ts";
 import { type DeliveryOwnerReaders, parentLiveOwner, pollUnownedSkippedFeatures, unownedLabelPatch } from "./issueOwnership.ts";
 import { listIssueComments, retryOutstandingIssuePrLinks } from "./issuePrLink.ts";
 import { pollLineage } from "./lineage.ts";
 import { healFalseMerges } from "./mergedTruth.ts";
-import { loadMergeProtocolChecked, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
+import { dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocolOutcome, refreshMergeProtocolDiagnostics } from "./mergeProtocol.ts";
 import { pollMerges } from "./mergeStage.ts";
 import { lookupMissingPr, reconcileMissingPrRows } from "./missingPr.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -115,6 +116,8 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
         if (protocol === null) throw new Error(`merge protocol unreadable for ${repo}`);
         return protocol.followUps ?? null;
       },
+      // Dispatch-time re-check: uncached, fail-closed — only a confirmed-absent descriptor is "no policy".
+      dispatchRepoPolicy: async (repo) => dispatchFollowUpPolicyFrom(await loadMergeProtocolOutcome(repo, token), repo),
       planDelivery: (plan) => derivePlanDelivery(data, plan),
       dispatch: defaultFollowUpStarter(
         data,
@@ -288,7 +291,7 @@ async function pollOncePass(
     await withGithubStage("issue-claims", () =>
       pollIssueClaims(data, {
         io: githubClaimIo(token),
-        liveness: repoLockDeps(data, engine, engineRest).liveness,
+        liveness: withGraphStepClaimLiveness(data, repoLockDeps(data, engine, engineRest).liveness),
         issueState: (repo, n) => fetchClaimTargetState(repo, n, token),
       }),
     );
@@ -317,6 +320,12 @@ async function pollOncePass(
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
+  // Issue #1824 review: host-memory retention runs every pass, independent of new ingest batches.
+  try {
+    pruneHostMemoryOwned(data.source().db, Date.now());
+  } catch (err) {
+    console.error(`[poller] host-memory retention: ${err instanceof Error ? err.message : String(err)}`);
+  }
   await pollUserTasks(data, engine, engineRest, github ? { githubToken: token } : {});
   // The escalation steward is an OPTIONAL, best-effort pass: a steward-specific failure (a search or
   // instance-start error) must never reject `pollOnce` and starve the unrelated epic / taskless-plan /

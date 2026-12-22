@@ -80,6 +80,10 @@ const EXPECTED_EXCLUDED = [
   "startReleaseGate",
   // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
   "getPipelineSummary",
+  // #1824: the supervisor's host-memory ingest (a machine door) and its capacity read (an operator/dashboard report).
+  "ingestHostMemorySamples",
+  "getHostMemory",
+  // #1833: the supervisor's per-host key claim — a machine enrolment door.
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

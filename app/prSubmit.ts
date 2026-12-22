@@ -4,7 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { adoptsAutoResolveEscalations, inheritExplicitAutoResolveEscalations, promotesAutoResolveEscalationsSource, readAutoResolveEscalationsSource, recordAutoResolveEscalationsSource, resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
@@ -17,7 +17,6 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -34,6 +33,7 @@ import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { serialTx } from "./serialTx.ts";
 import { ADVERSARIAL_ROUNDS, AUTO_MERGE, CHECKS_PENDING_TIMEOUT, DEPS_WAIT_TIMEOUT, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_CI_FIX_ROUNDS, MAX_MERGE_RETRIES, MAX_MERGE_STALL_ROUNDS, MAX_REBASE_ROUNDS, MAX_REVIEW_REQUESTS, MAX_ROUNDS, type MaxRoundsArg, MERGE_LANDED_WAIT_TIMEOUT, MERGE_PROCESS_ID, MERGEABLE_REPOLL_INTERVAL, MERGEABLE_WAIT_TIMEOUT, now, PERSISTED_MAX_ROUNDS, PROCESS_ID, REVIEW_REQUEST_WAIT, REVIEW_WAIT_TIMEOUT, SUBMIT_META_TIMEOUT_MS } from "./serviceConfig.ts";
+import { recordStep, timeStep, withSubmitTimer } from "./submitTimings.ts";
 
 
 export interface PullRequest {
@@ -477,7 +477,10 @@ export async function submitPr(
     const priorKey = row?.process_key ? String(row.process_key) : null;
     return priorKey ? [parsed.prKey, priorKey] : [];
   };
+  return withSubmitTimer(`submit ${parsed.prKey}`, () => {
+  const lockWaitStart = Date.now();
   return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
+    recordStep("lock-wait", Date.now() - lockWaitStart);
     try {
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
@@ -496,6 +499,7 @@ export async function submitPr(
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
   }, "submit-pr"));
+  });
 }
 
 async function submitPrCritical(
@@ -855,7 +859,7 @@ async function submitPrCritical(
   let baseRef: string | null = null;
   const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
   try {
-    const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
+    const meta = await timeStep("pr-meta", () => fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS));
     if (meta) {
       title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
@@ -952,14 +956,16 @@ async function submitPrCritical(
   // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
   // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
   // the other and enroll unserialised.
+  const overlapLockStart = Date.now();
   await withOverlapLock(parsed.repo, async () => {
+    recordStep("overlap-lock-wait", Date.now() - overlapLockStart);
     // Marked BEFORE the pass publishes any edge (and cleared only when this submit settles, after the
     // atomic reopen), so neither a sibling's candidate discovery nor the poller's overlap waiver can
     // treat this PR as dead while its row still reads terminal (see `enrollingByRepo`).
     const set = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     set.add(parsed.prKey);
     enrollingByRepo.set(parsed.repo, set);
-    await detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token);
+    await timeStep("overlap-detection", () => detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token));
   });
   const abUrl = abandonUrl(abandonToken);
   // World-restore (issue #324, ADR 0062 Slice 4/5): a re-run of convergence for a PR that already
@@ -989,7 +995,7 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
-  const conflict = await conflictStrategyVars(parsed.repo, baseRef);
+  const conflict = await timeStep("conflict-strategy", () => conflictStrategyVars(parsed.repo, baseRef));
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -1072,7 +1078,7 @@ async function submitPrCritical(
   // warning (before `lock-acquire`) must never count as an implicit legacy holder of the repo lock and
   // block exclusive runs. Inert: an admitted row grants nothing (mirrors `startFeature`).
   await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.prKey });
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
+  const { processInstanceKey } = await timeStep("engine-create", () => engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded }));
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   // The reopen row-reset, the `process_key` advance, and the adjudication reset below are the writes
   // that MAKE the new run authoritative. If ANY throws, the newly created instance is already live but
@@ -1095,9 +1101,9 @@ async function submitPrCritical(
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
-        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
-        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
-        fresh_head_run_head: existing.fresh_head_run_head ?? null,
+        // `fresh_head_run_head` (nudge state) is deliberately NOT snapshotted: `reopenRow` never writes
+        // it, so restoring a stale copy would erase a nudge completed while this submit was in flight
+        // (PR #1791 review). The close+reopen intent lives in `pr_close_intents`, keyed by PR (#1782).
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -1218,10 +1224,8 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
-            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
-            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
-            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
-            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
+            // Nudge markers (head/toggle) carry over unchanged. The close+reopen intent is keyed by PR in
+            // `pr_close_intents` (issue #1782), so replacing the owner never moves, clears or restores it.
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -1269,7 +1273,18 @@ async function submitPrCritical(
         } else if (processKey != null) {
           // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
           // #704/#497); publish its `process_key` now that the instance exists.
-          await table.update(parsed.prKey, { process_key: processKey });
+          // Through the process-wide queue (PR #1791 review): an unqueued publish could land between an
+          // owner-bound abandon's null-owner check and its terminal writes, so the abandon would retire this
+          // newly enrolled run and its tasks. Serialised, the abandon wins wholly before (→ the row is already
+          // `abandoned`: refuse to enrol onto it, and the catch below cancels the new instance) or wholly after
+          // (→ its null-owner expectation no longer matches and it writes nothing).
+          await serialTx(data.open(), async () => {
+            const row = await table.get(parsed.prKey);
+            if (row?.status === ABANDONED_STATUS) {
+              throw new Error(`submitPr: ${parsed.prKey} was abandoned (closed on GitHub) before its run could enrol`);
+            }
+            await table.update(parsed.prKey, { process_key: processKey });
+          });
         }
         // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
         // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
@@ -1299,7 +1314,13 @@ async function submitPrCritical(
         // still sees the old terminal row as resubmittable.
         if (reopened && prior) {
           try {
-            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+            // Through the process-wide queue (PR #1791 review): an unqueued restore could re-point
+            // `process_key` between an owner-bound abandon's ownership check and its terminal writes (or
+            // join, and roll back with, that abandon's open transaction on the shared connection).
+            const restoreRow = { ...prior, updated_at: now() };
+            await serialTx(data.open(), async () => {
+              await table.update(parsed.prKey, restoreRow);
+            });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }

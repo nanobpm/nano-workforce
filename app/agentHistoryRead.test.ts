@@ -231,6 +231,45 @@ test("page charging counts the whole response envelope, cursor included", async 
   assert(r.bytes > 500, `expected cursor bytes charged, got ${r.bytes}`);
 });
 
+test("page charging prefers the transport-measured responseBytes when the engine reports it (#1536)", async () => {
+  const budget = readBudget({ bytes: 10_000, pages: 10 });
+  const r = await readPaged<Item>({
+    fetchPage: async (after) => ({ items: [it("a")], page: { endCursor: after === undefined ? "1" : null }, responseBytes: 4_000 }),
+    key: (x) => x.id,
+    budget,
+    charge: "page",
+  });
+  assertEquals(r.bytes, 8_000);
+  assertEquals(budget.remainingBytes, 2_000);
+});
+
+test("measured bytes crossing the budget stop paging and return the resume cursor (#1536)", async () => {
+  const budget = readBudget({ bytes: 5_000, pages: 10 });
+  const seen: (string | undefined)[] = [];
+  const r = await readPaged<Item>({
+    fetchPage: async (after) => {
+      seen.push(after);
+      return { items: [it(`p${seen.length}`)], page: { endCursor: `c${seen.length}` }, responseBytes: 4_000 };
+    },
+    key: (x) => x.id,
+    budget,
+    charge: "page",
+  });
+  assertEquals(r.stop, "budget");
+  assertEquals(seen, [undefined, "c1"]);
+  assertEquals(r.resumeAfter, "c2");
+  assertEquals(budget.exhausted, true);
+});
+
+test("page charging falls back to the exact full-envelope JSON size when responseBytes is absent or invalid", async () => {
+  for (const responseBytes of [undefined, Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    const res: ReadPage<Item> = { items: [it("a")], page: { endCursor: null } };
+    if (responseBytes !== undefined) res.responseBytes = responseBytes;
+    const r = await readPaged<Item>({ fetchPage: async () => res, key: (x) => x.id, budget: big(), charge: "page" });
+    assertEquals(r.bytes, Buffer.byteLength(JSON.stringify(res), "utf8"), `responseBytes=${responseBytes}`);
+  }
+});
+
 test("a non-consecutive cursor cycle (A → B → A) ends the read as complete", async () => {
   let calls = 0;
   const next: Record<string, string> = { A: "B", B: "A" };

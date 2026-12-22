@@ -21,7 +21,8 @@
 //      (`runFollowUpDispatches`) — no second implementation.
 //
 // A follow-up whose parent run belongs to an epic records the epic (`epic_key`) and inherits its base
-// branch, so it lists on the epic's page; its own declared prerequisites gate it like every other run.
+// branch; on dispatch the started run JOINS the epic (`feature_runs.epic_key`, issue #1409), so it lists
+// on the epic's pages, and it is gated by the epic's dependency gates on top of its own prerequisites.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, runFollowUpDispatches } from "./followUpDispatch.ts";
@@ -205,25 +206,33 @@ export interface FollowUpParent {
  *  run that opened it, else the epic whose slice it is, else the bare PR (converge on, merge as asked). */
 export function followUpParent(data: DataLayer, prKey: string, prText: string | null, prBase: string | null): FollowUpParent {
   const db = data.source().db;
-  const feature = db.all<{ feature_key: string; base_branch: string; converge: number; auto_merge: number }>(
-    "SELECT feature_key, base_branch, converge, auto_merge FROM feature_runs WHERE pr_key = ? COLLATE NOCASE ORDER BY updated_at DESC",
-    [prKey],
-  )[0] ??
+  type ParentRun = { feature_key: string; base_branch: string; converge: number; auto_merge: number; epic_key: string | null };
+  // Epic membership is resolved from the PRODUCING incarnation (issue #1409 review): the live run's
+  // `epic_member_runs` row, or — after a re-seed nulled its `pr_key` — the replaced incarnation's
+  // snapshot in `epic_member_prior_runs`. Never historical `followups.epic_key`, which would re-join an
+  // epic a standalone re-seed left.
+  const feature =
+    db.all<ParentRun>(
+      "SELECT f.feature_key, f.base_branch, f.converge, f.auto_merge, m.epic_key FROM feature_runs f LEFT JOIN epic_member_runs m ON m.feature_key = f.feature_key WHERE f.pr_key = ? COLLATE NOCASE ORDER BY f.updated_at DESC",
+      [prKey],
+    )[0] ??
     // A restart nulled the run's `pr_key`: its recorded prior-run settings are the parent.
-    db.all<{ feature_key: string; base_branch: string; converge: number; auto_merge: number }>(
-      "SELECT feature_key, base_branch, converge, auto_merge FROM followup_prior_runs WHERE pr_key = ? COLLATE NOCASE",
+    db.all<ParentRun>(
+      "SELECT r.feature_key, r.base_branch, r.converge, r.auto_merge, m.epic_key FROM followup_prior_runs r LEFT JOIN epic_member_prior_runs m ON m.pr_key = r.pr_key WHERE r.pr_key = ? COLLATE NOCASE",
+      [prKey],
+    )[0] ??
+    // A cleanly-harvested prior PR has no `followup_prior_runs` row; its membership snapshot still
+    // names the producing run and epic.
+    db.all<ParentRun>(
+      "SELECT m.feature_key, f.base_branch, f.converge, f.auto_merge, m.epic_key FROM epic_member_prior_runs m JOIN feature_runs f ON f.feature_key = m.feature_key WHERE m.pr_key = ? COLLATE NOCASE",
       [prKey],
     )[0];
   const plan = db.all<{ plan_key: string; base_branch: string | null; auto_merge: number | null }>(
     "SELECT p.plan_key, p.base_branch, p.auto_merge FROM plan_tasks t JOIN plans p ON p.plan_key = t.plan_key WHERE t.pr_key = ? COLLATE NOCASE ORDER BY t.updated_at DESC",
     [prKey],
   )[0];
-  // A follow-up of a follow-up stays in its ancestor's epic.
-  const inherited = feature
-    ? db.all<{ epic_key: string | null }>("SELECT epic_key FROM followups WHERE issue_ref = ? COLLATE NOCASE AND epic_key IS NOT NULL", [feature.feature_key])[0]
-    : undefined;
   const pr = db.all<{ merge_requested: number | null }>("SELECT merge_requested FROM pull_requests WHERE pr_key = ?", [prKey])[0];
-  const epicKey = plan?.plan_key ?? inherited?.epic_key ?? null;
+  const epicKey = plan?.plan_key ?? feature?.epic_key ?? null;
   // The PR's CURRENT merge setting wins (an operator may have disabled auto-merge on an adopted PR,
   // which `submitPr` records on `merge_requested`); the run's original flag is only a fallback.
   const current = pr?.merge_requested === null || pr?.merge_requested === undefined ? null : Number(pr.merge_requested) === 1;
@@ -328,6 +337,10 @@ export function decideFollowUp(input: {
   /** Another merged PR already dispatched/approved this issue. */
   handled?: boolean;
   repoConfigured: boolean;
+  /** Issue #1308: who filed the target — an agent (body carries the `nwf:followup` provenance marker /
+   *  an auto-accept follow-up) or a human who opted the issue in (the {@link FOLLOWUP_OPT_IN_LABEL}
+   *  label). Anything else is never auto-dispatched (absent = not agent-filed, fail closed). */
+  agentFiledOrOptedIn?: boolean;
   depth: number;
   parentCount: number;
   maxDepth?: number;
@@ -347,9 +360,27 @@ export function decideFollowUp(input: {
     const cap = input.parentCap ?? DEFAULT_FOLLOWUP_PARENT_CAP;
     if (input.depth > maxDepth) return { status: "review", reason: `follow-up depth ${input.depth} exceeds the limit ${maxDepth}` };
     if (input.parentCount >= cap) return { status: "review", reason: `parent already auto-dispatched ${input.parentCount} follow-up(s) (cap ${cap})` };
-    return { status: "approved", reason: null };
+    if (input.agentFiledOrOptedIn !== true) return { status: "review", reason: FOLLOWUP_NOT_AGENT_FILED_REASON };
+    return { status: "approved", reason: FOLLOWUP_AUTO_DISPATCH_REASON };
   }
   return { status: "review", reason: null };
+}
+
+/** Issue #1308: the label a human puts on an issue they filed to opt it in to follow-up auto-dispatch. */
+export const FOLLOWUP_OPT_IN_LABEL = "nwf:auto-dispatch";
+/** Issue #1308: the reason stamped on a row the `dispatch` POLICY (not an operator) approved, so the
+ *  dispatch stage can re-check the repo's config before acting on it. */
+export const FOLLOWUP_AUTO_DISPATCH_REASON = "auto-dispatch (follow-up policy)";
+/** Issue #1308: the reason stamped on a row an OPERATOR approved (review task / list "Dispatch"). Only this
+ *  marker exempts an approved row from the policy re-check: any other approved row — including a legacy
+ *  policy approval persisted before provenance existed (`reason = NULL`) — is re-checked (fail closed). */
+export const FOLLOWUP_OPERATOR_APPROVED_REASON = "approved by the operator";
+export const FOLLOWUP_NOT_AGENT_FILED_REASON = `issue was not filed by an agent and is not opted in (label \`${FOLLOWUP_OPT_IN_LABEL}\`) — review before dispatching`;
+
+/** Pure (issue #1308): an issue is agent-filed when its body carries the follow-up provenance marker,
+ *  or opted in by a human via {@link FOLLOWUP_OPT_IN_LABEL}. */
+export function issueAgentFiledOrOptedIn(issue: { body: string; labels: readonly string[] }): boolean {
+  return parseFollowUpProvenance(issue.body) !== null || issue.labels.some((l) => l.toLowerCase() === FOLLOWUP_OPT_IN_LABEL);
 }
 
 // ── GitHub seam ────────────────────────────────────────────────────────────────────────────────
@@ -365,20 +396,28 @@ export interface FollowUpGithub {
   issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
   /** `pull_request` — the number names a PR (the issues endpoint returns those too): never acted on. */
   issueState(repo: string, number: number): Promise<FollowUpIssueState>;
+  /** Issue #1308: the issue's body and label names (for the agent-filed / opt-in check); null when unreadable. */
+  issueOrigin(repo: string, number: number): Promise<{ body: string; labels: string[] } | null>;
   /** Close the issue as not planned (idempotent). */
   closeIssue(repo: string, number: number): Promise<void>;
   /** Post a comment on the issue. */
   commentIssue(repo: string, number: number, body: string): Promise<void>;
+  /** Issue #1413: does any comment on the issue contain `marker`? null when unreadable (decide nothing). */
+  hasComment(repo: string, number: number, marker: string): Promise<boolean | null>;
   /** Is the PR merged on GitHub (for a converged-but-unmarked row)? */
   isMerged(prKey: string): Promise<boolean>;
 }
 
 export interface FollowUpPassDeps {
   github: FollowUpGithub;
-  engine: Pick<EngineClient, "createInstance">;
+  engine: Pick<EngineClient, "createInstance" | "searchVariables" | "searchProcessInstances">;
   /** The repo's default policy (merge-protocol `followUps`); null when unset. MUST throw when the
    *  descriptor is unreadable, so the harvest retries instead of persisting a wrong default. */
   repoPolicy(repo: string): Promise<FollowUpPolicy | null>;
+  /** Dispatch-time re-check of the repo default: MUST be an UNCACHED read that returns null only for a
+   *  confirmed-absent policy and throws on any read failure (so a stale cached `dispatch` can never start
+   *  work after auto-dispatch was switched off). Defaults to {@link repoPolicy}. */
+  dispatchRepoPolicy?(repo: string): Promise<FollowUpPolicy | null>;
   /** Is nwf configured for this repo? Default: the app has run anything on it. */
   repoConfigured?(repo: string): boolean;
   dispatch: FollowUpDispatchDeps;
@@ -413,9 +452,18 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
       log(`follow-ups: harvest of ${pr.pr_key} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  const reviews = await openReviewTasks(data, deps, now, log);
+  // Issue #1299 review: claim stamps and grace ages read a LIVE clock, not the pass-start `now`, so slow
+  // harvest work earlier in the pass can never consume a fresh claim's consistency grace.
+  const fixedNow = deps.now;
+  const clock = fixedNow ? () => fixedNow : () => new Date();
+  const reviews = await openReviewTasks(data, deps, clock, log);
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
-  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, now, log);
+  const autoDispatchOn = async (r: FollowUpRow): Promise<boolean> => {
+    const pr = parsePr(r.pr_key);
+    const runPolicy = readFollowUpPolicy(data, [r.pr_key, r.parent_ref, r.epic_key]);
+    return resolveFollowUpPolicy(runPolicy, runPolicy || !pr ? null : await (deps.dispatchRepoPolicy ?? deps.repoPolicy)(pr.repo)) === "dispatch";
+  };
+  const dispatched = await dispatchApproved(data, deps.dispatch, deps.planDelivery, deps.github, configured, autoDispatchOn, now, log);
   const closed = await closeRequested(data, deps.github, deps.planDelivery, configured, now, log);
   return { harvested, reviews, dispatched, closed };
 }
@@ -535,12 +583,22 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   const runPolicy = readFollowUpPolicy(data, [pr.pr_key, parent.parentRef, parent.epicKey]);
   const policy = resolveFollowUpPolicy(runPolicy, runPolicy ? null : await deps.repoPolicy(pr.repo));
   const configured = deps.repoConfigured ?? ((repo: string) => repoKnown(data, repo));
+  const log = deps.log ?? ((m: string) => console.warn(m));
   for (const [lowerKey, f] of found) {
+    // Issue #1389: each reference is handled on its own — a failure on one (e.g. a missing issue whose
+    // state read throws) is logged and that ref skipped, never aborting the harvest of its siblings.
+    try {
+      await harvestRef(lowerKey, f);
+    } catch (err) {
+      log(`follow-ups: ${pr.pr_key}: skipped reference ${lowerKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async function harvestRef(lowerKey: string, f: { url: string; source: string }): Promise<void> {
     const parsed = parseIssue(lowerKey);
-    if (!parsed) continue;
+    if (!parsed) return;
     // Keep the PR's own spelling for the key when the ref is in the PR's repo.
     const issueRef = parsed.repo.toLowerCase() === pr.repo.toLowerCase() ? `${pr.repo}#${parsed.number}` : `${parsed.repo}#${parsed.number}`;
-    if (issueRef.toLowerCase() === parent.parentRef.toLowerCase()) continue;
+    if (issueRef.toLowerCase() === parent.parentRef.toLowerCase()) return;
     const depth = followUpDepth(data, parent.parentRef);
     let decision: { status: FollowUpStatus; reason: string | null };
     if (autoAccepted.has(lowerKey)) decision = { status: "auto-accept", reason: "dispatched by the auto-accept ledger" };
@@ -559,6 +617,11 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
         liveRun: await hasLiveRun(data, issueRef, deps.planDelivery),
         handled: alreadyHandled(data, issueRef),
         repoConfigured,
+        // Only consulted for an auto-dispatch; a provenance hit was already checked for the marker.
+        agentFiledOrOptedIn:
+          policy === "dispatch" && repoConfigured && issueState === "open"
+            ? f.source === "provenance" || (await agentFiledOrOptedIn(deps.github, parsed.repo, parsed.number))
+            : false,
         depth,
         parentCount: followUpParentCount(data, parent),
       });
@@ -595,16 +658,89 @@ export function followUpReviewQuestion(prKey: string, rows: readonly Pick<Follow
   return `PR ${prKey} merged and deferred ${rows.map((r) => r.issue_ref).join(", ")}.\n\n${list}\n\nMove each follow-up into Dispatch, Hold or Close.`;
 }
 
-/** Start ONE `followup-review` instance per merged PR with `review` rows. Claimed before the start so a
- *  concurrent/replayed pass never opens a second task; the instance key is persisted after. */
-async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, now: Date, log: (m: string) => void): Promise<number> {
+/** Issue #1299: how long an unfinished review claim (claimed, no instance key recorded) must age before
+ *  an engine search that finds NO instance for it is trusted as "none exists" — the variable read model is
+ *  eventually consistent, so a just-created instance may not be searchable yet. */
+export const FOLLOWUP_REVIEW_RECONCILE_GRACE_MS = 5 * 60_000;
+
+/** Issue #1299: the stable engine identifier of ONE review-task claim — the PR key plus the claim stamp.
+ *  Seeded on the instance as `followupReviewClaim`, so a claim whose `review_process_key` was never
+ *  recorded (a crash after the claim, or a lost start response) can find the instance it created. It is
+ *  per-claim, not per-PR, so a reopened review never adopts the PR's earlier (completed) instance. */
+export function followUpReviewClaimToken(prKey: string, claimedAt: string): string {
+  return `${prKey}@${claimedAt}`;
+}
+
+/** Issue #1299: reconcile every unfinished review claim before any new start. An instance carrying the
+ *  claim's token is ADOPTED (its key recorded); a claim past the grace with NO such instance is released so
+ *  this pass starts it afresh; an unreadable engine leaves the claim untouched (retry next pass) — a claim
+ *  is never released without confirming that no instance exists, so a lost start never duplicates. */
+async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, clock: () => Date, log: (m: string) => void): Promise<void> {
   const db = data.source().db;
+  const unfinished = db.all<{ pr_key: string; review_claimed_at: string; review_claim_tokened: number | null }>(
+    "SELECT pr_key, review_claimed_at, review_claim_tokened FROM followup_harvests WHERE review_claimed_at IS NOT NULL AND review_process_key IS NULL AND reviewed_at IS NULL",
+  );
+  for (const { pr_key, review_claimed_at, review_claim_tokened } of unfinished) {
+    const token = followUpReviewClaimToken(pr_key, review_claimed_at);
+    let found: string | undefined;
+    try {
+      const vars = await deps.engine.searchVariables({ name: FOLLOWUP_REVIEW_CLAIM_VAR, value: JSON.stringify(token) });
+      found = vars.find((v) => v.name === FOLLOWUP_REVIEW_CLAIM_VAR && v.value === JSON.stringify(token))?.processInstanceKey;
+      // A claim made before the token existed (an upgrade mid-claim) has a live instance carrying only
+      // `followupPrKey`: adopt an ACTIVE token-less instance of this PR — a completed one is an earlier,
+      // already-applied review and is never adopted.
+      // Only a claim NOT stamped as tokened can be owned by a token-less instance: a tokened claim's own
+      // instance always carries the token, so a token-less one is a stale earlier review.
+      if (review_claim_tokened === null) found ??= await findLegacyReviewInstance(deps.engine, pr_key);
+    } catch (err) {
+      log(`follow-ups: review claim for ${pr_key} unverifiable, retrying next pass: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    if (found !== undefined) {
+      db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
+        String(found),
+        pr_key,
+        review_claimed_at,
+      ]);
+      continue;
+    }
+    const age = clock().getTime() - Date.parse(review_claimed_at);
+    if (!Number.isFinite(age) || age >= FOLLOWUP_REVIEW_RECONCILE_GRACE_MS) {
+      db.run("UPDATE followup_harvests SET review_claimed_at = NULL WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [pr_key, review_claimed_at]);
+    }
+  }
+}
+
+/** Issue #1299 review: an ACTIVE `followup-review` instance of this PR that predates the claim token. */
+async function findLegacyReviewInstance(engine: FollowUpPassDeps["engine"], prKey: string): Promise<string | undefined> {
+  const vars = await engine.searchVariables({ name: "followupPrKey", value: JSON.stringify(prKey) });
+  const keys = [...new Set(vars.filter((v) => v.name === "followupPrKey" && v.value === JSON.stringify(prKey)).map((v) => String(v.processInstanceKey)))];
+  for (const key of keys) {
+    const claim = await engine.searchVariables({ processInstanceKey: key, name: FOLLOWUP_REVIEW_CLAIM_VAR });
+    if (claim.some((v) => v.name === FOLLOWUP_REVIEW_CLAIM_VAR)) continue;
+    const snap = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    if (snap.find((p) => String(p.processInstanceKey) === key)?.state === "ACTIVE") return key;
+  }
+  return undefined;
+}
+
+/** The engine variable carrying {@link followUpReviewClaimToken}. */
+export const FOLLOWUP_REVIEW_CLAIM_VAR = "followupReviewClaim";
+
+/** Start ONE `followup-review` instance per merged PR with `review` rows. Claimed before the start so a
+ *  concurrent/replayed pass never opens a second task; the instance key is persisted after. An unfinished
+ *  claim is reconciled against the engine first (issue #1299), and a failed start KEEPS its claim — the
+ *  start may have succeeded with its response lost — so only the reconcile (no instance found) releases it. */
+async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: () => Date, log: (m: string) => void): Promise<number> {
+  const db = data.source().db;
+  await reconcileReviewClaims(data, deps, clock, log);
   const pending = db.all<{ pr_key: string }>(
     "SELECT DISTINCT f.pr_key FROM followups f JOIN followup_harvests h ON h.pr_key = f.pr_key WHERE f.status = 'review' AND h.review_claimed_at IS NULL",
   );
   let opened = 0;
   for (const { pr_key } of pending) {
-    const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ? WHERE pr_key = ? AND review_claimed_at IS NULL", [now.toISOString(), pr_key]);
+    const claimedAt = clock().toISOString();
+    const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
     if (claim.changes === 0) continue;
     const rows = followUpsForPr(data, pr_key).filter((r) => r.status === "review");
     const pr = parsePr(pr_key);
@@ -614,6 +750,7 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, now: Dat
         variables: {
           followupPrKey: pr_key,
           followupPrUrl: pr ? `https://github.com/${pr.repo}/pull/${pr.number}` : "",
+          [FOLLOWUP_REVIEW_CLAIM_VAR]: followUpReviewClaimToken(pr_key, claimedAt),
           question: followUpReviewQuestion(pr_key, rows),
           dispatch: rows.map((r) => r.issue_ref).join(", "),
           hold: "",
@@ -623,13 +760,14 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, now: Dat
       db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ?", [String(created.processInstanceKey), pr_key]);
       opened++;
     } catch (err) {
-      // Release the claim so a later pass retries (no instance was created).
-      db.run("UPDATE followup_harvests SET review_claimed_at = NULL WHERE pr_key = ?", [pr_key]);
-      log(`follow-ups: review task for ${pr_key} failed to start: ${err instanceof Error ? err.message : String(err)}`);
+      // Keep the claim: the reconcile above adopts the instance if the start landed, or releases the
+      // claim once the grace confirms none exists — never a blind release that could duplicate the task.
+      log(`follow-ups: review task for ${pr_key} failed to start (reconciled on a later pass): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return opened;
 }
+
 
 /** Pure: split the operator's Dispatch / Hold / Close lists onto the PR's review rows. A ref named
  *  nowhere is held (never silently dispatched); a ref named twice takes the safest bucket. */
@@ -666,9 +804,46 @@ export function parseRefList(s: string, repo: string): string[] {
 }
 
 /** Record the review task's decisions (the `pr.followups-apply` worker). Idempotent: only `review`
- *  rows move, so a redelivered job is a no-op. */
-export function recordReviewDecisions(data: DataLayer, prKey: string, lists: { dispatch: string; hold: string; close: string }, now: Date = new Date()): Record<string, number> {
+ *  rows move, so a redelivered job is a no-op. When `reviewProcessKey` is given (the worker always passes
+ *  its job's instance key) the decisions apply ONLY if that instance is the PR's CURRENT, not-yet-reviewed
+ *  review task: a stale redelivery from a review since reopened by `requeueForReview` is a no-op. */
+export function recordReviewDecisions(
+  data: DataLayer,
+  prKey: string,
+  lists: { dispatch: string; hold: string; close: string },
+  now: Date = new Date(),
+  reviewProcessKey?: string,
+  claimToken?: string,
+): Record<string, number> {
   const pr = parsePr(prKey);
+  if (reviewProcessKey !== undefined) {
+    const db = data.source().db;
+    const current = db.all<{ review_process_key: string | null; review_claimed_at: string | null; reviewed_at: string | null; review_claim_tokened: number | null }>(
+      "SELECT review_process_key, review_claimed_at, reviewed_at, review_claim_tokened FROM followup_harvests WHERE pr_key = ?",
+      [prKey],
+    )[0];
+    if (current && !current.reviewed_at && current.review_process_key === null && current.review_claimed_at !== null) {
+      // Issue #1299 review: the review completed before reconciliation recorded its key (a lost start
+      // response). Never throw here: an ordinary error burns the job's retries before the next poll can
+      // reconcile, and nothing revives the resulting incident. A matching claim token proves this instance
+      // IS the current claim; a pre-token (legacy) instance carries none, so it is adopted ONLY for a claim
+      // made before tokens existed (`review_claim_tokened` NULL) — a tokened claim (e.g. one reopened by
+      // `requeueForReview`) is owned by a tokened instance, so a token-less job is a stale earlier review.
+      // A token for a DIFFERENT claim is a stale instance too: a no-op.
+      const legacy = claimToken === undefined && current.review_claim_tokened === null;
+      if (legacy || claimToken === followUpReviewClaimToken(prKey, current.review_claimed_at)) {
+        db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
+          reviewProcessKey,
+          prKey,
+          current.review_claimed_at,
+        ]);
+        current.review_process_key = reviewProcessKey;
+      }
+    }
+    if (!current || current.reviewed_at || current.review_process_key === null || String(current.review_process_key) !== reviewProcessKey) {
+      return { approved: 0, held: 0, close: 0 };
+    }
+  }
   const rows = followUpsForPr(data, prKey).filter((r) => r.status === "review");
   const decisions = applyReviewDecisions(
     rows.map((r) => r.issue_ref),
@@ -677,7 +852,7 @@ export function recordReviewDecisions(data: DataLayer, prKey: string, lists: { d
   );
   const counts: Record<string, number> = { approved: 0, held: 0, close: 0 };
   for (const [ref, status] of decisions) {
-    setStatus(data, prKey, ref, status, status === "held" ? "held by the operator" : null, now.toISOString());
+    setStatus(data, prKey, ref, status, status === "held" ? "held by the operator" : status === "approved" ? FOLLOWUP_OPERATOR_APPROVED_REASON : null, now.toISOString());
     counts[status]++;
   }
   data.source().db.run("UPDATE followup_harvests SET reviewed_at = ? WHERE pr_key = ?", [now.toISOString(), prKey]);
@@ -720,11 +895,37 @@ async function actionIneligibility(data: DataLayer, github: FollowUpGithub, plan
 
 // ── Dispatch (the ONE replay-safe loop, app/followUpDispatch.ts, shared with auto-accept) ──────
 
-async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, planDelivery: PlanDeliveryReader | undefined, github: FollowUpGithub, configured: (repo: string) => boolean, now: Date, log: (m: string) => void): Promise<number> {
+/** Issue #1308: move an approved row back to `review` AND make sure a human task will show it. A COMPLETED
+ *  review (`reviewed_at` set) is reopened (claim + key cleared) so `openReviewTasks` starts a fresh one; an
+ *  ACTIVE (claimed, not yet reviewed) task is left alone — never a duplicate. */
+function requeueForReview(data: DataLayer, prKey: string, issueRef: string, reason: string, at: string): void {
+  setStatus(data, prKey, issueRef, "review", reason, at);
+  data
+    .source()
+    .db.run("UPDATE followup_harvests SET review_claimed_at = NULL, reviewed_at = NULL, review_process_key = NULL WHERE pr_key = ? AND reviewed_at IS NOT NULL", [prKey]);
+}
+
+async function agentFiledOrOptedIn(github: FollowUpGithub, repo: string, number: number): Promise<boolean> {
+  const origin = await github.issueOrigin(repo, number);
+  return origin !== null && issueAgentFiledOrOptedIn(origin);
+}
+
+async function dispatchApproved(
+  data: DataLayer,
+  deps: FollowUpDispatchDeps,
+  planDelivery: PlanDeliveryReader | undefined,
+  github: FollowUpGithub,
+  configured: (repo: string) => boolean,
+  autoDispatchOn: (r: FollowUpRow) => Promise<boolean>,
+  now: Date,
+  log: (m: string) => void,
+): Promise<number> {
   const db = data.source().db;
   const rows = db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'approved'");
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND issue_ref = ?";
+  const startedThisPass = new Set<string>();
+  const REQUEUED = "\u0000requeued-for-review";
   return runFollowUpDispatches(
     rows.map((r) => ({
       row: r,
@@ -733,6 +934,7 @@ async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, pla
       baseBranch: r.base_branch,
       autoMerge: r.auto_merge === 1,
       converge: r.converge === 1,
+      epicKey: r.epic_key,
       attempts: Number(r.dispatch_attempts ?? 0),
       lastAttemptAt: r.dispatch_last_attempt_at,
       claimedAt: r.dispatch_claimed_at,
@@ -741,11 +943,39 @@ async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, pla
     {
       now,
       async skip(c) {
-        return actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        // Issue #1308: never start one issue twice in a pass (two merged PRs naming it), whatever the row.
+        if (startedThisPass.has(c.issueRef.toLowerCase())) return "already dispatched in this pass";
+        const why = await actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
+        if (why !== null) return why;
+        // A POLICY approval (not an operator's) re-checks the repo config right before acting: auto-dispatch
+        // switched off since the harvest → back to a human review task, never a start. An unreadable
+        // descriptor throws, so the row retries with backoff.
+        // Fail closed: every approval that is not an explicit OPERATOR approval is re-checked, so a legacy
+        // policy approval (reason NULL, persisted before provenance) cannot bypass the guards.
+        if (c.row.reason !== FOLLOWUP_OPERATOR_APPROVED_REASON) {
+          if (!(await autoDispatchOn(c.row))) {
+            return `${REQUEUED}auto-dispatch is off in the repo config — review before dispatching`;
+          }
+          const issue = parseIssue(c.issueRef);
+          if (issue && !(await agentFiledOrOptedIn(github, issue.repo, issue.number))) {
+            return REQUEUED + FOLLOWUP_NOT_AGENT_FILED_REASON;
+          }
+        }
+        return null;
       },
       claim: (c) => db.run(`UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
-      done: (c) => db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]),
-      skipped: (c, reason) => setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at),
+      // Record the issue as started only AFTER a successful start (or replay recovery): a failed start
+      // must not permanently skip a sibling approval of the same issue that could succeed.
+      done: (c) => {
+        startedThisPass.add(c.issueRef.toLowerCase());
+        db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
+      },
+      skipped: (c, reason) => {
+        // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
+        // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
+        if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
+        else setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
+      },
       failed: (c, msg) =>
         db.run(
           `UPDATE followups SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, dispatch_last_attempt_at = ?, updated_at = ? ${where}`,
@@ -753,6 +983,11 @@ async function dispatchApproved(data: DataLayer, deps: FollowUpDispatchDeps, pla
         ),
     },
   );
+}
+
+/** The hidden marker of the operator-close attribution comment for one follow-up row (issue #1413). */
+export function followUpCloseCommentMarker(prKey: string, issueRef: string): string {
+  return `<!-- nwf:followup-close pr=${prKey} issue=${issueRef} -->`;
 }
 
 async function closeRequested(data: DataLayer, github: FollowUpGithub, planDelivery: PlanDeliveryReader | undefined, configured: (repo: string) => boolean, now: Date, log: (m: string) => void): Promise<number> {
@@ -777,7 +1012,13 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
           .source()
           .db.run("UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
       }
-      await github.commentIssue(parsed.repo, parsed.number, `Closed by the operator from the follow-up review of ${r.pr_key}.\n\n<!-- nano-agent -->`);
+      // Issue #1413: a retry after the close checkpoint may follow a comment that LANDED but whose
+      // response was lost (the host died before the status write). The per-row marker makes the
+      // retry idempotent; an unreadable comment list decides nothing (retried with backoff).
+      const marker = followUpCloseCommentMarker(r.pr_key, r.issue_ref);
+      const posted = r.closed_on_github_at ? await github.hasComment(parsed.repo, parsed.number, marker) : false;
+      if (posted === null) throw new Error(`could not read the comments of ${r.issue_ref} to check for an earlier close comment`);
+      if (!posted) await github.commentIssue(parsed.repo, parsed.number, `Closed by the operator from the follow-up review of ${r.pr_key}.\n\n${marker}\n<!-- nano-agent -->`);
       setStatus(data, r.pr_key, r.issue_ref, "closed", "closed by the operator", now.toISOString());
       closed++;
     } catch (err) {
@@ -832,7 +1073,8 @@ export function normalizeFollowUpReviewCompletion(variables: Record<string, unkn
 export function approveFollowUp(data: DataLayer, prKey: string, issueRef: string, now: Date = new Date()): boolean {
   const r = data
     .source()
-    .db.run("UPDATE followups SET status = 'approved', reason = NULL, updated_at = ? WHERE pr_key = ? AND issue_ref = ? AND status IN ('review','held','listed','skipped')", [
+    .db.run("UPDATE followups SET status = 'approved', reason = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ? AND status IN ('review','held','listed','skipped')", [
+      FOLLOWUP_OPERATOR_APPROVED_REASON,
       now.toISOString(),
       prKey,
       issueRef,

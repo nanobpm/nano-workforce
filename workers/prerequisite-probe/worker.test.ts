@@ -45,9 +45,9 @@ test("the wait's probe records the parked edge (keyed on the wait instance), /st
 
     let state = { merged: false, state: "open" };
     const probe = makeProbe(async () => state);
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data).map((p) => [p.subjectKey, p.waitsOnPr, p.processInstanceKey]), [["o/r#100", "o/r#7", "PI-1"]]);
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data).length, 1, "re-probing is idempotent");
     state = { merged: true, state: "closed" };
     const merged = await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app);
@@ -145,7 +145,7 @@ test("review #1392: an engine read failure or no engine leaves runKey null witho
       },
     };
     const probe = makeProbe(async () => ({ merged: false, state: "open" }));
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data)[0].runKey, null);
   });
 });

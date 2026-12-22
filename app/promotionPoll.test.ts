@@ -277,3 +277,44 @@ test("pollPromotion: projects `promoted` once the promotion PR merges", async ()
   assertEquals(state.creates.length, 0);
   assertEquals(stores.plans[0].promotion_state, "promoted");
 });
+
+test("pollPromotion: a joined follow-up merged AFTER the promotion PR re-promotes the epic (issue #1409 review)", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores.plans = [
+    { plan_key: "o/r#295", repo: "o/r", title: "DSL", status: "done", base_branch: "epic/test-dsl", promotion_pr: "o/r#400", promotion_state: "promoted" },
+  ];
+  stores.plan_tasks = [{ id: 1, plan_key: "o/r#295", pr_key: "o/r#299" }];
+  stores.pull_requests = [
+    { pr_key: "o/r#299", status: "merged", merged_at: "2026-01-01T00:00:00Z" },
+    { pr_key: "o/r#400", status: "merged", merged_at: "2026-01-02T00:00:00Z" },
+    { pr_key: "o/r#450", status: "merged", merged_at: "2026-01-03T00:00:00Z" },
+  ];
+  stores.feature_runs = [{ feature_key: "f1", status: "merged", pr_key: "o/r#450" }];
+  stores.epic_member_runs = [{ feature_key: "f1", epic_key: "o/r#295", joined_at: "2026-01-02T12:00:00Z" }];
+  const state = freshRepo();
+  await withGithub(state, () => pollPromotion(data, engine, "tok"));
+  assertEquals(state.creates.length, 1, "a fresh promotion PR carries the late follow-up to the default branch");
+  assertEquals(stores.plans[0].promotion_pr, "o/r#500");
+  assertEquals(stores.plans[0].promotion_state, "open");
+});
+
+test("pollPromotion: a joined follow-up merged BEFORE the promotion PR does not re-promote (issue #1409 review)", async () => {
+  const { data, stores } = memData();
+  const { engine } = recordingEngine();
+  stores.plans = [
+    { plan_key: "o/r#295", repo: "o/r", title: "DSL", status: "done", base_branch: "epic/test-dsl", promotion_pr: "o/r#400", promotion_state: "promoted" },
+  ];
+  stores.plan_tasks = [{ id: 1, plan_key: "o/r#295", pr_key: "o/r#299" }];
+  stores.pull_requests = [
+    { pr_key: "o/r#299", status: "merged", merged_at: "2026-01-01T00:00:00Z" },
+    { pr_key: "o/r#450", status: "merged", merged_at: "2026-01-01T12:00:00Z" },
+    { pr_key: "o/r#400", status: "merged", merged_at: "2026-01-02T00:00:00Z" },
+  ];
+  stores.feature_runs = [{ feature_key: "f1", status: "merged", pr_key: "o/r#450" }];
+  stores.epic_member_runs = [{ feature_key: "f1", epic_key: "o/r#295", joined_at: "2026-01-01T06:00:00Z" }];
+  const state = freshRepo();
+  await withGithub(state, () => pollPromotion(data, engine, "tok"));
+  assertEquals(state.creates.length, 0);
+  assertEquals(stores.plans[0].promotion_pr, "o/r#400");
+});

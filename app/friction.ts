@@ -323,6 +323,9 @@ export interface FrictionSignal {
   excerpt: string;
   /** When the signal really happened (issue #1382), ISO; null when the source carries no time. */
   occurredAt?: string | null;
+  /** When this app first collected the signal (its stored `created_at`), ISO; the age fallback for a
+   *  signal without `occurredAt` (issue #1831), so fresh overflow is never aged by a historical window. */
+  firstSeenAt?: string | null;
 }
 
 /** Normalise a source timestamp to a canonical ISO instant (so SQL string comparison orders it), or null. */
@@ -373,6 +376,25 @@ function recordText(rec: AgentHistoryRecord): string {
     .join("\n");
 }
 
+/** Harness-injected text that is NOT the tool's output (issue #1818): nano-coder appends
+ *  `<system-reminder>…</system-reminder>` blocks (e.g. echoed memory notes) and redaction notices to a
+ *  tool result. Classifying them as tool output mis-files a memory note mentioning "Permission denied"
+ *  as a sandbox signal, so strip them before classifying and excerpting. An unterminated block is
+ *  stripped to the end of the text (the harness appends it last). */
+const INJECTED_BLOCKS: readonly RegExp[] = [
+  /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi,
+  // A notice is one whole bracketed line; its body may itself contain brackets (the producer's
+  // notice ends "…list it in [secrets] allow.]"), so match any non-newline run to the LAST `]`.
+  /^[ \t]*\[[^\n]*\bredact(?:ed|ion)\b[^\n]*\bnano-coder\b[^\n]*\][ \t]*$/gim,
+  /^[ \t]*\[[^\n]*\bnano-coder\b[^\n]*\bredact(?:ed|ion)\b[^\n]*\][ \t]*$/gim,
+];
+
+export function stripInjectedNotes(text: string): string {
+  let out = text;
+  for (const re of INJECTED_BLOCKS) out = out.replace(re, "");
+  return out.replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
 /** Classify one tool-result text into a signal kind (or `null` when it carries no friction). */
 export function classifyToolResult(text: string): { kind: SignalKind; index: number } | null {
   for (const { kind, re } of TOOL_RESULT_CLASSIFIERS) {
@@ -409,7 +431,7 @@ export function extractRunSignals(runKey: string, runUrl: string | null, records
     if (rec.role === "TOOL_RESULT") {
       // Redact the WHOLE result before classifying: an anchor inside a quoted secret would otherwise
       // slice off the credential syntax and leak the value into the fingerprint (#1074 review).
-      const text = redact(recordText(rec));
+      const text = redact(stripInjectedNotes(recordText(rec)));
       const hit = classifyToolResult(text);
       if (hit) {
         const line = text.slice(hit.index).split("\n")[0] ?? "";
@@ -660,6 +682,13 @@ export interface FrictionSweepRow {
   skipped_count: number;
   created_at: string;
   updated_at: string;
+  /** The FRESH window start this sweep read (issue #1831); `window_start` is the analysis start,
+   *  which reaches back to adopted carried/stranded work. Null on rows predating the column. */
+  fresh_window_start?: string | null;
+  /** Carried signals this sweep aged out instead of re-carrying them (issue #1831). */
+  carry_expired?: number;
+  /** The aged-out signals collapsed per `kind · fingerprint` (one `N× header` line each). */
+  carry_expired_detail?: string | null;
 }
 
 export const frictionSweeps = (data: DataLayer) => data.table<FrictionSweepRow>("friction_sweeps", "sweep_key");
@@ -668,6 +697,19 @@ export const frictionSweeps = (data: DataLayer) => data.table<FrictionSweepRow>(
 export function readWatermark(data: DataLayer): string | null {
   const rows = data.source().db.all<{ watermark: string }>("SELECT watermark FROM friction_watermark WHERE id = ?", [WATERMARK_ID]);
   return rows[0]?.watermark ?? null;
+}
+
+/** The friction sweep's catch-up state for `/status` (`nwf status`, issue #1831): the watermark (the
+ *  last swept instant) and how far it lags `now` — null before the first sweep. */
+export function frictionSweepLag(data: DataLayer, now: Date): { watermark: string | null; lagMs: number | null } {
+  // Advisory: a read failure must never break `/status`, so it degrades to "unknown".
+  let watermark: string | null = null;
+  try {
+    watermark = readWatermark(data);
+  } catch {
+    return { watermark: null, lagMs: null };
+  }
+  return { watermark, lagMs: frictionLagMs(watermark, now) };
 }
 
 // ── GitHub (findings repo) ───────────────────────────────────────────────────────────────────────
@@ -932,12 +974,26 @@ export interface CollectResult {
   signalCount: number;
   digest: string;
   openFindings: string[];
+  /** The fresh window start (the prior watermark) — `windowStart` is the analysis start (issue #1831). */
+  freshStart?: string;
+  /** The oldest carried/stranded signal this sweep adopted, or null when it adopted none (issue #1831). */
+  carriedFrom?: string | null;
+  /** Carried signals aged out by this sweep ({@link CARRY_MAX_AGE_MS}). */
+  carryExpired?: number;
 }
 
 /** A BROWSER-facing link to a run: the Cockpit page focused on the owning process instance. Never the
  *  protected history JSON endpoint, which 401s on navigation when a hook secret is configured. */
+/** The ONE canonical Cockpit link: the app SHELL's hash route (`/#/cockpit/<process>[/agent/<agent>]`),
+ *  app-relative so it survives a gateway prefix. Never `/app/pages/cockpit` — that is Urban's JSON
+ *  page-schema endpoint, so a link to it shows JSON instead of opening the Cockpit. */
+export function cockpitShellPath(processInstanceKey: string, agentInstanceKey?: string | null): string {
+  const base = `/#/cockpit/${encodeURIComponent(processInstanceKey)}`;
+  return agentInstanceKey ? `${base}/agent/${encodeURIComponent(agentInstanceKey)}` : base;
+}
+
 export function cockpitUrlFor(baseUrl: string, processInstanceKey: string): string {
-  return `${baseUrl}/app/pages/cockpit#/cockpit/${encodeURIComponent(processInstanceKey)}`;
+  return `${baseUrl}${cockpitShellPath(processInstanceKey)}`;
 }
 
 /** The ONE canonical run identity every signal source counts distinct runs by: the owning process
@@ -970,7 +1026,7 @@ interface RunSummary {
  *  fingerprint (occurrences, distinct runs, a few excerpts + run links), then per-run summaries. Over
  *  `maxChars` it first drops to one excerpt per group, then truncates. */
 export function buildDigest(
-  window: { start: string; end: string },
+  window: { start: string; end: string; fresh?: string | null },
   signals: readonly FrictionSignal[],
   runs: readonly RunSummary[],
   maxChars: number,
@@ -979,7 +1035,7 @@ export function buildDigest(
   const render = (excerptsPerGroup: number): string => {
     const counts = countByKind(signals);
     const lines: string[] = [
-      `# Friction digest ${window.start} → ${window.end}`,
+      `# Friction digest ${sweepWindowLabel(window)}`,
       "",
       `Runs swept: ${runs.length}. Signals: ${signals.length}.`,
       `Counts: ${SIGNAL_KINDS.map((k) => `${k}=${counts[k]}`).join(", ")}`,
@@ -1059,7 +1115,7 @@ function groupHeader(s: FrictionSignal): string {
  * i.e. the analyst would never see them (issue #1623 review: adopted stranded work must not be hidden).
  */
 export function digestOmittedIds(
-  window: { start: string; end: string },
+  window: { start: string; end: string; fresh?: string | null },
   signals: readonly FrictionSignal[],
   runs: readonly RunSummary[],
   maxChars: number,
@@ -1126,7 +1182,9 @@ export function recordedSignalIds(data: DataLayer, ids: readonly string[]): Set<
   const db = data.source().db;
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500);
-    const rows = db.all<{ id: string }>(`SELECT id FROM friction_signals WHERE id IN (${chunk.map(() => "?").join(", ")})`, chunk);
+    const marks = chunk.map(() => "?").join(", ");
+    // Aged-out ids (issue #1831) stay fenced via their tombstone, so a still-listed record is never re-collected.
+    const rows = db.all<{ id: string }>(`SELECT id FROM friction_signals WHERE id IN (${marks}) UNION SELECT id FROM friction_expired_signals WHERE id IN (${marks})`, [...chunk, ...chunk]);
     for (const r of rows) out.add(r.id);
   }
   return out;
@@ -1142,6 +1200,78 @@ export const AGENT_INSTANCE_PAGE_SIZE = 100;
  *  runs than this is read oldest-first up to the ceiling and the watermark is clamped to the last
  *  listed run, so the rest is swept next time — a collect can never walk the engine's whole history. */
 export const AGENT_INSTANCE_MAX_PAGES = 20;
+/** Issue #1831: while the watermark lags `now` by more than the sweep interval plus this, the sweep is BACKLOGGED and reads
+ *  {@link BACKLOG_PAGE_MULTIPLIER}× the page budget so it catches up faster than real time; once
+ *  caught up it returns to {@link AGENT_INSTANCE_MAX_PAGES}. */
+export const BACKLOG_LAG_MS = 6 * 60 * 60 * 1000;
+export const BACKLOG_PAGE_MULTIPLIER = 4;
+/** Issue #1831: a carried/stranded signal older than this (by `occurred_at`, else its sweep's window
+ *  start) is AGED OUT instead of re-carried, so the `#carry` chain drains and the analysis start
+ *  advances. What was dropped is recorded on the sweep row (`carry_expired*`), collapsed per group. */
+export const CARRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Issue #1837: how long an aged-out tombstone (`friction_expired_signals`) is retained. Older rows are
+ *  pruned in the collect transaction — EXCEPT any whose `occurred_at` is after the earliest deploy of a
+ *  still-watched fix (pending/verified), which the regression check may still need. */
+export const FRICTION_EXPIRED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** SQL (one param: the retention horizon) pruning tombstones past retention and outside every watched
+ *  fix's regression look-back (`occurred_at > deployed_at`). */
+export const PRUNE_EXPIRED_SIGNALS =
+  "DELETE FROM friction_expired_signals WHERE expired_at <= ? AND (occurred_at IS NULL OR NOT EXISTS (SELECT 1 FROM friction_fixes f WHERE f.status IN ('pending', 'verified') AND friction_expired_signals.occurred_at > f.deployed_at))";
+
+/** Pure: the page budget for the new-region listing — enlarged while the watermark lags (#1831). */
+export function newRegionMaxPages(priorWatermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): number {
+  const lag = frictionLagMs(priorWatermark, now);
+  // Relative to the cadence: at the default 12h interval every sweep sees ~12h of lag, which is normal.
+  return lag !== null && lag > intervalMs + BACKLOG_LAG_MS ? AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER : AGENT_INSTANCE_MAX_PAGES;
+}
+
+/** Pure: how far the sweep watermark trails `now` (ms, never negative), or null before the first sweep. */
+export function frictionLagMs(watermark: string | null, now: Date): number | null {
+  if (watermark === null) return null;
+  const at = Date.parse(watermark);
+  return Number.isFinite(at) ? Math.max(0, now.getTime() - at) : null;
+}
+
+/** Pure: split stranded signals into those still young enough to carry and those aged out (#1831).
+ *  A signal's age is its `occurredAt`, else its `firstSeenAt` (when it was first collected), else
+ *  `fallbackStart` (its sweep's window start). */
+export function splitExpiredCarry(
+  signals: readonly FrictionSignal[],
+  fallbackStart: string,
+  cutoffIso: string,
+): { kept: FrictionSignal[]; expired: FrictionSignal[] } {
+  const kept: FrictionSignal[] = [];
+  const expired: FrictionSignal[] = [];
+  const cutoff = Date.parse(cutoffIso);
+  for (const s of signals) {
+    const at = Date.parse(s.occurredAt ?? s.firstSeenAt ?? fallbackStart);
+    (Number.isFinite(at) && at < cutoff ? expired : kept).push(s);
+  }
+  return { kept, expired };
+}
+
+/** Pure: aged-out signals collapsed to one `N× kind · fingerprint` line per group, largest first. */
+export function collapseExpired(expired: readonly FrictionSignal[]): string {
+  const groups = new Map<string, { head: FrictionSignal; n: number }>();
+  for (const s of expired) {
+    const key = `${s.kind}\u0000${s.fingerprint}`;
+    const g = groups.get(key);
+    if (g) g.n++;
+    else groups.set(key, { head: s, n: 1 });
+  }
+  return [...groups.values()]
+    .sort((a, b) => b.n - a.n)
+    .map((g) => `${g.n}× ${groupHeader(g.head)}`)
+    .join("\n");
+}
+
+/** Pure: the ONE wording of a sweep's window (#1831) — the fresh window and, when the analysis reached
+ *  back to carried work, where that carried work starts. */
+export function sweepWindowLabel(w: { start: string; end: string; fresh?: string | null }): string {
+  return w.fresh && w.fresh !== w.start ? `new window ${w.fresh} → ${w.end}; carried from ${w.start}` : `${w.start} → ${w.end}`;
+}
+
 /** Hard ceiling on agent-instance summary bytes one collect may read (issue #1491). It is a
  *  stop-after-threshold bound charged per whole response envelope (items + cursor/metadata): the
  *  page that crosses it is read in full, so a listing may overshoot it by at most one page (#1585). */
@@ -1154,9 +1284,9 @@ export interface WindowAgentInstances {
   runs: AgentInstanceSummary[];
   /** Pages requested from the engine. */
   pages: number;
-  /** Bytes read: the JSON size of each WHOLE response envelope (items + page cursor/metadata), the
-   *  closest measure of gateway payload reachable above the engine SDK (which maps the raw body away).
-   *  Still excludes HTTP headers/compression — the ceiling is a bound, not a traffic meter. */
+  /** Bytes read: the engine's transport-measured `responseBytes` per page (wire size, SDK retries
+   *  included — #1536) when the client measures it, else the JSON size of each WHOLE response
+   *  envelope (items + page cursor/metadata), e.g. for in-memory/testkit clients. */
   bytes: number;
   /** True when the page/byte ceiling stopped the read before the window was exhausted: runs after
    *  `lastInstant` may be unread. */
@@ -1265,11 +1395,11 @@ function strandedRows(query: (sql: string, params: unknown[]) => FrictionSweepRo
 function strandedSignals(data: DataLayer, sweepKeys: readonly string[]): FrictionSignal[] {
   const rows = data
     .source()
-    .db.all<{ id: string; kind: SignalKind; run_key: string; run_url: string | null; fingerprint: string; excerpt: string; occurred_at: string | null }>(
-      `SELECT id, kind, run_key, run_url, fingerprint, excerpt, occurred_at FROM friction_signals WHERE sweep_key IN (${sweepKeys.map(() => "?").join(",")}) ORDER BY id`,
+    .db.all<{ id: string; kind: SignalKind; run_key: string; run_url: string | null; fingerprint: string; excerpt: string; occurred_at: string | null; created_at: string | null }>(
+      `SELECT id, kind, run_key, run_url, fingerprint, excerpt, occurred_at, created_at FROM friction_signals WHERE sweep_key IN (${sweepKeys.map(() => "?").join(",")}) ORDER BY id`,
       [...sweepKeys],
     );
-  return rows.map((r) => ({ id: r.id, kind: r.kind, runKey: r.run_key, runUrl: r.run_url, fingerprint: r.fingerprint, excerpt: r.excerpt, occurredAt: r.occurred_at }));
+  return rows.map((r) => ({ id: r.id, kind: r.kind, runKey: r.run_key, runUrl: r.run_url, fingerprint: r.fingerprint, excerpt: r.excerpt, occurredAt: r.occurred_at, firstSeenAt: r.created_at }));
 }
 
 async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
@@ -1300,7 +1430,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd });
+  // Issue #1831: a backlogged sweep reads a larger page budget so it catches up faster than real time.
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, { maxPages: newRegionMaxPages(priorWatermark, deps.now, frictionIntervalMs()) });
   const overlap =
     readStart === windowStart
       ? null
@@ -1425,7 +1556,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // Engine-wide records carry no timestamp, so they are windowed by "not yet recorded" — the stable
   // signal id is the fence that stops a still-listed job/incident from being counted twice.
   const seen = new Set(
-    data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE kind IN ('failed_job','incident')").map((r) => r.id),
+    data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE kind IN ('failed_job','incident') UNION SELECT id FROM friction_expired_signals WHERE kind IN ('failed_job','incident')").map((r) => r.id),
   );
   for (const state of ["FAILED", "TIMED_OUT"]) {
     const jobs = await engine.searchJobs({ state });
@@ -1534,44 +1665,66 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // always adopts the then-oldest, so every stranded sweep is adopted within a bounded number of collects.
   const stranded: FrictionSweepRow[] = [];
   const strandedIds = new Set<string>();
+  // Issue #1831: carried work older than CARRY_MAX_AGE_MS is aged out, not re-carried, so the chain drains.
+  const expired: FrictionSignal[] = [];
+  const carryCutoff = new Date(deps.now.getTime() - CARRY_MAX_AGE_MS).toISOString();
+  const fallbackStartOf = new Map<string, string>();
   for (const candidate of strandedSweeps(data, sweepKey, deps.now.toISOString())) {
-    const more = strandedSignals(data, [candidate.sweep_key]);
+    const split = splitExpiredCarry(strandedSignals(data, [candidate.sweep_key]), candidate.window_start, carryCutoff);
+    const more = split.kept;
     const trial = [...signals, ...more];
     const trialEligible = trial.filter((s) => !inOutage(s.occurredAt, outages));
     const start = [...stranded, candidate].reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
     if (stranded.length > 0 && digestTruncates({ start, end: windowEnd }, trialEligible, runs, config.digestMaxChars)) continue;
     stranded.push(candidate);
     signals.push(...more);
-    for (const s of more) strandedIds.add(s.id);
+    expired.push(...split.expired);
+    for (const s of more) {
+      strandedIds.add(s.id);
+      fallbackStartOf.set(s.id, candidate.window_start);
+    }
   }
   // Reserve the digest for adopted stranded work (issue #1623 review): its groups render first, and any
   // stranded signal the digest STILL cannot show (the oldest sweep alone overflowing the budget) is NOT
   // moved — it stays on its stranded sweep, which is then left `unanalysed` (partially drained) for a
   // later collect instead of being marked `resumed` with work the analyst never saw.
-  let held = new Set<string>();
+  const held = new Set<string>();
   let carried: FrictionSignal[] = [];
-  if (strandedIds.size > 0) {
-    const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
-    const start = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-    const omitted = digestOmittedIds({ start, end: windowEnd }, preview, runs, config.digestMaxChars, strandedIds);
-    held = new Set([...omitted].filter((id) => strandedIds.has(id)));
-    // Fresh groups pushed out of the digest by the stranded priority (issue #1623 review) must stay
-    // durably eligible for analysis too: they are carried on their own `unanalysed` sweep (below) —
-    // never stored on this sweep, whose filing outcome would otherwise hide them from recovery and
-    // the fail-closed fix check.
-    carried = signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id));
-    if (held.size > 0 || carried.length > 0) {
-      const carriedIds = new Set(carried.map((s) => s.id));
-      const kept = signals.filter((s) => !held.has(s.id) && !carriedIds.has(s.id));
+  // The analysis start reaches back only to the oldest adopted signal the digest SHOWS (issue #1831),
+  // so it advances as the carry drains; `windowStart` stays the read/watermark bound.
+  const analysisStartOf = (shown: readonly FrictionSignal[]): string => {
+    let from: string | null = null;
+    for (const s of shown) {
+      if (!strandedIds.has(s.id)) continue;
+      const at = s.occurredAt ?? s.firstSeenAt ?? fallbackStartOf.get(s.id) ?? windowStart;
+      if (from === null || at < from) from = at;
+    }
+    return from !== null && from < windowStart ? from : windowStart;
+  };
+  // Gate on ADOPTION (`stranded`), not on surviving stranded ids: when every adopted signal aged out,
+  // fresh overflow must still be carried instead of being stored on this sweep (issue #1831 review).
+  if (stranded.length > 0) {
+    // Omission is judged with the SAME window metadata the final digest renders (issue #1831 review):
+    // the "new window …; carried from …" heading is longer, so a group a shorter preview accepted could
+    // be cut. Each pass removes ≥1 omitted signal, so this terminates; it stops once nothing is omitted.
+    for (;;) {
+      const preview = signals.filter((s) => !inOutage(s.occurredAt, outages));
+      const omitted = digestOmittedIds({ start: analysisStartOf(signals), end: windowEnd, fresh: windowStart }, preview, runs, config.digestMaxChars, strandedIds);
+      if (omitted.size === 0) break;
+      // Stranded work the digest cannot show stays on its stranded sweep (left `unanalysed`); fresh
+      // groups pushed out by the stranded priority are carried on their own `unanalysed` sweep (below).
+      for (const id of omitted) if (strandedIds.has(id)) held.add(id);
+      carried = [...carried, ...signals.filter((s) => omitted.has(s.id) && !strandedIds.has(s.id))];
+      const kept = signals.filter((s) => !omitted.has(s.id));
       signals.length = 0;
       signals.push(...kept);
     }
   }
   const eligible = signals.filter((s) => !inOutage(s.occurredAt, outages));
-  // The ANALYSIS window spans the adopted sweeps too (persisted + returned, so filing labels it
-  // honestly and a second timeout keeps the original start); `windowStart` stays the read/watermark bound.
-  const analysisStart = stranded.reduce((min, r) => (r.window_start < min ? r.window_start : min), windowStart);
-  const digest = eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd }, eligible, runs, config.digestMaxChars, strandedIds) : "";
+  const analysisStart = analysisStartOf(signals);
+  const carriedFrom: string | null = analysisStart < windowStart ? analysisStart : null;
+  const digest =
+    eligible.length > 0 ? buildDigest({ start: analysisStart, end: windowEnd, fresh: windowStart }, eligible, runs, config.digestMaxChars, strandedIds) : "";
   let openFindings: string[] = [];
   if (signals.length > 0 && deps.github) {
     try {
@@ -1646,6 +1799,17 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     // Prune ledger rows the next sweep's read window can no longer reach.
     const horizon = new Date(Date.parse(windowEnd) - SWEEP_OVERLAP_MS).toISOString();
     t.exec("DELETE FROM friction_swept_runs WHERE run_instant <= ?", [horizon]);
+    // Bound tombstone retention (#1837) in the same transaction.
+    t.exec(PRUNE_EXPIRED_SIGNALS, [new Date(Date.parse(at) - FRICTION_EXPIRED_RETENTION_MS).toISOString()]);
+    // Aged-out carried signals (#1831) are dropped (recorded, collapsed, on this sweep row below), but
+    // their ids stay a durable dedupe fence (a tombstone) so a still-listed job/incident is not re-collected.
+    for (const s of expired) {
+      t.exec(
+        "INSERT OR IGNORE INTO friction_expired_signals (id, kind, sweep_key, expired_at, fingerprint, run_key, run_url, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [s.id, s.kind, sweepKey, at, s.fingerprint, s.runKey, s.runUrl, s.occurredAt ?? null],
+      );
+      t.exec("DELETE FROM friction_signals WHERE id = ?", [s.id]);
+    }
     const heldIds = [...held];
     const notHeld = heldIds.length > 0 ? ` AND id NOT IN (${heldIds.map(() => "?").join(", ")})` : "";
     for (const r of stranded) {
@@ -1675,12 +1839,12 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
       t.exec(
         `INSERT OR IGNORE INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, error, created_at, updated_at)
          VALUES (?, ?, ?, 'unanalysed', 0, ?, ?, ?, ?)`,
-        [carryKey, analysisStart, windowEnd, carried.length, `${PARTIALLY_ADOPTED} ${sweepKey}`, at, at],
+        [carryKey, carried.reduce((min, s) => (s.occurredAt && s.occurredAt < min ? s.occurredAt : min), windowStart), windowEnd, carried.length, `${PARTIALLY_ADOPTED} ${sweepKey}`, at, at],
       );
       for (const s of carried) {
         t.exec(
           "INSERT OR IGNORE INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, at, s.occurredAt ?? null],
+          [s.id, carryKey, s.kind, s.runKey, s.runUrl, s.fingerprint, s.excerpt, s.firstSeenAt ?? at, s.occurredAt ?? null],
         );
       }
     }
@@ -1693,8 +1857,9 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     t.exec(
       `INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count,
          tool_error_count, permission_block_count, timeout_count, missing_generated_count, repeated_command_count,
-         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at, listing_truncated)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at, listing_truncated,
+         fresh_window_start, carry_expired, carry_expired_detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
         analysisStart,
@@ -1719,12 +1884,27 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         // entry was not revoked: withhold clean-run verification until a complete sweep (#1382 review).
         // Either listing counts: an updated run beyond the OVERLAP cap is just as unread (#1382 review).
         listed.truncated || overlap?.truncated ? 1 : null,
+        windowStart,
+        expired.length,
+        expired.length > 0 ? collapseExpired(expired) : null,
       ],
     );
     return false;
   });
   if (superseded) return { status: "superseded", windowStart, windowEnd, runsSwept: 0, signalCount: 0, digest: "", openFindings: [] };
-  return { status, windowStart: analysisStart, windowEnd, runsSwept: runs.length, signalCount: signals.length, digest, openFindings };
+  if (expired.length > 0) deps.log?.info?.("friction collect: aged out carried signals", { sweepKey, expired: expired.length });
+  return {
+    status,
+    windowStart: analysisStart,
+    windowEnd,
+    runsSwept: runs.length,
+    signalCount: signals.length,
+    digest,
+    openFindings,
+    freshStart: windowStart,
+    carriedFrom,
+    carryExpired: expired.length,
+  };
 }
 
 // ── File ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1880,6 +2060,12 @@ export class LeaseLostError extends Error {}
  *  signals stay persisted; they just don't count toward thresholds, recurrence, reopening or regressions. */
 export const OUTSIDE_OUTAGE =
   "NOT EXISTS (SELECT 1 FROM friction_outages o WHERE friction_signals.occurred_at IS NOT NULL AND friction_signals.occurred_at >= o.start_at AND friction_signals.occurred_at <= o.end_at)";
+
+/** Fix-check evidence (issue #1831 review): live signals UNION the aged-out carry tombstones, aliased as
+ *  `friction_signals` so {@link OUTSIDE_OUTAGE} applies. Expiry drops a signal from analysis, never from
+ *  the regression / unclassified-evidence checks; `expired = 1` marks a tombstone (never classified). */
+export const FIX_EVIDENCE =
+  "(SELECT fingerprint, run_key, run_url, occurred_at, sweep_key, 0 AS expired FROM friction_signals UNION ALL SELECT fingerprint, run_key, run_url, occurred_at, sweep_key, 1 AS expired FROM friction_expired_signals) AS friction_signals";
 
 export interface FrictionOutage {
   id: number;
@@ -2116,11 +2302,12 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     db.all<{ t: number | null }>("SELECT listing_truncated AS t FROM friction_sweeps WHERE status <> 'skipped' ORDER BY window_end DESC, created_at DESC LIMIT 1")[0]?.t === 1;
   // Any sweep whose signals were never classified into issue coverage: a failed filing that kept its
   // findings (awaiting replay), OR a sweep still `collected` because the analyst never answered (the
-  // agent-SLA timeout releases the lease with no findings recorded). Both leave post-deploy signals
+  // agent-SLA timeout releases the lease with no findings recorded), OR a carried signal that aged out
+  // before any analysis (its tombstone, #1831). All leave post-deploy signals
   // that may be a fix's regression under a new fingerprint, so either withholds verification.
   const unresolvedFailedFilingSince = (deployedAt: string): boolean =>
     db.all<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM friction_signals WHERE sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status IN ('collected', 'unanalysed')) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
+      `SELECT COUNT(*) AS n FROM ${FIX_EVIDENCE} WHERE (expired = 1 OR sweep_key IN (SELECT sweep_key FROM friction_sweeps WHERE (status = 'failed' AND findings IS NOT NULL AND findings <> '') OR status IN ('collected', 'unanalysed'))) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE}`,
       [deployedAt],
     )[0]?.n > 0;
   type Verdict = { kind: "pending" } | { kind: "regressed"; hits: { occurred_at: string; run_url: string | null; run_key: string }[] } | { kind: "verified"; swept: number };
@@ -2133,7 +2320,7 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     if (fps.length === 0) return { kind: "pending" };
     const marks = fps.map(() => "?").join(", ");
     const hits = db.all<{ occurred_at: string; run_url: string | null; run_key: string }>(
-      `SELECT occurred_at, run_url, run_key FROM friction_signals WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
+      `SELECT occurred_at, run_url, run_key FROM ${FIX_EVIDENCE} WHERE fingerprint IN (${marks}) AND occurred_at IS NOT NULL AND occurred_at > ? AND ${OUTSIDE_OUTAGE} ORDER BY occurred_at`,
       [...fps, fix.deployed_at],
     );
     if (hits.length > 0) return { kind: "regressed", hits };
@@ -2523,11 +2710,16 @@ export async function recordFiled(data: DataLayer, sweepKey: string, res: FileRe
 
 /** The operator summary (markdown) the `friction-summary` user task renders: the window, what was
  *  swept, and a clickable link to every issue opened or updated. */
-export function summaryMarkdown(sweep: Pick<FrictionSweepRow, "window_start" | "window_end" | "runs_swept" | "signal_count">, res: FileResult, baseUrl: string): string {
+export function summaryMarkdown(
+  sweep: Pick<FrictionSweepRow, "window_start" | "window_end" | "runs_swept" | "signal_count" | "fresh_window_start" | "carry_expired">,
+  res: FileResult,
+  baseUrl: string,
+): string {
   const lines = [
-    `**Friction sweep** ${sweep.window_start} → ${sweep.window_end}`,
+    `**Friction sweep** ${sweepWindowLabel({ start: sweep.window_start, end: sweep.window_end, fresh: sweep.fresh_window_start })}`,
     "",
     `Swept ${sweep.runs_swept} agent run(s); ${sweep.signal_count} friction signal(s).`,
+    ...(sweep.carry_expired ? [`Aged out ${sweep.carry_expired} carried signal(s) older than ${CARRY_MAX_AGE_MS / 3_600_000}h (not re-analysed).`] : []),
     "",
     `**Opened (${res.created.length})**`,
     ...(res.created.length > 0 ? res.created.map((u) => `- [${u}](${u})`) : ["- none"]),

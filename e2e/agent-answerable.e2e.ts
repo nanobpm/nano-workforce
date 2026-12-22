@@ -24,6 +24,7 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EngineJob } from "@nanobpm/urban/runtime";
 import { assertThatDb, assertThatInstance, assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { settleFully } from "./support/time.ts";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import {
@@ -99,7 +100,9 @@ describe("agent-answerable escalations (U6 — same form, agent completer, attri
       const started = await app.api?.call("startPlanFanout", { body: { issue: planKey, baseBranch: "epic/e2e" } });
       assert.ok(started, "the OpenAPI driver is available");
       assertThatResponse(started).hasStatus(202);
-      await app.settle();
+      // Drive to quiescence: the plan's issue-claim gate (issue #1668) waits in real time for the
+      // plan row to bind its process_key, so a single settle observes the plan one step early.
+      await settleFully(app);
       const plan = await app.db
         .table<{ plan_key: string; process_key: string | null }>("plans", "plan_key")
         .findOne({ plan_key: planKey });

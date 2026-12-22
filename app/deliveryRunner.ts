@@ -21,7 +21,8 @@ import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcr
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { deliveryNodeFacts, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
+import { analyzeExclusiveTopology, closingIssuesOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
 import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
@@ -137,10 +138,18 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; enrollment?: { target: string; dedupeKey: string } }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim?: AgentStepClaim; enrollment?: { target: string; dedupeKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
-  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
+  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[] };
+
+/** A hold-to-end agent step's repo lock a downstream converge connector releases once its PR enrollment
+ * is durable (issue #1372): the enrolled PR run is then the repo's in-flight holder (`implicitHolders`),
+ * so protection transfers to the tracked PR with no gap and the step's hold no longer outlives it. */
+export interface HandoffLock {
+  repo: string;
+  runKey: string;
+}
 
 /** The repo lock an `agent` step takes (issue #1348): the step's resolved repository (null for a
  * `repoless` run or an unresolvable cell — no lock) and its node-qualified lock run key. The compiled
@@ -150,9 +159,39 @@ export interface AgentStepLock {
   runKey: string;
   /** Keep the shared hold past the step's own completion (PR #1363 review): the step feeds a downstream
    * `connector[converge*]` that enrolls its PR, so releasing at the step's end would leave the repo with
-   * no holder until enrollment and let a queued exclusive run in. The graph's terminal reconciliation
-   * (`pollDeliveryGraphPhase`) or the cancel door releases it instead. */
+   * no holder until enrollment and let a queued exclusive run in. The connector releases it once the
+   * enrollment is durable (issue #1372 hand-off); the graph's terminal reconciliation
+   * (`pollDeliveryGraphPhase`) or the cancel door is the backstop. */
   holdToEnd: boolean;
+}
+
+/** One issue an `agent` step claims (issue #1668): the repository, the number, and `owner/repo#N`. */
+export interface AgentStepClaimTarget {
+  repo: string;
+  issueNumber: number;
+  issue: string;
+}
+
+/** The issue-assignment claims an `agent` step takes before its first job (issues #1668, #1795): EVERY
+ * distinct issue its instruction CLOSES (via the ONE closing grammar, {@link closingIssuesOf}) — absent
+ * when it closes none, so the compiled `<el>_claim` gate skips. The compiled scaffold runs one
+ * `issue-claim-gate` call per entry of `targets` (a multi-instance call activity), so each held target
+ * raises its own lock-warning escalation. `repo`/`issueNumber`/`issue` mirror the FIRST target.
+ * `runKey` is the claim ledger's run key, the step's node-qualified lock key, so the poller's run-ended
+ * release resolves every target through its graph run. The compiled claim scaffold reads it from
+ * `nodeInputs.<el>.claim`. */
+export interface AgentStepClaim extends AgentStepClaimTarget {
+  targets: AgentStepClaimTarget[];
+  runKey: string;
+}
+
+/** The claim seed for an agent step whose instruction is `prompt` (issues #1668, #1795). A bare `#N`
+ * resolves against the step's repository. */
+export function agentStepClaim(prompt: string, repo: string | null | undefined, runKey: string, element: string): { claim?: AgentStepClaim } {
+  const targets = closingIssuesOf(prompt, repo).map((t) => ({ repo: t.repo, issueNumber: t.number, issue: `${t.repo}#${t.number}` }));
+  const first = targets[0];
+  if (!first) return {};
+  return { claim: { ...first, targets, runKey: agentStepLockRunKey(runKey, element) } };
 }
 
 /** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
@@ -171,46 +210,152 @@ export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes
   return out;
 }
 
-/** Known deadlock guard (issue #1372, until the hold handoff ships): a hold-to-end agent step keeps
- * its shared repo lock until the graph ends, so ANY agent step downstream of it that locks the SAME repo
- * (e.g. `A → converge-merge → wait(merged) → B`) can never be granted once an exclusive request is
- * queued (writer priority) — and A's hold is only released when B finishes. Reject that shape at submit
- * with a clear validation error rather than ship a silent deadlock. */
+/** The hold-to-end agent locks each converge connector takes over (issue #1372), keyed by connector node
+ * id. A connector hands off ONLY the hold of the producer whose PR it actually enrolls — its effective
+ * binding under the ONE canonical {@link resolveConvergePr} rule (as `completionPolicyErrors` derives it),
+ * so a connector selecting another producer's PR never frees an unrelated step's hold (PR #1788 review).
+ * A literal or ambiguous binding hands off nothing: that step keeps its hold to the graph's end. */
+export function convergeHandoffLocks(
+  graph: Pick<DeliveryGraph, "nodes" | "edges">,
+  holdToEnd: ReadonlySet<string>,
+  lockRepoByNodeId: ReadonlyMap<string, string | null>,
+  lockRunKeyOf: (nodeId: string) => string,
+): Map<string, HandoffLock[]> {
+  const nodeFacts = deliveryNodeFacts(graph);
+  const converge = new Map<string, unknown>();
+  for (const n of graph.nodes) {
+    if (n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())) {
+      converge.set(n.id, n.connector?.payload?.pr);
+    }
+  }
+  const bound = new Map<string, BoundFact[]>();
+  for (const e of graph.edges ?? []) {
+    const to = String(e.to);
+    if (!converge.has(to)) continue;
+    const { nodeId, fact } = resolveDeliveryFrom(String(e.from), nodeFacts);
+    if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
+    const list = bound.get(to) ?? [];
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId } });
+    bound.set(to, list);
+  }
+  const out = new Map<string, HandoffLock[]>();
+  for (const [connectorId, payloadPr] of converge) {
+    const facts = bound.get(connectorId) ?? [];
+    const selected = resolveConvergePr(payloadPr, facts);
+    const hit = facts.find((b) => b.value === selected);
+    // Only the producer's CANONICAL `pr` fact is the PR it opened (as `completionPolicyErrors` requires);
+    // an alternate PR-valued fact (e.g. `a.otherPr`) enrolls some other PR, so it frees nobody's hold.
+    const producer = hit !== undefined && hit.name === "pr" ? hit.from : undefined;
+    if (producer === undefined || !holdToEnd.has(producer)) continue;
+    const repo = lockRepoByNodeId.get(producer) ?? null;
+    if (repo === null) continue;
+    out.set(connectorId, [{ repo, runKey: lockRunKeyOf(producer) }]);
+  }
+  return out;
+}
+
+/** Narrowed deadlock guard (issue #1372, PR #1788 review): with the connector hand-off a hold-to-end step
+ * A frees its lock when a connector enrolling A's PR runs — so the graph still deadlocks when another
+ * agent B locking the SAME repo must finish before EVERY such releaser (e.g. fan-in `A.pr → C`, `A → B`,
+ * `B → C`): a queued exclusive (writer priority) blocks B while A still holds. A step with no releaser
+ * (an un-bound feed) keeps its hold to the graph's end, so ANY same-repo agent downstream of it
+ * deadlocks the same way. Reject both shapes at submit. Repos compare on the lock store's canonical key. */
 export function holdToEndDeadlocks(
   graph: Pick<DeliveryGraph, "nodes" | "edges">,
   holdToEnd: ReadonlySet<string>,
   lockRepoByNodeId: ReadonlyMap<string, string | null>,
+  releasersOf: ReadonlyMap<string, readonly string[]>,
 ): { path: string; message: string }[] {
   const nodeFacts = deliveryNodeFacts(graph);
   const next = new Map<string, Set<string>>();
+  const prev = new Map<string, Set<string>>();
+  const resolved: { fromNode: string; to: string; when?: unknown; default?: unknown }[] = [];
   for (const e of graph.edges ?? []) {
     const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    const to = String(e.to);
+    resolved.push({ fromNode: from, to, when: e.when, default: e.default });
     const set = next.get(from) ?? new Set<string>();
-    set.add(String(e.to));
+    set.add(to);
     next.set(from, set);
+    const ps = prev.get(to) ?? new Set<string>();
+    ps.add(from);
+    prev.set(to, ps);
   }
-  const errors: { path: string; message: string }[] = [];
-  for (const a of holdToEnd) {
-    const repo = lockRepoByNodeId.get(a) ?? null;
-    if (repo === null) continue;
-    // Compare on the SAME canonical key `acquireRepoLock` uses, so `o/r` and `O/R` count as one lock.
-    const lockKey = normaliseRepo(repo);
+  // The compiler's join semantics (PR #1788 review): a fan-in compiles to a PARALLEL AND-join — it runs
+  // only after EVERY producer completes — unless the shared topology marks it an exclusive (first-token)
+  // merge. Derived from the ONE `analyzeExclusiveTopology` the compiler uses, so the two never drift.
+  const nodeIds = (graph.nodes ?? []).map((n) => String(n.id));
+  const forwardAdj = new Map<string, string[]>(nodeIds.map((id) => [id, [...(next.get(id) ?? [])]]));
+  const { mergeNodes } = analyzeExclusiveTopology(nodeIds, forwardAdj, exclusiveSplitNodes(resolved));
+  /** Nodes that can only start after some node of `stop` has completed: `stop` itself, an AND-join with
+   *  ANY such producer, or any other node all of whose producers are such nodes. */
+  const after = (stop: ReadonlySet<string>): Set<string> => {
+    const out = new Set<string>(stop);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const id of nodeIds) {
+        if (out.has(id)) continue;
+        const ps = [...(prev.get(id) ?? [])];
+        if (ps.length === 0) continue;
+        const andJoin = ps.length > 1 && !mergeNodes.has(id);
+        if (andJoin ? ps.some((p) => out.has(p)) : ps.every((p) => out.has(p))) {
+          out.add(id);
+          changed = true;
+        }
+      }
+    }
+    return out;
+  };
+  const reach = (start: string): Set<string> => {
     const seen = new Set<string>();
-    const stack = [...(next.get(a) ?? [])];
+    const stack = [...(next.get(start) ?? [])];
     while (stack.length > 0) {
       const id = stack.pop();
       if (id === undefined || seen.has(id)) continue;
       seen.add(id);
-      const other = lockRepoByNodeId.get(id) ?? null;
-      if (id !== a && other !== null && normaliseRepo(other) === lockKey) {
-        errors.push({
-          path: `nodes.${id}`,
-          message:
-            `repo-lock deadlock: agent step "${id}" locks ${repo} downstream of "${a}", which feeds a converge connector and holds its ${repo} lock until the graph ends; ` +
-            `a queued exclusive run would block "${id}" forever (issue #1372). Split the graph or target a different repository.`,
-        });
-      }
       for (const n of next.get(id) ?? []) stack.push(n);
+    }
+    return seen;
+  };
+  // Every node reachable from `start` along a path that does NOT pass through a node of `stop`: a
+  // same-repo step reachable this way can run while A still holds (a default/parallel branch that
+  // bypasses every releaser), so it can be blocked by a queued exclusive.
+  const reachAvoiding = (start: string, stop: ReadonlySet<string>): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...(next.get(start) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id) || stop.has(id)) continue;
+      seen.add(id);
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+    return seen;
+  };
+  const errors: { path: string; message: string }[] = [];
+  for (const a of holdToEnd) {
+    const repo = lockRepoByNodeId.get(a) ?? null;
+    if (repo === null) continue;
+    const lockKey = normaliseRepo(repo);
+    const releasers = releasersOf.get(a) ?? [];
+    // Gated behind a releaser: a node that cannot start until some releaser of A completed (incl. via a
+    // mandatory AND-join) cannot run while A still holds, nor gate that releaser.
+    const gated = after(new Set(releasers));
+    const beforeRelease = reachAvoiding(a, gated);
+    for (const [b, other] of lockRepoByNodeId) {
+      if (b === a || other === null || normaliseRepo(other) !== lockKey) continue;
+      const fromB = reach(b);
+      // Fail closed (PR #1788 review): B (not upstream of A) deadlocks if it can run while A still holds —
+      // reachable from A on a path bypassing every releaser (a default/parallel branch) — or if it can gate
+      // ANY releaser (fan-in, or one of several parallel release paths).
+      const blocking = !fromB.has(a) && !gated.has(b) && (beforeRelease.has(b) || releasers.some((c) => fromB.has(c)));
+      if (!blocking) continue;
+      errors.push({
+        path: `nodes.${b}`,
+        message:
+          releasers.length === 0
+            ? `repo-lock deadlock: agent step "${b}" locks ${repo} downstream of "${a}", which feeds a converge connector that does not enroll its PR, so "${a}" holds its ${repo} lock until the graph ends; a queued exclusive run would block "${b}" forever (issue #1372). Bind the connector to "${a}.pr", split the graph or target a different repository.`
+            : `repo-lock deadlock: agent step "${b}" locks ${repo} and must finish before the converge connector that releases "${a}"'s ${repo} hold; a queued exclusive run would block "${b}" forever (issue #1372). Split the graph or target a different repository.`,
+      });
     }
   }
   return errors;
@@ -315,8 +460,19 @@ export async function prepareDeliveryGraph(
   const lockRepoByNodeId = new Map<string, string | null>(
     resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
   );
+  // Issue #1668: the repository a bare `#N` close resolves against — the step's EFFECTIVE repository
+  // even on a `repoless` run (which takes no lock, but still claims the issue it closes).
+  const claimRepoByNodeId = new Map<string, string | null>(resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, isResolvableRepo(r.repository) ? r.repository : null]));
   const holdToEnd = agentsFeedingConvergeConnector(graph);
-  const holdDeadlocks = holdToEndDeadlocks(graph, holdToEnd, lockRepoByNodeId);
+  // Issue #1372: a converge connector releases its feeding steps' holds once its enrollment is durable.
+  const lockRunKeyOfNode = (id: string) => agentStepLockRunKey(runKey, elementByNodeId.get(id) ?? id);
+  const handoffLocks = convergeHandoffLocks(graph, holdToEnd, lockRepoByNodeId, lockRunKeyOfNode);
+  const releasersOf = new Map<string, string[]>();
+  for (const id of holdToEnd) {
+    const key = lockRunKeyOfNode(id);
+    releasersOf.set(id, [...handoffLocks].filter(([, ls]) => ls.some((l) => l.runKey === key)).map(([c]) => c));
+  }
+  const holdDeadlocks = holdToEndDeadlocks(graph, holdToEnd, lockRepoByNodeId, releasersOf);
   if (holdDeadlocks.length > 0) return { ok: false, errors: holdDeadlocks };
   const nodeFacts = deliveryNodeFacts(graph);
   const nodeInputs: Record<string, NodeInput> = {};
@@ -333,6 +489,8 @@ export async function prepareDeliveryGraph(
       skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts),
       lockRepo: lockRepoByNodeId.get(node.id) ?? null,
       lockHoldToEnd: holdToEnd.has(node.id),
+      claimRepo: claimRepoByNodeId.get(node.id) ?? null,
+      handoffLocks: handoffLocks.get(node.id),
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
     const seededInput = nodeInputs[element];
@@ -845,7 +1003,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; guardFacts?: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -879,7 +1037,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...agentStepClaim(basePrompt, ctx.claimRepo ?? ctx.lockRepo, ctx.runKey, ctx.element), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
@@ -930,6 +1088,7 @@ function buildNodeInput(
         dedupeKey: node.connector.dedupeKey ?? null,
         payload: node.connector.payload ?? null,
         timeout: isoDuration(node.connector.timeout, ctx.nodeTimeout),
+        ...(ctx.handoffLocks && ctx.handoffLocks.length > 0 ? { handoffLocks: ctx.handoffLocks } : {}),
       };
     default:
       return assertNever(node, "buildNodeInput");

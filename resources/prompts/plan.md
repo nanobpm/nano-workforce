@@ -90,7 +90,10 @@ For every distinct child issue number `N` you find:
     must not silently cover only part of it), and end the prompt with an explicit
     instruction to the implementing agent to open its PR against this specific
     sub-issue and include `Closes #N` in the PR body so the sub-issue is linked and
-    auto-closed on merge. A closing keyword is only correct because the task
+    auto-closed on merge. (That `Closes #N` is also what makes the app claim #N
+    — assign it — before the slice's agent runs; the claim is released when the
+    plan run ends; a sub-issue someone else holds raises a lock warning.)
+    A closing keyword is only correct because the task
     delivers #N in full; **never pair `Closes #N` with a brief scoped to a subset
     of #N** (see "Closing keywords" below).
   - `dependsOn` = **honour any inter-sub-issue ordering the human declared.** Scan

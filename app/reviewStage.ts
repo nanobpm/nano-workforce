@@ -5,18 +5,21 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { postAssessmentCarriedStrict } from "./assessmentCarry.ts";
+import { classifyClosedObservation, closedPrIsGone, type EvidenceReopen, LIVE_OWNER, observeOpen, readCloseIntent, reopenNwfClosed } from "./closeIntent.ts";
 import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, isSameAssessmentWait, NEW_HEAD_TRIGGER, ownedAssessmentWait, readCloserLook, retireAssessmentWait, sameHead } from "./closerLook.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
-import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, requestCopilotReview } from "./github.ts";
+import { TERMINAL_STATUSES } from "./delivery.ts";
+import { classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
 import { parsePr } from "./prParse.ts";
-import { type PullRequest, prs } from "./prSubmit.ts";
+import { type PullRequest, prs, prsTracking } from "./prSubmit.ts";
 import { abandonClosedPr, headReviewState, recordTerminationProvenance, releasePrRunLockBestEffort, terminatePrLoop } from "./prTermination.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { wakeOnMerge } from "./readinessWake.ts";
 import { recordRebaseDecision } from "./rebaseReviewCarry.ts";
 import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
 import { maybeStartRetro } from "./retro.ts";
@@ -587,10 +590,47 @@ export async function retireTerminalReviewWait(
   token: string,
   /** Which parked state is being retired — the review wait (#927) or an incident (#1023). */
   parkedOn: "review-wait" | "incident" = "review-wait",
+  reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) =>
+    reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
 ): Promise<boolean | null> {
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
+  // Issue #1782: a run parked in review or on an incident is outside the merge-wait scans, so its PR's
+  // close+reopen intent is reconciled here too. An OPEN read settles a confirmed close (the nudge ran)
+  // or a stale request; a CLOSED read of a PR nwf closed reopens it instead of retiring the run.
+  if (liveness === "open") {
+    // An unsettled observation (`in-flight`, incl. a recheck that no longer reads OPEN) is not a
+    // confirmed OPEN (PR #1791 review): wait for reconciliation instead of processing reviews.
+    const obs = await observeOpen(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "open");
+    return obs.kind === "in-flight" ? null : false;
+  }
   if (liveness !== "merged" && liveness !== "closed") return false;
+  if (liveness === "closed") {
+    const intent = await readCloseIntent(data, pr.pr_key);
+    const kind = classifyClosedObservation(intent);
+    // Only a LIVE owner gets its PR reopened (PR #1791 review), exactly as `advanceIfTerminalOutOfBand`
+    // checks: a cancelled run can leave the base row at `waiting_review` while the tracking view already
+    // reads it terminal, and reopening its PR would resurrect a PR nobody is driving. Read fresh.
+    const owner = intent !== null && kind === "reopen" ? await prsTracking(data).get(pr.pr_key) : null;
+    const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
+    if (intent !== null && kind === "reopen" && ownerLive && (await reopenNwfClosed(data, intent, reopen, pr.repo, Number(pr.number), LIVE_OWNER))) {
+      console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
+      // Handled but unfinished (PR #1791 review): this pass read the PR CLOSED, so no review is consumed
+      // or requested on it; the next pass sees it open.
+      return null;
+    }
+    if (kind !== "none") {
+      // nwf closed (or may have closed) this PR: never retire the run as a human close, and never process
+      // reviews (`null` stops the review wait) while it is still CLOSED. Retry next pass.
+      console.warn(`[poller] closed PR has a pending nwf close intent (${intent?.state}); not retiring -> ${pr.pr_key}`);
+      return null;
+    }
+    // No intent: re-confirm CLOSED with a fresh read (PR #1791 review) — recovery may have reopened the PR
+    // and settled its intent since the read above. Open/unreadable never authorises retirement.
+    const gone = await closedPrIsGone(data, pr.pr_key, async () => classifyPrLiveness(await fetchPrState(pr.repo, pr.number, token, { fresh: true })) === "closed", pr.process_key == null ? null : String(pr.process_key)).catch(() => false);
+    // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
+    if (!gone) return null;
+  }
   if (pr.process_key != null) {
     const key = String(pr.process_key);
     const reason = `${parkedOn === "incident" ? "incident" : "review wait"}${RETIRE_REASON_MARK}${liveness} out-of-band`;
@@ -626,18 +666,30 @@ export async function retireTerminalReviewWait(
     // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
     // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
     await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
+    // Issue #1808: an out-of-band merge never reaches `pr.mark-merged`, so wake the runs blocked on
+    // this PR (or the issues it closes) here too — the same canonical helper. Best-effort.
+    await wakeOnMerge(data, engine, pr.pr_key);
     // Reuse the merged-completion side effect `pr.mark-merged`/`pr.finalize` run: an externally
     // merged PR may be its plan's last to settle, so its automatic retrospective must still start.
     // `maybeStartRetro` is best-effort and never throws.
     await maybeStartRetro(data, engine, pr.pr_key);
   } else {
-    await abandonClosedPr(
+    // OWNER-bound (PR #1791 review): the instance cancelled above is the sampled owner; a resubmission
+    // that replaced it while the cancel was awaited is a live run whose row and tasks must stay untouched.
+    const abandoned = await abandonClosedPr(
       data,
       pr.pr_key,
       parkedOn === "incident"
         ? "PR was closed on GitHub while its loop was parked on an incident — retiring the convergence loop"
         : "PR was closed on GitHub while awaiting review — retiring the convergence loop",
+      // An explicit `null` expectation for an ownerless sample (PR #1791 review): an owner enrolled since
+      // the sample invalidates this stale retirement instead of being abandoned by it.
+      { expectedOwner: pr.process_key == null ? null : String(pr.process_key) },
     );
+    if (!abandoned) {
+      console.log(`[poller] ${pr.pr_key}: superseded while retiring its closed loop — the replacement run is left live`);
+      return true;
+    }
   }
   console.log(`[poller] ${liveness} while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> retired loop ${pr.pr_key}`);
   return true;

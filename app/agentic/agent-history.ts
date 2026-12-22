@@ -41,6 +41,7 @@ import type {
   AgentInstance as WireAgentInstance,
   AgentInstanceList as WireAgentInstanceList,
 } from "../../nano-generated/api-io.d.ts";
+import { AGENT_HISTORY_COMMIT_STATUSES, AGENT_HISTORY_PAGE_SIZE, readBudget, readPaged } from "../agentHistoryRead.ts";
 import { listEnvelope } from "../apiShape.ts";
 
 /**
@@ -295,6 +296,11 @@ export function engineHistoryTotal(page: SearchPageInfo | undefined, returned: n
   return n;
 }
 
+/** Bounds on one Cockpit history read (#1560 review): pages followed and response bytes charged. A
+ *  read that hits either stays visibly partial (`page.totalItems > items.length`). */
+export const AGENT_HISTORY_VIEW_MAX_PAGES = 20;
+export const AGENT_HISTORY_VIEW_MAX_BYTES = 32 * 1024 * 1024;
+
 export async function readAgentHistory(
   reader: AgentHistoryReader,
   agentInstanceKey: string,
@@ -307,17 +313,33 @@ export async function readAgentHistory(
     ...(query.role !== undefined ? { role: query.role } : {}),
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
+    // The engine defaults to COMMITTED-only history; a retained PENDING/DISCARDED run must stay traceable.
+    commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] },
   };
 
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
   // sibling engine request is still outstanding (#1499 review).
-  const [recordsResult, summaryResult] = await Promise.allSettled([
-    reader.searchAgentInstanceHistoryPage(agentInstanceKey, { filter }),
-    reader.getAgentInstance(agentInstanceKey),
-  ]);
+  // Follow the history cursor (bounded) through the ONE canonical paged reader, so a drilled command
+  // beyond the engine's first page stays reachable from its Cockpit link (#1560 review).
+  let lastPage: SearchPageInfo | undefined;
+  const paged = readPaged<AgentHistoryRecord>({
+    fetchPage: async (after) => {
+      const res = await reader.searchAgentInstanceHistoryPage(agentInstanceKey, {
+        filter,
+        page: after === undefined ? { limit: AGENT_HISTORY_PAGE_SIZE } : { limit: AGENT_HISTORY_PAGE_SIZE, after },
+      });
+      lastPage = res.page;
+      return res;
+    },
+    key: (r) => r.historyItemKey,
+    budget: readBudget({ bytes: AGENT_HISTORY_VIEW_MAX_BYTES, pages: AGENT_HISTORY_VIEW_MAX_PAGES }),
+    charge: "page",
+  });
+  const [recordsResult, summaryResult] = await Promise.allSettled([paged, reader.getAgentInstance(agentInstanceKey)]);
   if (recordsResult.status === "rejected") throw recordsResult.reason;
   if (summaryResult.status === "rejected") throw summaryResult.reason;
-  const { items: rawRecords, page } = recordsResult.value;
+  const rawRecords = recordsResult.value.items;
+  const partial = recordsResult.value.stop !== "complete";
   const summary = summaryResult.value;
   const records = rawRecords.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
@@ -331,7 +353,9 @@ export async function readAgentHistory(
   // The engine pages history; a truncated page must stay visible downstream (the cockpit's
   // "partial history" warning reads `page.totalItems > items.length`), so carry the engine's
   // total instead of the returned-item count (#1590 review).
-  out.page = { totalItems: engineHistoryTotal(page, records.length) };
+  // The newest page's engine total (or its "more" flag) — a bounded stop stays visibly partial.
+  const total = engineHistoryTotal(lastPage, records.length);
+  out.page = { totalItems: partial && total <= records.length ? records.length + 1 : total };
   if (summary !== null) out.instance = toWireInstance(summary);
   return out;
 }

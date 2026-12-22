@@ -22,12 +22,14 @@ import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defau
 import { startFeature } from "./feature.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
-import { clearFollowUpPolicy } from "./followUps.ts";
+import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
+import { inboundPlanDeps } from "./plan.ts";
+import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
 import { serialSync } from "./serialTx.ts";
@@ -235,6 +237,12 @@ export function autoAcceptComment(args: { prKey: string; head: string; followUpU
 // ── Per-key serialization ───────────────────────────────────────────────────────────────────────
 
 const keyLocks = new Map<string, Promise<unknown>>();
+
+/** Test seam: drop every held per-key lock, as a host restart does (the map is process memory).
+ *  Crash/restart tests that abandon a pass mid-lock in the same Node process call this on "reboot". */
+export function resetKeyLocksForRestart(): void {
+  keyLocks.clear();
+}
 
 /** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
 export function autoAcceptLockKey(prKey: string, head: string): string {
@@ -749,6 +757,8 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       baseBranch: r.base_branch ?? "main",
       autoMerge: Number(r.merge_requested ?? 0) === 1,
       converge: true,
+      // Issue #1409: the follow-up joins the epic its parent PR's run belongs to (if any).
+      epicKey: followUpParent(data, r.pr_key, null, r.base_branch ?? null).epicKey,
       attempts: Number(r.dispatch_attempts ?? 0),
       lastAttemptAt: r.dispatch_last_attempt_at,
       claimedAt: r.dispatch_claimed_at,
@@ -838,10 +848,12 @@ export function defaultFollowUpStarter(
     issueDependencyReadiness(issue, process.env.GITHUB_TOKEN ?? ""),
 ): FollowUpDispatchDeps {
   return {
-    async start(issueRef, baseBranch, autoMerge, converge = true) {
+    async start(issueRef, baseBranch, autoMerge, converge = true, epicKey = null) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
-      const readiness = await readinessFor(parsed);
+      const own = await readinessFor(parsed);
+      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
+      const readiness = epicKey ? withEpicGate(own, epicKey, await inboundPlanDeps(data, epicKey)) : own;
       const base = await admit(parsed.repo, baseBranch);
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
       // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
@@ -856,7 +868,7 @@ export function defaultFollowUpStarter(
             probes: readiness.probes,
             probeTimeout: readiness.probeTimeout,
             probePollEvery: readiness.probePollEvery,
-          }),
+          }, false, undefined, null, false, { epicKey }),
         (r) => r.outcome === "started",
       );
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);

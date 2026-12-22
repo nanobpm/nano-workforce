@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { mock, test } from "node:test";
 import { parseHTML } from "linkedom";
 import { assert, assertEquals } from "#test-assert";
-import { computeUrls, freshness, mountComputeUsage, renderComputeUsage, renderTestEconomics, sortGroups } from "../pages/velocity/compute-usage.js";
+import { appRootOf, computeUrls, executionsUrl, focusSelectorFor, freshness, mountComputeUsage, renderComputeUsage, renderExecutions, renderTestEconomics, sortGroups } from "../pages/velocity/compute-usage.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -70,7 +70,8 @@ test("the Velocity tab adds the Compute Usage App View after GitHub quota", () =
 test("the section reuses chart.js, reads the module-anchored canonical door, and never touches transcripts", () => {
   assert(JS.includes('from "./chart.js"'));
   assert(!/<polyline/.test(JS));
-  assert(!/transcript/i.test(JS.replace(/^\/\/.*$/gm, "")), "no transcript reads");
+  // Transcripts are LINKED (an API-supplied Cockpit route, issue #1560), never read or copied here.
+  assert(!/transcripts|agent-instances|\/history/i.test(JS.replace(/^\/\/.*$/gm, "")), "no transcript reads");
   assert(!/\.reduce\(/.test(JS), "no browser-side totals");
   const m = JS.match(/new URL\(\s*"([^"]*)"\s*,\s*import\.meta\.url\s*\)/);
   assert(m);
@@ -95,7 +96,7 @@ test("representative: tiles, coverage, freshness, hourly chart and breakdown ren
   assert(html.includes("<caption>Compute by command</caption>"));
   assert(!html.includes("CPU s / delivery"), "no delivery denominator → no CPU per delivery");
   // Default sort: CPU desc, null last.
-  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  const order = [...html.matchAll(/<th scope="row"><button type="button" data-drill="([^"]+)"/g)].map((x) => x[1]);
   assertEquals(order, ["npm", "git", "unknown"]);
 });
 
@@ -162,7 +163,7 @@ test("stale / partial / error / never-run collection health is explicit and dist
 test("breakdown is sortable with aria-sort, keeps unknown rows, and only reorders API rows", () => {
   const html = renderComputeUsage(summary(), breakdown(), { sort: { key: "key", dir: "asc" } });
   assert(html.includes('aria-sort="ascending"') && html.includes('data-sort="cpuSeconds"'));
-  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  const order = [...html.matchAll(/<th scope="row"><button type="button" data-drill="([^"]+)"/g)].map((x) => x[1]);
   assertEquals(order, ["git", "npm", "unknown"]);
   const g = breakdown().groups;
   assertEquals(sortGroups(g, "cpuSeconds", "asc").map((x: { key: string }) => x.key), ["git", "npm", "unknown"]);
@@ -512,4 +513,151 @@ test("a pending economics read stays abortable after usage lands (dispose aborts
   assert(testsSignal && !testsSignal.aborted, "economics read pending");
   stop();
   assert(testsSignal?.aborted, "dispose aborts the still-pending economics read");
+});
+
+const execution = (over: Record<string, unknown> = {}) => ({
+  producedAt: "2026-12-15T11:00:00.000Z",
+  command: "npm",
+  kind: "test",
+  scope: "workspace",
+  repo: "o/r",
+  repoSource: "process",
+  model: "unknown",
+  agent: "senior:feature",
+  worker: "w1",
+  stage: "implement",
+  status: "COMMITTED",
+  measurementState: "measured",
+  cpuSeconds: 120,
+  wallSeconds: 300,
+  maxRssBytes: 1024 ** 3,
+  agentInstanceKey: "A1",
+  historyItemKey: "H9",
+  processInstanceKey: "P2",
+  rootProcessInstanceKey: "P1",
+  processDefinitionId: "feature",
+  jobKey: "J1",
+  elementInstanceKey: "E1",
+  history: "available",
+  transcriptPath: "/#/cockpit/P1/agent/A",
+  ...over,
+});
+const execPage = (items: unknown[], over: Record<string, unknown> = {}) => ({ since: "24h", from: "", to: "", filters: { command: "npm" }, sort: "cpu", items, page: { totalItems: items.length, limit: 50, nextCursor: null }, collection: health(), ...over });
+
+test("issue #1560: executions URL and app-root link resolution survive a gateway prefix", () => {
+  assertEquals(executionsUrl("http://x/p/app/api/compute", { since: "7d" }, { by: "repo", key: "o/r", sort: "rss" }, "c1"), "http://x/p/app/api/compute/executions?since=7d&repo=o%2Fr&sort=rss&cursor=c1");
+  assertEquals(appRootOf("http://x/console/app-view/W/app/api/compute"), "http://x/console/app-view/W");
+});
+
+test("issue #1560: drilled executions render identifiers, counters and a transcript link — expired/unknown stay explicit", () => {
+  const drill = { by: "command", key: "npm", sort: "cpu" };
+  const html = renderExecutions(execPage([execution(), execution({ historyItemKey: "H1", history: "expired", transcriptPath: null, cpuSeconds: null, measurementState: "absent" })], { page: { totalItems: 2, limit: 50, nextCursor: "c2" } }), drill, { since: "24h", appRoot: "http://x/root" });
+  assert(html.includes('href="http://x/root/#/cockpit/P1/agent/A"'), "transcript link");
+  assert(html.includes("A1/H9"), "history item identity");
+  assert(html.includes("history expired"), "expired history has no link");
+  assert(html.includes("—"), "unmeasured is unknown, not zero");
+  assert(html.includes('data-exec-next="c2"'), "next page");
+  assert(renderExecutions(undefined, drill, { since: "24h" }).includes("Loading executions"));
+  assert(renderExecutions(execPage([], { since: "7d" }), drill, { since: "24h" }).includes("Loading executions"), "stale range is never shown as current");
+  assert(renderExecutions({ error: "HTTP 401" }, drill, { since: "24h" }).includes("Could not load executions: HTTP 401"));
+});
+
+test("issue #1560: clicking a breakdown row loads its filtered executions", async () => {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const urls: string[] = [];
+  const fetchFn = async (url: string) => {
+    urls.push(url);
+    return { ok: true, status: 200, json: async () => (url.includes("/executions") ? execPage([execution()]) : url.includes("breakdown") ? breakdown() : url.includes("/tests") ? { error: "n/a" } : summary()) };
+  };
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    const btn = host.querySelector('[data-drill="npm"]');
+    assert(btn, "breakdown row is drillable");
+    btn?.dispatchEvent(new document.defaultView.Event("click", { bubbles: true }));
+    await settle();
+    await settle();
+    assert(urls.includes("http://x/app/api/compute/executions?since=24h&command=npm&sort=cpu"), urls.join(" "));
+    assert(host.querySelector('a[href="http://x/#/cockpit/P1/agent/A"]'), "transcript link rendered");
+  } finally {
+    stop();
+  }
+});
+
+test("focus survives a redraw that replaces an executions control (#1560)", () => {
+  const el = (dataset: Record<string, string>, tagName = "BUTTON") => ({ dataset, tagName });
+  assertEquals(focusSelectorFor(el({ drill: 'a"b' })), ['[data-drill="a\\"b"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ execSort: "wall" })), ['[data-exec-sort="wall"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ execNext: "c2" })), ["[data-exec-next]", '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ drillClose: "1" })), ["[data-drill-close]", "[data-drill]"]);
+  // A transcript link keeps focus across a redraw by its stable execution identity, else the region.
+  assertEquals(focusSelectorFor(el({ execTranscript: "ai-1/h-9" })), ['[data-exec-transcript="ai-1/h-9"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ part: "executions" }, "SECTION")), ['[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({})), undefined);
+  // The fallback target is focusable.
+  assert(renderExecutions(undefined, { by: "agent", key: "x" }, { since: "24h" }).includes('data-part="executions" tabindex="-1"'));
+});
+
+async function mountPendingExecutions() {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const execSignals: (AbortSignal | undefined)[] = [];
+  const fetchFn = (url: string, init: { signal?: AbortSignal }) => {
+    if (url.includes("/executions")) {
+      execSignals.push(init?.signal);
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : url.includes("/tests") ? { error: "n/a" } : summary()) });
+  };
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  await settle();
+  const click = (attrs: string) => {
+    const b = document.createElement("button");
+    b.setAttribute(attrs.split("=")[0], attrs.split("=")[1] ?? "");
+    host.appendChild(b);
+    b.dispatchEvent(new document.defaultView.Event("click", { bubbles: true }));
+  };
+  click("data-drill=npm");
+  await settle();
+  return { execSignals, click, settle, stop };
+}
+
+for (const second of ["data-drill=npm", "data-exec-sort=rss", "data-exec-next=c2", "data-drill-close="]) {
+  test(`issue #1560: ${second.split("=")[0]} aborts the pending executions read`, async () => {
+    const { execSignals, click, settle, stop } = await mountPendingExecutions();
+    try {
+      assert(execSignals[0] && !execSignals[0].aborted, "executions read pending with a signal");
+      click(second);
+      await settle();
+      assert(execSignals[0]?.aborted, "superseded executions read is aborted");
+    } finally {
+      stop();
+    }
+  });
+}
+
+test("issue #1560: dispose aborts a still-pending executions read", async () => {
+  const { execSignals, stop } = await mountPendingExecutions();
+  assert(execSignals[0] && !execSignals[0].aborted, "executions read pending");
+  stop();
+  assert(execSignals[0]?.aborted, "dispose aborts the still-pending executions read");
+});
+
+test("issue #1560: clicking a transcript link does not throw and keeps the drill open", async () => {
+  const { execSignals, click, settle, stop } = await mountPendingExecutions();
+  try {
+    click("data-exec-transcript=ai-1/h-9");
+    await settle();
+    assertEquals(execSignals.length, 1);
+    assert(execSignals[0] && !execSignals[0].aborted, "a transcript click leaves the executions read alone");
+  } finally {
+    stop();
+  }
 });

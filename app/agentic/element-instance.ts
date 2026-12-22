@@ -22,6 +22,7 @@
 // deliberately expressed against a narrow reader shape (not the whole EngineClient) so the callers
 // that drive it stay structurally decoupled from the engine.
 import type { ElementInstanceWaitState, ElementInstanceWaitStateFilter, ProcessInstanceSnapshot } from "@nanobpm/urban";
+import { type EngineRest, engineHeaderSource, resolveEngineHeaders } from "../engineAuth.ts";
 
 /**
  * The narrow slice of the engine read model this resolver needs: the element-instance wait-state
@@ -219,5 +220,57 @@ export function makeElementInstanceResolver(
       ...(scope.elementId ? { elementId: scope.elementId } : {}),
       rootCache,
     });
+  };
+}
+
+/**
+ * Compose the ONE {@link ResolverOptions.processInstanceOf} seam from ordered sources (issue #1874): the
+ * first non-blank answer wins, so a cheap source (the durable attempt ledger) is tried before a costlier
+ * one (the keyed engine job lookup). A rejecting source propagates — the relay treats that as "unknown,
+ * keep the stream", never a false release.
+ */
+export function firstProcessInstanceOf(
+  ...sources: ReadonlyArray<(jobKey: string) => Promise<string | null | undefined>>
+): (jobKey: string) => Promise<string | undefined> {
+  return async (jobKey) => {
+    for (const source of sources) {
+      const key = (await source(jobKey))?.trim() ?? "";
+      if (key !== "") return key;
+    }
+    return undefined;
+  };
+}
+
+/**
+ * The owning process instance of `jobKey` from the engine's job read model (issue #1874): a KEYED
+ * `/v2/jobs/search` filtered by `jobKey` — one row, any state (a completed job still resolves, which is
+ * what lets the safety-net reconcile release a short job that finished before the activation poll ever
+ * ledgered it). This is a key lookup, NOT the unscoped wait-state scan #1509 forbids. A non-2xx response
+ * throws (unknown); no matching row resolves `undefined`.
+ */
+export function jobProcessInstanceFromEngine(
+  engineRest: EngineRest,
+  fetchImpl: typeof fetch = fetch,
+): (jobKey: string) => Promise<string | undefined> {
+  const base = engineRest.restAddress.replace(/\/+$/, "");
+  const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
+  return async (jobKey) => {
+    if (jobKey.trim() === "") return undefined;
+    const res = await fetchImpl(`${base}/jobs/search`, {
+      method: "POST",
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { jobKey }, page: { limit: 1 } }),
+    });
+    if (!res.ok) throw new Error(`job ${jobKey}: engine job lookup failed (HTTP ${res.status})`);
+    const body: unknown = await res.json();
+    const items = body !== null && typeof body === "object" ? Reflect.get(body, "items") : undefined;
+    if (!Array.isArray(items)) return undefined;
+    for (const item of items) {
+      if (item === null || typeof item !== "object") continue;
+      if (String(Reflect.get(item, "jobKey") ?? "") !== jobKey) continue;
+      const pik = Reflect.get(item, "processInstanceKey");
+      if ((typeof pik === "string" || typeof pik === "number") && String(pik).trim() !== "") return String(pik).trim();
+    }
+    return undefined;
   };
 }

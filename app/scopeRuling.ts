@@ -81,6 +81,12 @@ const DEFERRAL = new Set(["deferred", "defer", "defers", "deferring", "postponed
 const DEFERRAL_ADVERB = new Set(["still", "currently", "now", "yet", "also"]);
 /** Words that are deferral phrasing only at the END of a clause ("left for later", "until a follow-up"). */
 const DEFERRAL_TAIL = new Set([...DEFERRAL, ...DEFERRAL_ADVERB, "left", "for", "until", "to", "later", "follow-up", "followup", "undelivered", "outstanding", "remaining", "pending", "missing"]);
+/** Tokens that make a trailing run deferral PHRASING. Without one, a trailing `pending` / `missing` /
+ *  `for` / `to` is a material modifier ("export pending" ≠ "export", "migrate to" ≠ "migrate"), so it is
+ *  kept (issue #1786: stripping it unconditionally collided distinct deliverables). */
+const DEFERRAL_ANCHOR = new Set([...DEFERRAL, "later", "follow-up", "followup", "undelivered"]);
+/** Trailing-run words that are pure connectors ("left for", "until"), never material modifiers. */
+const DEFERRAL_CONNECTOR = new Set([...DEFERRAL_ADVERB, "left", "for", "until", "to"]);
 const NEGATION = new Set(["not", "no", "never", "isnt", "arent", "wasnt", "werent", "wont", "isn't", "aren't", "wasn't", "weren't", "won't", "n't"]);
 /** Prefix marking a token that came from a backtick-quoted literal (never filler). */
 const LITERAL = "\u2063";
@@ -91,7 +97,7 @@ function normText(s: string): string {
   // mark them so the filler/deferral rules never drop a quoted identifier.
   return s
     .normalize("NFKC")
-    .replace(/\u2063/gu, "")
+    .replace(/[\u2063\u2064]/gu, "")
     .toLowerCase()
     .replace(/\*\*(?=\S)([^*]*?\S)\*\*/gu, "$1")
     .replace(/(^|[\s(])\*(?=[^\s*])([^*]*?[^\s*])\*(?=$|[\s).,;:!?])/gu, "$1$2")
@@ -107,34 +113,62 @@ function clauseKey(clause: string): string {
   // Comparison operators and `%` are MATERIAL (`latency < 100 ms` vs `> 100 ms`): canonicalise them to
   // spaced standalone tokens so spacing is wording-only but a changed operator changes the key.
   const spaced = clause
+    // Symbol spacing splits a token; a backtick-quoted literal must stay literal in EVERY piece
+    // (`$a` → `$` `a`, never a bare filler `a`), so the literal marker is re-applied per piece.
+    .split(/(\s+)/u)
+    // The marker may follow punctuation within the word (`(\`$a\`)`), so literal provenance starts AT the
+    // marker, not only at a word start.
+    .map((w) => {
+      const at = w.indexOf(LITERAL);
+      if (at < 0) return w;
+      return w.slice(0, at) + w.slice(at).replace(/(<=|>=|!=|==|<>|=>|&&|\|\||<|>|=|%|~|\^|\$|&|\||@|≤|≥|≠)/gu, ` ${LITERAL}$1 ${LITERAL}`);
+    })
+    .join("")
     .replace(/≤/gu, "<=")
     .replace(/≥/gu, ">=")
     .replace(/≠/gu, "!=")
-    .replace(/(<=|>=|!=|==|<>|=>|<|>|=|%)/gu, " $1 ");
+    .replace(/(<=|>=|!=|==|<>|=>|&&|\|\||<|>|=|%|~|\^|\$|&|\||@)/gu, " $1 ")
+    // A digit-grouping comma (`1,000`) is part of the number, not a separator (`1,000` ≠ `1 000`).
+    .replace(/(\p{N}),(?=\p{N})/gu, "$1\u2064");
   // `+` is an identifier character (C vs C++), as are `#`, `/`, `.`, `_`, `'`, `-`, and a literal `*`.
   const raws: { t: string; lit: boolean }[] = [];
-  for (const raw0 of spaced.split(/\s+|[^\p{L}\p{N}/#._'+*<>=!%\u2063-]+/u)) {
+  for (const raw0 of spaced.split(/\s+|[^\p{L}\p{N}/#._'+*<>=!%~^$&|@\u2063\u2064-]+/u)) {
     const lit = raw0.includes(LITERAL);
     // A leading minus or decimal point before a digit is a SIGN / fraction (`>= -10`, `.5`, `-.5`), not
     // formatting: keep it.
-    const t = raw0.replaceAll(LITERAL, "").replace(/^(?:[_']|\.(?!\p{N})|-(?!\.?\p{N}))+|[._'-]+$/gu, "");
+    const t = raw0.replaceAll(LITERAL, "").replace(/^(?:[_']|\.(?![\p{N}\p{L}])|-(?!\.?\p{N}))+|[._'-]+$/gu, "");
     if (t !== "") raws.push({ t, lit });
   }
   const phrasing = (i: number) => !raws[i].lit && (FILLER.has(raws[i].t) || DEFERRAL_ADVERB.has(raws[i].t));
-  const toks: { t: string; lit: boolean }[] = [];
+  // `drop` marks qualified deferral phrasing removed from the key but still visible to the trailing-run
+  // anchor check, so "is deferred for now" ≡ "deferred for now".
+  const toks: { t: string; lit: boolean; drop?: boolean }[] = [];
   for (let i = 0; i < raws.length; i++) {
     const { t, lit } = raws[i];
     if (!lit && FILLER.has(t)) continue;
     // A deferral verb qualified by an auxiliary/adverb ("is deferred", "has been postponed", "still
     // deferred") is phrasing; a bare one mid-clause ("support deferred constraints") is a material modifier.
-    if (!lit && DEFERRAL.has(t) && i > 0 && phrasing(i - 1)) continue;
+    if (!lit && DEFERRAL.has(t) && i > 0 && phrasing(i - 1)) {
+      toks.push({ t, lit, drop: true });
+      continue;
+    }
     // An adverb directly qualifying a deferral verb ("still deferred") is phrasing too.
     if (!lit && DEFERRAL_ADVERB.has(t) && raws[i + 1] && !raws[i + 1].lit && DEFERRAL.has(raws[i + 1].t)) continue;
     toks.push({ t: !lit && NEGATION.has(t) ? "not" : t, lit });
   }
-  // Trailing deferral phrasing ("CLI deferred", "export left for later").
-  while (toks.length > 0 && !toks[toks.length - 1].lit && DEFERRAL_TAIL.has(toks[toks.length - 1].t)) toks.pop();
-  const out = toks.map((x) => x.t);
+  // Trailing deferral phrasing ("CLI deferred", "export left for later") — only a run that carries a
+  // deferral ANCHOR is phrasing; an unanchored trailing `pending` / `to` stays material.
+  let tail = toks.length;
+  while (tail > 0 && !toks[tail - 1].lit && (toks[tail - 1].drop || DEFERRAL_TAIL.has(toks[tail - 1].t))) tail--;
+  // Cut at the FIRST anchor (or qualified deferral), then drop only the connector words before it: a
+  // material modifier preceding the deferral ("export pending is deferred") is kept.
+  const anchor = toks.findIndex((x, j) => j >= tail && (x.drop || DEFERRAL_ANCHOR.has(x.t)));
+  if (anchor >= 0) {
+    let cut = anchor;
+    while (cut > tail && DEFERRAL_CONNECTOR.has(toks[cut - 1].t)) cut--;
+    toks.length = cut;
+  }
+  const out = toks.filter((x) => !x.drop).map((x) => x.t.replaceAll("\u2064", ","));
   return out.join(" ");
 }
 
@@ -182,21 +216,32 @@ export function materialItems(req: ScopeRulingRequest): string[] {
   return [...items].sort();
 }
 
-/** Material fingerprint of a request: affected issue (repo-qualified) + material items. */
-export function scopeMaterialFingerprint(req: ScopeRulingRequest): string {
+/** What an approval is BOUND to beyond the material scope (issue #1786): the PR whose diff the ruling
+ *  covers (its closing keyword lives in that PR's diff/body) and the decision asked. A ruling on one PR
+ *  never replays onto another PR's diff, and a change to the decision question invalidates it. */
+export interface ScopeRulingBinding {
+  /** The PR the ruling covers, `owner/name#N` (case-insensitive). */
+  pr?: string;
+}
+
+/** Material fingerprint of a request: decision version + bound PR + affected issue (repo-qualified) +
+ *  material items. Each component is length-delimited (JSON), so no concatenation of distinct parts
+ *  collides. */
+export function scopeMaterialFingerprint(req: ScopeRulingRequest, binding: ScopeRulingBinding = {}): string {
   const issue = req.repo ? `${req.repo.toLowerCase()}#${req.issue}` : `${req.issue}`;
+  const decision = createHash("sha256").update(canonicalScopeDecision("{issue}"), "utf8").digest("hex").slice(0, 16);
   return createHash("sha256")
-    .update(`issue:${issue}\n${materialItems(req).join("\n")}`, "utf8")
+    .update(JSON.stringify({ decision, pr: binding.pr?.trim().toLowerCase() ?? null, issue, items: materialItems(req) }), "utf8")
     .digest("hex")
     .slice(0, 32);
 }
 
-const MARKER_RE = /<!--\s*nwf:scope-ruling v=2 issue=(\d+) material=([0-9a-f]{8,64})\s*-->/u;
+const MARKER_RE = /<!--\s*nwf:scope-ruling v=3 issue=(\d+) material=([0-9a-f]{8,64})\s*-->/u;
 const ANY_MARKER_RE = /<!--\s*nwf:scope-ruling[^>]*-->/gu;
 
 /** The hidden marker that carries a scope question's material identity. */
-export function scopeRulingMarker(req: ScopeRulingRequest): string {
-  return `<!-- nwf:scope-ruling v=2 issue=${req.issue} material=${scopeMaterialFingerprint(req)} -->`;
+export function scopeRulingMarker(req: ScopeRulingRequest, binding: ScopeRulingBinding = {}): string {
+  return `<!-- nwf:scope-ruling v=3 issue=${req.issue} material=${scopeMaterialFingerprint(req, binding)} -->`;
 }
 
 /** Remove any (possibly forged) scope-ruling marker from untrusted text. */
@@ -239,6 +284,7 @@ export function scopeAdjudicationFingerprint(question: string | null | undefined
 /** The ONE fixed decision question every scope ruling asks. The agent's own wording is never the
  *  question (opposite phrasings like "use Part of?" vs "keep Closes?" would share a material key, so an
  *  operator's "yes" could replay onto the opposite decision); it is shown only as context. Markers
+ *  before `v=3` (issue #1786: unbound to the PR/decision, and keyed by a collision-prone normaliser) and
  *  before `v=2` (whose answers may have been to an ambiguous agent question) no longer parse, so those
  *  rulings are never replayed. */
 export function canonicalScopeDecision(issueRef: string): string {
@@ -268,7 +314,7 @@ export function scopeRulingQuestion(input: { repo: string; prNumber: number | un
     ...(lead !== "" ? [`- Agent context (not the decision): ${lead}`] : []),
     "",
     "Only an operator answer is a ruling; it is reused for equivalent rounds and reopened if the remainder or evidence changes materially.",
-    scopeRulingMarker(req),
+    scopeRulingMarker(req, input.prNumber !== undefined ? { pr: `${input.repo}#${input.prNumber}` } : {}),
   ].join("\n");
 }
 

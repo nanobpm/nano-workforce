@@ -23,17 +23,18 @@ import { startActivationCollector } from "./app/activationCollector.ts";
 import { pollAgentActivations, sampleGithubUsage } from "./app/activationPasses.ts";
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
-import { makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
+import { firstProcessInstanceOf, jobProcessInstanceFromEngine, makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
-import { createAuthenticatedEngineClient, isNanoSdkClient, setEngineAuth } from "./app/engineAuth.ts";
+import { meteredEngineClientFactory } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { reconcileEscalationInbox } from "./app/escalationPasses.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
 import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
+import { withCompleteFailureClassifier } from "./app/jobLock.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { pollReviews } from "./app/reviewStage.ts";
@@ -89,23 +90,23 @@ const engineAddress = resolveEngineAddress();
 // The client is oca-js directly (issue #1486): its native Falcon authenticates the WebSocket upgrade
 // with the same auth headers, so every strategy runs the workers on `auto` (Falcon when offered).
 const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
-const engineSdk = createAuthenticatedEngineClient({
+// Built through urban's `createClient` seam so the client uses urban's MEASURING fetch: the friction
+// sweep's paged reads then charge transport-measured `responseBytes`, not a JSON estimate (#1536).
+// Issue #1727: every worker's failed `complete` is classified (lock-expired / not-found / conflict /
+// transport) and counted at urban's completion seam.
+const engine = withCompleteFailureClassifier(
+  await createNanoSdkEngineClient({
   restAddress: engineAddress.restAddress,
-  transport: requestedTransport,
-});
-setEngineAuth(engineSdk.auth);
-// Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
-// reported on /app/api/version — a REST fallback must be visible.
-const engineSdkClient: unknown = trackWorkerTransports(engineSdk.client);
-if (!isNanoSdkClient(engineSdkClient)) throw new Error("engine SDK client does not implement the urban NanoSdkClient seam");
+  log: host.log,
+  // Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
+  // reported on /app/api/version — a REST fallback must be visible.
+    createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
+  }),
+  host.log,
+);
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),
-});
-const engine = await createNanoSdkEngineClient({
-  restAddress: engineAddress.restAddress,
-  client: engineSdkClient,
-  log: host.log,
 });
 
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime
@@ -150,10 +151,15 @@ if (httpServer instanceof Server) {
       // #1509: every lookup is scoped to the job's process instance — when the relay does not know it,
       // it is read from the durable attempt ledger the activation poll fills from the activated jobs.
       resolveElementInstance: makeElementInstanceResolver(engine, {
-        processInstanceOf: async (jobKey) => {
-          const data = app.data;
-          return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
-        },
+        // #1874: the ledger lags stream registration (and a short job may finish before the poll ever
+        // records it), so a ledger miss falls back to a KEYED engine job lookup by jobKey.
+        processInstanceOf: firstProcessInstanceOf(
+          async (jobKey) => {
+            const data = app.data;
+            return data === undefined ? undefined : (await agentJobAttempts(data).get(jobKey))?.process_instance_key;
+          },
+          jobProcessInstanceFromEngine({ restAddress: engineAddress.restAddress }),
+        ),
       }),
       log: app.log,
     });

@@ -15,6 +15,7 @@
 // `abandonClosedPr` audit. An unreadable state fails OPEN (`prGone = ""`) — a transport hiccup must
 // never end a live loop.
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
+import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { classifyPrLiveness, fetchPrState, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -31,6 +32,11 @@ export type PrStateReader = (repo: string, prNumber: number) => Promise<PrState 
 
 const defaultReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+
+/** The CLOSED confirmation re-read bypasses the snapshot cache (PR #1791 review), so it cannot reuse the
+ * initial read's snapshot. An injected reader is used as-is. */
+const confirmReadPrState: PrStateReader = (repo, prNumber) =>
+  fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { fresh: true });
 
 /** Mirror a terminal liveness verdict onto the PR row — fenced on instance ownership so a straggler
  * from a superseded run never clobbers a re-opened run's record. */
@@ -65,7 +71,12 @@ async function persistGone(
     await releasePrRunLockBestEffort(app.data, app.engine, prKey, "liveness-check");
     return;
   }
-  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch");
+  // OWNER-bound (PR #1791 review): abandon only while THIS job's run still owns the row — the same owner
+  // the terminal claim was bound to. Never derive the expectation from the sampled row: a resubmission
+  // that cleared `process_key` would sample null and disable the fence. No job owner → an explicit
+  // null expectation (still fenced and serialised), never an unfenced `{}`.
+  const expectedOwner = jobOwner !== null ? String(jobOwner) : null;
+  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch", { expectedOwner });
 }
 
 export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobHandler<In, Out & Record<string, unknown>> {
@@ -81,8 +92,31 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     const envelope = agentTaskVarsFromJson(job.variables.roundAgentTask);
     if (!ghRepo || typeof ghNumber !== "number") return { prGone: "", ...envelope };
     const state = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
-    const liveness = classifyPrLiveness(state);
+    let liveness = classifyPrLiveness(state);
     if (liveness !== "merged" && liveness !== "closed") return { prGone: "", ...envelope };
+    // The confirming re-read's verdict is KEPT (PR #1864 review): a CLOSED snapshot refreshed to MERGED
+    // takes the merged exit, never the nonterminal fall-through.
+    let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
+    // PR #1791 review: a CLOSED PR carrying an nwf close intent was closed BY nwf (a close+reopen nudge,
+    // possibly for a replacement run that started before the reopen landed). It is not gone: ending the
+    // loop here would abandon the run the poller is about to reopen the PR for. Fail open; the poller's
+    // intent reconciliation reopens (or escalates) it.
+    // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: a lookup
+    // error propagates (job retried), and a PR reopened since the first read is not gone.
+    // The gate's verdict is AUTHORITATIVE (PR #1864 review): a false result ends nothing even when the
+    // confirming read itself was CLOSED (e.g. a close intent recorded during that read).
+    let closedGone = false;
+    if (liveness === "closed") {
+      closedGone = await closedPrIsGone(app.data, prKey, async () => {
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        return refreshed === "closed";
+      }, String(job.processInstanceKey));
+      if (!closedGone && refreshed === "merged") liveness = "merged";
+    }
+    if (liveness === "closed" && !closedGone) {
+      app.log.info("closed PR has an nwf close intent or is no longer closed — not ending the loop (#1782)", { prKey });
+      return { prGone: "", ...envelope };
+    }
     app.log.info(`PR ${liveness} before agent dispatch — ending the convergence loop (#1023)`, { prKey });
     // A persistence failure PROPAGATES (job fails → retried / incident) rather than ending the loop
     // with a stale `converging` row no later pass would repair. Fail-open applies only to an

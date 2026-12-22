@@ -398,6 +398,16 @@ export type MergeProtocolOutcome = { kind: "ok"; protocol: MergeProtocol } | { k
   // setting such as the closer-look assessor toggle can be read from it (PR #1457 review).
   | { kind: "unreadable"; loose?: MergeProtocol };
 
+/** The repo-default follow-up policy at dispatch time (issue #1308): null only for a confirmed-absent
+ *  descriptor; a descriptor that merely fails the STRICT auto-accept rules (e.g. no `requiredChecks`)
+ *  still declares `followUps`, so its `loose` parse is used; a genuinely unreadable one throws. */
+export function dispatchFollowUpPolicyFrom(outcome: MergeProtocolOutcome, repo: string): NonNullable<MergeProtocol["followUps"]> | null {
+  if (outcome.kind === "absent") return null;
+  if (outcome.kind === "ok") return outcome.protocol.followUps ?? null;
+  if (outcome.loose) return outcome.loose.followUps ?? null;
+  throw new Error(`merge protocol unreadable for ${repo}`);
+}
+
 export async function loadMergeProtocolOutcome(
   repo: string,
   token: string,

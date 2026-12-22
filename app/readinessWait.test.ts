@@ -82,7 +82,9 @@ function memData(prRows: Row[] = []) {
     const r = db.prepare(sql).run(...(p as any[]));
     return Promise.resolve({ changed: Number(r.changes) });
   };
-  const handle = { exec, tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
+  // No close intents in these doubles (issue #1782): every close-intent read is empty.
+  const query = () => Promise.resolve([]);
+  const handle = { exec, query, tx: <T>(fn: (h: unknown) => Promise<T>) => fn(handle) };
   const waitsTable = {
     get: (k: unknown) => Promise.resolve(db.prepare(`SELECT * FROM readiness_waits WHERE pr_key = ?`).get(String(k)) ?? null),
   };
@@ -226,6 +228,7 @@ test("progress-check #1407: a park arms a per-job wait key and hands it to the p
     readHead: async () => "sha-2",
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -501,6 +504,7 @@ test("#1593 review: the progress-check replay read waits for an in-flight park t
     readHead: async () => "sha-2",
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -548,6 +552,7 @@ test("#1593 review: a concurrent delivery of the same job whose park is fenced o
     },
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -581,6 +586,7 @@ test("#1593 review: a concurrent same-job delivery with a DIFFERENT observation 
     },
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });

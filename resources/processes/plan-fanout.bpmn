@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_plan" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:message id="Message_readinessWake" name="readiness-wake">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=if (is defined(wakeKey)) and wakeKey != null then wakeKey else &#34;readiness-wake:none&#34;" />
+    </bpmn:extensionElements>
+  </bpmn:message>
   <bpmn:message id="Message_waveMerged" name="wave-merged">
     <bpmn:extensionElements>
       <zeebe:subscription correlationKey="=planKey" />
@@ -211,6 +216,8 @@
       <bpmn:extensionElements>
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="readinessResolution" />
+          <zeebe:input source="=probePollEvery" target="probePollEvery" />
+          <zeebe:input source="=&#34;readiness-wake:none&#34;" target="wakeKey" />
           <zeebe:input source="=if probeTimeout = null then null else if matches(trim(probeTimeout), &#34;^P[0-9]+W[0-9]+D(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7 + number(substring before(substring after(trim(probeTimeout), &#34;W&#34;), &#34;D&#34;))) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;D&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+W(T.*)?$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;W&#34;)) * 7) + &#34;D&#34; + substring after(trim(probeTimeout), &#34;W&#34;) else if matches(trim(probeTimeout), &#34;^P[0-9]+M$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;M&#34;)) * 30) + &#34;D&#34; else if matches(trim(probeTimeout), &#34;^P[0-9]+Y$&#34;) then &#34;P&#34; + string(number(substring before(substring after(trim(probeTimeout), &#34;P&#34;), &#34;Y&#34;)) * 365) + &#34;D&#34; else trim(probeTimeout)" target="probeTimeout" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
@@ -250,6 +257,7 @@
           </bpmn:extensionElements>
           <bpmn:incoming>pf_loop_toProbe</bpmn:incoming>
           <bpmn:incoming>pf_pollBack</bpmn:incoming>
+          <bpmn:incoming>pf_wait_poll_woken</bpmn:incoming>
           <bpmn:outgoing>pf_loop_probed</bpmn:outgoing>
         </bpmn:serviceTask>
         <bpmn:exclusiveGateway id="pf_loop_gw" name="ready?" default="pf_notReady">
@@ -257,8 +265,18 @@
           <bpmn:outgoing>pf_loop_ready</bpmn:outgoing>
           <bpmn:outgoing>pf_notReady</bpmn:outgoing>
         </bpmn:exclusiveGateway>
-        <bpmn:intermediateCatchEvent id="pf_wait_poll" name="Wait poll interval">
+        <bpmn:eventBasedGateway id="pf_wait_poll-or-wake" name="Poll interval or prerequisite landed">
           <bpmn:incoming>pf_notReady</bpmn:incoming>
+          <bpmn:outgoing>pf_wait_poll_toTimer</bpmn:outgoing>
+          <bpmn:outgoing>pf_wait_poll_toWake</bpmn:outgoing>
+        </bpmn:eventBasedGateway>
+        <bpmn:intermediateCatchEvent id="pf_wait_poll-wake" name="Prerequisite landed (wake)">
+          <bpmn:incoming>pf_wait_poll_toWake</bpmn:incoming>
+          <bpmn:outgoing>pf_wait_poll_woken</bpmn:outgoing>
+          <bpmn:messageEventDefinition id="med_pf_wait_poll_wake" messageRef="Message_readinessWake" />
+        </bpmn:intermediateCatchEvent>
+        <bpmn:intermediateCatchEvent id="pf_wait_poll" name="Wait poll interval">
+          <bpmn:incoming>pf_wait_poll_toTimer</bpmn:incoming>
           <bpmn:outgoing>pf_pollBack</bpmn:outgoing>
           <bpmn:timerEventDefinition id="ted_pf_probe_poll">
             <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probePollEvery</bpmn:timeDuration>
@@ -272,8 +290,11 @@
         <bpmn:sequenceFlow id="pf_loop_ready" name="ready" sourceRef="pf_loop_gw" targetRef="pf_loop_end">
           <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true</bpmn:conditionExpression>
         </bpmn:sequenceFlow>
-        <bpmn:sequenceFlow id="pf_notReady" name="not ready" sourceRef="pf_loop_gw" targetRef="pf_wait_poll" />
+        <bpmn:sequenceFlow id="pf_notReady" name="not ready" sourceRef="pf_loop_gw" targetRef="pf_wait_poll-or-wake" />
         <bpmn:sequenceFlow id="pf_pollBack" sourceRef="pf_wait_poll" targetRef="preflight-probe" />
+        <bpmn:sequenceFlow id="pf_wait_poll_toTimer" sourceRef="pf_wait_poll-or-wake" targetRef="pf_wait_poll" />
+        <bpmn:sequenceFlow id="pf_wait_poll_toWake" sourceRef="pf_wait_poll-or-wake" targetRef="pf_wait_poll-wake" />
+        <bpmn:sequenceFlow id="pf_wait_poll_woken" sourceRef="pf_wait_poll-wake" targetRef="preflight-probe" />
       </bpmn:subProcess>
       <bpmn:boundaryEvent id="be_pf_probe_timeout" name="Probe timed out" attachedToRef="preflight-probe-loop">
         <bpmn:outgoing>pf_probeTimedOut</bpmn:outgoing>
@@ -381,9 +402,69 @@
       <bpmn:incoming>f_lockAcquired</bpmn:incoming>
       <bpmn:outgoing>f_toPlan</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="gw-lock-join" name="wait for the lock">
+    <bpmn:callActivity id="issue-claim-call" name="Claim the epic issue (assign us)">
+      <bpmn:extensionElements>
+        <zeebe:calledElement processId="issue-claim-gate" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=repo" target="repo" />
+          <zeebe:input source="=issueNumber" target="issueNumber" />
+          <zeebe:input source="=&#34;plan:&#34; + planKey" target="featureKey" />
+          <zeebe:input source="=issue" target="issue" />
+          <zeebe:input source="=if (is defined(escalationAssignee)) then escalationAssignee else null" target="escalationAssignee" />
+          <zeebe:input source="=if (is defined(claimWaitTimeout)) then claimWaitTimeout else null" target="claimWaitTimeout" />
+          <zeebe:output source="=if (is defined(issueClaimedByUs)) then issueClaimedByUs = true else false" target="issueClaimedByUs" />
+          <zeebe:output source="=if (is defined(claimCancelled)) then claimCancelled = true else false" target="claimCancelled" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
       <bpmn:incoming>f_readiness_skip</bpmn:incoming>
       <bpmn:incoming>f_readiness_done</bpmn:incoming>
+      <bpmn:outgoing>f_toPlanClaimGw</bpmn:outgoing>
+    </bpmn:callActivity>
+    <bpmn:exclusiveGateway id="gw-plan-claim" name="claim cancelled?" default="f_planClaimFree">
+      <bpmn:incoming>f_toPlanClaimGw</bpmn:incoming>
+      <bpmn:outgoing>f_planClaimFree</bpmn:outgoing>
+      <bpmn:outgoing>f_planClaimCancel</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="record-plan-claim-cancelled" name="Record cancelled (issue claimed elsewhere)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.record-plan-abandoned" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordPlanAbandonedIn" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;claim&#34;" target="abandonReason" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_planClaimCancel</bpmn:incoming>
+      <bpmn:outgoing>f_planClaimCancelRecorded</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="EndPlanClaimCancelled" name="Cancelled (issue claimed elsewhere)">
+      <bpmn:incoming>f_planClaimCancelRecorded</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="issue-claim-release-abandoned" name="Release issue claim (abandoned)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.issue-claim-release" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimReleaseIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimReleaseOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_lockAbandonReleased</bpmn:incoming>
+      <bpmn:outgoing>f_claimReleasedAbandoned</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="issue-claim-release-taskless" name="Release issue claim (taskless)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.issue-claim-release" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimReleaseIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimReleaseOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_releasedTaskless</bpmn:incoming>
+      <bpmn:outgoing>f_claimReleasedTaskless</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-lock-join" name="wait for the lock">
+      <bpmn:incoming>f_planClaimFree</bpmn:incoming>
       <bpmn:incoming>f_lockDrainWait</bpmn:incoming>
       <bpmn:outgoing>f_toLockWait</bpmn:outgoing>
     </bpmn:exclusiveGateway>
@@ -484,7 +565,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordPlanAbandonedIn" />
         </zeebe:properties>
       </bpmn:extensionElements>
-      <bpmn:incoming>f_lockAbandonReleased</bpmn:incoming>
+      <bpmn:incoming>f_claimReleasedAbandoned</bpmn:incoming>
       <bpmn:outgoing>f_lockAbandonRecorded</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:endEvent id="EndLockAbandoned" name="Abandoned (repo lock never drained)">
@@ -563,7 +644,7 @@
       <bpmn:outgoing>f_empty_revise</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:endEvent id="EndTasklessDone" name="Taskless done (no-op epic)">
-      <bpmn:incoming>f_releasedTaskless</bpmn:incoming>
+      <bpmn:incoming>f_claimReleasedTaskless</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:serviceTask id="review-plan" name="Review plan (agent)">
       <bpmn:extensionElements>
@@ -942,8 +1023,16 @@
     <bpmn:sequenceFlow id="f_readiness_gate" name="dependent" sourceRef="gw-readiness" targetRef="readiness-preflight">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=readinessProbes != null and count(readinessProbes) &gt; 0</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_readiness_skip" name="root" sourceRef="gw-readiness" targetRef="gw-lock-join" />
-    <bpmn:sequenceFlow id="f_readiness_done" sourceRef="readiness-preflight" targetRef="gw-lock-join" />
+    <bpmn:sequenceFlow id="f_readiness_skip" name="root" sourceRef="gw-readiness" targetRef="issue-claim-call" />
+    <bpmn:sequenceFlow id="f_readiness_done" sourceRef="readiness-preflight" targetRef="issue-claim-call" />
+    <bpmn:sequenceFlow id="f_toPlanClaimGw" sourceRef="issue-claim-call" targetRef="gw-plan-claim" />
+    <bpmn:sequenceFlow id="f_planClaimFree" name="claimed" sourceRef="gw-plan-claim" targetRef="gw-lock-join" />
+    <bpmn:sequenceFlow id="f_planClaimCancel" name="cancelled" sourceRef="gw-plan-claim" targetRef="record-plan-claim-cancelled">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=claimCancelled = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_planClaimCancelRecorded" sourceRef="record-plan-claim-cancelled" targetRef="EndPlanClaimCancelled" />
+    <bpmn:sequenceFlow id="f_claimReleasedAbandoned" sourceRef="issue-claim-release-abandoned" targetRef="record-plan-lock-abandoned" />
+    <bpmn:sequenceFlow id="f_claimReleasedTaskless" sourceRef="issue-claim-release-taskless" targetRef="EndTasklessDone" />
     <bpmn:sequenceFlow id="f_toPlan" sourceRef="ensure-base-branch" targetRef="plan" />
     <bpmn:sequenceFlow id="f_toRecordPlan" sourceRef="plan" targetRef="record-plan" />
     <bpmn:sequenceFlow id="f_toPlanEmptyGw" sourceRef="record-plan" targetRef="gw-plan-empty" />
@@ -1006,7 +1095,7 @@
     <bpmn:sequenceFlow id="f_done" name="done" sourceRef="gw-more" targetRef="record-results" />
     <bpmn:sequenceFlow id="f_toEnd" sourceRef="record-results" targetRef="lock-release" />
     <bpmn:sequenceFlow id="f_released" sourceRef="lock-release" targetRef="End" />
-    <bpmn:sequenceFlow id="f_releasedTaskless" sourceRef="lock-release-taskless" targetRef="EndTasklessDone" />
+    <bpmn:sequenceFlow id="f_releasedTaskless" sourceRef="lock-release-taskless" targetRef="issue-claim-release-taskless" />
     <bpmn:sequenceFlow id="f_toLockWait" sourceRef="gw-lock-join" targetRef="lock-wait" />
     <bpmn:sequenceFlow id="f_lockAcquired" sourceRef="lock-wait" targetRef="ensure-base-branch" />
     <bpmn:sequenceFlow id="f_lockDrainTimeout" sourceRef="be_lock_drain" targetRef="lock-drain-escalation" />
@@ -1015,7 +1104,7 @@
     <bpmn:sequenceFlow id="f_lockDrainAbandon" name="abandon" sourceRef="gw-lock-drain" targetRef="lock-release-abandoned">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockDrainResolution = "abandon"</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
-    <bpmn:sequenceFlow id="f_lockAbandonReleased" sourceRef="lock-release-abandoned" targetRef="record-plan-lock-abandoned" />
+    <bpmn:sequenceFlow id="f_lockAbandonReleased" sourceRef="lock-release-abandoned" targetRef="issue-claim-release-abandoned" />
     <bpmn:sequenceFlow id="f_lockAbandonRecorded" sourceRef="record-plan-lock-abandoned" targetRef="EndLockAbandoned" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_plan-fanout">
@@ -1054,165 +1143,189 @@
         <dc:Bounds x="616" y="920" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_EndReadinessAbandoned" bpmnElement="EndReadinessAbandoned">
-        <dc:Bounds x="848" y="942" width="36" height="36" />
+        <dc:Bounds x="823" y="942" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="824" y="983" width="85" height="56" />
+          <dc:Bounds x="799" y="983" width="85" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_ensure-base-branch" bpmnElement="ensure-base-branch">
-        <dc:Bounds x="1016" y="600" width="100" height="80" />
+        <dc:Bounds x="1652" y="600" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim-call" bpmnElement="issue-claim-call">
+        <dc:Bounds x="616" y="600" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-plan-claim" bpmnElement="gw-plan-claim" isMarkerVisible="true">
+        <dc:Bounds x="816" y="615" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="804" y="582" width="74" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_record-plan-claim-cancelled" bpmnElement="record-plan-claim-cancelled">
+        <dc:Bounds x="966" y="760" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_EndPlanClaimCancelled" bpmnElement="EndPlanClaimCancelled">
+        <dc:Bounds x="1166" y="782" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1146" y="721" width="77" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim-release-abandoned" bpmnElement="issue-claim-release-abandoned">
+        <dc:Bounds x="2252" y="760" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim-release-taskless" bpmnElement="issue-claim-release-taskless">
+        <dc:Bounds x="3052" y="920" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-lock-join" bpmnElement="gw-lock-join" isMarkerVisible="true">
-        <dc:Bounds x="641" y="615" width="50" height="50" />
+        <dc:Bounds x="1302" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="624" y="582" width="85" height="28" />
+          <dc:Bounds x="1285" y="582" width="85" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-wait" bpmnElement="lock-wait">
-        <dc:Bounds x="816" y="600" width="100" height="80" />
+        <dc:Bounds x="1452" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-drain-escalation" bpmnElement="lock-drain-escalation">
-        <dc:Bounds x="1016" y="760" width="100" height="80" />
+        <dc:Bounds x="1652" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-lock-drain" bpmnElement="gw-lock-drain" isMarkerVisible="true">
-        <dc:Bounds x="1241" y="775" width="50" height="50" />
+        <dc:Bounds x="1877" y="775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1235" y="742" width="63" height="28" />
+          <dc:Bounds x="1911" y="830" width="63" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release-abandoned" bpmnElement="lock-release-abandoned">
-        <dc:Bounds x="1416" y="760" width="100" height="80" />
+        <dc:Bounds x="2052" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-plan-lock-abandoned" bpmnElement="record-plan-lock-abandoned">
-        <dc:Bounds x="1616" y="760" width="100" height="80" />
+        <dc:Bounds x="2452" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_EndLockAbandoned" bpmnElement="EndLockAbandoned">
-        <dc:Bounds x="1848" y="782" width="36" height="36" />
+        <dc:Bounds x="2684" y="782" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1831" y="823" width="71" height="56" />
+          <dc:Bounds x="2725" y="772" width="71" height="56" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release" bpmnElement="lock-release">
-        <dc:Bounds x="6854" y="600" width="100" height="80" />
+        <dc:Bounds x="7490" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_lock-release-taskless" bpmnElement="lock-release-taskless">
-        <dc:Bounds x="2216" y="920" width="100" height="80" />
+        <dc:Bounds x="2852" y="920" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_plan" bpmnElement="plan">
-        <dc:Bounds x="1216" y="600" width="100" height="80" />
+        <dc:Bounds x="1852" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-plan" bpmnElement="record-plan">
-        <dc:Bounds x="1416" y="600" width="100" height="80" />
+        <dc:Bounds x="2052" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-plan-empty" bpmnElement="gw-plan-empty" isMarkerVisible="true">
-        <dc:Bounds x="1641" y="615" width="50" height="50" />
+        <dc:Bounds x="2277" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1638" y="710" width="57" height="28" />
+          <dc:Bounds x="2274" y="710" width="57" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_empty-plan-escalation" bpmnElement="empty-plan-escalation">
-        <dc:Bounds x="1816" y="920" width="100" height="80" />
+        <dc:Bounds x="2452" y="920" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-empty-plan-answer" bpmnElement="gw-empty-plan-answer" isMarkerVisible="true">
-        <dc:Bounds x="2041" y="935" width="50" height="50" />
+        <dc:Bounds x="2677" y="935" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2043" y="990" width="46" height="28" />
+          <dc:Bounds x="2679" y="990" width="46" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_EndTasklessDone" bpmnElement="EndTasklessDone">
-        <dc:Bounds x="2448" y="942" width="36" height="36" />
+        <dc:Bounds x="3259" y="942" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2427" y="983" width="78" height="42" />
+          <dc:Bounds x="3238" y="983" width="78" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_review-plan" bpmnElement="review-plan">
-        <dc:Bounds x="1816" y="600" width="100" height="80" />
+        <dc:Bounds x="2452" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-plan-review" bpmnElement="record-plan-review">
-        <dc:Bounds x="2016" y="600" width="100" height="80" />
+        <dc:Bounds x="2652" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-plan-review" bpmnElement="gw-plan-review" isMarkerVisible="true">
-        <dc:Bounds x="2241" y="615" width="50" height="50" />
+        <dc:Bounds x="2877" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2273" y="670" width="67" height="28" />
+          <dc:Bounds x="2829" y="670" width="67" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_plan-review-decision" bpmnElement="plan-review-decision">
-        <dc:Bounds x="2416" y="760" width="100" height="80" />
+        <dc:Bounds x="3052" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-plan-answer" bpmnElement="gw-plan-answer" isMarkerVisible="true">
-        <dc:Bounds x="2616" y="775" width="50" height="50" />
+        <dc:Bounds x="3252" y="775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2608" y="830" width="67" height="28" />
+          <dc:Bounds x="3244" y="830" width="67" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_select-wave" bpmnElement="select-wave">
-        <dc:Bounds x="2766" y="600" width="100" height="80" />
+        <dc:Bounds x="3402" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_implement" bpmnElement="implement" isExpanded="true">
-        <dc:Bounds x="2966" y="320" width="1638" height="640" />
+        <dc:Bounds x="3602" y="320" width="1638" height="640" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-wave" bpmnElement="record-wave">
-        <dc:Bounds x="4704" y="600" width="100" height="80" />
+        <dc:Bounds x="5340" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-trial-needed" bpmnElement="gw-trial-needed" isMarkerVisible="true">
-        <dc:Bounds x="4904" y="615" width="50" height="50" />
+        <dc:Bounds x="5540" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4885" y="596" width="88" height="14" />
+          <dc:Bounds x="5521" y="596" width="88" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_trial-merge" bpmnElement="trial-merge">
-        <dc:Bounds x="5054" y="1400" width="100" height="80" />
+        <dc:Bounds x="5690" y="1400" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-trial-merge" bpmnElement="record-trial-merge">
-        <dc:Bounds x="5254" y="1400" width="100" height="80" />
+        <dc:Bounds x="5890" y="1400" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-trial" bpmnElement="gw-trial" isMarkerVisible="true">
-        <dc:Bounds x="5454" y="1415" width="50" height="50" />
+        <dc:Bounds x="6090" y="1415" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5444" y="1470" width="71" height="14" />
+          <dc:Bounds x="6080" y="1470" width="71" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_trial-merge-decision" bpmnElement="trial-merge-decision">
-        <dc:Bounds x="5604" y="760" width="100" height="80" />
+        <dc:Bounds x="6240" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_resolve-trial-attention" bpmnElement="resolve-trial-attention">
-        <dc:Bounds x="5804" y="760" width="100" height="80" />
+        <dc:Bounds x="6440" y="760" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-trial-answer" bpmnElement="gw-trial-answer" isMarkerVisible="true">
-        <dc:Bounds x="6004" y="775" width="50" height="50" />
+        <dc:Bounds x="6640" y="775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6003" y="830" width="53" height="14" />
+          <dc:Bounds x="6639" y="830" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-converge-wave" bpmnElement="gw-converge-wave" isMarkerVisible="true">
-        <dc:Bounds x="6154" y="615" width="50" height="50" />
+        <dc:Bounds x="6790" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6137" y="582" width="85" height="28" />
+          <dc:Bounds x="6773" y="582" width="85" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_converge-cell-call" bpmnElement="converge-cell-call">
-        <dc:Bounds x="6304" y="920" width="100" height="80" />
+        <dc:Bounds x="6940" y="920" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-more" bpmnElement="gw-more" isMarkerVisible="true">
-        <dc:Bounds x="6504" y="615" width="50" height="50" />
+        <dc:Bounds x="7140" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6487" y="596" width="84" height="14" />
+          <dc:Bounds x="7123" y="596" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_wait-wave-merged" bpmnElement="wait-wave-merged">
-        <dc:Bounds x="6686" y="782" width="36" height="36" />
+        <dc:Bounds x="7322" y="782" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6665" y="749" width="78" height="28" />
+          <dc:Bounds x="7301" y="749" width="78" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-results" bpmnElement="record-results">
-        <dc:Bounds x="6654" y="600" width="100" height="80" />
+        <dc:Bounds x="7290" y="600" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
-        <dc:Bounds x="7054" y="622" width="36" height="36" />
+        <dc:Bounds x="7690" y="622" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="7035" y="663" width="74" height="28" />
+          <dc:Bounds x="7671" y="663" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_readiness_abandoned" bpmnElement="be_readiness_abandoned">
@@ -1222,21 +1335,21 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_lock_drain" bpmnElement="be_lock_drain">
-        <dc:Bounds x="848" y="662" width="36" height="36" />
+        <dc:Bounds x="1484" y="662" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="770" y="703" width="73" height="28" />
+          <dc:Bounds x="1406" y="703" width="73" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_plan_sla" bpmnElement="be_plan_sla">
-        <dc:Bounds x="2448" y="822" width="36" height="36" />
+        <dc:Bounds x="3084" y="822" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2424" y="883" width="84" height="14" />
+          <dc:Bounds x="3060" y="883" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_trial_sla" bpmnElement="be_trial_sla">
-        <dc:Bounds x="5636" y="822" width="36" height="36" />
+        <dc:Bounds x="6272" y="822" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5612" y="883" width="84" height="14" />
+          <dc:Bounds x="6248" y="883" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toReadinessGw" bpmnElement="f_toReadinessGw">
@@ -1253,153 +1366,167 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_skip" bpmnElement="f_readiness_skip">
         <di:waypoint x="291" y="640" />
-        <di:waypoint x="641" y="640" />
+        <di:waypoint x="616" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="450" y="618" width="32" height="14" />
+          <dc:Bounds x="438" y="618" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_toPlanClaimGw" bpmnElement="f_toPlanClaimGw">
+        <di:waypoint x="716" y="640" />
+        <di:waypoint x="816" y="640" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_planClaimFree" bpmnElement="f_planClaimFree">
+        <di:waypoint x="866" y="640" />
+        <di:waypoint x="1302" y="640" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1056" y="618" width="56" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toPlan" bpmnElement="f_toPlan">
-        <di:waypoint x="1116" y="640" />
-        <di:waypoint x="1216" y="640" />
+        <di:waypoint x="1752" y="640" />
+        <di:waypoint x="1852" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toRecordPlan" bpmnElement="f_toRecordPlan">
-        <di:waypoint x="1316" y="640" />
-        <di:waypoint x="1416" y="640" />
+        <di:waypoint x="1952" y="640" />
+        <di:waypoint x="2052" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toPlanEmptyGw" bpmnElement="f_toPlanEmptyGw">
-        <di:waypoint x="1516" y="640" />
-        <di:waypoint x="1641" y="640" />
+        <di:waypoint x="2152" y="640" />
+        <di:waypoint x="2277" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toReviewPlan" bpmnElement="f_toReviewPlan">
-        <di:waypoint x="1691" y="640" />
-        <di:waypoint x="1816" y="640" />
+        <di:waypoint x="2327" y="640" />
+        <di:waypoint x="2452" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1722" y="618" width="64" height="14" />
+          <dc:Bounds x="2358" y="618" width="64" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toRecordPlanReview" bpmnElement="f_toRecordPlanReview">
-        <di:waypoint x="1916" y="640" />
-        <di:waypoint x="2016" y="640" />
+        <di:waypoint x="2552" y="640" />
+        <di:waypoint x="2652" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwPlanReview" bpmnElement="f_toGwPlanReview">
-        <di:waypoint x="2116" y="640" />
-        <di:waypoint x="2241" y="640" />
+        <di:waypoint x="2752" y="640" />
+        <di:waypoint x="2877" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_proceed" bpmnElement="f_plan_proceed">
-        <di:waypoint x="2291" y="640" />
-        <di:waypoint x="2766" y="640" />
+        <di:waypoint x="2927" y="640" />
+        <di:waypoint x="3402" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2436" y="618" width="60" height="14" />
+          <dc:Bounds x="3072" y="618" width="60" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toImplement" bpmnElement="f_toImplement">
-        <di:waypoint x="2866" y="640" />
-        <di:waypoint x="2966" y="640" />
+        <di:waypoint x="3502" y="640" />
+        <di:waypoint x="3602" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toRecordWave" bpmnElement="f_toRecordWave">
-        <di:waypoint x="4604" y="640" />
-        <di:waypoint x="4704" y="640" />
+        <di:waypoint x="5240" y="640" />
+        <di:waypoint x="5340" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toTrialNeeded" bpmnElement="f_toTrialNeeded">
-        <di:waypoint x="4804" y="640" />
-        <di:waypoint x="4904" y="640" />
+        <di:waypoint x="5440" y="640" />
+        <di:waypoint x="5540" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_skipTrialMerge" bpmnElement="f_skipTrialMerge">
-        <di:waypoint x="4954" y="640" />
-        <di:waypoint x="6154" y="640" />
+        <di:waypoint x="5590" y="640" />
+        <di:waypoint x="6790" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5476" y="618" width="32" height="14" />
+          <dc:Bounds x="6112" y="618" width="32" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_noConverge" bpmnElement="f_noConverge">
-        <di:waypoint x="6204" y="640" />
-        <di:waypoint x="6504" y="640" />
+        <di:waypoint x="6840" y="640" />
+        <di:waypoint x="7140" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6338" y="618" width="32" height="14" />
+          <dc:Bounds x="6974" y="618" width="32" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_done" bpmnElement="f_done">
-        <di:waypoint x="6554" y="640" />
-        <di:waypoint x="6654" y="640" />
+        <di:waypoint x="7190" y="640" />
+        <di:waypoint x="7290" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6588" y="618" width="32" height="14" />
+          <dc:Bounds x="7224" y="618" width="32" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toEnd" bpmnElement="f_toEnd">
-        <di:waypoint x="6754" y="640" />
-        <di:waypoint x="6854" y="640" />
+        <di:waypoint x="7390" y="640" />
+        <di:waypoint x="7490" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_released" bpmnElement="f_released">
-        <di:waypoint x="6954" y="640" />
-        <di:waypoint x="7054" y="640" />
+        <di:waypoint x="7590" y="640" />
+        <di:waypoint x="7690" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toLockWait" bpmnElement="f_toLockWait">
-        <di:waypoint x="691" y="640" />
-        <di:waypoint x="816" y="640" />
+        <di:waypoint x="1352" y="640" />
+        <di:waypoint x="1452" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockAcquired" bpmnElement="f_lockAcquired">
-        <di:waypoint x="916" y="640" />
-        <di:waypoint x="1016" y="640" />
+        <di:waypoint x="1552" y="640" />
+        <di:waypoint x="1652" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_empty_revise" bpmnElement="f_empty_revise">
-        <di:waypoint x="2066" y="935" />
-        <di:waypoint x="2066" y="700" />
-        <di:waypoint x="1266" y="700" />
-        <di:waypoint x="1266" y="680" />
+        <di:waypoint x="2677" y="960" />
+        <di:waypoint x="2657" y="960" />
+        <di:waypoint x="2657" y="985" />
+        <di:waypoint x="2664" y="985" />
+        <di:waypoint x="2664" y="700" />
+        <di:waypoint x="1932" y="700" />
+        <di:waypoint x="1932" y="680" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1723" y="708" width="46" height="14" />
+          <dc:Bounds x="2669" y="836" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_revise" bpmnElement="f_plan_revise">
-        <di:waypoint x="2266" y="615" />
-        <di:waypoint x="2266" y="580" />
-        <di:waypoint x="1266" y="580" />
-        <di:waypoint x="1266" y="600" />
+        <di:waypoint x="2902" y="615" />
+        <di:waypoint x="2902" y="580" />
+        <di:waypoint x="1902" y="580" />
+        <di:waypoint x="1902" y="600" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2271" y="591" width="46" height="14" />
+          <dc:Bounds x="2907" y="591" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_answer_revise" bpmnElement="f_plan_answer_revise">
-        <di:waypoint x="2641" y="775" />
-        <di:waypoint x="2641" y="580" />
-        <di:waypoint x="1266" y="580" />
-        <di:waypoint x="1266" y="600" />
+        <di:waypoint x="3277" y="775" />
+        <di:waypoint x="3277" y="580" />
+        <di:waypoint x="1902" y="580" />
+        <di:waypoint x="1902" y="600" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2431" y="558" width="46" height="14" />
+          <dc:Bounds x="3067" y="558" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toRecordTrialMerge" bpmnElement="f_toRecordTrialMerge">
-        <di:waypoint x="5154" y="1440" />
-        <di:waypoint x="5254" y="1440" />
+        <di:waypoint x="5790" y="1440" />
+        <di:waypoint x="5890" y="1440" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwTrial" bpmnElement="f_toGwTrial">
-        <di:waypoint x="5354" y="1440" />
-        <di:waypoint x="5454" y="1440" />
+        <di:waypoint x="5990" y="1440" />
+        <di:waypoint x="6090" y="1440" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trialProceed" bpmnElement="f_trialProceed">
-        <di:waypoint x="5504" y="1440" />
-        <di:waypoint x="6179" y="1440" />
-        <di:waypoint x="6179" y="665" />
+        <di:waypoint x="6140" y="1440" />
+        <di:waypoint x="6815" y="1440" />
+        <di:waypoint x="6815" y="665" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5815" y="1418" width="53" height="14" />
+          <dc:Bounds x="6451" y="1418" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trialAnswerRerun" bpmnElement="f_trialAnswerRerun">
-        <di:waypoint x="6029" y="775" />
-        <di:waypoint x="6029" y="740" />
-        <di:waypoint x="5104" y="740" />
-        <di:waypoint x="5104" y="1400" />
+        <di:waypoint x="6665" y="775" />
+        <di:waypoint x="6665" y="740" />
+        <di:waypoint x="5740" y="740" />
+        <di:waypoint x="5740" y="1400" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5544" y="718" width="46" height="14" />
+          <dc:Bounds x="6180" y="718" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainWait" bpmnElement="f_lockDrainWait">
-        <di:waypoint x="1266" y="825" />
-        <di:waypoint x="1266" y="860" />
-        <di:waypoint x="666" y="860" />
-        <di:waypoint x="666" y="665" />
+        <di:waypoint x="1902" y="825" />
+        <di:waypoint x="1902" y="860" />
+        <di:waypoint x="1327" y="860" />
+        <di:waypoint x="1327" y="665" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="922" y="838" width="88" height="14" />
+          <dc:Bounds x="1551" y="838" width="88" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_gate" bpmnElement="f_readiness_gate">
@@ -1410,141 +1537,161 @@
           <dc:Bounds x="271" y="726" width="67" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_planClaimCancel" bpmnElement="f_planClaimCancel">
+        <di:waypoint x="841" y="665" />
+        <di:waypoint x="841" y="800" />
+        <di:waypoint x="966" y="800" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="846" y="726" width="67" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_empty" bpmnElement="f_plan_empty">
-        <di:waypoint x="1666" y="615" />
-        <di:waypoint x="1666" y="522" />
+        <di:waypoint x="2302" y="615" />
+        <di:waypoint x="2302" y="522" />
         <di:waypoint x="60" y="522" />
         <di:waypoint x="60" y="878" />
-        <di:waypoint x="1796" y="878" />
-        <di:waypoint x="1796" y="940" />
-        <di:waypoint x="1816" y="940" />
+        <di:waypoint x="2432" y="878" />
+        <di:waypoint x="2432" y="940" />
+        <di:waypoint x="2452" y="940" />
         <bpmndi:BPMNLabel>
           <dc:Bounds x="-2" y="693" width="57" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_escalate" bpmnElement="f_plan_escalate">
-        <di:waypoint x="2266" y="665" />
-        <di:waypoint x="2266" y="800" />
-        <di:waypoint x="2416" y="800" />
+        <di:waypoint x="2902" y="665" />
+        <di:waypoint x="2902" y="800" />
+        <di:waypoint x="3052" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2271" y="726" width="67" height="14" />
+          <dc:Bounds x="2907" y="726" width="67" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_answer_proceed" bpmnElement="f_plan_answer_proceed">
-        <di:waypoint x="2641" y="775" />
-        <di:waypoint x="2641" y="640" />
-        <di:waypoint x="2766" y="640" />
+        <di:waypoint x="3277" y="775" />
+        <di:waypoint x="3277" y="640" />
+        <di:waypoint x="3402" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2646" y="701" width="53" height="14" />
+          <dc:Bounds x="3282" y="701" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_runTrialMerge" bpmnElement="f_runTrialMerge">
-        <di:waypoint x="4929" y="665" />
-        <di:waypoint x="4929" y="1440" />
-        <di:waypoint x="5054" y="1440" />
+        <di:waypoint x="5565" y="665" />
+        <di:waypoint x="5565" y="1440" />
+        <di:waypoint x="5690" y="1440" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4934" y="1046" width="25" height="14" />
+          <dc:Bounds x="5570" y="1046" width="25" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trialEscalate" bpmnElement="f_trialEscalate">
-        <di:waypoint x="5479" y="1415" />
-        <di:waypoint x="5479" y="800" />
-        <di:waypoint x="5604" y="800" />
+        <di:waypoint x="6115" y="1415" />
+        <di:waypoint x="6115" y="800" />
+        <di:waypoint x="6240" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5484" y="1101" width="85" height="14" />
+          <dc:Bounds x="6120" y="1101" width="85" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trialAnswerProceed" bpmnElement="f_trialAnswerProceed">
-        <di:waypoint x="6029" y="775" />
-        <di:waypoint x="6029" y="640" />
-        <di:waypoint x="6154" y="640" />
+        <di:waypoint x="6665" y="775" />
+        <di:waypoint x="6665" y="640" />
+        <di:waypoint x="6790" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6034" y="701" width="53" height="14" />
+          <dc:Bounds x="6670" y="701" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trialAnswerAbandon" bpmnElement="f_trialAnswerAbandon">
-        <di:waypoint x="6029" y="775" />
-        <di:waypoint x="6029" y="640" />
-        <di:waypoint x="6154" y="640" />
+        <di:waypoint x="6665" y="775" />
+        <di:waypoint x="6665" y="640" />
+        <di:waypoint x="6790" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5971" y="701" width="53" height="14" />
+          <dc:Bounds x="6607" y="701" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_moreWaves" bpmnElement="f_moreWaves">
-        <di:waypoint x="6529" y="665" />
-        <di:waypoint x="6529" y="800" />
-        <di:waypoint x="6686" y="800" />
+        <di:waypoint x="7165" y="665" />
+        <di:waypoint x="7165" y="800" />
+        <di:waypoint x="7322" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6534" y="726" width="35" height="14" />
+          <dc:Bounds x="7170" y="726" width="35" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toConvergeWave" bpmnElement="f_toConvergeWave">
-        <di:waypoint x="6204" y="640" />
-        <di:waypoint x="6354" y="640" />
-        <di:waypoint x="6354" y="920" />
+        <di:waypoint x="6840" y="640" />
+        <di:waypoint x="6990" y="640" />
+        <di:waypoint x="6990" y="920" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="6242" y="618" width="75" height="14" />
+          <dc:Bounds x="6878" y="618" width="75" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned_recorded" bpmnElement="f_readiness_abandoned_recorded">
         <di:waypoint x="716" y="960" />
-        <di:waypoint x="848" y="960" />
+        <di:waypoint x="823" y="960" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_done" bpmnElement="f_readiness_done">
         <di:waypoint x="516" y="800" />
         <di:waypoint x="666" y="800" />
-        <di:waypoint x="666" y="665" />
+        <di:waypoint x="666" y="680" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_planClaimCancelRecorded" bpmnElement="f_planClaimCancelRecorded">
+        <di:waypoint x="1066" y="800" />
+        <di:waypoint x="1166" y="800" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_claimReleasedAbandoned" bpmnElement="f_claimReleasedAbandoned">
+        <di:waypoint x="2352" y="800" />
+        <di:waypoint x="2452" y="800" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_claimReleasedTaskless" bpmnElement="f_claimReleasedTaskless">
+        <di:waypoint x="3152" y="960" />
+        <di:waypoint x="3259" y="960" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwEmptyAnswer" bpmnElement="f_toGwEmptyAnswer">
-        <di:waypoint x="1916" y="960" />
-        <di:waypoint x="2041" y="960" />
+        <di:waypoint x="2552" y="960" />
+        <di:waypoint x="2677" y="960" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_empty_accept" bpmnElement="f_empty_accept">
-        <di:waypoint x="2091" y="960" />
-        <di:waypoint x="2216" y="960" />
+        <di:waypoint x="2727" y="960" />
+        <di:waypoint x="2852" y="960" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2127" y="927" width="53" height="28" />
+          <dc:Bounds x="2763" y="927" width="53" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwPlanAnswer" bpmnElement="f_toGwPlanAnswer">
-        <di:waypoint x="2516" y="800" />
-        <di:waypoint x="2616" y="800" />
+        <di:waypoint x="3152" y="800" />
+        <di:waypoint x="3252" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwTrialAnswer" bpmnElement="f_toGwTrialAnswer">
-        <di:waypoint x="5704" y="800" />
-        <di:waypoint x="5804" y="800" />
+        <di:waypoint x="6340" y="800" />
+        <di:waypoint x="6440" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_resolveToTrialAnswer" bpmnElement="f_resolveToTrialAnswer">
-        <di:waypoint x="5904" y="800" />
-        <di:waypoint x="6004" y="800" />
+        <di:waypoint x="6540" y="800" />
+        <di:waypoint x="6640" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_convergedToMore" bpmnElement="f_convergedToMore">
-        <di:waypoint x="6354" y="920" />
-        <di:waypoint x="6354" y="640" />
-        <di:waypoint x="6504" y="640" />
+        <di:waypoint x="6990" y="920" />
+        <di:waypoint x="6990" y="640" />
+        <di:waypoint x="7140" y="640" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_releasedTaskless" bpmnElement="f_releasedTaskless">
-        <di:waypoint x="2316" y="960" />
-        <di:waypoint x="2448" y="960" />
+        <di:waypoint x="2952" y="960" />
+        <di:waypoint x="3052" y="960" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toLockDrainGw" bpmnElement="f_toLockDrainGw">
-        <di:waypoint x="1116" y="800" />
-        <di:waypoint x="1241" y="800" />
+        <di:waypoint x="1752" y="800" />
+        <di:waypoint x="1877" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainAbandon" bpmnElement="f_lockDrainAbandon">
-        <di:waypoint x="1291" y="800" />
-        <di:waypoint x="1416" y="800" />
+        <di:waypoint x="1927" y="800" />
+        <di:waypoint x="2052" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1327" y="778" width="53" height="14" />
+          <dc:Bounds x="1963" y="778" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockAbandonReleased" bpmnElement="f_lockAbandonReleased">
-        <di:waypoint x="1516" y="800" />
-        <di:waypoint x="1616" y="800" />
+        <di:waypoint x="2152" y="800" />
+        <di:waypoint x="2252" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockAbandonRecorded" bpmnElement="f_lockAbandonRecorded">
-        <di:waypoint x="1716" y="800" />
-        <di:waypoint x="1848" y="800" />
+        <di:waypoint x="2552" y="800" />
+        <di:waypoint x="2684" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_readiness_abandoned" bpmnElement="f_readiness_abandoned">
         <di:waypoint x="466" y="858" />
@@ -1555,189 +1702,187 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_lockDrainTimeout" bpmnElement="f_lockDrainTimeout">
-        <di:waypoint x="866" y="698" />
-        <di:waypoint x="866" y="800" />
-        <di:waypoint x="1016" y="800" />
+        <di:waypoint x="1502" y="698" />
+        <di:waypoint x="1502" y="800" />
+        <di:waypoint x="1652" y="800" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_waveMerged" bpmnElement="f_waveMerged">
-        <di:waypoint x="6704" y="818" />
-        <di:waypoint x="6704" y="1020" />
-        <di:waypoint x="2816" y="1020" />
-        <di:waypoint x="2816" y="680" />
+        <di:waypoint x="7340" y="818" />
+        <di:waypoint x="7340" y="1020" />
+        <di:waypoint x="3452" y="1020" />
+        <di:waypoint x="3452" y="680" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_sla" bpmnElement="f_plan_sla">
-        <di:waypoint x="2466" y="858" />
-        <di:waypoint x="2466" y="878" />
-        <di:waypoint x="2221" y="878" />
-        <di:waypoint x="2221" y="598" />
-        <di:waypoint x="1796" y="598" />
-        <di:waypoint x="1796" y="675" />
-        <di:waypoint x="1621" y="675" />
-        <di:waypoint x="1621" y="598" />
-        <di:waypoint x="1336" y="598" />
-        <di:waypoint x="1336" y="640" />
-        <di:waypoint x="1316" y="640" />
+        <di:waypoint x="3102" y="858" />
+        <di:waypoint x="3102" y="878" />
+        <di:waypoint x="2857" y="878" />
+        <di:waypoint x="2857" y="758" />
+        <di:waypoint x="1857" y="758" />
+        <di:waypoint x="1857" y="678" />
+        <di:waypoint x="1972" y="678" />
+        <di:waypoint x="1972" y="640" />
+        <di:waypoint x="1952" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1928" y="603" width="81" height="28" />
+          <dc:Bounds x="2357" y="725" width="81" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trial_sla" bpmnElement="f_trial_sla">
-        <di:waypoint x="5654" y="858" />
-        <di:waypoint x="5654" y="878" />
-        <di:waypoint x="5174" y="878" />
-        <di:waypoint x="5174" y="1440" />
-        <di:waypoint x="5154" y="1440" />
+        <di:waypoint x="6290" y="858" />
+        <di:waypoint x="6290" y="878" />
+        <di:waypoint x="5810" y="878" />
+        <di:waypoint x="5810" y="1440" />
+        <di:waypoint x="5790" y="1440" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="5377" y="845" width="74" height="28" />
+          <dc:Bounds x="6013" y="845" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNShape id="BPMNShape_w_start" bpmnElement="w_start">
-        <dc:Bounds x="3006" y="382" width="36" height="36" />
+        <dc:Bounds x="3642" y="382" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3007" y="423" width="34" height="14" />
+          <dc:Bounds x="3643" y="423" width="34" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_caps-prepare" bpmnElement="caps-prepare">
-        <dc:Bounds x="3142" y="360" width="100" height="80" />
+        <dc:Bounds x="3778" y="360" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_w_gw_needs" bpmnElement="w_gw_needs" isMarkerVisible="true">
-        <dc:Bounds x="3342" y="375" width="50" height="50" />
+        <dc:Bounds x="3978" y="375" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3390" y="430" width="74" height="28" />
+          <dc:Bounds x="4026" y="430" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_w_gw_caps" bpmnElement="w_gw_caps" isMarkerVisible="true">
-        <dc:Bounds x="3492" y="535" width="50" height="50" />
+        <dc:Bounds x="4128" y="535" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3478" y="502" width="78" height="28" />
+          <dc:Bounds x="4114" y="502" width="78" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_wait-caps-resolved" bpmnElement="wait-caps-resolved">
-        <dc:Bounds x="3642" y="542" width="36" height="36" />
+        <dc:Bounds x="4278" y="542" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3616" y="583" width="88" height="42" />
+          <dc:Bounds x="4252" y="583" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_wait-caps-timeout" bpmnElement="wait-caps-timeout">
-        <dc:Bounds x="3642" y="702" width="36" height="36" />
+        <dc:Bounds x="4278" y="702" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3618" y="743" width="84" height="42" />
+          <dc:Bounds x="4254" y="743" width="84" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_implement-cell-call" bpmnElement="implement-cell-call">
-        <dc:Bounds x="4328" y="360" width="100" height="80" />
+        <dc:Bounds x="4964" y="360" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_record-task-implementing" bpmnElement="record-task-implementing">
-        <dc:Bounds x="4128" y="840" width="100" height="80" />
+        <dc:Bounds x="4764" y="840" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_feature-escalation" bpmnElement="feature-escalation">
-        <dc:Bounds x="3778" y="680" width="100" height="80" />
+        <dc:Bounds x="4414" y="680" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_w_gw_answer" bpmnElement="w_gw_answer" isMarkerVisible="true">
-        <dc:Bounds x="3978" y="695" width="50" height="50" />
+        <dc:Bounds x="4614" y="695" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3975" y="676" width="56" height="14" />
+          <dc:Bounds x="4611" y="676" width="56" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_w_end" bpmnElement="w_end">
-        <dc:Bounds x="4528" y="382" width="36" height="36" />
+        <dc:Bounds x="5164" y="382" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4473" y="423" width="66" height="14" />
+          <dc:Bounds x="5109" y="423" width="66" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_feature_sla" bpmnElement="be_feature_sla">
-        <dc:Bounds x="3810" y="742" width="36" height="36" />
+        <dc:Bounds x="4446" y="742" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3786" y="803" width="84" height="14" />
+          <dc:Bounds x="4422" y="803" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_w_toCapsPrepare" bpmnElement="w_toCapsPrepare">
-        <di:waypoint x="3042" y="400" />
-        <di:waypoint x="3142" y="400" />
+        <di:waypoint x="3678" y="400" />
+        <di:waypoint x="3778" y="400" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_toNeedsGw" bpmnElement="w_toNeedsGw">
-        <di:waypoint x="3242" y="400" />
-        <di:waypoint x="3342" y="400" />
+        <di:waypoint x="3878" y="400" />
+        <di:waypoint x="3978" y="400" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_noNeeds" bpmnElement="w_noNeeds">
-        <di:waypoint x="3392" y="400" />
-        <di:waypoint x="4328" y="400" />
+        <di:waypoint x="4028" y="400" />
+        <di:waypoint x="4964" y="400" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3844" y="378" width="32" height="14" />
+          <dc:Bounds x="4480" y="378" width="32" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_toEnd" bpmnElement="w_toEnd">
-        <di:waypoint x="4428" y="400" />
-        <di:waypoint x="4528" y="400" />
+        <di:waypoint x="5064" y="400" />
+        <di:waypoint x="5164" y="400" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4425" y="458" width="87" height="14" />
+          <dc:Bounds x="5061" y="458" width="87" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_capsToWait" bpmnElement="w_capsToWait">
-        <di:waypoint x="3542" y="560" />
-        <di:waypoint x="3642" y="560" />
+        <di:waypoint x="4178" y="560" />
+        <di:waypoint x="4278" y="560" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_capsResolved" bpmnElement="w_capsResolved">
-        <di:waypoint x="3678" y="560" />
-        <di:waypoint x="4378" y="560" />
-        <di:waypoint x="4378" y="440" />
+        <di:waypoint x="4314" y="560" />
+        <di:waypoint x="5014" y="560" />
+        <di:waypoint x="5014" y="440" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_abandon" bpmnElement="w_abandon">
-        <di:waypoint x="4028" y="720" />
-        <di:waypoint x="4546" y="720" />
-        <di:waypoint x="4546" y="418" />
+        <di:waypoint x="4664" y="720" />
+        <di:waypoint x="5182" y="720" />
+        <di:waypoint x="5182" y="418" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4261" y="698" width="53" height="14" />
+          <dc:Bounds x="4897" y="698" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_toWaitCaps" bpmnElement="w_toWaitCaps">
-        <di:waypoint x="3367" y="425" />
-        <di:waypoint x="3367" y="560" />
-        <di:waypoint x="3492" y="560" />
+        <di:waypoint x="4003" y="425" />
+        <di:waypoint x="4003" y="560" />
+        <di:waypoint x="4128" y="560" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3372" y="486" width="39" height="14" />
+          <dc:Bounds x="4008" y="486" width="39" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_capsToTimeout" bpmnElement="w_capsToTimeout">
-        <di:waypoint x="3517" y="585" />
-        <di:waypoint x="3517" y="720" />
-        <di:waypoint x="3642" y="720" />
+        <di:waypoint x="4153" y="585" />
+        <di:waypoint x="4153" y="720" />
+        <di:waypoint x="4278" y="720" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_answerLoop" bpmnElement="w_answerLoop">
-        <di:waypoint x="4003" y="745" />
-        <di:waypoint x="4003" y="880" />
-        <di:waypoint x="4128" y="880" />
+        <di:waypoint x="4639" y="745" />
+        <di:waypoint x="4639" y="880" />
+        <di:waypoint x="4764" y="880" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="4008" y="806" width="49" height="14" />
+          <dc:Bounds x="4644" y="806" width="49" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_capsTimeout" bpmnElement="w_capsTimeout">
-        <di:waypoint x="3678" y="720" />
-        <di:waypoint x="3778" y="720" />
+        <di:waypoint x="4314" y="720" />
+        <di:waypoint x="4414" y="720" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3697" y="698" width="63" height="14" />
+          <dc:Bounds x="4333" y="698" width="63" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_toAnswerGw" bpmnElement="w_toAnswerGw">
-        <di:waypoint x="3878" y="720" />
-        <di:waypoint x="3978" y="720" />
+        <di:waypoint x="4514" y="720" />
+        <di:waypoint x="4614" y="720" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_resetDone" bpmnElement="w_resetDone">
-        <di:waypoint x="4228" y="880" />
-        <di:waypoint x="4584" y="880" />
-        <di:waypoint x="4584" y="362" />
-        <di:waypoint x="4428" y="362" />
+        <di:waypoint x="4864" y="880" />
+        <di:waypoint x="5220" y="880" />
+        <di:waypoint x="5220" y="362" />
+        <di:waypoint x="5064" y="362" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_w_sla" bpmnElement="w_sla">
-        <di:waypoint x="3828" y="778" />
-        <di:waypoint x="3828" y="798" />
-        <di:waypoint x="3322" y="798" />
-        <di:waypoint x="3322" y="355" />
-        <di:waypoint x="4508" y="355" />
-        <di:waypoint x="4508" y="400" />
-        <di:waypoint x="4528" y="400" />
+        <di:waypoint x="4464" y="778" />
+        <di:waypoint x="4464" y="798" />
+        <di:waypoint x="3958" y="798" />
+        <di:waypoint x="3958" y="355" />
+        <di:waypoint x="5144" y="355" />
+        <di:waypoint x="5144" y="400" />
+        <di:waypoint x="5164" y="400" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3229" y="563" width="88" height="28" />
+          <dc:Bounds x="3865" y="563" width="88" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
@@ -1873,16 +2018,28 @@
           <dc:Bounds x="418" y="76" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll" bpmnElement="pf_wait_poll">
-        <dc:Bounds x="566" y="262" width="36" height="36" />
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll-or-wake" bpmnElement="pf_wait_poll-or-wake" isMarkerVisible="true">
+        <dc:Bounds x="566" y="255" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="550" y="229" width="68" height="28" />
+          <dc:Bounds x="547" y="194" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll-wake" bpmnElement="pf_wait_poll-wake">
+        <dc:Bounds x="716" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="689" y="375" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pf_wait_poll" bpmnElement="pf_wait_poll">
+        <dc:Bounds x="716" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="700" y="229" width="68" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_pf_loop_end" bpmnElement="pf_loop_end">
-        <dc:Bounds x="566" y="102" width="36" height="36" />
+        <dc:Bounds x="573" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="544" y="143" width="80" height="14" />
+          <dc:Bounds x="551" y="143" width="80" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_loop_toProbe" bpmnElement="pf_loop_toProbe">
@@ -1895,10 +2052,20 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_loop_ready" bpmnElement="pf_loop_ready">
         <di:waypoint x="466" y="120" />
-        <di:waypoint x="566" y="120" />
+        <di:waypoint x="573" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="497" y="98" width="39" height="14" />
+          <dc:Bounds x="500" y="98" width="39" height="14" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_pollBack" bpmnElement="pf_pollBack">
+        <di:waypoint x="734" y="298" />
+        <di:waypoint x="734" y="325" />
+        <di:waypoint x="266" y="325" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_toTimer" bpmnElement="pf_wait_poll_toTimer">
+        <di:waypoint x="616" y="280" />
+        <di:waypoint x="716" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_pf_notReady" bpmnElement="pf_notReady">
         <di:waypoint x="441" y="145" />
@@ -1908,10 +2075,15 @@
           <dc:Bounds x="446" y="206" width="64" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_pf_pollBack" bpmnElement="pf_pollBack">
-        <di:waypoint x="584" y="298" />
-        <di:waypoint x="584" y="318" />
-        <di:waypoint x="266" y="318" />
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_toWake" bpmnElement="pf_wait_poll_toWake">
+        <di:waypoint x="591" y="305" />
+        <di:waypoint x="591" y="440" />
+        <di:waypoint x="716" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_pf_wait_poll_woken" bpmnElement="pf_wait_poll_woken">
+        <di:waypoint x="734" y="458" />
+        <di:waypoint x="734" y="478" />
+        <di:waypoint x="266" y="478" />
         <di:waypoint x="266" y="160" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>

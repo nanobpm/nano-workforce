@@ -443,6 +443,13 @@ export const ENV_CONTRACTS = {
     semantics: "Whether to merge with admin override (1/0).",
     default: "0",
   },
+  NANO_PR_GITHUB_HTTP_CLIENT: {
+    category: "env",
+    name: "NANO_PR_GITHUB_HTTP_CLIENT",
+    owner: "app/githubHttpClient.ts",
+    semantics: "On the gh transport, serve submit-path GitHub reads from the shared in-process keep-alive client (on|off).",
+    default: "on",
+  },
   NANO_PR_GITHUB_TRANSPORT: {
     category: "env",
     name: "NANO_PR_GITHUB_TRANSPORT",
@@ -744,6 +751,14 @@ export function readEnvOr(
 // ---------------------------------------------------------------------------------------------
 
 export const WIRE_CONTRACTS = {
+  "relay.produce.processInstanceKey": {
+    category: "wire",
+    name: "relay.produce.processInstanceKey",
+    owner: "app/agentic/families/relay.family.ts",
+    semantics:
+      "Optional enrichment of the `relay.produce` frame (issue #1874): the harness that activated the job sends the job's owning engine `processInstanceKey`, so the relay scopes the stream's engine reconcile (#1509) from its first frame instead of racing the activation-poll attempt ledger. Read once per stream (the first non-blank value wins). Absent on older workers: the resolver then falls back to the attempt ledger and a keyed `/v2/jobs/search` by jobKey through the ONE `processInstanceOf` seam (app/agentic/element-instance.ts). Consume this ONE field — do not add a synonym.",
+    shape: '{ op: "produce", incarnation: number, stream: string, offset: number, chunk: string, processInstanceKey?: string }',
+  },
   "relay.produce": {
     category: "wire",
     name: "relay.produce",
@@ -802,6 +817,15 @@ export const WIRE_CONTRACTS = {
       "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent, per the ONE per-command-class table `ghCommandPool` in app/githubUsage.ts (`core` for `api rest` and REST-backed porcelain such as `run *`, `workflow *`, `release *` except `release list`, `pr diff`; `graphql` by default, including the GraphQL-backed `release list` / `gist list` / `ruleset list`, issue #1429). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
     shape:
       "{ records: Array<{ ts: string /* ISO */, host: string, worker: string, jobType: string, jobKey?: string, repo?: string, command: string /* normalised class */, pool: string, exitCode: number, rateLimited: boolean, durationMs: number, cost?: number }> } → { accepted: number, rejected: Array<{ index: number, error: string }> }",
+  },
+  "hostMemory.v1": {
+    category: "wire",
+    name: "hostMemory.v1",
+    owner: "app/hostMemory.ts (validateHostMemorySample, consumer); jwulf/c8ctl-plugin-nano supervisor (producer)",
+    semantics:
+      "Batch of simultaneous host-memory samples a worker host's supervisor POSTs to `/app/api/agentic/host-memory` (operation `ingestHostMemorySamples`, issue #1824) so Velocity Capacity can show host memory pressure, sampled concurrent worker RSS and swap per host — independent of per-command peak RSS. Worker-authenticated, fail-closed: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. Every field is REQUIRED; a metric the platform cannot read is `null`, never omitted or zeroed. Numbers are finite and nonnegative; byte/count fields are integers. `sampledAt` is UTC ISO (`…Z`), at most 5 min in the future and within the 30-day retention. `pressure` is the normalised `normal`/`warning`/`critical` (or null) and `pressureSource` names the platform signal it came from (required when pressure is set). `workerTreeRssBytes` is the summed RSS of the live worker process trees AT `sampledAt` — an estimate (shared pages count per process); `missingWorkerCount` workers could not be measured. `host` must be an enrolled worker host AND the host of the caller's per-host key (`x-host-key`, operator-provisioned with `npm run host-key:issue` and read from the supervisor config — there is no issuing endpoint; app/hostIdentity.ts, issue #1833); a sample for any other host is rejected. Unknown fields are rejected, so raw commands, paths or PID lists never cross. Duplicates per (host, sampledAt) are ignored; samples for one host must be ≥10s apart; ≤1000 samples per batch. An unsupported `version` is rejected per sample (mixed-version batches keep their v1 samples). The fixture docs/fixtures/host-memory-v1.json is the producer's conformance sample. Consume this ONE shape — do not re-declare a synonym.",
+    shape:
+      '{ samples: Array<{ version: 1, host: string, sampledAt: string /* UTC ISO */, source: string, totalBytes: number|null, availableBytes: number|null, workerTreeRssBytes: number|null, workerCount: number|null, missingWorkerCount: number|null, swapUsedBytes: number|null, swapInBytesPerSec: number|null, swapOutBytesPerSec: number|null, pressure: "normal"|"warning"|"critical"|null, pressureSource: string|null }> } → { accepted: number, duplicates: number, rejected: Array<{ index: number, error: string }> }',
   },
   DeliveryGraph: {
     category: "wire",

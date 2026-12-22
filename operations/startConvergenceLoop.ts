@@ -25,10 +25,20 @@ import { submitPr } from "../app/prSubmit.ts";
 import { clampRounds } from "../app/rounds.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
 import { MAX_ROUNDS } from "../app/serviceConfig.ts";
+import { timeStep, withSubmitTimer } from "../app/submitTimings.ts";
 import { assertAdoptableHead, defaultAdoptHeadReader } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startConvergenceLoop", async ({ body }, app) => {
+export default defineOperation("startConvergenceLoop", async (input, app) =>
+  // Per-step submit timings (issue #1858): total + each step, warning above ~2 s.
+  withSubmitTimer("start-convergence", () => startConvergence(input, app), {
+    info: (m) => app.log.info(m),
+    warn: (m) => app.log.warn(m),
+  }));
+
+type Handler = Parameters<typeof defineOperation<"startConvergenceLoop">>[1];
+
+async function startConvergence(...[{ body }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -47,8 +57,8 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   // (`assertAdoptableHead`). An unreadable head (transport down) fails open to the loop, whose
   // `capture-head` task applies the same check.
   try {
-    await assertAdoptableHead(parsed.repo, parsed.number, (repo, number) =>
-      defaultAdoptHeadReader(repo, number).catch(() => null), "converged");
+    await timeStep("fork-preflight", () => assertAdoptableHead(parsed.repo, parsed.number, (repo, number) =>
+      defaultAdoptHeadReader(repo, number).catch(() => null), "converged"));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     app.log.warn("start-convergence rejected: cross-repo (fork) PR the loop cannot push to", { prKey: parsed.prKey, message });
@@ -191,4 +201,4 @@ export default defineOperation("startConvergenceLoop", async ({ body }, app) => 
   }
   warnings.push(...customInstructionsWarnings(body.customInstructions));
   return { status: 201, body: { ...withProcessInstanceKey(result), outcome: "started", warnings } };
-});
+}
