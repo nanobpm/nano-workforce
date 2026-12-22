@@ -156,7 +156,10 @@ export function recordSliceProcess(data: DataLayer | undefined, processInstanceK
 
 export function makeHandler(probe: HeadProbe): AppJobHandler<In, Record<string, unknown>> {
   return async (job, app) => {
-    await recordSliceProcess(app?.data, job.processInstanceKey, job.variables.subjectKey, sliceTaskId(job.variables.task));
+    // A feature run (`claimIssue` true) shares the subject-key namespace with plan tasks (`issue-5`),
+    // so it must never link to a retained plan task and steal attribution from its feature root.
+    if (job.variables.claimIssue !== true)
+      await recordSliceProcess(app?.data, job.processInstanceKey, job.variables.subjectKey, sliceTaskId(job.variables.task));
     const claims = sliceClaimsOf(job.variables);
     const branchCreate = sliceBranchCreate(sliceTaskId(job.variables.task));
     if (branchCreate === null) return { [SLICE_BRANCH_ABSENT_VAR]: false, [SLICE_CLAIMS_VAR]: claims };
