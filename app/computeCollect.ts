@@ -471,6 +471,17 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
   const nowIso = now.toISOString();
   const result: ComputePassResult = { discovered: 0, runsRead: 0, itemsWritten: 0, finalized: 0, partial: false, budgetExhausted: false, errors: 0 };
 
+  // ── Run retention (issue #1605), BEFORE this pass attempts any run: an attempt rewrites updated_at,
+  // so pruning afterwards would keep a run with no last_updated_date alive forever. Runs age out by
+  // engine activity (else their own write time) whether or not they ever finalized — engine history is
+  // long expired by then, so a never-finalized run can make no further progress.
+  const runCutoff = new Date(now.getTime() - COMPUTE_DETAIL_RETENTION_DAYS * 86_400_000).toISOString();
+  const staleRuns = "SELECT agent_instance_key FROM compute_collect_runs WHERE COALESCE(last_updated_date, updated_at) < ?";
+  inTransaction(db, () => {
+    db.run(`DELETE FROM compute_tool_calls WHERE agent_instance_key IN (${staleRuns})`, [runCutoff]);
+    db.run(`DELETE FROM compute_collect_runs WHERE agent_instance_key IN (${staleRuns})`, [runCutoff]);
+  });
+
   const fail = (stage: ComputeStage, err: unknown): string => {
     const code = errCode(stage, err);
     result.errors += 1;
@@ -642,9 +653,9 @@ export async function collectComputeUsage(deps: ComputeCollectDeps): Promise<Com
   const cutoff = new Date(now.getTime() - COMPUTE_DETAIL_RETENTION_DAYS * 86_400_000).toISOString();
   const pending = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM compute_collect_runs WHERE finalized = 0")[0]?.n ?? 0;
   inTransaction(db, () => {
-    db.run("DELETE FROM compute_command_usage WHERE produced_at IS NOT NULL AND produced_at < ?", [cutoff]);
-    db.run("DELETE FROM compute_tool_calls WHERE agent_instance_key IN (SELECT agent_instance_key FROM compute_collect_runs WHERE finalized = 1 AND last_updated_date < ?)", [cutoff]);
-    db.run("DELETE FROM compute_collect_runs WHERE finalized = 1 AND last_updated_date < ?", [cutoff]);
+    // Age every row by its best timestamp: produced_at, else the row's own write time (issue #1605 —
+    // a NULL produced_at must not exempt a row from retention).
+    db.run("DELETE FROM compute_command_usage WHERE COALESCE(produced_at, updated_at) < ?", [cutoff]);
     const lag = watermark === null ? null : Math.max(0, now.getTime() - Date.parse(watermark));
     db.run(
       `INSERT INTO compute_collect_state (id, watermark, last_pass_at, last_complete_at, lag_ms, partial, budget_exhausted, last_error, runs_pending,

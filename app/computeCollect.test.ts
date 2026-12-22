@@ -634,3 +634,36 @@ test("issue #1706: wrapped test invocations reach the breakdown as tests; real m
   const dump = JSON.stringify(raw.prepare("SELECT * FROM compute_command_usage").all()) + JSON.stringify(raw.prepare("SELECT * FROM compute_tool_calls").all());
   assert(!dump.includes("PIPESTATUS") && !dump.includes("engine-core") && !dump.includes("ionice"), dump);
 });
+
+test("issue #1605: retention prunes usage rows with a NULL produced_at by their write time", async () => {
+  const { db } = freshDb();
+  const old = "2026-01-01T00:00:00.000Z";
+  db.run(
+    `INSERT INTO compute_command_usage (agent_instance_key, history_item_key, produced_at, commit_status, measurement_state, collected_at, updated_at)
+     VALUES ('OLD', '1', NULL, 'COMMITTED', 'absent', ?, ?), ('NEW', '1', NULL, 'COMMITTED', 'absent', ?, ?)`,
+    [old, old, NOW.toISOString(), NOW.toISOString()],
+  );
+  await collectComputeUsage({ db, engine: fakeEngine({ instances: [], history: new Map() }).engine, now: NOW });
+  const keys = db.all<{ k: string }>("SELECT agent_instance_key AS k FROM compute_command_usage").map((r) => r.k);
+  assertEquals(keys, ["NEW"]);
+});
+
+test("issue #1605: retention prunes never-finalized runs and their tool calls by age", async () => {
+  const { db } = freshDb();
+  const old = "2026-01-01T00:00:00.000Z";
+  const fresh = "2026-12-19T00:00:00.000Z";
+  for (const [k, lud, upd] of [
+    ["STALE", old, NOW.toISOString()],
+    ["STALE_NULL", null, old],
+    ["LIVE", fresh, NOW.toISOString()],
+  ]) {
+    db.run("INSERT INTO compute_collect_runs (agent_instance_key, last_updated_date, finalized, updated_at) VALUES (?, ?, 0, ?)", [k, lud, upd]);
+    db.run(
+      "INSERT INTO compute_tool_calls (agent_instance_key, history_item_key, activation_key, tool_call_id, command_family, command_kind, command_scope) VALUES (?, '1', 'a', 'c', 'x', 'y', 'z')",
+      [k],
+    );
+  }
+  await collectComputeUsage({ db, engine: fakeEngine({ instances: [], history: new Map() }).engine, now: NOW });
+  assertEquals(db.all<{ k: string }>("SELECT agent_instance_key AS k FROM compute_collect_runs ORDER BY k").map((r) => r.k), ["LIVE"]);
+  assertEquals(db.all<{ k: string }>("SELECT agent_instance_key AS k FROM compute_tool_calls ORDER BY k").map((r) => r.k), ["LIVE"]);
+});

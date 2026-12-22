@@ -62,8 +62,9 @@ stage (discovery, history read or write) marks the pass partial and sets `last_e
 
 ## Retention
 
-Detail rows are kept for **90 days** (`COMPUTE_DETAIL_RETENTION_DAYS`) by `produced_at`. Finalized
-cursor rows older than that are pruned too. Aggregates built on this projection should be rolled up
+Detail rows are kept for **90 days** (`COMPUTE_DETAIL_RETENTION_DAYS`) by `produced_at` (or, when that is
+missing, the row's write time). Collection cursor rows (finalized or not) and their tool-call rows
+age out by the engine's last-update time (else their write time) too. Aggregates built on this projection should be rolled up
 before detail expires.
 
 ## Backfill
