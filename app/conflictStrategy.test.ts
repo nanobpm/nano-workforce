@@ -80,3 +80,11 @@ test("resolveKnownConflictStrategy: unknown detection is null, never merge (#153
   assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.resolve(false) }), "merge");
   assertEquals(await resolveKnownConflictStrategy("o/r", "main", { env, requiresLinearHistory: () => Promise.resolve(true) }), "rebase");
 });
+
+test("both briefs tell the agent to renumber its own colliding migration, never a base one (#1909)", () => {
+  for (const s of ["merge", "rebase"] as const) {
+    const brief = renderConflictStrategyBrief(s);
+    assert(brief.includes("renumber **this PR's own, not-yet-merged** migration"));
+    assert(brief.includes("Never renumber a migration that is already on the base"));
+  }
+});

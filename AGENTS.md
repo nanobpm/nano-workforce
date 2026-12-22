@@ -359,7 +359,7 @@ Migrations live in `db/migrations/*.sql` and are **auto-applied on boot** from
   agent compute "the next free" prefix. (This is the same "coarsen parallel work on
   a shared surface" principle as the one-task-owns-each-`.bpmn` rule above — a
   migration-prefix block is a shared numbering surface just like a `.bpmn`
-  diagram.) Two files must never share a prefix; `npm run check:migrations`
+  diagram.) When two *open* PRs still collide, the one that lands second renumbers: after merging `main` into it, run `npm run renumber:migrations` (issue #1909), which moves this branch's own unmerged migration to the next free prefix and rewrites references to its old filename — it never touches a migration already on `main`. The converge loop's branch-updating agents (rebase, fix-ci, review round) are told to do this via the conflict-strategy brief. Two files must never share a prefix; `npm run check:migrations`
   (a CI gate) enforces this and fails the build on any new duplicate. Because a
   **merge-skew** prefix collision only exists in the *union* of two branches (a
   single branch that adds two same-prefix files is a self-collision

@@ -214,7 +214,8 @@ export function collisionErrorsFromFiles(files: readonly string[]): string[] {
           `(check origin/main, not your branch point).`
         : `  prefix ${prefix} is used by ${group.length} files: ${[...group].sort().join(", ")} — ` +
           `two migrations cannot share an apply-order slot. Renumber the newer one to the next ` +
-          `free prefix (check origin/main, not your branch point).`,
+          `free prefix (check origin/main, not your branch point; "npm run renumber:migrations" renumbers this ` +
+          `branch's own migration).`,
     );
   }
 
