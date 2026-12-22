@@ -13,6 +13,7 @@
           <nano:extend name="target" type="string" optional="true" />
           <nano:extend name="dedupeKey" type="string" optional="true" />
           <nano:extend name="deliveryRunKey" type="string" optional="true" />
+          <nano:extend name="nodeElement" type="string" optional="true" />
           <nano:reference name="payload" ref="ConvergeEnrollPayload" optional="true" />
           <nano:reference name="boundFacts" ref="ConvergeEnrollBoundFact" list="true" optional="true" />
         </nano:shape>

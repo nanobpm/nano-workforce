@@ -4341,6 +4341,10 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   const enroll = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`), r.bpmn.indexOf(`</bpmn:callActivity>`, r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`)));
   assert(enroll.includes(`<zeebe:calledElement processId="converge-cell" propagateAllChildVariables="false" />`), "the enrollment calls the shared converge cell (#1813)");
   assert(enroll.includes('target="deliveryRunKey"'), "the enrollment passes the delivery-run key into the called cell (#1813)");
+  // PR #1907 review: bound from the runner seed, never the bare `runKey` an agent `runKey` emit would shadow.
+  assert(enroll.includes(`source="=nodeInputs.${el}.enrollment.runKey" target="deliveryRunKey"`), "the delivery-run key is bound from nodeInputs");
+  assert(!enroll.includes("then runKey else"), "the enrollment never reads the (emit-shadowable) bare runKey");
+  assert(enroll.includes(`<zeebe:input source='="${el}"' target="nodeElement" />`), "the enrollment names its caller node for progress attribution");
   for (const v of ["connectorOutcome", "connectorDedupeKey", "connectorDetail"]) assert(enroll.includes(`target="${v}" />`), `the cell returns ${v}`);
   // It is seated BETWEEN the contract gate's success flow and the node end: the gate no longer flows
   // straight to the end; the enrollment flows there instead.

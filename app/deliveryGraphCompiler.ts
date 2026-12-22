@@ -3343,7 +3343,11 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     `            <zeebe:input source="=nodeInputs.${el}.enrollment.dedupeKey" target="dedupeKey" />`,
     // The delivery-run key: the connector job runs in the CALLED instance, so it resolves the owning run
     // (lineage root + steward opt-in) by this key rather than by its own process instance.
-    '            <zeebe:input source="=if (is defined(runKey)) then runKey else null" target="deliveryRunKey" />',
+    // Bound from the runner seed, never the bare `runKey`: an agent `runKey` emit would shadow the
+    // owning run key with its node-local value (PR #1907 review).
+    `            <zeebe:input source="=nodeInputs.${el}.enrollment.runKey" target="deliveryRunKey" />`,
+    // The caller node, so graph progress attributes a child incident onto `<el>_enroll`.
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
     // Only the connector's fixed result metadata comes back (node-local on the subProcess).
     ...CONNECTOR_RESULT_VARS.map((v) => `            <zeebe:output source="=if (is defined(${v})) then ${v} else null" target="${v}" />`),
     "          </zeebe:ioMapping>",
