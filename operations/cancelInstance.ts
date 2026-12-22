@@ -42,6 +42,8 @@ import { cancelInstanceReconciling } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { parseIssue } from "../app/issueParse.ts";
+import { parsePr } from "../app/prParse.ts";
 import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/prTermination.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
 import {
@@ -86,21 +88,68 @@ export default defineOperation("cancelInstance", async ({ req, body, caller }, a
   return cancelTrackedRun(app, body, "/actions/cancel", caller);
 });
 
-/** The `owner/repo` a run instance works on (its `repo` process variable): `null` when the run is
- *  genuinely repository-free (no `repo` variable), `undefined` when the lookup FAILED or the value is
- *  malformed — the caller then fails closed rather than skipping the access check. */
-async function instanceRepo(app: AppApi, processInstanceKey: string): Promise<string | null | undefined> {
+const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
+
+function repoOrNull(v: unknown): string | null {
+  return typeof v === "string" && REPO_RE.test(v.trim()) ? v.trim() : null;
+}
+
+/** Every repository a delivery-graph run's steps work on, from its seeded `nodeInputs` (each step's
+ *  repo lock and claim repo — the SAME resolution the runner uses to provision clones). `[]` only for a
+ *  genuinely repository-free (`repoless`) run; `undefined` when the variable cannot be read. */
+async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promise<string[] | undefined> {
   try {
-    const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });
-    if (rows.length === 0) return null;
+    const rows = await app.engine.searchVariables({ processInstanceKey, name: "nodeInputs" });
+    if (rows.length === 0) return undefined;
+    const repos = new Set<string>();
     for (const r of rows) {
       const v: unknown = JSON.parse(r.value);
-      if (typeof v === "string" && /^[^/\s]+\/[^/\s]+$/.test(v.trim())) return v.trim();
+      if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+      for (const input of Object.values(v)) {
+        if (!input || typeof input !== "object") continue;
+        const lock: unknown = Reflect.get(input, "lock");
+        const lockRepo = lock && typeof lock === "object" ? repoOrNull(Reflect.get(lock, "repo")) : null;
+        if (lockRepo) repos.add(lockRepo);
+        const claimRepo = repoOrNull(Reflect.get(input, "claimRepo"));
+        if (claimRepo) repos.add(claimRepo);
+      }
     }
-    return undefined;
+    return [...repos];
   } catch {
     return undefined;
   }
+}
+
+/** The repositories a run works on, for the write-access check (issue #1189). Resolved from the
+ *  tracked run's metadata: the instance's `repo` variable, else the tracked row's `repo` / PR / issue
+ *  key, else (a delivery-graph run) its steps' repos. `[]` means the run is genuinely repository-free;
+ *  `undefined` means the lookup FAILED — the caller then fails closed rather than skipping the check. */
+export async function runRepos(app: AppApi, processInstanceKey: string, record: { table: string; row: Record<string, unknown> } | null): Promise<string[] | undefined> {
+  let variable: string | null = null;
+  try {
+    const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });
+    for (const r of rows) {
+      const v = repoOrNull(JSON.parse(r.value));
+      if (v) variable = v;
+      else return undefined; // a present but malformed `repo` is a failed lookup, never "no repo"
+    }
+  } catch {
+    return undefined;
+  }
+  if (variable) return [variable];
+  if (record) {
+    const fromRow =
+      repoOrNull(record.row.repo) ??
+      (typeof record.row.pr_key === "string" ? (parsePr(record.row.pr_key)?.repo ?? null) : null) ??
+      (typeof record.row.plan_key === "string" ? (parseIssue(record.row.plan_key)?.repo ?? null) : null) ??
+      (typeof record.row.feature_key === "string" ? (parseIssue(record.row.feature_key)?.repo ?? null) : null) ??
+      (typeof record.row.subject_key === "string" ? (parseIssue(record.row.subject_key)?.repo ?? null) : null);
+    if (fromRow) return [fromRow];
+    if (record.table === "delivery_graph_runs") return deliveryRunRepos(app, processInstanceKey);
+  }
+  // No repository anywhere in the tracked metadata of a non-delivery run: we cannot tell a repo-free
+  // run from a lost one, so fail closed.
+  return undefined;
 }
 
 /** The ONE record-consistent cancel implementation shared by every cancel door (this guarded API/MCP
@@ -127,19 +176,6 @@ export async function cancelTrackedRun(
     return { status: 400, body: { error: "processInstanceKey is required and must be a string" } };
   }
 
-  // Issue #1189: a verified user must also have write access to the run's repo on GitHub (Camunda has
-  // no "repo" resource). The repo is the instance's `repo` variable; auth off → skipped, unchanged.
-  if (caller && caller.kind === "user") {
-    const repo = await instanceRepo(app, processInstanceKey);
-    if (repo === undefined) {
-      return { status: 403, body: { error: "Insufficient permissions: could not establish the run's repository to verify write access" } };
-    }
-    if (repo) {
-      const access = await repoAccess.check(caller, repo);
-      if (!access.ok) return { status: access.status, body: access.body };
-    }
-  }
-
   // Resolve which tracked aggregate (PR / plan / feature run / …) this key belongs to BEFORE we touch
   // the engine (issue #705). A key that maps to NO tracked record is a clean 404 no-op — we neither
   // cancel an instance we don't track nor report a silent `reconciled:0` success. Only meaningful with
@@ -151,6 +187,7 @@ export async function cancelTrackedRun(
   // signal that distinguishes a FRESH termination (this cancel ended a live run → commit its
   // provenance) from a retry over an already-terminal run (never re-attribute; PR #996 review).
   let resolvedRecordActive = false;
+  let resolvedRecord: { table: string; row: Record<string, unknown> } | null = null;
   if (canResolveRecord) {
     const record = await resolveTrackedInstance(app.data, processInstanceKey);
     if (!record) {
@@ -172,6 +209,21 @@ export async function cancelTrackedRun(
     }
     resolvedTable = record.table;
     resolvedRecordActive = record.active;
+    resolvedRecord = record;
+  }
+
+  // Issue #1189: a verified user must also have write access to EVERY repo the run works on (Camunda
+  // has no "repo" resource), resolved from the tracked run's metadata. A failed lookup fails closed;
+  // only a genuinely repository-free run skips the check. Auth off → skipped, unchanged.
+  if (caller && caller.kind === "user") {
+    const repos = await runRepos(app, processInstanceKey, resolvedRecord);
+    if (repos === undefined) {
+      return { status: 403, body: { error: "Insufficient permissions: could not establish the run's repository to verify write access" } };
+    }
+    for (const repo of repos) {
+      const access = await repoAccess.check(caller, repo);
+      if (!access.ok) return { status: access.status, body: access.body };
+    }
   }
 
   // Operator-cancel provenance (issue #994): record WHO/WHEN/WHY BEFORE the engine cancel, so a crash

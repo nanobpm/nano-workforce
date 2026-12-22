@@ -39,5 +39,5 @@ export default defineOperation("getLineage", async ({ query, req }, app) => {
  *  thread and on each of its PRs (#972). */
 function lineageWire(data: DataLayer, thread: LineageThread): LineageThreadView {
   // Issue #1189: who submitted the origin request.
-  return { ...withProcessInstanceKey(thread), submittedBy: submitterOf(data, thread.rootRequestKey), prs: thread.prs.map(withProcessInstanceKey) };
+  return { ...withProcessInstanceKey(thread), submittedBy: submitterOf(data, { kind: thread.kind, subjectKey: thread.rootRequestKey }), prs: thread.prs.map(withProcessInstanceKey) };
 }

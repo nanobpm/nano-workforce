@@ -144,7 +144,7 @@ async function startConvergence(...[{ body, caller }, app]: Parameters<Handler>)
     // a failed request's policy active), inside serialized admission (issue #1259 review).
     if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
-    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await recordSubmitter(app.data, parsed.prKey, "converge", access.ownership);
+    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await recordSubmitter(app.data, { kind: "pr", subjectKey: parsed.prKey, processKey: "processKey" in r ? r.processKey : null }, access.ownership);
     return r;
   });
   app.log.info("convergence loop started", {

@@ -39,5 +39,5 @@ export default defineOperation("getRun", async ({ req, query }, app) => {
   const run = key === "" ? null : await lookupRunKey(key, (k) => lookupRun(app.data, app.engine, k));
   if (!run) return { status: 404, body: { error: `nwf has never tracked a run with key ${key}` } };
   // Issue #1189: who submitted the run (null when auth is disabled or the run predates it).
-  return { status: 200, body: { ...run, submittedBy: submitterOf(app.data, run.key) } };
+  return { status: 200, body: { ...run, submittedBy: submitterOf(app.data, { kind: run.kind, subjectKey: run.key, processKey: run.processInstanceKey }) } };
 });

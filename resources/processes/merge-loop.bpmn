@@ -713,6 +713,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="pr-escalation" />
         <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:input source="=question" target="question" />
           <zeebe:input source="=prKey" target="prKey" />

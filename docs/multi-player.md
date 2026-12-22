@@ -11,11 +11,15 @@ behaves exactly as before: one operator, no checks, attribution `"operator"`.
 
 | Action | Recorded as | Where it shows |
 | --- | --- | --- |
-| Submit a feature, epic, epic set, convergence loop, or issue sequence | `submittedBy` — the username (user) or client id (machine) | `GET /run` (`nwf show`), `/status` PR rows, `/lineage` threads |
-| Answer an escalation | `answeredBy` — the username or client id | the attribution ledger (`task_completions.actor_id`), history |
+| Submit a feature, epic, epic set, convergence loop, issue sequence, or adopt an unmanaged PR | `submittedBy` — the username (user) or client id (machine) | `GET /run` (`nwf show`), `/status` PR rows, `/lineage` threads |
+| Answer an escalation (task inbox, agent-complete, accept-assessment) | `answeredBy` — the username or client id; a machine client is recorded as an `agent` (reversible) and held to the agent policy, never as a human | the attribution ledger (`task_completions.actor_id`), history |
 
 The request body's `operator` field on the escalation-answer door is deprecated and ignored: the
-answerer is the verified caller. Submitters are stored in `run_submitters` (migration 287).
+answerer is the verified caller (likewise `agentId` on agent-complete and `operator` on
+accept-assessment when auth is on). Submitters are stored in `run_submitters` (migration 288), one row
+per run kind and subject, with the run's process key. An epic set records only the epics it newly
+starts (an `alreadyRunning` epic keeps its submitter), and an issue sequence's staged submitter moves
+to the launched delivery run at dispatch. The poller's automatic PR adoption records no submitter.
 
 ## Who may do what
 
@@ -31,7 +35,25 @@ answerer is the verified caller. Submitters are stored in `run_submitters` (migr
 - **Submit and cancel** additionally check that the user has write access to the repo on GitHub
   (Camunda has no "repo" resource). The answer is cached per repo and login for
   `NANO_WORKFORCE_REPO_ACCESS_TTL_MS`; a failed lookup fails closed and is not cached. Machine
-  clients (workers) are authorized by their engine role instead.
+  clients (workers) are authorized by their engine role instead. Cancel resolves the repositories
+  from the run's tracked metadata — for a delivery-graph root, every step's repository — and refuses
+  when that lookup fails.
+- **Ownership is process-owned.** No completion may set `submittedBy`, `escalationAssignee` or
+  `escalationCandidateGroup`, and the convergence loop's agent jobs snapshot and restore them, so an
+  agent's result cannot change who may answer later escalations.
+
+## Not enforced yet
+
+Tracked in https://github.com/nanobpm/nano-workforce/issues/1910:
+
+- **Engine task assignments.** nwf checks ownership against the task's seeded variables; the engine's
+  own user-task assignee and candidate groups are not yet the authority, so a client that completes a
+  task directly through the engine API bypasses nwf's check.
+- **Caller-credential delegation and client role checks.** nwf acts on the engine and GitHub with its
+  own credentials, not the caller's, and does not check a machine client's role per operation beyond
+  the operator gate.
+- **MCP message-start paths.** Runs started by MCP message correlation carry no caller identity, so
+  they record no submitter and stay with `operators`.
 
 ## Configuration
 

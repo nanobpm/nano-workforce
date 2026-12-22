@@ -20,6 +20,7 @@ import {
   completeEscalationAsAgent,
   completeEscalationAutoApplied,
   completeEscalationAsHuman,
+  escalationTaskGate,
   CompletionFenceLostError,
   completeUserTaskAttributed,
   escalationFormId,
@@ -355,6 +356,54 @@ test("issue #1189: only the assignee, a candidate, or an operator answers; answe
   });
   assertEquals(ok.ok, true);
   assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
+});
+
+test("issue #1189: a machine client answering via the human door is recorded as an agent and held to the agent policy", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const ci = { kind: "client" as const, clientId: "ci-bot", roles: ["operator"], groups: [], claims: {} };
+  const { engine } = fakeEngine([{ userTaskKey: "ut-1", elementId: "feature-escalation" }]);
+  const ok = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-1", operatorId: "ci-bot", caller: ci, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  const row = stores.task_completions.rows[0] as TaskCompletion;
+  assertEquals(row.actor_kind, "agent", "never recorded as human");
+  assertEquals(row.reversible, 1, "an agent completion stays reversible");
+
+  // The human-only surface (`feature-blocked`) is refused to a machine client, as to any agent.
+  const blocked = fakeEngine([{ userTaskKey: "ut-b", elementId: "feature-blocked" }]);
+  const refused = await completeEscalationAsHuman(data, blocked.engine, { userTaskKey: "ut-b", operatorId: "ci-bot", caller: ci, variables: { note: "n" } });
+  assertEquals(refused.ok, false);
+  assertEquals(blocked.completed.length, 0);
+});
+
+test("issue #1189: the agent door gates a verified caller on task ownership and records the verified principal", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine, completed } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice", escalationCandidateGroup: "acme:api" } } as any,
+  ]);
+  const stranger = { kind: "client" as const, clientId: "other-bot", roles: [], groups: [], claims: {} };
+  const refused = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-1", agentId: "alice", caller: stranger, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(refused.forbidden?.status, 403);
+  assertEquals(completed.length, 0, "no side effect before authorization");
+  assertEquals(stores.task_completions.rows.length, 0);
+
+  const team = { kind: "client" as const, clientId: "team-bot", roles: ["acme:api"], groups: [], claims: {} };
+  const ok = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-1", agentId: "spoofed-name", caller: team, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "team-bot", "the verified principal, never the body's agentId");
+});
+
+test("issue #1189: escalationTaskGate refuses a stranger before any side effect and skips the lookup with auth off", async () => {
+  const data = memData({ task_completions: { rows: [] as any[], key: "id" } });
+  const { engine } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "wait-answer", variables: { escalationAssignee: "alice" } } as any,
+  ]);
+  const bob = { kind: "user" as const, username: "bob", roles: [], groups: [], claims: {} };
+  assertEquals((await escalationTaskGate(data, engine, "ut-1", bob))?.forbidden?.status, 403);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  assertEquals(await escalationTaskGate(data, engine, "ut-1", alice), null);
+  assertEquals(await escalationTaskGate(data, engine, "ut-1", undefined), null);
 });
 
 test("feature-blocked is HUMAN-completable but NOT agent-completable (issue #332)", async () => {

@@ -1,0 +1,40 @@
+// Issue #1189 review: the cancel door's write-access check resolves the repositories a run works on
+// from its tracked metadata, and fails closed (undefined) when that lookup fails.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { AppApi } from "@nanobpm/urban";
+import { runRepos } from "./cancelInstance.ts";
+
+function fakeApp(vars: Record<string, unknown>, fail = false): AppApi {
+  const engine = {
+    async searchVariables({ name }: { name: string }) {
+      if (fail) throw new Error("engine down");
+      return name in vars ? [{ name, value: JSON.stringify(vars[name]) }] : [];
+    },
+  };
+  return { engine } as unknown as AppApi;
+}
+
+const delivery = (row: Record<string, unknown> = {}) => ({ table: "delivery_graph_runs", row });
+
+test("a delivery-graph root resolves every step's repository from its seeded nodeInputs", async () => {
+  const app = fakeApp({ nodeInputs: { a: { lock: { repo: "acme/api" } }, b: { lock: { repo: null }, claimRepo: "acme/web" }, c: { lock: { repo: "acme/api" } } } });
+  assert.deepEqual((await runRepos(app, "1", delivery()))?.sort(), ["acme/api", "acme/web"]);
+});
+
+test("a repoless delivery-graph run is genuinely repository-free", async () => {
+  assert.deepEqual(await runRepos(fakeApp({ nodeInputs: { a: { lock: { repo: null } } } }), "1", delivery()), []);
+});
+
+test("a delivery-graph run whose nodeInputs cannot be read fails closed", async () => {
+  assert.equal(await runRepos(fakeApp({}), "1", delivery()), undefined);
+  assert.equal(await runRepos(fakeApp({ nodeInputs: "garbage" }), "1", delivery()), undefined);
+  assert.equal(await runRepos(fakeApp({}, true), "1", delivery()), undefined);
+});
+
+test("the run's repo variable, else the tracked row's repo, is used; a non-delivery run with none fails closed", async () => {
+  assert.deepEqual(await runRepos(fakeApp({ repo: "acme/api" }), "1", null), ["acme/api"]);
+  assert.deepEqual(await runRepos(fakeApp({}), "1", { table: "pull_requests", row: { pr_key: "acme/web#3" } }), ["acme/web"]);
+  assert.equal(await runRepos(fakeApp({}), "1", { table: "pull_requests", row: {} }), undefined);
+  assert.equal(await runRepos(fakeApp({ repo: "not a repo" }), "1", null), undefined);
+});

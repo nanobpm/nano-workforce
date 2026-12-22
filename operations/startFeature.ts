@@ -387,7 +387,7 @@ async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartF
   // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
   if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
   if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
-  if (r.outcome === "started") await recordSubmitter(app.data, parsed.planKey, "feature", admitted.ownership);
+  if (r.outcome === "started") await recordSubmitter(app.data, { kind: "feature", subjectKey: parsed.planKey, processKey: "processKey" in r ? r.processKey : null }, admitted.ownership);
   return r;
   });
   } catch (err) {

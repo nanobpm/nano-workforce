@@ -50,7 +50,7 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
-  const attributed = prs.map((p) => ({ ...p, submittedBy: submitterOf(app.data, p.prKey) }));
+  const attributed = prs.map((p) => ({ ...p, submittedBy: submitterOf(app.data, { kind: "pr", subjectKey: p.prKey, processKey: p.processKey }) }));
   const body = activePrsBody(attributed, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data));
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
   return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()) } };

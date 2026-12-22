@@ -31,7 +31,7 @@
 
 import { type AutoResolveEscalationsSource, explicitAutoResolveEscalations, resolveAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { fetchDefaultBranch } from "../app/github.ts";
-import { admitSubmitter, escalationOwnership, recordSubmitter } from "../app/identity.ts";
+import { admitSubmitter } from "../app/identity.ts";
 import {
   admitPlan,
   admitPlanErrorResponse,
@@ -144,7 +144,7 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
   }[] = [];
   // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
   // checked BEFORE any admission step (admitPlan may create an `epic/*` branch on GitHub with the
-  // server credentials, so an unauthorized request must be refused first), and the submitter is recorded for the deferred lowering.
+  // server credentials, so an unauthorized request must be refused first), and the lowering records the submitter only for the epics it actually starts.
   for (const member of members) {
     const access = await admitSubmitter(caller, member.parsed.repo);
     if (!access.ok) {
@@ -195,8 +195,6 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
     }
   }
 
-  for (const a of admitted) await recordSubmitter(app.data, a.parsed.planKey, "epic", escalationOwnership(caller, a.parsed.repo));
-
   // ── Step 4: STAGE the admitted set + validated edges FK-free (idempotent), THEN lower it (step 5).
   // Staging first keeps the door crash-safe: `admitted_epics` / `admitted_plan_deps` carry exactly
   // what `lowerAdmittedSet` needs to materialize the durable `plans` + `plan_deps` graph, so a crash
@@ -231,7 +229,7 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
   // DEPENDENT behind its leading capability readiness-gate (seeded from its inbound edges), and
   // materialize the durable `plan_deps` edges. Idempotent — a re-submitted set neither double-starts
   // an epic nor re-seeds a gate nor duplicates an edge (see lowerAdmittedSet).
-  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys);
+  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller);
 
   app.log.info("epic set admitted + lowered", {
     epics: admitted.length,

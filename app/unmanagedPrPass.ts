@@ -9,6 +9,7 @@ import { readEnv } from "./contracts.ts";
 import { clearFollowUpPolicy } from "./followUps.ts";
 import { classifyPrHead, forkRefusal } from "./forkPr.ts";
 import { fetchPrHead } from "./github.ts";
+import { type EscalationOwnership, recordSubmitter } from "./identity.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { ingestLeaveAnswers, sqlPrReleaseStore } from "./orphanPrSweep.ts";
@@ -136,6 +137,9 @@ export async function adoptUnmanagedPr(
   /** Issue #1379: `true` for the poller's unattended auto-adoption — it re-checks operator releases
    *  under the enrollment lock (after the head preflight) and never clears a release. */
   automatic = false,
+  /** Issue #1189: the admitted caller's ownership, from the operator Adopt door ONLY (the same admission
+   *  as every other submit door). The poller's automatic adoption passes none and records no submitter. */
+  ownership?: EscalationOwnership,
 ) {
   // A fork PR the loop can't push to fails BEFORE enrollment and keeps the unmanaged row listed.
   await assertAdoptableHead(requested.repo, requested.number, readHead);
@@ -168,10 +172,16 @@ export async function adoptUnmanagedPr(
       data,
       parsed.prKey,
       undefined,
-      () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic),
+      () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, undefined, autoMerge, null, null, null, null, false, !automatic, ownership),
       (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
     );
-    if (!("alreadyRunning" in admitted.result && admitted.result.alreadyRunning === true)) await clearFollowUpPolicy(data, parsed.prKey);
+    if (!("alreadyRunning" in admitted.result && admitted.result.alreadyRunning === true)) {
+      await clearFollowUpPolicy(data, parsed.prKey);
+      if (ownership) {
+        const r = admitted.result;
+        await recordSubmitter(data, { kind: "pr", subjectKey: parsed.prKey, processKey: "processKey" in r ? r.processKey : null }, ownership);
+      }
+    }
     return admitted.result;
   });
   // Only drop the row once a loop actually owns the PR — never on a no-op submit.

@@ -139,6 +139,12 @@ export function mayCompleteTask(
   };
 }
 
+/** The ledger actor kind for a completion by `caller` (issue #1189): a verified machine client is an
+ *  `agent` (reversible, agent policy); a user — or the anonymous operator with auth off — is `human`. */
+export function completionActorKind(caller: Caller | undefined): "agent" | "human" {
+  return caller?.kind === "client" ? "agent" : "human";
+}
+
 /** Reads a GitHub user's permission on a repo (`admin`/`maintain`/`write`/`triage`/`read`/`none`). */
 export type RepoPermissionReader = (repo: string, login: string) => Promise<string>;
 
@@ -214,47 +220,89 @@ export async function admitSubmitter(
 /** The process-wide checker used by the submit and cancel operations. */
 export const repoAccess = new RepoAccessChecker();
 
-/** The submit kinds recorded in `run_submitters` (issue #1189). */
-export type SubmitKind = "feature" | "epic" | "converge" | "sequence";
+/** The run kinds recorded in `run_submitters` (issue #1189): the {@link RunKind} of `/run`, so the
+ *  attribution of a feature and an epic sharing one issue key never collide. */
+export type SubmitKind = "feature" | "epic" | "pr" | "delivery";
 
-/** Record who submitted a run (idempotent per subject; a re-submit overwrites with the latest). */
-export async function recordSubmitter(data: DataLayer, subjectKey: string, kind: SubmitKind, ownership: EscalationOwnership): Promise<void> {
+/** The run an attribution belongs to: its kind, subject key, and engine instance (null while the run
+ *  is staged and not yet launched). */
+export interface RunRef {
+  kind: SubmitKind;
+  subjectKey: string;
+  processKey?: string | null;
+}
+
+function processKeyOf(v: string | null | undefined): string | null {
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+}
+
+/** Record who submitted a run (one row per kind + subject; a new launch overwrites with its submitter
+ *  and process key). Call it only when a NEW run starts, never on an idempotent `alreadyRunning`. */
+export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: EscalationOwnership): Promise<void> {
   const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
   // Best-effort: attribution must never fail a run that has already started.
   // Through the process-wide SQLite queue (app/serialTx.ts): a bare write could join, and be rolled
   // back with, another handler's suspended transaction on the same connection.
   try {
-    await serialSync(() => data
-    .source()
-    .db.run(
-      "INSERT INTO run_submitters (subject_key, kind, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?) " +
-        "ON CONFLICT(subject_key) DO UPDATE SET kind = excluded.kind, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
-      [subjectKey.toLowerCase(), kind, ownership.submittedBy, callerKind, new Date().toISOString()],
-    ));
+    await serialSync(() =>
+      data
+        .source()
+        .db.run(
+          "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
+          [run.kind, run.subjectKey.toLowerCase(), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
+        ),
+    );
   } catch (err) {
-    console.error(`[identity] record submitter of ${subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[identity] record submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-function submitterRow(data: DataLayer, subjectKey: string): { submitted_by: string | null; caller_kind: string | null } | undefined {
+/** The subject a staged (not yet dispatched) delivery proposal's submitter is recorded under. */
+export function stagedSubjectKey(digest: string): string {
+  return `staged:${digest}`;
+}
+
+/** Move a staged attribution (e.g. a sequence staged under its digest) onto the run it launched. */
+export async function transferSubmitter(data: DataLayer, from: RunRef, to: RunRef): Promise<void> {
+  const row = submitterRow(data, from);
+  if (!row) return;
+  const who = row.submitted_by ?? null;
+  await recordSubmitter(data, to, {
+    submittedBy: who,
+    escalationAssignee: row.caller_kind === "user" ? who : null,
+    escalationCandidateGroup: DEFAULT_ESCALATION_GROUP,
+  });
+}
+
+function submitterRow(data: DataLayer, run: RunRef): { submitted_by: string | null; caller_kind: string | null } | undefined {
+  let row: { submitted_by: string | null; caller_kind: string | null; process_key: string | null } | undefined;
   try {
-    return data
+    row = data
       .source()
-      .db.all<{ submitted_by: string | null; caller_kind: string | null }>("SELECT submitted_by, caller_kind FROM run_submitters WHERE subject_key = ? LIMIT 1", [subjectKey.toLowerCase()])[0];
+      .db.all<{ submitted_by: string | null; caller_kind: string | null; process_key: string | null }>(
+        "SELECT submitted_by, caller_kind, process_key FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
+        [run.kind, run.subjectKey.toLowerCase()],
+      )[0];
   } catch {
     return undefined; // no default source / table → unknown
   }
+  if (!row) return undefined;
+  // The selected run is a different launch than the one recorded → its submitter is unknown.
+  const want = processKeyOf(run.processKey);
+  const have = processKeyOf(row.process_key);
+  if (want !== null && have !== null && want !== have) return undefined;
+  return row;
 }
 
-/** The ownership of a run recorded earlier (a deferred start, e.g. an epic-set member lowered after
- *  its admission). Unrecorded → unassigned, the repo's group. */
-export function recordedOwnership(data: DataLayer, subjectKey: string, repo: string): EscalationOwnership {
-  const row = submitterRow(data, subjectKey);
+/** The ownership of a run recorded earlier (a staged start). Unrecorded → unassigned, the repo's group. */
+export function recordedOwnership(data: DataLayer, run: RunRef, repo: string | null): EscalationOwnership {
+  const row = submitterRow(data, run);
   const who = row?.submitted_by ?? null;
   return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo) };
 }
 
-/** Who submitted the run for `subjectKey`, or null (unknown / auth disabled). */
-export function submitterOf(data: DataLayer, subjectKey: string): string | null {
-  return submitterRow(data, subjectKey)?.submitted_by ?? null;
+/** Who submitted this run, or null (unknown, a different launch, or auth disabled). */
+export function submitterOf(data: DataLayer, run: RunRef): string | null {
+  return submitterRow(data, run)?.submitted_by ?? null;
 }

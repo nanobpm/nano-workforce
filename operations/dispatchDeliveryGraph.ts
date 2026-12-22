@@ -20,7 +20,7 @@ import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { requireOperator } from "../app/identity.ts";
+import { recordedOwnership, requireOperator, stagedSubjectKey, transferSubmitter } from "../app/identity.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -342,7 +342,25 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
       consumedSeq = null;
     },
   };
-  const dispatched = await dispatchDeliveryGraphRun(app, graph, { runKey: dispatchRunKey, title: proposal.title, repository, baseBranch, repoless, expectedDigest: digest, autoResolveEscalations, launchFence, ...timeouts });
+  // Issue #1189: a proposal staged by `sequenceIssues` carries its submitter under `staged:<digest>`;
+  // the launched run's escalations are assigned to that user (a machine client leaves them unassigned).
+  const stagedRef = { kind: "delivery" as const, subjectKey: stagedSubjectKey(digest) };
+  const stagedOwner = recordedOwnership(app.data, stagedRef, repository ?? null);
+  const dispatched = await dispatchDeliveryGraphRun(app, graph, {
+    runKey: dispatchRunKey,
+    title: proposal.title,
+    repository,
+    baseBranch,
+    repoless,
+    expectedDigest: digest,
+    autoResolveEscalations,
+    launchFence,
+    ...timeouts,
+    ...(stagedOwner.escalationAssignee !== null ? { escalationAssignee: stagedOwner.escalationAssignee } : {}),
+  });
+  if (dispatched.ok && !dispatched.alreadyRunning) {
+    await transferSubmitter(app.data, stagedRef, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey ?? null });
+  }
   if (!dispatched.ok && dispatched.fenced) {
     return {
       status: 409,

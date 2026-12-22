@@ -167,3 +167,39 @@ test("every candidate-group expression (hand-authored and compiled) is the canon
   assert(exprs.length > 0, "the compiled human node carries candidate groups");
   for (const e of exprs) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
 });
+
+// Issue #1189 review: a user task with NO assignmentDefinition is invisible to the expression guards
+// above (there is no expression to compare), yet it is offered to nobody's team and ignores the
+// submitter. Every hand-authored and compiled user task must carry both canonical expressions.
+// The submitter-owned escalations of a PR run: these must also carry the assignee (the submitter).
+const SUBMITTER_OWNED_TASKS: ReadonlySet<string> = new Set(["wait-answer", "merge-approval", "wait-merge-answer", "escalation"]);
+
+function userTasksMissingAssignment(xml: string): string[] {
+  const missing: string[] = [];
+  for (const m of xml.matchAll(/<bpmn:userTask\b([^>]*?)(?:\/>|>([\s\S]*?)<\/bpmn:userTask>)/g)) {
+    const id = /\bid="([^"]+)"/.exec(m[1] ?? "")?.[1] ?? "?";
+    const def = /<zeebe:assignmentDefinition\b[^>]*>/.exec(m[2] ?? "")?.[0] ?? "";
+    if (!/\bcandidateGroups=/.test(def)) missing.push(id);
+    else if (SUBMITTER_OWNED_TASKS.has(id) && !/\bassignee=/.test(def)) missing.push(`${id} (assignee)`);
+  }
+  return missing;
+}
+
+test("every user task (hand-authored and compiled) carries an assignmentDefinition (submitter-owned ones with the assignee)", async () => {
+  const dir = "resources/processes";
+  const missing: string[] = [];
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".bpmn"))) {
+    for (const id of userTasksMissingAssignment(readFileSync(`${dir}/${f}`, "utf8"))) missing.push(`${f}#${id}`);
+  }
+  assertEquals(missing, [], `user tasks without a canonical assignmentDefinition: ${missing.join(", ")}`);
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }], edges: [] });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  assertEquals(userTasksMissingAssignment(r.bpmn), []);
+});
+
+test("the missing-assignment guard catches a user task without an assignmentDefinition", () => {
+  const xml = '<bpmn:userTask id="t"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>';
+  assertEquals(userTasksMissingAssignment(xml), ["t"]);
+  const groupsOnly = '<bpmn:userTask id="wait-answer"><bpmn:extensionElements><zeebe:assignmentDefinition candidateGroups="x" /></bpmn:extensionElements></bpmn:userTask>';
+  assertEquals(userTasksMissingAssignment(groupsOnly), ["wait-answer (assignee)"]);
+});

@@ -5,9 +5,10 @@
 // app/assessmentAcceptance.ts; this delegate only wires its I/O seam to GitHub, the read model, the
 // completion ledger and the canonical human completer.
 
-import { completeEscalationAsHuman, taskCompletions } from "../app/agentCompletion.ts";
+import { completeEscalationAsHuman, escalationTaskGate, taskCompletions } from "../app/agentCompletion.ts";
 import { type AcceptAssessmentIo, acceptAssessment } from "../app/assessmentAcceptance.ts";
 import { fetchLatestCopilotReview, fetchPrHead, fetchReviewThreads } from "../app/github.ts";
+import { attributionOf, isAuthenticated } from "../app/identity.ts";
 import { listIssueComments, postIssueComment } from "../app/issuePrLink.ts";
 import { userTasks } from "../app/userTasks.ts";
 import { envVar } from "../app/version.ts";
@@ -22,12 +23,24 @@ const POST_TIMEOUT_MS = 15_000;
 // so an unauthenticated HTTP caller must never be able to drive it.
 const WEBHOOK_SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
-export default defineOperation("acceptAssessment", async ({ req, body }, app) => {
+export default defineOperation("acceptAssessment", async ({ req, body, caller }, app) => {
   if (WEBHOOK_SECRET && req.headers.get("x-hook-secret") !== WEBHOOK_SECRET) {
     app.log.warn("accept-assessment rejected: missing/invalid shared secret");
     return { status: 401, body: { ok: false, error: "unauthorized" } };
   }
   if (!body || typeof body !== "object") return { status: 400, body: { ok: false, error: "request body is required" } };
+  // Issue #1189: authorize the verified caller on the task BEFORE any side effect (the GitHub comment,
+  // the completion). Anonymous (auth disabled) skips the lookup — behaviour unchanged.
+  const userTaskKey = str(body.userTaskKey);
+  if (userTaskKey) {
+    const denied = await escalationTaskGate(app.data, app.engine, userTaskKey, caller);
+    if (denied?.forbidden) {
+      app.log.warn("accept-assessment: forbidden", { userTaskKey });
+      return { status: 403, body: { ...denied.forbidden.body, ok: false, error: "forbidden: not the assignee, a candidate, or an operator" } };
+    }
+  }
+  // The acceptor is the verified caller, never the body; with auth off the body's name (or `operator`).
+  const actor = isAuthenticated(caller) ? attributionOf(caller) : str(body.operator) || "operator";
   const token = process.env.GITHUB_TOKEN ?? "";
   const io: AcceptAssessmentIo = {
     openTask: async (key) => {
@@ -59,6 +72,7 @@ export default defineOperation("acceptAssessment", async ({ req, body }, app) =>
         operatorId: acceptor,
         variables,
         ...(task.processInstanceKey ? { processInstanceKey: task.processInstanceKey } : {}),
+        caller,
       });
       if (!r.ok || r.completionId === undefined) return { ok: false, reason: r.reason ?? "not completed" };
       await userTasks(app.data).delete(key).catch(() => undefined);
@@ -68,11 +82,11 @@ export default defineOperation("acceptAssessment", async ({ req, body }, app) =>
   let r: Awaited<ReturnType<typeof acceptAssessment>>;
   try {
     r = await acceptAssessment(io, {
-      userTaskKey: str(body.userTaskKey),
+      userTaskKey,
       prKey: str(body.prKey),
       expectedHead: str(body.expectedHead),
       rationale: str(body.rationale),
-      actor: str(body.operator) || "operator",
+      actor,
     });
   } catch (err) {
     app.log.warn("accept-assessment failed", { error: err instanceof Error ? err.message : String(err) });

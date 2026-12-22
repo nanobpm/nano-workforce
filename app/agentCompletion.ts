@@ -30,7 +30,7 @@ import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDelivery
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
-import { mayCompleteTask, taskOwnership } from "./identity.ts";
+import { completionActorKind, isAuthenticated, mayCompleteTask, principalOf, taskOwnership } from "./identity.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
@@ -870,13 +870,19 @@ export async function completeEscalationAsAgent(
     /** Issue #1358: set ONLY by the escalation steward's record step, after its closer-look policy
      *  (abstain rules, round cap, loop guard) passed. Honoured only with a steward agent id. */
     stewardAssessment?: boolean;
+    /** Issue #1189: the VERIFIED caller of an HTTP door. Doors always pass it; trusted in-process
+     *  callers (the steward's record step, the permission bridge) omit it. With a verified caller the
+     *  task-ownership gate applies and the recorded agent id is the caller's principal, never the body's. */
+    caller?: Caller;
   },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
   if (!userTaskKey) return { ok: false, reason: "userTaskKey is required" };
-  const agentId = input.agentId.trim();
+  const verified = isAuthenticated(input.caller) ? principalOf(input.caller) : null;
+  const agentId = verified ?? input.agentId.trim();
   if (!agentId) return { ok: false, reason: "agentId is required" };
-  const stewardAssessment = input.stewardAssessment === true && isStewardAgentId(agentId);
+  // The steward flag is an in-process authority only: an HTTP caller can never claim it.
+  const stewardAssessment = input.caller === undefined && input.stewardAssessment === true && isStewardAgentId(agentId);
 
   // When the caller already knows the task's owning process instance (the escalation-steward record
   // worker does — it holds the claim row's `process_instance_key`), scope the resolve scan to that ONE
@@ -887,6 +893,8 @@ export async function completeEscalationAsAgent(
   // falling back to the engine-wide scan only when the task is not projected (#1194).
   const resolved = await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
   if (!resolved.ok) return resolved;
+  const gate = mayCompleteTask(input.caller, taskOwnership(resolved.variables));
+  if (!gate.ok) return { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
   const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId, undefined, stewardAssessment);
   if (humanOnly) return { ok: false, reason: humanOnly };
 
@@ -919,14 +927,27 @@ export async function completeEscalationAsHuman(
   if (!userTaskKey) return { ok: false, reason: "userTaskKey is required" };
   const operatorId = input.operatorId.trim();
   if (!operatorId) return { ok: false, reason: "operatorId is required" };
+  // Issue #1189: the actor kind (and so the completion policy) derives from the VERIFIED caller — a
+  // machine client is recorded as an agent and held to the agent policy, never laundered as a human.
+  const actorKind = completionActorKind(input.caller);
 
-  const resolved = await resolveEscalationTask(data, engine, userTaskKey, HUMAN_COMPLETABLE_ELEMENTS, input.processInstanceKey?.trim() || undefined);
+  const resolved = await resolveEscalationTask(
+    data,
+    engine,
+    userTaskKey,
+    actorKind === "agent" ? ESCALATION_TASK_ELEMENTS : HUMAN_COMPLETABLE_ELEMENTS,
+    input.processInstanceKey?.trim() || undefined,
+  );
   if (!resolved.ok) return resolved;
 
   // Issue #1189: an escalation is owned by people — the assignee (the submitter), a member of the
   // repo's candidate group, or an operator may answer it. Anonymous (auth disabled) is unchanged.
   const gate = mayCompleteTask(input.caller, taskOwnership(resolved.variables));
   if (!gate.ok) return { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
+  if (actorKind === "agent") {
+    const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId);
+    if (humanOnly) return { ok: false, reason: humanOnly };
+  }
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };
@@ -939,9 +960,27 @@ export async function completeEscalationAsHuman(
     data,
     engine,
     { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
-    { kind: "human", id: operatorId },
+    { kind: actorKind, id: operatorId },
   );
   return { ok: true, completionId, userTaskKey, elementId: resolved.elementId };
+}
+
+/** The authorization gate for an escalation task a door is about to act on (issue #1189), applied
+ *  BEFORE any side effect: the verified caller must be the assignee, a candidate, or an operator.
+ *  Anonymous (auth disabled) passes without a lookup. A task that is not open passes too — the
+ *  completer itself then refuses it with its usual 404-style reason. */
+export async function escalationTaskGate(
+  data: DataLayer,
+  engine: EngineClient,
+  userTaskKey: string,
+  caller: Caller | undefined,
+  processInstanceKey?: string | null,
+): Promise<AgentCompleteResult | null> {
+  if (!isAuthenticated(caller)) return null;
+  const resolved = await resolveEscalationTask(data, engine, userTaskKey.trim(), HUMAN_COMPLETABLE_ELEMENTS, processInstanceKey?.trim() || undefined);
+  if (!resolved.ok) return null;
+  const gate = mayCompleteTask(caller, taskOwnership(resolved.variables));
+  return gate.ok ? null : { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
 }
 
 /** AUTO-APPLY a prior durable adjudication to a re-derived escalation (issue #806). The convergence
