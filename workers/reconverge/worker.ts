@@ -124,14 +124,20 @@ export function makeHandler(
     if (liveness === "closed") {
       // Fenced through the ONE shared gate (PR #1791 review): a CLOSED read may be nwf's own close+reopen
       // nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and bound to THIS
-      // job's run — and abandon for that same owner. Not gone yet → throw so the hand-off stays retryable
-      // while the nudge's recovery is pending, instead of completing the merge loop on a live PR.
+      // job's run — and abandon for that same owner. Not gone (an nwf close intent is in flight, or the PR
+      // was reopened since) → fall through to the normal hand-off. Throwing here would park the merge loop
+      // on an incident if recovery outlasted the retries, and incident recovery does not resume the job;
+      // the replacement convergence run's own liveness gate already fails open on an in-flight intent and
+      // the poller's intent reconciliation reopens (or escalates) the PR. An intent-lookup error still
+      // propagates (retryable) — only a confirmed answer decides.
       const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
       const reconfirm = async () => (await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const)) === "closed";
       const gone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
-      if (!gone) throw new Error(`reconverge: ${prKey} read CLOSED but its closure is not confirmed terminal yet (close-intent recovery pending) — retrying`);
-      await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
-      return {};
+      if (gone) {
+        await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
+        return {};
+      }
+      app.log.info("reconverge: CLOSED read is nwf's own close intent or was reopened — continuing the hand-off (#1782)", { prKey });
     }
     // The PR was already merging (merge intent on, any human approval already given), so the fresh
     // run keeps auto-merge and does not re-gate on approval.

@@ -183,3 +183,34 @@ test("liveness-check: a resubmission landing before the abandon leaves the repla
   assert.equal(row.status, "converging");
   assert.deepEqual(updates.filter(([k]) => k === "o/r#1"), []);
 });
+
+// PR #1864 review: a resubmission that CLEARS `process_key` before persistGone samples it must not
+// disable the owner fence (a null sample used to pass `{}`), so a replacement enrolled during the
+// abandon keeps its row live.
+test("liveness-check: a null owner sample still fences the abandon to this job's run", async () => {
+  const row: Record<string, unknown> = { pr_key: "o/r#1", process_key: "PI-1", status: "converging" };
+  const { app, updates } = fakeApp([row]);
+  const data = Reflect.get(app, "data");
+  const table = data.table;
+  let prGets = 0;
+  data.table = (name: string, key: string) => {
+    const t = table(name, key);
+    if (name !== "pull_requests") return t;
+    return {
+      ...t,
+      get: async (k: unknown) => {
+        const r = await t.get(k);
+        if (++prGets === 1) {
+          // persistGone samples a cleared owner; the replacement enrolls right after.
+          row.process_key = "PI-NEW";
+          return { ...r, process_key: null };
+        }
+        return r;
+      },
+    };
+  };
+  const handler = makeHandler({ readPrState: async () => st({ merged: false, state: "closed" }) });
+  await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app).catch(() => {});
+  assert.equal(row.status, "converging");
+  assert.deepEqual(updates.filter(([k]) => k === "o/r#1"), []);
+});

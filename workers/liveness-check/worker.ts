@@ -71,8 +71,12 @@ async function persistGone(
     await releasePrRunLockBestEffort(app.data, app.engine, prKey, "liveness-check");
     return;
   }
-  // OWNER-bound (PR #1791 review): abandon only while the sampled owner still owns the row.
-  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch", owner !== null ? { expectedOwner: String(owner) } : {});
+  // OWNER-bound (PR #1791 review): abandon only while THIS job's run still owns the row — the same owner
+  // the terminal claim was bound to. Never derive the expectation from the sampled row: a resubmission
+  // that cleared `process_key` would sample null and disable the fence. No job owner → an explicit
+  // null expectation (still fenced and serialised), never an unfenced `{}`.
+  const expectedOwner = jobOwner !== null ? String(jobOwner) : null;
+  await abandonClosedPr(app.data, prKey, "PR closed without merging before an agent dispatch", { expectedOwner });
 }
 
 export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobHandler<In, Out & Record<string, unknown>> {

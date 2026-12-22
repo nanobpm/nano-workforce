@@ -332,15 +332,16 @@ test("a closed-unmerged PR is abandoned and no replacement run is submitted", as
 });
 
 // PR #1791 review: a CLOSED read during nwf's own close+reopen nudge must NOT abandon the owner — the
-// hand-off routes through the shared `closedPrIsGone` gate and stays retryable (throws) instead.
-test("a CLOSED read with an in-flight close intent is not abandoned; the hand-off stays retryable", async () => {
+// hand-off routes through the shared `closedPrIsGone` gate and CONTINUES the hand-off (never parks the
+// merge loop on an incident that close-intent recovery would not resume).
+test("a CLOSED read with an in-flight close intent is not abandoned; the hand-off continues", async () => {
   const intent = { pr_key: "acme/w#7", state: "closed-observed", head: "abc", requested_at: "t", updated_at: "t" };
   const { app, merges, prUpdates } = closedApp(intent);
   let submitted = false;
   const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
   const live: ReadLiveness = async () => "closed";
-  await assertRejects(() => makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app), Error, "not confirmed terminal");
-  assertEquals(submitted, false);
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, true, "the hand-off proceeds instead of throwing");
   assert(!merges.some((m) => m.outcome === "abandoned"), "no abandon audit");
   assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
 });
@@ -350,8 +351,10 @@ test("a CLOSED read that the fresh re-read finds OPEN is not abandoned", async (
   const { app, prUpdates } = closedApp();
   const reads: Array<"open" | "closed"> = ["closed", "open"];
   const live: ReadLiveness = async () => reads.shift() ?? "open";
-  const submit = (async () => ({ prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
-  await assertRejects(() => makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app));
+  let submitted = false;
+  const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, true, "a reopened PR reconverges normally");
   assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
 });
 
