@@ -503,7 +503,7 @@ async function recordMergeGroupEvictionLocked(
   // A merge-group ref only reconciles observations of the SAME enqueue: two distinct confirmed
   // removals (different timeline events) can share a ref, and each must count (issue #1465 review).
   const byRef = ref !== undefined ? evictionAlreadyRecorded(rows, ref) : null;
-  const seen = evictionAlreadyRecorded(rows, group) ?? (byRef !== null && (confirmed === null || !isConfirmedRemovalId(byRef.group)) ? byRef : null);
+  const seen = evictionAlreadyRecorded(rows, group) ?? (byRef !== null && (confirmed === null || !hasConfirmedRemovalIdentity(rows, byRef)) ? byRef : null);
   if (seen !== null) {
     // Persist every identity of this removal learned now (e.g. the readable merge-group ref on a
     // replay of a removal first recorded without one), so a later read exposing ONLY that alias
@@ -543,6 +543,20 @@ async function recordMergeGroupEvictionLocked(
 /** A confirmed removal's identity (keyed by its timeline event), as opposed to a merge-group ref. */
 function isConfirmedRemovalId(id: string | undefined): boolean {
   return id?.startsWith("removal:") === true;
+}
+
+/** Does this record already carry a confirmed-removal identity — as its own group, or as a learned
+ *  alias? A ref-only record (recorded before its timeline event) that has since learned removal X
+ *  must never absorb a DISTINCT removal Y sharing the same merge-group ref (issue #1465 review). */
+function hasConfirmedRemovalIdentity(rows: readonly AuditRow[], rec: EvictionRecord): boolean {
+  if (isConfirmedRemovalId(rec.group)) return true;
+  const ids = new Set([rec.group, rec.ref].filter((id): id is string => id !== undefined && id !== ""));
+  for (const r of rows) {
+    if (r.outcome !== MERGE_GROUP_ALIAS_OUTCOME) continue;
+    const a = parseAlias(r.detail);
+    if (a !== null && ids.has(a.group) && isConfirmedRemovalId(a.ref)) return true;
+  }
+  return false;
 }
 
 /** Was this record decided without readable failure evidence, in a way new evidence could overturn? */

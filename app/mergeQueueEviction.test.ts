@@ -84,6 +84,8 @@ interface Fixture {
   enrolled: boolean;
   /** GitHub auto-merge request state: armed (and whether a disable sticks). Default: none armed. */
   autoMerge?: "none" | "armed-disarmable" | "armed-stuck";
+  /** `RemovedFromMergeQueueEvent` timeline nodes (issue #1465). Default: none recorded. */
+  removals?: unknown[];
 }
 function githubFetch(fx: Fixture) {
   return (url: string | URL | Request, _init?: RequestInit): Promise<Response> => {
@@ -95,6 +97,10 @@ function githubFetch(fx: Fixture) {
       if (q.includes("disablePullRequestAutoMerge")) {
         if (fx.autoMerge === "armed-disarmable") fx.autoMerge = "none";
         return json({ data: { disablePullRequestAutoMerge: { clientMutationId: null } } });
+      }
+      if (q.includes("REMOVED_FROM_MERGE_QUEUE_EVENT")) {
+        // The removal-timeline read: answered explicitly (an unreadable timeline fails closed).
+        return json({ data: { repository: { pullRequest: { timelineItems: { nodes: fx.removals ?? [] } } } } });
       }
       if (q.includes("autoMergeRequest")) {
         const armed = fx.autoMerge === "armed-disarmable" || fx.autoMerge === "armed-stuck";

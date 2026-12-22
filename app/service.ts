@@ -5137,6 +5137,17 @@ export class RemovalReasonUnreadableError extends Error {
   }
 }
 
+/** A person's confirmed queue removal could not be persisted as a `manual` decision (issue #1465
+ *  review). A {@link RemovalReasonUnreadableError} so every caller fails closed the same way (defer /
+ *  escalate) instead of re-arming the loop with no record of the human removal. */
+export class ManualRemovalUnrecordedError extends RemovalReasonUnreadableError {
+  constructor(prKey: string, cause: unknown) {
+    super(prKey);
+    this.message = `confirmed manual merge-queue removal of ${prKey} could not be recorded: ${cause instanceof Error ? cause.message : String(cause)}`;
+    this.name = "ManualRemovalUnrecordedError";
+  }
+}
+
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
  * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
 /** Exported so the landed probe records a timer-won eviction through the SAME canonical path
@@ -5161,6 +5172,8 @@ export async function classifyMergeGroupEviction(
   const removal = latestRemovalSince(events, since);
   const kind = removal === null ? null : classifyQueueRemoval(removal);
   if (removal !== null && kind === "manual") {
+    // A confirmed manual removal whose decision cannot be persisted fails closed too (issue #1465
+    // review): with no `manual` record the next ready verdict would re-queue behind the person.
     const manual = await recordManualRemoval(
       {
         lockKey: prKey,
@@ -5171,8 +5184,11 @@ export async function classifyMergeGroupEviction(
       },
       st.headRefOid,
       removal,
-    );
-    return manual === null ? null : { ...manual, removal: kind };
+    ).catch((err: unknown) => {
+      throw new ManualRemovalUnrecordedError(prKey, err);
+    });
+    if (manual === null) throw new ManualRemovalUnrecordedError(prKey, "no PR head to record against");
+    return { ...manual, removal: kind };
   }
   // A conflicting head was removed for the conflict: only the removal reason matters (a person's
   // dequeue is caught above) — there is no merge-group failure to read, and the rebase arm handles it.

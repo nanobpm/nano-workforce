@@ -212,9 +212,9 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // Issue #1465: a person's pending queue removal overrides ANY verdict (escalate, never remediate
   // behind them); check-failure routes still only override `ready`.
   if (st.headRefOid) {
-    const rows = await Promise.resolve()
-      .then(() => app.data.table("merges", "id").find({ pr_key: job.variables.prKey }))
-      .catch(() => []);
+    // An unreadable audit is NOT "no manual removal": let it fail the job (retried) rather than
+    // return `ready` and re-queue a PR a person removed (issue #1465 review).
+    const rows = await app.data.table("merges", "id").find({ pr_key: job.variables.prKey });
     const o = replayableSkewRoute(rows, st.headRefOid, "the base branch", String(job.jobKey));
     if (o !== null && o.route.decision === "manual") {
       skewOverride = o;

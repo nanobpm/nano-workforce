@@ -3,6 +3,7 @@
 // so `gw-merge-stall` routes it to `attempt-merge` (whose already-merged short-circuit ends the loop
 // as merged) instead of exhausting the stall budget into a "merge-blocked" escalation.
 import { test } from "node:test";
+import assert from "node:assert/strict";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
@@ -42,7 +43,7 @@ async function run(st: PrState, protocol: MergeProtocol | null, isUpdatePending 
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
-  const app: any = { log: noopLog() };
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) } };
   return (await handler(job, app)) as Record<string, unknown>;
 }
 
@@ -54,7 +55,7 @@ async function runNullRead(isUpdatePending = false): Promise<Record<string, unkn
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
-  const app: any = { log: noopLog() };
+  const app: any = { log: noopLog(), data: { table: () => ({ find: async () => [] }) } };
   return (await handler(job, app)) as Record<string, unknown>;
 }
 
@@ -178,7 +179,7 @@ test("merge-stall-probe: an unreadable merge policy keeps the pending clock on a
     now: () => 0,
   });
   const job: any = { variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1, stallHead: "abc", checksPendingSince: "2026-12-13T23:00:00Z" } };
-  const out = (await handler(job, { log: noopLog() } as any)) as Record<string, unknown>;
+  const out = (await handler(job, { log: noopLog(), data: { table: () => ({ find: async () => [] }) } } as any)) as Record<string, unknown>;
   assertEquals(out.checksPendingSince, "2026-12-13T23:00:00Z");
 });
 
@@ -264,4 +265,19 @@ test("merge-stall-probe: a confirmed own failure routes to fix-ci even when the 
   const out = (await handler(job, app)) as Record<string, unknown>;
   assertEquals(out.mergeState, "blocked");
   assertEquals(rows.length, 2);
+});
+
+test("merge-stall-probe: an unreadable merges audit fails the job instead of returning `ready` (issue #1465 review)", async () => {
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ mergeStateStatus: "CLEAN" })),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { jobKey: "31", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: async () => { throw new Error("db unavailable"); }, insert: async () => undefined }) },
+  };
+  await assert.rejects(handler(job, app), /db unavailable/);
 });

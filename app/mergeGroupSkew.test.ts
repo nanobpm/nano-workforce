@@ -346,6 +346,31 @@ test("recordMergeGroupEviction: distinct confirmed removals sharing a merge-grou
   assertEquals(second?.decision, "cap");
 });
 
+test("recordMergeGroupEviction: a ref-only record that already learned a confirmed removal never absorbs a DISTINCT removal (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "ref-first",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "G" }),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: ["other"] };
+  // G recorded before its timeline event (ref-only), then the event t1 is learned (alias, not counted).
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2))?.decision, "transient");
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  // A distinct removal t2 sharing ref G is a new eviction and reaches the cap.
+  const third = await recordMergeGroupEviction(ports, st, null, 2, "removal:t2");
+  assertEquals(third?.fresh, true);
+  assertEquals(third?.decision, "cap");
+  // Replaying t1 or t2 never re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.fresh, false);
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t2"))?.fresh, false);
+});
+
 test("recordMergeGroupEviction: an evidence-free decision is promoted to own-failure once evidence names our file, counted once (issue #1465 review)", async () => {
   const rows: { id: number; outcome: string; detail: string }[] = [];
   let readable = false;

@@ -44,3 +44,23 @@ for (const [label, read] of [
     assertEquals(inserted.length, 0);
   });
 }
+
+// Issue #1465 review: a CONFIRMED manual removal whose `manual` decision cannot be persisted (audit
+// insert rejects, or no head to record against) fails closed too — never `null`, which re-arms.
+for (const [label, insert, head] of [
+  ["insert rejects", async () => { throw new Error("db locked"); }, "abc"],
+  ["no head", async () => undefined, null],
+] as const) {
+  test(`classifyMergeGroupEviction: a manual removal that cannot be recorded (${label}) fails closed`, async () => {
+    const data: any = { table: () => ({ find: async () => [], insert }) };
+    let caught: unknown = null;
+    const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, { ...st, headRefOid: head } as PrState, "", async () => [
+      { reason: "MANUAL", actorLogin: "alice", actorType: "User", createdAt: "2026-01-01T00:00:00Z" },
+    ]).catch((e) => {
+      caught = e;
+      return "threw";
+    });
+    assertEquals(out, "threw");
+    assertEquals(caught instanceof RemovalReasonUnreadableError, true);
+  });
+}

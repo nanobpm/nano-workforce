@@ -1944,7 +1944,7 @@ function realProbe(clock: { ms: number }, read: () => PrState): Responder {
     now: () => clock.ms,
   });
   // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles for the handler
-  return (job) => handler(job as any, { log: { info() {}, warn() {}, error() {}, debug() {} } } as any) as unknown as Output;
+  return (job) => handler(job as any, { log: { info() {}, warn() {}, error() {}, debug() {} }, data: { table: () => ({ find: async () => [] }) } } as any) as unknown as Output;
 }
 
 async function stepMinutes(engine: WasmEngineClient, clock: { ms: number }, minutes: number): Promise<void> {
