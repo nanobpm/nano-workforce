@@ -4,7 +4,8 @@ import type { AddressInfo } from "node:net";
 import { Duplex } from "node:stream";
 import { afterEach, test } from "node:test";
 import { inspect } from "node:util";
-import { fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
+import { fetchBaseRequiresLinearHistory, fetchPrFiles, fetchPrHead, fetchPrMeta } from "./github.ts";
+import { withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
 import { GithubHttpClient, setSharedGithubHttpClientForTests } from "./githubHttpClient.ts";
 
 const FAKE_TOKEN = "ghp_FAKEfakeFAKEfake0123456789";
@@ -182,4 +183,62 @@ test("the token never leaks into logs, errors, inspection, env or child processe
   } finally {
     Object.assign(console, orig);
   }
+});
+
+function useSharedClient(fake: Fake): void {
+  for (const [k, v] of [["NANO_PR_GITHUB_TRANSPORT", "gh"], ["NANO_PR_GITHUB_HTTP_CLIENT", "on"]] as const) {
+    const prev = process.env[k];
+    process.env[k] = v;
+    cleanups.push(() => {
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    });
+  }
+  setSharedGithubHttpClientForTests(client(fake));
+  cleanups.push(() => setSharedGithubHttpClientForTests(null));
+}
+
+const filesPage = (n: number, page: number) => Array.from({ length: n }, (_, i) => ({ filename: `p${page}/f${i}` }));
+
+function filesServer(pages: number[]): Promise<Fake> {
+  return fakeServer((req, res) => {
+    const page = Number(new URL(req.url ?? "", "http://x").searchParams.get("page") ?? "1");
+    const next = page < pages.length ? { link: `<http://x/?page=${page + 1}>; rel="next"` } : {};
+    json(res, 200, filesPage(pages[page - 1] ?? 0, page), next);
+  });
+}
+
+test("client fetchPrFiles: rejects a list truncated past 500 files (cap still advertises rel=next)", async () => {
+  const fake = await filesServer([100, 100, 100, 100, 100, 100]);
+  cleanups.push(() => fake.close());
+  useSharedClient(fake);
+  await assert.rejects(() => fetchPrFiles("o/r", 1, "", 5_000), /truncated/);
+});
+
+test("client fetchPrFiles: exactly 500 files with no next page is complete", async () => {
+  const fake = await filesServer([100, 100, 100, 100, 100]);
+  cleanups.push(() => fake.close());
+  useSharedClient(fake);
+  assert.equal((await fetchPrFiles("o/r", 1, "", 5_000))?.length, 500);
+});
+
+test("client reads retry a transient 503 inside a worker's read-retry scope", async () => {
+  let n = 0;
+  const fake = await fakeServer((_req, res) => (n++ === 0 ? json(res, 503, { message: "unavailable" }) : json(res, 200, { title: "t", body: "", head: { ref: "h", sha: "s", repo: { full_name: "o/r" } }, base: { ref: "main" } })));
+  cleanups.push(() => fake.close());
+  useSharedClient(fake);
+  const head = await withGithubReadRetry(() => fetchPrHead("o/r", 7, "", { timeoutMs: 5_000 }), { baseDelayMs: 1 });
+  assert.equal(head?.headSha, "s");
+  assert.equal(n, 2);
+});
+
+test("client reads honour the ambient cancellation scope (a stalled response does not hold the caller)", async () => {
+  const fake = await fakeServer(() => {
+    /* never answers */
+  });
+  cleanups.push(() => fake.close());
+  useSharedClient(fake);
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 50);
+  await assert.rejects(() => withGithubCancel(ac.signal, () => fetchPrFiles("o/r", 1, "")));
 });

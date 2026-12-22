@@ -15,7 +15,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
-import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -1335,14 +1335,36 @@ export async function useGh(): Promise<boolean> {
  * `gh` subprocess, so sequential reads reuse one connection and a dropped connect fails fast. Returns
  * `undefined` when the client is disabled or holds no token — the caller then falls back to `gh`. */
 export async function readViaHttpClient(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<unknown | undefined> {
+  const r = await readViaHttpClientPage(apiPath, opts);
+  return r === undefined ? undefined : r.json;
+}
+
+/** {@link readViaHttpClient} plus whether the response advertised a `Link: rel="next"` page, so a
+ * capped pager can fail closed on truncation. Like `runGh`, the read honours the transport's default
+ * deadline ({@link githubDeadlineMs}), the ambient cancellation scope ({@link githubCancelSignal}) and a
+ * worker's in-job read retry ({@link scopedReadRetry}, whole-call budget). */
+export async function readViaHttpClientPage(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ json: unknown; hasNext: boolean } | undefined> {
   if (!githubHttpClientEnabled()) return undefined;
   const client = sharedGithubHttpClient();
   if (!(await client.hasToken())) return undefined;
-  return await client.getJson(apiPath, {
-    site: opts.site,
-    ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  });
+  return await scopedReadRetry(
+    true,
+    async (left) => {
+      const signal = githubCancelSignal(opts.signal);
+      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? opts.timeoutMs), ...(signal ? { signal } : {}) });
+      if (r.status < 200 || r.status > 299) throw githubHttpError(r, r.body);
+      let json: unknown;
+      try {
+        json = JSON.parse(r.body);
+      } catch (err) {
+        throw new GithubReadError(`github malformed JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { json, hasNext: /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "") };
+    },
+    undefined,
+    opts.signal,
+    opts.timeoutMs,
+  );
 }
 
 /** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
@@ -2761,10 +2783,13 @@ export async function fetchPrFiles(
   if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken())) {
     const files: string[] = [];
     for (let page = 1; page <= 5; page++) {
-      const j = await readViaHttpClient(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
-      const batch = Array.isArray(j) ? j : [];
+      const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
+      const batch = r !== undefined && Array.isArray(r.json) ? r.json : [];
       for (const f of batch) if (typeof f === "object" && f !== null && "filename" in f && typeof f.filename === "string" && f.filename !== "") files.push(f.filename);
-      if (batch.length < 100) break;
+      // Fail CLOSED on truncation, exactly like the token pager: the cap still advertising `rel="next"`
+      // means files beyond 500 were not read, and an incomplete list could miss an overlap.
+      if (page === 5 && r?.hasNext) throw new Error(`github pr files truncated: ${repo}#${number} exceeds 500-file paging cap`);
+      if (batch.length < 100 || !r?.hasNext) break;
     }
     return files;
   }
