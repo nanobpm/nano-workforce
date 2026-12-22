@@ -1,3 +1,13 @@
+## [0.334.0](https://github.com/nanobpm/nano-workforce/compare/v0.333.5...v0.334.0) (2026-12-22)
+
+### Features
+
+* persist the adopted replacement PR as the delivery graph's bound pr fact ([#1892](https://github.com/nanobpm/nano-workforce/issues/1892)) ([51d0276](https://github.com/nanobpm/nano-workforce/commit/51d0276caba7958ab82fd64a90b8b04ad241cabc)), closes [#1887](https://github.com/nanobpm/nano-workforce/issues/1887)
+
+### Bug Fixes
+
+* **merge:** handle merge-queue removals by reason ([#1466](https://github.com/nanobpm/nano-workforce/issues/1466)) ([b0b60a0](https://github.com/nanobpm/nano-workforce/commit/b0b60a0ed2a015de446e1d722d9a853d22d8d6b6)), closes [#1465](https://github.com/nanobpm/nano-workforce/issues/1465)
+
 ## [0.333.5](https://github.com/nanobpm/nano-workforce/compare/v0.333.4...v0.333.5) (2026-12-22)
 
 ### Bug Fixes
