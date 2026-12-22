@@ -126,10 +126,6 @@ export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry
       updated_at: now,
     });
 
-    // Issue #1808: wake every run waiting on this PR (or the issue it closed) now, instead of on its
-    // next backed-off probe. Best-effort: the probe timer stays the backstop.
-    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m));
-
     // If this PR was the last of its epic to land, kick off the retrospective. Best-effort: a
     // failure here (or no epic) must never fail marking the PR merged — the retro is advisory.
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
@@ -137,6 +133,11 @@ export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry
     // The PR run's terminal edge (issue #1316): free the repo lock it carried from the convergence
     // loop into the merge stage, and grant the next waiter. Idempotent (no row → no-op).
     await releasePrRunLock(app.data, app.engine, prKey);
+
+    // Issue #1808: wake every run waiting on this PR (or the issue it closed) now, instead of on its
+    // next backed-off probe. Last, after the lock release: its closing-issue lookup is a GitHub read
+    // that must never delay freeing the repo lock. Best-effort: the probe timer stays the backstop.
+    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m));
 
     return {};
   };

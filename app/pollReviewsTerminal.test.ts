@@ -63,9 +63,12 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
   } as any;
   const cancelled: string[] = [];
   const published: string[] = [];
+  const wakes: string[] = [];
   const engine = {
     publishMessage: (m: { name: string }) => {
-      published.push(m.name);
+      // A merge wake (issue #1808) is expected on retirement; `published` tracks everything else.
+      if (m.name === "readiness-wake") wakes.push(String((m as { correlationKey?: string }).correlationKey));
+      else published.push(m.name);
       return Promise.resolve();
     },
     cancelInstance: (a: { processInstanceKey: string }) => {
@@ -88,7 +91,8 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
     const u = String(url);
     const method = (init?.method ?? "GET").toUpperCase();
     const json = (b: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(b), { status }));
-    if (method !== "GET") posts.push(`${method} ${u}`);
+    // The merge wake's closing-issues GraphQL read (issue #1808) is a read, not a mutation.
+    if (method !== "GET" && !u.endsWith("/graphql")) posts.push(`${method} ${u}`);
     if (u.includes(`/pulls/${NUMBER}/requested_reviewers`)) return method === "GET" ? json({ users: [] }) : json({}, 201);
     if (u.includes(`/pulls/${NUMBER}/reviews`) && opts.reviewsFail) return json({ message: "bad gateway" }, 502);
     if (u.includes(`/pulls/${NUMBER}/reviews`)) return json(opts.reviews ?? []); // default: review requested, none arrived
@@ -105,7 +109,7 @@ async function run(prState: { merged: boolean; state: string }, opts: Opts = {})
     if (prevTok !== undefined) process.env["GITHUB_TOKEN"] = prevTok;
     else delete process.env["GITHUB_TOKEN"];
   }
-  return { row, posts, cancelled, published, stores, planLookups };
+  return { row, posts, cancelled, published, wakes, stores, planLookups };
 }
 
 test("pollReviews #927: a PR MERGED while awaiting review retires the loop — no review re-request", async () => {
@@ -175,4 +179,11 @@ test("pollReviews #927: a MERGED PR whose review fetch FAILS is still retired (t
   assertEquals(published.length, 0);
   assertEquals(posts.length, 0);
   assertEquals(row.status, "merged");
+});
+
+test("pollReviews #1808: an out-of-band MERGE retirement wakes the runs blocked on the PR at once", async () => {
+  const merged = await run({ merged: true, state: "closed" });
+  assertEquals(merged.wakes, [`dependency:${REPO}#${NUMBER}`]);
+  const closed = await run({ merged: false, state: "closed" });
+  assertEquals(closed.wakes, [], "a closed-unmerged PR satisfies nothing, so wakes nobody");
 });

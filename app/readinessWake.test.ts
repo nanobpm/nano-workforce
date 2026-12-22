@@ -47,7 +47,7 @@ test("wakeOnMerge: wakes the merged PR and the issues its feature runs implement
     }),
   };
   // biome-ignore lint/suspicious/noExplicitAny: a structural DataLayer stub with only `open().query`.
-  const keys = await wakeOnMerge(data as any, engine, "o/r#50");
+  const keys = await wakeOnMerge(data as any, engine, "o/r#50", () => {}, async () => [], () => {});
   assertEquals(keys, ["dependency:o/r#50", "dependency:o/r#7"]);
 });
 
@@ -82,4 +82,25 @@ test("cached pending → merge → wake: the woken probe reads fresh state, not 
   await wakeDependents(fakeEngine(), ["o/r#1"], () => {}, (r, n) => batcher.forget(r, n));
   assertEquals(await batcher.lookup({ repo: "O/R", number: 1 }), "closed");
   assertEquals(posts, 2);
+});
+
+test("a pre-merge read in flight when the wake lands is neither joined nor cached", async () => {
+  let state = "OPEN";
+  const gates: (() => void)[] = [];
+  const batcher = new DependencyStateBatcher(async () => {
+    const seen = state;
+    await new Promise<void>((r) => gates.push(r));
+    return { data: { r0: { n1: { __typename: "Issue", state: seen } } } };
+  }, { windowMs: 0, ttlMs: 60_000, now: () => 0 });
+  const early = batcher.lookup({ repo: "o/r", number: 1 });
+  while (gates.length === 0) await new Promise((r) => setTimeout(r, 1));
+  state = "CLOSED";
+  batcher.forget("o/r", 1);
+  const woken = batcher.lookup({ repo: "o/r", number: 1 });
+  gates.shift()?.();
+  assertEquals(await early, "pending");
+  while (gates.length === 0) await new Promise((r) => setTimeout(r, 1));
+  gates.shift()?.();
+  assertEquals(await woken, "closed");
+  assertEquals(await batcher.lookup({ repo: "o/r", number: 1 }), "closed");
 });

@@ -105,6 +105,8 @@ const CACHE_MAX = 5000;
 interface Waiter {
   readonly ref: DependencyRef;
   readonly resolve: (s: DependencyState | null) => void;
+  /** The handle's fence generation when this waiter was queued. */
+  readonly gen: number;
 }
 
 /** Coalesces dependency-state reads into one batched query per window, with a per-handle cache. */
@@ -118,6 +120,9 @@ export class DependencyStateBatcher {
   /** Per-handle promise for a lookup queued or in flight; later callers join it until it settles. */
   readonly #inflight = new Map<string, Promise<DependencyState | null>>();
   #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Per-handle (lower-cased) fence bumped by {@link forget}: a read started before it must neither be
+   * joined by later lookups nor repopulate the cache (PR #1867 review). */
+  readonly #generation = new Map<string, number>();
 
   constructor(post: DependencyGraphqlPost, options: DependencyStateBatcherOptions = {}) {
     this.#post = post;
@@ -135,7 +140,7 @@ export class DependencyStateBatcher {
     if (joined !== undefined) return joined;
     const p = new Promise<DependencyState | null>((resolve) => {
       const waiters = this.#queue.get(handle) ?? [];
-      waiters.push({ ref, resolve });
+      waiters.push({ ref, resolve, gen: this.#gen(handle) });
       this.#queue.set(handle, waiters);
       if (this.#timer === undefined) {
         this.#timer = setTimeout(() => void this.#flush(), this.#windowMs);
@@ -151,6 +156,18 @@ export class DependencyStateBatcher {
   forget(repo: string, number: number): void {
     const want = `${repo}#${number}`.toLowerCase();
     for (const h of [...this.#cache.keys()]) if (h.toLowerCase() === want) this.#cache.delete(h);
+    // Fence a read already SENT: later lookups start a fresh read instead of joining it, and its
+    // (pre-wake) answer is never cached. A read still queued (unsent) will read post-wake state anyway.
+    for (const h of [...this.#inflight.keys()]) {
+      if (h.toLowerCase() !== want || this.#queue.has(h)) continue;
+      this.#inflight.delete(h);
+      if (this.#generation.size >= CACHE_MAX) this.#generation.clear();
+      this.#generation.set(want, this.#gen(want) + 1);
+    }
+  }
+
+  #gen(handle: string): number {
+    return this.#generation.get(handle.toLowerCase()) ?? 0;
   }
 
   async #flush(): Promise<void> {
@@ -169,8 +186,9 @@ export class DependencyStateBatcher {
     if (this.#cache.size >= CACHE_MAX) this.#cache.clear();
     for (const [handle, waiters] of queue) {
       const state = states.get(handle) ?? null;
-      if (state !== null) this.#cache.set(handle, { state, at });
-      this.#inflight.delete(handle);
+      const fenced = waiters.some((w) => w.gen !== this.#gen(handle));
+      if (state !== null && !fenced) this.#cache.set(handle, { state, at });
+      if (!fenced) this.#inflight.delete(handle);
       for (const w of waiters) w.resolve(state);
     }
   }
