@@ -41,6 +41,7 @@ import type {
   AgentInstance as WireAgentInstance,
   AgentInstanceList as WireAgentInstanceList,
 } from "../../nano-generated/api-io.d.ts";
+import { AGENT_HISTORY_COMMIT_STATUSES } from "../agentHistoryRead.ts";
 import { listEnvelope } from "../apiShape.ts";
 
 /**
@@ -307,6 +308,8 @@ export async function readAgentHistory(
     ...(query.role !== undefined ? { role: query.role } : {}),
     ...(query.loopIteration !== undefined ? { loopIteration: query.loopIteration } : {}),
     ...(present(query.elementInstanceKey) ? { elementInstanceKey: query.elementInstanceKey } : {}),
+    // The engine defaults to COMMITTED-only history; a retained PENDING/DISCARDED run must stay traceable.
+    commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] },
   };
 
   // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the

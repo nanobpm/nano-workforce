@@ -157,7 +157,12 @@ test("readAgentHistory sorts by loopIteration then key, enriches with the owning
   );
   const out = await readAgentHistory(reader, "ai-1", { role: "ASSISTANT", loopIteration: 1, elementInstanceKey: "" });
   assert.equal(reader.historyKey, "ai-1");
-  assert.deepEqual(reader.historyFilter, { role: "ASSISTANT", loopIteration: 1 });
+  // Every commit status: the engine defaults to COMMITTED only, hiding PENDING/DISCARDED runs (#1855 review).
+  assert.deepEqual(reader.historyFilter, {
+    role: "ASSISTANT",
+    loopIteration: 1,
+    commitStatus: { $in: ["PENDING", "DISCARDED", "COMMITTED"] },
+  });
   assert.deepEqual(
     out.items.map((r) => r.historyItemKey),
     ["h-0", "h-1", "h-2"],
