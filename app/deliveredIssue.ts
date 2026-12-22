@@ -15,7 +15,7 @@
 //   • the readiness-gate wording that says when a gate's target issue has no live run, linking the
 //     target run's open escalation when there is one (`readinessTargetNote`).
 import type { DataLayer } from "@nanobpm/urban";
-import type { Rest } from "./deliveryPrecheck.ts";
+import { deliveredInto, issueReopenedAt, type Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
@@ -24,6 +24,7 @@ import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
 import { parsePr } from "./prParse.ts";
 import { handleOfIssueStateCommand } from "./readiness.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** The user-task element id (feature.bpmn) a run parks on when its issue is still open after every PR it
  *  opened merged and the scope classifier did not judge the delivery complete. Human-only. */
@@ -146,6 +147,29 @@ export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, p
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
+}
+
+/** Does the delivery evidence PREDATE the issue's latest reopen (#1527 review)? A human who reopened the
+ *  issue while classification was pending wants more work: a classifier verdict over the old merge must
+ *  not close it again (the reopen-epoch rule `splitParents.ts` applies). Never reopened → fresh. Fresh
+ *  only when some delivered PR merged into this repo strictly after the reopen; unreadable reads throw
+ *  (retryable). */
+export async function deliveryPredatesReopen(rest: Rest, repo: string, n: number, prUrls: readonly string[]): Promise<boolean> {
+  let reopened: number;
+  try {
+    reopened = await issueReopenedAt(rest, repo, n);
+  } catch {
+    throw new DeliveredIssueUnreadableError(`the timeline of ${repo}#${n}`);
+  }
+  if (reopened === 0) return false;
+  for (const url of prUrls) {
+    const pr = parsePr(url);
+    if (!pr) continue;
+    const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
+    if (!pull) throw new DeliveredIssueUnreadableError(pr.url);
+    if (deliveredInto(pull, repo, reopened, undefined)) return false;
+  }
+  return true;
 }
 
 /** Re-read the issue right before a settle write/escalation: the open check ran before the (possibly
@@ -481,19 +505,23 @@ export async function listUnsettledMergedRuns(data: DataLayer, now = Date.now())
 export async function claimIssueSettle(data: DataLayer, run: MergedRunRow, token: string, now = new Date().toISOString()): Promise<boolean> {
   const claim = `${ISSUE_SETTLE_CLAIM}:${token}`;
   const db = data.open();
+  // DB-only ledger writes go through the process-wide queue: an autocommitted write issued while another
+  // handler's `serialTx` is open would JOIN it and vanish with its rollback (#1527 review).
+  return serialSection(async () => {
   if (run.stale_claim) {
     const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ?, repo = ?, issue_number = ?, pr_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [claim, now, run.repo, run.issue_number, run.pr_key, run.feature_key, run.process_key, run.stale_claim]);
     return res.changed > 0;
   }
   const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) VALUES (?, ?, ?, ?, ?, ?, ?)`, [run.feature_key, run.process_key, claim, now, run.repo, run.issue_number, run.pr_key]);
   return res.changed > 0;
+  });
 }
 
 /** Install the started instance key over the claim holding `token`. */
 export async function installIssueSettle(data: DataLayer, run: MergedRunRow, token: string, key: string): Promise<void> {
-  await data
+  await serialSection(() => data
     .open()
-    .exec(`UPDATE feature_issue_settles SET settle_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [key, run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]);
+    .exec(`UPDATE feature_issue_settles SET settle_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [key, run.feature_key, run.process_key, `${ISSUE_SETTLE_CLAIM}:${token}`]));
 }
 
 
@@ -520,7 +548,7 @@ export async function issueSettleSubjects(data: DataLayer): Promise<Map<string, 
  *  settled). Idempotent; a no-op for an unknown key. */
 export async function markIssueSettleDone(data: DataLayer, settleInstanceKey: string, now = new Date().toISOString()): Promise<void> {
   if (!settleInstanceKey) return;
-  await data.open().exec(`UPDATE feature_issue_settles SET settled_at = ? WHERE settle_key = ? AND settled_at IS NULL`, [now, settleInstanceKey]);
+  await serialSection(() => data.open().exec(`UPDATE feature_issue_settles SET settled_at = ? WHERE settle_key = ? AND settled_at IS NULL`, [now, settleInstanceKey]));
 }
 
 /** Sibling run statuses that can no longer act on an issue's scope (a merged sibling settles itself; a `converged`

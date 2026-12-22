@@ -5,7 +5,7 @@
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, isIssueStillOpen, isRetiredSettle, issueOpenAfterDeliveryQuestion, markIssueSettleDone, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, isRetiredSettle, issueOpenAfterDeliveryQuestion, markIssueSettleDone, noteRemainingScope, resolveSettleTarget, settleEscalationJobKey, settleRunStillOwns, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -65,6 +65,12 @@ async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliver
   if (action.kind !== "close" && !(await isIssueStillOpen(deps.rest, v.repo, v.issueNumber))) return { issueSettled: true };
   switch (action.kind) {
     case "close":
+      // A classifier verdict over evidence that predates the issue's latest reopen is stale: ask the
+      // operator instead of closing it again. An operator's close stays authoritative.
+      if (action.by === "classifier" && (await deliveryPredatesReopen(deps.rest, v.repo, v.issueNumber, prUrls))) {
+        await deps.recordQuestion(`${issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, prUrls)} (It was reopened after this delivery merged.)`);
+        return { issueSettled: false };
+      }
       await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);
       return { issueSettled: true };
     case "remaining":

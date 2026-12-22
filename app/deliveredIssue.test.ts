@@ -526,3 +526,33 @@ test("gate targets: a repeated handle keeps its strongest (confirmed-issue) clas
   const v = JSON.stringify([{ kind: "command", target: issueStateCommand("o/r", 7) }, { kind: "issue", target: "o/r#7" }]);
   assert.deepEqual(gateTargetsFromProbeVar({ value: v }), [{ handle: "o/r#7", confirmedIssue: true }]);
 });
+
+test("#1527 review: settle-ledger writes queue behind the shared serialTx queue (never join another handler's open transaction)", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const { serialSection } = await import("./serialTx.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  const [run] = await listUnsettledMergedRuns(data);
+  const rows = () => db.prepare(`SELECT settle_key, settled_at FROM feature_issue_settles`).all();
+  // Each write must wait while another holder owns the queue (e.g. a suspended transaction).
+  for (const [name, write, expected] of [
+    ["claim", () => claimIssueSettle(data, run, "t1"), [{ settle_key: "starting:t1", settled_at: null }]],
+    ["install", () => installIssueSettle(data, run, "t1", "900"), [{ settle_key: "900", settled_at: null }]],
+    ["markDone", () => markIssueSettleDone(data, "900", "2026-01-01T00:00:00Z"), [{ settle_key: "900", settled_at: "2026-01-01T00:00:00Z" }]],
+  ] as const) {
+    const before = JSON.stringify(rows());
+    let release!: () => void;
+    const held = serialSection(() => new Promise<void>((r) => (release = r)));
+    const pending = write();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(JSON.stringify(rows()), before, `${name} wrote while the queue was held`);
+    release();
+    await held;
+    await pending;
+    assert.deepEqual(rows().map((r) => ({ ...r })), expected, name);
+  }
+});

@@ -937,7 +937,7 @@ components:
       title: issue-claim-escalation
       type: object
       additionalProperties: true
-      description: "Answer variables for an escalation whose form is `issue-claim-escalation` (see Escalation.formKey). Human-only: agents and the steward cannot answer it."
+      description: "Answer variables for an escalation whose form is `issue-claim-escalation` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
       required: [resolution]
       properties:
         resolution:
@@ -951,7 +951,7 @@ components:
       title: issue-labelling-review
       type: object
       additionalProperties: true
-      description: "Answer variables for an escalation whose form is `issue-labelling-review` (see Escalation.formKey). Human-only: agents and the steward cannot answer it."
+      description: "Answer variables for an escalation whose form is `issue-labelling-review` (see Escalation.formKey / expectedFields). Human-only: agents and the escalation steward cannot answer it."
       required: [decision]
       properties:
         decision:
@@ -12484,8 +12484,7 @@ paths:
         or a blocked-run `{ note }`) to the canonical human completer (completeEscalationAsHuman →
         completeUserTaskAttributed) — the same resume path the task inbox uses, recording who answered.
         The completer refuses any user task that is not one of the human-completable elements. Issue #332
-        retired the bespoke feature-run doors (answer-escalation / acknowledge-blocked) and folded
-        `feature-escalation` / `feature-blocked` onto this one canonical door. On success the answered
+        folded the feature-run doors onto this one. On success the answered
         task's read-model row is dropped so the Tasks grid stops offering a decision for it."
       requestBody:
         required: true

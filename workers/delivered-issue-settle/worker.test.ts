@@ -187,3 +187,36 @@ test("#1527 review: an unreadable issue re-read before escalating retries instea
   assert.equal(isRetryableSettleError(err), true);
   assert.deepEqual(questions, []);
 });
+
+test("#1527 review: a classifier close over evidence predating the issue's latest reopen asks the operator instead", async () => {
+  const mk = (mergedAt: string) => {
+    const calls: string[] = [];
+    const rest: Rest = async (method, path, body) => {
+      calls.push(`${method} ${path.split("?")[0]}${body ? ` ${JSON.stringify(body)}` : ""}`);
+      if (method !== "GET") return {};
+      const p = path.split("?")[0];
+      if (p === "repos/o/r/issues/7") return { state: "open" };
+      if (p === "repos/o/r/issues/7/timeline") return [{ event: "reopened", created_at: "2026-02-01T00:00:00Z" }];
+      if (p === "repos/o/r/pulls/9") return { merged: true, state: "closed", merged_at: mergedAt, base: { repo: { full_name: "o/r" } } };
+      return [];
+    };
+    return { rest, calls };
+  };
+  // Stale: merged before the reopen → no close, one operator question.
+  const stale = mk("2026-01-01T00:00:00Z");
+  const questions: string[] = [];
+  const out = await runDeliveredIssueSettle({ rest: stale.rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, issueDeliveryComplete: true, issueDeliveryReason: "done" });
+  assert.deepEqual(out, { issueSettled: false });
+  assert.equal(questions.length, 1);
+  assert.match(questions[0], /reopened after this delivery/);
+  assert.ok(!stale.calls.some((c) => c.startsWith("PATCH") || c.startsWith("POST")));
+  // Fresh: merged after the reopen → closes.
+  const fresh = mk("2026-03-01T00:00:00Z");
+  assert.deepEqual(await runDeliveredIssueSettle({ rest: fresh.rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueDeliveryComplete: true }), { issueSettled: true });
+  assert.ok(fresh.calls.some((c) => c.startsWith("PATCH repos/o/r/issues/7")));
+  // An operator's close stays authoritative even over stale evidence.
+  const op = mk("2026-01-01T00:00:00Z");
+  assert.deepEqual(await runDeliveredIssueSettle({ rest: op.rest, recordQuestion: async () => {}, stillOwns: async () => true }, { ...base, issueOpenResolution: "close" }), { issueSettled: true });
+  assert.ok(op.calls.some((c) => c.startsWith("PATCH repos/o/r/issues/7")));
+  assert.ok(!op.calls.some((c) => c.includes("timeline")));
+});
