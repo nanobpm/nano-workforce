@@ -545,11 +545,15 @@ export function makeHandler(deps: {
     // PR #1791 review: a CLOSED read is terminal only through the ONE close-intent gate — nwf's own
     // close+reopen nudge (an intent present), or a PR reopened since the read, must not end the run and
     // block its recovery. An intent-read failure propagates (job retried), never abandons.
-    const liveness =
+    // The confirming re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED ends as merged.
+    let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
+    const closedGone =
       readLiveness === "closed" &&
-      !(await closedPrIsGone(app.data, prKey, async () => classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber)) === "closed", String(job.processInstanceKey)))
-        ? "open"
-        : readLiveness;
+      (await closedPrIsGone(app.data, prKey, async () => {
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        return refreshed === "closed";
+      }, String(job.processInstanceKey)));
+    const liveness = readLiveness !== "closed" || closedGone ? readLiveness : refreshed === "merged" ? "merged" : "open";
     if (liveness === "merged" || liveness === "closed") {
       app.log.info(`PR ${liveness} mid-round — ending the convergence loop without escalating (#988)`, {
         prKey,

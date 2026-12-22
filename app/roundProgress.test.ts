@@ -1488,6 +1488,21 @@ test("progress-check: a CLOSED PR with an nwf close intent, or reopened since th
   }
 });
 
+// PR #1864 review: a CLOSED snapshot whose confirming re-read is MERGED ends as merged, not as open.
+test("progress-check: a CLOSED read refreshed to MERGED takes the merged exit (#1864)", async () => {
+  let n = 0;
+  readPrStateForTest = async () => prStateFixture(n++ === 0 ? { state: "closed" } : { state: "closed", merged: true });
+  try {
+    const handler = await makeUnderTest(async () => "sha-2");
+    const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 3, roundEntryHead: "sha-1" } } as any, app as any);
+    assertEquals(out.prGone, "merged");
+    assertEquals(updates.some((u) => u.patch.status === "abandoned"), false);
+  } finally {
+    readPrStateForTest = undefined;
+  }
+});
+
 test("progress-check: an OPEN PR always emits cleared route flags (no stale ciRed/prGone) (#988)", async () => {
   await withPrState(prStateFixture({}), async () => {
     const handler = await makeUnderTest(async () => "sha-2");

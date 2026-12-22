@@ -358,6 +358,19 @@ test("a CLOSED read that the fresh re-read finds OPEN is not abandoned", async (
   assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
 });
 
+// PR #1864 review: CLOSED refreshed to MERGED takes the merged exit — no replacement run.
+test("a CLOSED read that the fresh re-read finds MERGED settles merged, never reconverges", async () => {
+  const { app, prUpdates } = closedApp();
+  const reads: Array<"merged" | "closed"> = ["closed", "merged"];
+  const live: ReadLiveness = async () => reads.shift() ?? "merged";
+  let submitted = false;
+  const submit = (async () => ((submitted = true), { prKey: "acme/w#7", processKey: "999" })) as unknown as Submit;
+  await makeHandler(submit, nullHead, live)({ processInstanceKey: "4242", variables: { prKey: "acme/w#7" } } as any, app);
+  assertEquals(submitted, false, "no reconverge on a merged PR");
+  assert(prUpdates.some((u) => u.status === "merged"), "row settled merged");
+  assert(!prUpdates.some((u) => u.status === "abandoned"), "row not abandoned");
+});
+
 test("a human assessment `fix:` answer rides the hand-off as instructions (#1037)", async () => {
   const app = {
     data: {

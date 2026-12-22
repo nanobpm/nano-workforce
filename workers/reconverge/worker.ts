@@ -99,7 +99,23 @@ export function makeHandler(
     // at `MergeReconverged` — a COMPLETED instance is NOT the `onTerminated` edge, so the row stays
     // `merged`. Best-effort: an unreadable liveness (`unknown` / a throw) falls through to the normal
     // hand-off rather than blocking a genuine reconverge.
-    const liveness = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+    let liveness = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+    // A CLOSED read is fenced through the ONE shared gate (PR #1791 review): it may be nwf's own
+    // close+reopen nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and
+    // bound to THIS job's run. The re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED
+    // takes the merged exit below. Not gone otherwise → fall through to the normal hand-off (throwing would
+    // park the merge loop on an incident); an intent-lookup error still propagates (retryable).
+    const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
+    let closedGone = false;
+    if (liveness === "closed") {
+      let refreshed: string | null = null;
+      const reconfirm = async () => {
+        refreshed = await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const);
+        return refreshed === "closed";
+      };
+      closedGone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
+      if (!closedGone && refreshed === "merged") liveness = "merged";
+    }
     if (liveness === "merged") {
       const ts = new Date().toISOString();
       await app.data.table("pull_requests", "pr_key").update(prKey, { status: "merged", merged_at: ts, updated_at: ts });
@@ -122,18 +138,7 @@ export function makeHandler(
     // `abandonClosedPr` (row + plan tasks + idempotent audit) and end the loop — never start a
     // replacement convergence run on a closed PR.
     if (liveness === "closed") {
-      // Fenced through the ONE shared gate (PR #1791 review): a CLOSED read may be nwf's own close+reopen
-      // nudge, so abandon only when `closedPrIsGone` confirms it — with a fresh re-read and bound to THIS
-      // job's run — and abandon for that same owner. Not gone (an nwf close intent is in flight, or the PR
-      // was reopened since) → fall through to the normal hand-off. Throwing here would park the merge loop
-      // on an incident if recovery outlasted the retries, and incident recovery does not resume the job;
-      // the replacement convergence run's own liveness gate already fails open on an in-flight intent and
-      // the poller's intent reconciliation reopens (or escalates) the PR. An intent-lookup error still
-      // propagates (retryable) — only a confirmed answer decides.
-      const owner = job.processInstanceKey == null ? undefined : String(job.processInstanceKey);
-      const reconfirm = async () => (await readLiveness(parsed.repo, parsed.number).catch(() => "unknown" as const)) === "closed";
-      const gone = await closedPrIsGone(app.data, prKey, reconfirm, owner);
-      if (gone) {
+      if (closedGone) {
         await abandonClosedPr(app.data, prKey, "PR was closed without merging before the reconverge hand-off", owner === undefined ? {} : { expectedOwner: owner });
         return {};
       }
