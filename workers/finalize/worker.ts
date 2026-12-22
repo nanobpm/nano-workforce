@@ -6,12 +6,15 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
-import { ensurePr, MergeRollbackUnconfirmedError, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
+import { ensurePr, MergeHandoffFencedError, MergeRollbackUnconfirmedError, type MergeStartPrep, prepareMergeStart, startMerge } from "../../app/prSubmit.ts";
 import { RepoLockSetWidenedError, withRepoLocksOf } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
+import { loadLiveScopeRulings, loadLiveScopeRulingsInQueue } from "../scope-rulings/worker.ts";
+import { scopeRulingsChanged } from "../scope-rulings-check/worker.ts";
 
 // Input typed off the model data envelope (`PrFinalizeIn` in convergence-loop.bpmn) — ADR 0040.
 // Framework-injected `io.nanobpm.agentResult` is read through the `Record`-typed `transcriptOf`.
@@ -32,14 +35,29 @@ function transcriptOf(vars: Record<string, unknown>): string | null {
   return typeof env?.output === "string" ? env.output : null;
 }
 
+/** `finalizeStatus` when the live scope rulings moved since classification: nothing was committed. */
+export const RULINGS_CHANGED = "rulings_changed";
+
 const handler: AppJobHandler<In> = async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   // `summary` is left undefined when absent so the write boundary omits it: the
   // nullable `rounds.summary` stays NULL and `pull_requests.outcome` is untouched
   // rather than being coerced to "".
-  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge } = job.variables;
+  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge, scopeRulings, scopeAdvisories } = job.variables;
   const now = new Date().toISOString();
+  // Ruling fence (issue #1821 review): the classifier decided against `scopeRulings`/`scopeAdvisories`;
+  // an operator can correct or revoke a ruling after the `pr.scope-rulings-check` task returned (while
+  // this job is queued, during the merge preparation's network calls, or before a retry). Re-derive the
+  // live set through the ONE canonical loader under the handoff locks AFTER the ownership/cancellation
+  // checks (so a retried, already-handed-off or cancelled run stays STALE), and again inside the merge
+  // handoff's ownership transaction; a mismatch commits nothing, withdraws this run's provisional round
+  // and routes back to classification (`rulings_changed`). No unlocked early return: it would bypass
+  // both the ownership checks and the provisional-round cleanup.
+  const rulingsMoved = async () => scopeRulingsChanged({ scopeRulings, scopeAdvisories }, await loadLiveScopeRulings(app.data, { prKey, scopeRulings }));
+  // The same check from INSIDE the handoff's ownership `serialTx` (the queue is already held there).
+  const rulingsMovedInQueue = async () =>
+    scopeRulingsChanged({ scopeRulings, scopeAdvisories }, await loadLiveScopeRulingsInQueue(app.data, { prKey, scopeRulings }));
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds` insert.
   await ensurePr(app.data, {
@@ -97,7 +115,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const readPolicyRow = async () =>
     // biome-ignore lint/plugin: runtime/framework contract boundary for the data-layer row shape
     (await app.data.table("pull_requests", "pr_key").get(prKey)) as
-      | { merge_requested?: number | null; process_key?: string | null }
+      | { merge_requested?: number | null; process_key?: string | null; status?: string | null; current_round?: number | null; converged_at?: string | null }
       | undefined;
   const preRow = await readPolicyRow();
   // The EXPECTED owner is this job's own process instance (issue #1366 review): a delayed finalize
@@ -138,21 +156,34 @@ const handler: AppJobHandler<In> = async (job, app) => {
       const cx = await readRunCancellation(app.data, ownerKey);
       if (cx !== undefined && (cx.committed === 1 || !(await ownerStillActive(app, ownerKey)))) return STALE;
     }
+    // Idempotent COMMITTED retry (#1821 review): an earlier attempt of THIS owner already wrote the
+    // terminal `converged` bookkeeping for this round but lost its completion ack. Its result stands —
+    // reclassifying now would withdraw the committed round yet leave the row terminal. A later ruling
+    // change is handled by the ruling-change paths that reopen a converged PR, not by this retry.
+    if (prRow?.status === "converged" && prRow.converged_at != null && Number(prRow.current_round) === round) return "converged";
+    // The authoritative ruling fence: under the locks, after every slow preparation, before any commit.
+    if (await rulingsMoved()) return RULINGS_CHANGED;
     const status = await decide(prRow);
-    if (status === NEEDS_PREP) return status;
+    if (status === NEEDS_PREP || status === RULINGS_CHANGED) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
     // cancel/resubmit could re-own the PR before this write and have its status overwritten.
     // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
     // result. In auto-merge mode (when merge-loop started) the *status* moves into the merge stage
     // rather than resting at `converged`, so the merge poller starts watching immediately.
-    await app.data.table("pull_requests", "pr_key").update(prKey, {
-      status,
-      current_round: round,
-      outcome: summary,
-      converged_at: now,
-      updated_at: now,
+    const bookkeeping = { status, current_round: round, outcome: summary, converged_at: now, updated_at: now };
+    // A merge handoff (`waiting_deps`) was already fenced inside `startMerge`'s ownership transaction.
+    if (status === "waiting_deps") {
+      await app.data.table("pull_requests", "pr_key").update(prKey, bookkeeping);
+      return status;
+    }
+    // Every TERMINAL `converged` write (review-only, failed preparation, rejected/keyless creation)
+    // re-checks the live rulings and commits in ONE section of the shared queue (#1821 review): a
+    // revert landing after the fence above (e.g. while engine creation was pending) can't slip past.
+    return serialSection(async () => {
+      if (await rulingsMovedInQueue()) return RULINGS_CHANGED;
+      await app.data.table("pull_requests", "pr_key").update(prKey, bookkeeping);
+      return status;
     });
-    return status;
   };
   const decide = async (prRow: Awaited<ReturnType<typeof readPolicyRow>>): Promise<string> => {
     const mergeRequested =
@@ -172,7 +203,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
         current_round: round,
         outcome: summary,
         converged_at: now,
-      });
+      }, rulingsMovedInQueue);
       // `startMerge` can resolve without throwing yet with a null key (mirroring the engine's
       // nullable `processInstanceKey`). Only park the PR in the merge-stage `waiting_deps` status
       // when merge-loop is actually running — otherwise leave it terminal as `converged` so a
@@ -185,6 +216,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
       // An unconfirmed rollback may leave the successor running (PR #1613 review): fail the job — no
       // terminal bookkeeping, no lock release — and retry once the poller has retired it.
       if (err instanceof MergeRollbackUnconfirmedError) throw err;
+      // The ruling fence tripped inside the ownership transaction: the successor was rolled back.
+      if (err instanceof MergeHandoffFencedError) return RULINGS_CHANGED;
       app.log.error(`finalize: could not start merge-loop for ${prKey}; leaving PR converged`, {
         err: String(err),
       });
@@ -217,6 +250,17 @@ const handler: AppJobHandler<In> = async (job, app) => {
   }
   // Unreachable after a preparation attempt (`prep` set or `prepFailed`), kept fail-safe.
   if (status === NEEDS_PREP) status = "converged";
+  if (status === RULINGS_CHANGED) {
+    app.log.warn(`finalize: ${prKey} scope rulings changed since classification; reclassifying instead of committing convergence`);
+    // Withdraw this run's provisional converged round: the PR has not converged on the live rulings.
+    if (runKey != null) {
+      // Through the shared queue (#1821 review): never join, and roll back with, another handler's open tx.
+      await serialSection(() =>
+        app.data.open().exec(`DELETE FROM "rounds" WHERE "pr_key" = ? AND "round_no" = ? AND "status" = 'converged' AND "process_instance_key" = ?`, [prKey, round, runKey]),
+      );
+    }
+    return { finalizeStatus: RULINGS_CHANGED };
+  }
   if (status === STALE) {
     app.log.warn(`finalize: ${prKey} was re-owned or cancelled while finalizing; skipping the stale handoff and bookkeeping`);
     // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).

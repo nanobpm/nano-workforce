@@ -143,7 +143,10 @@ export async function liveDesignRulings(data: DataLayer | RulingReader, prKey: s
 
 /** Record the operator's answer to escalation `escalationId` as a design ruling, and mark the rulings
  *  it explicitly names as replaced. A no-op unless the answerer is a FIRST-HAND HUMAN (`adjudicatorKind`
- *  from the completion's auth identity, and not an auto-applied replay — never text or agent output).
+ *  from the completion ledger, and not an auto-applied replay — never text or agent output).
+ *  Trust boundary: that `human` kind is self-reported attribution (`completeUserTask` takes the
+ *  answerer from the request body), not a verified caller identity. With auth disabled every caller
+ *  is the operator, so this adds no new exposure; gating on the verified caller is issue #1910.
  *  A design-kind question always records a ruling; any other question (e.g. a round's free-form
  *  ruling-conflict `needs_input`) records one when its question names a live ruling of this PR (kept
  *  alongside it) or its answer explicitly replaces one. Only a live ruling on the SAME PR, older than this one, can be replaced, and its replayable

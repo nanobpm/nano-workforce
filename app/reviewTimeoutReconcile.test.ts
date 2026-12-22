@@ -29,6 +29,7 @@ const RESPONSES: Record<string, Output> = {
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
   "pr.scope-rulings": {},
+  "pr.scope-rulings-check": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

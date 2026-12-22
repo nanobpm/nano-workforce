@@ -361,6 +361,11 @@ Notes:
     tombstoned so it cannot be replayed. An unnamed conflict leaves both live. Each
     ruling renders with its decided question so a terse answer stays interpretable. `designRulingsBrief` is a reserved completion variable and
     guarded on every agent task, so an agent cannot forge or clear it.
+    **Trust boundary:** the `human` kind is the completion ledger's self-reported
+    attribution (`completeUserTask` takes the answerer from the request body), not a
+    verified caller identity. With auth disabled, as deployed today, every caller is
+    the operator, so this adds no new exposure; gating rulings on the verified caller
+    is tracked in issue #1910.
   - **Canonical operator scope ruling (issue #1704, `app/scopeRuling.ts`).** A
     closing-scope question is never asked as free text: the review-round agent (or
     the classifier) returns the typed request `scopeRulingIssue` /

@@ -41,6 +41,7 @@ async function boot(vars: Record<string, unknown>, held: string[] = []) {
     "pr.converge-gate": () => ({ convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false }),
     "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
     "pr.scope-rulings": () => ({}),
+    "pr.scope-rulings-check": () => ({}),
     "pr.finalize": () => ({}),
   };
   const register = (type: string) =>

@@ -1,3 +1,19 @@
+## [0.335.0](https://github.com/nanobpm/nano-workforce/compare/v0.334.3...v0.335.0) (2026-12-22)
+
+### Features
+
+* **compute:** type the compute attribution report response schemas ([#1904](https://github.com/nanobpm/nano-workforce/issues/1904)) ([fc39f78](https://github.com/nanobpm/nano-workforce/commit/fc39f78ee12558d99217a003ba1021ddfb2dbef3)), closes [#1625](https://github.com/nanobpm/nano-workforce/issues/1625)
+
+### Bug Fixes
+
+* **scope:** harden scope-ruling ledger provenance and freshness ([#1896](https://github.com/nanobpm/nano-workforce/issues/1896)) ([d32daab](https://github.com/nanobpm/nano-workforce/commit/d32daab841a7ceef2ada98a12067a2257a6a0dc1)), closes [#1821](https://github.com/nanobpm/nano-workforce/issues/1821)
+
+## [0.334.3](https://github.com/nanobpm/nano-workforce/compare/v0.334.2...v0.334.3) (2026-12-22)
+
+### Bug Fixes
+
+* **issue-settle:** close the open findings deferred from PR 1527 ([#1898](https://github.com/nanobpm/nano-workforce/issues/1898)) ([374a0b5](https://github.com/nanobpm/nano-workforce/commit/374a0b515cd701068b2fed139f81031892b8bbf7)), closes [#1748](https://github.com/nanobpm/nano-workforce/issues/1748)
+
 ## [0.334.2](https://github.com/nanobpm/nano-workforce/compare/v0.334.1...v0.334.2) (2026-12-22)
 
 ### Bug Fixes
