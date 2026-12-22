@@ -149,7 +149,7 @@ async function verdict(
     const replay = budget !== null && (await budget.chargedByThisJob());
     if (budget !== null && !replay && unexplainedQueueAbsence(st, recorded?.classification ?? null)) {
       if (await budget.exhausted().catch(() => true)) {
-        return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted" };
+        return { landedVerdict: "waiting", landedDetail: "absent from the merge queue with no failed merge group, and the recovery budget is exhausted", mergeStatus: recorded?.mergeStatus ?? dequeuedMergeStatus("unknown") };
       }
       await budget.charge("no merge-queue entry (landing timeout)");
     }

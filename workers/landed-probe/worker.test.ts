@@ -182,6 +182,9 @@ test("repeated unclassified `other` queue removals spend the recovery budget, th
   for (let i = 0; i < max + 1; i++) verdicts.push((await probe("a/b", 1, "", absent, noComments, 0, other, budget)).landedVerdict);
   assertEquals(verdicts, ["evicted", "evicted", "evicted", "waiting"]);
   assertEquals(charges.length, max);
+  // The exhausted escalation still reports the departure, so the instance never stays `queued`.
+  assertEquals((await probe("a/b", 1, "", absent, noComments, 0, other, budget)).mergeStatus, "dequeued:other");
+  assertEquals((await probe("a/b", 1, "", absent, noComments, 0, async () => null, budget)).mergeStatus, "dequeued:unknown");
 });
 
 test("a failed recovery-budget charge never re-arms an unexplained absence (#1474 closer look)", async () => {
