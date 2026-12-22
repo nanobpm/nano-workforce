@@ -2745,8 +2745,12 @@ test("record-answer preserves the escalation answer in lastEscalationAnswer for 
   const shape = flat.match(/<nano:shape id="PrConvergeGateIn".*?<\/nano:shape>/);
   assert(shape, "gate shape missing");
   assertStringIncludes(shape[0], 'name="lastEscalationAnswer"');
-  // review-round must not clear it (it clears `answer`).
-  const rr = flat.match(/<bpmn:serviceTask\b[^>]*\bid="review-round"[^>]*>.*?<\/bpmn:serviceTask>/);
-  assert(rr, "review-round missing");
-  assert(!/target="lastEscalationAnswer"/.test(rr[0]));
+  // Agent completions merge undeclared result keys into process state, so every agent task that
+  // snapshots/restores scopeAnswer must snapshot/restore lastEscalationAnswer the same way.
+  const guarded = [...flat.matchAll(/<bpmn:serviceTask\b[^>]*>.*?<\/bpmn:serviceTask>/g)].map((m) => m[0]).filter((t) => t.includes('target="guardScopeAnswer"'));
+  assert(guarded.length > 0, "no scopeAnswer-guarded tasks");
+  for (const t of guarded) {
+    assertStringIncludes(t, '<zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />');
+    assertStringIncludes(t, '<zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />');
+  }
 });
