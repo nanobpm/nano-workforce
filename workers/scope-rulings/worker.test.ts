@@ -139,3 +139,10 @@ test("the pr.scope-rulings handler reads only the requested PR's adjudications a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the same ruling escalated twice (identical question, cached ledger already holding it) is recorded ONCE", () => {
+  const cached = recordScopeRuling(null, { question: q(12), answer: "close it", answeredBy: "operator" });
+  const questions = [...parseScopeRulings(cached).map((e) => e.question), q(12), q(12)];
+  const view = rebuildScopeRulings([row(q(12), "close it"), row(q(12), "close it")], questions, {});
+  assertEquals(parseScopeRulings(view.scopeRulings).map((e) => [e.issue, e.answer]), [[12, "close it"]]);
+});

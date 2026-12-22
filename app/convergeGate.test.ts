@@ -1265,6 +1265,20 @@ test("gw-converge-gate default arm routes to the scope classifier (not straight 
   assertStringIncludes(live, 'targetRef="classify-scope"');
 });
 
+test("#1794: every path into classify-scope passes through the live scope-rulings rebuild", () => {
+  // classify-scope and liveness-scope each have exactly one inbound flow, and liveness-scope's is
+  // from scope-rulings — so no route can reach the classifier with a stale ruling ledger.
+  const inbound = (id: string) => [...flat.matchAll(new RegExp(`<bpmn:sequenceFlow\\b[^>]*\\btargetRef="${id}"`, "g"))].map((m) => m[0]);
+  const cls = inbound("classify-scope");
+  assertEquals(cls.length, 1);
+  assertStringIncludes(cls[0] ?? "", 'sourceRef="gw-scope-live"');
+  assertEquals(inbound("gw-scope-live").length, 1);
+  assertStringIncludes(inbound("gw-scope-live")[0] ?? "", 'sourceRef="liveness-scope"');
+  const live = inbound("liveness-scope");
+  assertEquals(live.length, 1);
+  assertStringIncludes(live[0] ?? "", 'sourceRef="scope-rulings"');
+});
+
 // ── The scope classifier (agent task) replaces the deterministic scope regex ──
 
 test("classify-scope is an agent task servicing senior:scope-classify with a linked prompt", () => {
