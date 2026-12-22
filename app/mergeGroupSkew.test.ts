@@ -326,3 +326,59 @@ test("decideEviction: the evidence-free placeholder is never same-check skew evi
   assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:a"))?.decision, "transient");
   assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:b"))?.decision, "transient");
 });
+
+test("recordMergeGroupEviction: distinct confirmed removals sharing a merge-group ref each count (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const ports = {
+    lockKey: "shared-ref",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [mig], group: "gh-readonly-queue/main/pr-1-x" }),
+    prFiles: async () => [],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: ["other"] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 2, "removal:t1"))?.decision, "transient");
+  const second = await recordMergeGroupEviction(ports, st, null, 2, "removal:t2");
+  assertEquals(second?.fresh, true);
+  assertEquals(second?.decision, "cap");
+});
+
+test("recordMergeGroupEviction: an evidence-free decision is promoted to own-failure once evidence names our file, counted once (issue #1465 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "promote",
+    readRows: async () => rows,
+    fetchFailures: async () => (readable ? { failures: [mig], group: "gh-readonly-queue/main/pr-1-y" } : null),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const promoted = await recordMergeGroupEviction(ports, st, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+  assertEquals(pendingSkewRoute(rows, HEAD)?.decision, "own-failure");
+  // A further replay neither re-promotes nor re-counts.
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.fresh, false);
+  assertEquals(rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length, 2);
+  // The promoted removal still counts ONCE against the budget: cap=3 allows one more re-queue.
+  assertEquals((await recordMergeGroupEviction({ ...ports, prFiles: async () => [] }, { ...st, failingCheckNames: ["x"] }, null, 3, "removal:t2"))?.decision, "transient");
+});
+
+test("replayableSkewRoute: a decision the job's marker did NOT consume is new, not a replay (issue #1465 review)", () => {
+  const skew = { id: 1, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ ...evictionRecord(HEAD, [mig], "unattributed", "skew"), group: "G" }) };
+  const manual = { id: 2, outcome: MERGE_GROUP_FAILED_OUTCOME, detail: JSON.stringify({ group: "removal:M", head: HEAD, checks: [], attribution: "unattributed", decision: "manual", excerpt: "removed by @x" }) };
+  const skewRec = JSON.parse(skew.detail);
+  const rows = [skew, manual, { id: 3, ...routedRow(HEAD, skewRec, "42") }];
+  const retry = replayableSkewRoute(rows, HEAD, "main", "42");
+  assertEquals(retry?.route.decision, "manual");
+  assertEquals(retry?.alreadyRouted, false);
+});

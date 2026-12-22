@@ -219,7 +219,9 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     if (o !== null && o.route.decision === "manual") {
       skewOverride = o;
       mergeState = MANUAL_DEQUEUE_STATE;
-    } else if (o !== null && mergeState === "ready") {
+    } else if (o !== null && (mergeState === "ready" || (o.route.decision === "own-failure" && mergeState === "waiting"))) {
+      // A confirmed own failure routes to fix-ci from a `waiting` verdict too (a token-mode read can
+      // classify a red head `waiting`); the update-pending hold below still defers it (issue #1465 review).
       skewOverride = o;
       mergeState = "blocked";
     }

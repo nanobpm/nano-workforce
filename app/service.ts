@@ -24,7 +24,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { autoAcceptPolicyLockKey, clearAutoAcceptPolicy, defaultFollowUpStarter, pollAutoAcceptFollowUps, withKeyLock } from "./autoAccept.ts";
-import { maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
+import { isBehindBaseUpdatePending, maybeUpdateBehindBranch } from "./behindBaseRemedy.ts";
 import {
   CAPS_RESOLVED_MESSAGE,
   type CapabilityNeed,
@@ -4687,14 +4687,19 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
       {
         const auditRows = await data.table("merges", "id").find({ pr_key: prKey });
         const manual = pendingSkewRoute(auditRows, st.headRefOid);
-        if (manual?.decision === "manual") {
+        // A CONFIRMED own failure likewise routes to its fix round before the `waiting` early return
+        // (a token-mode read can classify a red head `waiting`), but never behind a draft or a pending
+        // behind-base update (issue #1465 review).
+        const ownFailure =
+          manual?.decision === "own-failure" && verdict === "waiting" && !(st.headRefOid !== null && isBehindBaseUpdatePending(repo, Number(number), st.headRefOid));
+        if (manual?.decision === "manual" || ownFailure) {
           const brief = skewRouteOverride(auditRows, st.headRefOid, "the base branch");
           if (brief !== null) {
             const handedOff = await flipToMergingThenPublish(data, engine, prKey, "waiting_merge", {
               name: "merge-ready",
               correlationKey: prKey,
               variables: {
-                mergeState: MANUAL_DEQUEUE_STATE,
+                mergeState: ownFailure ? "blocked" : MANUAL_DEQUEUE_STATE,
                 failingChecks: brief.failingChecks,
                 failingChecksList: brief.failingChecksList,
                 reviewThreads: st.unresolvedThreads,
@@ -4703,7 +4708,7 @@ export async function pollMerges(data: DataLayer, engine: EngineClient, token: s
             });
             if (handedOff) {
               await data.table("merges", "id").insert({ pr_key: prKey, ...routedRow(st.headRefOid, manual), at: now() });
-              console.log(`[poller] merge queue removed by a person -> escalate -> ${prKey}`);
+              console.log(`[poller] ${ownFailure ? "merge group own failure -> fix round" : "merge queue removed by a person -> escalate"} -> ${prKey}`);
             }
             continue;
           }
@@ -5148,7 +5153,9 @@ export async function classifyMergeGroupEviction(
   }
   // A conflicting head was removed for the conflict: only the removal reason matters (a person's
   // dequeue is caught above) — there is no merge-group failure to read, and the rebase arm handles it.
-  if (st.mergeStateStatus === "DIRTY") return kind === null ? null : { decision: null, removal: kind };
+  // Likewise a KNOWN conflict / base-change removal is not a check failure, whatever the current PR
+  // read says: never let an unrelated failed workflow since enqueue turn it into a fix round.
+  if (st.mergeStateStatus === "DIRTY" || kind === "conflict" || kind === "base_changed") return kind === null ? null : { decision: null, removal: kind };
   const outcome = await recordMergeGroupEviction(
     {
       lockKey: prKey,

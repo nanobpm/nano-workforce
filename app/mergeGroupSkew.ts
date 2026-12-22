@@ -143,10 +143,18 @@ function consumedBoundary(rows: readonly AuditRow[]): number {
 function unconsumedRecords(rows: readonly AuditRow[]): EvictionRecord[] {
   const boundary = consumedBoundary(rows);
   const out: EvictionRecord[] = [];
+  // One record per removal identity: a promoted decision re-records the SAME removal and must never
+  // count it twice against the retry budget (issue #1465 review).
+  const groups = new Set<string>();
   for (const r of byIdDesc(rows)) {
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME || Number(r.id ?? 0) <= boundary) continue;
     const rec = parseEvictionRecord(r.detail);
-    if (rec !== null) out.push(rec);
+    if (rec === null) continue;
+    if (rec.group !== undefined && rec.group !== "") {
+      if (groups.has(rec.group)) continue;
+      groups.add(rec.group);
+    }
+    out.push(rec);
   }
   return out;
 }
@@ -268,7 +276,8 @@ export function evictionAlreadyRecorded(rows: readonly AuditRow[], group: string
     const a = parseAlias(r.detail);
     if (a !== null && a.ref === group) ids.add(a.group);
   }
-  for (const r of rows) {
+  // Newest first: a promoted decision (see recordMergeGroupEvictionLocked) supersedes the original.
+  for (const r of byIdDesc(rows)) {
     if (r.outcome !== MERGE_GROUP_FAILED_OUTCOME) continue;
     const rec = parseEvictionRecord(r.detail);
     if (rec !== null && ((rec.group !== undefined && ids.has(rec.group)) || (rec.ref !== undefined && ids.has(rec.ref)))) return rec;
@@ -323,12 +332,17 @@ export function replayableSkewRoute(
   base: string,
   jobKey: string,
 ): (ReturnType<typeof skewRouteOverride> & { alreadyRouted: boolean }) | null {
-  const tag = routedJobTag(jobKey);
-  const mine = rows.find((r) => r.outcome === MERGE_GROUP_ROUTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(`${tag} `));
+  const jobTag = routedJobTag(jobKey);
+  const mine = rows.find((r) => r.outcome === MERGE_GROUP_ROUTED_OUTCOME && typeof r.detail === "string" && r.detail.startsWith(`${jobTag} `));
   if (mine === undefined) {
     const o = skewRouteOverride(rows, head, base);
     return o === null ? null : { ...o, alreadyRouted: false };
   }
+  // The marker consumed ONE decision (its `[group …]` tag). A decision still pending now that the
+  // marker did NOT consume (e.g. a person's removal recorded before it) is new — not a replay.
+  const tag = typeof mine.detail === "string" ? GROUP_TAG.exec(mine.detail)?.[1] : undefined;
+  const now = skewRouteOverride(rows, head, base);
+  if (now !== null && tag !== undefined && now.route.group !== tag && now.route.ref !== tag) return { ...now, alreadyRouted: false };
   const before = rows.filter((r) => Number(r.id ?? 0) < Number(mine.id ?? 0));
   const o = skewRouteOverride(before, head, base);
   return o === null ? null : { ...o, alreadyRouted: true };
@@ -483,7 +497,10 @@ async function recordMergeGroupEvictionLocked(
   const got = { failures, group };
   const rows = await ports.readRows();
   // Idempotent per enqueue: a retried pass over the same queue drop re-reports, never re-counts.
-  const seen = evictionAlreadyRecorded(rows, group) ?? (ref !== undefined ? evictionAlreadyRecorded(rows, ref) : null);
+  // A merge-group ref only reconciles observations of the SAME enqueue: two distinct confirmed
+  // removals (different timeline events) can share a ref, and each must count (issue #1465 review).
+  const byRef = ref !== undefined ? evictionAlreadyRecorded(rows, ref) : null;
+  const seen = evictionAlreadyRecorded(rows, group) ?? (byRef !== null && (confirmed === null || !isConfirmedRemovalId(byRef.group)) ? byRef : null);
   if (seen !== null) {
     // Persist every identity of this removal learned now (e.g. the readable merge-group ref on a
     // replay of a removal first recorded without one), so a later read exposing ONLY that alias
@@ -501,13 +518,50 @@ async function recordMergeGroupEvictionLocked(
         await ports.insert({ outcome: MERGE_GROUP_ALIAS_OUTCOME, method: "queue", detail: JSON.stringify({ group: canonical, ref: id }) });
       }
     }
+    // A decision first made WITHOUT evidence (unreadable run) is re-evaluated once evidence is
+    // readable: a now-attributable own failure is promoted (same removal identity, so it is never
+    // counted twice), instead of a replay re-queueing it (issue #1465 review).
+    if (evidence !== null && canPromote(seen)) {
+      const promoted = await evaluateEviction(ports, st, head, rows, got.failures, cap);
+      if (promoted.decision === "own-failure") {
+        const record: EvictionRecord = { ...evictionRecord(head, got.failures, promoted.attribution, "own-failure", seen.group ?? group), ...(seen.ref !== undefined ? { ref: seen.ref } : ref !== undefined ? { ref } : {}) };
+        await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
+        return { decision: "own-failure", record, fresh: true, failures: got.failures };
+      }
+    }
     return { decision: seen.decision, record: seen, fresh: false, failures: got.failures };
   }
+  const { decision, attribution } = await evaluateEviction(ports, st, head, rows, got.failures, cap);
+  const record: EvictionRecord = { ...evictionRecord(head, got.failures, attribution, decision, got.group), ...(ref !== undefined ? { ref } : {}) };
+  await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
+  return { decision, record, fresh: true, failures: got.failures };
+}
+
+/** A confirmed removal's identity (keyed by its timeline event), as opposed to a merge-group ref. */
+function isConfirmedRemovalId(id: string | undefined): boolean {
+  return id?.startsWith("removal:") === true;
+}
+
+/** Was this record decided without readable failure evidence, in a way new evidence could overturn? */
+function canPromote(rec: EvictionRecord): boolean {
+  if (rec.decision === "own-failure" || rec.decision === "manual") return false;
+  return rec.checks.length === 0 || rec.checks.every((c) => c === EVIDENCE_FREE_CHECK);
+}
+
+/** Attribute and decide one eviction (the ONE evaluation shared by a fresh record and a promotion). */
+async function evaluateEviction(
+  ports: EvictionPorts,
+  st: { failingCheckNames: readonly string[]; failingChecks?: number },
+  head: string,
+  rows: readonly AuditRow[],
+  failures: readonly MergeGroupFailure[],
+  cap: number,
+): Promise<{ decision: EvictionDecision; attribution: Attribution }> {
   // A failed attribution lookup (transport error, paging cap) is UNKNOWN attribution — it must never
   // abort recording a confirmed removal, or the retry budget is never spent (issue #1465 review).
   const prFiles = (await ports.prFiles().catch(() => null)) ?? [];
   const attribution = attributeFailure({
-    failures: got.failures,
+    failures,
     prFiles,
     otherPrFiles: prFiles.length > 0 ? await ports.otherPrFiles().catch(() => []) : [],
   });
@@ -520,8 +574,5 @@ async function recordMergeGroupEvictionLocked(
     ownFailing = read ?? [];
     headGreen = read !== null && read.length === 0;
   }
-  const decision = decideEviction(rows, { head, headGreen, failures: got.failures, attribution, ownFailing }, cap);
-  const record: EvictionRecord = { ...evictionRecord(head, got.failures, attribution, decision, got.group), ...(ref !== undefined ? { ref } : {}) };
-  await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
-  return { decision, record, fresh: true, failures: got.failures };
+  return { decision: decideEviction(rows, { head, headGreen, failures, attribution, ownFailing }, cap), attribution };
 }

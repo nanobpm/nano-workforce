@@ -243,3 +243,25 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   const again = (await handler({ ...job, jobKey: "12" }, app)) as Record<string, unknown>;
   assertEquals(again.mergeState, "ready");
 });
+
+test("merge-stall-probe: a confirmed own failure routes to fix-ci even when the head reads `waiting` (issue #1465 review)", async () => {
+  const rows: Record<string, unknown>[] = [
+    { id: 1, outcome: "merge-group-failed", detail: JSON.stringify({ head: "abc", checks: ["build"], attribution: "culprit", decision: "own-failure", excerpt: "" }) },
+  ];
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ failingChecks: -1 })),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { jobKey: "21", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: async () => rows, insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }) }) },
+  };
+  const before = (await run(state({ failingChecks: -1 }), DEFAULT_MERGE_PROTOCOL)).mergeState;
+  assertEquals(before, "waiting");
+  const out = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "blocked");
+  assertEquals(rows.length, 2);
+});
