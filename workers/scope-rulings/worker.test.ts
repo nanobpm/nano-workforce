@@ -7,7 +7,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { assertEquals } from "#test-assert";
 import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings, recordAdjudication, scopeAdvisoryFingerprint } from "../../app/adjudications.ts";
 import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../../app/scopeRuling.ts";
-import { completeEscalationAsHuman } from "../../app/agentCompletion.ts";
+import { completeEscalationAsHuman, revertAgentCompletion } from "../../app/agentCompletion.ts";
 import { makeAnswerEscalationHandler } from "../answer-escalation/worker.ts";
 import handler from "./worker.ts";
 
@@ -267,6 +267,42 @@ test("#1821 SQLite: an operator CORRECTION of the same ruling supersedes the ear
     await recordAdjudication(app.db, { prKey, question: q(1960), answer: "Keep #1960 open", adjudicatedBy: "op", adjudicatedKind: "human", sourceCompletionId: replay, expectedProcessKey: pik });
     const after = (await handler({ jobKey: "R-3", type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
     assertEquals(parseScopeRulings(after.scopeRulings).map((e) => e.answer), ["Correction: close #1960, rest is a non-goal"]);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("#1821 review: a markerless `Scope integrity:` question never keeps a cached scopeAnswer, even with a live operator row", () => {
+  const markerless = "Scope integrity: may this PR close #12 while the CLI is deferred?";
+  const view = rebuildScopeRulings([row(markerless, "close it")], [markerless], { scopeAnswer: ctx("close it", markerless), scopeAnsweredBy: "operator" });
+  assertEquals(view, { scopeRulings: null, scopeAdvisories: null, scopeAnswer: null, scopeAnsweredBy: null });
+});
+
+test("#1821 review SQLite: reverting an OLD replay after an operator correction leaves the correction live", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-replay-revert-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const ts = "2026-01-01T00:00:00Z";
+    const prKey = "o/r#1";
+    const pik = "PI-1";
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: prKey, repo: "o/r", number: 1, url: "u", status: "escalated", process_key: pik, current_round: 1, created_at: ts, updated_at: ts });
+    const human = async (answer: string) =>
+      Number(await app.db.table("task_completions", "id").insert({ user_task_key: `ut-${answer}`, process_instance_key: pik, element_id: "wait-answer", actor_kind: "human", actor_id: "op", variables_json: "{}", reversible: 0, auto_applied: 0, created_at: ts }));
+    const a = await human("A");
+    await recordAdjudication(app.db, { prKey, question: q(1960), answer: "Keep #1960 open", adjudicatedBy: "op", adjudicatedKind: "human", sourceCompletionId: a, expectedProcessKey: pik });
+    const [adj] = await app.db.table("pr_adjudications", "id").find({ pr_key: prKey });
+    // The machine replays ruling A (an auto-applied, reversible completion linked to the adjudication).
+    const replay = Number(await app.db.table("task_completions", "id").insert({ user_task_key: "ut-replay", process_instance_key: pik, element_id: "wait-answer", actor_kind: "human", actor_id: "op", variables_json: "{}", reversible: 1, auto_applied: 1, source_adjudication_id: adj?.["id"], created_at: ts }));
+    // The operator then CORRECTS the ruling to B (supersedes the same row in place).
+    const b = await human("B");
+    await recordAdjudication(app.db, { prKey, question: q(1960), answer: "Correction: close #1960", adjudicatedBy: "op", adjudicatedKind: "human", sourceCompletionId: b, expectedProcessKey: pik });
+    // Reverting the OLD replay of A must not tombstone B, which the human never reverted.
+    const rev = await revertAgentCompletion(app.db, replay, { kind: "human", id: "op" });
+    assertEquals(rev.ok, true, JSON.stringify(rev));
+    const appCtx = { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never;
+    const out = (await handler({ jobKey: "R-1", type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
+    assertEquals(parseScopeRulings(out.scopeRulings).map((e) => e.answer), ["Correction: close #1960"]);
   } finally {
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });

@@ -13,6 +13,8 @@ import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/serviceConfig.ts";
 import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
 import { withCancelKeyLock } from "../../app/runTerminal.ts";
+import { adjudicationFingerprint } from "../../app/adjudications.ts";
+import { scopeRulingQuestion } from "../../app/scopeRuling.ts";
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -493,5 +495,55 @@ test("a finalize job RETRIED after the cancellation probe threw records its conv
     // biome-ignore lint/plugin: test double
     await handler(job, app as never);
     assertEquals(stores.rounds.filter((r) => r.round_no === BASE_VARS.round && r.status === "converged").length, 1);
+  });
+});
+
+// Issue #1821 review: a ruling corrected/revoked after `pr.scope-rulings-check` returned must never be
+// committed as convergence — finalize re-derives the live rulings before AND under the handoff locks.
+const rulingQ = scopeRulingQuestion({ repo: "owner/repo", prNumber: 5, req: { issue: 12, remainder: "CLI deferred", evidence: [] } });
+const operatorRuling = (id: number) => ({
+  id, pr_key: BASE_VARS.prKey, question_fingerprint: adjudicationFingerprint(rulingQ), answer: "close it", adjudicated_by: "op",
+  adjudicated_kind: "human", adjudicated_at: "2026-01-01T00:00:00Z", invalidated_at: null, source_completion_id: 1, question: rulingQ,
+});
+
+test("finalize routes back to classification when the live rulings differ from the classified set (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    stores.pr_adjudications = [operatorRuling(1)];
+    // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+    const out = await handler({ processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: null } } as never, app as never);
+    assertEquals(out, { finalizeStatus: "rulings_changed" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(stores.rounds.length, 0);
+  });
+});
+
+test("a ruling REVOKED while finalize waits on the handoff locks commits nothing (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, createdProcesses } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    const ruling = operatorRuling(1);
+    stores.pr_adjudications = [ruling];
+    // The classifier saw the live ruling: derive the exact view it would have been handed.
+    const { loadLiveScopeRulings } = await import("../scope-rulings/worker.ts");
+    const classified = await loadLiveScopeRulings(app.data as never, { prKey: BASE_VARS.prKey, scopeRulings: null });
+    let release: () => void = () => {};
+    const revoke = withMergePolicyLock("LOOP-1", async () => {
+      await new Promise<void>((r) => (release = r));
+      ruling.invalidated_at = "2026-01-02T00:00:00Z";
+    });
+    const finalizing = handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true, scopeRulings: classified.scopeRulings, scopeAdvisories: classified.scopeAdvisories } } as never,
+      app as never,
+    );
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    release();
+    await revoke;
+    assertEquals(await finalizing, { finalizeStatus: "rulings_changed" });
+    assertEquals(createdProcesses.includes(MERGE_PROCESS_ID), false);
+    assertEquals(stores.pull_requests[0].status, "converging");
   });
 });

@@ -12,6 +12,8 @@ import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
+import { loadLiveScopeRulings } from "../scope-rulings/worker.ts";
+import { scopeRulingsChanged } from "../scope-rulings-check/worker.ts";
 
 // Input typed off the model data envelope (`PrFinalizeIn` in convergence-loop.bpmn) — ADR 0040.
 // Framework-injected `io.nanobpm.agentResult` is read through the `Record`-typed `transcriptOf`.
@@ -32,14 +34,24 @@ function transcriptOf(vars: Record<string, unknown>): string | null {
   return typeof env?.output === "string" ? env.output : null;
 }
 
+/** `finalizeStatus` when the live scope rulings moved since classification: nothing was committed. */
+export const RULINGS_CHANGED = "rulings_changed";
+
 const handler: AppJobHandler<In> = async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   // `summary` is left undefined when absent so the write boundary omits it: the
   // nullable `rounds.summary` stays NULL and `pull_requests.outcome` is untouched
   // rather than being coerced to "".
-  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge } = job.variables;
+  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge, scopeRulings, scopeAdvisories } = job.variables;
   const now = new Date().toISOString();
+  // Ruling fence (issue #1821 review): the classifier decided against `scopeRulings`/`scopeAdvisories`;
+  // an operator can correct or revoke a ruling after the `pr.scope-rulings-check` task returned (while
+  // this job is queued, during the merge preparation's network calls, or before a retry). Re-derive the
+  // live set through the ONE canonical loader here AND again under the handoff locks right before the
+  // commit; a mismatch commits nothing and routes back to classification (`rulings_changed`).
+  const rulingsMoved = async () => scopeRulingsChanged({ scopeRulings, scopeAdvisories }, await loadLiveScopeRulings(app.data, { prKey, scopeRulings }));
+  if (await rulingsMoved()) return { finalizeStatus: RULINGS_CHANGED };
 
   // Heal a missing FK parent (engine/app.db desync) before the child `rounds` insert.
   await ensurePr(app.data, {
@@ -138,6 +150,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
       const cx = await readRunCancellation(app.data, ownerKey);
       if (cx !== undefined && (cx.committed === 1 || !(await ownerStillActive(app, ownerKey)))) return STALE;
     }
+    // The authoritative ruling fence: under the locks, after every slow preparation, before any commit.
+    if (await rulingsMoved()) return RULINGS_CHANGED;
     const status = await decide(prRow);
     if (status === NEEDS_PREP) return status;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
@@ -217,6 +231,14 @@ const handler: AppJobHandler<In> = async (job, app) => {
   }
   // Unreachable after a preparation attempt (`prep` set or `prepFailed`), kept fail-safe.
   if (status === NEEDS_PREP) status = "converged";
+  if (status === RULINGS_CHANGED) {
+    app.log.warn(`finalize: ${prKey} scope rulings changed since classification; reclassifying instead of committing convergence`);
+    // Withdraw this run's provisional converged round: the PR has not converged on the live rulings.
+    if (runKey != null) {
+      await app.data.open().exec(`DELETE FROM "rounds" WHERE "pr_key" = ? AND "round_no" = ? AND "status" = 'converged' AND "process_instance_key" = ?`, [prKey, round, runKey]);
+    }
+    return { finalizeStatus: RULINGS_CHANGED };
+  }
   if (status === STALE) {
     app.log.warn(`finalize: ${prKey} was re-owned or cancelled while finalizing; skipping the stale handoff and bookkeeping`);
     // Terminal for THIS (superseded) run; its lock release is owner-fenced (lock.release `fencePrOwner`).

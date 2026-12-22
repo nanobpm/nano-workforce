@@ -447,10 +447,15 @@ export async function resetAdjudications(data: DataLayer, prKey: string): Promis
  *  Conditional on `invalidated_at IS NULL` so it is idempotent (a second revert/reset is a no-op) and
  *  never overwrites the first invalidation time. The tombstone is cleared only by `resetAdjudications`
  *  on a fresh-run re-submit. */
-export async function invalidateAdjudication(data: DataLayer, id: number, on?: GatewayDataSource): Promise<void> {
+export async function invalidateAdjudication(data: DataLayer, id: number, on?: GatewayDataSource, replayCompletionId?: number): Promise<void> {
+  // Version fence (issue #1821 review): an operator correction supersedes a ruling IN PLACE, re-pointing
+  // `source_completion_id` at the (newer) correcting completion. A replay can only have replayed a
+  // version whose source completion PREDATES the replay itself, so reverting an OLD replay must not
+  // tombstone a correction installed after it — only the version it actually replayed.
+  const versionFence = replayCompletionId == null ? "" : ` AND ("source_completion_id" IS NULL OR "source_completion_id" < ?)`;
   await (on ?? data.open()).exec(
-    `UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "id" = ? AND "invalidated_at" IS NULL`,
-    [new Date().toISOString(), id],
+    `UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "id" = ? AND "invalidated_at" IS NULL${versionFence}`,
+    replayCompletionId == null ? [new Date().toISOString(), id] : [new Date().toISOString(), id, replayCompletionId],
   );
 }
 
@@ -556,7 +561,10 @@ export function rebuildScopeRulings(
     const ctx = at < 0 ? "" : scopeAnswer.slice(at + RULING_CONTEXT_SEP.length);
     const nl = ctx.indexOf("\n");
     const decided = nl < 0 ? "" : ctx.slice(nl + 1).trim();
-    const row = decided === "" || hasUnsupportedScopeRulingMarker(decided) ? undefined : live.get(adjudicationFingerprint(decided));
+    // Only a CANONICAL scope question (carrying the ruling marker) can keep a cached answer (issue #1821
+    // review): a markerless `Scope integrity:` text is free text, never a ruling.
+    const decidedFp = decided === "" || hasUnsupportedScopeRulingMarker(decided) ? undefined : scopeAdjudicationFingerprint(decided);
+    const row = decidedFp === undefined ? undefined : live.get(decidedFp);
     const cachedAnswer = (at < 0 ? scopeAnswer : scopeAnswer.slice(0, at)).trim();
     // Fail closed: keep the cached answer only when a live OPERATOR row confirms the same answer for the
     // decided question (an agent-authored or differing live row must not revive a cached approval).

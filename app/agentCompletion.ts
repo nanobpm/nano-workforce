@@ -1075,7 +1075,7 @@ export async function revertAgentCompletion(
   try {
     await serialTx(src, async (t: GatewayDataSource) => {
       if (row.auto_applied && row.source_adjudication_id != null) {
-        await invalidateAdjudication(data, row.source_adjudication_id, t);
+        await invalidateAdjudication(data, row.source_adjudication_id, t, completionId);
       }
       await invalidateAdjudicationByCompletion(data, completionId, t);
       const res = await t.exec(
