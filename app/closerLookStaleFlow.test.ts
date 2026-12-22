@@ -153,6 +153,9 @@ test("send-back → the fix round pushes → a new review with findings: the nex
     assert(seen[2]![name] == null, `${name} must not reach the round after the send-back round; saw ${JSON.stringify(seen[2]![name])}`);
   }
   assert(seen[2]!.operatorFeedbackBrief == null, "the narrow-fix brief must not reach a later round");
+  for (const name of ["roundFeedbackBrief", "roundFeedbackHead", "roundWaitingBrief"]) {
+    assert(seen[2]![name] == null, `the consumed retry snapshot ${name} must not reach a later round; saw ${JSON.stringify(seen[2]![name])}`);
+  }
   assert(!String(seen[2]!.appendPrompt ?? "").includes("## narrow fix"), "the stale instruction must not ride the prompt");
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
   assert(!(await openWaitAnswer(engine)));
@@ -199,10 +202,12 @@ test("a send-back round retried after a lost worker (husk) still receives the in
 
 test("waiting on an already-reviewed head with open threads: one re-run with the threads, then an escalation, no review request", async () => {
   const prompts: string[] = [];
+  const waitingSnapshots: unknown[] = [];
   const engine = await boot({
     "pr.converge-gate": GATE_CLEAR,
     "senior:pr-review": (job) => {
       prompts.push(String(job.variables.appendPrompt ?? ""));
+      waitingSnapshots.push(job.variables.roundWaitingBrief);
       return { status: "waiting", summary: "waiting for review" };
     },
     "pr.progress-check": [
@@ -214,6 +219,7 @@ test("waiting on an already-reviewed head with open threads: one re-run with the
   assertEquals(prompts.length, 2, "exactly one re-run");
   assert(!prompts[0]!.includes("Open review threads"), "the first round carries no re-run brief");
   assert(prompts[1]!.includes("Open review threads on the current head"), "the re-run carries the open threads");
+  assert(waitingSnapshots.every((v) => v == null), `no consumed roundWaitingBrief snapshot reaches a round; saw ${JSON.stringify(waitingSnapshots)}`);
   assertEquals(completions(engine, "wait-review"), 0, "no review is requested on the reviewed head");
   assert(await openWaitAnswer(engine), "the second waiting round escalates to a human");
   assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
