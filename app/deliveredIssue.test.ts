@@ -691,4 +691,13 @@ test("#1748: a converged (auto-merge off) or raise-only run whose PR merges late
   // An unknown verdict never promotes.
   resetLateMergeThrottle();
   assert.deepEqual(await promoteLateMergedFeatureRuns(data, async () => null, now), []);
+  // Per-pass probe budget: throttled rows are skipped without consuming it, so later rows progress.
+  ins("o/r#7", "converged", "o/r#17", 1, recent); // a second unmerged candidate
+  resetLateMergeThrottle();
+  asked.length = 0;
+  await promoteLateMergedFeatureRuns(data, isMerged, now, 1);
+  assert.equal(asked.length, 1, "the budget bounds GitHub reads per pass");
+  await promoteLateMergedFeatureRuns(data, isMerged, now + 1, 1);
+  assert.equal(asked.length, 2, "a throttled row does not consume the next pass's budget");
+  assert.notEqual(asked[0], asked[1]);
 });

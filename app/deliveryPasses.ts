@@ -21,6 +21,7 @@ import { parsePr } from "./prParse.ts";
 import { PR_TRACKING_VIEW, prsTracking, submitPr, type TrackedPullRequest } from "./prSubmit.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS, RECONCILE_VANISHED_REASON } from "./reconcile.ts";
 import { releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks } from "./repoLockStore.ts";
+import { serialSection } from "./serialTx.ts";
 import { now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 
 
@@ -415,6 +416,8 @@ export async function pollFeatureDelivery(
 export const LATE_MERGE_WATCH_MS = 30 * 24 * 60 * 60 * 1000;
 /** Minimum spacing between GitHub merge reads of one PR by edge (5). */
 export const LATE_MERGE_RECHECK_MS = 10 * 60 * 1000;
+/** Max GitHub merge reads edge (5) spends per poller pass (throttled rows don't consume it). */
+export const LATE_MERGE_MAX_PER_PASS = 10;
 const lateMergeCheckedAt = new Map<string, number>();
 
 /** Edge (5) of {@link pollFeatureDelivery} (issue #1748): a run whose PR merged AFTER the run settled on a
@@ -425,25 +428,38 @@ const lateMergeCheckedAt = new Map<string, number>();
  *  then settles its issue exactly once per incarnation. Bounded to recently-written runs and throttled per
  *  PR so historical rows cost nothing. Guarded CAS on status + incarnation (`pr_key`/`process_key`). A
  *  raise-only `opened` row is only considered once its instance finished (`engine_completed_at`). */
-export async function promoteLateMergedFeatureRuns(data: DataLayer, isMerged: (prKey: string) => Promise<boolean | null>, nowMs: number): Promise<string[]> {
+export async function promoteLateMergedFeatureRuns(
+  data: DataLayer,
+  isMerged: (prKey: string) => Promise<boolean | null>,
+  nowMs: number,
+  maxPerPass: number = LATE_MERGE_MAX_PER_PASS,
+): Promise<string[]> {
   const db = data.open();
   const cutoff = new Date(nowMs - LATE_MERGE_WATCH_MS).toISOString();
-  const rows = await db.query<{ feature_key: string; status: string; pr_key: string; process_key: string | null }>(
+  // Query and update each run in their own `serialSection` (the GitHub read stays outside both), so
+  // neither joins another handler's suspended SQLite transaction (lost write on rollback / dirty read).
+  const rows = await serialSection(() => db.query<{ feature_key: string; status: string; pr_key: string; process_key: string | null }>(
     `SELECT "feature_key", "status", "pr_key", "process_key" FROM "feature_runs"
        WHERE "pr_key" IS NOT NULL AND "updated_at" >= ?
-         AND ("status" = 'converged' OR ("status" = 'opened' AND "converge" IS NOT 1 AND "engine_completed_at" IS NOT NULL))`,
+         AND ("status" = 'converged' OR ("status" = 'opened' AND "converge" IS NOT 1 AND "engine_completed_at" IS NOT NULL))
+         ORDER BY "updated_at" DESC, "feature_key"`,
     [cutoff],
-  );
+  ));
   const promoted: string[] = [];
+  let probed = 0;
   for (const run of rows) {
     const last = lateMergeCheckedAt.get(run.pr_key);
     if (last !== undefined && nowMs - last < LATE_MERGE_RECHECK_MS) continue;
+    if (probed >= maxPerPass) break;
+    probed++;
     lateMergeCheckedAt.set(run.pr_key, nowMs);
     try {
       if ((await isMerged(run.pr_key)) !== true) continue;
-      const res = await db.exec(
-        `UPDATE "feature_runs" SET "status" = 'merged', "delivery_label" = 'merged', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ? AND "pr_key" IS ? AND "process_key" IS ?`,
-        [new Date(nowMs).toISOString(), run.feature_key, run.status, run.pr_key, run.process_key],
+      const res = await serialSection(() =>
+        db.exec(
+          `UPDATE "feature_runs" SET "status" = 'merged', "delivery_label" = 'merged', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ? AND "pr_key" IS ? AND "process_key" IS ?`,
+          [new Date(nowMs).toISOString(), run.feature_key, run.status, run.pr_key, run.process_key],
+        ),
       );
       if (res.changed > 0) promoted.push(run.feature_key);
     } catch (err) {
