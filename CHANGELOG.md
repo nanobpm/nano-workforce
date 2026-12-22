@@ -1,3 +1,10 @@
+## [0.334.2](https://github.com/nanobpm/nano-workforce/compare/v0.334.1...v0.334.2) (2026-12-22)
+
+### Bug Fixes
+
+* adopt an interrupted issue-delivery settle by its claim token value ([#1895](https://github.com/nanobpm/nano-workforce/issues/1895)) ([98b029f](https://github.com/nanobpm/nano-workforce/commit/98b029f89965934ddda000d6faa085d61d20009b)), closes [#1534](https://github.com/nanobpm/nano-workforce/issues/1534)
+* **convergence:** clear stale closer-look state and stop waiting on a reviewed head ([#1888](https://github.com/nanobpm/nano-workforce/issues/1888)) ([7d784d4](https://github.com/nanobpm/nano-workforce/commit/7d784d40fd5edb0e17a92b452f27bcfe340216fd)), closes [#1880](https://github.com/nanobpm/nano-workforce/issues/1880)
+
 ## [0.334.1](https://github.com/nanobpm/nano-workforce/compare/v0.334.0...v0.334.1) (2026-12-22)
 
 ### Bug Fixes
