@@ -20,6 +20,7 @@ import {
   completeEscalationAsAgent,
   completeEscalationAutoApplied,
   completeEscalationAsHuman,
+  CompletionFenceLostError,
   completeUserTaskAttributed,
   escalationFormId,
   latestCompletion,
@@ -691,12 +692,41 @@ test("the ledger insert is queued behind an open serialTx and lands BEFORE the e
     { kind: "human", id: "op" },
   );
   await new Promise((r) => setTimeout(r, 10));
-  assertEquals(stores.task_completions.rows.length, 0, "the insert waits for the held transaction to finish");
-  assertEquals(order.length, 0, "the engine is not resumed while the insert is pending");
+  const pendingRows = stores.task_completions.rows.length;
+  const pendingOrder = order.length;
   release();
   await held;
   await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assertEquals(pendingRows, 0, "the insert waits for the held transaction to finish");
+  assertEquals(pendingOrder, 0, "the engine is not resumed while the insert is pending");
   assertEquals(order, ["resume rows=1"], "the committed ledger row exists before the engine resumes");
+});
+
+test("a fence lost while the ledger insert is queued writes nothing and never resumes the engine (#1809 review)", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  let resumed = false;
+  const engine = { completeUserTask: () => { resumed = true; return Promise.resolve(); } } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  let alive = true;
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+    { live: () => alive },
+  ).then(() => "ok", (e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  alive = false;
+  release();
+  await held;
+  const outcome = await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assert(outcome instanceof CompletionFenceLostError, "the queued insert re-checks the fence");
+  assertEquals(stores.task_completions.rows.length, 0);
+  assertEquals(resumed, false);
 });
 
 test("the ledger rolls back when the engine completion fails (never claims a completion that did not happen)", async () => {

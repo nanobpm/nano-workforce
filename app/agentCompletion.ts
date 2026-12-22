@@ -548,7 +548,11 @@ export async function completeUserTaskAttributed(
   // Queued through the process-wide serial queue BEFORE the engine resume (#1809 review): the insert
   // autocommits and can never join (and be rolled back with) another handler's suspended `serialTx`
   // transaction, so the resumed token's `completedCompletionId` always names a COMMITTED ledger row.
-  const id = await serialSection(() => taskCompletions(data).insert({
+  const id = await serialSection(() => {
+    // Re-check liveness INSIDE the queue (#1809 review): the wait behind another transaction can
+    // outlast the fence, so a lost poller must not write the ledger or resume the engine late.
+    if (!live()) throw new CompletionFenceLostError();
+    return taskCompletions(data).insert({
     user_task_key: userTaskKey,
     process_instance_key: target.processInstanceKey ?? null,
     element_id: target.elementId ?? null,
@@ -565,7 +569,8 @@ export async function completeUserTaskAttributed(
     reverted_note: null,
     reverted_at: null,
     created_at: now(),
-  }));
+  });
+  });
   const completionId = Number(id);
   // A follow-up review completion always carries all three decision lists (issue #1259 review): an
   // omitted list must not inherit the start's Dispatch seed.
