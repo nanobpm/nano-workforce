@@ -28,6 +28,7 @@ import {
   issueOpenAfterDeliveryQuestion,
   type MergedRunRow,
   pollDeliveredIssueSettle,
+  adoptSettleInstance,
   gateTargetLive,
   gateTargetOwner,
   gateTargetSettlePending,
@@ -620,4 +621,21 @@ test("#1527 review: delivery freshness is read from the delivered PR's repositor
     return [];
   };
   assert.equal(await deliveryPredatesReopen(rest, "o/tracker", 7, ["https://github.com/o/code/pull/101"]), false);
+});
+
+test("#1534 adopt: an interrupted start is found by its token even with >100 live settle instances (value-filtered, one engine read)", async () => {
+  const others = Array.from({ length: 150 }, (_, i) => ({ variableKey: `v${i}`, name: "settleClaim", value: JSON.stringify(`other${i}`), scopeKey: `${i}`, processInstanceKey: `${i}`, isTruncated: false }));
+  const mine = { variableKey: "vx", name: "settleClaim", value: JSON.stringify("tok-x"), scopeKey: "777", processInstanceKey: "777", isTruncated: false };
+  const all = [...others, mine];
+  const filters: unknown[] = [];
+  const engine = {
+    // Mirrors the engine: honours `name`/`value` selectors, returns at most one page of 100.
+    searchVariables: async (f: { name?: string; value?: unknown } = {}) => {
+      filters.push(f);
+      return all.filter((r) => (f.name === undefined || r.name === f.name) && (f.value === undefined || r.value === f.value)).slice(0, 100);
+    },
+  };
+  assert.equal(await adoptSettleInstance(engine, "tok-x"), "777");
+  assert.equal(await adoptSettleInstance(engine, "tok-missing"), null, "a filtered empty answer proves absence");
+  assert.equal(filters.length, 2, "one engine read per stale claim, independent of the number of settle instances");
 });
