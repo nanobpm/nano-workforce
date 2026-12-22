@@ -688,3 +688,29 @@ test("a ruling revoked while a REJECTED merge creation is pending never commits 
     assertEquals(stores.rounds.length, 0);
   });
 });
+
+test("a RETRY after a COMMITTED review-only finalize with changed rulings stays converged, never reclassifies (#1821 review)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    // The earlier attempt committed the terminal `converged` write (same owner) but its completion was lost.
+    stores.pull_requests.push({
+      pr_key: BASE_VARS.prKey,
+      merge_requested: 0,
+      process_key: "LOOP-1",
+      status: "converged",
+      current_round: BASE_VARS.round,
+      converged_at: "2026-01-01T00:00:00Z",
+    });
+    stores.rounds.push({ pr_key: BASE_VARS.prKey, round_no: BASE_VARS.round, status: "converged", process_instance_key: "LOOP-1" });
+    stores.pr_adjudications = [operatorRuling(1)];
+    const out = await handler(
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: false, scopeRulings: null } } as never,
+      // biome-ignore lint/plugin: test double
+      app as never,
+    );
+    assertEquals(out, { finalizeStatus: "converged" });
+    assertEquals(stores.pull_requests[0].status, "converged");
+    assertEquals(stores.rounds.length, 1);
+  });
+});

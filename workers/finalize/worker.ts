@@ -115,7 +115,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const readPolicyRow = async () =>
     // biome-ignore lint/plugin: runtime/framework contract boundary for the data-layer row shape
     (await app.data.table("pull_requests", "pr_key").get(prKey)) as
-      | { merge_requested?: number | null; process_key?: string | null }
+      | { merge_requested?: number | null; process_key?: string | null; status?: string | null; current_round?: number | null; converged_at?: string | null }
       | undefined;
   const preRow = await readPolicyRow();
   // The EXPECTED owner is this job's own process instance (issue #1366 review): a delayed finalize
@@ -156,6 +156,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
       const cx = await readRunCancellation(app.data, ownerKey);
       if (cx !== undefined && (cx.committed === 1 || !(await ownerStillActive(app, ownerKey)))) return STALE;
     }
+    // Idempotent COMMITTED retry (#1821 review): an earlier attempt of THIS owner already wrote the
+    // terminal `converged` bookkeeping for this round but lost its completion ack. Its result stands —
+    // reclassifying now would withdraw the committed round yet leave the row terminal. A later ruling
+    // change is handled by the ruling-change paths that reopen a converged PR, not by this retry.
+    if (prRow?.status === "converged" && prRow.converged_at != null && Number(prRow.current_round) === round) return "converged";
     // The authoritative ruling fence: under the locks, after every slow preparation, before any commit.
     if (await rulingsMoved()) return RULINGS_CHANGED;
     const status = await decide(prRow);
