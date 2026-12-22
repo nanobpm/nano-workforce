@@ -1,9 +1,13 @@
 // Issue #1794 review: the scope classifier's ruling view is rebuilt from LIVE `pr_adjudications`
 // before every classifier run, never trusted from the process-scoped caches.
+import { rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { assertEquals } from "#test-assert";
 import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings } from "../../app/adjudications.ts";
 import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../../app/scopeRuling.ts";
+import handler from "./worker.ts";
 
 const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue, remainder: "CLI deferred", evidence: [] } });
 const ctx = (answer: string, question: string) => `${answer}\n\n---\nRuling context (the scope question this answer decided; honour it only for the same affected issue and material scope):\n${question}`;
@@ -106,4 +110,32 @@ test("two historical wordings of one markerless question (case/whitespace only) 
   const entries = parseScopeRulings(view.scopeRulings);
   assertEquals(entries.length, 1);
   assertEquals(entries[0]?.question, newer);
+});
+
+test("the pr.scope-rulings handler reads only the requested PR's adjudications and escalations", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const ts = "2026-01-01T00:00:00Z";
+    const seeds: [string, number, number][] = [
+      ["o/r#1", 1, 12],
+      ["o/r#2", 2, 34],
+    ];
+    for (const [prKey, num, issue] of seeds) {
+      const question = scopeRulingQuestion({ repo: "o/r", prNumber: num, req: { issue, remainder: "CLI deferred", evidence: [] } });
+      await app.db.table("pull_requests", "pr_key").insert({ pr_key: prKey, repo: "o/r", number: num, url: "u", status: "converging", current_round: 1, created_at: ts, updated_at: ts });
+      await app.db.table("escalations", "id").insert({ pr_key: prKey, round_no: 1, kind: "question", question, answer: `ruling ${issue}`, status: "answered", asked_at: ts });
+      await app.db.table("pr_adjudications", "id").insert({
+        pr_key: prKey, question_fingerprint: adjudicationFingerprint(question), answer: `ruling ${issue}`,
+        adjudicated_by: "op", adjudicated_kind: "human", adjudicated_at: ts,
+      });
+    }
+    const job = { jobKey: "J-1", type: "pr.scope-rulings", processInstanceKey: "PI-1", variables: { prKey: "o/r#1", scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } };
+    const out = (await handler(job as never, { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never)) as { scopeRulings: string | null };
+    const entries = parseScopeRulings(out.scopeRulings);
+    assertEquals(entries.map((e) => [e.issue, e.answer]), [[12, "ruling 12"]]);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
