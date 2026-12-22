@@ -7,6 +7,8 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { assertEquals } from "#test-assert";
 import { adjudicationFingerprint, type PrAdjudicationRow, rebuildScopeRulings } from "../../app/adjudications.ts";
 import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "../../app/scopeRuling.ts";
+import { completeEscalationAsHuman } from "../../app/agentCompletion.ts";
+import { makeAnswerEscalationHandler } from "../answer-escalation/worker.ts";
 import handler from "./worker.ts";
 
 const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1, req: { issue, remainder: "CLI deferred", evidence: [] } });
@@ -145,4 +147,68 @@ test("the same ruling escalated twice (identical question, cached ledger already
   const questions = [...parseScopeRulings(cached).map((e) => e.question), q(12), q(12)];
   const view = rebuildScopeRulings([row(q(12), "close it"), row(q(12), "close it")], questions, {});
   assertEquals(parseScopeRulings(view.scopeRulings).map((e) => [e.issue, e.answer]), [[12, "close it"]]);
+});
+
+test("SQLite: two operator answers via completeEscalationAsHuman, through the REAL answer and refresh workers, both reach the ledger", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-e2e-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const ts = "2026-01-01T00:00:00Z";
+    const prKey = "o/r#1";
+    const pik = "PI-1";
+    await app.db.table("pull_requests", "pr_key").insert({ pr_key: prKey, repo: "o/r", number: 1, url: "u", status: "escalated", process_key: pik, current_round: 1, created_at: ts, updated_at: ts });
+    const open: { userTaskKey: string; elementId: string; processInstanceKey: string }[] = [];
+    const engine = {
+      openUserTasks: async () => open.slice(),
+      completeUserTask: async (key: string) => {
+        open.splice(open.findIndex((t) => t.userTaskKey === key), 1);
+      },
+    };
+    const noNote = { prReferenceText: async () => "", comment: async () => {}, isOpenIssue: async () => false, hasNote: async () => true };
+    const answerHandler = makeAnswerEscalationHandler(noNote);
+    const appCtx = { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never;
+    let ledger: string | null = null;
+    const seen: (string | null)[] = [];
+    for (const [i, issue, answer] of [[1, 1960, "Close #1960, rest is a non-goal"], [2, 1961, "Close #1961 too"]] as const) {
+      const escalationId = Number(await app.db.table("escalations", "id").insert({ pr_key: prKey, round_no: i, kind: "question", question: q(issue), status: "open", asked_at: ts }));
+      open.push({ userTaskKey: `ut-${i}`, elementId: "wait-answer", processInstanceKey: pik });
+      const done = await completeEscalationAsHuman(app.db, engine as never, { userTaskKey: `ut-${i}`, variables: { answer }, operatorId: "op", processInstanceKey: pik });
+      assertEquals(done.ok, true, JSON.stringify(done));
+      const completedCompletionId = done.ok ? done.completionId : undefined;
+      await answerHandler(
+        { jobKey: `A-${i}`, type: "pr.answer-escalation", processInstanceKey: pik, variables: { prKey, answer, answerContext: "convergence", completedCompletionId, escalationId, scopePending: true, repo: "o/r", prNumber: 1 } } as never,
+        appCtx,
+      );
+      const out = (await handler({ jobKey: `R-${i}`, type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: ledger, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
+      ledger = out.scopeRulings;
+      seen.push(ledger);
+    }
+    // The first ruling is persisted by the answer worker and survives the second answer + refresh.
+    assertEquals(parseScopeRulings(seen[0] ?? null).map((e) => [e.issue, e.answer, e.answeredBy]), [[1960, "Close #1960, rest is a non-goal", "operator"]]);
+    assertEquals(parseScopeRulings(ledger).map((e) => [e.issue, e.answer, e.answeredBy]), [
+      [1960, "Close #1960, rest is a non-goal", "operator"],
+      [1961, "Close #1961 too", "operator"],
+    ]);
+    // Rebuilt from the store alone (an empty cache, as after a crash), the first ruling is still there.
+    const fresh = (await handler({ jobKey: "R-3", type: "pr.scope-rulings", processInstanceKey: pik, variables: { prKey, scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } } as never, appCtx)) as { scopeRulings: string | null };
+    assertEquals(parseScopeRulings(fresh.scopeRulings).map((e) => e.issue).sort(), [1960, 1961]);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("with no human adjudication the handler skips the history read: the PR yields no ruling and clears a stale cached answer", async () => {
+  const dir = testTmpDir("nwf-scope-rulings-agent-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, "..", ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const out = (await handler(
+      { jobKey: "J", type: "pr.scope-rulings", processInstanceKey: "PI", variables: { prKey: "o/r#9", scopeRulings: null, scopeAnswer: ctx("close it", q(12)), scopeAnsweredBy: "operator" } } as never,
+      { data: app.db, log: { info: () => {}, warn: () => {}, error: () => {} } } as never,
+    )) as Record<string, unknown>;
+    assertEquals(out, { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null });
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
