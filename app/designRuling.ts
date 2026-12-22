@@ -16,8 +16,10 @@
 //   • `withDesignRulings` / `stripDesignRulings` — the section shown on a new escalation, and its
 //     removal before anything keys on the question text (adjudication fingerprints, ruling questions).
 import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
+import { adjudicationFingerprint } from "./adjudications.ts";
 import { isCapEscalationQuestion } from "./capReconcile.ts";
 import { assessmentHeadFromQuestion, NEEDS_CLOSER_LOOK } from "./humanAssessment.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** The escalation kinds whose operator answer is a design ruling. */
 export type DesignRulingKind = "churn" | "closer-look" | "round-cap";
@@ -49,13 +51,15 @@ export function rulingId(escalationId: number): string {
   return `R${escalationId}`;
 }
 
-/** Pure: the ruling ids an answer EXPLICITLY replaces. Only a named reference counts —
- *  `supersedes R12`, `replaces R12`, `overrides ruling R12` (several may be listed: `supersedes R12, R14`).
- *  An answer that merely contradicts a ruling without naming it replaces nothing: both stay live. */
+/** Pure: the ruling ids an answer EXPLICITLY replaces. Only an AFFIRMATIVE replacement directive on a
+ *  line of its own counts — `supersedes R12`, `replaces rulings R3, R4 and R7`, `- overrides R12.` — so
+ *  a mention inside prose (`Do not replace R12; keep the cache`), a negation, or a quote (`> supersedes
+ *  R12`) never retires a ruling (Copilot review of #1899). An answer that merely contradicts a ruling
+ *  without such a line replaces nothing: both stay live. */
 export function supersededRulingIds(answer: string | null | undefined): number[] {
   if (typeof answer !== "string") return [];
   const out = new Set<number>();
-  const re = /\b(?:supersedes?|replaces?|overrides?)\s+(?:rulings?\s+)?((?:R\d+(?:\s*(?:,|and|&)\s*)?)+)/giu;
+  const re = /^[ \t]*(?:[-*][ \t]+)?(?:supersedes?|replaces?|overrides?)[ \t]+(?:rulings?[ \t]+)?(R\d+(?:[ \t]*(?:,|and|&)[ \t]*R\d+)*)[ \t]*\.?[ \t]*$/gimu;
   for (const m of answer.matchAll(re)) {
     for (const id of m[1].matchAll(/R(\d+)/giu)) out.add(Number(id[1]));
   }
@@ -71,6 +75,8 @@ export interface DesignRuling {
   by: string;
   at: string | null;
   answer: string;
+  /** The decided question (its live-rulings section stripped), so the answer is interpretable later. */
+  question: string;
   /** The escalation row id of the ruling that explicitly replaced this one; null while live. */
   supersededBy: number | null;
 }
@@ -79,6 +85,7 @@ interface RulingRow {
   id: unknown;
   pr_key: unknown;
   status: unknown;
+  question: unknown;
   round_no: unknown;
   answer: unknown;
   answered_at: unknown;
@@ -99,6 +106,7 @@ function toRuling(r: RulingRow): DesignRuling | undefined {
     by: r.ruling_by,
     at: typeof r.answered_at === "string" ? r.answered_at : null,
     answer: r.answer.trim(),
+    question: typeof r.question === "string" ? stripDesignRulings(r.question).trim() : "",
     supersededBy: typeof r.ruling_superseded_by === "number" ? r.ruling_superseded_by : null,
   };
 }
@@ -111,8 +119,11 @@ export interface RulingReader {
 
 /** Every ruling recorded on `prKey`, oldest first — live AND replaced (the history). */
 export async function designRulingHistory(data: DataLayer | RulingReader, prKey: string, on?: RulingReader): Promise<DesignRuling[]> {
-  const src: RulingReader = on ?? data;
-  const rows = await src.table<RulingRow>("escalations", "id").find({ pr_key: prKey, status: "answered" });
+  // An explicit transaction handle reads inside its own transaction; the default read is queued on the
+  // process-wide serial queue so it never sees another handler's uncommitted ruling (#1899 review).
+  const rows = on
+    ? await on.table<RulingRow>("escalations", "id").find({ pr_key: prKey, status: "answered" })
+    : await serialSection(() => data.table<RulingRow>("escalations", "id").find({ pr_key: prKey, status: "answered" }));
   return rows
     .filter((r) => r.ruling_by !== null && r.ruling_by !== undefined)
     .map(toRuling)
@@ -126,18 +137,55 @@ export async function liveDesignRulings(data: DataLayer | RulingReader, prKey: s
 }
 
 /** Record the operator's answer to escalation `escalationId` as a design ruling, and mark the rulings
- *  it explicitly names as replaced. A no-op unless the question is a design-ruling kind and the
- *  answerer is a HUMAN (`adjudicatorKind`, from the completion's auth identity — never text or agent
- *  output). Only a live ruling on the SAME PR, older than this one, can be replaced. Runs on the
- *  caller's transaction so the ruling commits with the escalation's retirement. */
+ *  it explicitly names as replaced. A no-op unless the answerer is a FIRST-HAND HUMAN (`adjudicatorKind`
+ *  from the completion's auth identity, and not an auto-applied replay — never text or agent output).
+ *  A design-kind question always records a ruling; any other question (e.g. a round's free-form
+ *  ruling-conflict `needs_input`) records one only when its answer actually replaces a live ruling of
+ *  this PR. Only a live ruling on the SAME PR, older than this one, can be replaced, and its replayable
+ *  adjudication is tombstoned with it. Runs on the caller's transaction so it commits with the
+ *  escalation's retirement. */
 export async function recordDesignRuling(
   db: GatewayDataSource,
-  input: { prKey: string; escalationId: number; question: string; answer: string | undefined; adjudicatorId: string | undefined; adjudicatorKind: string | undefined },
+  input: {
+    prKey: string;
+    escalationId: number;
+    question: string;
+    answer: string | undefined;
+    adjudicatorId: string | undefined;
+    adjudicatorKind: string | undefined;
+    /** True when the winning completion is an auto-applied replay or a reverted completion. */
+    notFirstHand?: boolean | undefined;
+  },
 ): Promise<boolean> {
-  const kind = designRulingKind(input.question);
   const by = input.adjudicatorId?.trim();
-  if (kind === undefined || input.adjudicatorKind?.trim() !== "human" || !by) return false;
+  if (input.adjudicatorKind?.trim() !== "human" || !by || input.notFirstHand === true) return false;
   if (typeof input.answer !== "string" || input.answer.trim() === "") return false;
+  let replaced = 0;
+  for (const old of supersededRulingIds(input.answer)) {
+    if (old >= input.escalationId) continue;
+    const rows = await db.query<{ question: unknown }>(
+      `SELECT "question" FROM "escalations" WHERE "id" = ? AND "pr_key" = ? AND "ruling_by" IS NOT NULL AND "ruling_superseded_by" IS NULL`,
+      [old, input.prKey],
+    );
+    if (rows.length === 0) continue;
+    await db.exec(`UPDATE "escalations" SET "ruling_superseded_by" = ? WHERE "id" = ? AND "pr_key" = ? AND "ruling_superseded_by" IS NULL`, [
+      input.escalationId,
+      old,
+      input.prKey,
+    ]);
+    // The replaced decision must not be replayed to a re-raised copy of its question (#1899 review).
+    const q = rows[0]?.question;
+    if (typeof q === "string") {
+      await db.exec(`UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "pr_key" = ? AND "question_fingerprint" = ? AND "invalidated_at" IS NULL`, [
+        new Date().toISOString(),
+        input.prKey,
+        adjudicationFingerprint(q),
+      ]);
+    }
+    replaced++;
+  }
+  const kind = designRulingKind(input.question) ?? (replaced > 0 ? "design" : undefined);
+  if (kind === undefined) return false;
   await db.exec(`UPDATE "escalations" SET "ruling_by" = ?, "ruling_kind" = ?, "ruling_file" = ? WHERE "id" = ? AND "pr_key" = ?`, [
     by,
     kind,
@@ -145,21 +193,19 @@ export async function recordDesignRuling(
     input.escalationId,
     input.prKey,
   ]);
-  for (const old of supersededRulingIds(input.answer)) {
-    if (old >= input.escalationId) continue;
-    await db.exec(
-      `UPDATE "escalations" SET "ruling_superseded_by" = ? WHERE "id" = ? AND "pr_key" = ? AND "ruling_by" IS NOT NULL AND "ruling_superseded_by" IS NULL`,
-      [input.escalationId, old, input.prKey],
-    );
-  }
   return true;
 }
+
+/** The longest decided question rendered with a ruling (keeps the brief bounded). */
+const QUESTION_LIMIT = 600;
 
 function describe(r: DesignRuling): string {
   const where = r.file ? ` on \`${r.file}\`` : "";
   const when = r.at ? ` at ${r.at}` : "";
   const answer = r.answer.replace(/\r?\n/gu, "\n  ");
-  return `- **${rulingId(r.id)}** (${r.kind}${where}, round ${r.round}, by ${r.by}${when}): ${answer}`;
+  const q = r.question.length > QUESTION_LIMIT ? `${r.question.slice(0, QUESTION_LIMIT)}…` : r.question;
+  const question = q === "" ? "" : `\n  Question: ${q.replace(/\r?\n/gu, "\n  ")}\n  Answer:`;
+  return `- **${rulingId(r.id)}** (${r.kind}${where}, round ${r.round}, by ${r.by}${when}):${question} ${answer}`;
 }
 
 /** Pure: the binding brief appended to every review round and the closer-look assessor. Empty when
@@ -178,7 +224,7 @@ export function designRulingsBrief(history: readonly DesignRuling[]): string {
     "The operator has already decided these design questions on this PR. They are BINDING for this and every later round:",
     "do not reopen them, and do not pick a different design. If you cannot follow a ruling (a reviewer finding or CI",
     "requires going against it), do NOT choose another design — escalate (`status: \"needs_input\"`) and name the ruling",
-    "(e.g. R12) and why it cannot be followed.",
+    "(e.g. R12) and why it cannot be followed. The operator replaces it by answering with a line `supersedes R12`.",
     "",
     ...live.map(describe),
     ...(replaced.length > 0 ? ["", `Replaced (history only — do not follow): ${replaced.join(", ")}`] : []),
@@ -194,7 +240,7 @@ export function withDesignRulings(question: string, live: readonly DesignRuling[
   const base = stripDesignRulings(question);
   if (live.length === 0) return base;
   return [
-    `${base}${DESIGN_RULINGS_SECTION} (binding on every later round; your answer adds a new ruling and both stay live unless you write "supersedes R<id>"):`,
+    `${base}${DESIGN_RULINGS_SECTION} (binding on every later round; your answer adds a new ruling and both stay live unless your answer has a line of its own reading "supersedes R<id>"):`,
     ...live.map(describe),
   ].join("\n");
 }

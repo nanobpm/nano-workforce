@@ -38,14 +38,21 @@ test("the churn question emitted by roundChurn is classified as a churn ruling (
 });
 
 test("supersededRulingIds: only an explicitly NAMED ruling is replaced", () => {
-  assertEquals(supersededRulingIds("Use approach B. This supersedes R12."), [12]);
+  assertEquals(supersededRulingIds("Use approach B.\nsupersedes R12."), [12]);
+  assertEquals(supersededRulingIds("Use B.\n- Overrides ruling R12"), [12]);
   assertEquals(supersededRulingIds("replaces rulings R3, R4 and R7"), [3, 4, 7]);
+  // Prose, negated and quoted mentions never retire a ruling (#1899 review).
+  assertEquals(supersededRulingIds("Do not replace R12; keep the cache and fix only the test"), []);
+  assertEquals(supersededRulingIds("Use approach B. This supersedes R12."), []);
+  assertEquals(supersededRulingIds("never supersedes R12"), []);
+  assertEquals(supersededRulingIds("> supersedes R12"), []);
+  assertEquals(supersededRulingIds("\"supersedes R12\""), []);
   assertEquals(supersededRulingIds("Actually do the opposite of what I said before."), []);
   assertEquals(supersededRulingIds("R12 is fine"), []);
 });
 
 test("withDesignRulings shows live rulings; stripDesignRulings restores the question; fingerprint ignores it", () => {
-  const ruling = { id: 5, kind: "churn", round: 3, file: "app/x.ts", by: "octo", at: "2026-01-01T00:00:00Z", answer: "Keep the cache.", supersededBy: null };
+  const ruling = { id: 5, kind: "churn", round: 3, file: "app/x.ts", by: "octo", at: "2026-01-01T00:00:00Z", answer: "Keep the cache.", question: CHURN_Q, supersededBy: null };
   const shown = withDesignRulings(CLOSER_Q, [ruling]);
   assert(shown.includes(DESIGN_RULINGS_SECTION) && shown.includes("R5") && shown.includes("Keep the cache."), shown);
   assertEquals(stripDesignRulings(shown), CLOSER_Q);
@@ -55,10 +62,10 @@ test("withDesignRulings shows live rulings; stripDesignRulings restores the ques
 });
 
 test("the brief binds live rulings and lists replaced ones as history only", () => {
-  const a = { id: 1, kind: "churn", round: 2, file: null, by: "octo", at: null, answer: "Use A.", supersededBy: 4 };
-  const b = { id: 4, kind: "closer-look", round: 5, file: null, by: "octo", at: null, answer: "Use B.", supersededBy: null };
+  const a = { id: 1, kind: "churn", round: 2, file: null, by: "octo", at: null, answer: "Use A.", question: CHURN_Q, supersededBy: 4 };
+  const b = { id: 4, kind: "closer-look", round: 5, file: null, by: "octo", at: null, answer: "(b)", question: "Pick (a) cache or (b) recompute.", supersededBy: null };
   const brief = designRulingsBrief([a, b]);
-  assert(brief.includes("Binding operator design rulings") && brief.includes("Use B.") && !brief.includes("Use A."), brief);
+  assert(brief.includes("Binding operator design rulings") && brief.includes("(b)") && brief.includes("Pick (a) cache or (b) recompute.") && !brief.includes("Use A."), brief);
   assert(brief.includes("R1 → R4"), brief);
   assert(brief.includes("needs_input"), "the brief tells the round to escalate when it cannot follow a ruling");
   assertEquals(designRulingsBrief([a]), "");
@@ -87,10 +94,10 @@ async function withData(fn: (data: DataLayer, escalate: (question: string, round
   }
 }
 
-async function answer(data: DataLayer, id: number, question: string, text: string, kind = "human", by = "octo"): Promise<boolean> {
+async function answer(data: DataLayer, id: number, question: string, text: string, kind = "human", by = "octo", notFirstHand = false): Promise<boolean> {
   const db = data.open();
   await db.exec(`UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ?`, [text, new Date().toISOString(), id]);
-  return recordDesignRuling(db, { prKey: PR, escalationId: id, question, answer: text, adjudicatorId: by, adjudicatorKind: kind });
+  return recordDesignRuling(db, { prKey: PR, escalationId: id, question, answer: text, adjudicatorId: by, adjudicatorKind: kind, notFirstHand });
 }
 
 test("a human answer to a design escalation records a ruling with round, file, author and time", async () => {
@@ -133,7 +140,7 @@ test("an explicit supersede replaces the named ruling; an unnamed conflict leave
     const shown = withDesignRulings(CHURN_Q, await liveDesignRulings(data, PR));
     assert(shown.includes(`R${first}`) && shown.includes(`R${second}`), shown);
     // An explicit replace retires exactly the named ruling.
-    await answer(data, third, CHURN_Q, `Use approach C — supersedes R${first}.`);
+    await answer(data, third, CHURN_Q, `Use approach C.\nsupersedes R${first}.`);
     assertEquals((await liveDesignRulings(data, PR)).map((r) => r.id), [second, third]);
     const brief = designRulingsBrief(await designRulingHistory(data, PR));
     assert(!brief.includes("Use approach A.") && brief.includes("Use approach B.") && brief.includes("Use approach C"), brief);
@@ -144,9 +151,46 @@ test("an explicit supersede replaces the named ruling; an unnamed conflict leave
 test("a supersede cannot reach a newer ruling or another PR's ruling", async () => {
   await withData(async (data, escalate) => {
     const a = await escalate(CHURN_Q, 3);
-    await answer(data, a, CHURN_Q, `Use A. supersedes R${a + 1} and R999`);
+    await answer(data, a, CHURN_Q, `Use A.\nsupersedes R${a + 1} and R999`);
     const b = await escalate(CHURN_Q, 4);
     await answer(data, b, CHURN_Q, "Use B.");
     assertEquals((await liveDesignRulings(data, PR)).map((r) => r.id), [a, b]);
+  });
+});
+
+test("an auto-applied replay or reverted completion records no ruling", async () => {
+  await withData(async (data, escalate) => {
+    const id = await escalate(CHURN_Q, 4);
+    assertEquals(await answer(data, id, CHURN_Q, "Keep the cache.", "human", "octo", true), false);
+    assertEquals(await designRulingHistory(data, PR), []);
+  });
+});
+
+test("a ruling-conflict answer to a free-form question replaces a live ruling and becomes one", async () => {
+  await withData(async (data, escalate) => {
+    const first = await escalate(CHURN_Q, 3);
+    await answer(data, first, CHURN_Q, "Use approach A.");
+    const conflictQ = `R${first} cannot be followed: CI requires B. Which design?`;
+    const second = await escalate(conflictQ, 5);
+    assert(await answer(data, second, conflictQ, `Use B.\nsupersedes R${first}`));
+    const live = await liveDesignRulings(data, PR);
+    assertEquals(live.map((r) => [r.id, r.kind]), [[second, "design"]]);
+    // A free-form answer naming no live ruling of this PR records nothing.
+    const q3 = "Which region?";
+    const third = await escalate(q3, 6);
+    assertEquals(await answer(data, third, q3, "eu\nsupersedes R999"), false);
+  });
+});
+
+test("superseding a ruling tombstones its replayable adjudication", async () => {
+  await withData(async (data, escalate) => {
+    const first = await escalate(CHURN_Q, 3);
+    await answer(data, first, CHURN_Q, "Use approach A.");
+    const ts = new Date().toISOString();
+    await data.table("pr_adjudications", "id").insert({ pr_key: PR, question_fingerprint: adjudicationFingerprint(CHURN_Q), answer: "Use approach A.", adjudicated_by: "octo", adjudicated_kind: "human", adjudicated_at: ts });
+    const second = await escalate(CLOSER_Q, 5);
+    await answer(data, second, CLOSER_Q, `Use B.\nsupersedes R${first}`);
+    const rows = await data.open().query<{ invalidated_at: unknown }>(`SELECT "invalidated_at" FROM "pr_adjudications" WHERE "pr_key" = ?`, [PR]);
+    assert(rows.length === 1 && typeof rows[0]?.invalidated_at === "string", JSON.stringify(rows));
   });
 });
