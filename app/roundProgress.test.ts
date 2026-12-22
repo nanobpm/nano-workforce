@@ -252,10 +252,8 @@ async function makeUnderTest(
     processKey: string | null,
     stillOwns: () => Promise<boolean>,
   ) => Promise<{ healed: boolean; sha?: string; reason?: string }>,
-  readRounds?: (
-    prKey: string,
-    processInstanceKey: string | null | undefined,
-  ) => Promise<{ roundNo: number; status: string | null | undefined; summary: string | null | undefined }[]>,
+  readFindings?: (repo: string, prNumber: number) => Promise<unknown>,
+  readRounds?: (prKey: string, processInstanceKey: string | null | undefined) => Promise<{ roundNo: number; at: string | null }[]>,
 ) {
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
   // Default the self-heal OFF (always `{ healed: false }`) so the existing escalation tests keep
@@ -275,6 +273,8 @@ async function makeUnderTest(
     selfHeal: heal as any,
     // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
     readRounds: rounds as any,
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
+    readFindings: (readFindings ?? (async () => null)) as any,
     readPrState: readPrStateForTest ?? (async () => null),
     promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
   });
@@ -488,12 +488,19 @@ test("progress-check: self-heal is NOT attempted on a progressed round (only bef
 // ── Non-converging churn guard (#870) ────────────────────────────────────────
 
 /** A trailing run of `count` `addressed` rounds whose summaries all name `file`. */
-function churnHistory(count: number, file: string) {
-  return Array.from({ length: count }, (_, i) => ({
-    roundNo: i + 1,
-    status: "addressed" as const,
-    summary: `chore: fail closed on bypass form ${i} in \`${file}\``,
-  }));
+/** A review-finding history (#1869) whose `count` reviewed heads each drew a finding on `file`, or on a
+ * different file per head when `file` is an array. Findings land in January 2026. */
+function churnHistory(count: number, file: string | string[]) {
+  return {
+    prAuthor: "pr-author",
+    comments: Array.from({ length: count }, (_, i) => ({
+      path: Array.isArray(file) ? file[i] : file,
+      commit: `head-${i + 1}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(),
+      author: "Copilot",
+      isReply: false,
+    })),
+  };
 }
 
 test("progress-check: a head-advancing round whose findings keep hitting the same file ESCALATES for a scope decision (#870 repro)", async () => {
@@ -534,12 +541,14 @@ test("progress-check: the churn history read is SCOPED to the current run (#870)
     async () => "sha-2",
     async () => true,
     undefined,
+    async () => churnHistory(4, "src/a.ts"),
     async (_prKey, pik) => {
       seenKey = pik;
-      return []; // this run has no churning history of its own
+      return []; // this run has no round to time the reset watermark by → fail open
     },
   );
-  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  // A churn-reset watermark makes the worker read the run's rounds to time the reset.
+  const { app, updates } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: 3 });
   const out = await handler(
     { processInstanceKey: "run-B", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 7, huskRetries: 0 } } as any,
     app as any,
@@ -556,10 +565,10 @@ test("projectRunScopedRounds: only CURRENT-run rows can contribute to churn (#87
   // drop any row not stamped with the calling job's processInstanceKey, including a legacy NULL-key row.
   const { projectRunScopedRounds } = await import("../workers/progress-check/worker.ts");
   const rows = [
-    { round_no: 1, status: "addressed", summary: "run B edit `src/a.ts`", process_instance_key: "run-B" },
-    { round_no: 2, status: "addressed", summary: "run B edit `src/b.ts`", process_instance_key: "run-B" },
-    { round_no: 9, status: "converged", summary: "prior run finished `src/z.ts`", process_instance_key: "run-A" },
-    { round_no: 3, status: "addressed", summary: "legacy row `src/c.ts`", process_instance_key: null },
+    { round_no: 1, started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T01:00:00Z", process_instance_key: "run-B" },
+    { round_no: 2, started_at: "2026-01-02T00:00:00Z", ended_at: null, process_instance_key: "run-B" },
+    { round_no: 9, started_at: "2025-01-01T00:00:00Z", process_instance_key: "run-A" },
+    { round_no: 3, started_at: "2025-06-01T00:00:00Z", process_instance_key: null },
   ];
   // Known key: ONLY the two run-B rows survive — the prior run's terminal `converged` row (which would
   // break the trailing addressed run) and the legacy NULL-key row are both dropped.
@@ -569,13 +578,13 @@ test("projectRunScopedRounds: only CURRENT-run rows can contribute to churn (#87
     [1, 2],
     "a prior run's rows and a legacy NULL-key row never leak into this run's window",
   );
-  assertEquals(scoped.every((r) => r.status === "addressed"), true);
+  assertEquals(scoped.map((r) => r.at), ["2026-01-01T01:00:00Z", "2026-01-02T00:00:00Z"], "ended_at, else started_at");
   // Absent key (testkit/synthetic job that persisted no key): fall back to the WHOLE history, matching
   // persist-round's own null-key fallback.
   assertEquals(projectRunScopedRounds(rows, null).length, rows.length, "absent key falls back to full history");
   assertEquals(projectRunScopedRounds(rows, undefined).length, rows.length, "undefined key falls back to full history");
   // A numeric processInstanceKey is coerced to string before comparison.
-  const numeric = [{ round_no: 1, status: "addressed", summary: "x", process_instance_key: "42" }];
+  const numeric = [{ round_no: 1, started_at: "2026-01-01T00:00:00Z", process_instance_key: "42" }];
   assertEquals(projectRunScopedRounds(numeric, 42 as unknown as string).length, 1, "numeric key is coerced to string");
 });
 
@@ -608,7 +617,8 @@ test("progress-check: the churn-reset watermark SUPPRESSES re-escalation on the 
     async () => "sha-3",
     async () => true,
     undefined,
-    async () => churnHistory(4, file), // rounds 1..4, same file
+    async () => churnHistory(4, file), // heads 1..4, same file, all before the escalation
+    async () => [{ roundNo: 4, at: "2026-02-01T00:00:00Z" }], // the escalating round ended after them
   );
   // The PR row already carries the watermark stamped when the escalation was raised at round 4.
   const { app, updates } = fakeApp({ last_round_head: "sha-2", churn_escalated_round: 4 });
@@ -628,12 +638,7 @@ test("progress-check: normal convergence (findings trending down across differen
     async () => "sha-2",
     async () => true,
     undefined,
-    async () => [
-      { roundNo: 1, status: "addressed", summary: "fix src/a.ts" },
-      { roundNo: 2, status: "addressed", summary: "fix src/b.ts" },
-      { roundNo: 3, status: "addressed", summary: "fix src/c.ts" },
-      { roundNo: 4, status: "addressed", summary: "fix src/d.ts" },
-    ],
+    async () => churnHistory(4, ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]),
   );
   const { app, updates } = fakeApp({ last_round_head: "sha-1" });
   const out = await handler(
@@ -658,15 +663,15 @@ test("progress-check: a NO-ADVANCE round is still caught by the no-progress guar
   assertEquals(out.noProgressReason, "no-advance", "the no-advance path is unchanged by the churn guard");
 });
 
-test("progress-check: the churn guard fails OPEN when the round-history read throws", async () => {
-  // A datasource hiccup must never fabricate a churn escalation — the read rejects, the worker
-  // `.catch`es to an empty history, and the progressing round parks for review as normal.
+test("progress-check: the churn guard fails OPEN when the GitHub review-finding read throws", async () => {
+  // A GitHub hiccup must never fabricate a churn escalation — the read rejects, the worker
+  // `.catch`es to an unreadable history, and the progressing round parks for review as normal.
   const handler = await makeUnderTest(
     async () => "sha-2",
     async () => true,
     undefined,
     async () => {
-      throw new Error("db down");
+      throw new Error("github down");
     },
   );
   const { app, updates } = fakeApp({ last_round_head: "sha-1" });
@@ -674,20 +679,20 @@ test("progress-check: the churn guard fails OPEN when the round-history read thr
     { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 10, huskRetries: 0 } } as any,
     app as any,
   );
-  assertEquals(out.progressed, true, "an unreadable round history fails open to continue");
+  assertEquals(out.progressed, true, "an unreadable review history fails open to continue");
   assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });
 
 test("progress-check: a non-addressed `waiting` round never consults the churn guard", async () => {
   // A `waiting` round short-circuits before the progressed branch, so even a churning history is
   // irrelevant — it parks for review.
-  let readRoundsCalled = false;
+  let readFindingsCalled = false;
   const handler = await makeUnderTest(
     async () => "sha-2",
     async () => ({ work: true, consumedKey: "9" }),
     undefined,
     async () => {
-      readRoundsCalled = true;
+      readFindingsCalled = true;
       return churnHistory(4, "dir/file.ts");
     },
   );
@@ -697,7 +702,7 @@ test("progress-check: a non-addressed `waiting` round never consults the churn g
     app as any,
   );
   assertEquals(out.progressed, true);
-  assertEquals(readRoundsCalled, false, "a non-addressed round never reaches the churn check");
+  assertEquals(readFindingsCalled, false, "a non-addressed round never reaches the churn check");
 });
 
 test("progress-check: a no-advance round with no recoverable checkpoint still escalates (#818)", async () => {

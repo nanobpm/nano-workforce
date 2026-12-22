@@ -25,6 +25,7 @@ import {
   fetchBranchHead,
   fetchPrHead,
   fetchPrState,
+  fetchReviewFindingHistory,
   type PrState,
   promoteFirstPushDraft,
   updateBranchRef,
@@ -34,7 +35,7 @@ import { processInstanceActive } from "../../app/instanceLiveness.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
 import { readinessWaitKeyFor, transitionWithReadinessWait } from "../../app/readinessWait.ts";
-import { CHURN_WINDOW, type ChurnRound, detectChurn } from "../../app/roundChurn.ts";
+import { CHURN_WINDOW, detectChurn, type ReviewFindingHistory } from "../../app/roundChurn.ts";
 import {
   agentInstanceRan,
   CONVERGE_CI_FIX_MAX,
@@ -267,46 +268,62 @@ const defaultReadPrState: PrStateReader = (repo, prNumber) =>
 const confirmReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { withReviewThreads: true, fresh: true });
 
-/** Reads a PR's durable round history (its `rounds` rows) projected to the fields {@link detectChurn}
- * consumes, SCOPED to one convergence run. Injectable so churn tests never touch the datasource; the
- * default binds the app's `rounds` table and filters by the calling job's `processInstanceKey`. */
+/** One recorded round, projected to what the churn-reset watermark needs: its number and when it ended
+ * (else started). The churn signal itself comes from GitHub review findings (#1869), not rounds. */
+export interface ChurnRound {
+  readonly roundNo: number;
+  readonly at: string | null;
+}
+
+/** Reads a PR's durable round history SCOPED to one convergence run. Used only to turn the run's
+ * churn-reset watermark (`churn_escalated_round`) into a time. Injectable for tests. */
 export type RoundsReader = (prKey: string, processInstanceKey: string | null | undefined) => Promise<ChurnRound[]>;
 
-/** Project raw `rounds` rows to the {@link ChurnRound} shape {@link detectChurn} consumes, SCOPED to
- * one convergence run. Pure and exported so the run-scoping rule can be tested directly (with
- * current-run, prior-run, and legacy NULL-key rows) without a datasource — the injectable reader in
- * {@link detectChurn}'s tests returns a canned array and so never exercises this filter.
- *
- * When `processInstanceKey` is known, keep ONLY rows stamped with it; a legacy NULL-key row (pre-`102`
- * history) or any OTHER run's row is dropped — a fail-OPEN policy, since dropping a row only ever
- * REDUCES the churn signal (it can never fabricate one). When the key is absent (a testkit/synthetic
- * job that persisted no key), fall back to the whole history, matching `persist-round`'s own null-key
- * fallback. */
+/** Reads the PR's inline review-finding history (#1869). `null` = unreadable → churn fails open. */
+export type FindingsReader = (repo: string, prNumber: number) => Promise<ReviewFindingHistory | null>;
+
+const defaultReadFindings: FindingsReader = (repo, prNumber) =>
+  fetchReviewFindingHistory(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
+
+/** Project raw `rounds` rows to {@link ChurnRound}, SCOPED to one convergence run. Pure and exported so
+ * the run-scoping rule can be tested directly. When `processInstanceKey` is known keep ONLY rows stamped
+ * with it (a legacy NULL-key or other-run row is dropped); when absent fall back to the whole history. */
 export function projectRunScopedRounds(
-  rows: ReadonlyArray<{ round_no: number; status: string; summary?: string | null; process_instance_key?: string | null }>,
+  rows: ReadonlyArray<{
+    round_no: number;
+    started_at?: string | null;
+    ended_at?: string | null;
+    process_instance_key?: string | null;
+  }>,
   processInstanceKey: string | null | undefined,
 ): ChurnRound[] {
   const key = processInstanceKey != null ? String(processInstanceKey) : null;
   const scoped = key === null ? rows : rows.filter((r) => r.process_instance_key === key);
-  return scoped.map((r) => ({ roundNo: r.round_no, status: r.status, summary: r.summary ?? null }));
+  return scoped.map((r) => ({ roundNo: r.round_no, at: r.ended_at ?? r.started_at ?? null }));
 }
 
-/** Default round-history reader — the canonical `rounds` table over `app.data`, SCOPED to the current
- * convergence run via {@link projectRunScopedRounds}. `rounds` history is retained across resubmissions
- * (`submitPr` re-opens a PR at `current_round = 1` in a NEW process instance WITHOUT deleting prior-run
- * rows — `migration 102`, `workers/persist-round/worker.ts`), so a bare `pr_key` read mixes runs: a
- * prior run's higher-numbered `converged`/`blocked` row could permanently break the trailing run, and a
- * prior run's trailing `addressed` streak could fabricate an early churn escalation. The projection
- * drops every row not stamped with the caller's `processInstanceKey` (and falls back to the whole
- * history when the key is absent). Any read failure surfaces as a rejected promise the caller `.catch`es
- * to an empty history (churn then never fires, failing OPEN exactly like the head read). */
+/** The churn-reset time: the latest recorded time of any round at or before the watermark round (the
+ * round the answered churn escalation fired on). 0 when there is no watermark. `null` when a watermark
+ * exists but no matching round time can be found — the caller then fails OPEN (no churn). Pure. */
+export function churnResetAfterMs(rounds: readonly ChurnRound[], watermarkRound: number): number | null {
+  if (watermarkRound <= 0) return 0;
+  let max: number | null = null;
+  for (const r of rounds) {
+    if (r.roundNo > watermarkRound) continue;
+    const t = Date.parse(r.at ?? "");
+    if (!Number.isNaN(t) && (max === null || t > max)) max = t;
+  }
+  return max;
+}
+
+/** Default round-history reader over the canonical `rounds` table, scoped via {@link projectRunScopedRounds}. */
 function defaultReadRounds(app: AppApi): RoundsReader {
   return async (prKey, processInstanceKey) => {
     const tbl = app.data.table<{
       pr_key: string;
       round_no: number;
-      status: string;
-      summary?: string;
+      started_at?: string | null;
+      ended_at?: string | null;
       process_instance_key?: string | null;
     }>("rounds", "id");
     const rows = await tbl.find({ pr_key: prKey });
@@ -335,6 +352,7 @@ export function makeHandler(deps: {
   readAgentWork?: AgentWorkReader;
   selfHeal?: SelfHealFn;
   readRounds?: RoundsReader;
+  readFindings?: FindingsReader;
   readPrState?: PrStateReader;
   promoteDraft?: DraftPromoter;
 }): AppJobHandler<In, Out> {
@@ -674,16 +692,26 @@ export function makeHandler(deps: {
       // Only on an addressed round with a readable head (a GitHub outage fails OPEN like everywhere
       // else — never fabricate a churn escalation); the round-history read fails open to no-churn too.
       if (currentHead && isAddressedStatus(status)) {
-        const history: ChurnRound[] = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(
-          () => [],
-        );
-        const churn = detectChurn(history, CHURN_WINDOW, row?.churn_escalated_round ?? 0);
+        // The signal is the PR's review findings per reviewed head (#1869); the round history is read
+        // only to time the post-answer reset. Every read fails OPEN to no-churn.
+        const watermark = row?.churn_escalated_round ?? 0;
+        let resetAfterMs: number | null = 0;
+        if (watermark > 0) {
+          const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => []);
+          resetAfterMs = churnResetAfterMs(rounds, watermark);
+        }
+        const history =
+          resetAfterMs === null || typeof repo !== "string" || typeof prNumber !== "number"
+            ? null
+            : await (deps.readFindings ?? defaultReadFindings)(repo, prNumber).catch(() => null);
+        const churn = detectChurn(history, CHURN_WINDOW, resetAfterMs ?? 0);
         if (churn.churning && churn.question) {
           app.log.info("non-converging churn detected — escalating for a human scope decision (#870)", {
             prKey,
             round: roundNo,
             file: churn.file,
-            rounds: churn.rounds,
+            heads: churn.heads,
+            findings: churn.findings,
           });
           // Route to the SAME human escalation path the no-advance guard uses (gw-husk → default →
           // persist-escalation-noprogress, which renders `noProgressQuestion`): progressed:false with
