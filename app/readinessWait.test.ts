@@ -228,6 +228,7 @@ test("progress-check #1407: a park arms a per-job wait key and hands it to the p
     readHead: async () => "sha-2",
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -503,6 +504,7 @@ test("#1593 review: the progress-check replay read waits for an in-flight park t
     readHead: async () => "sha-2",
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -550,6 +552,7 @@ test("#1593 review: a concurrent delivery of the same job whose park is fenced o
     },
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });
@@ -583,6 +586,7 @@ test("#1593 review: a concurrent same-job delivery with a DIFFERENT observation 
     },
     readAgentWork: async () => true,
     readRounds: async () => [],
+    readFindings: async () => null,
     readPrState: async () => null,
     promoteDraft: async () => "not-applicable",
   });

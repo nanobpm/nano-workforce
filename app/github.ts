@@ -28,6 +28,7 @@ import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import type { ReviewFinding, ReviewFindingHistory } from "./roundChurn.ts";
 import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
@@ -324,6 +325,66 @@ export async function fetchPrReviews(
     }
   }
   return reviews;
+}
+
+/** Read a PR's inline review-comment history for the churn detector (issue #1869): every review
+ * comment (resolved and outdated threads included — the REST list returns them all) projected to
+ * {@link ReviewFindingHistory}, plus the PR author. `null` when no transport is usable; THROWS on a
+ * transport failure or a history past the paging cap. The caller fails OPEN on both. */
+export async function fetchReviewFindingHistory(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<ReviewFindingHistory | null> {
+  const mode = githubTransport();
+  const viaGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  const prPath = `repos/${repo}/pulls/${number}`;
+  const path = `${prPath}/comments?per_page=100`;
+  let author: unknown;
+  let raw: unknown[] = [];
+  if (viaGh) {
+    const pr: unknown = JSON.parse(await runGh(["api", prPath], { site: "github.fetch-review-findings" }));
+    author = isRecord(pr) && isRecord(pr.user) ? pr.user.login : null;
+    const out = await runGh(["api", "--paginate", "--slurp", path], { site: "github.fetch-review-findings" });
+    const pages: unknown = JSON.parse(out);
+    if (!Array.isArray(pages)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+    for (const page of pages) if (Array.isArray(page)) raw.push(...page);
+  } else {
+    if (!token) return null;
+    const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
+    const pr = await githubFetch(`https://api.github.com/${prPath}`, { site: "github.fetch-review-findings", headers });
+    if (!pr.ok) throw await githubHttpErrorFrom(pr);
+    const prJson: unknown = await pr.json();
+    author = isRecord(prJson) && isRecord(prJson.user) ? prJson.user.login : null;
+    const MAX_PAGES = 20;
+    raw = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, { site: "github.fetch-review-findings", headers });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const batch: unknown = await r.json();
+      if (!Array.isArray(batch)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+      raw.push(...batch);
+      if (batch.length < 100) break;
+      if (page === MAX_PAGES && /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "")) {
+        throw new Error(`github review comments truncated: ${repo}#${number} exceeds ${MAX_PAGES * 100}-comment paging cap`);
+      }
+    }
+  }
+  return { prAuthor: typeof author === "string" ? author : null, comments: raw.map(toReviewFinding) };
+}
+
+/** Project one REST pull-request review comment to a {@link ReviewFinding}. Pure. */
+export function toReviewFinding(c: unknown): ReviewFinding {
+  if (!isRecord(c)) return { path: null, commit: null, createdAt: null, author: null, isReply: false };
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return {
+    path: str(c.path),
+    commit: str(c.original_commit_id) ?? str(c.commit_id),
+    createdAt: str(c.created_at),
+    author: isRecord(c.user) ? str(c.user.login) : null,
+    isReply: c.in_reply_to_id !== undefined && c.in_reply_to_id !== null,
+    isAck: isAckBody(str(c.body) ?? ""),
+  };
 }
 
 // ── Review-comment convergence gate (don't converge with unaddressed comments) ──────────────
@@ -770,6 +831,12 @@ function canonicalAckKeys(body: string): string[] {
     if (nw) keys.push(advisoryStableKey(nw[1], nw[2]));
   }
   return keys;
+}
+
+/** True when a single comment body carries a canonical `nano-ack: <path> :: <text>` marker — the
+ * per-comment form of {@link canonicalAckKeys}, used by the churn detector to drop ack roots. */
+export function isAckBody(body: string): boolean {
+  return canonicalAckKeys(body).length > 0;
 }
 
 /** True when a review thread is a DEDICATED `nano-ack:` acknowledgement thread — one whose ROOT
