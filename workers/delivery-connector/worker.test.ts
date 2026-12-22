@@ -344,6 +344,27 @@ test("handler: the escalation-steward opt-in is resolved from the DURABLE delive
   });
 });
 
+test("handler: an enrollment run in a CALLED converge-cell instance resolves its run by the passed deliveryRunKey, not its own process key (issue #1813)", async () => {
+  await withGithubOff(async () => {
+    const { app, stores, created } = fakeApp();
+    // The graph instance owns the run; the connector job runs in the child `converge-cell` instance,
+    // whose key matches no run row. Keyed on process_key alone it would fail closed to opted-OUT and
+    // root the PR on the dedupe key — the passed run key must win.
+    stores.delivery_graph_runs.rows.push({ run_key: "run-9", process_key: "PI-graph", auto_resolve_escalations: 1, status: "running" });
+    await handler(
+      {
+        variables: { target: "converge-merge", payload: { pr: "owner/repo#23" }, dedupeKey: "run-9:n0:enrollment", deliveryRunKey: "run-9" },
+        processInstanceKey: "PI-converge-cell-child",
+        elementId: "enroll-delivery",
+      } as never,
+      app,
+    );
+    assertEquals(created.length, 1, "the PR was enrolled");
+    assertEquals(created[0]?.variables?.autoResolveEscalations, true, "the run's opt-in is resolved through the passed run key");
+    assertEquals(created[0]?.variables?.rootRequestKey, "run-9", "the PR roots on the owning run");
+  });
+});
+
 test("handler: the escalation-steward opt-in FAILS CLOSED when no delivery_graph_runs row matches this process instance", async () => {
   await withGithubOff(async () => {
     const { app, created } = fakeApp();

@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.334.3",
+  "version": "0.338.0",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -41,6 +41,7 @@
     "check:prompts": "node --experimental-strip-types scripts/check-agent-prompts.ts",
     "check:agent-definitions": "node --experimental-strip-types scripts/check-agent-definitions.ts",
     "check:migrations": "node --experimental-strip-types scripts/check-migrations.ts",
+    "renumber:migrations": "node --experimental-strip-types scripts/renumber-migrations.ts",
     "heal:migrations": "node --experimental-strip-types scripts/heal-migration-ledger.ts",
     "host-key:issue": "node --experimental-strip-types scripts/host-key.ts issue",
     "host-key:revoke": "node --experimental-strip-types scripts/host-key.ts revoke",

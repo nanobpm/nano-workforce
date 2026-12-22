@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -685,19 +685,27 @@ export async function readEngineFacts(
   // caller by its root `nodeElement`, and re-key the incident onto `<el>_slaCell` so the node fails.
   // PR #1849 review: attribute against the COMPLETE agent set, not the (single-page) ACTIVE `_slaCell`
   // elements — a parallel graph can page a live `_slaCell` out, which would drop its child incident.
+  // PR #1907 review (issue #1813): the same holds for an agent node's converge/merge enrollment, a CHILD
+  // `converge-cell` instance called from `<el>_enroll` — its incident is re-keyed onto `<el>_enroll`.
+  const agentChildCells: readonly (readonly [string, string])[] = [
+    [AGENT_WORK_SLA_PROCESS_ID, "_slaCell"],
+    [CONVERGE_CELL_PROCESS_ID, "_enroll"],
+  ];
   if (agentEls.size > 0) {
-    const children = await limited(() =>
-      engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: AGENT_WORK_SLA_PROCESS_ID, state: "ACTIVE" }),
-    );
     await Promise.all(
-      page(children).map(async (child) => {
-        const ck = String(child.processInstanceKey);
-        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
-        const el = waitProbeNodeElement(ne?.value, agentEls);
-        if (el === null) return;
-        for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
-          childIncidents.push({ ...i, elementId: `${el}_slaCell` });
-        }
+      agentChildCells.map(async ([processDefinitionId, suffix]) => {
+        const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId, state: "ACTIVE" }));
+        await Promise.all(
+          page(children).map(async (child) => {
+            const ck = String(child.processInstanceKey);
+            const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+            const el = waitProbeNodeElement(ne?.value, agentEls);
+            if (el === null) return;
+            for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
+              childIncidents.push({ ...i, elementId: `${el}${suffix}` });
+            }
+          }),
+        );
       }),
     );
   }

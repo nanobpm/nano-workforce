@@ -95,6 +95,16 @@ export async function resolveConflictStrategy(
 /** The prompt section appended to every branch-updating agent job (rebase, fix-ci, review round). It
  * names the strategy so the agent never chooses it itself. */
 export function renderConflictStrategyBrief(strategy: ConflictStrategy): string {
+  return renderStrategyBody(strategy) + MIGRATION_RENUMBER_BRIEF;
+}
+
+/** Migration-prefix collisions across simultaneously open PRs (issue #1909): bringing the branch up to
+ * date can pull in a base migration sharing a prefix with one this PR adds. The PR's own migration is
+ * renumbered; a migration already on the base never is. */
+export const MIGRATION_RENUMBER_BRIEF =
+  "\n**Migration-prefix collisions — renumber your own migration.** If updating the branch brings in a base migration with the same numeric prefix as a migration this PR adds (the filenames differ, so git reports no conflict, but the repo's migration check fails), renumber **this PR's own, not-yet-merged** migration to the next free prefix above every prefix on the base, and update every reference to its old filename. **Never renumber a migration that is already on the base** — merged migrations are immutable. If the repo ships a helper for this (e.g. `npm run renumber:migrations -- <base ref>`), use it. Commit the renumber with the update.\n";
+
+function renderStrategyBody(strategy: ConflictStrategy): string {
   const head =
     "\n\n---\n\n## Conflict strategy (authoritative): `" + strategy + "`\n\n" +
     "When you bring this branch up to date with its base or resolve a conflict with it, use this strategy — it is a per-repo setting, do not choose another.\n\n" +

@@ -26,10 +26,11 @@ export { isConfirmedMerged };
 // a merge independently of GitHub branch protection.
 import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import type { QueueRemovalEvent } from "./mergeQueueRemoval.ts";
+import { isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
-import type { ReviewFinding, ReviewFindingHistory } from "./roundChurn.ts";
+import { isScopeLimitBody, type ReviewFinding, type ReviewFindingHistory } from "./roundChurn.ts";
 import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
@@ -385,6 +386,11 @@ export function toReviewFinding(c: unknown): ReviewFinding {
     author: isRecord(c.user) ? str(c.user.login) : null,
     isReply: c.in_reply_to_id !== undefined && c.in_reply_to_id !== null,
     isAck: isAckBody(str(c.body) ?? ""),
+    id: typeof c.id === "number" ? c.id : null,
+    inReplyTo: typeof c.in_reply_to_id === "number" ? c.in_reply_to_id : null,
+    // Only a trusted human account (the operator, under whose login the agent posts) can decline a
+    // finding as out of scope — an arbitrary participant's marker must not suppress the churn guard.
+    scopeLimit: isScopeLimitBody(str(c.body)) && isTrustedAuthor(str(c.author_association), isRecord(c.user) ? str(c.user.login) : null),
   };
 }
 

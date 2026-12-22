@@ -1741,7 +1741,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.engine.registerWorker(
       "pr.delivery-connector",
       async (job) => await connectorHandler(job as never, { data: app.db, engine: app.engine, log } as never),
-      { fetchVariables: ["boundFacts", "target", "dedupeKey", "payload", "autoResolveEscalations"] },
+      { fetchVariables: ["boundFacts", "target", "dedupeKey", "payload", "autoResolveEscalations", "deliveryRunKey"] },
     );
     const graph: DeliveryGraph = {
       name: "e2e real enrollment",

@@ -19,6 +19,7 @@ import { test } from "node:test";
 import { assert } from "#test-assert";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import ts from "typescript";
 
 const PROCESS_DIR = "resources/processes";
@@ -282,9 +283,29 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return a.size === b.size && [...a].every((k) => b.has(k));
 }
 
+/** Issue #1813: the compiled delivery graph is a caller too — a converge/merge `agent` node enrolls
+ *  through a `callActivity` into `converge-cell`, so fold its inputs into the cell's caller set. */
+async function compiledConvergeCellInputs(calls: Map<string, Set<string>>): Promise<void> {
+  const r = await compileDeliveryGraph({
+    nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] }],
+    edges: [],
+  });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  let found = 0;
+  for (const ca of r.bpmn.matchAll(/<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/g)) {
+    if (!/<zeebe:calledElement\b[^>]*\bprocessId="converge-cell"/.test(ca[0])) continue;
+    found++;
+    const set = calls.get("converge-cell") ?? new Set<string>();
+    for (const i of ca[0].matchAll(/<zeebe:input\b[^>]*\btarget="([^"]+)"/g)) set.add(i[1] ?? "");
+    calls.set("converge-cell", set);
+  }
+  assert(found === 1, `expected the compiled enrollment to call converge-cell once, got ${found}`);
+}
+
 const ENVELOPES = startEnvelopes();
 const SEEDS = appSeeds();
 const CALLS = callActivityInputs();
+await compiledConvergeCellInputs(CALLS);
 
 test("every process's top-level start event declares a resolvable start data envelope", () => {
   for (const e of ENVELOPES) {

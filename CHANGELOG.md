@@ -1,3 +1,32 @@
+## [0.338.0](https://github.com/nanobpm/nano-workforce/compare/v0.337.0...v0.338.0) (2026-12-22)
+
+### Features
+
+* **convergence:** after churn, address the class of defect instead of single findings ([#1913](https://github.com/nanobpm/nano-workforce/issues/1913)) ([6b70fd8](https://github.com/nanobpm/nano-workforce/commit/6b70fd83fc5336c7fc666c45b4d065af0987c1f2)), closes [#1871](https://github.com/nanobpm/nano-workforce/issues/1871)
+
+## [0.337.0](https://github.com/nanobpm/nano-workforce/compare/v0.336.0...v0.337.0) (2026-12-22)
+
+### Features
+
+* **convergence:** keep operator design rulings binding for later rounds and answers ([#1899](https://github.com/nanobpm/nano-workforce/issues/1899)) ([95c8f5b](https://github.com/nanobpm/nano-workforce/commit/95c8f5b52c8b1eae400875ad89e36515fe6c625a)), closes [#1870](https://github.com/nanobpm/nano-workforce/issues/1870)
+* **delivery-graph:** enroll converge/merge agent nodes via converge-cell ([#1907](https://github.com/nanobpm/nano-workforce/issues/1907)) ([0484190](https://github.com/nanobpm/nano-workforce/commit/0484190e236d16a0e9e1ebfdb1c0e3bb2f44fe93)), closes [#1813](https://github.com/nanobpm/nano-workforce/issues/1813)
+
+## [0.336.0](https://github.com/nanobpm/nano-workforce/compare/v0.335.0...v0.336.0) (2026-12-22)
+
+### Features
+
+* **compute:** persist implement-cell child process to plan-task link for attribution ([#1906](https://github.com/nanobpm/nano-workforce/issues/1906)) ([b6e2214](https://github.com/nanobpm/nano-workforce/commit/b6e2214cedd4df6f83e11b5985f7496232c1f17b)), closes [#1624](https://github.com/nanobpm/nano-workforce/issues/1624)
+
+## [0.335.0](https://github.com/nanobpm/nano-workforce/compare/v0.334.3...v0.335.0) (2026-12-22)
+
+### Features
+
+* **compute:** type the compute attribution report response schemas ([#1904](https://github.com/nanobpm/nano-workforce/issues/1904)) ([fc39f78](https://github.com/nanobpm/nano-workforce/commit/fc39f78ee12558d99217a003ba1021ddfb2dbef3)), closes [#1625](https://github.com/nanobpm/nano-workforce/issues/1625)
+
+### Bug Fixes
+
+* **scope:** harden scope-ruling ledger provenance and freshness ([#1896](https://github.com/nanobpm/nano-workforce/issues/1896)) ([d32daab](https://github.com/nanobpm/nano-workforce/commit/d32daab841a7ceef2ada98a12067a2257a6a0dc1)), closes [#1821](https://github.com/nanobpm/nano-workforce/issues/1821)
+
 ## [0.334.3](https://github.com/nanobpm/nano-workforce/compare/v0.334.2...v0.334.3) (2026-12-22)
 
 ### Bug Fixes

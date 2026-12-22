@@ -22,6 +22,7 @@ import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { lastActivatedWorker } from "../../app/agentActivationLedger.ts";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { supervisorPush } from "../../app/authFaultEscalation.ts";
+import { liveDesignRulings, withDesignRulings } from "../../app/designRuling.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -292,15 +293,20 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // also means a crash mid-write rolls back cleanly — never an `open` escalation row with no `escalated` PR.
   let escalationId: number | bigint = 0;
   let rejected: string | null = null;
+  // Issue #1870: show the PR's live design rulings on the escalation itself (the persisted row, the
+  // user task, the API and the cockpit all read this question), so whoever answers sees what was
+  // already decided. Read in the same transaction as the insert.
+  let shown: string = question;
   await serialTx(app.data.open(), async (t) => {
     // Re-check the fence inside the transaction: a takeover between the pre-check and here must not escalate.
     rejected = escalationRejection(await t.table<PrFenceRow>("pull_requests", "pr_key").get(prKey), pik);
     if (rejected !== null) return;
+    shown = withDesignRulings(question, await liveDesignRulings(app.data, prKey, t));
     escalationId = await t.table("escalations", "id").insert({
       pr_key: prKey,
       round_no: round,
       kind,
-      question,
+      question: shown,
       transcript,
       worker,
       status: "open",
@@ -317,7 +323,7 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {
     escalationId: Number(escalationId),
     escalated: true,
-    question,
+    question: shown,
     agentSlaJobType: null,
     ...CLEAR_SCOPE_REQUEST,
     // Issue #1704: a typed scope-ruling request escalates through the canonical scope gate, so its

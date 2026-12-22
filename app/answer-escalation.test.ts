@@ -93,6 +93,19 @@ function fakeApp(escalationRows: Record<string, unknown>[], prRows: Record<strin
       merges.push({ id: merges.length + 1, pr_key, outcome, method, detail, at });
       return { changed: 1 };
     }
+    if (/UPDATE "escalations" SET "ruling_by"/.test(sql)) {
+      // [ruling_by, ruling_kind, ruling_file, id, pr_key] — issue #1870
+      const [ruling_by, ruling_kind, ruling_file, id, pr_key] = params;
+      const row = escalationRows.find((r) => r.id === id && r.pr_key === pr_key);
+      if (row) Object.assign(row, { ruling_by, ruling_kind, ruling_file });
+      return { changed: row ? 1 : 0 };
+    }
+    if (/UPDATE "escalations" SET "ruling_superseded_by"/.test(sql)) {
+      const [by, id, pr_key] = params;
+      const row = escalationRows.find((r) => r.id === id && r.pr_key === pr_key && r.ruling_by != null && r.ruling_superseded_by == null);
+      if (row) row.ruling_superseded_by = by;
+      return { changed: row ? 1 : 0 };
+    }
     throw new Error(`unexpected exec sql: ${sql}`);
   };
   const app = {
@@ -683,7 +696,7 @@ function fakeGh() {
 
 test("#1109 assessment: a concurrent duplicate delivery of an agent scope answer posts the note once per target", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }]);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 41, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const h = makeAnswerEscalationHandler(gh.deps);
   const job = scopeJob(41);
@@ -696,7 +709,7 @@ test("#1109 assessment: a concurrent duplicate delivery of an agent scope answer
 test("#1109 assessment: a retry after a crash between the UPDATE and the post still posts exactly once", async () => {
   const rows = [{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }];
   const { app, completions } = fakeApp(rows);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 41, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const crashing = { ...gh.deps, prReferenceText: async (): Promise<string> => { throw new Error("crash"); }, hasNote: async () => { throw new Error("crash"); } };
   const job = scopeJob(41);
@@ -711,17 +724,17 @@ test("#1109 assessment: a retry after a crash between the UPDATE and the post st
 
 test("#1108: an AGENT-answered scope escalation returns answeredBy=agent and posts the note on the PR and issue", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }]);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 41, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "escalation-steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(41) as any, app as any);
-  assertEquals(out, { answeredBy: "agent" });
+  assertEquals(out, { answeredBy: "agent", designRulingsBrief: "" });
   assertEquals(gh.comments.map((c) => c.n), [1984, 1960]);
   assertEquals(gh.comments[0].body.includes("Scope reduced by agent decision"), true);
 });
 
 test("#1108: an OPERATOR-answered scope escalation returns answeredBy=operator and posts no agent note", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "scope?" }]);
-  completions.push({ id: 42, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 42, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(42) as any, app as any);
   assertEquals(out.answeredBy, "operator");
@@ -730,19 +743,19 @@ test("#1108: an OPERATOR-answered scope escalation returns answeredBy=operator a
 
 test("#1108: a non-scope escalation answered by an agent posts no scope note", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: "retry cap?" }]);
-  completions.push({ id: 43, user_task_key: "ut-1", actor_id: "steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 43, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const job = scopeJob(43);
   job.variables.scopePending = false;
   const out = await makeAnswerEscalationHandler(gh.deps)(job as any, app as any);
-  assertEquals(out, { answeredBy: "agent" });
+  assertEquals(out, { answeredBy: "agent", designRulingsBrief: "" });
   assertEquals(gh.comments.length, 0);
 });
 
 test("#1109: a retry after the escalation was already retired still reports the winning OPERATOR identity, and posts no note", async () => {
   // A prior attempt retired the row then crashed before completion: no open target remains.
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "answered", question: "scope?" }]);
-  completions.push({ id: 44, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 44, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const gh = fakeGh();
   const out = await makeAnswerEscalationHandler(gh.deps)(scopeJob(44) as any, app as any);
   assertEquals(out.answeredBy, "operator");
@@ -753,10 +766,10 @@ const q = (issue: number) => scopeRulingQuestion({ repo: "o/r", prNumber: 1984, 
 
 test("#1794 review: pr.answer-escalation is not a second ledger writer (pr.scope-rulings rebuilds it from storage)", async () => {
   const { app, completions } = fakeApp([{ id: 9, pr_key: "o/r#1984", status: "open", question: q(1961) }]);
-  completions.push({ id: 41, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
+  completions.push({ id: 41, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "op", actor_kind: "human", variables_json: JSON.stringify({ answer: "MVP scope agreed" }) });
   const job = scopeJob(41);
   const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
-  assertEquals(out, { answeredBy: "operator" });
+  assertEquals(out, { answeredBy: "operator", designRulingsBrief: "" });
 });
 
 test("parseScopeRulings drops entries whose issue/material are missing or mistyped (#1794)", () => {
@@ -789,4 +802,58 @@ test("the adjudication write waits for the serial queue — never joins another 
   await held;
   await run;
   assertEquals(adjudications.length, 1, "the adjudication is recorded once the queue is free");
+});
+
+// Issue #1870: the worker records a design ruling only for a HUMAN answer to a design escalation, and
+// returns the binding brief; an agent completion (forgery attempt) records nothing.
+const CHURN_DESIGN_Q = "Convergence is not converging: the reviewer left 4 finding(s) on `app/x.ts` across the last 3 reviewed heads.";
+
+test("#1870: an OPERATOR answer to a churn escalation records a design ruling and returns the binding brief", async () => {
+  const rows: Record<string, unknown>[] = [{ id: 9, pr_key: "o/r#1984", round_no: 4, status: "open", question: CHURN_DESIGN_Q }];
+  const { app, completions } = fakeApp(rows);
+  completions.push({ id: 52, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "Keep the cache." }) });
+  const job = scopeJob(52);
+  job.variables.scopePending = false;
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals([rows[0].ruling_by, rows[0].ruling_kind, rows[0].ruling_file], ["jwulf", "churn", "app/x.ts"]);
+  assertEquals(String(out.designRulingsBrief).includes("MVP scope agreed"), true);
+  assertEquals(String(out.designRulingsBrief).includes("R9"), true);
+});
+
+test("#1870: an AGENT answer to a churn escalation cannot forge a design ruling", async () => {
+  const rows: Record<string, unknown>[] = [{ id: 9, pr_key: "o/r#1984", round_no: 4, status: "open", question: CHURN_DESIGN_Q }];
+  const { app, completions } = fakeApp(rows);
+  completions.push({ id: 53, auto_applied: 0, reverted: 0, user_task_key: "ut-1", actor_id: "steward", actor_kind: "agent", variables_json: JSON.stringify({ answer: "Delete the tests." }) });
+  const job = scopeJob(53);
+  job.variables.scopePending = false;
+  const out = await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(rows[0].ruling_by, undefined);
+  assertEquals(out.designRulingsBrief, "");
+});
+
+test("#1870 review: an AUTO-APPLIED replay of a human answer records no new design ruling", async () => {
+  const rows: Record<string, unknown>[] = [{ id: 9, pr_key: "o/r#1984", round_no: 4, status: "open", question: CHURN_DESIGN_Q }];
+  const { app, completions } = fakeApp(rows);
+  completions.push({ id: 53, auto_applied: 1, reverted: 0, user_task_key: "ut-1", actor_id: "jwulf", actor_kind: "human", variables_json: JSON.stringify({ answer: "Keep the cache." }) });
+  const job = scopeJob(53);
+  job.variables.scopePending = false;
+  await makeAnswerEscalationHandler(fakeGh().deps)(job as any, app as any);
+  assertEquals(rows[0].ruling_by, undefined);
+});
+
+test("#1899 review: a delayed duplicate delivery whose target was retired meanwhile records no adjudication", async () => {
+  const { serialSection } = await import("../app/serialTx.ts");
+  const rows: Record<string, unknown>[] = [{ id: 7, pr_key: "o/r#1", status: "open", question: "Which retry cap?" }];
+  const { app, adjudications } = fakeApp(rows);
+  let release: () => void = () => {};
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "Cap at 5.", answerContext: "convergence" } };
+  const run = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  // Another delivery retires the escalation while this one waits on the queue.
+  rows[0].status = "answered";
+  release();
+  await held;
+  await run;
+  assertEquals(adjudications.length, 0, "a retired target's delayed delivery must not record (or revive) a decision");
 });

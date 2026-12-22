@@ -1,6 +1,8 @@
 // Non-converging churn guard — the canonical, testable detector the `pr.progress-check` worker uses
 // to escalate a review loop that is making head-advancing "progress" every round yet never reaches a
 // fixed point (issue #870, reworked by issue #1869).
+
+import { markdownProseLines } from "./operatorFeedback.ts";
 //
 // The no-progress guard in app/roundProgress.ts catches the OTHER failure mode: an `addressed` round
 // whose PR head did NOT advance. Churn is the opposite shape — EVERY round pushes a commit, yet the
@@ -41,6 +43,31 @@ export interface ReviewFinding {
    * On a contributor-authored PR the agent posts acks under the operator's login, so the PR-author
    * filter cannot exclude them; they are never reviewer findings. Optional: absent = not an ack. */
   readonly isAck?: boolean;
+  /** The comment's id (REST `id`). Optional: only needed to link a scope-limit reply to its thread. */
+  readonly id?: number | null;
+  /** The thread root a reply belongs to (REST `in_reply_to_id`). Optional. */
+  readonly inReplyTo?: number | null;
+  /** True for a reply that declines its thread as OUTSIDE a stated threat model / scope limit
+   * ({@link isScopeLimitBody}, issue #1871) AND was posted by a trusted human account (owner / member /
+   * collaborator — the agent posts under the operator's login; `toReviewFinding` enforces this from
+   * GitHub's `author_association`). Its thread's root is then not a churn finding. */
+  readonly scopeLimit?: boolean;
+}
+
+/** The marker a round agent puts at the START of a line of its thread reply when a finding lies outside
+ * a stated threat model or scope limit (issue #1871): `nano-scope-limit: <the cited limit>`. */
+export const SCOPE_LIMIT_MARKER = "nano-scope-limit:";
+
+/** Pure: whether a review-comment body declines its thread as out of a stated limit — a line that STARTS
+ * with {@link SCOPE_LIMIT_MARKER} followed by the cited limit. Only rendered PROSE counts: a marker in a
+ * `>` quote, a fenced/indented code block, an HTML comment or a `<blockquote>`/`<pre>` block is an
+ * illustration, not a declaration (the canonical {@link markdownProseLines} filter). */
+export function isScopeLimitBody(body: string | null | undefined): boolean {
+  if (typeof body !== "string") return false;
+  return markdownProseLines(body).some((l) => {
+    const t = l.trimStart();
+    return t.toLowerCase().startsWith(SCOPE_LIMIT_MARKER) && t.slice(SCOPE_LIMIT_MARKER.length).trim() !== "";
+  });
 }
 
 /** The PR's review-finding history as read from GitHub. A reader returns `null` when unreadable. */
@@ -58,6 +85,8 @@ export interface ChurnResult {
   readonly heads?: number;
   /** How many reviewer findings `file` received over those heads. */
   readonly findings?: number;
+  /** True when an earlier answered churn escalation on this PR named the same file (#1871). */
+  readonly repeat?: boolean;
   readonly question?: string;
 }
 
@@ -73,6 +102,12 @@ export interface ReviewedHead {
  * before `resetAfterMs` are dropped (a human scope decision restarts the clock). Pure. */
 export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): ReviewedHead[] {
   const author = (history.prAuthor ?? "").toLowerCase();
+  // Threads declined as outside a stated limit (#1871): the reply that cites the limit removes its root
+  // from the signal, so an out-of-scope finding never pushes the loop toward a churn escalation.
+  const declined = new Set<number>();
+  for (const c of history.comments) {
+    if (c.isReply && c.scopeLimit === true && typeof c.inReplyTo === "number") declined.add(c.inReplyTo);
+  }
   const byCommit = new Map<string, { firstAt: number; files: Map<string, number> }>();
   for (const c of history.comments) {
     if (c.isReply || c.isAck === true) continue;
@@ -81,12 +116,16 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): 
     const commit = typeof c.commit === "string" ? c.commit.trim() : "";
     const at = Date.parse(c.createdAt ?? "");
     if (path === "" || commit === "" || Number.isNaN(at) || at <= resetAfterMs) continue;
+    // The head is registered even when its finding is declined: a reviewed head stays in the window
+    // (with no finding on that file), so declining it BREAKS a streak instead of hiding the head and
+    // letting the heads either side of it look consecutive (A,A,A,B,A must not read as four A heads).
     let head = byCommit.get(commit);
     if (head === undefined) {
       head = { firstAt: at, files: new Map() };
       byCommit.set(commit, head);
     }
     head.firstAt = Math.min(head.firstAt, at);
+    if (typeof c.id === "number" && declined.has(c.id)) continue;
     head.files.set(path, (head.files.get(path) ?? 0) + 1);
   }
   return [...byCommit.entries()]
@@ -94,12 +133,26 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): 
     .sort((a, b) => a.firstAt - b.firstAt || a.commit.localeCompare(b.commit));
 }
 
-/** The human-facing escalation question, framed as a SCOPE decision with concrete choices. */
-export function churnQuestion(file: string, heads: number, findings: number): string {
-  return (
+/** The human-facing escalation question, framed as a SCOPE decision with concrete choices. `repeat`
+ * is true when an earlier churn escalation on this PR already named the same file and was answered
+ * (issue #1871): the question then changes — a plain retry is no longer offered. */
+export function churnQuestion(file: string, heads: number, findings: number, repeat = false): string {
+  const lead =
     `Convergence is not converging: the reviewer left ${findings} finding(s) on \`${file}\` across the ` +
     `last ${heads} reviewed heads — every head in that window drew new findings in the same file, with ` +
-    `no fixed point in sight (a contested surface whose findings never end, e.g. a fail-closed analyzer ` +
+    `no fixed point in sight`;
+  if (repeat) {
+    return (
+      `${lead}. This file ALREADY churned on this PR and an earlier decision did not stop it, so another ` +
+      `round of the same kind is not an option. Choose one: (a) SIMPLIFY the design of \`${file}\` so the ` +
+      `class of defect behind these findings cannot occur; (b) ACCEPT A STATED LIMIT — write the limit ` +
+      `(threat model / scope boundary) the PR accepts and why; findings outside it are answered by citing it ` +
+      `and resolved; or (c) SPLIT the rest into a follow-up issue and let this PR converge on its current ` +
+      `scope. Reply with the choice (and the limit or the follow-up scope) to resume the loop.`
+    );
+  }
+  return (
+    `${lead} (a contested surface whose findings never end, e.g. a fail-closed analyzer ` +
     `whose bypass forms are unbounded). Rather than burn more rounds, this needs a human SCOPE decision: ` +
     `(a) narrow or simplify the contested surface in \`${file}\`; (b) defer the remaining findings ` +
     `to a follow-up issue and accept the current state as non-blocking; or (c) accept the residual ` +
@@ -111,11 +164,14 @@ export function churnQuestion(file: string, heads: number, findings: number): st
  *
  * `history == null` (GitHub unreadable) fails OPEN. `resetAfterMs` is the time of the last answered
  * churn escalation on this run (0 = none): findings at or before it are ignored, so churn can only fire
- * again after a fresh window of same-file heads accumulates past the human's decision. */
+ * again after a fresh window of same-file heads accumulates past the human's decision. `priorFiles` are
+ * the files earlier ANSWERED churn escalations on this PR named: a repeat on one of them asks the
+ * changed question (issue #1871). */
 export function detectChurn(
   history: ReviewFindingHistory | null | undefined,
   window: number = CHURN_WINDOW,
   resetAfterMs = 0,
+  priorFiles: ReadonlySet<string> = new Set(),
 ): ChurnResult {
   if (history == null || window < 1) return { churning: false };
   const heads = reviewedHeads(history, resetAfterMs);
@@ -129,5 +185,6 @@ export function detectChurn(
   const [file] = [...common].sort((a, b) => count(b) - count(a) || a.localeCompare(b));
   if (file === undefined) return { churning: false };
   const findings = count(file);
-  return { churning: true, file, heads: recent.length, findings, question: churnQuestion(file, recent.length, findings) };
+  const question = churnQuestion(file, recent.length, findings, priorFiles.has(file));
+  return { churning: true, file, heads: recent.length, findings, repeat: priorFiles.has(file), question };
 }
