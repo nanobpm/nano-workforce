@@ -405,6 +405,7 @@ function decodeCursor(raw: string): ExecutionCursor | null {
     for (const [k, fv] of Object.entries(rawQ)) {
       const dim = COMPUTE_DIMENSIONS.find((d) => d === k);
       if (!dim || typeof fv !== "string" || fv.trim() === "" || fv !== fv.trim()) return null;
+      if (dim === "status" && !STATUS_FILTER_VALUES.includes(fv)) return null;
       q[dim] = fv;
     }
     return { o: order, f, t, s: snap, v: val, a, h, q };
@@ -427,6 +428,11 @@ export function parseComputeExecutionsQuery(query: Record<string, string | numbe
     const v = query[k];
     return v === undefined || v === null ? undefined : String(v);
   };
+  // A parameter that is present but blank is invalid, never silently treated as omitted.
+  for (const k of ["since", "order", "limit", "from", "to", "asOf", "cursor", ...COMPUTE_DIMENSIONS]) {
+    const v = str(k);
+    if (v !== undefined && v.trim() === "") return { ok: false, error: `${k} must not be blank` };
+  }
   // A cursor pins its window, so when `since` is absent it is inferred from the cursor's span
   // (following `page.endCursor` alone must work for any range, not only the 24h default).
   const rawSince = str("since")?.trim() || undefined;
