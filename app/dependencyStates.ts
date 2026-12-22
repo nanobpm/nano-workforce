@@ -146,6 +146,13 @@ export class DependencyStateBatcher {
     return p;
   }
 
+  /** Drop the cached state of `repo#number` (case-insensitive) so the next lookup reads fresh — the
+   * merge wake calls this so a woken probe never reuses a pre-merge `pending` (PR #1867 review). */
+  forget(repo: string, number: number): void {
+    const want = `${repo}#${number}`.toLowerCase();
+    for (const h of [...this.#cache.keys()]) if (h.toLowerCase() === want) this.#cache.delete(h);
+  }
+
   async #flush(): Promise<void> {
     this.#timer = undefined;
     const queue = this.#queue;

@@ -32,7 +32,7 @@ import {
   type UpstreamState,
   WAIT_SKIPPED_DETAIL_PREFIX,
 } from "../../app/readiness.ts";
-import { wakeKeyOfProbe, wakeKeys } from "../../app/readinessWake.ts";
+import { wakeKeyOfProbe } from "../../app/readinessWake.ts";
 import type { WorkerInputs, WorkerOutputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input/output typed off the model data envelopes (`ReadinessProbeIn` / `ReadinessProbeOut`), the
@@ -356,9 +356,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Issue #1808: the loop's event-based gateway subscribes on this key, so a merge the app observes
   // wakes it at once (the backed-off timer is the backstop).
   const wakeKey = wakeKeyOfProbe(job.variables.probe);
-  // Share a green dependency read: every other run waiting on the same prerequisite re-probes now
-  // (and hits the batched read's permanent `closed` cache) instead of waiting out its back-off.
-  if (vars.ready) await wakeKeys(app.engine, [wakeKey], (m) => app.log.warn(m));
+  // A probe NEVER publishes a wake itself (PR #1867 review): `ready: true` does not always end a wait
+  // (wait-probe.bpmn keeps polling while a required fact is missing), so two such waits on one
+  // dependency would wake each other in a timer-free loop. Only the app's observed merge
+  // (`pr.mark-merged` → wakeOnMerge) publishes; the shared probe result is the batched read's cache.
   // Issue #1808: a not-ready poll backs off the loop's engine cadence (the wait-poll timer reads
   // `=probePollEvery`), so a run blocked for days stops re-probing every 15s. A ready poll ends the
   // loop and leaves the cadence alone.

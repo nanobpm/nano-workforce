@@ -770,7 +770,7 @@ test("#1808 handler: a not-ready poll backs off the loop's cadence; a ready poll
   }
 });
 
-test("#1808: every poll returns the loop's wake key; a green dependency read wakes the other runs waiting on it", async () => {
+test("#1808: every poll returns the loop's wake key; a green read publishes only its gate, never a wake (no wake loop)", async () => {
   let closed = false;
   const exec: ProbeExec = {
     async run(): Promise<CommandResult> {
@@ -812,8 +812,11 @@ test("#1808: every poll returns the loop's wake key; a green dependency read wak
     assertEquals([ready.ready, ready.wakeKey], [true, "dependency:octo/cat#7"]);
     assertEquals(published, [
       { name: READINESS_READY_MESSAGE, correlationKey: "g1" },
-      { name: READINESS_WAKE_MESSAGE, correlationKey: "dependency:octo/cat#7" },
     ]);
+    // A re-run (a wait that keeps polling after ready) must not wake its siblings either.
+    // biome-ignore lint/suspicious/noExplicitAny: minimal job/app stub over the real handler.
+    await handler(job as any, app as any);
+    assertEquals(published.filter((m) => m.name === READINESS_WAKE_MESSAGE), []);
   } finally {
     __setProbeExecForTest(restore);
   }
