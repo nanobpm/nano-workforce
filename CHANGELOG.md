@@ -1,3 +1,10 @@
+## [0.337.0](https://github.com/nanobpm/nano-workforce/compare/v0.336.0...v0.337.0) (2026-12-22)
+
+### Features
+
+* **convergence:** keep operator design rulings binding for later rounds and answers ([#1899](https://github.com/nanobpm/nano-workforce/issues/1899)) ([95c8f5b](https://github.com/nanobpm/nano-workforce/commit/95c8f5b52c8b1eae400875ad89e36515fe6c625a)), closes [#1870](https://github.com/nanobpm/nano-workforce/issues/1870)
+* **delivery-graph:** enroll converge/merge agent nodes via converge-cell ([#1907](https://github.com/nanobpm/nano-workforce/issues/1907)) ([0484190](https://github.com/nanobpm/nano-workforce/commit/0484190e236d16a0e9e1ebfdb1c0e3bb2f44fe93)), closes [#1813](https://github.com/nanobpm/nano-workforce/issues/1813)
+
 ## [0.336.0](https://github.com/nanobpm/nano-workforce/compare/v0.335.0...v0.336.0) (2026-12-22)
 
 ### Features
