@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { GITHUB_CALL_DEADLINE_MS, githubFetch, retryingGithubWorker, scopedReadRetry } from "./githubTransient.ts";
-import type { RegisterWorkerOptions } from "@nanobpm/urban";
+import type { JobHandler, RegisterWorkerOptions } from "@nanobpm/urban";
 import {
   classifyCompleteFailure,
   classifyJobRun,
@@ -16,6 +16,7 @@ import {
   noteJobLockOverrun,
   resetCompleteFailureCounts,
   resetJobLockOverrunCounts,
+  runClassifiedDelivery,
   SDK_DEFAULT_JOB_TIMEOUT_MS,
   withCompleteFailureClassifier,
 } from "./jobLock.ts";
@@ -156,32 +157,35 @@ test("a caller signal is combined with the remaining lock budget at the token tr
   assert(Date.now() - started < 5_000);
 });
 
-test("classifyCompleteFailure tells an expired lock from a cancelled instance, a conflict and transport (#1727)", () => {
+test("classifyCompleteFailure tells an expired lock from a cancelled instance, a conflict and transport (#1727)", async () => {
   resetCompleteFailureCounts();
-  noteJobLockOverrun("k1");
-  assertEquals(classifyCompleteFailure(404, "k1"), "lock-expired");
-  assertEquals(classifyCompleteFailure(404, "k1"), "not-found"); // the overrun record is consumed
-  assertEquals(classifyCompleteFailure(409, "k2"), "conflict");
-  assertEquals(classifyCompleteFailure(undefined, "k3"), "transport");
-  assertEquals(classifyCompleteFailure(503, "k4"), "transport");
+  const k1 = { jobKey: "k1" };
+  await runClassifiedDelivery(k1, () => noteJobLockOverrun());
+  assertEquals(classifyCompleteFailure(404, k1), "lock-expired");
+  assertEquals(classifyCompleteFailure(404, k1), "not-found"); // the overrun record is consumed
+  assertEquals(classifyCompleteFailure(409, { jobKey: "k2" }), "conflict");
+  assertEquals(classifyCompleteFailure(undefined, { jobKey: "k3" }), "transport");
+  assertEquals(classifyCompleteFailure(503, { jobKey: "k4" }), "transport");
 });
 
 test("withCompleteFailureClassifier hooks every registered worker and keeps the caller's hook (#1727)", async () => {
   resetCompleteFailureCounts();
   const seen: unknown[] = [];
   let captured: RegisterWorkerOptions | undefined;
+  let registered: JobHandler | undefined;
   const engine = {
-    registerWorker: async (jobType: string, _h: unknown, options?: RegisterWorkerOptions) => {
+    registerWorker: async (jobType: string, h: JobHandler, options?: RegisterWorkerOptions) => {
+      registered = h;
       captured = options;
       return { jobType, unsubscribe: async () => {} };
     },
   };
   const logs: string[] = [];
   withCompleteFailureClassifier(engine, (_l, msg) => logs.push(msg));
-  await engine.registerWorker("pr.finalize", () => undefined, { timeoutMs: 5, onCompleteFailure: (f) => void seen.push(f.status) });
+  await engine.registerWorker("pr.finalize", () => noteJobLockOverrun(), { timeoutMs: 5, onCompleteFailure: (f) => void seen.push(f.status) });
   assertEquals(captured?.timeoutMs, 5);
-  noteJobLockOverrun("j1");
   const job = { jobKey: "j1", jobType: "pr.finalize", variables: {} };
+  await registered?.(job); // the delivery overruns; the wrapper records it for THIS job object
   await captured?.onCompleteFailure?.({ job, status: 404, cause: new Error("404") });
   await captured?.onCompleteFailure?.({ job: { ...job, jobKey: "j2" }, status: 404, cause: new Error("404") });
   assertEquals(completeFailureCounts(), { "pr.finalize:lock-expired": 1, "pr.finalize:not-found": 1 });
@@ -189,32 +193,54 @@ test("withCompleteFailureClassifier hooks every registered worker and keeps the 
   assertEquals(logs[0], "complete pr.finalize failed (lock-expired)");
 });
 
-test("an overlong FAILED handler leaves no overrun marker for a fast redelivery of the same key (#1727)", async () => {
+test("an overlong FAILED handler leaves no overrun marker for its delivery (#1727)", async () => {
   resetCompleteFailureCounts();
   resetJobLockOverrunCounts();
   const clock = virtualClock();
-  let slow = true;
   const handler = retryingGithubWorker(
     async () => {
-      if (slow) {
-        await clock.sleep(61_000);
-        throw new Error("handler failed");
-      }
-      return { ok: true };
+      await clock.sleep(61_000);
+      throw new Error("handler failed");
     },
     { now: clock.now },
   );
-  const app = { log: { warn: () => {} } };
-  await assertRejects(() => handler({ jobType: "lock.release", jobKey: "dup" }, app));
-  slow = false;
-  await handler({ jobType: "lock.release", jobKey: "dup" }, app);
-  assertEquals(classifyCompleteFailure(404, "dup"), "not-found");
+  const job = { jobType: "lock.release", jobKey: "dup" };
+  await assertRejects(() => runClassifiedDelivery(job, () => handler(job, { log: { warn: () => {} } })));
+  assertEquals(classifyCompleteFailure(404, job), "not-found");
 });
 
-test("a stale overrun marker is dropped when a new delivery of the key starts (#1727)", async () => {
+test("an overlapping redelivery cannot clear an earlier delivery's overrun marker (#1727)", async () => {
   resetCompleteFailureCounts();
-  noteJobLockOverrun("again");
-  const handler = retryingGithubWorker(async () => ({ ok: true }));
-  await handler({ jobType: "lock.release", jobKey: "again" }, { log: { warn: () => {} } });
-  assertEquals(classifyCompleteFailure(404, "again"), "not-found");
+  resetJobLockOverrunCounts();
+  const clock = virtualClock();
+  const app = { log: { warn: () => {} } };
+  const slow = retryingGithubWorker(async () => clock.sleep(61_000).then(() => ({ ok: true })), { now: clock.now });
+  const fast = retryingGithubWorker(async () => ({ ok: true }), { now: clock.now });
+  // Delivery A overruns and resolves; its completion response is still pending when B (same key) runs.
+  const a = { jobType: "lock.release", jobKey: "same" };
+  const b = { jobType: "lock.release", jobKey: "same" };
+  await runClassifiedDelivery(a, () => slow(a, app));
+  await runClassifiedDelivery(b, () => fast(b, app));
+  // A's delayed 404 is still a lock expiry; B (which did not overrun) classifies on its own record.
+  assertEquals(classifyCompleteFailure(404, a), "lock-expired");
+  assertEquals(classifyCompleteFailure(404, b), "not-found");
+});
+
+test("deliveries running concurrently keep separate overrun records (#1727)", async () => {
+  resetCompleteFailureCounts();
+  const a = { jobKey: "c" };
+  const b = { jobKey: "c" };
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const pa = runClassifiedDelivery(a, async () => {
+    await gate;
+    noteJobLockOverrun();
+  });
+  await runClassifiedDelivery(b, async () => {});
+  release();
+  await pa;
+  assertEquals(classifyCompleteFailure(404, b), "not-found");
+  assertEquals(classifyCompleteFailure(404, a), "lock-expired");
 });

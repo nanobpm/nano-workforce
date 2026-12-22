@@ -10,6 +10,7 @@
 //     longer stretch a handler past its lock (the retry budget was 4 attempts with no wall-clock bound).
 //  2. A handler that still overruns its lock is CLASSIFIED (`lock-expired`) and counted per job type,
 //     so the 404 rate is visible ({@link jobLockOverrunCounts}) instead of only an upstream error line.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import type { AppManifest, CompleteFailure, EngineClient, RegisterWorkerOptions } from "@nanobpm/urban";
 
@@ -74,26 +75,36 @@ export function resetJobLockOverrunCounts(): void {
  * already completed the job. `conflict`: a 409 — a duplicate completion. `transport`: anything else. */
 export type CompleteFailureCause = "lock-expired" | "not-found" | "conflict" | "transport";
 
-const OVERRUN_KEYS_MAX = 1_000;
-const overrunJobKeys = new Set<string>();
+// Issue #1727: the overrun record belongs to ONE delivery, never to a job key. Two deliveries of the
+// same key can overlap (urban runs parallel deliveries and awaits each completion before reporting its
+// failure), so a key-scoped marker could be cleared — or inherited — by a sibling delivery. Each
+// delivery gets its own record via AsyncLocalStorage, and a delivery that overran is remembered by its
+// own job OBJECT (the one urban passes to both the handler and `onCompleteFailure`) in a WeakSet: no
+// cross-delivery sharing, and nothing leaks once the delivery is gone.
+interface DeliveryRecord {
+  overran: boolean;
+}
+const deliveryScope = new AsyncLocalStorage<DeliveryRecord>();
+const overranDeliveries = new WeakSet<object>();
 
-/** Remember that the job `jobKey` overran its lock, so its failed completion classifies as `lock-expired`. */
-export function noteJobLockOverrun(jobKey: string): void {
-  overrunJobKeys.add(jobKey);
-  if (overrunJobKeys.size > OVERRUN_KEYS_MAX) {
-    const oldest = overrunJobKeys.values().next().value;
-    if (oldest !== undefined) overrunJobKeys.delete(oldest);
-  }
+/** Mark the CURRENT delivery as having overrun its lock (a no-op outside a classified delivery). */
+export function noteJobLockOverrun(): void {
+  const rec = deliveryScope.getStore();
+  if (rec) rec.overran = true;
 }
 
-/** Forget any overrun record for `jobKey` (a new delivery starts, or the handler failed). */
-export function discardJobLockOverrun(jobKey: string): void {
-  overrunJobKeys.delete(jobKey);
+/** Run one delivery's handler with its own overrun record; remember `job` iff the handler resolved
+ * after overrunning (a rejected handler never reaches the completion seam). */
+export async function runClassifiedDelivery<T>(job: object, fn: () => Promise<T> | T): Promise<T> {
+  const rec: DeliveryRecord = { overran: false };
+  const out = await deliveryScope.run(rec, async () => await fn());
+  if (rec.overran) overranDeliveries.add(job);
+  return out;
 }
 
-/** Classify one failed completion from its HTTP status and job key (consumes the overrun record). */
-export function classifyCompleteFailure(status: number | undefined, jobKey: string): CompleteFailureCause {
-  const overran = overrunJobKeys.delete(jobKey);
+/** Classify one failed completion from its HTTP status and delivery job (consumes the overrun record). */
+export function classifyCompleteFailure(status: number | undefined, job: object): CompleteFailureCause {
+  const overran = overranDeliveries.delete(job);
   if (status === 404) return overran ? "lock-expired" : "not-found";
   if (status === 409) return "conflict";
   return "transport";
@@ -117,7 +128,6 @@ export function completeFailureCounts(): Record<string, number> {
 /** Test seam: reset the completion-failure counters and overrun records. */
 export function resetCompleteFailureCounts(): void {
   completeFailures.clear();
-  overrunJobKeys.clear();
 }
 
 type Log = (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
@@ -126,7 +136,7 @@ type Log = (level: "info" | "warn" | "error", msg: string, fields?: Record<strin
 export function makeCompleteFailureHook(log: Log): NonNullable<RegisterWorkerOptions["onCompleteFailure"]> {
   return (failure: CompleteFailure): void => {
     const { job, status } = failure;
-    const cause = classifyCompleteFailure(status, job.jobKey);
+    const cause = classifyCompleteFailure(status, job);
     const total = recordCompleteFailure(job.jobType, cause);
     log("warn", `complete ${job.jobType} failed (${cause})`, {
       jobKey: job.jobKey,
@@ -145,7 +155,7 @@ export function withCompleteFailureClassifier<E extends Pick<EngineClient, "regi
   const hook = makeCompleteFailureHook(log);
   engine.registerWorker = (jobType, handler, options) => {
     const own = options?.onCompleteFailure;
-    return register(jobType, handler, {
+    return register(jobType, (job) => runClassifiedDelivery(job, () => handler(job)), {
       ...options,
       onCompleteFailure: async (failure) => {
         hook(failure);
