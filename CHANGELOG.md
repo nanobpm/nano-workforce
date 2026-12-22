@@ -1,3 +1,14 @@
+## [0.333.0](https://github.com/nanobpm/nano-workforce/compare/v0.332.0...v0.333.0) (2026-12-22)
+
+### Features
+
+* reconcile close intents in review-wait, liveness, progress, reconverge and wave-gate paths ([#1864](https://github.com/nanobpm/nano-workforce/issues/1864)) ([833d863](https://github.com/nanobpm/nano-workforce/commit/833d8638133f6d5a658416b2d249c1ef5b8616c4)), closes [#1856](https://github.com/nanobpm/nano-workforce/issues/1856)
+
+### Performance Improvements
+
+* **readiness:** wake blocked runs on merge instead of waiting out the back-off ([#1867](https://github.com/nanobpm/nano-workforce/issues/1867)) ([5b610b4](https://github.com/nanobpm/nano-workforce/commit/5b610b43cbfe1ca9dd2f8390d99aff0ce5191317)), closes [#1808](https://github.com/nanobpm/nano-workforce/issues/1808)
+* **submit:** reuse GitHub connections, fail fast on connect, log submit step timings ([#1859](https://github.com/nanobpm/nano-workforce/issues/1859)) ([dce7984](https://github.com/nanobpm/nano-workforce/commit/dce79844a38dcd61af9bb798e29818fa183ccc1d)), closes [#1858](https://github.com/nanobpm/nano-workforce/issues/1858) [#1858](https://github.com/nanobpm/nano-workforce/issues/1858)
+
 ## [0.332.0](https://github.com/nanobpm/nano-workforce/compare/v0.331.0...v0.332.0) (2026-12-22)
 
 ### Features
