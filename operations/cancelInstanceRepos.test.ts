@@ -53,3 +53,10 @@ test("issue #1189 review: an unresolved converge target is a failed lookup, not 
   const covered = fakeApp({ nodeInputs: { b: { lock: { repo: "acme/api" } }, a: { target: "converge-merge", payload: { pr: "b.pr" } } } });
   assert.deepEqual(await runRepos(covered, "1", delivery()), ["acme/api"]);
 });
+
+test("issue #1189 review: a node-local repo variable never short-circuits a delivery run's graph repositories", async () => {
+  const app = fakeApp({ repo: "acme/api", nodeInputs: { a: { lock: { repo: "acme/api" } }, b: { lock: { repo: "acme/web" } } } });
+  assert.deepEqual((await runRepos(app, "1", delivery({ repo: "acme/api" })))?.sort(), ["acme/api", "acme/web"]);
+  // An unreadable graph fails closed even when a scalar repo variable is present.
+  assert.equal(await runRepos(fakeApp({ repo: "acme/api" }), "1", delivery()), undefined);
+});

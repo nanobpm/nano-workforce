@@ -154,6 +154,13 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
  *  key, else (a delivery-graph run) its steps' repos. `[]` means the run is genuinely repository-free;
  *  `undefined` means the lookup FAILED — the caller then fails closed rather than skipping the check. */
 export async function runRepos(app: AppApi, processInstanceKey: string, record: { table: string; row: Record<string, unknown> } | null): Promise<string[] | undefined> {
+  // A delivery-graph run spans many repositories, and its compiled lock subprocesses seed node-local
+  // `repo` variables an instance-wide search can return — so a scalar `repo` hit would check only ONE
+  // of them. Resolve a delivery run's repositories from its graph first (issue #1189 review).
+  if (record?.table === "delivery_graph_runs") {
+    // `undefined` (graph unreadable) fails closed rather than falling back to a partial scalar check.
+    return deliveryRunRepos(app, processInstanceKey);
+  }
   let variable: string | null = null;
   try {
     const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });

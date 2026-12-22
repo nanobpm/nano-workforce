@@ -222,7 +222,7 @@ export const repoAccess = new RepoAccessChecker();
 
 /** The run kinds recorded in `run_submitters` (issue #1189): the {@link RunKind} of `/run`, so the
  *  attribution of a feature and an epic sharing one issue key never collide. */
-export type SubmitKind = "feature" | "epic" | "pr" | "delivery";
+export type SubmitKind = "feature" | "epic" | "pr" | "delivery" | "staged-delivery";
 
 /** The run an attribution belongs to: its kind, subject key, and engine instance (null while the run
  *  is staged and not yet launched). */
@@ -235,7 +235,7 @@ export interface RunRef {
 /** The stored subject key: GitHub references (`owner/repo#N`) are case-insensitive and normalised to
  *  lowercase; a delivery run key is opaque and case-sensitive, so it is kept verbatim. */
 function subjectKeyOf(run: RunRef): string {
-  return run.kind === "delivery" ? run.subjectKey : run.subjectKey.toLowerCase();
+  return run.kind === "delivery" || run.kind === "staged-delivery" ? run.subjectKey : run.subjectKey.toLowerCase();
 }
 
 function processKeyOf(v: string | null | undefined): string | null {
@@ -264,9 +264,12 @@ export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: E
   }
 }
 
-/** The subject a staged (not yet dispatched) delivery proposal's submitter is recorded under. */
-export function stagedSubjectKey(digest: string): string {
-  return `staged:${digest}`;
+/** The attribution of a staged (not yet dispatched) delivery proposal. It lives under its OWN kind
+ *  (`staged-delivery`), never as a `delivery` subject: a delivery run key is caller-chosen and opaque,
+ *  so any in-kind prefix (e.g. `staged:<digest>`) could be claimed by a live run's key and staging would
+ *  overwrite that run's attribution (issue #1189 review). A disjoint kind makes the collision impossible. */
+export function stagedRun(digest: string): RunRef {
+  return { kind: "staged-delivery", subjectKey: digest };
 }
 
 /** Re-point a recorded attribution at a successor stage instance (issue #1189): a PR's convergence →

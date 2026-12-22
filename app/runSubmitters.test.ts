@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership, submitterOf } from "./identity.ts";
+import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
@@ -63,4 +63,15 @@ test("issue #1189 review: a fresh ownerless enrollment clears the previous launc
   await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "2" }, ownerlessOwnership("acme/api"));
   assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
   assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3" }, "acme/api").escalationAssignee, null);
+});
+
+test("issue #1189 review: staging a proposal never overwrites a live delivery run whose key looks staged", async () => {
+  const data = fakeData();
+  const digest = "abc123";
+  // A caller-chosen run key that equals the old in-kind staged namespace.
+  const live = { kind: "delivery" as const, subjectKey: `staged:${digest}`, processKey: "7" };
+  await recordSubmitter(data, live, owner("alice"));
+  await recordSubmitter(data, stagedRun(digest), owner("mallory"));
+  assertEquals(submitterOf(data, live), "alice");
+  assertEquals(recordedOwnership(data, stagedRun(digest), null).submittedBy, "mallory");
 });
