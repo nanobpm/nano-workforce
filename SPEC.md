@@ -437,9 +437,14 @@ Notes:
       The worker reads this run's `rounds` rows (scoped by `process_instance_key`,
       migration 102) to time that round, and `detectChurn` ignores every finding at
       or before it: churn can only fire again after a fresh window of same-file
-      heads accumulates past the human's decision.
-    A head that cannot be read, an unreadable GitHub comment history, and a reset
-    round that cannot be timed all fail OPEN (no churn escalation).
+      heads accumulates past the human's decision. The window also starts no earlier
+      than the end of the latest EARLIER run's last round (rows with another
+      `process_instance_key`; `started_at` is stamped after a round's agent finishes,
+      so it is no run start) and after any human answer to an escalation raised in
+      this run.
+    A head that cannot be read, an unreadable GitHub comment history, a failed
+    `rounds`/`escalations` read, and a reset round that cannot be timed all fail
+    OPEN (no churn escalation).
 
 - **Stale-output reset on round entry (issue #822).** `pr.capture-head` — the
   single task every entry into `review-round` routes through first (from `Start`,

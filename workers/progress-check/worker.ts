@@ -273,8 +273,10 @@ const confirmReadPrState: PrStateReader = (repo, prNumber) =>
 export interface ChurnRound {
   readonly roundNo: number;
   readonly at: string | null;
-  /** When the round started; the earliest one marks the start of the run. */
-  readonly startedAt?: string | null;
+  /** True for a round of an EARLIER convergence run of this PR. Such rows never feed the watermark;
+   * the latest of their times marks where THIS run begins (#1869 review: `started_at` is stamped when a
+   * round is persisted, after the agent finishes, so this run's own earliest round is no stable start). */
+  readonly priorRun?: boolean;
 }
 
 /** One escalation on the PR, projected to the times the churn cutoff needs. */
@@ -297,8 +299,9 @@ const defaultReadFindings: FindingsReader = (repo, prNumber) =>
   fetchReviewFindingHistory(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
 
 /** Project raw `rounds` rows to {@link ChurnRound}, SCOPED to one convergence run. Pure and exported so
- * the run-scoping rule can be tested directly. When `processInstanceKey` is known keep ONLY rows stamped
- * with it (a legacy NULL-key or other-run row is dropped); when absent fall back to the whole history. */
+ * the run-scoping rule can be tested directly. When `processInstanceKey` is known, every row not stamped
+ * with it (another run's, or a legacy NULL-key row) is flagged `priorRun` — it marks where this run begins
+ * but never feeds the watermark; when absent the whole history counts as this run. */
 export function projectRunScopedRounds(
   rows: ReadonlyArray<{
     round_no: number;
@@ -309,12 +312,15 @@ export function projectRunScopedRounds(
   processInstanceKey: string | null | undefined,
 ): ChurnRound[] {
   const key = processInstanceKey != null ? String(processInstanceKey) : null;
-  const scoped = key === null ? rows : rows.filter((r) => r.process_instance_key === key);
-  return scoped.map((r) => ({ roundNo: r.round_no, at: r.ended_at ?? r.started_at ?? null, startedAt: r.started_at ?? null }));
+  return rows.map((r) => ({
+    roundNo: r.round_no,
+    at: r.ended_at ?? r.started_at ?? null,
+    ...(key !== null && r.process_instance_key !== key ? { priorRun: true } : {}),
+  }));
 }
 
 /** The churn window's lower bound: only findings created after it count (#1869). It is the latest of
- * (a) the start of this convergence run (earliest run-scoped round start), so a resubmission never
+ * (a) the start of this convergence run (the end of the latest earlier run's last round), so a resubmission never
  * counts findings from an earlier run, (b) the churn-reset watermark time, and (c) the latest human
  * answer to any escalation raised during this run, so an answered `needs_input`/`blocked` hold also
  * restarts the window. `null` when a watermark is set but its time cannot be found (fail OPEN). Pure. */
@@ -325,10 +331,13 @@ export function churnCutoffMs(
 ): number | null {
   const reset = churnResetAfterMs(rounds, watermarkRound);
   if (reset === null) return null;
+  // This run begins where the latest earlier run's last round ended; with no earlier run every finding
+  // on the PR belongs to this run (including those reviewed before its first round was persisted).
   let runStart: number | null = null;
   for (const r of rounds) {
-    const t = Date.parse(r.startedAt ?? "");
-    if (!Number.isNaN(t) && (runStart === null || t < runStart)) runStart = t;
+    if (!r.priorRun) continue;
+    const t = Date.parse(r.at ?? "");
+    if (!Number.isNaN(t) && (runStart === null || t > runStart)) runStart = t;
   }
   let cutoff = Math.max(reset, runStart ?? 0);
   for (const e of escalations) {
@@ -357,7 +366,7 @@ export function churnResetAfterMs(rounds: readonly ChurnRound[], watermarkRound:
   if (watermarkRound <= 0) return 0;
   let max: number | null = null;
   for (const r of rounds) {
-    if (r.roundNo > watermarkRound) continue;
+    if (r.priorRun || r.roundNo > watermarkRound) continue;
     const t = Date.parse(r.at ?? "");
     if (!Number.isNaN(t) && (max === null || t > max)) max = t;
   }
@@ -744,13 +753,13 @@ export function makeHandler(deps: {
         // The signal is the PR's review findings per reviewed head (#1869); the round history is read
         // only to time the post-answer reset. Every read fails OPEN to no-churn.
         const watermark = row?.churn_escalated_round ?? 0;
-        const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => []);
-        const escalations = await (deps.readEscalations ?? defaultReadEscalations(app))(prKey).catch(() => []);
-        const resetAfterMs = churnCutoffMs(rounds, watermark, escalations);
+        // A failed metadata read is NOT an empty result: it would drop the run / answered-hold boundary
+        // and admit stale findings, so either failure skips churn detection (fails OPEN, #1869 review).
+        const rounds = await (deps.readRounds ?? defaultReadRounds(app))(prKey, job.processInstanceKey).catch(() => null);
+        const escalations = await (deps.readEscalations ?? defaultReadEscalations(app))(prKey).catch(() => null);
+        const resetAfterMs = rounds === null || escalations === null ? null : churnCutoffMs(rounds, watermark, escalations);
         const history =
-          resetAfterMs === null || typeof repo !== "string" || typeof prNumber !== "number"
-            ? null
-            : await (deps.readFindings ?? defaultReadFindings)(repo, prNumber).catch(() => null);
+          resetAfterMs === null ? null : await (deps.readFindings ?? defaultReadFindings)(ghRepo, ghNumber).catch(() => null);
         const churn = detectChurn(history, CHURN_WINDOW, resetAfterMs ?? 0);
         if (churn.churning && churn.question) {
           app.log.info("non-converging churn detected — escalating for a human scope decision (#870)", {

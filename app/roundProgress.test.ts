@@ -256,7 +256,7 @@ async function makeUnderTest(
   readRounds?: (
     prKey: string,
     processInstanceKey: string | null | undefined,
-  ) => Promise<{ roundNo: number; at: string | null; startedAt?: string | null }[]>,
+  ) => Promise<{ roundNo: number; at: string | null; priorRun?: boolean }[]>,
   readEscalations?: (prKey: string) => Promise<{ askedAt: string | null; answeredAt: string | null }[]>,
 ) {
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
@@ -577,7 +577,7 @@ test("projectRunScopedRounds: only CURRENT-run rows can contribute to churn (#87
   ];
   // Known key: ONLY the two run-B rows survive — the prior run's terminal `converged` row (which would
   // break the trailing addressed run) and the legacy NULL-key row are both dropped.
-  const scoped = projectRunScopedRounds(rows, "run-B");
+  const scoped = projectRunScopedRounds(rows, "run-B").filter((r) => !r.priorRun);
   assertEquals(
     scoped.map((r) => r.roundNo).sort((a, b) => a - b),
     [1, 2],
@@ -586,11 +586,12 @@ test("projectRunScopedRounds: only CURRENT-run rows can contribute to churn (#87
   assertEquals(scoped.map((r) => r.at), ["2026-01-01T01:00:00Z", "2026-01-02T00:00:00Z"], "ended_at, else started_at");
   // Absent key (testkit/synthetic job that persisted no key): fall back to the WHOLE history, matching
   // persist-round's own null-key fallback.
-  assertEquals(projectRunScopedRounds(rows, null).length, rows.length, "absent key falls back to full history");
-  assertEquals(projectRunScopedRounds(rows, undefined).length, rows.length, "undefined key falls back to full history");
+  assertEquals(projectRunScopedRounds(rows, "run-B").filter((r) => r.priorRun).map((r) => r.roundNo), [9, 3], "other-run rows are flagged priorRun");
+  assertEquals(projectRunScopedRounds(rows, null).filter((r) => !r.priorRun).length, rows.length, "absent key falls back to full history");
+  assertEquals(projectRunScopedRounds(rows, undefined).filter((r) => !r.priorRun).length, rows.length, "undefined key falls back to full history");
   // A numeric processInstanceKey is coerced to string before comparison.
   const numeric = [{ round_no: 1, started_at: "2026-01-01T00:00:00Z", process_instance_key: "42" }];
-  assertEquals(projectRunScopedRounds(numeric, 42 as unknown as string).length, 1, "numeric key is coerced to string");
+  assertEquals(projectRunScopedRounds(numeric, 42 as unknown as string).filter((r) => !r.priorRun).length, 1, "numeric key is coerced to string");
 });
 
 test("progress-check: a churn escalation STAMPS the run-scoped churn-reset watermark (#870)", async () => {
@@ -645,7 +646,7 @@ test("progress-check: a resubmission (null watermark) never counts findings from
     async () => true,
     undefined,
     async () => churnHistory(4, file), // Jan 1..4
-    async () => [{ roundNo: 1, at: null, startedAt: "2026-02-01T00:00:00Z" }], // this run starts later
+    async () => [{ roundNo: 3, at: "2026-02-01T00:00:00Z", priorRun: true }], // the earlier run ended after them
   );
   const { app, updates } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
   const out = await handler(
@@ -666,7 +667,7 @@ test("progress-check: an answered needs_input/blocked escalation in this run res
     async () => true,
     undefined,
     async () => history,
-    async () => [{ roundNo: 1, at: null, startedAt: "2025-12-01T00:00:00Z" }],
+    async () => [{ roundNo: 1, at: "2025-12-01T00:00:00Z", priorRun: true }],
     async () => [{ askedAt: "2026-01-03T06:00:00Z", answeredAt: "2026-01-03T12:00:00Z" }],
   );
   const { app } = fakeApp({ last_round_head: "sha-1" });
@@ -682,7 +683,7 @@ test("progress-check: an answered needs_input/blocked escalation in this run res
   const runStart = Date.parse("2026-01-02T00:00:00Z");
   assertEquals(
     churnCutoffMs(
-      [{ roundNo: 1, at: null, startedAt: "2026-01-02T00:00:00Z" }],
+      [{ roundNo: 1, at: "2026-01-02T00:00:00Z", priorRun: true }],
       0,
       [{ askedAt: "2026-01-01T00:00:00Z", answeredAt: "2026-01-05T00:00:00Z" }],
     ),
@@ -1793,4 +1794,70 @@ test("makeDefaultReadHead: throwOnError surfaces PR and branch-ref read errors i
   const refErr = await makeReader({ fetchPrHead: async () => ({ headRef: "b", headRepo: "o/r", headSha: "s" }), fetchBranchHead: boom });
   await rejects(refErr("o/r", 1, undefined, { throwOnError: true }), /HTTP 502/);
   assertEquals(await refErr("o/r", 1), null);
+});
+
+test("progress-check: findings reviewed before this run's first round was persisted still count (#1869 review)", async () => {
+  // `rounds.started_at` is stamped after the agent finishes, so it is no run boundary. With no earlier
+  // run, every finding on the PR belongs to this run and a four-head same-file streak escalates.
+  const file = "src/hot.ts";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => churnHistory(4, file), // Jan 1..4
+    async () => [{ roundNo: 1, at: "2026-01-03T12:00:00Z" }], // this run's first round persisted mid-streak
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 2, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.noProgressReason, "churn");
+});
+
+for (const failing of ["rounds", "escalations"] as const) {
+  test(`progress-check: a failed ${failing} read skips churn detection instead of dropping its boundary (#1869 review)`, async () => {
+    const file = "src/hot.ts";
+    let findingsRead = false;
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => true,
+      undefined,
+      async () => {
+        findingsRead = true;
+        return churnHistory(4, file);
+      },
+      failing === "rounds" ? async () => { throw new Error("db down"); } : async () => [],
+      failing === "escalations" ? async () => { throw new Error("db down"); } : async () => [],
+    );
+    const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+    const out = await handler(
+      { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 5, huskRetries: 0 } } as any,
+      app as any,
+    );
+    assertEquals(out.progressed, true);
+    assertEquals(out.noProgressReason, undefined);
+    assertEquals(findingsRead, false, "no findings read once a boundary read failed");
+  });
+}
+
+test("progress-check: findings are read from the target resolved from prKey when repo/prNumber are absent (#1869 review)", async () => {
+  const file = "src/hot.ts";
+  let target = "";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async (repo: string, n: number) => {
+      target = `${repo}#${n}`;
+      return churnHistory(4, file);
+    },
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", round: 5, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(target, "o/r#1");
+  assertEquals(out.noProgressReason, "churn");
 });
