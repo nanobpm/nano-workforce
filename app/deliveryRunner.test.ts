@@ -812,16 +812,16 @@ test("#962 nodeInputs seeds the lowered enrollment config (target + run-unique d
   };
   const p = await prepareOk(graph, { runKey: "run-962" });
   // Element ids are positional by sorted node id: impl → n0, plain → n1, review → n2.
-  assertEquals(p.nodeInputs.n0 && (p.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:n0:enrollment" }, "converge+merge lowers to the unit-level land target");
-  assertEquals(p.nodeInputs.n2 && (p.nodeInputs.n2 as Record<string, unknown>).enrollment, { target: "converge", dedupeKey: "run-962:n2:enrollment" }, "converge-only lowers to the review-only target");
+  assertEquals(p.nodeInputs.n0 && (p.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:n0:enrollment", runKey: "run-962" }, "converge+merge lowers to the unit-level land target");
+  assertEquals(p.nodeInputs.n2 && (p.nodeInputs.n2 as Record<string, unknown>).enrollment, { target: "converge", dedupeKey: "run-962:n2:enrollment", runKey: "run-962" }, "converge-only lowers to the review-only target");
   assertEquals((p.nodeInputs.n1 as Record<string, unknown>).enrollment, undefined, "a policy-less agent seeds no enrollment block");
   // A distinct runKey re-keys the enrollment (a fresh run re-enrolls; the SAME run's redelivery dedupes).
   const rerun = await prepareOk(graph, { runKey: "run-963" });
-  assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment" }, "the dedupe key tracks the run key");
+  assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment", runKey: "run-963" }, "the dedupe key tracks the run key");
   // A terminal relaunch (fresh branchScope, same runKey) re-keys enrollment too, so the earlier
   // execution's delivered ledger row never skips the new PR's submit (issue #1175 review).
   const relaunch = await prepareOk(graph, { runKey: "run-962", branchScope: "run-962:proc-7" });
-  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment" }, "a terminal relaunch's enrollment follows its execution scope");
+  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment", runKey: "run-962" }, "a terminal relaunch's enrollment follows its execution scope");
 });
 
 test("#1175 a terminal relaunch (fresh branchScope) keeps a real wait node's gateKey run-keyed", async () => {

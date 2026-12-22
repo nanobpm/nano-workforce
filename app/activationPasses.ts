@@ -10,7 +10,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { AGENT_WORK_SLA_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
@@ -489,6 +489,16 @@ export async function fetchActiveIncident(
  * ACTIVE incident across the run instance and its ACTIVE wait-probe children. `undefined` when any read
  * failed (unknown — keep the last-known mirror), `null` when none is active. Issue #1814: an agent node's
  * work-SLA check runs in a CHILD `agent-work-sla` instance the same way, so its children are read too. */
+/** Every called-element child process a delivery run spawns whose jobs can park an incident on the
+ * CHILD instance. PR #1907 review: a `converge-cell` child (the enrollment/convergence connectors) is
+ * one too — omitting it hid an exhausted enrollment from the poller and made the retry door 409. Add
+ * any new delivery child process here, the ONE list the incident reader walks. */
+export const DELIVERY_INCIDENT_CHILD_PROCESS_IDS: readonly string[] = [
+  WAIT_PROBE_PROCESS_ID,
+  AGENT_WORK_SLA_PROCESS_ID,
+  CONVERGE_CELL_PROCESS_ID,
+];
+
 export async function fetchActiveDeliveryIncident(
   base: string,
   headers: EngineHeaderSource,
@@ -500,7 +510,7 @@ export async function fetchActiveDeliveryIncident(
   // would miss a child incident beyond it and clear the mirror. Any failed page → unknown.
   const children: string[] = [];
   const limit = 100;
-  for (const processDefinitionId of [WAIT_PROBE_PROCESS_ID, AGENT_WORK_SLA_PROCESS_ID]) {
+  for (const processDefinitionId of DELIVERY_INCIDENT_CHILD_PROCESS_IDS) {
     for (let from = 0; ; from += limit) {
     let page: string[];
     try {

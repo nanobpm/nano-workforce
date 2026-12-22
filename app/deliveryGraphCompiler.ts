@@ -2060,6 +2060,10 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       inputs.push({ source: cfg("target"), target: "target" });
       inputs.push({ source: cfg("dedupeKey"), target: "dedupeKey" });
       inputs.push({ source: cfg("payload"), target: "payload" });
+      // Issue #1813 (PR #1907 review): an authored connector runs INLINE, so the worker resolves its run by
+      // its own process key. Shadow any inherited `deliveryRunKey` (an upstream agent emit) with a local
+      // null so it can never select another run; only the converge-cell enrollment binds a real key.
+      inputs.push({ source: "=null", target: "deliveryRunKey" });
       // Issue #1372: the feeding hold-to-end steps' locks this connector hands off to its enrolled PR.
       inputs.push({ source: guarded(`nodeInputs.${el}.handoffLocks`), target: "handoffLocks" });
       inputs.push({ source: timeoutSource(), target: "nodeTimeout" });
@@ -2892,6 +2896,9 @@ export const ISSUE_CLAIM_GATE_PROCESS_ID = "issue-claim-gate";
 /** The shared readiness probe cell (`resources/processes/wait-probe.bpmn`) a `wait` node calls for its
  * poll loop + bounded last attempt (issue #1812). */
 export const WAIT_PROBE_PROCESS_ID = "wait-probe";
+/** The shared converge cell (`resources/processes/converge-cell.bpmn`) an agent node's converge/merge
+ * enrollment calls (issue #1813). */
+export const CONVERGE_CELL_PROCESS_ID = "converge-cell";
 
 /** The shared work-SLA cell (`resources/processes/agent-work-sla.bpmn`) an `agent` node calls for its
  * activation-anchored SLA check loop (issue #1814). */
@@ -3295,7 +3302,7 @@ function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, tas
 }
 
 /** The lowered converge/merge ENROLLMENT for an `agent` node carrying the first-class completion
- * policy (issue #962, ADR 0006 §3): a `pr.delivery-connector` service task seated between the
+ * policy (issue #962, ADR 0006 §3): a `callActivity` into the shared `converge-cell` (#1813, running the `pr.delivery-connector` worker) seated between the
  * producer-contract gate's success flow and the node end, so a contract-met completion enrolls the
  * PR the agent opened into the shared convergence loop — `converge-merge` (unit-level land, driving
  * the merge loop too) when `merge` is set, else the review-only `converge`. Returns `[]` for a
@@ -3321,9 +3328,11 @@ function agentQueueWaitLines(el: string, nodeId: string, descriptor: string, tas
 function enrollmentLines(el: string, nodeId: string, target: string, incoming: readonly string[]): string[] {
   const task = `${el}_enroll`;
   return [
-    `      <bpmn:serviceTask id="${task}" name="Enroll PR into convergence (${target})">`,
+    // Issue #1813: the enrollment is a `callActivity` into the shared `converge-cell`, whose
+    // delivery-graph branch (taken when a `dedupeKey` is passed) runs the canonical connector worker.
+    `      <bpmn:callActivity id="${task}" name="Enroll PR into convergence (${target})">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:taskDefinition type="${DELEGATE_TASK_TYPE.connector}" />`,
+    `          <zeebe:calledElement processId="${CONVERGE_CELL_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     // The enrollment target PR is the node's own `pr` (see the doc above). `context put` builds the
     // payload the worker's `readConvergeInput` parses; a null `pr` fails closed there.
@@ -3334,11 +3343,20 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     // (`target`/`dedupeKey` are valid emit names) or the retry reset could overwrite/clear.
     `            <zeebe:input source="=nodeInputs.${el}.enrollment.target" target="target" />`,
     `            <zeebe:input source="=nodeInputs.${el}.enrollment.dedupeKey" target="dedupeKey" />`,
+    // The delivery-run key: the connector job runs in the CALLED instance, so it resolves the owning run
+    // (lineage root + steward opt-in) by this key rather than by its own process instance.
+    // Bound from the runner seed, never the bare `runKey`: an agent `runKey` emit would shadow the
+    // owning run key with its node-local value (PR #1907 review).
+    `            <zeebe:input source="=nodeInputs.${el}.enrollment.runKey" target="deliveryRunKey" />`,
+    // The caller node, so graph progress attributes a child incident onto `<el>_enroll`.
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // Only the connector's fixed result metadata comes back (node-local on the subProcess).
+    ...CONNECTOR_RESULT_LOCAL_VARS.map((v) => `            <zeebe:output source="=if (is defined(${v})) then ${v} else null" target="${v}" />`),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     ...incoming.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:outgoing>${el}_e1</bpmn:outgoing>`,
-    "      </bpmn:serviceTask>",
+    "      </bpmn:callActivity>",
     // Bounded: the agent task's `=nodeTimeout` boundary is withdrawn once the agent completes, so the
     // enrollment carries its OWN interrupting timer onto the node's timeout escalation — an unclaimed
     // or stalled enrollment escalates instead of parking the graph indefinitely.

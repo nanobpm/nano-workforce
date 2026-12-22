@@ -1159,3 +1159,30 @@ test("a wait-probe last attempt reads its result vars by name from the child roo
   const landed = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "landed");
   assert.deepEqual(landed?.lastProbe, { ready: false, detail: "final", observed: null });
 });
+
+// PR #1907 review (issue #1813): an agent node's converge/merge enrollment runs in a called `converge-cell`
+// CHILD instance, so an incident on its `enroll-delivery` must fail the calling node (via `nodeElement`).
+test("a converge-cell enrollment child's incident surfaces on the calling agent node", async () => {
+  const CHILD = "971";
+  const elements: ElementInstanceFact[] = [
+    { elementId: "n1", elementInstanceKey: "2", state: "ACTIVE" },
+    { elementId: "n1_enroll", elementInstanceKey: "3", state: "ACTIVE" },
+  ];
+  const base = pagedEngine({ elements, variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === "converge-cell" ? [{ processInstanceKey: CHILD, state: "ACTIVE" }] : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === CHILD && f.name === "nodeElement"
+        ? [{ name: "nodeElement", value: JSON.stringify("n1"), scopeKey: CHILD, variableKey: "v1", isTruncated: false }]
+        : base.searchVariables(f),
+    searchIncidents: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === CHILD ? [{ incidentKey: "inc-enroll", elementId: "enroll-delivery" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, NODES);
+  const build = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "build");
+  assert.equal(build?.incident?.incidentKey, "inc-enroll");
+  assert.equal(build?.incident?.elementId, "n1_enroll");
+  assert.equal(build?.state, "failed");
+});

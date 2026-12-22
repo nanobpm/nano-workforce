@@ -35,6 +35,9 @@ interface In extends Record<string, unknown> {
   payload?: Record<string, unknown> | null;
   boundFacts?: BoundFact[] | null;
   handoffLocks?: unknown;
+  /** The owning delivery-graph run's key, passed by a node that enrolls through the shared `converge-cell`
+   * (issue #1813): the job then runs in a CALLED instance whose `processInstanceKey` is not the run's. */
+  deliveryRunKey?: string | null;
 }
 
 /** The feeding hold-to-end steps' locks this converge connector takes over (issue #1372), validated off
@@ -125,9 +128,20 @@ export function setLaunchStampSleep(sleep?: (ms: number) => Promise<void>): void
 /** The delivery-graph run that owns this connector job's process instance (keyed by `process_key`), or
  * `null` when none does. The ONE lookup both the escalation-steward opt-in and the enrolled PR's lineage
  * root (`root_request_key = run_key`, the run-to-PR contract every read model joins on) derive from. */
-async function resolveEnrollingRun(data: DataLayer, processInstanceKey: string | null): Promise<{ runKey: string; autoResolve: boolean } | null> {
-  if (!processInstanceKey) return null;
+export async function resolveEnrollingRun(
+  data: DataLayer,
+  processInstanceKey: string | null,
+  deliveryRunKey: string | null = null,
+): Promise<{ runKey: string; autoResolve: boolean } | null> {
   const runs = deliveryGraphRuns(data);
+  // Issue #1813: a node enrolling through the shared `converge-cell` runs this job in a called child
+  // instance, so its own process key matches no run — the caller passes the run key explicitly instead.
+  const byRunKey = typeof deliveryRunKey === "string" ? deliveryRunKey.trim() : "";
+  if (byRunKey !== "") {
+    const run = (await runs.all()).find((r) => String(r.run_key) === byRunKey);
+    return run == null ? null : { runKey: String(run.run_key), autoResolve: run.auto_resolve_escalations === 1 };
+  }
+  if (!processInstanceKey) return null;
   for (let attempt = 0; attempt < LAUNCH_STAMP_POLLS; attempt++) {
     const rows = await runs.all();
     const run = rows.find((r) => r.process_key != null && String(r.process_key) === String(processInstanceKey));
@@ -296,7 +310,11 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
           // instance), NOT the inherited `autoResolveEscalations` process variable — an upstream agent
           // completion can clobber that variable, so the durable row is the only trustworthy source
           // (issue #889 review). Fails closed (false) when no run row matches.
-          const run = await resolveEnrollingRun(app.data, job.processInstanceKey != null ? String(job.processInstanceKey) : null);
+          const run = await resolveEnrollingRun(
+            app.data,
+            job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+            typeof job.variables.deliveryRunKey === "string" ? job.variables.deliveryRunKey : null,
+          );
           const autoResolve = run?.autoResolve ?? false;
           // Lineage root: the owning run's key (the canonical run-to-PR mapping, `root_request_key =
           // run_key`, which the run read model, lineage and compute evaluation join on), so the PR is
