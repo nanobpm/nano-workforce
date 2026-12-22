@@ -325,6 +325,25 @@ test("poll pass: a lost claim CAS never starts an instance", async () => {
   assert.equal(starts, 0);
 });
 
+test("#1527 a stale candidate never re-creates a claim after retractFalseMerge moved the run off merged", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { memDataFor } = await import("../test/worldDb.ts");
+  const files = readdirSync(new URL("../db/migrations/", import.meta.url))
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  const { data, db } = memDataFor(files);
+  db.prepare(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, pr_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'merged', 'p1', 'o/r#9', 't', 't')`).run();
+  const [candidate] = await listUnsettledMergedRuns(data);
+  // The false landing is retracted between the candidate read and the claim.
+  db.prepare(`UPDATE feature_runs SET status = 'converging' WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await claimIssueSettle(data, candidate, "t1"), false, "no claim from a stale candidate");
+  // A different incarnation or PR is refused too, even while merged.
+  db.prepare(`UPDATE feature_runs SET status = 'merged' WHERE feature_key = 'o/r#1'`).run();
+  assert.equal(await claimIssueSettle(data, { ...candidate, process_key: "p0" }, "t2"), false, "stale incarnation");
+  assert.equal(await claimIssueSettle(data, { ...candidate, pr_key: "o/r#8" }, "t3"), false, "stale PR");
+  assert.equal(await claimIssueSettle(data, candidate, "t4"), true, "the genuine merge still claims");
+});
+
 test("store: merged incarnations are listed once, claimed once, installed, released on failure (real migrations)", async () => {
   const { readdirSync } = await import("node:fs");
   const { memDataFor } = await import("../test/worldDb.ts");

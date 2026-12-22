@@ -510,13 +510,18 @@ export async function claimIssueSettle(data: DataLayer, run: MergedRunRow, token
   const db = data.open();
   // DB-only ledger writes go through the process-wide queue: an autocommitted write issued while another
   // handler's `serialTx` is open would JOIN it and vanish with its rollback (#1527 review).
+  // The run is re-verified IN the claiming statement (one atomic write): `run` is a candidate read earlier,
+  // and `retractFalseMerge` may have since deleted its ledger row and moved the run off `merged` — a claim
+  // from that stale candidate would re-create the row and block the genuine later merge (#1527 review).
+  const stillMerged = `EXISTS (SELECT 1 FROM feature_runs fr WHERE fr.feature_key = ? AND fr.process_key = ? AND fr.status = 'merged' AND fr.pr_key IS ?)`;
+  const guard = [run.feature_key, run.process_key, run.pr_key];
   return serialSection(async () => {
-  if (run.stale_claim) {
-    const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ?, repo = ?, issue_number = ?, pr_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ?`, [claim, now, run.repo, run.issue_number, run.pr_key, run.feature_key, run.process_key, run.stale_claim]);
+    if (run.stale_claim) {
+      const res = await db.exec(`UPDATE feature_issue_settles SET settle_key = ?, created_at = ?, repo = ?, issue_number = ?, pr_key = ? WHERE feature_key = ? AND run_process_key = ? AND settle_key = ? AND ${stillMerged}`, [claim, now, run.repo, run.issue_number, run.pr_key, run.feature_key, run.process_key, run.stale_claim, ...guard]);
+      return res.changed > 0;
+    }
+    const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${stillMerged}`, [run.feature_key, run.process_key, claim, now, run.repo, run.issue_number, run.pr_key, ...guard]);
     return res.changed > 0;
-  }
-  const res = await db.exec(`INSERT OR IGNORE INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at, repo, issue_number, pr_key) VALUES (?, ?, ?, ?, ?, ?, ?)`, [run.feature_key, run.process_key, claim, now, run.repo, run.issue_number, run.pr_key]);
-  return res.changed > 0;
   });
 }
 

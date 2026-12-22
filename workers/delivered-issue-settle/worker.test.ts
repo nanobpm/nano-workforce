@@ -68,12 +68,20 @@ test("settle: an operator answer is honoured even after the incarnation was supe
 
 test("#1511 a lost GitHub transport during settlement (read, comment, close) is retryable, never parked on a human", async () => {
   const { DeliveredIssueUnreadableError } = await import("../../app/deliveredIssue.ts");
-  const variants: Array<[string, Rest]> = [
-    ["comment read", async () => null],
-    ["comment post", async (method) => (method === "GET" ? [] : null)],
-    ["close", async (method) => (method === "GET" ? [] : method === "POST" ? { id: 1 } : null)],
+  // Each fixture answers every read validly (the issue is open, lists are arrays) up to the write under
+  // test, so the run reaches — and stops at — that write's unreadable response.
+  const ok = (method: string, path: string): unknown => (method === "GET" ? (path === "repos/o/r/issues/7" ? { state: "open" } : []) : { id: 1 });
+  const variants: Array<[string, string, (method: string, path: string) => unknown]> = [
+    ["comment read", "GET repos/o/r/issues/7/comments", (m, p) => (m === "GET" && p.startsWith("repos/o/r/issues/7/comments") ? null : ok(m, p))],
+    ["comment post", "POST repos/o/r/issues/7/comments", (m, p) => (m === "POST" ? null : ok(m, p))],
+    ["close", "PATCH repos/o/r/issues/7", (m, p) => (m === "PATCH" ? null : ok(m, p))],
   ];
-  for (const [name, rest] of variants) {
+  for (const [name, failingCall, answer] of variants) {
+    const calls: string[] = [];
+    const rest: Rest = async (method, path) => {
+      calls.push(`${method} ${path.split("?")[0]}`);
+      return answer(method, path.split("?")[0]);
+    };
     const questions: string[] = [];
     const err = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { repo: "o/r", issueNumber: 7, deliveredPrs: "https://github.com/o/r/pull/1", issueDeliveryComplete: true, issueDeliveryReason: "done" }).then(
       () => null,
@@ -82,6 +90,7 @@ test("#1511 a lost GitHub transport during settlement (read, comment, close) is 
     assert.ok(err instanceof DeliveredIssueUnreadableError, `${name}: expected an unreadable error, got ${String(err)}`);
     assert.equal(isRetryableSettleError(err), true, name);
     assert.deepEqual(questions, [], name);
+    assert.equal(calls.at(-1), failingCall, `${name}: execution stops at the intended failing write (${calls.join(", ")})`);
   }
   assert.equal(isRetryableSettleError(new Error("403 forbidden")), false);
 });
