@@ -34,6 +34,15 @@ import { isResolvableRepo } from "./repoEnvelope.ts";
  * single source of truth for "which kinds are legal" so the validator and any future compiler agree. */
 export const DELIVERY_NODE_KINDS = ["agent", "wait", "human", "connector"] as const;
 
+/** Wait-emit fact names that `factSourceVar` (deliveryGraphCompiler.ts) sources from their OWN dedicated
+ * probe output ahead of the declared type — the ONE list both the validator and the compiler read, so a
+ * new reserved name cannot be sourced by name yet slip through the `pr`-typed-emit guard (#1887 review). */
+export const WAIT_RESERVED_FACT_NAMES = ["mergedSha", "prCount", "releasedTag"] as const;
+export type WaitReservedFactName = (typeof WAIT_RESERVED_FACT_NAMES)[number];
+export function isWaitReservedFactName(name: string): name is WaitReservedFactName {
+  return WAIT_RESERVED_FACT_NAMES.some((n) => n === name);
+}
+
 /** A node's `kind`, narrowed to the closed allowlist. */
 export type DeliveryNodeKind = (typeof DELIVERY_NODE_KINDS)[number];
 
@@ -2575,12 +2584,12 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
     // or adopted replacement PR, #1887) or a
     // `wait[issue]` with `match.issueState: "closed-by-pr-merged"` produces (#997). On any other wait it
     // would publish null (or, before the dedicated name, a stale enclosing `pr`) — fail closed here.
-    // The reserved names `mergedSha`/`prCount` are sourced from their OWN (non-PR) outputs by
+    // The reserved names (`WAIT_RESERVED_FACT_NAMES`: `mergedSha`/`prCount`/`releasedTag`) are sourced from their OWN (non-PR) outputs by
     // factSourceVar ahead of the declared type, so a `pr`-typed fact under either name would publish
-    // a SHA/count/null as a PR — reject that combination outright, on every wait shape (#1000 review).
+    // a SHA/count/tag/null as a PR — reject that combination outright, on every wait shape (#1000 review).
     const prEmits = kind === "wait" ? [...factTypes.entries()].filter(([, t]) => t === "pr") : [];
     for (const [n] of prEmits) {
-      if (n === "mergedSha" || n === "prCount") {
+      if (isWaitReservedFactName(n)) {
         errors.push({
           path: `${path}.emits`,
           message:

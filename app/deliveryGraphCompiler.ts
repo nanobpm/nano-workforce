@@ -51,6 +51,7 @@ import {
   exclusiveSplitNodes,
   HUMAN_RESULT_LOCAL_VARS,
   hasXmlInvalidChars,
+  isWaitReservedFactName,
   redactConnectorValue,
   resolveDeliveryFrom,
   stripXmlInvalidChars,
@@ -553,13 +554,9 @@ function byCodeUnit(a: string, b: string): number {
 function factSourceVar(kind: DeliveryNode["kind"], fact: DeliveryFact): string {
   switch (kind) {
     case "wait":
-      return fact.name === "mergedSha"
-        ? "mergedSha"
-        : fact.name === "prCount"
-          ? "prCount"
-          : fact.name === "releasedTag"
-            ? "releasedTag"
-          : fact.type === "pr"
+      return isWaitReservedFactName(fact.name)
+        ? fact.name
+        : fact.type === "pr"
             ? "closingPr"
             : fact.type === "artifact"
               ? "resolvedArtifact"
