@@ -172,6 +172,18 @@ test("an unexplained confirmed queue absence charges the shared recovery budget,
   assertEquals(charges.length, 1);
 });
 
+test("repeated unclassified `other` queue removals spend the recovery budget, then escalate (#1465 review)", async () => {
+  const charges: string[] = [];
+  const max = 3;
+  const budget = { chargedByThisJob: async () => false, exhausted: async () => charges.length >= max, charge: async (d: string) => void charges.push(d) };
+  const absent = fake({ ...base, mergeQueueEntry: false });
+  const other = async () => ({ classification: { decision: null, removal: "other" }, mergeStatus: "dequeued:other" });
+  const verdicts: string[] = [];
+  for (let i = 0; i < max + 1; i++) verdicts.push((await probe("a/b", 1, "", absent, noComments, 0, other, budget)).landedVerdict);
+  assertEquals(verdicts, ["evicted", "evicted", "evicted", "waiting"]);
+  assertEquals(charges.length, max);
+});
+
 test("a failed recovery-budget charge never re-arms an unexplained absence (#1474 closer look)", async () => {
   const budget = {
     chargedByThisJob: async () => false,

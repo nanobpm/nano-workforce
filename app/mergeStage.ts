@@ -1850,10 +1850,17 @@ export function noEntryEvictionsExhausted(rows: readonly { id?: unknown; outcome
 }
 
 /** Pure (issue #1474 review): a non-conflict, confirmed queue absence (`mergeQueueEntry === false`)
- *  with no classified merge-group failure behind it. Such re-arms charge the SAME bounded
+ *  with no classified merge-group failure behind it (including an unclassified `other` removal). Such re-arms charge the SAME bounded
  *  {@link MAX_NO_ENTRY_EVICTIONS} budget as an overdue missing entry, in the poller and the landed probe. */
 export function unexplainedQueueAbsence(st: Pick<PrState, "mergeQueueEntry" | "mergeStateStatus">, classification: unknown): boolean {
-  return st.mergeQueueEntry === false && st.mergeStateStatus !== "DIRTY" && classification == null;
+  if (st.mergeQueueEntry !== false || st.mergeStateStatus === "DIRTY") return false;
+  if (classification == null) return true;
+  // Issue #1465 review: an automated removal with no recognised reason and no classified failure
+  // (`{ decision: null, removal: "other" }`) is just as unexplained — it must spend the bounded
+  // recovery budget, or it could re-queue forever. Its `dequeued:other` status reason is kept by
+  // the caller, which still passes the classification to `applyEvictionEffects`.
+  if (typeof classification !== "object") return false;
+  return "decision" in classification && classification.decision === null && "removal" in classification && classification.removal === "other";
 }
 
 /** Per-PR first unconfirmed-membership observation, keyed to its enqueue generation (`since`). */
