@@ -2854,8 +2854,8 @@ export async function fetchCommitFailingChecks(repo: string, sha: string, token:
   const j = (await r.json()) as { total_count?: number; check_runs?: { name?: string; conclusion?: string | null }[] };
   const runs = j.check_runs ?? [];
   if (typeof j.total_count === "number" && j.total_count > runs.length) return null;
-  const failing = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
-  return [...new Set(runs.filter((c) => failing.has(c.conclusion ?? "") && (c.name ?? "") !== "").map((c) => c.name ?? ""))];
+  // One canonical failure set for both transports (STALE included).
+  return [...new Set(runs.filter((c) => HARD_FAILURE_CONCLUSIONS.has((c.conclusion ?? "").toUpperCase()) && (c.name ?? "") !== "").map((c) => c.name ?? ""))];
 }
 
 /** The changed file paths of a PR (for the D2 conflict-scan, #58). `gh` returns them directly;

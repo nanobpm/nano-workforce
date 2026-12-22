@@ -151,7 +151,7 @@ test("landed-probe: an evicted PR whose removal reason is unreadable escalates, 
     throw new RemovalReasonUnreadableError("a/b#1");
   });
   assertEquals(out.landedVerdict, "waiting");
-  assertEquals(out.mergeStatus, undefined);
+  assertEquals(out.mergeStatus, "dequeued:unknown");
 });
 
 test("an unexplained confirmed queue absence charges the shared recovery budget, then escalates once spent (#1474 review)", async () => {

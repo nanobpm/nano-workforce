@@ -136,7 +136,7 @@ async function verdict(
       recorded = await recordEviction(st);
     } catch (err) {
       // Unknown removal reason: a person may have dequeued it — escalate, never re-arm (issue #1465).
-      if (err instanceof RemovalReasonUnreadableError) return { landedVerdict: "waiting", landedDetail: err.message };
+      if (err instanceof RemovalReasonUnreadableError) return { landedVerdict: "waiting", landedDetail: err.message, mergeStatus: dequeuedMergeStatus("unknown") };
     }
     // Issue #1433 review: the failed group is still running — defer (keep waiting in the queue
     // window) rather than re-arm, so its eventual failure is counted against THIS enqueue.
