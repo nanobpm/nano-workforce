@@ -137,6 +137,8 @@ test("send-back → one bounded narrow-fix review round, then convergence", asyn
   const briefs: unknown[] = [];
   const engine = await boot({
     "pr.converge-gate": [GATE_ASSESS, GATE_CLEAR],
+    // The fix round runs on the head the assessor judged (a head change drops the brief, #1880).
+    "pr.capture-head": { roundEntryHead: HEAD },
     "pr.apply-closer-look-assessment": { convergeBlocked: true, convergeBlockReason: "sent back", convergeAckOnly: true, operatorFeedbackBrief: "## narrow fix", assessorDecision: "send-back" },
     "senior:pr-review": (job) => {
       briefs.push(job.variables.operatorFeedbackBrief);

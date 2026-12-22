@@ -328,6 +328,14 @@ A PR is **not** converged merely because there are zero reviews and zero
 comments. On the first round (or whenever Copilot's review is still pending)
 there is simply nothing to triage *yet*. In that case:
 
+- **Before you return `waiting`, read the newest review of the PR's CURRENT head
+  and every open review thread.** Get the head with
+  `gh pr view PR --repo OWNER/REPO --json headRefOid`, then check whether the newest
+  review (`.../reviews`, its `commit_id`) already targets that head, and list the open
+  threads (step 1's GraphQL query). If a review of the current head has landed, or any
+  thread is open, there IS something to triage: do the round (steps 2–5a) and return
+  `addressed` or `converged` instead. `waiting` is only correct when no review of the
+  current head exists yet and no thread is open.
 - Do **not** touch reviewer membership (see step 6) — the process's poller
   solicits the review for you.
 - Return **`waiting`** with a `summary` noting you are awaiting the review

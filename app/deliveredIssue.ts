@@ -489,6 +489,22 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
   return h ? [{ handle: h, confirmedIssue: isIssueUrl(v) }] : [];
 }
 
+/** The settle instance an interrupted start created under claim `token` (it carries the token as its
+ *  `settleClaim` variable), for {@link DeliveredIssuePassDeps.adopt}. The search is narrowed by VALUE, so
+ *  it is one engine read whose answer does not depend on how many settle instances are live: an unfiltered
+ *  name-only search fills its 100-row page once 100 settles are live, cannot prove absence, and would leave
+ *  every stale claim unrecoverable (#1534). `null` = no such instance; `undefined` = cannot tell. */
+export async function adoptSettleInstance(
+  engine: { searchVariables: (f: { name: string; value: string }) => Promise<readonly { name: string; value: string; processInstanceKey: string }[]> },
+  token: string,
+): Promise<string | null | undefined> {
+  const value = JSON.stringify(token);
+  const rows = await engine.searchVariables({ name: "settleClaim", value });
+  const hit = rows.find((r) => r.name === "settleClaim" && r.value === value);
+  if (hit) return String(hit.processInstanceKey);
+  return rows.length >= 100 ? undefined : null;
+}
+
 // ── `feature_issue_settles` store (db/migrations/254) ────────────────────────────────────────────
 
 /** Merged run incarnations with no settle row yet (an indexed anti-join, so the pass stays cheap), plus
