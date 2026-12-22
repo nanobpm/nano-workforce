@@ -2895,8 +2895,6 @@ export const WAIT_PROBE_PROCESS_ID = "wait-probe";
 /** The shared converge cell (`resources/processes/converge-cell.bpmn`) an agent node's converge/merge
  * enrollment calls (issue #1813). */
 export const CONVERGE_CELL_PROCESS_ID = "converge-cell";
-/** The connector worker's fixed result metadata, lifted out of the called converge cell. */
-const CONNECTOR_RESULT_VARS = ["connectorOutcome", "connectorDedupeKey", "connectorDetail"] as const;
 
 /** The shared work-SLA cell (`resources/processes/agent-work-sla.bpmn`) an `agent` node calls for its
  * activation-anchored SLA check loop (issue #1814). */
@@ -3349,7 +3347,7 @@ function enrollmentLines(el: string, nodeId: string, target: string, incoming: r
     // The caller node, so graph progress attributes a child incident onto `<el>_enroll`.
     `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
     // Only the connector's fixed result metadata comes back (node-local on the subProcess).
-    ...CONNECTOR_RESULT_VARS.map((v) => `            <zeebe:output source="=if (is defined(${v})) then ${v} else null" target="${v}" />`),
+    ...CONNECTOR_RESULT_LOCAL_VARS.map((v) => `            <zeebe:output source="=if (is defined(${v})) then ${v} else null" target="${v}" />`),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     ...incoming.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
