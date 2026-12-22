@@ -5,11 +5,25 @@
       <nano:shapes>
         <nano:shape id="ConvergeCellStartIn" name="Converge cell — start input">
           <nano:extend name="featureKey" type="string" optional="true" />
-          <nano:extend name="prKey" type="string" />
+          <nano:extend name="prKey" type="string" optional="true" />
           <nano:extend name="autoMerge" type="boolean" optional="true" />
           <nano:extend name="humanApproval" type="boolean" optional="true" />
           <nano:extend name="planKey" type="string" optional="true" />
           <nano:extend name="taskId" type="string" optional="true" />
+          <nano:extend name="target" type="string" optional="true" />
+          <nano:extend name="dedupeKey" type="string" optional="true" />
+          <nano:extend name="deliveryRunKey" type="string" optional="true" />
+          <nano:reference name="payload" ref="ConvergeEnrollPayload" optional="true" />
+          <nano:reference name="boundFacts" ref="ConvergeEnrollBoundFact" list="true" optional="true" />
+        </nano:shape>
+        <nano:shape id="ConvergeEnrollPayload" name="Delivery-graph enrollment payload">
+          <nano:extend name="pr" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="ConvergeEnrollBoundFact" name="Delivery-graph enrollment bound fact">
+          <nano:extend name="from" type="string" />
+          <nano:extend name="name" type="string" />
+          <nano:extend name="value" type="string" optional="true" />
+          <nano:extend name="skipped" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="ConvergeSliceIn" name="Converge epic slice PR — input">
           <nano:extend name="planKey" type="string" />
@@ -31,7 +45,15 @@
       <bpmn:incoming>cc_toKind</bpmn:incoming>
       <bpmn:outgoing>cc_toConverge</bpmn:outgoing>
       <bpmn:outgoing>cc_toConvergeSlice</bpmn:outgoing>
+      <bpmn:outgoing>cc_toDelivery</bpmn:outgoing>
     </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="enroll-delivery" name="Enroll delivery-graph PR (ledger-deduped)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.delivery-connector" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>cc_toDelivery</bpmn:incoming>
+      <bpmn:outgoing>cc_deliveryToEnd</bpmn:outgoing>
+    </bpmn:serviceTask>
     <bpmn:serviceTask id="converge-slice" name="Hand off epic slice to convergence loop">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.converge-slice" />
@@ -55,12 +77,17 @@
     <bpmn:endEvent id="End" name="Converging">
       <bpmn:incoming>cc_toEnd</bpmn:incoming>
       <bpmn:incoming>cc_sliceToEnd</bpmn:incoming>
+      <bpmn:incoming>cc_deliveryToEnd</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:sequenceFlow id="cc_toKind" sourceRef="Start" targetRef="cc_gw_kind" />
     <bpmn:sequenceFlow id="cc_toConverge" name="feature run" sourceRef="cc_gw_kind" targetRef="converge" />
     <bpmn:sequenceFlow id="cc_toConvergeSlice" name="epic slice" sourceRef="cc_gw_kind" targetRef="converge-slice">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(planKey) and planKey != null</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(planKey) and planKey != null and not(is defined(dedupeKey) and dedupeKey != null)</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="cc_toDelivery" name="delivery-graph node" sourceRef="cc_gw_kind" targetRef="enroll-delivery">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(dedupeKey) and dedupeKey != null</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="cc_deliveryToEnd" sourceRef="enroll-delivery" targetRef="End" />
     <bpmn:sequenceFlow id="cc_sliceToEnd" sourceRef="converge-slice" targetRef="End" />
     <bpmn:sequenceFlow id="cc_toEnd" sourceRef="converge" targetRef="End" />
   </bpmn:process>
@@ -77,6 +104,9 @@
         <bpmndi:BPMNLabel>
           <dc:Bounds x="202" y="76" width="78" height="14" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_enroll-delivery" bpmnElement="enroll-delivery">
+        <dc:Bounds x="366" y="400" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_converge-slice" bpmnElement="converge-slice">
         <dc:Bounds x="366" y="240" width="100" height="80" />
@@ -110,8 +140,21 @@
         <di:waypoint x="241" y="280" />
         <di:waypoint x="366" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="246" y="206" width="71" height="14" />
+          <dc:Bounds x="268" y="258" width="71" height="14" />
         </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_cc_toDelivery" bpmnElement="cc_toDelivery">
+        <di:waypoint x="241" y="145" />
+        <di:waypoint x="241" y="440" />
+        <di:waypoint x="366" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="246" y="346" width="88" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_cc_deliveryToEnd" bpmnElement="cc_deliveryToEnd">
+        <di:waypoint x="466" y="440" />
+        <di:waypoint x="584" y="440" />
+        <di:waypoint x="584" y="138" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_cc_sliceToEnd" bpmnElement="cc_sliceToEnd">
         <di:waypoint x="466" y="280" />

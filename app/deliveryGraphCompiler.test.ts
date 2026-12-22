@@ -4337,9 +4337,11 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   const el = elementForNode(r.bpmn, "impl");
   // The enrollment task exists INSIDE the agent node's subProcess, delegating to the canonical
   // connector worker (NOT a raw converge/merge job, NOT a second agent).
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_enroll" name="Enroll PR into convergence (converge-merge)">`), "the lowered enrollment task exists");
-  const enroll = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`), r.bpmn.indexOf(`</bpmn:serviceTask>`, r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`)));
-  assert(enroll.includes(`<zeebe:taskDefinition type="pr.delivery-connector" />`), "the enrollment delegates to the canonical connector worker");
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_enroll" name="Enroll PR into convergence (converge-merge)">`), "the lowered enrollment task exists");
+  const enroll = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`), r.bpmn.indexOf(`</bpmn:callActivity>`, r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`)));
+  assert(enroll.includes(`<zeebe:calledElement processId="converge-cell" propagateAllChildVariables="false" />`), "the enrollment calls the shared converge cell (#1813)");
+  assert(enroll.includes('target="deliveryRunKey"'), "the enrollment passes the delivery-run key into the called cell (#1813)");
+  for (const v of ["connectorOutcome", "connectorDedupeKey", "connectorDetail"]) assert(enroll.includes(`target="${v}" />`), `the cell returns ${v}`);
   // It is seated BETWEEN the contract gate's success flow and the node end: the gate no longer flows
   // straight to the end; the enrollment flows there instead.
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_enroll"`), "the contract-met success flow routes INTO the enrollment");
@@ -4377,8 +4379,8 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   }
   const end = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), r.bpmn.indexOf("</bpmn:endEvent>", r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`)));
   assert(!end.includes("Vok"), "the node end declares no resume flow that now targets the enrollment");
-  assert(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`) > r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), "the enrollment is inside the node subProcess");
-  assert(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`) < r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), "the enrollment precedes the node end");
+  assert(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`) > r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), "the enrollment is inside the node subProcess");
+  assert(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`) < r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), "the enrollment precedes the node end");
 });
 
 test("#962 converge-only (no merge) lowers to the review-only `converge` target", async () => {
@@ -4387,7 +4389,7 @@ test("#962 converge-only (no merge) lowers to the review-only `converge` target"
     edges: [],
   });
   const el = elementForNode(r.bpmn, "impl");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_enroll" name="Enroll PR into convergence (converge)">`), "converge-only lowers to the review-only target");
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_enroll" name="Enroll PR into convergence (converge)">`), "converge-only lowers to the review-only target");
   assert(!r.bpmn.includes("Enroll PR into convergence (converge-merge)"), "no merge without the merge flag");
 });
 
@@ -4583,8 +4585,8 @@ test("#1028 a converge/merge agent's lowered enrollment marks its self-bound pr 
   };
   const r = await compileOk(graph);
   const el = elementForNode(r.bpmn, "impl");
-  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`));
-  const bound = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`));
+  const bound = task.slice(0, task.indexOf("</bpmn:callActivity>"));
   assert(/target="boundFacts"/.test(bound), "the enrollment carries a boundFacts input");
   assert(bound.includes('status = "skipped"') || bound.includes("status = &quot;skipped&quot;"), "the self-bound fact keys off the node-local status");
   assert(bound.includes("skipped: true"), "a skipped agent's self-bound fact carries skipped: true");
