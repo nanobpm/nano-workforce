@@ -265,12 +265,11 @@ export class GithubHttpClient {
       let connected = false;
       const req = mod.request(url, { method, headers, agent: this.#agent, ...(signal ? { signal } : {}) }, (res) => {
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("error", (e) => reject(new GithubReadError(`github body read failed: ${errorText(e)}`)));
-        res.on("end", () => {
-          const h = res.headers;
+        const h = res.headers;
+        const status = res.statusCode ?? 0;
+        const settle = (): void =>
           resolve({
-            status: res.statusCode ?? 0,
+            status,
             statusText: res.statusMessage ?? "",
             headers: {
               get: (name: string) => {
@@ -280,7 +279,16 @@ export class GithubHttpClient {
             },
             body: Buffer.concat(chunks).toString("utf8"),
           });
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("error", (e) => {
+          // A non-2xx status and its headers (Retry-After, rate-limit quota) are already received:
+          // keep them so the caller records quota and honours Retry-After, instead of turning the
+          // response into a status-less transport error that is retried at once. The error body
+          // is best-effort only. A 2xx body that fails is still an error (its data is incomplete).
+          if (status < 200 || status > 299) settle();
+          else reject(new GithubReadError(`github body read failed: ${errorText(e)}`));
         });
+        res.on("end", settle);
       });
       const clear = () => {
         if (connectTimer) clearTimeout(connectTimer);

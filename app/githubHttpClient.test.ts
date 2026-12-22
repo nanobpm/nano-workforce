@@ -324,3 +324,19 @@ test("a failed token lookup is not cached: the next request looks the token up a
   assert.equal(lookups, 3, "only the successful lookup is cached");
   assert.deepEqual(fake.requests.map((r) => r.auth), [undefined, undefined, `Bearer ${FAKE_TOKEN}`, `Bearer ${FAKE_TOKEN}`]);
 });
+
+for (const status of [429, 403, 503]) {
+  test(`a ${status} whose body disconnects keeps its status and headers (no transport retry)`, async () => {
+    const fake = await fakeServer((_req, res) => {
+      res.writeHead(status, { "content-type": "application/json", "content-length": "1000", "retry-after": "7", "x-ratelimit-remaining": "0" });
+      res.write("{");
+      setTimeout(() => res.socket?.destroy(), 10);
+    });
+    cleanups.push(() => fake.close());
+    const c = client(fake, { connectRetries: 2 });
+    const r = await c.request({ path: "x", site: "test.partial-error-body" });
+    assert.equal(r.status, status);
+    assert.equal(r.headers.get("retry-after"), "7");
+    assert.equal(fake.requests.length, 1);
+  });
+}
