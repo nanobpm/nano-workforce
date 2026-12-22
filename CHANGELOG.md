@@ -1,3 +1,9 @@
+## [0.333.3](https://github.com/nanobpm/nano-workforce/compare/v0.333.2...v0.333.3) (2026-12-22)
+
+### Bug Fixes
+
+* **convergence:** review the final head before the round cap escalates ([#1879](https://github.com/nanobpm/nano-workforce/issues/1879)) ([ecbe96f](https://github.com/nanobpm/nano-workforce/commit/ecbe96f531893ea482e5a71a7fab56156f227d35)), closes [#1876](https://github.com/nanobpm/nano-workforce/issues/1876)
+
 ## [0.333.2](https://github.com/nanobpm/nano-workforce/compare/v0.333.1...v0.333.2) (2026-12-22)
 
 ### Bug Fixes
