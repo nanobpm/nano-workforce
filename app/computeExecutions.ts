@@ -20,6 +20,7 @@ import type { SqliteDb } from "@nanobpm/urban";
 import type { ComputeExecution, ComputeExecutionsPage } from "../nano-generated/api-io.d.ts";
 import { COMPUTE_FIRST_LOOKBACK_MS } from "./computeCollect.ts";
 import { applyFilters, COMMIT_STATUSES, COMPUTE_DIMENSIONS, type ComputeFilters, type ComputeRange, type ComputeRow, computeCollection, computeRows, UNKNOWN, windowOf } from "./computeUsage.ts";
+import { cockpitShellPath } from "./friction.ts";
 
 export type { ComputeExecution, ComputeExecutionsPage };
 
@@ -119,13 +120,12 @@ export function decodeCursor(raw: string | null | undefined): ParseResult<Execut
   return { ok: false, error: "cursor is invalid" };
 }
 
-/** The Cockpit focus route for a row (the route app/friction.ts `cockpitUrlFor` links to), naming the
+/** The Cockpit focus route for a row (the app-shell route from app/friction.ts `cockpitShellPath`), naming the
  *  row's agent run (`…/agent/<agentInstanceKey>`, parseHostCockpitTarget) so the Cockpit opens THAT
  *  run's history, not the newest one under the process. */
 export function transcriptPathFor(processInstanceKey: string | null, agentInstanceKey?: string | null): string | null {
   if (!processInstanceKey) return null;
-  const base = `/app/pages/cockpit#/cockpit/${encodeURIComponent(processInstanceKey)}`;
-  return agentInstanceKey ? `${base}/agent/${encodeURIComponent(agentInstanceKey)}` : base;
+  return cockpitShellPath(processInstanceKey, agentInstanceKey);
 }
 
 function toExecution(r: ComputeRow, nowMs: number): ComputeExecution {

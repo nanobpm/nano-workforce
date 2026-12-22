@@ -984,8 +984,16 @@ export interface CollectResult {
 
 /** A BROWSER-facing link to a run: the Cockpit page focused on the owning process instance. Never the
  *  protected history JSON endpoint, which 401s on navigation when a hook secret is configured. */
+/** The ONE canonical Cockpit link: the app SHELL's hash route (`/#/cockpit/<process>[/agent/<agent>]`),
+ *  app-relative so it survives a gateway prefix. Never `/app/pages/cockpit` — that is Urban's JSON
+ *  page-schema endpoint, so a link to it shows JSON instead of opening the Cockpit. */
+export function cockpitShellPath(processInstanceKey: string, agentInstanceKey?: string | null): string {
+  const base = `/#/cockpit/${encodeURIComponent(processInstanceKey)}`;
+  return agentInstanceKey ? `${base}/agent/${encodeURIComponent(agentInstanceKey)}` : base;
+}
+
 export function cockpitUrlFor(baseUrl: string, processInstanceKey: string): string {
-  return `${baseUrl}/app/pages/cockpit#/cockpit/${encodeURIComponent(processInstanceKey)}`;
+  return `${baseUrl}${cockpitShellPath(processInstanceKey)}`;
 }
 
 /** The ONE canonical run identity every signal source counts distinct runs by: the owning process

@@ -146,7 +146,7 @@ test("carries identifiers and a transcript link, never command text; expired or 
   const p = listComputeExecutions(db, { since: "7d", nowMs: NOW });
   const by = new Map(p.items.map((i) => [i.historyItemKey, i]));
   const fresh = by.get("fresh");
-  assertEquals([fresh?.history, fresh?.transcriptPath, fresh?.agentInstanceKey, fresh?.jobKey, fresh?.rootProcessInstanceKey, fresh?.stage], ["available", "/app/pages/cockpit#/cockpit/P1/agent/A", "A", "J1", "P1", "implement"]);
+  assertEquals([fresh?.history, fresh?.transcriptPath, fresh?.agentInstanceKey, fresh?.jobKey, fresh?.rootProcessInstanceKey, fresh?.stage], ["available", "/#/cockpit/P1/agent/A", "A", "J1", "P1", "implement"]);
   assertEquals([by.get("old")?.history, by.get("old")?.transcriptPath], ["expired", null]);
   assertEquals([by.get("orphan")?.history, by.get("orphan")?.transcriptPath], ["available", null]);
   for (const i of p.items) for (const k of Object.keys(i)) assert(!/output|argv|stdout|stderr|env|commandLine/i.test(k), `unexpected field ${k}`);

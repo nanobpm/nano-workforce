@@ -539,7 +539,7 @@ const execution = (over: Record<string, unknown> = {}) => ({
   jobKey: "J1",
   elementInstanceKey: "E1",
   history: "available",
-  transcriptPath: "/app/pages/cockpit#/cockpit/P1/agent/A",
+  transcriptPath: "/#/cockpit/P1/agent/A",
   ...over,
 });
 const execPage = (items: unknown[], over: Record<string, unknown> = {}) => ({ since: "24h", from: "", to: "", filters: { command: "npm" }, sort: "cpu", items, page: { totalItems: items.length, limit: 50, nextCursor: null }, collection: health(), ...over });
@@ -552,7 +552,7 @@ test("issue #1560: executions URL and app-root link resolution survive a gateway
 test("issue #1560: drilled executions render identifiers, counters and a transcript link — expired/unknown stay explicit", () => {
   const drill = { by: "command", key: "npm", sort: "cpu" };
   const html = renderExecutions(execPage([execution(), execution({ historyItemKey: "H1", history: "expired", transcriptPath: null, cpuSeconds: null, measurementState: "absent" })], { page: { totalItems: 2, limit: 50, nextCursor: "c2" } }), drill, { since: "24h", appRoot: "http://x/root" });
-  assert(html.includes('href="http://x/root/app/pages/cockpit#/cockpit/P1/agent/A"'), "transcript link");
+  assert(html.includes('href="http://x/root/#/cockpit/P1/agent/A"'), "transcript link");
   assert(html.includes("A1/H9"), "history item identity");
   assert(html.includes("history expired"), "expired history has no link");
   assert(html.includes("—"), "unmeasured is unknown, not zero");
@@ -581,7 +581,7 @@ test("issue #1560: clicking a breakdown row loads its filtered executions", asyn
     await settle();
     await settle();
     assert(urls.includes("http://x/app/api/compute/executions?since=24h&command=npm&sort=cpu"), urls.join(" "));
-    assert(host.querySelector('a[href="http://x/app/pages/cockpit#/cockpit/P1/agent/A"]'), "transcript link rendered");
+    assert(host.querySelector('a[href="http://x/#/cockpit/P1/agent/A"]'), "transcript link rendered");
   } finally {
     stop();
   }
