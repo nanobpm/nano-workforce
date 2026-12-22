@@ -728,7 +728,7 @@ test("run links are browser-facing cockpit links, never the protected history JS
     } as any;
     await collectFriction({ data, engine, sweepKey: "SL", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const row = data.source().db.all<{ run_url: string }>("SELECT run_url FROM friction_signals WHERE sweep_key = 'SL'")[0];
-    assertEquals(row?.run_url, "http://h/app/pages/cockpit#/cockpit/P9");
+    assertEquals(row?.run_url, "http://h/#/cockpit/P9");
   });
 });
 
@@ -743,8 +743,8 @@ test("failed-job and incident signals carry cockpit run links for their process 
     await collectFriction({ data, engine, sweepKey: "SJ", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = data.source().db.all<{ kind: string; run_url: string }>("SELECT kind, run_url FROM friction_signals WHERE sweep_key = 'SJ' ORDER BY kind");
     assertEquals(rows.map((r) => [r.kind, r.run_url]), [
-      ["failed_job", "http://h/app/pages/cockpit#/cockpit/P7"],
-      ["incident", "http://h/app/pages/cockpit#/cockpit/P8"],
+      ["failed_job", "http://h/#/cockpit/P7"],
+      ["incident", "http://h/#/cockpit/P8"],
     ]);
   });
 });

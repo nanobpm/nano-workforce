@@ -178,6 +178,32 @@ d8ctl … compute tests --since=7d --repo=owner/name          # repos[].gibSecon
 workers are not upgraded yet shows `memoryCoverage` 0 and `gibSeconds` null, never 0. Use
 `--repo=unknown` to inspect commands with no repository.
 
+## Drilling into executions (issue #1560)
+
+`app/computeExecutions.ts` lists the individual commands behind an aggregate, from the same rows
+and filters as the summary and breakdown, so a filtered list always adds up to the filtered total.
+
+```sh
+d8ctl … compute executions --since=24h --command=npm --sort=cpu --limit=20
+d8ctl … compute executions --since=7d --repo=owner/name --status=DISCARDED --sort=rss --cursor=<page.nextCursor>
+```
+
+- `sort` is `cpu`, `wall` or `rss`, most expensive first. Unmeasured commands (and measured ones
+  with no RSS) sort last: unknown is not zero. Ties break on the Agent History identity
+  (`agentInstanceKey`, `historyItemKey`), so the order is total and stable.
+- Pagination is keyset: pass the previous page's `page.nextCursor`. A command collected between two
+  page reads never shifts or repeats rows. `limit` is 1–200 (default 50).
+- Filter values are validated: `status` must be `PENDING`, `COMMITTED`, `DISCARDED` or `unknown`,
+  `repoSource` one of `process`, `root`, `ambiguous`, `unlinked`; a blank or unknown value is a 400.
+- Each row carries identifiers (agent instance, history item, process, root process, definition,
+  job, element instance), classification and counters. It never carries the command, its output or
+  environment. `transcriptPath` is the Cockpit route focused on the owning process and the row's agent run
+  (`#/cockpit/<process>/agent/<agentInstanceKey>`, which opens that run's history), which reads the
+  history through its own guarded door. Once the item is older than the engine's history retention
+  (`history: "expired"`) or the row has no process, the link is null.
+- Velocity: click a breakdown row's value to list its executions, re-sort them, page through them (a cursor keeps page 1's time window)
+  and open the transcript.
+
 ## Attribution (issue #1558)
 
 `app/computeAttribution.ts` is the ONE read that attributes the projection to deliveries, workflow

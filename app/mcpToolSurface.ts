@@ -143,8 +143,13 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * RAISE PROVENANCE — 77 → 78 (issue 1703): the read-only `listStewardEligibility` door (why each
  * open escalation is or is not eligible for the escalation steward). Read/orient doors stay exposed
  * per the x-mcp convention. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 78 → 79 (issue 1560): the read-only `listComputeExecutions` door (the
+ * individual commands behind a compute aggregate, agent-visible via d8ctl `compute executions`, so
+ * not x-mcp excluded). Read/orient doors stay exposed per the x-mcp convention. Deliberate,
+ * documented growth.
  */
-export const MCP_TOOL_COUNT_BUDGET = 78;
+export const MCP_TOOL_COUNT_BUDGET = 79;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -280,8 +285,11 @@ export const MCP_TOOL_COUNT_BUDGET = 78;
  * RAISE PROVENANCE — 114_800 → 115_000 (issue 1726): the `@nanobpm/urban` 0.110 → 0.112 bump (needed
  * for the manifest `agentic.mode` key) changes the runtime's tool projection by a few bytes with no
  * app-side schema change. Measured 114,808 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 115_000 → 116_200 (issue 1560): the read-only `listComputeExecutions` door
+ * (see MCP_TOOL_COUNT_BUDGET). Measured 115,967 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 115_000;
+export const MCP_SURFACE_BYTES_BUDGET = 116_200;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

@@ -80,6 +80,13 @@ export interface ComputeRow {
   processKey: string | null;
   rootKey: string | null;
   runKey: string | null;
+  /** Agent History identity of the command's TOOL_RESULT item (issue #1560 drill-down): the primary key
+   *  of the projection, plus the job/element/definition it ran under. Identifiers only, never content. */
+  agentInstanceKey: string;
+  historyItemKey: string;
+  jobKey: string | null;
+  elementInstanceKey: string | null;
+  processDefinitionId: string | null;
 }
 
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -205,8 +212,12 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     memory_covered_ms: number | null;
     job_key: string | null;
     activation_key: string | null;
+    agent_instance_key: string;
+    history_item_key: string;
+    element_instance_key: string | null;
+    process_definition_id: string | null;
   }>(
-    `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
+    `SELECT u.agent_instance_key, u.history_item_key, u.element_instance_key, u.process_definition_id, u.produced_at, u.command_family, u.command_kind, u.command_scope,
             u.process_instance_key, u.root_process_instance_key,
             a.job_type AS agent,
             CASE WHEN COALESCE(ac.n, 0) <= 1 AND a.worker_changed_at IS NULL
@@ -248,6 +259,11 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     processKey: r.process_instance_key,
     rootKey: r.root_process_instance_key,
     runKey: r.job_key ?? r.activation_key,
+    agentInstanceKey: r.agent_instance_key,
+    historyItemKey: r.history_item_key,
+    jobKey: r.job_key,
+    elementInstanceKey: r.element_instance_key,
+    processDefinitionId: r.process_definition_id,
     };
   });
 }

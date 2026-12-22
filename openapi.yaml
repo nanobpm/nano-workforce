@@ -1874,6 +1874,52 @@ components:
         by: { type: string, enum: [command, kind, scope, repo, model, agent, worker, stage, status, repoSource] }
         groups: { type: array, items: { $ref: "#/components/schemas/ComputeGroup" } }
         collection: { $ref: "#/components/schemas/ComputeCollection" }
+    ComputeExecution:
+      type: object
+      required: [producedAt, command, kind, scope, repo, repoSource, model, agent, worker, stage, status, measurementState, cpuSeconds, wallSeconds, maxRssBytes, agentInstanceKey, historyItemKey, processInstanceKey, rootProcessInstanceKey, processDefinitionId, jobKey, elementInstanceKey, history, transcriptPath]
+      properties:
+        producedAt: { type: string }
+        command: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        repo: { type: string }
+        repoSource: { type: string }
+        model: { type: string }
+        agent: { type: string }
+        worker: { type: string }
+        stage: { type: string }
+        status: { type: string }
+        measurementState: { type: string }
+        cpuSeconds: { type: number, nullable: true }
+        wallSeconds: { type: number, nullable: true }
+        maxRssBytes: { type: number, nullable: true }
+        agentInstanceKey: { type: string }
+        historyItemKey: { type: string }
+        processInstanceKey: { type: string, nullable: true }
+        rootProcessInstanceKey: { type: string, nullable: true }
+        processDefinitionId: { type: string, nullable: true }
+        jobKey: { type: string, nullable: true }
+        elementInstanceKey: { type: string, nullable: true }
+        history: { type: string, enum: [available, expired] }
+        transcriptPath: { type: string, nullable: true, description: "App-relative Cockpit route focused on the owning process and this row's agent run; null once the history expired or the row is unlinked." }
+    ComputeExecutionsPage:
+      type: object
+      required: [since, from, to, filters, sort, items, page, collection]
+      properties:
+        since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
+        from: { type: string }
+        to: { type: string }
+        filters: { type: object, additionalProperties: { type: string } }
+        sort: { type: string, enum: [cpu, wall, rss] }
+        items: { type: array, items: { $ref: "#/components/schemas/ComputeExecution" } }
+        page:
+          type: object
+          required: [totalItems, limit, nextCursor]
+          properties:
+            totalItems: { type: integer, description: "Rows matching the filters in the window (all pages)." }
+            limit: { type: integer }
+            nextCursor: { type: string, nullable: true, description: "Opaque cursor for the next page; null on the last page." }
+        collection: { $ref: "#/components/schemas/ComputeCollection" }
     ComputeTestEconomics:
       type: object
       description: Test economics (issue 1707, app/computeTestEconomics.ts). CPU/wall/RSS aggregate measured test commands only (unmeasured is unknown, not zero); unattributed tests stay in the `unknown` repo; `unavailable` names dimensions the projection does not record. Candidates are advisory and never claim savings across different test populations.
@@ -8165,6 +8211,121 @@ paths:
                 $ref: "#/components/schemas/ComputeBreakdown"
         "400":
           description: Unknown range or dimension.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /compute/executions:
+    get:
+      operationId: listComputeExecutions
+      x-cli:
+        command: [compute, executions]
+        table:
+          columns: [producedAt, command, kind, repo, agent, stage, status, cpuSeconds, wallSeconds, maxRssBytes, agentInstanceKey, historyItemKey, history]
+      summary: The individual foreground Bash commands behind a compute aggregate (issue 1560) — most expensive first by CPU, wall time or max RSS (unmeasured last), with stable keyset pagination. Each row carries workflow/agent/Agent History identifiers, classification and counters (never the command, its output or environment) and a Cockpit link to its transcript while the engine retains the history (`history` is `expired` after). Same window and filters as getComputeSummary.
+      security:
+        - hookSecret: []
+        - {}
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d", "90d"]
+          description: "The range (default 24h)."
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [cpu, wall, rss]
+          description: "Order by CPU time, wall time or max RSS, descending (default cpu)."
+        - name: limit
+          in: query
+          required: false
+          schema: { type: string }
+          example: "50"
+          description: "Page size, 1-200 (default 50). A blank value is rejected (400)."
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+          example: "WzEwMDAsIkEiLCJoIl0"
+          description: "The `page.nextCursor` of the previous page; it carries page 1's time window, so later pages read the same window. A blank or foreign-range cursor is rejected (400)."
+        - name: command
+          in: query
+          required: false
+          schema: { type: string }
+          example: "npm"
+          description: "Only commands whose command is this value (`unknown` selects unattributed ones)."
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string }
+          example: "test"
+          description: "Only commands whose kind is this value (`unknown` selects unattributed ones)."
+        - name: scope
+          in: query
+          required: false
+          schema: { type: string }
+          example: "workspace"
+          description: "Only commands whose scope is this value (`unknown` selects unattributed ones)."
+        - name: repo
+          in: query
+          required: false
+          schema: { type: string }
+          example: "owner/repo"
+          description: "Only commands whose repo is this value (`unknown` selects unattributed ones)."
+        - name: model
+          in: query
+          required: false
+          schema: { type: string }
+          example: "unknown"
+          description: "Only commands whose model is this value (`unknown` selects unattributed ones)."
+        - name: agent
+          in: query
+          required: false
+          schema: { type: string }
+          example: "senior:feature"
+          description: "Only commands whose agent is this value (`unknown` selects unattributed ones)."
+        - name: worker
+          in: query
+          required: false
+          schema: { type: string }
+          example: "worker-1"
+          description: "Only commands whose worker is this value (`unknown` selects unattributed ones)."
+        - name: stage
+          in: query
+          required: false
+          schema: { type: string }
+          example: "implement"
+          description: "Only commands whose stage is this value (`unknown` selects unattributed ones)."
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [PENDING, COMMITTED, DISCARDED, unknown] }
+          description: "Only commands with this commit status."
+        - name: repoSource
+          in: query
+          required: false
+          schema: { type: string, enum: [process, root, ambiguous, unlinked] }
+          description: "Only commands whose repo was resolved this way."
+      responses:
+        "200":
+          description: One page of executions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeExecutionsPage"
+        "400":
+          description: Unknown range, sort, limit, cursor or filter value.
           content:
             application/json:
               schema:
