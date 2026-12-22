@@ -13,6 +13,7 @@ import { confirmMergedOnGitHub } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordMergeVerified } from "../../app/mergedTruth.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { wakeOnMerge } from "../../app/readinessWake.ts";
 import { releasePrRunLock } from "../../app/repoLockStore.ts";
 import { maybeStartRetro } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -132,6 +133,11 @@ export function makeHandler(confirm: ConfirmMerged = boundedConfirmMerged, retry
     // The PR run's terminal edge (issue #1316): free the repo lock it carried from the convergence
     // loop into the merge stage, and grant the next waiter. Idempotent (no row → no-op).
     await releasePrRunLock(app.data, app.engine, prKey);
+
+    // Issue #1808: wake every run waiting on this PR (or the issue it closed) now, instead of on its
+    // next backed-off probe. Last, after the lock release: its closing-issue lookup is a GitHub read
+    // that must never delay freeing the repo lock. Best-effort: the probe timer stays the backstop.
+    await wakeOnMerge(app.data, app.engine, prKey, (m) => app.log.warn(m));
 
     return {};
   };

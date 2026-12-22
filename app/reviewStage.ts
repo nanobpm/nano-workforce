@@ -19,6 +19,7 @@ import { type PullRequest, prs, prsTracking } from "./prSubmit.ts";
 import { abandonClosedPr, headReviewState, recordTerminationProvenance, releasePrRunLockBestEffort, terminatePrLoop } from "./prTermination.ts";
 import { READINESS_READY_MESSAGE } from "./readiness.ts";
 import { clearReadinessWait, readinessCorrelationKey, WAIT_KEY_HELD_SQL } from "./readinessWait.ts";
+import { wakeOnMerge } from "./readinessWake.ts";
 import { recordRebaseDecision } from "./rebaseReviewCarry.ts";
 import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
 import { maybeStartRetro } from "./retro.ts";
@@ -665,6 +666,9 @@ export async function retireTerminalReviewWait(
     // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
     // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
     await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
+    // Issue #1808: an out-of-band merge never reaches `pr.mark-merged`, so wake the runs blocked on
+    // this PR (or the issues it closes) here too — the same canonical helper. Best-effort.
+    await wakeOnMerge(data, engine, pr.pr_key);
     // Reuse the merged-completion side effect `pr.mark-merged`/`pr.finalize` run: an externally
     // merged PR may be its plan's last to settle, so its automatic retrospective must still start.
     // `maybeStartRetro` is best-effort and never throws.

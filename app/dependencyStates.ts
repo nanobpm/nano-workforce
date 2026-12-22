@@ -34,8 +34,11 @@ export interface DependencyRef {
 export type DependencyGraphqlPost = (query: string) => Promise<unknown>;
 
 
+/** The ONE canonical handle key: GitHub slugs are case-insensitive, so every map (cache, queue,
+ * in-flight, fence) keys on the lower-cased handle — two casings of one dependency never split into
+ * separate entries that a {@link DependencyStateBatcher.forget} fence could leave stranded (PR #1867). */
 function handleOf(ref: DependencyRef): string {
-  return `${ref.repo}#${ref.number}`;
+  return `${ref.repo}#${ref.number}`.toLowerCase();
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -127,7 +130,8 @@ export class DependencyStateBatcher {
   }
 
   /** The state of `ref`: cached, or from the next batched query. `null` = the batch could not say. */
-  lookup(ref: DependencyRef): Promise<DependencyState | null> {
+  lookup(input: DependencyRef): Promise<DependencyState | null> {
+    const ref: DependencyRef = { repo: input.repo.toLowerCase(), number: input.number };
     const handle = handleOf(ref);
     const hit = this.#cache.get(handle);
     if (hit !== undefined && (hit.state === "closed" || this.#now() - hit.at < this.#ttlMs)) return Promise.resolve(hit.state);
@@ -146,11 +150,25 @@ export class DependencyStateBatcher {
     return p;
   }
 
+  /** Drop the cached state of `repo#number` (case-insensitive) so the next lookup reads fresh — the
+   * merge wake calls this so a woken probe never reuses a pre-merge `pending` (PR #1867 review). */
+  forget(repo: string, number: number): void {
+    const want = handleOf({ repo, number });
+    this.#cache.delete(want);
+    // Fence a read already SENT: later lookups start a fresh read instead of joining it, and its
+    // (pre-wake) answer is never cached. A read still queued (unsent) will read post-wake state anyway.
+    // The fence is read IDENTITY (the sent read's promise no longer owns `#inflight`), so no
+    // unbounded or evictable per-handle counter can desync from an outstanding read (PR #1867 review).
+    if (!this.#queue.has(want)) this.#inflight.delete(want);
+  }
+
   async #flush(): Promise<void> {
     this.#timer = undefined;
     const queue = this.#queue;
     this.#queue = new Map();
     const refs = [...queue.values()].map((w) => w[0].ref);
+    // The promise each sent read owns; `forget` fences a read by removing it from `#inflight`.
+    const owners = new Map([...queue.keys()].map((h) => [h, this.#inflight.get(h)]));
     let states = new Map<string, DependencyState | null>();
     try {
       const { query, aliases } = dependencyStatesQuery(refs);
@@ -162,8 +180,9 @@ export class DependencyStateBatcher {
     if (this.#cache.size >= CACHE_MAX) this.#cache.clear();
     for (const [handle, waiters] of queue) {
       const state = states.get(handle) ?? null;
-      if (state !== null) this.#cache.set(handle, { state, at });
-      this.#inflight.delete(handle);
+      const fenced = this.#inflight.get(handle) !== owners.get(handle);
+      if (state !== null && !fenced) this.#cache.set(handle, { state, at });
+      if (!fenced) this.#inflight.delete(handle);
       for (const w of waiters) w.resolve(state);
     }
   }
