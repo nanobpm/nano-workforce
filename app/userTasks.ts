@@ -19,7 +19,7 @@
 // it open.
 import type { DataLayer } from "@nanobpm/urban";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
-import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
+import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, isSettleEscalationJobKey } from "./deliveredIssue.ts";
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryHumanElement } from "./deliveryHuman.ts";
 import { FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, type FeatureEscalationRow } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT } from "./followUps.ts";
@@ -540,6 +540,8 @@ export function latestOpenEscalationQuestion(rows: readonly PrEscalationRow[]): 
 export function latestFeatureEscalationQuestion(rows: readonly FeatureEscalationRow[]): string | null {
   let latest: FeatureEscalationRow | undefined;
   for (const r of rows) {
+    // A settle instance's question belongs only to its own task (issue #1748).
+    if (isSettleEscalationJobKey(r.job_key)) continue;
     if (!latest || r.id > latest.id) latest = r;
   }
   return latest?.question ?? null;

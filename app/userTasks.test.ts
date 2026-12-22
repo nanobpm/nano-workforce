@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
+import { settleEscalationJobKey } from "./deliveredIssue.ts";
 import { DELIVERY_HUMAN_ELEMENT } from "./deliveryHuman.ts";
 import type { PlanReview } from "./plan.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
@@ -333,6 +334,15 @@ test("latestFeatureEscalationQuestion: picks the newest audit row (highest id), 
     { id: 5, feature_key: "o/r#1", question: "middle", created_at: "t2", job_key: "j2" },
   ];
   assertEquals(latestFeatureEscalationQuestion(rows), "newest");
+});
+
+test("#1748: latestFeatureEscalationQuestion ignores a settle instance's question (it never replaces a successor run's)", () => {
+  const rows = [
+    { id: 4, feature_key: "o/r#1", question: "successor implementation question", created_at: "t0", job_key: "j-succ" },
+    { id: 9, feature_key: "o/r#1", question: "older settlement re-escalated", created_at: "t1", job_key: settleEscalationJobKey("700", "j-settle") },
+  ];
+  assertEquals(latestFeatureEscalationQuestion(rows), "successor implementation question");
+  assertEquals(latestFeatureEscalationQuestion([rows[1]!]), null);
 });
 
 test("latestFeatureEscalationQuestion: null when the feature has no recorded escalation", () => {
