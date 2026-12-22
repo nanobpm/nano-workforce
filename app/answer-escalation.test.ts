@@ -771,3 +771,22 @@ test("parseScopeRulings drops entries whose issue/material are missing or mistyp
   ]);
   assertEquals(parseScopeRulings(raw).map((r) => r.issue), [null, 7]);
 });
+
+// Copilot review of #1809: `pr.scope-rulings` trusts only a COMMITTED adjudication, so the
+// adjudication write must never autocommit INTO another handler's suspended transaction (a rollback
+// there would undo it after the escalation is retired). It must wait for the process-wide queue.
+test("the adjudication write waits for the serial queue — never joins another handler's open transaction (#1809 review)", async () => {
+  const { serialSection } = await import("../app/serialTx.ts");
+  const rows = [{ id: 7, pr_key: "o/r#1", status: "open", question: "Which retry cap?" }];
+  const { app, adjudications } = fakeApp(rows);
+  let release: () => void = () => {};
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const job = { processInstanceKey: "pi-1", variables: { prKey: "o/r#1", answer: "Cap at 5.", answerContext: "convergence" } };
+  const run = handler(job as any, app as any);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assertEquals(adjudications.length, 0, "no adjudication write while another handler holds the queue");
+  release();
+  await held;
+  await run;
+  assertEquals(adjudications.length, 1, "the adjudication is recorded once the queue is free");
+});
