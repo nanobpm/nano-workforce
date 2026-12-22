@@ -34,6 +34,7 @@ import { reconcileEscalationInbox } from "./app/escalationPasses.ts";
 import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/github.ts";
 import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
+import { withCompleteFailureClassifier } from "./app/jobLock.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { pollReviews } from "./app/reviewStage.ts";
@@ -91,13 +92,18 @@ const engineAddress = resolveEngineAddress();
 const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
 // Built through urban's `createClient` seam so the client uses urban's MEASURING fetch: the friction
 // sweep's paged reads then charge transport-measured `responseBytes`, not a JSON estimate (#1536).
-const engine = await createNanoSdkEngineClient({
+// Issue #1727: every worker's failed `complete` is classified (lock-expired / not-found / conflict /
+// transport) and counted at urban's completion seam.
+const engine = withCompleteFailureClassifier(
+  await createNanoSdkEngineClient({
   restAddress: engineAddress.restAddress,
   log: host.log,
   // Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
   // reported on /app/api/version — a REST fallback must be visible.
-  createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
-});
+    createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
+  }),
+  host.log,
+);
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),

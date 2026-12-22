@@ -18,7 +18,7 @@ import { setTimeout as sleepTimer } from "node:timers/promises";
 // quota so ~20+ loops on one token stop outrunning 5,000 requests/hour.
 
 import { attributedSite, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, urlPool, usedDelta } from "./githubUsage.ts";
-import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, recordJobLockOverrun } from "./jobLock.ts";
+import { classifyJobRun, jobLockTimeoutMs, jobRetryDeadline, noteJobLockOverrun, recordJobLockOverrun } from "./jobLock.ts";
 
 export type GithubFailureCause =
   | "rate-limit"
@@ -900,6 +900,9 @@ export function retryingGithubWorker<J, A, R>(
       const elapsedMs = now() - startedAt;
       if (jobType !== null && classifyJobRun(jobType, elapsedMs) === "lock-expired") {
         const total = recordJobLockOverrun(jobType);
+        // Issue #1727: let the completion seam classify this job's 404 as `lock-expired`.
+        const jobKey = job !== null && typeof job === "object" ? Reflect.get(job, "jobKey") : undefined;
+        if (typeof jobKey === "string" && jobKey !== "") noteJobLockOverrun(jobKey);
         logJobLockOverrun(app, { jobType, elapsedMs, lockTimeoutMs: jobLockTimeoutMs(jobType), overrunsForType: total });
       }
     }

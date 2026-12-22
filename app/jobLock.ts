@@ -11,7 +11,7 @@
 //  2. A handler that still overruns its lock is CLASSIFIED (`lock-expired`) and counted per job type,
 //     so the 404 rate is visible ({@link jobLockOverrunCounts}) instead of only an upstream error line.
 import { readFileSync } from "node:fs";
-import type { AppManifest } from "@nanobpm/urban";
+import type { AppManifest, CompleteFailure, EngineClient, RegisterWorkerOptions } from "@nanobpm/urban";
 
 const APP_MANIFEST: AppManifest = JSON.parse(readFileSync(new URL("../nano.app.json", import.meta.url), "utf8"));
 
@@ -61,4 +61,92 @@ export function jobLockOverrunCounts(): Record<string, number> {
 /** Test seam: reset the in-process counters. */
 export function resetJobLockOverrunCounts(): void {
   overruns.clear();
+}
+
+// ── Completion-seam classification (issue #1727) ──────────────────────────────────────────────────
+// urban (>= 0.113.2) hands every failed `job.complete` to a `registerWorker` `onCompleteFailure` hook
+// with its HTTP status. The app classifies it there, so the counter covers EVERY failed completion, not
+// only the lock overruns the worker wrapper can see. The wrapper's overrun record (by job key) is what
+// tells an expired lock apart from a cancelled/terminated instance or a duplicate delivery.
+
+/** Why a completion failed. `lock-expired`: the handler overran its lock (the engine re-activated the
+ * job). `not-found`: a 404 with no overrun — the instance was cancelled/terminated, or another delivery
+ * already completed the job. `conflict`: a 409 — a duplicate completion. `transport`: anything else. */
+export type CompleteFailureCause = "lock-expired" | "not-found" | "conflict" | "transport";
+
+const OVERRUN_KEYS_MAX = 1_000;
+const overrunJobKeys = new Set<string>();
+
+/** Remember that the job `jobKey` overran its lock, so its failed completion classifies as `lock-expired`. */
+export function noteJobLockOverrun(jobKey: string): void {
+  overrunJobKeys.add(jobKey);
+  if (overrunJobKeys.size > OVERRUN_KEYS_MAX) {
+    const oldest = overrunJobKeys.values().next().value;
+    if (oldest !== undefined) overrunJobKeys.delete(oldest);
+  }
+}
+
+/** Classify one failed completion from its HTTP status and job key (consumes the overrun record). */
+export function classifyCompleteFailure(status: number | undefined, jobKey: string): CompleteFailureCause {
+  const overran = overrunJobKeys.delete(jobKey);
+  if (status === 404) return overran ? "lock-expired" : "not-found";
+  if (status === 409) return "conflict";
+  return "transport";
+}
+
+const completeFailures = new Map<string, number>();
+
+/** Count one failed completion for `jobType` with `cause`; returns the running total for that pair. */
+export function recordCompleteFailure(jobType: string, cause: CompleteFailureCause): number {
+  const key = `${jobType}:${cause}`;
+  const n = (completeFailures.get(key) ?? 0) + 1;
+  completeFailures.set(key, n);
+  return n;
+}
+
+/** Failed completions, keyed `<jobType>:<cause>`. */
+export function completeFailureCounts(): Record<string, number> {
+  return Object.fromEntries(completeFailures);
+}
+
+/** Test seam: reset the completion-failure counters and overrun records. */
+export function resetCompleteFailureCounts(): void {
+  completeFailures.clear();
+  overrunJobKeys.clear();
+}
+
+type Log = (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
+
+/** The `onCompleteFailure` hook: classify, count and log one failed completion. */
+export function makeCompleteFailureHook(log: Log): NonNullable<RegisterWorkerOptions["onCompleteFailure"]> {
+  return (failure: CompleteFailure): void => {
+    const { job, status } = failure;
+    const cause = classifyCompleteFailure(status, job.jobKey);
+    const total = recordCompleteFailure(job.jobType, cause);
+    log("warn", `complete ${job.jobType} failed (${cause})`, {
+      jobKey: job.jobKey,
+      processInstanceKey: job.processInstanceKey,
+      status,
+      cause,
+      failuresForTypeAndCause: total,
+    });
+  };
+}
+
+/** Wrap `engine` so every worker it registers carries the completion-failure hook (a caller's own hook
+ * still runs after it). Mutates and returns the same client, so every holder shares the wiring. */
+export function withCompleteFailureClassifier<E extends Pick<EngineClient, "registerWorker">>(engine: E, log: Log): E {
+  const register = engine.registerWorker.bind(engine);
+  const hook = makeCompleteFailureHook(log);
+  engine.registerWorker = (jobType, handler, options) => {
+    const own = options?.onCompleteFailure;
+    return register(jobType, handler, {
+      ...options,
+      onCompleteFailure: async (failure) => {
+        hook(failure);
+        if (own) await own(failure);
+      },
+    });
+  };
+  return engine;
 }

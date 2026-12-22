@@ -4,14 +4,20 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import { GITHUB_CALL_DEADLINE_MS, githubFetch, retryingGithubWorker, scopedReadRetry } from "./githubTransient.ts";
+import type { RegisterWorkerOptions } from "@nanobpm/urban";
 import {
+  classifyCompleteFailure,
   classifyJobRun,
+  completeFailureCounts,
   jobLockOverrunCounts,
   jobLockTimeoutMs,
   jobRetryDeadline,
   LOCK_SAFETY_MARGIN_MS,
+  noteJobLockOverrun,
+  resetCompleteFailureCounts,
   resetJobLockOverrunCounts,
   SDK_DEFAULT_JOB_TIMEOUT_MS,
+  withCompleteFailureClassifier,
 } from "./jobLock.ts";
 
 test("jobLockTimeoutMs derives the lock from the manifest, else the SDK default", () => {
@@ -148,4 +154,37 @@ test("a caller signal is combined with the remaining lock budget at the token tr
   await assertRejects(() => handler({ jobType: "pr.finalize" }, { log: { warn: () => {} } }));
   assert(aborted !== undefined, "the lock budget must abort the read despite the caller signal");
   assert(Date.now() - started < 5_000);
+});
+
+test("classifyCompleteFailure tells an expired lock from a cancelled instance, a conflict and transport (#1727)", () => {
+  resetCompleteFailureCounts();
+  noteJobLockOverrun("k1");
+  assertEquals(classifyCompleteFailure(404, "k1"), "lock-expired");
+  assertEquals(classifyCompleteFailure(404, "k1"), "not-found"); // the overrun record is consumed
+  assertEquals(classifyCompleteFailure(409, "k2"), "conflict");
+  assertEquals(classifyCompleteFailure(undefined, "k3"), "transport");
+  assertEquals(classifyCompleteFailure(503, "k4"), "transport");
+});
+
+test("withCompleteFailureClassifier hooks every registered worker and keeps the caller's hook (#1727)", async () => {
+  resetCompleteFailureCounts();
+  const seen: unknown[] = [];
+  let captured: RegisterWorkerOptions | undefined;
+  const engine = {
+    registerWorker: async (jobType: string, _h: unknown, options?: RegisterWorkerOptions) => {
+      captured = options;
+      return { jobType, unsubscribe: async () => {} };
+    },
+  };
+  const logs: string[] = [];
+  withCompleteFailureClassifier(engine, (_l, msg) => logs.push(msg));
+  await engine.registerWorker("pr.finalize", () => undefined, { timeoutMs: 5, onCompleteFailure: (f) => void seen.push(f.status) });
+  assertEquals(captured?.timeoutMs, 5);
+  noteJobLockOverrun("j1");
+  const job = { jobKey: "j1", jobType: "pr.finalize", variables: {} };
+  await captured?.onCompleteFailure?.({ job, status: 404, cause: new Error("404") });
+  await captured?.onCompleteFailure?.({ job: { ...job, jobKey: "j2" }, status: 404, cause: new Error("404") });
+  assertEquals(completeFailureCounts(), { "pr.finalize:lock-expired": 1, "pr.finalize:not-found": 1 });
+  assertEquals(seen, [404, 404]);
+  assertEquals(logs[0], "complete pr.finalize failed (lock-expired)");
 });
