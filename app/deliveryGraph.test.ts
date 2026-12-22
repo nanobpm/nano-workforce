@@ -3425,8 +3425,8 @@ test("#1000 wait[issue]: a late-bound target must name a declared fact threaded 
   assert(!threaded.some((e) => e.code === "unbound-pr"), JSON.stringify(threaded));
 });
 
-test("#1000 wait emits: a pr-typed reserved fact (mergedSha/prCount) is rejected on every wait shape", () => {
-  for (const name of ["mergedSha", "prCount"]) {
+test("#1000 wait emits: a pr-typed reserved fact (mergedSha/prCount/releasedTag) is rejected on every wait shape", () => {
+  for (const name of ["mergedSha", "prCount", "releasedTag"]) {
     for (const wait of [
       { kind: "pr", target: "o/r#1" },
       { kind: "issue", target: "o/r#1", match: { issueState: "closed-by-pr-merged" } },

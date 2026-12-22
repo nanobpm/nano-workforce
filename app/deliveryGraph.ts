@@ -34,6 +34,15 @@ import { isResolvableRepo } from "./repoEnvelope.ts";
  * single source of truth for "which kinds are legal" so the validator and any future compiler agree. */
 export const DELIVERY_NODE_KINDS = ["agent", "wait", "human", "connector"] as const;
 
+/** Wait-emit fact names that `factSourceVar` (deliveryGraphCompiler.ts) sources from their OWN dedicated
+ * probe output ahead of the declared type — the ONE list both the validator and the compiler read, so a
+ * new reserved name cannot be sourced by name yet slip through the `pr`-typed-emit guard (#1887 review). */
+export const WAIT_RESERVED_FACT_NAMES = ["mergedSha", "prCount", "releasedTag"] as const;
+export type WaitReservedFactName = (typeof WAIT_RESERVED_FACT_NAMES)[number];
+export function isWaitReservedFactName(name: string): name is WaitReservedFactName {
+  return WAIT_RESERVED_FACT_NAMES.some((n) => n === name);
+}
+
 /** A node's `kind`, narrowed to the closed allowlist. */
 export type DeliveryNodeKind = (typeof DELIVERY_NODE_KINDS)[number];
 
@@ -2571,15 +2580,16 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       nodeFactTypes.set(id, factTypes);
     }
 
-    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a
+    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a `wait[pr]` (the observed
+    // or adopted replacement PR, #1887) or a
     // `wait[issue]` with `match.issueState: "closed-by-pr-merged"` produces (#997). On any other wait it
     // would publish null (or, before the dedicated name, a stale enclosing `pr`) — fail closed here.
-    // The reserved names `mergedSha`/`prCount` are sourced from their OWN (non-PR) outputs by
+    // The reserved names (`WAIT_RESERVED_FACT_NAMES`: `mergedSha`/`prCount`/`releasedTag`) are sourced from their OWN (non-PR) outputs by
     // factSourceVar ahead of the declared type, so a `pr`-typed fact under either name would publish
-    // a SHA/count/null as a PR — reject that combination outright, on every wait shape (#1000 review).
+    // a SHA/count/tag/null as a PR — reject that combination outright, on every wait shape (#1000 review).
     const prEmits = kind === "wait" ? [...factTypes.entries()].filter(([, t]) => t === "pr") : [];
     for (const [n] of prEmits) {
-      if (n === "mergedSha" || n === "prCount") {
+      if (isWaitReservedFactName(n)) {
         errors.push({
           path: `${path}.emits`,
           message:
@@ -2593,11 +2603,11 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       const cfg = isRecord(rawNode.wait) ? rawNode.wait : {};
       const waitKind = typeof cfg.kind === "string" ? cfg.kind.trim() : "";
       const issueState = isRecord(cfg.match) && typeof cfg.match.issueState === "string" ? cfg.match.issueState.trim() : "";
-      if (waitKind !== "issue" || issueState !== "closed-by-pr-merged") {
+      if (waitKind !== "pr" && (waitKind !== "issue" || issueState !== "closed-by-pr-merged")) {
         errors.push({
           path: `${path}.emits`,
           message:
-            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[issue]\` with ` +
+            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[pr]\` or a \`wait[issue]\` with ` +
             "`match.issueState: \"closed-by-pr-merged\"` binds a PR — any other wait would publish null. " +
             "Change the probe to that shape or retype the fact.",
           code: "invalid-fact-type",

@@ -359,7 +359,6 @@ test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is r
     { kind: "issue", target: "o/r#9", match: { issueState: "completed" } },
     { kind: "issue", target: "o/r#9", match: { issueState: "closed" } },
     { kind: "issue", target: "o/r#9" },
-    { kind: "pr", target: "o/r#9" },
     { kind: "epic", target: "o/r#9" },
   ];
   for (const wait of variants) {
@@ -372,6 +371,8 @@ test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is r
     edges: [],
   });
   assert(!ok.some((e) => e.path === "nodes[0].emits"), "closed-by-pr-merged issue wait may emit a pr fact");
+  const okPr = validateDeliveryGraph({ name: "ok", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "o/r#9" }, emits: [{ name: "pr", type: "pr" }] }], edges: [] });
+  assert(!okPr.some((e) => e.path === "nodes[0].emits"), "#1887 a pr wait may emit its bound (possibly replacement) pr fact");
 });
 
 test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` name; parallel issue waits each emit their own bind", async () => {
@@ -389,7 +390,7 @@ test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` nam
   const r = await compileOk(graph);
   assert(!r.bpmn.includes('then pr else null" target="pr"'), "no wait body lifts into the bare shared `pr` variable");
   const lifts = r.bpmn.match(/then closingPr else null" target="closingPr"/g) ?? [];
-  assertEquals(lifts.length, 2, "only the two issue waits lift closingPr (the pr wait does not)");
+  assertEquals(lifts.length, 3, "the two issue waits and the pr wait each lift their own closingPr (#1887)");
   // Each branch declares closingPr node-local, so its emit reads its OWN probe's bind.
   for (const el of ["n2", "n3"]) {
     assert(r.bpmn.includes(`source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
@@ -5022,4 +5023,22 @@ test("#1495 review: a `wait[pr released]` resolves its target PR exactly like th
   const mergedRefs = refs(merged.bpmn);
   assert(mergedRefs.length > 0, "the merged gate binds its target from the emitted producer pr");
   assertEquals(refs(released.bpmn), mergedRefs, "the released gate binds the same emitted PR the same way");
+});
+
+test("#1887 wait[pr] replacement handoff: the adopted replacement PR is the node's bound pr fact downstream", async () => {
+  const graph = {
+    name: "pr -> replacement hand-off",
+    nodes: [
+      { id: "landed", kind: "wait", wait: { kind: "pr", target: "o/r#1618", match: { prState: "merged" }, onTimeout: "escalate" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "released", kind: "wait", wait: { kind: "pr", target: "landed.pr", match: { prState: "merged" } } },
+    ],
+    edges: [{ from: "landed.pr", to: "released" }],
+  };
+  const r = await compileOk(graph);
+  assert(r.bpmn.includes('source="=if (is defined(closingPr)) then closingPr else null" target="closingPr"'), "the pr wait lifts the probe's closingPr bind");
+  assert(
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
+    "the pr emit publishes the bound (replacement) PR",
+  );
+  assert(r.bpmn.includes('target="boundFacts"'), "the downstream wait late-binds the threaded pr fact");
 });

@@ -1597,11 +1597,16 @@ export async function probeOnce(
         replacementPr = replacement.ref;
       }
       const res = want === "released" ? await probeReleased(probe.match ?? { prState: "released" }, pr, prRepo, exec, env) : matchPr(probe.match, pr);
-      if (replacementPr === null || !res.ready) return res;
+      if (!res.ready) return res;
+      // Issue #1887: a ready `pr` wait binds the PR it actually observed under the dedicated `closingPr`
+      // name (the one a `pr`-typed wait emit is sourced from) — the awaited PR itself, or the adopted
+      // replacement when the awaited one closed unmerged — so the delivery graph keeps the replacement as
+      // its bound pr fact instead of the dead original.
+      if (replacementPr === null) return { ...res, bind: { ...(res.bind ?? {}), closingPr: `${ref.repo}#${ref.number}` } };
       return {
         ...res,
         detail: `${res.detail} via replacement ${replacementPr} (awaited ${ref.repo}#${ref.number} closed unmerged)`,
-        bind: { ...(res.bind ?? {}), pr: replacementPr },
+        bind: { ...(res.bind ?? {}), pr: replacementPr, closingPr: replacementPr },
       };
     }
     case "issue": {
