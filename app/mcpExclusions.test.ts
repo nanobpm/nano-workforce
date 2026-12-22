@@ -57,6 +57,8 @@ const EXPECTED_EXCLUDED = [
   "acceptAssessment",
   // #1151: the Overview "Dismiss selected" bulk door — operator-only, like the per-row doors.
   "acknowledgeBulk",
+  // #1731: batch feature start — an operator bulk door over startFeature.
+  "startFeatureBatch",
   // #1259: the Follow-ups page Dispatch row action — operator-only, like the per-row doors.
   "dispatchFollowUp",
   // #1057: the run long-poll holds a call for up to 25 min — not a useful MCP tool (agents read getRun).
@@ -70,10 +72,18 @@ const EXPECTED_EXCLUDED = [
   "getComputeDeliveries",
   // #1563: the guidance cohort evaluation — an operator report, not an agent tool.
   "getComputeEvaluation",
+  // #1707: the test-economics leaderboard — an operator/dashboard report, not an agent tool.
+  "getComputeTestEconomics",
   // #364: the Velocity chart's browser read, bucketed by the browser's timezone header — a page door, not an agent tool.
   "getMergesPerDay",
+  // #1359: the release gate is a human release decision — operator-only, kept off MCP (tool budget).
+  "startReleaseGate",
   // Velocity pipeline-pressure panel's browser read — a page door, not an agent tool.
   "getPipelineSummary",
+  // #1824: the supervisor's host-memory ingest (a machine door) and its capacity read (an operator/dashboard report).
+  "ingestHostMemorySamples",
+  "getHostMemory",
+  // #1833: the supervisor's per-host key claim — a machine enrolment door.
 ];
 
 // A representative set of agent-facing operations that MUST stay exposed as tools — the drive doors

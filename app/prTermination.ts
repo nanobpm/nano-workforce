@@ -6,18 +6,20 @@
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
+import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError } from "./github.ts";
-import { parseReopenPending, retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
-import { ensurePr, type PullRequest, prs, prsTracking } from "./prSubmit.ts";
+import { clearRollbackPending, ensurePr, type PullRequest, prs, prsTracking, ROLLBACK_PENDING_CREATING } from "./prSubmit.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
-import { releasePrRunLock } from "./repoLockStore.ts";
+import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
 import { isReviewMissingOrStale } from "./reviewWait.ts";
+import { serialTx } from "./serialTx.ts";
 import { now } from "./serviceConfig.ts";
 
 
@@ -74,8 +76,7 @@ export async function retryPendingTerminalFinalization(
  * desync (the exact class `ensurePr` heals) it can observe a closed member whose `pull_requests` row
  * is missing. Healing inside the ONE canonical writer covers BOTH callers symmetrically, so the
  * FK-child insert can never hit `FOREIGN KEY constraint failed` and wedge the poller pass. */
-export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string): Promise<void> {
-  const ts = now();
+export async function abandonClosedPr(data: DataLayer, prKey: string, detail: string, opts: { expectedOwner?: string | null } = {}): Promise<boolean> {
   const parsed = parsePr(prKey);
   // Self-heal the FK parent, but ONLY when `prKey` is well-formed. A malformed key can't be healed
   // (there's no repo/number to `ensurePr`), and silently skipping the heal would let the downstream
@@ -84,19 +85,46 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
   if (!parsed) {
     throw new Error(`abandonClosedPr: malformed prKey ${JSON.stringify(prKey)} — cannot self-heal the pull_requests FK parent`);
   }
+  // OWNER-bound (PR #1791 review): a caller whose closed observation was taken for a specific run abandons
+  // only while that run still owns the row — a resubmission that replaced it is a different, live run.
+  // The owner check and EVERY terminal write (audit, tasks, PR row) commit in ONE serialised transaction:
+  // a resubmission re-points `process_key` inside its own `serialTx`, so it lands wholly before (→ we
+  // write nothing, the tasks stay live) or wholly after this abandon — never between its writes.
+  const settled = opts.expectedOwner === undefined
+    ? await writeAbandon(data, prKey, parsed, detail, undefined)
+    : await serialTx(data.open(), () => writeAbandon(data, prKey, parsed, detail, opts.expectedOwner));
+  if (!settled) return false;
+  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
+  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
+  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
+  // reconciler releases a lock whose run has ended.
+  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+  return true;
+}
+
+/** The terminal abandon writes; `false` (nothing written) when `expectedOwner` no longer owns the row. */
+async function writeAbandon(
+  data: DataLayer,
+  prKey: string,
+  parsed: NonNullable<ReturnType<typeof parsePr>>,
+  detail: string,
+  expectedOwner: string | null | undefined,
+): Promise<boolean> {
+  // `null` is an explicit "observed with NO owner" expectation (PR #1791 review): an owner enrolled since
+  // then is a different, live run, so the comparison is null-safe rather than skipped.
+  if (expectedOwner !== undefined) {
+    const row = await prs(data).get(prKey);
+    const current = row?.process_key == null ? null : String(row.process_key);
+    if (current !== expectedOwner) return false;
+  }
+  const ts = now();
   await ensurePr(data, { prKey, repo: parsed.repo, number: parsed.number });
   const merges = data.table("merges", "id");
   const alreadyAudited =
     (await merges.findOne({ pr_key: prKey, outcome: "abandoned", method: "pr-closed" })) !== null;
   if (!alreadyAudited) {
     try {
-      await merges.insert({
-        pr_key: prKey,
-        outcome: "abandoned",
-        method: "pr-closed",
-        detail,
-        at: ts,
-      });
+      await merges.insert({ pr_key: prKey, outcome: "abandoned", method: "pr-closed", detail, at: ts });
     } catch (err) {
       // The `find`-then-`insert` guard above is racy: the merge worker and the wave-gate self-heal
       // path can both observe "no row" and both insert. The partial UNIQUE fence
@@ -113,11 +141,7 @@ export async function abandonClosedPr(data: DataLayer, prKey: string, detail: st
     await tasks.update(t.id, { status: ABANDONED_STATUS, updated_at: ts });
   }
   await prs(data).update(prKey, { status: ABANDONED_STATUS, updated_at: ts });
-  // An abandoned PR run never reaches its loop's lock-release: free its repo lock here (issue #1316).
-  // No engine handle on this writer — a waiter picks the grant up on its lock re-check timer.
-  // Best-effort AFTER the abandon has settled: a failed release must not un-settle it — the repo-lock
-  // reconciler releases a lock whose run has ended.
-  await releasePrRunLockBestEffort(data, null, prKey, "abandonClosedPr", { onlyIfPrSettled: true });
+  return true;
 }
 
 /** The ONE out-of-band terminal lock release for a PR run (issue #1316): every terminal path that
@@ -158,6 +182,7 @@ export async function classifyWaveTarget(
   data: DataLayer,
   prKey: string,
   token: string,
+  sample: { owner?: string | null } = {},
 ): Promise<"cleared" | "closed" | "pending"> {
   const tracked = await prsTracking(data).get(prKey);
   if (tracked && (tracked.status === "merged" || tracked.derived_status === "merged")) return "cleared"; // worker-owned terminal, passes through the derive edge unchanged
@@ -173,11 +198,21 @@ export async function classifyWaveTarget(
   }
   const liveness = classifyPrLiveness(st);
   if (liveness === "merged") return "cleared";
-  // Issue #1257: a closed PR whose LIVE owner holds an nwf reopen marker is nwf's own close+reopen
-  // nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
+  // Issues #1257, #1782: a closed PR whose LIVE owner has an nwf close intent (requested or confirmed) is
+  // nwf's own close+reopen nudge awaiting reopen — keep it blocking; the merge path reopens it or escalates.
   if (liveness === "closed") {
     const ownerLive = tracked != null && !TERMINAL_STATUSES.includes(tracked.derived_status);
-    return ownerLive && parseReopenPending(tracked.fresh_head_run_head) !== null ? "pending" : "closed";
+    if (ownerLive && classifyClosedObservation(await readCloseIntent(data, prKey)) !== "none") return "pending";
+    // PR #1791 review: re-confirm CLOSED after the intent read — a recovery reopen may have landed and
+    // settled the intent in between; releasing the wave then would drop a live member. Errors propagate.
+    // A terminal owner's leftover intent is moot (nothing reopens it), so only the re-read decides there.
+    // The owner this observation was taken for: the caller must abandon only that run (PR #1791 review).
+    // A missing/NULL owner is recorded as an explicit `null` expectation, so an enrollment that attaches an
+    // owner meanwhile fences both the terminal claim and the abandon (PR #1791 review).
+    const observedOwner = tracked?.process_key == null ? null : String(tracked.process_key);
+    sample.owner = observedOwner;
+    const reconfirm = async () => classifyPrLiveness(await fetchPrState(parsed.repo, parsed.number, token, { fresh: true })) === "closed";
+    return (ownerLive ? await closedPrIsGone(data, prKey, reconfirm, observedOwner) : await reconfirm()) ? "closed" : "pending";
   }
   return "pending"; // read OK but open or ambiguous (`unknown`) live state → stay conservative and keep blocking
 }
@@ -202,6 +237,58 @@ export async function retryPendingRetirements(data: DataLayer, engine: Pick<Engi
       continue;
     }
     await retireHandedOffMergeLoop(data, engine, pr.pr_key, String(key), String(pr.process_key), "retire-retry", 1);
+  }
+}
+
+/** Poll pass (PR #1613 review): cancel every merge-loop instance `commitMergeStart` created but could not
+ * confirm as published or rolled back (`rollback_pending_key`). Unlike a handed-off predecessor such an
+ * instance NEVER owned the row, so it is retired whatever the owner is — including a legacy KEYLESS row,
+ * which `retryPendingRetirements` must skip. The `creating` sentinel names no instance and cannot be
+ * cancelled: it stays (blocking further merge starts, fail closed) and is logged for an operator.
+ * Exported for tests. */
+export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance">) {
+  const pending = await data
+    .open()
+    .query<{ pr_key: string; process_key: unknown; rollback_pending_key: unknown }>(
+      `SELECT "pr_key","process_key","rollback_pending_key" FROM "pull_requests" WHERE "rollback_pending_key" IS NOT NULL AND "rollback_pending_key" <> ''`,
+      [],
+    );
+  for (const snap of pending) {
+    const key = String(snap.rollback_pending_key);
+    if (key === ROLLBACK_PENDING_CREATING) {
+      console.error(`[poller] rollback-retry ${snap.pr_key}: a merge-loop creation was never confirmed; merge starts stay blocked until an operator clears rollback_pending_key`);
+      continue;
+    }
+    // The snapshot may catch an in-progress `commitMergeStart` handoff (PR #1613 review): take the same
+    // repo lock set the handoff holds, then RE-READ the marker and owner under it, and keep the locks
+    // across the cancel + clear — a successor published meanwhile is never cancelled.
+    const row0 = await prs(data).get(snap.pr_key);
+    if (!row0) continue;
+    const affectedKeys = async () => {
+      const r = await prs(data).get(snap.pr_key);
+      return [snap.pr_key, r?.process_key != null ? String(r.process_key) : null, key];
+    };
+    try {
+      await withRepoLocksOf(
+        data,
+        row0.repo,
+        affectedKeys,
+        async () => {
+          const row = await prs(data).get(snap.pr_key);
+          if (row?.rollback_pending_key == null || String(row.rollback_pending_key) !== key) return; // resolved meanwhile
+          // A key that became the owner was published, so there is nothing to roll back.
+          if (row.process_key != null && String(row.process_key) === key) {
+            await clearRollbackPending(data, snap.pr_key, key);
+            return;
+          }
+          await terminatePrLoop(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)", true);
+          await clearRollbackPending(data, snap.pr_key, key);
+        },
+        "rollback-retry",
+      );
+    } catch (err) {
+      console.error(`[poller] rollback-retry ${snap.pr_key}: cancel ${key} failed: ${err}`);
+    }
   }
 }
 

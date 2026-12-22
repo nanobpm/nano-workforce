@@ -1,6 +1,6 @@
-// In-memory emulation of the reopen-marker UPDATEs in app/service.ts (PR #1673 review), shared by the
-// test doubles that exercise them: the owner-conditional write, the owner- AND marker-conditional
-// release (`releaseReopenMarker`), and the no-recovery-marker fallback. Returns `null` for other SQL.
+// In-memory emulation of the conditional `fresh_head_run_head` UPDATEs (the owner-conditional draft-toggle
+// restore, and the toggle-preserving `recordNudgedHead` write) for test doubles that exercise them.
+// Returns `null` for other SQL. The close+reopen intent (issue #1782) is tested on real SQLite instead.
 type Row = { pr_key: string; process_key?: unknown; derived_status?: string; status?: string; fresh_head_run_head?: string | null; updated_at?: string };
 
 export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[]): { changed: number } | null {
@@ -13,6 +13,8 @@ export function execReopenMarkerSql(rows: Row[], sql: string, params: unknown[])
   const expected = liveGate ? [] : rest;
   const match = (x: Row): boolean => {
     if (x.pr_key !== key) return false;
+    // The completed toggle nudge's unconditional record (`recordCompletedToggleNudge`).
+    if (/WHERE "pr_key" = \?$/.test(sql)) return true;
     if (/"fresh_head_run_head" IS NULL OR \(/.test(sql)) {
       const v = x.fresh_head_run_head ?? null;
       // Params after pr_key are the `prefix%` LIKE patterns (owner slot onward).

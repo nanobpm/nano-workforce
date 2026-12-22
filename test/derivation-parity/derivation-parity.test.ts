@@ -55,6 +55,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "friction-sweep",
     "issue-triage",
     "implement-cell",
+    "agent-work-sla",
     "converge-cell",
     "merge-cell",
     "wait-gate",
@@ -64,6 +65,9 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "issue-labelling",
     "followup-review",
     "issue-delivery-settle",
+    "release-gate",
+    "issue-claim-gate",
+    "wait-probe",
   ];
   assertEquals(
     PORTS.map((p) => p.model),
@@ -77,6 +81,46 @@ test("every corpus model is either ported or has a documented blocker", () => {
     );
   }
 });
+
+/**
+ * Issue #1159/#1161: an activation-anchored agent SLA wraps the agent task in a `<x>-work` subProcess
+ * (serial `pr.agent-sla-check` loop + queue-starvation timers) entered through a `<x>-sla-arm` throw
+ * event, bounded by an interrupting CONDITIONAL boundary. Collapse that apparatus back to the bare agent
+ * task (rewiring the arm's incomings and the scope's outgoings onto it) so a golden can be compared with
+ * a code-first port that cannot express it. The boundary itself is stripped by the caller with the other
+ * SLA boundaries.
+ */
+function unwrapActivationAnchoredSla(xml: string): string {
+  let out = xml;
+  const scope = /^[ \t]*<(?:\w+:)?subProcess\b[^>]*\bid="([^"]+)-work"[^>]*>[\s\S]*?<\/(?:\w+:)?subProcess>\r?\n/m;
+  for (let m = out.match(scope); m; m = out.match(scope)) {
+    const [block, prefix] = m;
+    assert(block.includes("pr.agent-sla-check"), `${prefix}-work is an activation-anchored SLA scope`);
+    const indent = block.match(/^[ \t]*/)?.[0] ?? "";
+    const task = block.match(/^[ \t]*<(?:\w+:)?serviceTask\b[^>]*>(?:(?!<\/(?:\w+:)?serviceTask>)[\s\S])*agentType="external"[\s\S]*?<\/(?:\w+:)?serviceTask>/m)?.[0];
+    assert(task, `${prefix}-work wraps one external agent task`);
+    const taskId = task.match(/\bid="([^"]+)"/)?.[1] ?? "";
+    const armRe = new RegExp(`^[ \\t]*<(?:\\w+:)?intermediateThrowEvent\\b[^>]*\\bid="${prefix}-sla-arm"[\\s\\S]*?<\\/(?:\\w+:)?intermediateThrowEvent>\\r?\\n`, "m");
+    const arm = out.match(armRe)?.[0] ?? "";
+    assert(arm, `${prefix}-sla-arm precedes ${prefix}-work`);
+    const ins = [...arm.matchAll(/<(?:\w+:)?incoming>([^<]+)<\/(?:\w+:)?incoming>/g)].map((x) => x[1]);
+    const head = block.slice(0, block.search(/<(?:\w+:)?startEvent\b/));
+    const outs = [...head.matchAll(/<(?:\w+:)?outgoing>([^<]+)<\/(?:\w+:)?outgoing>/g)].map((x) => x[1]);
+    const body = task
+      .replace(/^[ \t]*<(?:\w+:)?(?:incoming|outgoing)>[^<]*<\/(?:\w+:)?(?:incoming|outgoing)>\r?\n/gm, "")
+      .replace(/(<\/(?:\w+:)?serviceTask>)$/, `${ins.map((f) => `  <bpmn:incoming>${f}</bpmn:incoming>\n${indent}`).join("")}${outs.map((f) => `  <bpmn:outgoing>${f}</bpmn:outgoing>\n${indent}`).join("")}$1`)
+      .split("\n")
+      .map((l, i) => (i === 0 ? indent + l.trimStart() : l.replace(/^ {2}/, "")))
+      .join("\n");
+    out = out
+      .replace(block, `${body}\n`)
+      .replace(arm, "")
+      .replace(new RegExp(`^[ \\t]*<(?:\\w+:)?sequenceFlow\\b[^>]*\\bsourceRef="${prefix}-sla-arm"[^>]*\\/>[ \\t]*\\r?\\n`, "m"), "")
+      .replaceAll(`targetRef="${prefix}-sla-arm"`, `targetRef="${taskId}"`)
+      .replaceAll(`sourceRef="${prefix}-work"`, `sourceRef="${taskId}"`);
+  }
+  return out;
+}
 
 // The blockers are not guesses — prove each against the goldens themselves.
 //
@@ -116,7 +160,8 @@ test("class-1 blocked goldens genuinely have multiple top-level start/end events
   // with issue #976's MCP tool message start + terminate end, alongside its class-2 arbitrary
   // graph.)
   for (const model of ["retro"]) {
-    const xml = readFileSync(goldenPath(model), "utf8");
+    // Its activation-anchored SLA scopes (issue #1161) are embedded subProcesses, not top-level events.
+    const xml = unwrapActivationAnchoredSla(readFileSync(goldenPath(model), "utf8"));
     assertEquals(countTag(xml, "startEvent"), 1, `${model} should have one start event`);
     assertEquals(countTag(xml, "endEvent"), 1, `${model} should have one end event`);
   }
@@ -142,10 +187,10 @@ test("convergence-loop golden has arbitrary-graph features the structured builde
   // round-entry head capture (`capture-head`) is the loop head sitting BEFORE `review-round`, so it
   // is `capture-head` that absorbs the back-edges (f_start, the review loop, the answer resume, the
   // #786 husk auto-retry, the #796 bounded auto-ack re-entry f_ackRetry, and the #826 merge-approval
-  // change request f_revise, and the #1252 GitHub-transient retry f_captureRetry, and the #791 review-wait timeout reconcile f_reviewReconciledLoop, and the #1548 uncounted no-workspace retry f_wsRetry); `review-round` then takes its single `f_capture` in-edge. A serviceTask
+  // change request f_revise, and the #1252 GitHub-transient retry f_captureRetry, and the #791 review-wait timeout reconcile f_reviewReconciledLoop, and the #1548 uncounted no-workspace retry f_wsRetry; since #1876 the review loop and the reconcile loop join at gw-cap-route first, so one f_capRouteLoop edge replaces both); `review-round` then takes its single `f_capture` in-edge. A serviceTask
   // merging SIX back-edges directly is the arbitrary-graph shape the structured builder cannot emit —
   // the feature this asserts, now on `capture-head`.
-  assertEquals(between("capture-head", "serviceTask", "incoming"), 9, "capture-head should merge 9 flows on the task itself");
+  assertEquals(between("capture-head", "serviceTask", "incoming"), 8, "capture-head should merge 8 flows on the task itself");
   // #844: review-round also merges the bounded adversarial-findings back-edge (f_advFindings).
   assertEquals(between("review-round", "serviceTask", "incoming"), 2, "review-round takes f_capture + the f_advFindings back-edge");
   // (b) a single exclusive gateway forks FIVE heterogeneous-condition out-edges.
@@ -223,7 +268,7 @@ test("retro's complete port differs from its golden by ONLY the agent-task marke
   //     derives the WHOLE model green, through the shared harness's own
   //     normalize/equality — so nothing but the marker + SLA-escalation apparatus
   //     diverges.
-  const unmarked = golden
+  const unmarked = unwrapActivationAnchoredSla(golden)
     .replace(/^[ \t]*<(?:\w+:)?boundaryEvent\b[\s\S]*?<\/(?:\w+:)?boundaryEvent>\r?\n/gm, "")
     // the SLA recorder service tasks (record-conformance-sla / record-synthesize-sla) and the
     // `<!-- Agent-SLA recorders: … -->` comment block immediately preceding them

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
   autoAcceptCommentMarker,
@@ -40,7 +40,7 @@ const HEAD = "68de21c0aaaabbbbccccddddeeeeffff00001111";
 const BENIGN = "### 🔵 Needs a closer look\n\nHuman assessment is needed to evaluate naming consistency in the poller.";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-auto-accept-"));
+  const dir = testTmpDir("nwf-auto-accept-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
@@ -142,10 +142,12 @@ function fakeGithub() {
     issues: { repo: string; title: string; body: string }[];
     comments: { repo: string; n: number; body: string }[];
     updates: { n: number; body: string }[];
+    labelled: number[];
   } = {
     issues: [],
     comments: [],
     updates: [],
+    labelled: [],
   };
   const gh: AutoAcceptGithub = {
     async createIssue(repo, issue) {
@@ -157,6 +159,9 @@ function fakeGithub() {
     },
     async updateIssueBody(_repo, n, body) {
       calls.updates.push({ n, body });
+    },
+    async labelFollowUp(_repo, n) {
+      calls.labelled.push(n);
     },
     async findIssueByMarker(_repo, marker) {
       const i = calls.issues.findIndex((x) => x.body.includes(marker));
@@ -300,6 +305,8 @@ test("#1133 applyAutoAccept: a crash after createIssue does not file a second fo
     assertEquals(calls.issues.length, 1);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/901");
     assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD)?.followup_issue, "o/r#901");
+    // #1359: the ADOPTED (marker-matched) follow-up is (re)labelled so the release gate sees it.
+    assertEquals(calls.labelled, [901]);
   });
 });
 
@@ -475,9 +482,30 @@ test("#1135 applyAutoAccept: a pending accept re-classified on a new review body
     assertEquals(calls.updates.length, 1);
     assertEquals(calls.updates[0]?.n, 901);
     assertStringIncludes(calls.updates[0]?.body ?? "", "Another benign wording nit.");
+    // #1359: the REUSED follow-up is (re)labelled too — a pre-upgrade unlabelled one must not bypass the gate.
+    assertEquals(calls.labelled, [901]);
     // Once the comment is posted the acceptance is final: no further rewrite.
     await applyAutoAccept(data, gh, { ...ctx, findings: newer });
     assertEquals(calls.updates.length, 1);
+  });
+});
+
+test("#1359 applyAutoAccept: a REUSED pre-upgrade follow-up (no read-model row) is upserted into deferred_followups", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    const failingComment: AutoAcceptGithub = {
+      ...gh,
+      async comment() {
+        throw new Error("comment lost");
+      },
+    };
+    await applyAutoAccept(data, failingComment, ctx).catch(() => undefined);
+    // Simulate a pre-upgrade acceptance: the follow-up exists but the read model never saw it.
+    data.source().db.run("DELETE FROM deferred_followups", []);
+    await applyAutoAccept(data, gh, { ...ctx, findings: `${BENIGN}\nreworded` });
+    const rows = await data.table("deferred_followups", "issue_key").find({});
+    assertEquals(rows.map((r) => [r.issue_key, r.state]), [["o/r#901", "open"]]);
   });
 });
 

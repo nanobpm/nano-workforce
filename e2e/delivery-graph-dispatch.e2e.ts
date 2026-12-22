@@ -12,13 +12,12 @@
 //   • NO REPLAY: there is no agent `start/delivery-graph` operation to call — the self-approval hole is
 //     closed by absence.
 //   • COMPLETION: when the instance ends, the poller reconciles the run to `done`.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "../app/deliveryPasses.ts";
@@ -64,7 +63,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-delivery-dispatch-e2e-"));
+    const d = testTmpDir("nwf-delivery-dispatch-e2e-");
     dirs.push(d);
     const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);

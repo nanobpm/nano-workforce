@@ -252,10 +252,12 @@ async function makeUnderTest(
     processKey: string | null,
     stillOwns: () => Promise<boolean>,
   ) => Promise<{ healed: boolean; sha?: string; reason?: string }>,
+  readFindings?: (repo: string, prNumber: number) => Promise<unknown>,
   readRounds?: (
     prKey: string,
     processInstanceKey: string | null | undefined,
-  ) => Promise<{ roundNo: number; status: string | null | undefined; summary: string | null | undefined }[]>,
+  ) => Promise<{ roundNo: number; at: string | null; priorRun?: boolean }[]>,
+  readEscalations?: (prKey: string) => Promise<{ askedAt: string | null; answeredAt: string | null }[]>,
 ) {
   const { makeHandler } = await import("../workers/progress-check/worker.ts");
   // Default the self-heal OFF (always `{ healed: false }`) so the existing escalation tests keep
@@ -275,6 +277,9 @@ async function makeUnderTest(
     selfHeal: heal as any,
     // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
     readRounds: rounds as any,
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the injectable worker deps.
+    readFindings: (readFindings ?? (async () => null)) as any,
+    readEscalations: readEscalations ?? (async () => []),
     readPrState: readPrStateForTest ?? (async () => null),
     promoteDraft: promoteDraftForTest ?? (async () => "not-applicable"),
   });
@@ -488,12 +493,19 @@ test("progress-check: self-heal is NOT attempted on a progressed round (only bef
 // ── Non-converging churn guard (#870) ────────────────────────────────────────
 
 /** A trailing run of `count` `addressed` rounds whose summaries all name `file`. */
-function churnHistory(count: number, file: string) {
-  return Array.from({ length: count }, (_, i) => ({
-    roundNo: i + 1,
-    status: "addressed" as const,
-    summary: `chore: fail closed on bypass form ${i} in \`${file}\``,
-  }));
+/** A review-finding history (#1869) whose `count` reviewed heads each drew a finding on `file`, or on a
+ * different file per head when `file` is an array. Findings land in January 2026. */
+function churnHistory(count: number, file: string | string[]) {
+  return {
+    prAuthor: "pr-author",
+    comments: Array.from({ length: count }, (_, i) => ({
+      path: Array.isArray(file) ? file[i] : file,
+      commit: `head-${i + 1}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(),
+      author: "Copilot",
+      isReply: false,
+    })),
+  };
 }
 
 test("progress-check: a head-advancing round whose findings keep hitting the same file ESCALATES for a scope decision (#870 repro)", async () => {
@@ -534,12 +546,14 @@ test("progress-check: the churn history read is SCOPED to the current run (#870)
     async () => "sha-2",
     async () => true,
     undefined,
+    async () => churnHistory(4, "src/a.ts"),
     async (_prKey, pik) => {
       seenKey = pik;
-      return []; // this run has no churning history of its own
+      return []; // this run has no round to time the reset watermark by → fail open
     },
   );
-  const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+  // A churn-reset watermark makes the worker read the run's rounds to time the reset.
+  const { app, updates } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: 3 });
   const out = await handler(
     { processInstanceKey: "run-B", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 7, huskRetries: 0 } } as any,
     app as any,
@@ -556,27 +570,28 @@ test("projectRunScopedRounds: only CURRENT-run rows can contribute to churn (#87
   // drop any row not stamped with the calling job's processInstanceKey, including a legacy NULL-key row.
   const { projectRunScopedRounds } = await import("../workers/progress-check/worker.ts");
   const rows = [
-    { round_no: 1, status: "addressed", summary: "run B edit `src/a.ts`", process_instance_key: "run-B" },
-    { round_no: 2, status: "addressed", summary: "run B edit `src/b.ts`", process_instance_key: "run-B" },
-    { round_no: 9, status: "converged", summary: "prior run finished `src/z.ts`", process_instance_key: "run-A" },
-    { round_no: 3, status: "addressed", summary: "legacy row `src/c.ts`", process_instance_key: null },
+    { round_no: 1, started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T01:00:00Z", process_instance_key: "run-B" },
+    { round_no: 2, started_at: "2026-01-02T00:00:00Z", ended_at: null, process_instance_key: "run-B" },
+    { round_no: 9, started_at: "2025-01-01T00:00:00Z", process_instance_key: "run-A" },
+    { round_no: 3, started_at: "2025-06-01T00:00:00Z", process_instance_key: null },
   ];
   // Known key: ONLY the two run-B rows survive — the prior run's terminal `converged` row (which would
   // break the trailing addressed run) and the legacy NULL-key row are both dropped.
-  const scoped = projectRunScopedRounds(rows, "run-B");
+  const scoped = projectRunScopedRounds(rows, "run-B").filter((r) => !r.priorRun);
   assertEquals(
     scoped.map((r) => r.roundNo).sort((a, b) => a - b),
     [1, 2],
     "a prior run's rows and a legacy NULL-key row never leak into this run's window",
   );
-  assertEquals(scoped.every((r) => r.status === "addressed"), true);
+  assertEquals(scoped.map((r) => r.at), ["2026-01-01T01:00:00Z", "2026-01-02T00:00:00Z"], "ended_at, else started_at");
   // Absent key (testkit/synthetic job that persisted no key): fall back to the WHOLE history, matching
   // persist-round's own null-key fallback.
-  assertEquals(projectRunScopedRounds(rows, null).length, rows.length, "absent key falls back to full history");
-  assertEquals(projectRunScopedRounds(rows, undefined).length, rows.length, "undefined key falls back to full history");
+  assertEquals(projectRunScopedRounds(rows, "run-B").filter((r) => r.priorRun).map((r) => r.roundNo), [9, 3], "other-run rows are flagged priorRun");
+  assertEquals(projectRunScopedRounds(rows, null).filter((r) => !r.priorRun).length, rows.length, "absent key falls back to full history");
+  assertEquals(projectRunScopedRounds(rows, undefined).filter((r) => !r.priorRun).length, rows.length, "undefined key falls back to full history");
   // A numeric processInstanceKey is coerced to string before comparison.
-  const numeric = [{ round_no: 1, status: "addressed", summary: "x", process_instance_key: "42" }];
-  assertEquals(projectRunScopedRounds(numeric, 42 as unknown as string).length, 1, "numeric key is coerced to string");
+  const numeric = [{ round_no: 1, started_at: "2026-01-01T00:00:00Z", process_instance_key: "42" }];
+  assertEquals(projectRunScopedRounds(numeric, 42 as unknown as string).filter((r) => !r.priorRun).length, 1, "numeric key is coerced to string");
 });
 
 test("progress-check: a churn escalation STAMPS the run-scoped churn-reset watermark (#870)", async () => {
@@ -608,7 +623,8 @@ test("progress-check: the churn-reset watermark SUPPRESSES re-escalation on the 
     async () => "sha-3",
     async () => true,
     undefined,
-    async () => churnHistory(4, file), // rounds 1..4, same file
+    async () => churnHistory(4, file), // heads 1..4, same file, all before the escalation
+    async () => [{ roundNo: 4, at: "2026-02-01T00:00:00Z" }], // the escalating round ended after them
   );
   // The PR row already carries the watermark stamped when the escalation was raised at round 4.
   const { app, updates } = fakeApp({ last_round_head: "sha-2", churn_escalated_round: 4 });
@@ -621,6 +637,60 @@ test("progress-check: the churn-reset watermark SUPPRESSES re-escalation on the 
   assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });
 
+test("progress-check: a resubmission (null watermark) never counts findings from an EARLIER run (#1869 review)", async () => {
+  // submitPr clears churn_escalated_round on resubmission; four same-file heads reviewed during the
+  // PREVIOUS run must not escalate the first addressed round of the new run.
+  const file = "src/hot.ts";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => churnHistory(4, file), // Jan 1..4
+    async () => [{ roundNo: 3, at: "2026-02-01T00:00:00Z", priorRun: true }], // the earlier run ended after them
+  );
+  const { app, updates } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 1, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.progressed, true, "prior-run findings are outside the window");
+  assertEquals(out.noProgressReason, undefined);
+  assertEquals(updates.at(-1)!.patch.status, "waiting_review");
+});
+
+test("progress-check: an answered needs_input/blocked escalation in this run restarts the churn window (#1869 review)", async () => {
+  // Three same-file heads before an answered human hold plus one after it must not churn.
+  const file = "src/hot.ts";
+  const history = churnHistory(4, file); // Jan 1..4
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => history,
+    async () => [{ roundNo: 1, at: "2025-12-01T00:00:00Z", priorRun: true }],
+    async () => [{ askedAt: "2026-01-03T06:00:00Z", answeredAt: "2026-01-03T12:00:00Z" }],
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1" });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 5, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.progressed, true, "the answered hold restarts the window");
+  assertEquals(out.noProgressReason, undefined);
+
+  // An escalation answered in an EARLIER run (asked before this run started) does not move the cutoff.
+  const { churnCutoffMs } = await import("../workers/progress-check/worker.ts");
+  const runStart = Date.parse("2026-01-02T00:00:00Z");
+  assertEquals(
+    churnCutoffMs(
+      [{ roundNo: 1, at: "2026-01-02T00:00:00Z", priorRun: true }],
+      0,
+      [{ askedAt: "2026-01-01T00:00:00Z", answeredAt: "2026-01-05T00:00:00Z" }],
+    ),
+    runStart,
+  );
+});
+
 test("progress-check: normal convergence (findings trending down across different files) does NOT escalate early (#870)", async () => {
   // The counter-case the acceptance calls out: head advances AND the findings move between areas, so
   // no single file spans the window → the loop continues to the next review as before.
@@ -628,12 +698,7 @@ test("progress-check: normal convergence (findings trending down across differen
     async () => "sha-2",
     async () => true,
     undefined,
-    async () => [
-      { roundNo: 1, status: "addressed", summary: "fix src/a.ts" },
-      { roundNo: 2, status: "addressed", summary: "fix src/b.ts" },
-      { roundNo: 3, status: "addressed", summary: "fix src/c.ts" },
-      { roundNo: 4, status: "addressed", summary: "fix src/d.ts" },
-    ],
+    async () => churnHistory(4, ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]),
   );
   const { app, updates } = fakeApp({ last_round_head: "sha-1" });
   const out = await handler(
@@ -658,15 +723,15 @@ test("progress-check: a NO-ADVANCE round is still caught by the no-progress guar
   assertEquals(out.noProgressReason, "no-advance", "the no-advance path is unchanged by the churn guard");
 });
 
-test("progress-check: the churn guard fails OPEN when the round-history read throws", async () => {
-  // A datasource hiccup must never fabricate a churn escalation — the read rejects, the worker
-  // `.catch`es to an empty history, and the progressing round parks for review as normal.
+test("progress-check: the churn guard fails OPEN when the GitHub review-finding read throws", async () => {
+  // A GitHub hiccup must never fabricate a churn escalation — the read rejects, the worker
+  // `.catch`es to an unreadable history, and the progressing round parks for review as normal.
   const handler = await makeUnderTest(
     async () => "sha-2",
     async () => true,
     undefined,
     async () => {
-      throw new Error("db down");
+      throw new Error("github down");
     },
   );
   const { app, updates } = fakeApp({ last_round_head: "sha-1" });
@@ -674,20 +739,20 @@ test("progress-check: the churn guard fails OPEN when the round-history read thr
     { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 10, huskRetries: 0 } } as any,
     app as any,
   );
-  assertEquals(out.progressed, true, "an unreadable round history fails open to continue");
+  assertEquals(out.progressed, true, "an unreadable review history fails open to continue");
   assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });
 
 test("progress-check: a non-addressed `waiting` round never consults the churn guard", async () => {
   // A `waiting` round short-circuits before the progressed branch, so even a churning history is
   // irrelevant — it parks for review.
-  let readRoundsCalled = false;
+  let readFindingsCalled = false;
   const handler = await makeUnderTest(
     async () => "sha-2",
     async () => ({ work: true, consumedKey: "9" }),
     undefined,
     async () => {
-      readRoundsCalled = true;
+      readFindingsCalled = true;
       return churnHistory(4, "dir/file.ts");
     },
   );
@@ -697,7 +762,7 @@ test("progress-check: a non-addressed `waiting` round never consults the churn g
     app as any,
   );
   assertEquals(out.progressed, true);
-  assertEquals(readRoundsCalled, false, "a non-addressed round never reaches the churn check");
+  assertEquals(readFindingsCalled, false, "a non-addressed round never reaches the churn check");
 });
 
 test("progress-check: a no-advance round with no recoverable checkpoint still escalates (#818)", async () => {
@@ -1184,7 +1249,9 @@ test("capture-head runs BEFORE review-round on EVERY round entry (round-entry he
   for (const [id, src] of [
     // Start → lock-wait (acquire → granted; drain-bounded, issue #1318) → capture-head (issue #1316).
     ["f_start", "lock-wait"],
-    ["f_reviewLoop", "wait-review"],
+    // wait-review / the timeout reconcile → gw-cap-route → (default) capture-head; the review of the
+    // head at the round cap goes to the converge gate instead and dispatches no round (#1876).
+    ["f_capRouteLoop", "gw-cap-route"],
     // record-answer → gw-answer-route → (default) capture-head; the assessment-accept arm (#1037)
     // re-checks the gate instead and dispatches no round, so it never reaches capture-head.
     ["f_answerLoop", "gw-answer-route"],
@@ -1468,6 +1535,41 @@ test("progress-check: a PR MERGED mid-round ends the loop (prGone=merged) instea
   });
 });
 
+// PR #1791 review: a CLOSED read mid-round is terminal only through the close-intent gate — nwf's own
+// nudge (an intent present) or a PR reopened since the read must not end the run.
+test("progress-check: a CLOSED PR with an nwf close intent, or reopened since the read, is not gone (#1791)", async () => {
+  for (const [row, reader] of [
+    [{ last_round_head: "sha-1", state: "closed-observed", head: "sha-1", requested_at: "t", updated_at: "t" }, async () => prStateFixture({ state: "closed" })],
+    [{ last_round_head: "sha-1" }, (() => { let n = 0; return async () => prStateFixture({ state: n++ === 0 ? "closed" : "open" }); })()],
+  ] as const) {
+    readPrStateForTest = reader;
+    try {
+      const handler = await makeUnderTest(async () => "sha-2");
+      const { app, updates } = fakeApp(row);
+      const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 3, roundEntryHead: "sha-1" } } as any, app as any);
+      assertEquals(out.prGone, "");
+      assertEquals(updates.some((u) => u.patch.status === "abandoned"), false);
+    } finally {
+      readPrStateForTest = undefined;
+    }
+  }
+});
+
+// PR #1864 review: a CLOSED snapshot whose confirming re-read is MERGED ends as merged, not as open.
+test("progress-check: a CLOSED read refreshed to MERGED takes the merged exit (#1864)", async () => {
+  let n = 0;
+  readPrStateForTest = async () => prStateFixture(n++ === 0 ? { state: "closed" } : { state: "closed", merged: true });
+  try {
+    const handler = await makeUnderTest(async () => "sha-2");
+    const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 3, roundEntryHead: "sha-1" } } as any, app as any);
+    assertEquals(out.prGone, "merged");
+    assertEquals(updates.some((u) => u.patch.status === "abandoned"), false);
+  } finally {
+    readPrStateForTest = undefined;
+  }
+});
+
 test("progress-check: an OPEN PR always emits cleared route flags (no stale ciRed/prGone) (#988)", async () => {
   await withPrState(prStateFixture({}), async () => {
     const handler = await makeUnderTest(async () => "sha-2");
@@ -1694,4 +1796,70 @@ test("makeDefaultReadHead: throwOnError surfaces PR and branch-ref read errors i
   const refErr = await makeReader({ fetchPrHead: async () => ({ headRef: "b", headRepo: "o/r", headSha: "s" }), fetchBranchHead: boom });
   await rejects(refErr("o/r", 1, undefined, { throwOnError: true }), /HTTP 502/);
   assertEquals(await refErr("o/r", 1), null);
+});
+
+test("progress-check: findings reviewed before this run's first round was persisted still count (#1869 review)", async () => {
+  // `rounds.started_at` is stamped after the agent finishes, so it is no run boundary. With no earlier
+  // run, every finding on the PR belongs to this run and a four-head same-file streak escalates.
+  const file = "src/hot.ts";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async () => churnHistory(4, file), // Jan 1..4
+    async () => [{ roundNo: 1, at: "2026-01-03T12:00:00Z" }], // this run's first round persisted mid-streak
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 2, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(out.noProgressReason, "churn");
+});
+
+for (const failing of ["rounds", "escalations"] as const) {
+  test(`progress-check: a failed ${failing} read skips churn detection instead of dropping its boundary (#1869 review)`, async () => {
+    const file = "src/hot.ts";
+    let findingsRead = false;
+    const handler = await makeUnderTest(
+      async () => "sha-2",
+      async () => true,
+      undefined,
+      async () => {
+        findingsRead = true;
+        return churnHistory(4, file);
+      },
+      failing === "rounds" ? async () => { throw new Error("db down"); } : async () => [],
+      failing === "escalations" ? async () => { throw new Error("db down"); } : async () => [],
+    );
+    const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+    const out = await handler(
+      { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 5, huskRetries: 0 } } as any,
+      app as any,
+    );
+    assertEquals(out.progressed, true);
+    assertEquals(out.noProgressReason, undefined);
+    assertEquals(findingsRead, false, "no findings read once a boundary read failed");
+  });
+}
+
+test("progress-check: findings are read from the target resolved from prKey when repo/prNumber are absent (#1869 review)", async () => {
+  const file = "src/hot.ts";
+  let target = "";
+  const handler = await makeUnderTest(
+    async () => "sha-2",
+    async () => true,
+    undefined,
+    async (repo: string, n: number) => {
+      target = `${repo}#${n}`;
+      return churnHistory(4, file);
+    },
+  );
+  const { app } = fakeApp({ last_round_head: "sha-1", churn_escalated_round: null });
+  const out = await handler(
+    { processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", round: 5, huskRetries: 0 } } as any,
+    app as any,
+  );
+  assertEquals(target, "o/r#1");
+  assertEquals(out.noProgressReason, "churn");
 });

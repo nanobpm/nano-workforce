@@ -14,13 +14,12 @@
 //     parallel human node does NOT falsely resolve the wait (the node polls its OWN target — there is no
 //     shared message correlation an unrelated event could trip, inheriting #274/S2); the wait stays
 //     parked until its bounded budget elapses, then escalates (bounded → escalate, never wedged).
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { connectorDedupeKey, deliveryConnectorDispatches, dispatchConnector } from "../app/deliveryConnector.ts";
 import type { CommandResult } from "../app/readiness.ts";
 import { prViewCommand } from "../app/readiness.ts";
@@ -109,7 +108,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   const dirs: string[] = [];
   const apps: TestApp[] = [];
   const freshDir = (): string => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-delivery-e2e-"));
+    const d = testTmpDir("nwf-delivery-e2e-");
     dirs.push(d);
     return d;
   };

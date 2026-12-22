@@ -4,7 +4,7 @@
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
+import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
 import { resetAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { adoptsAutoResolveEscalations, inheritExplicitAutoResolveEscalations, promotesAutoResolveEscalationsSource, readAutoResolveEscalationsSource, recordAutoResolveEscalationsSource, resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
@@ -17,7 +17,6 @@ import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
-import { parseReopenPending } from "./mergeStage.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
@@ -28,12 +27,13 @@ import { healPrTitle } from "./prTitleHeal.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { rebindRepoLocks, rebindRepoLocksIn, wakeLockWaiter, withLockFence, withRepoLock } from "./repoLockStore.ts";
+import { admitRepoLock, assertRepoLocksHeldIn, RepoLockSetWidenedError, rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
 import { serialTx } from "./serialTx.ts";
 import { ADVERSARIAL_ROUNDS, AUTO_MERGE, CHECKS_PENDING_TIMEOUT, DEPS_WAIT_TIMEOUT, MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_CI_FIX_ROUNDS, MAX_MERGE_RETRIES, MAX_MERGE_STALL_ROUNDS, MAX_REBASE_ROUNDS, MAX_REVIEW_REQUESTS, MAX_ROUNDS, type MaxRoundsArg, MERGE_LANDED_WAIT_TIMEOUT, MERGE_PROCESS_ID, MERGEABLE_REPOLL_INTERVAL, MERGEABLE_WAIT_TIMEOUT, now, PERSISTED_MAX_ROUNDS, PROCESS_ID, REVIEW_REQUEST_WAIT, REVIEW_WAIT_TIMEOUT, SUBMIT_META_TIMEOUT_MS } from "./serviceConfig.ts";
+import { recordStep, timeStep, withSubmitTimer } from "./submitTimings.ts";
 
 
 export interface PullRequest {
@@ -125,6 +125,10 @@ export interface PullRequest {
   // review). Durable so {@link retryPendingRetirements} re-attempts it on every poll pass instead of
   // dropping the key after a bounded in-memory retry. NULL when nothing is pending.
   retire_pending_key?: string | null;
+  // A merge-loop instance `commitMergeStart` is creating (sentinel `creating`) or created without a
+  // confirmed publish/rollback (270_pull_requests_rollback_pending_key.sql, PR #1613 review). It never
+  // owned the row, so {@link retryPendingRollbacks} cancels it whatever the owner is. NULL when idle.
+  rollback_pending_key?: string | null;
   // Operator Dismiss stamp (app/acknowledge.ts). Run-scoped: cleared on reopen so a dismissal of a
   // PRIOR run never hides an orphaning of the current one.
   acknowledged_at?: string | null;
@@ -219,7 +223,7 @@ export function canonicalPrUrl(repo: string, number: number): string {
  */
 export async function ensurePr(
   data: DataLayer,
-  pr: { prKey: string; repo: string; number: number; url?: string; round?: number; abandonToken?: string },
+  pr: { prKey: string; repo: string; number: number; url?: string; round?: number; abandonToken?: string; processKey?: string | null },
 ): Promise<void> {
   const table = prs(data);
   if (await table.get(pr.prKey)) return;
@@ -240,6 +244,10 @@ export async function ensurePr(
       // `abandonUrl` var) so its abort check keeps resolving; only mint a fresh one when the caller
       // has no token to preserve (e.g. an old instance predating the `abandonUrl` variable).
       abandon_token: pr.abandonToken ?? mintAbandonToken(),
+      // Bind the recovering job's owning instance (issue #1366 review): an owner-fenced consumer (e.g.
+      // finalize) would otherwise judge its own reconstructed row stale. Insert-only — an existing
+      // row's owner is never overwritten.
+      ...(pr.processKey != null ? { process_key: pr.processKey } : {}),
       created_at: ts,
       updated_at: ts,
     });
@@ -458,7 +466,21 @@ export async function submitPr(
 ) {
   // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
   // reconciler can never grant between this admission being decided and being recorded.
-  return withPrSubmitLock(parsed.prKey, () => withRepoLock(parsed.repo, async () => {
+  // Every repo holding a lock row of this PR (its stable key or the current owner's process key) is
+  // locked up front in SORTED order (issue #1366 review): the reopen's rebind and a failed handoff's
+  // rollback ({@link restoreLockRows}) touch those rows, and taking an earlier-sorting repo's mutex
+  // later — while holding this PR's — would deadlock against a concurrent in-order rebind.
+  const lockKeys = async () => {
+    const row = await prs(data).get(parsed.prKey);
+    // Only a reopen of a row carrying an owner key rebinds (and may roll back) lock rows — exactly the
+    // `priorKey` path below — so any other submission needs only its own repo.
+    const priorKey = row?.process_key ? String(row.process_key) : null;
+    return priorKey ? [parsed.prKey, priorKey] : [];
+  };
+  return withSubmitTimer(`submit ${parsed.prKey}`, () => {
+  const lockWaitStart = Date.now();
+  return withPrSubmitLock(parsed.prKey, () => withRepoLocksOf(data, parsed.repo, lockKeys, async () => {
+    recordStep("lock-wait", Date.now() - lockWaitStart);
     try {
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold);
       // Issue #1379: converging a PR re-enters it into nwf, clearing any deliberate `released` mark.
@@ -477,6 +499,7 @@ export async function submitPr(
       enrollingByRepo.get(parsed.repo)?.delete(parsed.prKey);
     }
   }, "submit-pr"));
+  });
 }
 
 async function submitPrCritical(
@@ -532,7 +555,7 @@ async function submitPrCritical(
   const autoResolve =
     isAutoResolveContinuation && priorAutoResolve !== null
       ? { value: priorAutoResolve.flag === 1, source: priorAutoResolve.source }
-      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg), priorAutoResolve);
+      : inheritExplicitAutoResolveEscalations(resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo), priorAutoResolve);
   const autoResolveEscalations = autoResolve.value;
   // Resolve a `persisted` budget under the lock, from the row as it is NOW (issue #1088 review).
   const maxRounds = maxRoundsArg === PERSISTED_MAX_ROUNDS ? persistedMaxRounds(existing) : maxRoundsArg;
@@ -836,7 +859,7 @@ async function submitPrCritical(
   let baseRef: string | null = null;
   const depKeys = new Set(dependsOn.map((d) => parsePr(d)?.prKey).filter((k): k is string => !!k));
   try {
-    const meta = await fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS);
+    const meta = await timeStep("pr-meta", () => fetchPrMeta(parsed.repo, parsed.number, token, SUBMIT_META_TIMEOUT_MS));
     if (meta) {
       title = await healPrTitle(parsed.repo, parsed.number, meta.title, token, undefined, SUBMIT_META_TIMEOUT_MS);
       headRef = meta.headRef;
@@ -933,14 +956,16 @@ async function submitPrCritical(
   // AFTER this PR's row exists, under a per-REPO lock: two overlapping PRs enrolling concurrently are
   // totally ordered, so the second always sees the first's row (and its edges) — neither can miss
   // the other and enroll unserialised.
+  const overlapLockStart = Date.now();
   await withOverlapLock(parsed.repo, async () => {
+    recordStep("overlap-lock-wait", Date.now() - overlapLockStart);
     // Marked BEFORE the pass publishes any edge (and cleared only when this submit settles, after the
     // atomic reopen), so neither a sibling's candidate discovery nor the poller's overlap waiver can
     // treat this PR as dead while its row still reads terminal (see `enrollingByRepo`).
     const set = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     set.add(parsed.prKey);
     enrollingByRepo.set(parsed.repo, set);
-    await detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token);
+    await timeStep("overlap-detection", () => detectOverlapsOnSubmit(data, parsed, existing?.created_at ?? ts, token));
   });
   const abUrl = abandonUrl(abandonToken);
   // World-restore (issue #324, ADR 0062 Slice 4/5): a re-run of convergence for a PR that already
@@ -970,7 +995,7 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
-  const conflict = await conflictStrategyVars(parsed.repo, baseRef);
+  const conflict = await timeStep("conflict-strategy", () => conflictStrategyVars(parsed.repo, baseRef));
   const seeded = {
     repo: parsed.repo,
     prNumber: parsed.number,
@@ -1049,7 +1074,11 @@ async function submitPrCritical(
     conflictStrategyBrief: conflict.conflictStrategyBrief,
     ...repoEnvelopeVars(parsed.repo, headRef, baseRef, worldSha, headRef),
   };
-  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded });
+  // Mark the PR run lock-aware before its instance starts (PR #1778 review): a run parked on its PR-claim
+  // warning (before `lock-acquire`) must never count as an implicit legacy holder of the repo lock and
+  // block exclusive runs. Inert: an admitted row grants nothing (mirrors `startFeature`).
+  await admitRepoLock(data, { repo: parsed.repo, runKey: parsed.prKey });
+  const { processInstanceKey } = await timeStep("engine-create", () => engine.createInstance({ processDefinitionId: PROCESS_ID, variables: seeded }));
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   // The reopen row-reset, the `process_key` advance, and the adjudication reset below are the writes
   // that MAKE the new run authoritative. If ANY throws, the newly created instance is already live but
@@ -1065,15 +1094,16 @@ async function submitPrCritical(
   // instance.
   let reopened = false;
   let rebound = false;
+  let lockSnapshot: Awaited<ReturnType<typeof snapshotLockRowsIn>> | null = null;
   // Snapshot BEFORE the reopen write — the row object may be a live reference the update mutates.
   const prior = existing
     ? {
         status: existing.status,
         current_round: existing.current_round,
         process_key: existing.process_key,
-        // The reopen marker is run-scoped and cleared with ownership in the reset (PR #1673 review), so a
-        // rollback must restore it alongside `process_key` or the app-owned close evidence is lost.
-        fresh_head_run_head: existing.fresh_head_run_head ?? null,
+        // `fresh_head_run_head` (nudge state) is deliberately NOT snapshotted: `reopenRow` never writes
+        // it, so restoring a stale copy would erase a nudge completed while this submit was in flight
+        // (PR #1791 review). The close+reopen intent lives in `pr_close_intents`, keyed by PR (#1782).
         // Restore the merge-policy projection WITH ownership (PR #950 review): a rollback that put the
         // old `process_key` back but kept the failed run's policy would serve a mismatched policy as
         // authoritative (`stale: false`) in `/status`.
@@ -1092,14 +1122,17 @@ async function submitPrCritical(
   // any linked feature run's key + process key (a lock row may carry either alias). The repo is fenced
   // too, so a reopening run with no lock row (an implicit legacy holder) is never granted around.
   let entered = false;
-  const rollbackInstance = async () => {
-    if (processInstanceKey == null) return;
+  // Returns whether the rollback is CONFIRMED (no instance, or the cancel succeeded).
+  const rollbackInstance = async (): Promise<boolean> => {
+    if (processInstanceKey == null) return true;
     try {
       await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
+      return true;
     } catch (cancelErr) {
       // Best-effort: a failed rollback-cancel leaves the instance for the abandon/reconcile poller
       // to reap, but must not mask the original error that the caller needs to see and retry on.
       console.warn(`[submit] ${parsed.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
+      return false;
     }
   };
   try {
@@ -1191,10 +1224,8 @@ async function submitPrCritical(
             // Publish the fresh run's identity in the SAME write as the status flip (may be null if the
             // instance could not be created — a phantom row a retry re-enrolls, as on first submit).
             process_key: processKey,
-            // Reopen ownership is run-scoped (PR #1673 review): a replaced run's close+reopen marker must
-            // never authorise the fresh run to reopen a PR a person closes later. Other nudge markers
-            // (head/toggle) carry over unchanged. A rollback restores `prior` wholesale, marker included.
-            ...(parseReopenPending(existing.fresh_head_run_head) !== null ? { fresh_head_run_head: null } : {}),
+            // Nudge markers (head/toggle) carry over unchanged. The close+reopen intent is keyed by PR in
+            // `pr_close_intents` (issue #1782), so replacing the owner never moves, clears or restores it.
             updated_at: ts,
           };
           // Issue #1319 (PR #1331 review): the reopen write and the lock rebind commit in ONE transaction.
@@ -1207,6 +1238,13 @@ async function submitPrCritical(
           // `table.update` runs on the same synchronous SQLite handle, so inside this tx it commits (or rolls
           // back) together with the rebind.
           await serialTx(data.open(), async (q) => {
+            // Snapshot the rows the rebind moves, so a failed handoff restores each lock to its ORIGINAL
+            // identity (issue #1366) instead of rekeying every PR-keyed hold onto the old process key.
+            // A lock row may have appeared in another repo while `createInstance` awaited the engine (PR
+            // #1613 review): never snapshot/rebind a row whose repo mutex is not held — fail BEFORE any
+            // write (the catch cancels the new instance) so the outermost lock set re-takes the widened set.
+            if (priorKey) await assertRepoLocksHeldIn(q, [priorKey, parsed.prKey, processKey ?? null]);
+            if (priorKey) lockSnapshot = await snapshotLockRowsIn(q, [priorKey, parsed.prKey]);
             await table.update(parsed.prKey, reopenRow);
             if (priorKey) await rebindRepoLocksIn(q, priorKey, parsed.prKey, processKey ?? null);
           });
@@ -1235,7 +1273,18 @@ async function submitPrCritical(
         } else if (processKey != null) {
           // First submit: the row was INSERTED keyless before `createInstance` (the phantom-row pattern,
           // #704/#497); publish its `process_key` now that the instance exists.
-          await table.update(parsed.prKey, { process_key: processKey });
+          // Through the process-wide queue (PR #1791 review): an unqueued publish could land between an
+          // owner-bound abandon's null-owner check and its terminal writes, so the abandon would retire this
+          // newly enrolled run and its tasks. Serialised, the abandon wins wholly before (→ the row is already
+          // `abandoned`: refuse to enrol onto it, and the catch below cancels the new instance) or wholly after
+          // (→ its null-owner expectation no longer matches and it writes nothing).
+          await serialTx(data.open(), async () => {
+            const row = await table.get(parsed.prKey);
+            if (row?.status === ABANDONED_STATUS) {
+              throw new Error(`submitPr: ${parsed.prKey} was abandoned (closed on GitHub) before its run could enrol`);
+            }
+            await table.update(parsed.prKey, { process_key: processKey });
+          });
         }
         // The fresh instance's `lock-acquire` is fenced on this PR's published `process_key` (issue #1316
         // review), so an acquire that ran before the publish was refused: wake it to re-acquire now instead
@@ -1265,22 +1314,27 @@ async function submitPrCritical(
         // still sees the old terminal row as resubmittable.
         if (reopened && prior) {
           try {
-            await table.update(parsed.prKey, { ...prior, updated_at: now() });
+            // Through the process-wide queue (PR #1791 review): an unqueued restore could re-point
+            // `process_key` between an owner-bound abandon's ownership check and its terminal writes (or
+            // join, and roll back with, that abandon's open transaction on the shared connection).
+            const restoreRow = { ...prior, updated_at: now() };
+            await serialTx(data.open(), async () => {
+              await table.update(parsed.prKey, restoreRow);
+            });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
           }
           // The restored row carries the OLD process key again, so the lock must follow it back —
           // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
-          if (rebound && prior?.process_key) {
+          if (rebound && lockSnapshot) {
             try {
-              await rebindRepoLocks(data, parsed.prKey, String(prior.process_key), String(prior.process_key));
+              await restoreLockRows(data, lockSnapshot);
             } catch (rebindErr) {
               console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
             }
           }
         }
-        await rollbackInstance();
-        throw err;
+        throw nonRetryableUnlessRolledBack(err, await rollbackInstance(), parsed.prKey);
       }
     });
   } catch (err) {
@@ -1312,11 +1366,42 @@ export async function conflictStrategyVars(
 /** Start the merge-loop for a converged PR (called by the `pr.finalize` worker when AUTO_MERGE
  * is on). Carries the same PR identity + the converged round so the merge stage can escalate
  * with a round number. Idempotent-ish: the caller only invokes this once per convergence. */
+export type MergeStartInput = { repo: string; number: number; url: string; prKey: string; round: number };
+
+/** The merge-loop start, prepared OUTSIDE every lock (issue #1366): the GitHub head read and the
+ *  row/world reads are unbounded I/O that must never run under the repo mutex. */
+export interface MergeStartPrep {
+  pr: MergeStartInput;
+  /** Create the merge-loop instance from the prepared seed — invoked UNDER the repo mutex. */
+  create: () => Promise<{ processInstanceKey?: string | null }>;
+}
+
+/** Row fields a caller commits ATOMICALLY with the ownership handoff (PR #1613 review): finalize's
+ *  `waiting_deps` bookkeeping lands in the same write as the new owner, so a redelivered job can never
+ *  find the successor installed while the row is still `converging` (which no pass would repair). */
+export type MergeHandoffFields = Partial<Pick<PullRequest, "status" | "current_round" | "outcome" | "converged_at">>;
+
 export async function startMerge(
   data: DataLayer,
   engine: EngineClient,
-  pr: { repo: string; number: number; url: string; prKey: string; round: number },
+  pr: MergeStartInput,
+  prep?: MergeStartPrep,
+  handoffFields?: MergeHandoffFields,
 ) {
+  return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)), handoffFields);
+}
+
+/** Whether a failed `createInstance` is a CONFIRMED rejection (PR #1613 review): only an HTTP 4xx answer
+ *  (other than 408/409/429) proves the engine refused the create. A transport error, a timeout or a 5xx
+ *  may arrive AFTER the engine committed the instance, so it is ambiguous — fail closed. Exported for tests. */
+export function isConfirmedCreateRejection(err: unknown): boolean {
+  if (err == null || typeof err !== "object") return false;
+  const raw = "status" in err ? err.status : "statusCode" in err ? err.statusCode : undefined;
+  const code = typeof raw === "number" ? raw : Number.NaN;
+  return code >= 400 && code < 500 && code !== 408 && code !== 409 && code !== 429;
+}
+
+export async function prepareMergeStart(data: DataLayer, engine: EngineClient, pr: MergeStartInput): Promise<MergeStartPrep> {
   // Issue #1369: check `prKey` when the merge loop starts — every merge-loop wait correlates on it,
   // so a null/blank key would only surface later as a persist NOT NULL or a correlation incident.
   // Fail fast here with an error that names the run, before any persist or correlation.
@@ -1330,15 +1415,17 @@ export async function startMerge(
   // Cooperative abandon check (#76): reuse the token minted at submit so the merge agents
   // (fix-ci, rebase) share the PR's abandon URL; mint one if an older row predates the column.
   const existing = await prs(data).get(pr.prKey);
-  const abandonToken = existing?.abandon_token ?? mintAbandonToken();
-  if (!existing?.abandon_token) {
-    await prs(data).update(pr.prKey, { abandon_token: abandonToken, updated_at: now() });
-  }
+  const prepToken = existing?.abandon_token ?? mintAbandonToken();
+  // Persisted only at CREATE time, under the repo mutex after the caller's ownership check (issue #1366
+  // review): preparation runs outside every lock and must stay side-effect-free, or a stale run could
+  // overwrite a replacement run's freshly seeded token.
   // Lineage (issue #245): the origin identity was persisted on the PR row at submit; carry it onto
   // the merge instance too so the merge stage stays stitched to the originating request. A
   // self-rooted PR carries its own `pr_key`; `?? null` only tolerates a legacy row predating the
   // column.
-  const rootRequestKey = existing?.root_request_key ?? null;
+  // Read at CREATE time, under the commit mutex (issue #1366 review): `submitPr` can adopt the owner
+  // into an epic (re-rooting it) while preparation awaits GitHub, so a prep-time capture goes stale.
+  const fallbackRootRequestKey = existing?.root_request_key ?? null;
   // Operator steering (issue #956 review): re-seed the merge-loop instance with the run's durable
   // custom instructions. The convergence instance's own copy dies with it at the merge handoff, and
   // the merge stage's `pr.reconverge` re-entry is one of the paths that must not drop the steering —
@@ -1347,7 +1434,6 @@ export async function startMerge(
     typeof existing?.custom_instructions_text === "string" && existing.custom_instructions_text.trim() !== ""
       ? existing.custom_instructions_text.trim()
       : null;
-  const abUrl = abandonUrl(abandonToken);
   // Per-run agent SLA (issue #1160): re-seed the budget the PR was submitted with (the merge-loop's
   // fix-ci / rebase boundaries are armed off it); a PR predating #1160 falls back to the default.
   const agentSla = (await getRunAgentSla(data, pr.prKey)) ?? { timeout: AGENT_SLA_TIMEOUT, source: "default" };
@@ -1375,9 +1461,17 @@ export async function startMerge(
   // closed for a fork the loop can no longer push to.
   const cloneRepo = mergeAgentCloneRepo(pr.repo, pr.number, head);
   const conflict = await conflictStrategyVars(pr.repo, baseRef);
-  const { processInstanceKey } = await engine.createInstance({
-    processDefinitionId: MERGE_PROCESS_ID,
-    variables: {
+  return {
+    pr,
+    create: async () => {
+      const createRow = await prs(data).get(pr.prKey);
+      const rootRequestKey = createRow?.root_request_key ?? fallbackRootRequestKey;
+      const runToken = createRow?.abandon_token ?? prepToken;
+      if (!createRow?.abandon_token) await prs(data).update(pr.prKey, { abandon_token: runToken, updated_at: now() });
+      const abUrl = abandonUrl(runToken);
+      return engine.createInstance({
+        processDefinitionId: MERGE_PROCESS_ID,
+        variables: {
       repo: pr.repo,
       prNumber: pr.number,
       prUrl: pr.url,
@@ -1435,9 +1529,103 @@ export async function startMerge(
       // passed as `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
       ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
+        },
+      });
     },
-  });
+  };
+}
+
+/** A {@link RepoLockSetWidenedError} asks the outermost lock set to RE-RUN the critical section, which
+ *  creates another instance (PR #1613 review). That is only safe once the first instance's rollback is
+ *  CONFIRMED: with the cancel failed it may still be live under the same PR correlation key, so a retry
+ *  would run two owners. An unconfirmed rollback therefore turns the widening into a plain,
+ *  non-retryable error; every other error passes through unchanged. Exported for tests. */
+export function nonRetryableUnlessRolledBack(err: unknown, rolledBack: boolean, prKey: string): unknown {
+  if (rolledBack || !(err instanceof RepoLockSetWidenedError)) return err;
+  return new Error(`${prKey}: lock set widened but the new instance's rollback-cancel failed; not retrying (${err.message})`, { cause: err });
+}
+
+/** A merge handoff failed AND the new merge-loop instance's rollback-cancel did not land (PR #1613
+ *  review), or an earlier such instance is still awaiting its durable cancel. The successor may still be
+ *  running, so callers must NOT treat the PR as terminal (no `converged` bookkeeping, no lock release)
+ *  and must not start another instance: they fail and retry once the poller's retirement pass
+ *  (`retryPendingRollbacks`, keyed on the durable `rollback_pending_key`) confirms the cleanup. */
+export class MergeRollbackUnconfirmedError extends Error {
+  readonly successorKey: string;
+  constructor(prKey: string, successorKey: string, detail: string, options?: { cause?: unknown }) {
+    super(`${prKey}: merge-loop instance ${successorKey} ${detail}`, options);
+    this.name = "MergeRollbackUnconfirmedError";
+    this.successorKey = successorKey;
+  }
+}
+
+/** The `rollback_pending_key` sentinel written before the engine create (PR #1613 review): an instance
+ *  may exist but its key is unknown, so nothing can cancel it automatically — it blocks further merge
+ *  starts until an operator confirms the cleanup. */
+export const ROLLBACK_PENDING_CREATING = "creating";
+
+/** Clear a resolved creation intent, fenced on its value(s) IN the UPDATE predicate (PR #1613 review):
+ *  the compare and the clear are ONE atomic statement, so a delayed caller holding a stale value can
+ *  never wipe a newer intent written in between. Best-effort: a failed clear only leaves the PR blocked
+ *  (fail closed), never untracked. */
+export async function clearRollbackPending(data: DataLayer, prKey: string, ...values: string[]): Promise<void> {
+  if (values.length === 0) return;
+  try {
+    await data
+      .open()
+      .exec(
+        `UPDATE "pull_requests" SET "rollback_pending_key" = NULL, "updated_at" = ? WHERE "pr_key" = ? AND "rollback_pending_key" IN (${values.map(() => "?").join(",")})`,
+        [now(), prKey, ...values],
+      );
+  } catch (err) {
+    console.error(`[merge] ${prKey}: clear rollback-pending ${values.join("/")} failed: ${err}`);
+  }
+}
+
+/** Create the merge-loop instance and hand the PR's ownership (and lock binding) to it. The repo mutex
+ *  is held across the instance creation, the ownership transaction AND the rollback (issue #1366): the
+ *  lock reconciler can never release the old owner's exclusive hold and grant a waiter while the
+ *  successor is being created, only to have the rebind then skip the released row. */
+async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: MergeStartPrep, handoffFields?: MergeHandoffFields) {
+  const pr = prep.pr;
+  // Every repo a lock row keyed by the PR or its current owner lives in (issue #1366 review): the
+  // rebind moves rows across repos, so all those mutexes are held (sorted) across the creation.
+  const affectedKeys = async () => {
+    const row = await prs(data).get(pr.prKey);
+    return [pr.prKey, row?.process_key != null ? String(row.process_key) : null];
+  };
+  return withRepoLocksOf(data, pr.repo, affectedKeys, async () => {
+  // An earlier attempt's successor whose rollback-cancel failed is durably pending retirement (PR #1613
+  // review): never create ANOTHER instance until the poller confirms that one is gone.
+  const pendingRow = await prs(data).get(pr.prKey);
+  const pending = pendingRow?.rollback_pending_key;
+  if (pending != null && pending !== "") {
+    throw new MergeRollbackUnconfirmedError(pr.prKey, String(pending), "is still pending rollback; not starting another merge loop");
+  }
+  // Persist the recoverable intent BEFORE creating the instance (PR #1613 review): if every later write
+  // fails, the sentinel still blocks further starts instead of leaving a live successor untracked.
+  await prs(data).update(pr.prKey, { rollback_pending_key: ROLLBACK_PENDING_CREATING, updated_at: now() });
+  let processInstanceKey: string | null | undefined;
+  try {
+    ({ processInstanceKey } = await prep.create());
+  } catch (err) {
+    // Only a CONFIRMED refusal voids the intent (PR #1613 review): an ambiguous failure (transport, timeout,
+    // 5xx) can follow an engine-side commit, so the `creating` sentinel stays and blocks every later start
+    // — the caller must not end the PR terminal while an untracked successor may be running.
+    if (isConfirmedCreateRejection(err)) {
+      await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
+      throw err;
+    }
+    throw new MergeRollbackUnconfirmedError(pr.prKey, ROLLBACK_PENDING_CREATING, "creation failed ambiguously; it may exist untracked", { cause: err });
+  }
+  if (processInstanceKey == null) await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
   if (processInstanceKey != null) {
+    // Name the created instance on the intent so the poller can cancel it if nothing below confirms it.
+    try {
+      await prs(data).update(pr.prKey, { rollback_pending_key: String(processInstanceKey), updated_at: now() });
+    } catch (err) {
+      console.error(`[merge] ${pr.prKey} record created ${processInstanceKey} on rollback intent failed: ${err}`);
+    }
     // A repo lock keyed by the convergence loop's process key would become unresolvable once the key
     // is re-pointed at the merge loop: rebind it to the stable PR identity first (#1319).
     // A failed handoff must not leave an untracked merge instance running (PR #1331 review): the
@@ -1446,9 +1634,13 @@ export async function startMerge(
       // The rebind and the owner update commit in ONE transaction under the repo mutex (PR #1331
       // review): reconciliation (which decides each repo under the same mutex) can never observe the
       // successor-bound hold with the old, terminated owner still on the PR row.
-      await withRepoLock(pr.repo, () =>
-        serialTx(data.open(), async (q) => {
-      const prior = (await prs(data).get(pr.prKey))?.process_key;
+      await serialTx(data.open(), async (q) => {
+      const priorRow = await prs(data).get(pr.prKey);
+      const prior = priorRow?.process_key;
+      // A lock row may have appeared in another repo while `prep.create()` awaited the engine (PR #1613
+      // review): never rebind a row whose repo mutex is not held — fail (rolling the instance back) so
+      // the outermost lock set re-takes the widened set and retries.
+      await assertRepoLocksHeldIn(q, [pr.prKey, prior != null ? String(prior) : null, String(processInstanceKey)]);
       if (prior) await rebindRepoLocksIn(q, String(prior), pr.prKey, String(processInstanceKey));
       await prs(data).update(pr.prKey, {
         process_key: String(processInstanceKey),
@@ -1457,23 +1649,41 @@ export async function startMerge(
         // merge stage of `/status` never pays an engine read either. A DURABLE operator hold (issue #1140:
         // `merge_requested = 0` carried across an internal reconverge handoff) survives this restart —
         // only an explicit operator `autoMerge=true` resubmit releases it.
-        merge_requested: existing?.merge_requested === 0 ? 0 : 1,
+        merge_requested: priorRow?.merge_requested === 0 ? 0 : 1,
         merge_human_approval: 0,
+        // Published: the instance owns the row, so the creation intent is resolved in the same commit.
+        rollback_pending_key: null,
+        ...handoffFields,
         updated_at: now(),
       });
-        }),
-        "merge-handoff",
-      );
+      });
     } catch (err) {
+      let rolledBack = true;
       try {
         await engine.cancelInstance({ processInstanceKey: String(processInstanceKey) });
       } catch (cancelErr) {
+        rolledBack = false;
         console.warn(`[merge] ${pr.prKey} rollback-cancel of ${processInstanceKey} failed: ${cancelErr}`);
       }
+      if (!rolledBack) {
+        // The intent (written before the create, keyed above) keeps the possibly-live successor tracked:
+        // the poller's `retryPendingRollbacks` cancels it and no retry creates a second one. Surface a
+        // distinct error so the caller never ends the PR as terminal.
+        try {
+          await prs(data).update(pr.prKey, { rollback_pending_key: String(processInstanceKey), updated_at: now() });
+        } catch (persistErr) {
+          console.error(`[merge] ${pr.prKey} re-persist rollback-pending ${processInstanceKey} failed (intent still blocks): ${persistErr}`);
+        }
+        throw new MergeRollbackUnconfirmedError(pr.prKey, String(processInstanceKey), "could not be rolled back after a failed handoff", { cause: err });
+      }
+      // Confirmed cleanup: clear this attempt's intent whether it was named or (a failed key write above)
+      // is still the unnamed `creating` sentinel — still under the repo locks (PR #1613 review).
+      await clearRollbackPending(data, pr.prKey, String(processInstanceKey), ROLLBACK_PENDING_CREATING);
       throw err;
     }
   }
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
+  }, "merge-handoff");
 }
 
 /** The effective merge policy for a PR run, surfaced on every `/status` row (issue #916). */

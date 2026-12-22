@@ -1,0 +1,318 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_issue_claim_gate" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="issue-claim-gate" name="Issue claim gate" isExecutable="true">
+    <bpmn:documentation>The ONE callable issue-assignment claim (issue #1668) for the paths that implement an issue besides feature.bpmn: plan-fanout epics and delivery-graph agent steps that close an issue. Runs the canonical pr.issue-claim worker before any agent work; an issue held only by other logins parks on the issue-claim-escalation user task (take over / wait with a bounded re-check race / cancel). Returns claimCancelled = true when the operator cancelled, so the caller creates no agent job.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="IssueClaimGateIn" name="Issue claim gate — start input">
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="issueNumber" type="integer" />
+          <nano:extend name="featureKey" type="string" />
+          <nano:extend name="issue" type="string" optional="true" />
+          <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="claimWaitTimeout" type="string" optional="true" />
+          <nano:extend name="claimCallerDepth" type="integer" optional="true" />
+          <nano:extend name="issueClaimedByUs" type="boolean" optional="true" />
+          <nano:extend name="claimTakeover" type="boolean" optional="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Claim requested">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimGateIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>g_toClaim</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="issue-claim" name="Claim the issue (assign us)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.issue-claim" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimOut" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="claimForCaller" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>g_toClaim</bpmn:incoming>
+      <bpmn:incoming>g_takeover</bpmn:incoming>
+      <bpmn:outgoing>g_toClaimGw</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-claim" name="claimed by another login?" default="g_free">
+      <bpmn:incoming>g_toClaimGw</bpmn:incoming>
+      <bpmn:outgoing>g_free</bpmn:outgoing>
+      <bpmn:outgoing>g_held</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:userTask id="issue-claim-escalation" name="Issue claimed elsewhere (human)">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="issue-claim-escalation" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=resolution" target="claimResolution" />
+          <zeebe:output source="=resolution = &#34;takeover&#34;" target="claimTakeover" />
+          <zeebe:output source="=null" target="resolution" />
+          <zeebe:output source="=null" target="answer" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>g_held</bpmn:incoming>
+      <bpmn:incoming>g_waitTimeout</bpmn:incoming>
+      <bpmn:outgoing>g_toResGw</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:exclusiveGateway id="gw-claim-resolution" name="take over, wait or cancel?" default="g_wait">
+      <bpmn:incoming>g_toResGw</bpmn:incoming>
+      <bpmn:outgoing>g_takeover</bpmn:outgoing>
+      <bpmn:outgoing>g_wait</bpmn:outgoing>
+      <bpmn:outgoing>g_cancel</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:subProcess id="claim-wait" name="Wait for the issue to be released">
+      <bpmn:incoming>g_wait</bpmn:incoming>
+      <bpmn:outgoing>g_waited</bpmn:outgoing>
+      <bpmn:startEvent id="claim-wait-start">
+        <bpmn:outgoing>g_waitStart</bpmn:outgoing>
+      </bpmn:startEvent>
+      <bpmn:intermediateCatchEvent id="claim-recheck-timer" name="Re-check the claim">
+        <bpmn:incoming>g_waitStart</bpmn:incoming>
+        <bpmn:incoming>g_stillHeld</bpmn:incoming>
+        <bpmn:outgoing>g_toRecheck</bpmn:outgoing>
+        <bpmn:timerEventDefinition id="ted_claim_recheck">
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT5M</bpmn:timeDuration>
+        </bpmn:timerEventDefinition>
+      </bpmn:intermediateCatchEvent>
+      <bpmn:serviceTask id="issue-claim-recheck" name="Re-check the issue claim">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="pr.issue-claim" />
+          <zeebe:properties>
+            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="IssueClaimIn" />
+            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueClaimOut" />
+          </zeebe:properties>
+          <zeebe:ioMapping>
+            <zeebe:input source="=true" target="claimForCaller" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:incoming>g_toRecheck</bpmn:incoming>
+        <bpmn:outgoing>g_toRecheckGw</bpmn:outgoing>
+      </bpmn:serviceTask>
+      <bpmn:exclusiveGateway id="gw-claim-recheck" name="released?" default="g_stillHeld">
+        <bpmn:incoming>g_toRecheckGw</bpmn:incoming>
+        <bpmn:outgoing>g_stillHeld</bpmn:outgoing>
+        <bpmn:outgoing>g_released</bpmn:outgoing>
+      </bpmn:exclusiveGateway>
+      <bpmn:endEvent id="claim-wait-end" name="Claim held by us">
+        <bpmn:incoming>g_released</bpmn:incoming>
+      </bpmn:endEvent>
+      <bpmn:sequenceFlow id="g_waitStart" sourceRef="claim-wait-start" targetRef="claim-recheck-timer" />
+      <bpmn:sequenceFlow id="g_toRecheck" sourceRef="claim-recheck-timer" targetRef="issue-claim-recheck" />
+      <bpmn:sequenceFlow id="g_toRecheckGw" sourceRef="issue-claim-recheck" targetRef="gw-claim-recheck" />
+      <bpmn:sequenceFlow id="g_stillHeld" name="still held" sourceRef="gw-claim-recheck" targetRef="claim-recheck-timer" />
+      <bpmn:sequenceFlow id="g_released" name="released" sourceRef="gw-claim-recheck" targetRef="claim-wait-end">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=claimOutcome != "held"</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="be_claim_wait" name="Claim wait timeout" attachedToRef="claim-wait">
+      <bpmn:outgoing>g_waitTimeout</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_claim_wait">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=if (is defined(claimWaitTimeout) and claimWaitTimeout != null) then claimWaitTimeout else "PT6H"</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="EndClaimed" name="Claimed (or free)">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:output source="=false" target="claimCancelled" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>g_free</bpmn:incoming>
+      <bpmn:incoming>g_waited</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="EndClaimCancelled" name="Cancelled (issue claimed elsewhere)">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:output source="=true" target="claimCancelled" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>g_cancel</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="g_toClaim" sourceRef="Start" targetRef="issue-claim" />
+    <bpmn:sequenceFlow id="g_toClaimGw" sourceRef="issue-claim" targetRef="gw-claim" />
+    <bpmn:sequenceFlow id="g_free" name="ours / free" sourceRef="gw-claim" targetRef="EndClaimed" />
+    <bpmn:sequenceFlow id="g_held" name="held by another login" sourceRef="gw-claim" targetRef="issue-claim-escalation">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=claimOutcome = "held"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="g_toResGw" sourceRef="issue-claim-escalation" targetRef="gw-claim-resolution" />
+    <bpmn:sequenceFlow id="g_takeover" name="take over" sourceRef="gw-claim-resolution" targetRef="issue-claim">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=claimResolution = "takeover"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="g_cancel" name="cancel" sourceRef="gw-claim-resolution" targetRef="EndClaimCancelled">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=claimResolution = "cancel"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="g_wait" name="wait" sourceRef="gw-claim-resolution" targetRef="claim-wait" />
+    <bpmn:sequenceFlow id="g_waited" sourceRef="claim-wait" targetRef="EndClaimed" />
+    <bpmn:sequenceFlow id="g_waitTimeout" sourceRef="be_claim_wait" targetRef="issue-claim-escalation" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_issue-claim-gate">
+    <bpmndi:BPMNPlane id="BPMNPlane_issue-claim-gate" bpmnElement="issue-claim-gate">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim" bpmnElement="issue-claim">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-claim" bpmnElement="gw-claim" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="404" y="48" width="74" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim-escalation" bpmnElement="issue-claim-escalation">
+        <dc:Bounds x="566" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-claim-resolution" bpmnElement="gw-claim-resolution" isMarkerVisible="true">
+        <dc:Bounds x="766" y="415" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="756" y="510" width="71" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_claim-wait" bpmnElement="claim-wait" isExpanded="true">
+        <dc:Bounds x="916" y="360" width="738" height="160" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_EndClaimed" bpmnElement="EndClaimed">
+        <dc:Bounds x="1754" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1731" y="69" width="83" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_EndClaimCancelled" bpmnElement="EndClaimCancelled">
+        <dc:Bounds x="1267" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1247" y="201" width="77" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_be_claim_wait" bpmnElement="be_claim_wait">
+        <dc:Bounds x="1267" y="502" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1246" y="563" width="79" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_toClaim" bpmnElement="g_toClaim">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_toClaimGw" bpmnElement="g_toClaimGw">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_free" bpmnElement="g_free">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="1754" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1073" y="98" width="75" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_wait" bpmnElement="g_wait">
+        <di:waypoint x="816" y="440" />
+        <di:waypoint x="916" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="849" y="418" width="35" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_waited" bpmnElement="g_waited">
+        <di:waypoint x="1654" y="440" />
+        <di:waypoint x="1772" y="440" />
+        <di:waypoint x="1772" y="138" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_held" bpmnElement="g_held">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="440" />
+        <di:waypoint x="566" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="272" width="53" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_cancel" bpmnElement="g_cancel">
+        <di:waypoint x="791" y="415" />
+        <di:waypoint x="791" y="280" />
+        <di:waypoint x="1267" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="796" y="341" width="46" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_toResGw" bpmnElement="g_toResGw">
+        <di:waypoint x="666" y="440" />
+        <di:waypoint x="766" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_takeover" bpmnElement="g_takeover">
+        <di:waypoint x="791" y="465" />
+        <di:waypoint x="791" y="500" />
+        <di:waypoint x="266" y="500" />
+        <di:waypoint x="266" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="497" y="478" width="64" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_waitTimeout" bpmnElement="g_waitTimeout">
+        <di:waypoint x="1285" y="538" />
+        <di:waypoint x="1285" y="558" />
+        <di:waypoint x="686" y="558" />
+        <di:waypoint x="686" y="440" />
+        <di:waypoint x="666" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="BPMNShape_claim-wait-start" bpmnElement="claim-wait-start">
+        <dc:Bounds x="956" y="422" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_claim-recheck-timer" bpmnElement="claim-recheck-timer">
+        <dc:Bounds x="1092" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1067" y="463" width="87" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_issue-claim-recheck" bpmnElement="issue-claim-recheck">
+        <dc:Bounds x="1228" y="400" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-claim-recheck" bpmnElement="gw-claim-recheck" isMarkerVisible="true">
+        <dc:Bounds x="1428" y="415" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1420" y="470" width="67" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_claim-wait-end" bpmnElement="claim-wait-end">
+        <dc:Bounds x="1578" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1558" y="463" width="76" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_waitStart" bpmnElement="g_waitStart">
+        <di:waypoint x="992" y="440" />
+        <di:waypoint x="1092" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_toRecheck" bpmnElement="g_toRecheck">
+        <di:waypoint x="1128" y="440" />
+        <di:waypoint x="1228" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_toRecheckGw" bpmnElement="g_toRecheckGw">
+        <di:waypoint x="1328" y="440" />
+        <di:waypoint x="1428" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_released" bpmnElement="g_released">
+        <di:waypoint x="1478" y="440" />
+        <di:waypoint x="1578" y="440" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1498" y="418" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_g_stillHeld" bpmnElement="g_stillHeld">
+        <di:waypoint x="1453" y="415" />
+        <di:waypoint x="1453" y="380" />
+        <di:waypoint x="1110" y="380" />
+        <di:waypoint x="1110" y="422" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1458" y="391" width="71" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

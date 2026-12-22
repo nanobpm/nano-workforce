@@ -27,7 +27,7 @@ import {
   resolveAutoResolveEscalations,
 } from "./autoResolveEscalations.ts";
 import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
-import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
+import { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
@@ -339,6 +339,16 @@ function capabilityDetail(p: unknown): string {
   const k = displaySafeCapabilityToken(pkg);
   if (!r && !k) return "";
   return ` (${[r ? `capability ${r}` : null, k ? `in ${k}` : null].filter((x) => x !== null).join(" ")})`;
+}
+
+/** Snapshot a run's current epic membership onto its (about-to-be-replaced) PR (issue #1409), keyed on
+ * the PR so follow-ups harvested from it keep resolving the epic. Idempotent: the first snapshot wins. */
+export async function snapshotPriorEpicMembership(data: DataLayer, featureKey: string, priorPr: string | null | undefined, ts: string): Promise<void> {
+  if (!priorPr || priorPr.toLowerCase() === featureKey.toLowerCase()) return;
+  const membership = await data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key").get(featureKey);
+  if (!membership) return;
+  const priorMembers = data.table<{ pr_key: string; feature_key: string; epic_key: string; recorded_at: string }>("epic_member_prior_runs", "pr_key");
+  if (!(await priorMembers.get(priorPr))) await priorMembers.insert({ pr_key: priorPr, feature_key: featureKey, epic_key: membership.epic_key, recorded_at: ts });
 }
 
 export const FEATURE_RUN_STATUSES = [
@@ -814,7 +824,7 @@ export function featureTaskId(issueNumber: number): string {
  * other launches of that key: the next caller only reads AFTER the prior launch installed its
  * `process_key`, so it classifies `already-active`. This is the intake twin of `withPrSubmitLock`
  * (app/service.ts), which closes the same TOCTOU shape on the convergence-enrollment path (§C). */
-export { withFeatureLaunchLock };
+export { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock };
 
 /** Optional start inputs (issue #1723). `prefetched` carries the issue title/labels the caller already
  *  read OUTSIDE the per-repo lock, so the lock is held only for the critical section; `timings`
@@ -822,6 +832,8 @@ export { withFeatureLaunchLock };
 export interface StartFeatureOptions {
   prefetched?: { title: string | null; labels: string[] };
   timings?: StartTimings;
+  /** Issue #1409: the epic this run joins (a follow-up dispatched from an epic's run). */
+  epicKey?: string | null;
 }
 
 export function startFeature(
@@ -845,22 +857,36 @@ export function startFeature(
   // flight or being handed off) creates nothing, so it need not queue behind every other holder of the
   // per-repo lock. Only refusals short-circuit here; anything that might create an instance still goes
   // through the locks, where `startFeatureSerialized` re-runs the same checks race-safely.
+  // The GitHub reads (issue title, size labels) are unbounded I/O, so they run BEFORE the repo mutex
+  // (issue #1366): held across them, a slow read would stall every other admission of the repo (e.g.
+  // the poller's `submitPr` enrollment) behind this start. A caller that already prefetched them
+  // (issue #1723) is reused as-is.
   return precheckFeatureRefusal(data, parsed, autoResolveEscalations).then((refused) => {
     if (refused) return refused;
-    // Started AFTER the async precheck so its DB latency is not reported as lock contention.
-    const lockQueuedAt = Date.now();
-    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () =>
-      withRepoLock(
+    return withFeatureLaunchLock(parsed.planKey.toLowerCase(), async () => {
+      const token = process.env.GITHUB_TOKEN ?? "";
+      const prefetched =
+        opts.prefetched ??
+        (await timePhase(opts.timings, "githubReads", async () => {
+          const [title, labels] = await Promise.all([
+            fetchIssueTitle(parsed.repo, parsed.number, token),
+            agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
+          ]);
+          return { title, labels };
+        }));
+      // Started AFTER the async precheck and reads so their latency is not reported as lock contention.
+      const lockQueuedAt = Date.now();
+      return withRepoLock(
         parsed.repo,
         () => {
           if (opts.timings) opts.timings.phases.lockWait = (opts.timings.phases.lockWait ?? 0) + (Date.now() - lockQueuedAt);
           return timePhase(opts.timings, "admission", () =>
-            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, opts),
+            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, { ...opts, prefetched }),
           );
         },
         "start-feature",
-      ),
-    );
+      );
+    });
   });
 }
 
@@ -914,7 +940,7 @@ export async function precheckFeatureRefusal(
 ): Promise<StartFeatureResult | null> {
   const t = await featureRunsTracking(data).get(parsed.planKey);
   if (isLiveFeatureRun(t)) {
-    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo);
     if (incoming.source === "explicit") return null;
     const current = { flag: t.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) };
     if (adoptsAutoResolveEscalations(incoming, current)) return null;
@@ -932,6 +958,44 @@ export async function precheckFeatureRefusal(
   }
   return null;
 }
+
+/** Issue #1413: find the engine instance a crashed launch created for a keyless `running` row, and
+ *  install its key. The launch seeds `featureKey` + `launchedAt` (the row's `launched_at`, written
+ *  BEFORE `createInstance`), so an ACTIVE instance carrying both is exactly that launch. Returns the
+ *  adopted key; `"pending"` when no instance is found yet but the launch is younger than
+ *  {@link FEATURE_LAUNCH_RECONCILE_GRACE_MS} (the variable read model is eventually consistent, so a
+ *  just-landed launch may not be searchable — re-launching then would duplicate it); or null when the
+ *  row is not keyless-running or the grace has passed with no such instance (a launch that never landed
+ *  is safely re-launched; the #704 no-instance path clears `launched_at`, so it never waits). */
+export async function recoverLostLaunch(
+  data: DataLayer,
+  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstances">,
+  featureKey: string,
+  row: { status?: string | null; process_key?: string | null; launched_at?: string | null } | null | undefined,
+  nowMs: number = Date.now(),
+): Promise<string | "pending" | null> {
+  if (!row || row.process_key != null || row.status !== "running" || !row.launched_at) return null;
+  const launches = await engine.searchVariables({ name: "launchedAt", value: JSON.stringify(row.launched_at) });
+  const candidates = [...new Set(launches.filter((v) => v.scopeKey === undefined || String(v.scopeKey) === String(v.processInstanceKey)).map((v) => String(v.processInstanceKey)))];
+  for (const key of candidates) {
+    const owner = await engine.searchVariables({ processInstanceKey: key, name: "featureKey" });
+    if (!owner.some((v) => v.value === JSON.stringify(featureKey))) continue;
+    const live = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+    if (!live.some((i) => String(i.processInstanceKey) === key && i.state === "ACTIVE")) continue;
+    // CAS on the still-keyless generation, so a concurrent re-seed is never overwritten.
+    data
+      .source()
+      .db.run("UPDATE feature_runs SET process_key = ? WHERE feature_key = ? AND process_key IS NULL AND launched_at = ?", [key, featureKey, row.launched_at]);
+    const now = await featureRuns(data).get(featureKey);
+    return now?.process_key === key ? key : null;
+  }
+  const age = nowMs - Date.parse(row.launched_at);
+  return Number.isFinite(age) && age < FEATURE_LAUNCH_RECONCILE_GRACE_MS ? "pending" : null;
+}
+
+/** Issue #1413 review: how long a keyless launch must age before an engine search that finds NO
+ *  instance for it is trusted as "the launch never landed" (mirrors the follow-up review-claim grace). */
+export const FEATURE_LAUNCH_RECONCILE_GRACE_MS = 5 * 60_000;
 
 async function startFeatureSerialized(
   data: DataLayer,
@@ -989,7 +1053,19 @@ async function startFeatureSerialized(
   // insert-vs-update decision below: it re-exports every base column (so it doubles as the "exists?"
   // check and the `process_key` source) plus `derived_status`, so a second base-table round trip is
   // redundant.
-  const trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
+  let trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
+  // Issue #1413: a keyless `running` row whose launch may have LANDED on the engine before the host
+  // died (the `createInstance` response was lost, so `process_key` was never installed). Recover the
+  // instance by its launch generation instead of launching a duplicate, then continue through the
+  // canonical live-run branch below (opt-in adoption, provenance) exactly like any live run.
+  const recovered = await recoverLostLaunch(data, engine, parsed.planKey, trackedExisting);
+  if (recovered === "pending") {
+    throw new FeatureStartRefusedError(
+      `startFeature(${parsed.planKey}): its previous launch (${trackedExisting?.launched_at}) is not yet visible on the engine — ` +
+        "retry shortly; a launch still unseen after the reconcile grace is re-launched.",
+    );
+  }
+  if (recovered) trackedExisting = await featureRunsTracking(data).get(parsed.planKey);
   // A row with a null `process_key` never had an engine instance dispatched, so it is NEVER a live
   // run — treat it as non-active for admission. This is load-bearing for the `noop-terminal` path
   // (issue #704): a start the engine accepted without returning an instance key leaves a base row at
@@ -1002,7 +1078,7 @@ async function startFeatureSerialized(
     // the durable subject-row flag the steward's eligibility reads — the feature twin of `nwf converge`
     // adopting the opt-in onto a live PR loop (`submitPrCritical`). Monotonic: never cleared here. Resolves
     // exactly like a fresh submit via the ONE shared rule, so the project default is inherited too.
-    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg);
+    const incoming = resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo);
     const liveCurrent = {
       flag: trackedExisting.auto_resolve_escalations,
       source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`),
@@ -1075,7 +1151,7 @@ async function startFeatureSerialized(
   // A retry/re-seed of a tracked run inherits its RECORDED explicit choice when this request omits the
   // field (PR #1371 review): the project default never re-defaults an operator's explicit opt-out.
   const autoResolve = inheritExplicitAutoResolveEscalations(
-    resolveAutoResolveEscalations(autoResolveEscalationsArg),
+    resolveAutoResolveEscalations(autoResolveEscalationsArg, process.env, parsed.repo),
     trackedExisting
       ? { flag: trackedExisting.auto_resolve_escalations, source: await readAutoResolveEscalationsSource(data, `feature:${parsed.planKey}`) }
       : null,
@@ -1116,6 +1192,10 @@ async function startFeatureSerialized(
     await freezeFollowUpPolicyOntoPr(data, parsed.planKey, trackedExisting.pr_key);
     // …and keep that PR discoverable with its parent settings (a raise-only PR has no other record).
     await recordPriorRunPr(data, { ...trackedExisting, feature_key: parsed.planKey });
+    // Snapshot the replaced incarnation's epic membership onto its PR BEFORE the update below clears
+    // `pr_key`, so an interruption between the two writes never strands follow-ups of that prior PR
+    // without the epic they were produced in (the retry re-reads the still-present `pr_key`).
+    await snapshotPriorEpicMembership(data, parsed.planKey, trackedExisting.pr_key, ts);
     await table.update(parsed.planKey, {
       status: "running",
       base_branch: base,
@@ -1181,6 +1261,16 @@ async function startFeatureSerialized(
       launched_at: ts,
       updated_at: ts,
     });
+  }
+  // Issue #1409: record the run's epic membership (a follow-up dispatched from an epic's run). A fresh
+  // incarnation's membership is its own — a re-seed with no epic drops the prior run's.
+  const members = data.table<{ feature_key: string; epic_key: string; joined_at: string }>("epic_member_runs", "feature_key");
+  const membership = await members.get(parsed.planKey);
+  if (opts.epicKey) {
+    if (membership) await members.update(parsed.planKey, { epic_key: opts.epicKey, joined_at: ts });
+    else await members.insert({ feature_key: parsed.planKey, epic_key: opts.epicKey, joined_at: ts });
+  } else if (membership) {
+    await members.delete(parsed.planKey);
   }
   // Persist the opt-in's origin (PR #1371 review) so a later live resubmission that omits the field can't
   // widen an explicit opt-out via the project default.
@@ -1320,6 +1410,8 @@ async function startFeatureSerialized(
     return { featureKey: parsed.planKey, outcome: "started", processKey, alreadyRunning: false, baseBranch: base, effective: deriveEffectiveSettings(seeded) };
   }
   // The engine accepted the start but returned NO instance key — nothing was actually dispatched.
+  // Clear the launch generation so a retry is not held by the lost-launch reconcile grace (#1413).
+  await table.update(parsed.planKey, { launched_at: null, updated_at: now() });
   // Report a discriminated no-op (issue #704) so the caller can surface it as a distinct non-success
   // instead of a bare green "Done": a submit that dispatches no instance is not "started".
   return { featureKey: parsed.planKey, outcome: "noop-terminal", processKey: null, alreadyRunning: false, baseBranch: base };

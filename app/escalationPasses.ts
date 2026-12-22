@@ -1,3 +1,5 @@
+import { DEFERRED_LABEL } from "./deferredFollowUp.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalQuestion, releaseGatesTracking } from "./releaseGate.ts";
 // nano-workforce — User tasks, escalations, steward and friction-sweep passes.
 //
 // Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
@@ -519,7 +521,7 @@ async function reconcileEscalationInboxPass(
   // summary for the `conformance-escalation` ack (its instance is tracked on `plan_conformance`, not a
   // delivery aggregate).
   interface Subject {
-    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage";
+    type: "feature" | "plan" | "pr" | "delivery" | "friction" | "triage" | "release";
     key: string;
     title?: string | null;
     url?: string | null;
@@ -539,6 +541,8 @@ async function reconcileEscalationInboxPass(
     triageReview?: string | null;
     /** A merged PR's follow-up review question (issue #1259). */
     followUpQuestion?: string | null;
+    /** A release gate\'s deferred follow-up listing (issue #1359). */
+    releaseApproval?: string | null;
   }
   const subjectByInstance = new Map<string, Subject>();
   // Issue #1511: a run's post-merge `issue-delivery-settle` instance escalates ON the run.
@@ -589,6 +593,18 @@ async function reconcileEscalationInboxPass(
       subjectByInstance.set(run.process_key, { type: "triage", key: run.triage_key, title: run.title, url: run.issue_url, triageReview: triageReviewQuestion(run) });
     }
   }
+  // A release gate's approval task (issue #1359) parks on the gate's own instance.
+  for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) {
+    if (gate.process_key) {
+      subjectByInstance.set(gate.process_key, {
+        type: "release",
+        key: gate.gate_key,
+        title: `Release of ${gate.repo}`,
+        url: `https://github.com/${gate.repo}/issues?q=is%3Aopen+label%3A${DEFERRED_LABEL}`,
+        releaseApproval: releaseApprovalQuestion(gate),
+      });
+    }
+  }
 
   // A merged PR's follow-up review (issue #1259) parks on its own `followup-review` instance; its subject
   // is the merged PR and its "Decision context" lists the deferred follow-ups.
@@ -599,7 +615,8 @@ async function reconcileEscalationInboxPass(
 
   // Per-element subject type for an ORPHANED task (no subject row) — the kind implies its aggregate even
   // when tracking is lost, so the fallback row still buckets correctly on the page.
-  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage">> = {
+  const DEFAULT_SUBJECT_TYPE: Readonly<Record<string, "feature" | "plan" | "pr" | "friction" | "triage" | "release">> = {
+    [RELEASE_APPROVAL_ELEMENT]: "release",
     [FRICTION_SUMMARY_ELEMENT]: "friction",
     [TRIAGE_REVIEW_ELEMENT]: "triage",
     [FEATURE_ESCALATION_ELEMENT]: "feature",
@@ -802,6 +819,9 @@ async function reconcileEscalationInboxPass(
       case FOLLOWUP_REVIEW_ELEMENT:
         question = subj?.followUpQuestion ?? null;
         break;
+      case RELEASE_APPROVAL_ELEMENT:
+        question = subj?.releaseApproval ?? null;
+        break;
       case CONFORMANCE_ESCALATION_ELEMENT:
         question = conformanceEscalationQuestion(subj ? { summary: subj.conformanceSummary } : undefined);
         break;
@@ -852,7 +872,10 @@ async function reconcileEscalationInboxPass(
         question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
         break;
       case ISSUE_CLAIM_ESCALATION_ELEMENT:
-        question = issueClaimEscalationQuestion(subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey);
+        // A plan-fanout / delivery-graph claim parks in the callable issue-claim-gate instance (issue #1668),
+        // whose subject resolves to the graph's RUN key: prefer the gate's own `issue` input, falling back to the
+        // subject key for the feature/PR claim paths that carry no `issue` (PR #1792 review).
+        question = issueClaimEscalationQuestion((await readInstanceString(engine, processInstanceKey, "issue")) ?? subj?.key ?? null, await readInstanceString(engine, processInstanceKey, "claimHolders"), processInstanceKey, await readInstanceString(engine, processInstanceKey, "claimBlocker"));
         break;
       case ISSUE_LABELLING_REVIEW_ELEMENT:
         // The low-confidence proposals this triage instance parked, read from the decision ledger.
@@ -1092,6 +1115,7 @@ async function reconcileEscalationInboxPass(
     // auto-closes after 24h, so only a recently filed sweep can still hold one — bound the scan to those.
     // A triage run's `triage-review` task parks on the run's own instance (issue #1157).
     for (const run of await triageRuns(data).find({ status: "awaiting_review" })) await scanInstance(run.process_key);
+    for (const gate of await releaseGatesTracking(data).find({ derived_status: "awaiting_approval" })) await scanInstance(gate.process_key);
     for (const sweep of await frictionSweeps(data).find({ status: "filed" })) {
       if (frictionSummaryMayBeOpen(sweep, at)) await scanInstance(sweep.sweep_key);
     }
@@ -1452,12 +1476,25 @@ export async function pollEscalationSteward(engine: EngineClient) {
  * `skipped`, and a crashed holder's lease lapses after NANO_FRICTION_LEASE_TTL_MS. Best-effort: a
  * failed start leaves the tick un-advanced so the next pass retries. */
 let lastFrictionTick = 0;
-export async function pollFrictionSweep(_data: DataLayer, engine: EngineClient) {
+export async function pollFrictionSweep(data: DataLayer, engine: EngineClient) {
   if (frictionRepo() === null) return;
   const nowMs = Date.now();
-  if (lastFrictionTick !== 0 && nowMs - lastFrictionTick < frictionIntervalMs()) return;
+  // Issue #1835: the in-memory tick resets to 0 on every restart, so a deploy used to start a sweep
+  // regardless of the interval. Derive the last tick from DURABLE state too — the newest
+  // `friction_sweeps` row (any status) — and pace off whichever is later. Only a never-swept install
+  // starts immediately.
+  const lastTick = Math.max(lastFrictionTick, await lastDurableFrictionSweepMs(data));
+  if (lastTick !== 0 && nowMs - lastTick < frictionIntervalMs()) return;
   await engine.createInstance({ processDefinitionId: FRICTION_PROCESS_ID, variables: {} });
   lastFrictionTick = nowMs;
+}
+
+/** Epoch ms of the newest recorded friction sweep (`MAX(created_at)` over `friction_sweeps`, any
+ *  status), or 0 when none has ever run / the value is unparseable. */
+export async function lastDurableFrictionSweepMs(data: DataLayer): Promise<number> {
+  const rows = await data.open().query<{ last: string | null }>(`SELECT MAX("created_at") AS "last" FROM "friction_sweeps"`, []);
+  const ms = rows[0]?.last ? Date.parse(rows[0].last) : Number.NaN;
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 /** Best-effort read of one root-scope string variable of a live instance (`null` when absent, blank or

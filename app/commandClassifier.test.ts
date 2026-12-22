@@ -255,6 +255,42 @@ const FIXTURES: Array<[string, string]> = [
   ["[[ && -d a ]] && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ -d a && || -d b ]] && npm test", "unknown/unknown/unknown/malformed"],
   ["[[ ]] && npm test", "unknown/unknown/unknown/malformed"],
+  // issue #1735: each term must be a well-formed unary/binary/string test.
+  ["[[ -d ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d a && -f ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ ! ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x \"npm test\" ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x \\npm test ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ npm test ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a b c d ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a -zz b ]] && npm test", "unknown/unknown/unknown/malformed"],
+  // well-formed shapes still pass through to the workload
+  ["[[ ! -d a ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ \"$CI\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ $x -eq 1 && \"$y\" != b ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ \"-d\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ a =~ ^x ]] && npm test", "npm/test/workspace/ok"],
+  // a leading unary operator is not a left operand; `<`/`>` are comparisons, not redirections
+  ["[[ -d == x ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -z != x ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a < b == c ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > b c ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a < ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ < a ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > b ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ a<b ]] && npm test", "npm/test/workspace/ok"],
+  // a bare `<`/`>` is never an operand; quoted it is a literal
+  ["[[ -d > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a > > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ > ]] && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ a == \">\" ]] && npm test", "npm/test/workspace/ok"],
+  ["[[ -n '<' ]] && npm test", "npm/test/workspace/ok"],
+  // `>` right after the closing `]]` is a redirection again and needs its operand
+  ["[[ -d x ]]> && npm test", "unknown/unknown/unknown/malformed"],
+  ["[[ -d x ]]>out.log && npm test", "npm/test/workspace/ok"],
+  ["[[ \"-d\" == x ]] && npm test", "npm/test/workspace/ok"],
 ];
 
 for (const [cmd, want] of FIXTURES) {

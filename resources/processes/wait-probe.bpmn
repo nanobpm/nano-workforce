@@ -1,0 +1,267 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_wait_probe" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:message id="Message_readinessWake" name="readiness-wake">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=if (is defined(wakeKey)) and wakeKey != null then wakeKey else &#34;readiness-wake:none&#34;" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:process id="wait-probe" name="Readiness probe cell (poll loop + last attempt)" isExecutable="true">
+    <bpmn:documentation>The shared probe half of a readiness wait (issue #1812). Polls pr.readiness-probe every probePollEvery until ready, bounded by probeTimeout; at the bound it runs ONE last attempt and returns. It never escalates: the CALLER owns the not-ready-at-boundary routing (escalate / continue / re-arm), so a delivery-graph wait node keeps its per-node escalation element. requiredFacts lists the probe result vars (mergedSha, prCount, releasedTag, closingPr, resolvedArtifact, detail) a ready verdict must also bind (issue #878 fail-closed); an empty list means ready = true alone. A skipped probe (waitSkipped) bypasses the fact check (issue #1028). The caller also maps a nodeElement variable (its wait element id) that only progress attribution reads, so it is not part of the start envelope.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="WaitProbeStartIn" name="Wait-probe cell — start input">
+          <nano:extend name="gateKey" type="string" />
+          <nano:reference name="probe" ref="ReadinessProbe" />
+          <nano:extend name="probeTimeout" type="string" />
+          <nano:extend name="probePollEvery" type="string" />
+          <nano:extend name="requiredFacts" type="string" list="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Probe requested">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="WaitProbeStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>wp_toLoop</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:subProcess id="probe-loop" name="Probe readiness loop">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="ready" />
+          <zeebe:input source="=null" target="detail" />
+          <zeebe:input source="=null" target="observed" />
+          <zeebe:input source="=null" target="waitSkipped" />
+          <zeebe:input source="=null" target="resolvedArtifact" />
+          <zeebe:input source="=null" target="mergedSha" />
+          <zeebe:input source="=null" target="prCount" />
+          <zeebe:input source="=null" target="releasedTag" />
+          <zeebe:input source="=null" target="closingPr" />
+          <zeebe:output source="=ready" target="ready" />
+          <zeebe:output source="=detail" target="detail" />
+          <zeebe:output source="=observed" target="observed" />
+          <zeebe:output source="=waitSkipped" target="waitSkipped" />
+          <zeebe:output source="=resolvedArtifact" target="resolvedArtifact" />
+          <zeebe:output source="=mergedSha" target="mergedSha" />
+          <zeebe:output source="=prCount" target="prCount" />
+          <zeebe:output source="=releasedTag" target="releasedTag" />
+          <zeebe:output source="=closingPr" target="closingPr" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>wp_toLoop</bpmn:incoming>
+      <bpmn:outgoing>wp_looped</bpmn:outgoing>
+      <bpmn:startEvent id="probe-loop-start" name="Start probe loop">
+        <bpmn:outgoing>wpl_toProbe</bpmn:outgoing>
+      </bpmn:startEvent>
+      <bpmn:serviceTask id="probe" name="Probe readiness">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="pr.readiness-probe" />
+          <zeebe:properties>
+            <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />
+            <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />
+          </zeebe:properties>
+        </bpmn:extensionElements>
+        <bpmn:incoming>wpl_toProbe</bpmn:incoming>
+        <bpmn:incoming>wpl_pollBack</bpmn:incoming>
+        <bpmn:incoming>wait-poll_woken</bpmn:incoming>
+        <bpmn:outgoing>wpl_probed</bpmn:outgoing>
+      </bpmn:serviceTask>
+      <bpmn:exclusiveGateway id="probe-ready-gw" name="ready?" default="wpl_notReady">
+        <bpmn:incoming>wpl_probed</bpmn:incoming>
+        <bpmn:outgoing>wpl_ready</bpmn:outgoing>
+        <bpmn:outgoing>wpl_notReady</bpmn:outgoing>
+      </bpmn:exclusiveGateway>
+      <bpmn:eventBasedGateway id="wait-poll-or-wake" name="Poll interval or prerequisite landed">
+        <bpmn:incoming>wpl_notReady</bpmn:incoming>
+        <bpmn:outgoing>wait-poll_toTimer</bpmn:outgoing>
+        <bpmn:outgoing>wait-poll_toWake</bpmn:outgoing>
+      </bpmn:eventBasedGateway>
+      <bpmn:intermediateCatchEvent id="wait-poll-wake" name="Prerequisite landed (wake)">
+        <bpmn:incoming>wait-poll_toWake</bpmn:incoming>
+        <bpmn:outgoing>wait-poll_woken</bpmn:outgoing>
+        <bpmn:messageEventDefinition id="med_wait_poll_wake" messageRef="Message_readinessWake" />
+      </bpmn:intermediateCatchEvent>
+      <bpmn:intermediateCatchEvent id="wait-poll" name="Wait poll interval">
+        <bpmn:incoming>wait-poll_toTimer</bpmn:incoming>
+        <bpmn:outgoing>wpl_pollBack</bpmn:outgoing>
+        <bpmn:timerEventDefinition id="wp_ted_poll">
+          <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probePollEvery</bpmn:timeDuration>
+        </bpmn:timerEventDefinition>
+      </bpmn:intermediateCatchEvent>
+      <bpmn:endEvent id="probe-loop-end" name="Probe ready">
+        <bpmn:incoming>wpl_ready</bpmn:incoming>
+      </bpmn:endEvent>
+      <bpmn:sequenceFlow id="wpl_toProbe" sourceRef="probe-loop-start" targetRef="probe" />
+      <bpmn:sequenceFlow id="wpl_probed" sourceRef="probe" targetRef="probe-ready-gw" />
+      <bpmn:sequenceFlow id="wpl_ready" name="ready" sourceRef="probe-ready-gw" targetRef="probe-loop-end">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=ready = true and (waitSkipped = true or ((not(list contains(requiredFacts, "mergedSha")) or mergedSha != null) and (not(list contains(requiredFacts, "prCount")) or prCount != null) and (not(list contains(requiredFacts, "releasedTag")) or releasedTag != null) and (not(list contains(requiredFacts, "closingPr")) or closingPr != null) and (not(list contains(requiredFacts, "resolvedArtifact")) or resolvedArtifact != null) and (not(list contains(requiredFacts, "detail")) or detail != null)))</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:sequenceFlow id="wpl_notReady" name="not ready" sourceRef="probe-ready-gw" targetRef="wait-poll-or-wake" />
+      <bpmn:sequenceFlow id="wpl_pollBack" sourceRef="wait-poll" targetRef="probe" />
+      <bpmn:sequenceFlow id="wait-poll_toTimer" sourceRef="wait-poll-or-wake" targetRef="wait-poll" />
+      <bpmn:sequenceFlow id="wait-poll_toWake" sourceRef="wait-poll-or-wake" targetRef="wait-poll-wake" />
+      <bpmn:sequenceFlow id="wait-poll_woken" sourceRef="wait-poll-wake" targetRef="probe" />
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="probe-timeout" name="Probe bound reached" attachedToRef="probe-loop">
+      <bpmn:outgoing>wp_timedOut</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="wp_ted_timeout">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=probeTimeout</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="probe-last-attempt" name="Probe readiness (last attempt)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.readiness-probe" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="ReadinessProbeIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="ReadinessProbeOut" />
+        </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="lastAttempt" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>wp_timedOut</bpmn:incoming>
+      <bpmn:outgoing>wp_lastDone</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="probe-done" name="Probed">
+      <bpmn:incoming>wp_looped</bpmn:incoming>
+      <bpmn:incoming>wp_lastDone</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="wp_toLoop" sourceRef="Start" targetRef="probe-loop" />
+    <bpmn:sequenceFlow id="wp_looped" sourceRef="probe-loop" targetRef="probe-done" />
+    <bpmn:sequenceFlow id="wp_timedOut" name="timed out" sourceRef="probe-timeout" targetRef="probe-last-attempt" />
+    <bpmn:sequenceFlow id="wp_lastDone" sourceRef="probe-last-attempt" targetRef="probe-done" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_wait-probe">
+    <bpmndi:BPMNPlane id="BPMNPlane_wait-probe" bpmnElement="wait-probe">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="291" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="332" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-loop" bpmnElement="probe-loop" isExpanded="true">
+        <dc:Bounds x="216" y="80" width="752" height="458" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-last-attempt" bpmnElement="probe-last-attempt">
+        <dc:Bounds x="1068" y="536" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-done" bpmnElement="probe-done">
+        <dc:Bounds x="1268" y="291" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1262" y="272" width="48" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-timeout" bpmnElement="probe-timeout">
+        <dc:Bounds x="574" y="520" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="552" y="581" width="80" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_wp_toLoop" bpmnElement="wp_toLoop">
+        <di:waypoint x="116" y="309" />
+        <di:waypoint x="216" y="309" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wp_looped" bpmnElement="wp_looped">
+        <di:waypoint x="968" y="309" />
+        <di:waypoint x="1268" y="309" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wp_lastDone" bpmnElement="wp_lastDone">
+        <di:waypoint x="1168" y="576" />
+        <di:waypoint x="1286" y="576" />
+        <di:waypoint x="1286" y="327" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wp_timedOut" bpmnElement="wp_timedOut">
+        <di:waypoint x="592" y="556" />
+        <di:waypoint x="592" y="576" />
+        <di:waypoint x="1068" y="576" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="797" y="554" width="67" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="BPMNShape_probe-loop-start" bpmnElement="probe-loop-start">
+        <dc:Bounds x="256" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="234" y="183" width="80" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe" bpmnElement="probe">
+        <dc:Bounds x="392" y="120" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-ready-gw" bpmnElement="probe-ready-gw" isMarkerVisible="true">
+        <dc:Bounds x="592" y="135" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="594" y="116" width="46" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-poll-or-wake" bpmnElement="wait-poll-or-wake" isMarkerVisible="true">
+        <dc:Bounds x="742" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="723" y="234" width="88" height="56" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-poll-wake" bpmnElement="wait-poll-wake">
+        <dc:Bounds x="892" y="462" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="865" y="415" width="90" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-poll" bpmnElement="wait-poll">
+        <dc:Bounds x="892" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="876" y="269" width="68" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_probe-loop-end" bpmnElement="probe-loop-end">
+        <dc:Bounds x="749" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="727" y="183" width="80" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_wpl_toProbe" bpmnElement="wpl_toProbe">
+        <di:waypoint x="292" y="160" />
+        <di:waypoint x="392" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wpl_probed" bpmnElement="wpl_probed">
+        <di:waypoint x="492" y="160" />
+        <di:waypoint x="592" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wpl_ready" bpmnElement="wpl_ready">
+        <di:waypoint x="642" y="160" />
+        <di:waypoint x="749" y="160" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="676" y="138" width="39" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wpl_pollBack" bpmnElement="wpl_pollBack">
+        <di:waypoint x="910" y="338" />
+        <di:waypoint x="910" y="365" />
+        <di:waypoint x="442" y="365" />
+        <di:waypoint x="442" y="200" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wait-poll_toTimer" bpmnElement="wait-poll_toTimer">
+        <di:waypoint x="792" y="320" />
+        <di:waypoint x="892" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wpl_notReady" bpmnElement="wpl_notReady">
+        <di:waypoint x="617" y="185" />
+        <di:waypoint x="617" y="320" />
+        <di:waypoint x="742" y="320" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="622" y="246" width="64" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wait-poll_toWake" bpmnElement="wait-poll_toWake">
+        <di:waypoint x="767" y="345" />
+        <di:waypoint x="767" y="480" />
+        <di:waypoint x="892" y="480" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_wait-poll_woken" bpmnElement="wait-poll_woken">
+        <di:waypoint x="910" y="498" />
+        <di:waypoint x="910" y="518" />
+        <di:waypoint x="442" y="518" />
+        <di:waypoint x="442" y="200" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

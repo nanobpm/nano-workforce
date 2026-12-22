@@ -10,6 +10,8 @@ import type { ElementInstanceWaitState, ElementInstanceWaitStateFilter } from "@
 import { assertEquals, assertRejects } from "#test-assert";
 import {
   type ElementInstanceWaitStateReader,
+  firstProcessInstanceOf,
+  jobProcessInstanceFromEngine,
   makeElementInstanceResolver,
   resolveElementInstanceKey,
   resolveJobPlacement,
@@ -209,4 +211,50 @@ test("#1509 every resolver call is scoped: an underivable process instance rejec
   await assertRejects(() => resolve("job-1", { processInstanceKey: undefined }), UnscopedJobLookupError);
   await assertRejects(() => makeElementInstanceResolver(reader)("job-1", { processInstanceKey: "" }), UnscopedJobLookupError);
   assertEquals(reader.calls.length, 0);
+});
+
+test("#1874 firstProcessInstanceOf: a ledger miss falls through to the next source; the first non-blank wins", async () => {
+  const seen: string[] = [];
+  const of = firstProcessInstanceOf(
+    async (k) => {
+      seen.push(`ledger:${k}`);
+      return k === "ledgered" ? "pi-ledger" : null;
+    },
+    async (k) => {
+      seen.push(`engine:${k}`);
+      return " pi-engine ";
+    },
+  );
+  assertEquals(await of("ledgered"), "pi-ledger");
+  assertEquals(await of("fresh"), "pi-engine");
+  assertEquals(seen, ["ledger:ledgered", "ledger:fresh", "engine:fresh"], "the engine is consulted only on a ledger miss");
+});
+
+test("#1874 jobProcessInstanceFromEngine is a KEYED jobs search by jobKey (never an unscoped wait-state scan)", async () => {
+  const bodies: unknown[] = [];
+  const urls: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    urls.push(String(url));
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ items: [{ jobKey: "j-1", processInstanceKey: "pi-7", state: "COMPLETED" }] }));
+  };
+  const lookup = jobProcessInstanceFromEngine({ restAddress: "http://localhost:8080/v2/" }, fetchImpl);
+  assertEquals(await lookup("j-1"), "pi-7", "a completed job still resolves its process instance");
+  assertEquals(urls, ["http://localhost:8080/v2/jobs/search"]);
+  assertEquals(bodies, [{ filter: { jobKey: "j-1" }, page: { limit: 1 } }]);
+  assertEquals(await lookup("other"), undefined, "a row for a different job is never trusted");
+  const failing = jobProcessInstanceFromEngine({ restAddress: "http://localhost:8080/v2" }, async () => new Response("", { status: 503 }));
+  await assertRejects(() => failing("j-1"), Error);
+});
+
+test("#1874 a stream registered before its ledger row resolves SCOPED through the jobKey lookup", async () => {
+  const reader = fakeReader([jobPark({ elementInstanceKey: "ei-1", jobKey: "job-1", processInstanceKey: "pi-1" })]);
+  const resolve = makeElementInstanceResolver(reader, {
+    processInstanceOf: firstProcessInstanceOf(
+      async () => undefined,
+      async () => "pi-1",
+    ),
+  });
+  assertEquals((await resolve("job-1", { processInstanceKey: undefined }))?.elementInstanceKey, "ei-1");
+  assertEquals(reader.calls, [{ waitStateType: "JOB", processInstanceKey: "pi-1" }]);
 });

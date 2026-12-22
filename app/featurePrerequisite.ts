@@ -244,3 +244,93 @@ export function resumeNudge(parent: string): string {
   const url = parsePr(parent)?.url ?? parent;
   return `\n\n---\n\n**Prerequisite merged.** This run was parked behind ${url}, which has now MERGED. Fetch the base branch again and build on its latest state — the code you were waiting for is there now. Do not report \`waiting\` for that PR again.`;
 }
+
+/** Issue #1419 — the result status an epic slice's implement cell ends with when its prerequisite PR is
+ *  owned by a SIBLING slice of the same wave. The wave cannot reach converge/merge while any cell of it
+ *  is still running, so such a slice can neither park nor usefully wait on a human: `pr.record-wave`
+ *  serializes it instead (a `dependsOn` edge on the sibling, re-levelled into a later wave). */
+export const REPLAN_STATUS = "replan";
+
+/** One plan-task row as the same-wave sibling check needs it. */
+export interface SiblingCandidate {
+  task_id: string;
+  wave: number | null;
+  pr_key: string | null;
+  draft_pr_key?: string | null;
+}
+
+/** Issue #1419 — which same-wave sibling slice (if any) owns the prerequisite PR `prKey`. A sibling owns
+ *  it when its recorded `pr_key`/`draft_pr_key` names it, or when the PR's head branch is the sibling's
+ *  deterministic slice branch (`feat/<task_id>`, {@link sliceBranchFor}) — the head-ref match is the one
+ *  that fires mid-wave, before `pr.record-wave` has recorded the sibling's key. Returns the sibling's
+ *  `task_id`, or null when the parent PR belongs to no other task of `ownTaskId`'s wave. */
+export function findSameWaveSibling(
+  rows: readonly SiblingCandidate[],
+  ownTaskId: string,
+  prKey: string,
+  headRef: string | null,
+  sliceBranchFor: (taskId: string) => string | null,
+): string | null {
+  const own = rows.find((r) => r.task_id === ownTaskId);
+  if (!own) return null;
+  const wave = own.wave ?? 0;
+  const id = prKeyIdentity(prKey);
+  for (const r of rows) {
+    if (r.task_id === ownTaskId || (r.wave ?? 0) !== wave) continue;
+    const keys = [r.pr_key, r.draft_pr_key ?? null].filter((k): k is string => typeof k === "string" && k.length > 0);
+    if (keys.some((k) => prKeyIdentity(k) === id)) return r.task_id;
+    if (headRef !== null && headRef === sliceBranchFor(r.task_id)) return r.task_id;
+  }
+  return null;
+}
+
+/** Issue #1419 — re-level a plan after `taskId` gains a dependency on `afterTaskId`: `taskId` moves to the
+ *  wave after `afterTaskId`, and every task that (transitively) depends on a moved task moves after it.
+ *  Pure: returns the new wave per task id (only the ones that changed), or null when the new edge would
+ *  close a cycle (`afterTaskId` already depends, transitively, on `taskId`). */
+export function serializeAfter(
+  waves: ReadonlyMap<string, number>,
+  deps: readonly { task_id: string; depends_on_task_id: string }[],
+  taskId: string,
+  afterTaskId: string,
+): Map<string, number> | null {
+  const dependents = new Map<string, string[]>();
+  for (const d of deps) {
+    const list = dependents.get(d.depends_on_task_id) ?? [];
+    list.push(d.task_id);
+    dependents.set(d.depends_on_task_id, list);
+  }
+  // Cycle guard: is afterTaskId reachable from taskId along dependent edges?
+  const seen = new Set<string>([taskId]);
+  const stack = [taskId];
+  while (stack.length > 0) {
+    const cur = stack.pop() ?? "";
+    if (cur === afterTaskId) return null;
+    for (const n of dependents.get(cur) ?? []) {
+      if (!seen.has(n)) {
+        seen.add(n);
+        stack.push(n);
+      }
+    }
+  }
+  const next = new Map(waves);
+  const changed = new Map<string, number>();
+  // Traverse dependents even when a task already sits at/after its minimum: a retry after a partially
+  // persisted re-level (the moved task saved, a dependent's update lost) must still repair the
+  // dependents, propagating each task's ACTUAL wave. `visited` keeps it linear (the cycle guard above
+  // already rules out cycles through the new edge).
+  const visited = new Map<string, number>();
+  const bump = (id: string, minWave: number) => {
+    const cur = next.get(id) ?? 0;
+    const wave = Math.max(cur, minWave);
+    if ((visited.get(id) ?? -1) >= wave) return;
+    visited.set(id, wave);
+    if (wave > cur) {
+      next.set(id, wave);
+      changed.set(id, wave);
+    }
+    for (const n of dependents.get(id) ?? []) bump(n, wave + 1);
+  };
+  bump(taskId, (next.get(afterTaskId) ?? 0) + 1);
+  return changed;
+}

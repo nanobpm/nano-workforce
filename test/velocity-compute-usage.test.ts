@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { mock, test } from "node:test";
 import { parseHTML } from "linkedom";
 import { assert, assertEquals } from "#test-assert";
-import { computeUrls, freshness, mountComputeUsage, renderComputeUsage, sortGroups } from "../pages/velocity/compute-usage.js";
+import { appRootOf, computeUrls, executionsUrl, focusSelectorFor, freshness, mountComputeUsage, renderComputeUsage, renderExecutions, renderTestEconomics, sortGroups } from "../pages/velocity/compute-usage.js";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 const PAGE = JSON.parse(readFileSync(`${ROOT}pages/velocity.page.json`, "utf8"));
@@ -70,7 +70,8 @@ test("the Velocity tab adds the Compute Usage App View after GitHub quota", () =
 test("the section reuses chart.js, reads the module-anchored canonical door, and never touches transcripts", () => {
   assert(JS.includes('from "./chart.js"'));
   assert(!/<polyline/.test(JS));
-  assert(!/transcript/i.test(JS.replace(/^\/\/.*$/gm, "")), "no transcript reads");
+  // Transcripts are LINKED (an API-supplied Cockpit route, issue #1560), never read or copied here.
+  assert(!/transcripts|agent-instances|\/history/i.test(JS.replace(/^\/\/.*$/gm, "")), "no transcript reads");
   assert(!/\.reduce\(/.test(JS), "no browser-side totals");
   const m = JS.match(/new URL\(\s*"([^"]*)"\s*,\s*import\.meta\.url\s*\)/);
   assert(m);
@@ -78,7 +79,9 @@ test("the section reuses chart.js, reads the module-anchored canonical door, and
   assertEquals(computeUrls("http://x/app/api/compute", { since: "7d", by: "agent" }), {
     summary: "http://x/app/api/compute?since=7d",
     breakdown: "http://x/app/api/compute/breakdown?since=7d&by=agent",
+    tests: "http://x/app/api/compute/tests?since=7d",
   });
+  assertEquals(computeUrls("http://x/app/api/compute", { since: "30d", by: "agent", repo: "o/r" }).tests, "http://x/app/api/compute/tests?since=30d&repo=o%2Fr");
 });
 
 test("representative: tiles, coverage, freshness, hourly chart and breakdown render API values", () => {
@@ -93,7 +96,7 @@ test("representative: tiles, coverage, freshness, hourly chart and breakdown ren
   assert(html.includes("<caption>Compute by command</caption>"));
   assert(!html.includes("CPU s / delivery"), "no delivery denominator → no CPU per delivery");
   // Default sort: CPU desc, null last.
-  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  const order = [...html.matchAll(/<th scope="row"><button type="button" data-drill="([^"]+)"/g)].map((x) => x[1]);
   assertEquals(order, ["npm", "git", "unknown"]);
 });
 
@@ -160,7 +163,7 @@ test("stale / partial / error / never-run collection health is explicit and dist
 test("breakdown is sortable with aria-sort, keeps unknown rows, and only reorders API rows", () => {
   const html = renderComputeUsage(summary(), breakdown(), { sort: { key: "key", dir: "asc" } });
   assert(html.includes('aria-sort="ascending"') && html.includes('data-sort="cpuSeconds"'));
-  const order = [...html.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map((x) => x[1]);
+  const order = [...html.matchAll(/<th scope="row"><button type="button" data-drill="([^"]+)"/g)].map((x) => x[1]);
   assertEquals(order, ["git", "npm", "unknown"]);
   const g = breakdown().groups;
   assertEquals(sortGroups(g, "cpuSeconds", "asc").map((x: { key: string }) => x.key), ["git", "npm", "unknown"]);
@@ -245,9 +248,9 @@ test("a superseded refresh is aborted and its late response never renders", asyn
     select.setAttribute("value", "7d");
     host.appendChild(select);
     select.dispatchEvent(new document.defaultView.Event("change", { bubbles: true }));
-    assertEquals(signals.length, 4);
-    assert(signals[0]?.aborted && signals[1]?.aborted, "superseded 24h requests aborted");
-    assert(!signals[2]?.aborted && !signals[3]?.aborted, "current 7d requests live");
+    assertEquals(signals.length, 6);
+    assert(signals.slice(0, 3).every((x) => x.aborted), "superseded 24h requests aborted");
+    assert(signals.slice(3).every((x) => !x.aborted), "current 7d requests live");
     for (const p of pending.splice(0)) p();
     await settle();
     assert(host.querySelector('[data-filter="range"] option[value="7d"][selected]'), "the current 7d response renders");
@@ -280,7 +283,7 @@ test("dispose aborts the in-flight request, removes listeners and never renders 
   const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
   const before = host.innerHTML;
   stop();
-  assert(signals.length === 2 && signals.every((s) => s.aborted), "in-flight requests aborted on dispose");
+  assert(signals.length === 3 && signals.every((s) => s.aborted), "in-flight requests aborted on dispose");
   for (const t of ["change", "click", "toggle"]) assert(removed.includes(t), `${t} listener removed`);
   for (const p of pending.splice(0)) p();
   await new Promise((r) => setImmediate(r));
@@ -289,7 +292,7 @@ test("dispose aborts the in-flight request, removes listeners and never renders 
   select.setAttribute("data-filter", "range");
   host.appendChild(select);
   select.dispatchEvent(new document.defaultView.Event("change", { bubbles: true }));
-  assertEquals(calls, 2, "a change after dispose starts no fetch");
+  assertEquals(calls, 3, "a change after dispose starts no fetch");
   assert(added.length >= 3);
 });
 
@@ -361,6 +364,299 @@ test("a partial failure aborts the sibling request", async () => {
     await new Promise((r) => setImmediate(r));
     assert(summarySignal?.aborted, "summary request aborted after breakdown failed");
     assert(host.textContent?.includes("Could not load"), "failure reported");
+  } finally {
+    stop();
+  }
+});
+
+// ── Test economics (issue #1707) ──────────────────────────────────────────────────────────────
+const scope = (s: string, over: Record<string, unknown> = {}) => ({ scope: s, commands: 0, measured: 0, coverage: null, cpuSeconds: 0, medianCpuSeconds: null, p95CpuSeconds: null, medianWallSeconds: null, p95WallSeconds: null, p95RssBytes: null, sufficient: false, ...over });
+const econ = (over: Record<string, unknown> = {}) => ({
+  since: "24h",
+  from: "",
+  to: "",
+  filters: {},
+  thresholds: { minSamples: 5, minCoverage: 0.5, fullSuiteShare: 0.5, expensiveTargetedCpuSeconds: 60 },
+  coverage: { testCommands: 7, measured: 6, measurementCoverage: 0.857, attributed: 6, attributionCoverage: 0.857, residualCommands: 1, residualCpuSeconds: 7 },
+  repos: [
+    { repo: "o/a", attributed: true, commands: 5, measured: 4, coverage: 0.8, cpuSeconds: 7200, medianCpuSeconds: 100, p95CpuSeconds: 100, medianWallSeconds: 200, p95WallSeconds: 200, p95RssBytes: 1024 ** 2, fullSuiteShare: 0.6, residual: { commands: 1, measured: 1, cpuSeconds: 7 }, scopes: [scope("workspace", { commands: 3, coverage: 1, cpuSeconds: 300 }), scope("package"), scope("targeted", { commands: 2 }), scope("unknown")], candidates: [{ kind: "missing-light-path", repo: "o/a", runner: "cargo", evidence: {}, text: "no targeted run observed" }] },
+    { repo: "unknown", attributed: false, commands: 1, measured: 1, coverage: 1, cpuSeconds: 50, scopes: [], residual: {}, candidates: [] },
+  ],
+  truncated: false,
+  drilldown: {
+    repo: null,
+    byRunner: [{ key: "npm · workspace", scope: "workspace", commands: 3, coverage: 1, cpuSeconds: 300 }],
+    byStage: [{ key: "implement-task", scope: null, commands: 5, coverage: 1, cpuSeconds: 300 }],
+    repeats: { runs: 1, fullSuiteRuns: 1, fullSuitePerRun: 3, runsWithRepeats: 1, medianPerRun: 5, maxPerRun: 5, unlinked: 1 },
+    perMergedPr: { mergedPrs: 2, withTests: 2, testCommands: 6, measured: 5, testCpuSeconds: 320, testsPerMergedPr: 3, cpuSecondsPerMergedPr: 160 },
+    trend: { bucket: "hour", points: [{ t: "2026-12-15T10:00:00.000Z", commands: 0, measured: 0, cpuSeconds: null, state: "no-data" }, { t: "2026-12-15T11:00:00.000Z", commands: 0, measured: 0, cpuSeconds: null, state: "not-collected" }] },
+  },
+  unavailable: [{ dimension: "suite", reason: "not recorded" }],
+  ...over,
+});
+
+test("test economics: leaderboard, scopes side by side, unattributed row, denominators, unavailable and candidates", () => {
+  const html = renderTestEconomics(econ(), { since: "24h", repo: "" });
+  assert(html.includes("2 h"), "test CPU hours");
+  assert(html.includes("unknown (unattributed)"), "unattributed kept as a row");
+  assert(html.indexOf("o/a") < html.indexOf("unknown (unattributed)"), "API rank order kept");
+  assert(html.includes("of 2 PR(s) merged"), "explicit merged-PR denominator");
+  assert(html.includes("Unavailable: suite"), "unsupported dimension marked unavailable");
+  assert(html.includes("missing-light-path"), "candidate rendered");
+  assert(html.includes("no savings or equivalence"), "advisory caveat");
+  assert(html.includes("not collected yet") && html.includes("no data"), "missing intervals distinguished");
+  assert(html.includes("By workflow stage") && html.includes("npm · workspace"), "drill-down tables");
+  assert(html.includes('class="quota-table"'), "tables sit in the scrollable wrapper for narrow viewports");
+  const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
+  assertEquals(document.querySelectorAll("tbody tr").length > 0, true);
+});
+
+test("test economics: sparse, error and stale-selection states", () => {
+  assert(renderTestEconomics(econ({ repos: [] }), { since: "24h" }).includes("No test invocations"), "sparse");
+  assert(renderTestEconomics({ error: "HTTP 500" }, { since: "24h" }).includes("Test economics unavailable: HTTP 500"), "error");
+  assert(renderTestEconomics(econ(), { since: "7d" }).includes("Loading test economics for 7d"), "range mismatch");
+  assert(renderTestEconomics(econ(), { since: "24h", repo: "o/a" }).includes("Loading"), "repo mismatch");
+  assert(!renderTestEconomics(econ({ repos: [{ ...econ().repos[0], repo: "<b>x</b>" }] }), { since: "24h" }).includes("<b>x</b>"), "escaped");
+});
+
+test("test economics: a failed tests read never hides the usage figures", async () => {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const fetchFn = async (url: string) =>
+    url.includes("/tests") ? { ok: false, status: 503, json: async () => ({}) } : { ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert(host.textContent?.includes("Test economics unavailable: HTTP 503"), "section-level error");
+    assert(!host.textContent?.includes("Could not load compute usage"), "usage still renders");
+  } finally {
+    stop();
+  }
+});
+
+test("test economics: a stalled tests read never blocks the usage panel or the poll", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  let usageReads = 0;
+  const fetchFn = (url: string) => {
+    if (url.includes("/tests")) return new Promise(() => {});
+    usageReads++;
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) });
+  };
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    await settle();
+    assert(host.querySelector("details[data-chart]"), "usage rendered while the tests read is pending");
+    mock.timers.tick(1000);
+    await settle();
+    await settle();
+    assertEquals(usageReads, 4);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("test economics: the trend disclosure keeps its open state across a refresh", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const fetchFn = async (url: string) => ({ ok: true, status: 200, json: async () => (url.includes("/tests") ? econ() : url.includes("breakdown") ? breakdown() : summary()) });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 1000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    await settle();
+    const d = host.querySelector('details[data-part="test-trend"]');
+    assert(d, "trend disclosure mounted");
+    d?.setAttribute("open", "");
+    Object.assign(d ?? {}, { open: true });
+    mock.timers.tick(1000);
+    await settle();
+    await settle();
+    assert(host.querySelector('details[data-part="test-trend"]')?.hasAttribute("open"), "still open after redraw");
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+test("test economics: an empty leaderboard still renders drill-down facts and the trend", () => {
+  const html = renderTestEconomics(econ({ repos: [] }), { since: "24h", repo: "" });
+  assert(html.includes("No test invocations"), "empty notice kept");
+  assert(html.includes("of 2 PR(s) merged"), "merged-PR denominator still shown");
+  assert(html.includes("Unavailable: suite"), "unavailable dimensions still shown");
+  assert(html.includes("not collected yet"), "trend still distinguishes uncollected intervals");
+});
+
+test("a pending economics read stays abortable after usage lands (dispose aborts it)", async () => {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  let testsSignal: AbortSignal | undefined;
+  const fetchFn = (url: string, init: { signal?: AbortSignal }) => {
+    if (url.includes("/tests")) {
+      testsSignal = init.signal;
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : summary()) });
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert(testsSignal && !testsSignal.aborted, "economics read pending");
+  stop();
+  assert(testsSignal?.aborted, "dispose aborts the still-pending economics read");
+});
+
+const execution = (over: Record<string, unknown> = {}) => ({
+  producedAt: "2026-12-15T11:00:00.000Z",
+  command: "npm",
+  kind: "test",
+  scope: "workspace",
+  repo: "o/r",
+  repoSource: "process",
+  model: "unknown",
+  agent: "senior:feature",
+  worker: "w1",
+  stage: "implement",
+  status: "COMMITTED",
+  measurementState: "measured",
+  cpuSeconds: 120,
+  wallSeconds: 300,
+  maxRssBytes: 1024 ** 3,
+  agentInstanceKey: "A1",
+  historyItemKey: "H9",
+  processInstanceKey: "P2",
+  rootProcessInstanceKey: "P1",
+  processDefinitionId: "feature",
+  jobKey: "J1",
+  elementInstanceKey: "E1",
+  history: "available",
+  transcriptPath: "/#/cockpit/P1/agent/A",
+  ...over,
+});
+const execPage = (items: unknown[], over: Record<string, unknown> = {}) => ({ since: "24h", from: "", to: "", filters: { command: "npm" }, sort: "cpu", items, page: { totalItems: items.length, limit: 50, nextCursor: null }, collection: health(), ...over });
+
+test("issue #1560: executions URL and app-root link resolution survive a gateway prefix", () => {
+  assertEquals(executionsUrl("http://x/p/app/api/compute", { since: "7d" }, { by: "repo", key: "o/r", sort: "rss" }, "c1"), "http://x/p/app/api/compute/executions?since=7d&repo=o%2Fr&sort=rss&cursor=c1");
+  assertEquals(appRootOf("http://x/console/app-view/W/app/api/compute"), "http://x/console/app-view/W");
+});
+
+test("issue #1560: drilled executions render identifiers, counters and a transcript link — expired/unknown stay explicit", () => {
+  const drill = { by: "command", key: "npm", sort: "cpu" };
+  const html = renderExecutions(execPage([execution(), execution({ historyItemKey: "H1", history: "expired", transcriptPath: null, cpuSeconds: null, measurementState: "absent" })], { page: { totalItems: 2, limit: 50, nextCursor: "c2" } }), drill, { since: "24h", appRoot: "http://x/root" });
+  assert(html.includes('href="http://x/root/#/cockpit/P1/agent/A"'), "transcript link");
+  assert(html.includes("A1/H9"), "history item identity");
+  assert(html.includes("history expired"), "expired history has no link");
+  assert(html.includes("—"), "unmeasured is unknown, not zero");
+  assert(html.includes('data-exec-next="c2"'), "next page");
+  assert(renderExecutions(undefined, drill, { since: "24h" }).includes("Loading executions"));
+  assert(renderExecutions(execPage([], { since: "7d" }), drill, { since: "24h" }).includes("Loading executions"), "stale range is never shown as current");
+  assert(renderExecutions({ error: "HTTP 401" }, drill, { since: "24h" }).includes("Could not load executions: HTTP 401"));
+});
+
+test("issue #1560: clicking a breakdown row loads its filtered executions", async () => {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const urls: string[] = [];
+  const fetchFn = async (url: string) => {
+    urls.push(url);
+    return { ok: true, status: 200, json: async () => (url.includes("/executions") ? execPage([execution()]) : url.includes("breakdown") ? breakdown() : url.includes("/tests") ? { error: "n/a" } : summary()) };
+  };
+  const settle = () => new Promise((r) => setImmediate(r));
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  try {
+    await settle();
+    const btn = host.querySelector('[data-drill="npm"]');
+    assert(btn, "breakdown row is drillable");
+    btn?.dispatchEvent(new document.defaultView.Event("click", { bubbles: true }));
+    await settle();
+    await settle();
+    assert(urls.includes("http://x/app/api/compute/executions?since=24h&command=npm&sort=cpu"), urls.join(" "));
+    assert(host.querySelector('a[href="http://x/#/cockpit/P1/agent/A"]'), "transcript link rendered");
+  } finally {
+    stop();
+  }
+});
+
+test("focus survives a redraw that replaces an executions control (#1560)", () => {
+  const el = (dataset: Record<string, string>, tagName = "BUTTON") => ({ dataset, tagName });
+  assertEquals(focusSelectorFor(el({ drill: 'a"b' })), ['[data-drill="a\\"b"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ execSort: "wall" })), ['[data-exec-sort="wall"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ execNext: "c2" })), ["[data-exec-next]", '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ drillClose: "1" })), ["[data-drill-close]", "[data-drill]"]);
+  // A transcript link keeps focus across a redraw by its stable execution identity, else the region.
+  assertEquals(focusSelectorFor(el({ execTranscript: "ai-1/h-9" })), ['[data-exec-transcript="ai-1/h-9"]', '[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({ part: "executions" }, "SECTION")), ['[data-part="executions"]']);
+  assertEquals(focusSelectorFor(el({})), undefined);
+  // The fallback target is focusable.
+  assert(renderExecutions(undefined, { by: "agent", key: "x" }, { since: "24h" }).includes('data-part="executions" tabindex="-1"'));
+});
+
+async function mountPendingExecutions() {
+  const { document } = parseHTML("<!doctype html><html><body><div id='h'></div></body></html>");
+  const host = document.getElementById("h");
+  if (!host) throw new Error("no host");
+  const execSignals: (AbortSignal | undefined)[] = [];
+  const fetchFn = (url: string, init: { signal?: AbortSignal }) => {
+    if (url.includes("/executions")) {
+      execSignals.push(init?.signal);
+      return new Promise(() => {});
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => (url.includes("breakdown") ? breakdown() : url.includes("/tests") ? { error: "n/a" } : summary()) });
+  };
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  const stop = mountComputeUsage(host, { fetch: fetchFn, pollMs: 60_000, dataUrl: "http://x/app/api/compute" });
+  await settle();
+  const click = (attrs: string) => {
+    const b = document.createElement("button");
+    b.setAttribute(attrs.split("=")[0], attrs.split("=")[1] ?? "");
+    host.appendChild(b);
+    b.dispatchEvent(new document.defaultView.Event("click", { bubbles: true }));
+  };
+  click("data-drill=npm");
+  await settle();
+  return { execSignals, click, settle, stop };
+}
+
+for (const second of ["data-drill=npm", "data-exec-sort=rss", "data-exec-next=c2", "data-drill-close="]) {
+  test(`issue #1560: ${second.split("=")[0]} aborts the pending executions read`, async () => {
+    const { execSignals, click, settle, stop } = await mountPendingExecutions();
+    try {
+      assert(execSignals[0] && !execSignals[0].aborted, "executions read pending with a signal");
+      click(second);
+      await settle();
+      assert(execSignals[0]?.aborted, "superseded executions read is aborted");
+    } finally {
+      stop();
+    }
+  });
+}
+
+test("issue #1560: dispose aborts a still-pending executions read", async () => {
+  const { execSignals, stop } = await mountPendingExecutions();
+  assert(execSignals[0] && !execSignals[0].aborted, "executions read pending");
+  stop();
+  assert(execSignals[0]?.aborted, "dispose aborts the still-pending executions read");
+});
+
+test("issue #1560: clicking a transcript link does not throw and keeps the drill open", async () => {
+  const { execSignals, click, settle, stop } = await mountPendingExecutions();
+  try {
+    click("data-exec-transcript=ai-1/h-9");
+    await settle();
+    assertEquals(execSignals.length, 1);
+    assert(execSignals[0] && !execSignals[0].aborted, "a transcript click leaves the executions read alone");
   } finally {
     stop();
   }

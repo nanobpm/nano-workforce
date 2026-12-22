@@ -5,6 +5,11 @@
  *  Lives in its own module so both `feature.ts` and `plan.ts` can import it without a cycle. */
 const featureLaunchChains = new Map<string, Promise<void>>();
 
+/** Test seam: drop every held launch chain, as a host restart does (the map is process memory). */
+export function resetFeatureLaunchLocksForRestart(): void {
+  featureLaunchChains.clear();
+}
+
 export function withFeatureLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = featureLaunchChains.get(key) ?? Promise.resolve();
   // Chain after the previous holder SETTLES (fulfilled or rejected), so one failed launch never wedges the key.

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootPreMigrated } from "#test-boot";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { readParkedPrerequisites, recordPrerequisite, settlePrerequisite } from "../../app/featurePrerequisite.ts";
 import { makeHandler as makeDetect } from "../detect-prerequisite/worker.ts";
 import { makeHandler as makeProbe } from "./worker.ts";
@@ -14,7 +14,7 @@ const APP_ROOT = resolve(import.meta.dirname, "..", "..");
 const log = { info: () => {}, warn: () => {}, error: () => {} };
 
 async function withApp(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-prereq-"));
+  const dir = testTmpDir("nwf-prereq-");
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
@@ -45,9 +45,9 @@ test("the wait's probe records the parked edge (keyed on the wait instance), /st
 
     let state = { merged: false, state: "open" };
     const probe = makeProbe(async () => state);
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data).map((p) => [p.subjectKey, p.waitsOnPr, p.processInstanceKey]), [["o/r#100", "o/r#7", "PI-1"]]);
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data).length, 1, "re-probing is idempotent");
     state = { merged: true, state: "closed" };
     const merged = await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#100" }), app);
@@ -145,7 +145,7 @@ test("review #1392: an engine read failure or no engine leaves runKey null witho
       },
     };
     const probe = makeProbe(async () => ({ merged: false, state: "open" }));
-    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open" });
+    assertEquals(await probe(job({ prerequisitePr: "o/r#7", subjectKey: "o/r#1" }, "PI-a"), { data, log, engine } as never), { prerequisiteState: "open", wakeKey: "dependency:o/r#7" });
     assertEquals(readParkedPrerequisites(data)[0].runKey, null);
   });
 });

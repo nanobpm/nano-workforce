@@ -134,6 +134,40 @@ jobs:
       - name: Smoke test (dry-run sequence + stubbed-console phase 2)
         run: sh test/install-smoke.sh
 
+  # Remote /agentic through a RELEASED nano gateway in front of the REAL app (issue #1726, follow-up
+  # of nanobpm/nano-bpm#2917). The gateway's own tests use a mock upstream; this one runs the pinned
+  # gateway release, lets it supervise this repository as a project, and checks SECURE-mode access,
+  # the runtime LOCAL override / missing /agentic/mode → 403, and the forwarded PROXIED_HEADER.
+  # The binary is pinned by version AND sha256, so a bump is a deliberate two-line change.
+  gateway-e2e:
+    name: E2E (released nano gateway, agentic)
+    runs-on: ubuntu-latest
+    env:
+      GATEWAY_RELEASE: nanobpmn-v0.27.0
+      GATEWAY_SHA256: d46704d079f58fd8cbef7329b1214d0fda5f8d1748af077acc28ff520c0c3f84
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the released gateway (checksum-pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nano-gateway" \
+            "https://github.com/jwulf/c8ctl-plugin-nano/releases/download/${GATEWAY_RELEASE}/nanobpm-gateway-rest-server-linux-x64"
+          echo "${GATEWAY_SHA256}  $RUNNER_TEMP/nano-gateway" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/nano-gateway"
+          "$RUNNER_TEMP/nano-gateway" --version
+
+      - name: E2E (gateway → real app, agentic channel)
+        run: NWF_GATEWAY_BIN="$RUNNER_TEMP/nano-gateway" npm run e2e:gateway
+
   derivation-parity:
     name: derivation parity (nwf corpus regression guard)
     runs-on: ubuntu-latest

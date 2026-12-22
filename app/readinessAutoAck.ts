@@ -50,12 +50,33 @@ export interface ReadinessAutoAckDeps {
   readProbe: (row: UserTaskRow) => Promise<unknown>;
   /** Run the probe once. A throw counts as "not ready". */
   runProbe: (rawProbe: unknown) => Promise<ProbeResult>;
+  /** Does this task's run re-check its own probe while escalated (issue #1431)? When it does, the
+   *  steward stays out of it: the process cancels the task itself on green, so a steward re-probe would
+   *  duplicate the external request and could acknowledge before the auto-cancellation. A throw counts as
+   *  "yes" (skip this tick; a later tick re-asks). Omitted = no run self-rechecks (pre-#1431 behaviour). */
+  selfRechecks?: (row: UserTaskRow) => Promise<boolean>;
   log?: (msg: string) => void;
+}
+
+/** The subprocess wrapping `readiness-escalation-pf` on `feature` definitions that re-check the probe
+ *  while escalated (issue #1431). Older pinned definitions have no such element. */
+export const READINESS_ESCALATION_WAIT_ELEMENT = "readiness-escalation-wait";
+
+/** Is the escalation's run on a definition with the #1431 self-recheck loop? True when the run has an
+ *  ACTIVE {@link READINESS_ESCALATION_WAIT_ELEMENT} — the subprocess that hosts the open task there. */
+export async function hasSelfRecheckLoop(
+  engine: Pick<EngineClient, "searchElementInstances">,
+  row: Pick<UserTaskRow, "process_key">,
+): Promise<boolean> {
+  const processInstanceKey = row.process_key?.trim() ?? "";
+  if (!processInstanceKey) return false;
+  const active = await engine.searchElementInstances({ processInstanceKey, elementId: READINESS_ESCALATION_WAIT_ELEMENT, state: "ACTIVE" });
+  return active.length > 0;
 }
 
 export interface ReadinessAutoAckOutcome {
   userTaskKey: string;
-  outcome: "acknowledged" | "still-blocked" | "unreadable" | "fenced";
+  outcome: "acknowledged" | "still-blocked" | "unreadable" | "fenced" | "self-rechecking";
   detail: string;
 }
 
@@ -227,6 +248,19 @@ export async function autoAcknowledgeClearedReadiness(
   for (const row of rows) {
     if (!isReadinessAutoAckCandidate(row)) continue;
     const key = row.user_task_key;
+    if (deps.selfRechecks) {
+      let self: boolean;
+      try {
+        self = await deps.selfRechecks(row);
+      } catch (err) {
+        self = true;
+        deps.log?.(`readiness auto-ack ${key}: self-recheck lookup failed, skipping this tick: ${err}`);
+      }
+      if (self) {
+        out.push({ userTaskKey: key, outcome: "self-rechecking", detail: "the run re-checks this probe itself (issue #1431)" });
+        continue;
+      }
+    }
     let raw: unknown;
     try {
       raw = await deps.readProbe(row);

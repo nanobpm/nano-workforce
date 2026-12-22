@@ -3,7 +3,9 @@
 // the merge-exclusion graph. Force the token transport and stub `globalThis.fetch`.
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
-import { BaseBranchMustExistError, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+import { BaseBranchMustExistError, fetchPrCommitShas,
+  prBaseRewritten,
+  prHeadRewritten, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
@@ -2149,6 +2151,56 @@ test("fetchIsDraft (token): reads the REST draft flag; a non-object or HTTP erro
   assertEquals(await run({ draft: false }, 500), null);
 });
 
+// Issue #1743 / PR #1744 review: the merge worker's production draft reader must preserve the CAUSE of
+// an unreadable flag, so retry exhaustion reports it instead of "the read returned no value".
+test("fetchIsDraftOrThrow (token): an HTTP error or non-object throws with the cause; retry exhaustion reports it", async () => {
+  const run = (body: unknown, status = 200) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status }))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t"));
+  assertEquals(await run({ draft: true }), true);
+  await assertRejects(() => run({ draft: false }, 502), Error, "HTTP 502");
+  await assertRejects(() => run(null), Error, "non-object");
+  await assertRejects(
+    () => withTokenFetch((() => Promise.reject(new Error("ECONNRESET"))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t")),
+    Error,
+    "ECONNRESET",
+  );
+  const { readDraftStateWithRetry } = await import("../workers/merge/worker.ts");
+  const r = await withTokenFetch((() => Promise.resolve(new Response("{}", { status: 503 }))) as typeof fetch, () =>
+    readDraftStateWithRetry((signal) => fetchIsDraftOrThrow("o/r", 1, "t", 60_000, signal), 60_000, { maxAttempts: 2, baseDelayMs: 0, totalBudgetMs: 60_000, sleep: async () => {} }),
+  );
+  assertEquals(r.value, null);
+  assertEquals(r.attempts, 2);
+  assertStringIncludes(r.error, "HTTP 503");
+});
+
+// PR #1744 review: a 200 REST response with a missing / non-boolean `draft` is UNREADABLE, never "not draft".
+test("fetchIsDraftOrThrow (token): a flag-less or non-boolean draft field throws instead of reading as not-draft", async () => {
+  const run = (body: unknown) =>
+    withTokenFetch((() => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))) as typeof fetch, () => fetchIsDraftOrThrow("o/r", 1, "t"));
+  assertEquals(await run({ draft: false }), false);
+  for (const body of [{}, { draft: null }, { draft: "false" }, { draft: 0 }]) await assertRejects(() => run(body), Error, "no draft flag");
+});
+
+// PR #1744 review: an enclosing deadline bounds the draft retry loop — no read starts after it, and an
+// in-flight read is aborted at it.
+test("readDraftStateWithRetry: an enclosing deadlineAt stops further attempts and aborts the active read", async () => {
+  const { readDraftStateWithRetry } = await import("../workers/merge/worker.ts");
+  let calls = 0;
+  const expired = await readDraftStateWithRetry(async () => { calls++; return true; }, 60_000, { deadlineAt: Date.now() - 1 });
+  assertEquals(expired.value, null);
+  assertEquals(calls, 0);
+  assertStringIncludes(expired.error, "enclosing time budget");
+  let aborted = false;
+  const r = await readDraftStateWithRetry(
+    (signal) => new Promise<boolean | null>((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(null); })),
+    60_000,
+    { maxAttempts: 5, baseDelayMs: 0, totalBudgetMs: 60_000, deadlineAt: Date.now() + 30, sleep: async () => {} },
+  );
+  assertEquals(r.value, null);
+  assertEquals(aborted, true);
+  assertEquals(r.attempts < 5, true);
+});
+
 test("logExcerpt keeps the error-bearing tail of a job log without timestamps (issue #1391)", () => {
   const log = "2026-12-17T08:56:01.1234567Z ##[group]Run x\n2026-12-17T08:56:02.1Z ok line\n2026-12-17T08:56:03.1Z error: duplicate migration prefix 175\n";
   assertEquals(logExcerpt(log, 25, 0), "error: duplicate migration prefix 175");
@@ -2519,4 +2571,92 @@ test("logExcerpt drops a TAP Subtest heading whose result is ok, keeps a failing
   assertStringIncludes(out, "not ok 2 - app/x.test.ts");
   // A heading with no result row (truncated log) is not proven passing — kept.
   assertStringIncludes(logExcerpt("# Subtest: app/failover.test.ts", 25, 0), "failover");
+});
+
+// Issue #1777: the commit-list transport that binds dead-end landing evidence.
+function commitsFetch(commitPages: unknown[], events: unknown = timeline(0), status = 200) {
+  return (url: string | URL | Request): Promise<Response> => {
+    const u = new URL(String(url));
+    if (status !== 200) return Promise.resolve(new Response("{}", { status }));
+    const page = Number(u.searchParams.get("page") ?? "1");
+    if (u.pathname.endsWith("/graphql")) return Promise.resolve(new Response(JSON.stringify(events), { status: 200 }));
+    return Promise.resolve(new Response(JSON.stringify(commitPages[page - 1] ?? []), { status: 200 }));
+  };
+}
+// `totalCount` ignores `itemTypes` (it counts every timeline item), so fixtures carry a large unfiltered
+// total: only `filteredCount` may decide a rewrite.
+const timeline = (n: unknown) => ({ data: { repository: { pullRequest: { timelineItems: { totalCount: 37, filteredCount: n } } } } });
+const shaN = (i: number) => i.toString(16).padStart(40, "0");
+const commitPage = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ sha: shaN(from + i) }));
+
+test("#1777 fetchPrCommitShas: concatenates multiple pages in order", async () => {
+  const got = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 3)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(got?.length, 103);
+  assertEquals(got?.[102], shaN(102));
+});
+
+test("#1777 fetchPrCommitShas: 249 commits are accepted, 250 (possibly truncated) fail closed", async () => {
+  const at249 = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 100), commitPage(200, 49)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(at249?.length, 249);
+  const at250 = await withTokenFetch(commitsFetch([commitPage(0, 100), commitPage(100, 100), commitPage(200, 50)]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t"));
+  assertEquals(at250, null);
+});
+
+test("#1777 fetchPrCommitShas: malformed SHAs and non-array pages fail closed", async () => {
+  assertEquals(await withTokenFetch(commitsFetch([[{ sha: "nothex" }]]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch([[{}]]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch([{ message: "x" }]) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+});
+
+test("#1777 fetchPrCommitShas: an unreadable response throws (the caller fails closed)", async () => {
+  await assertRejects(() => withTokenFetch(commitsFetch([], [], 500) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")));
+});
+
+test("#1777 fetchPrCommitShas: a force-pushed PR (or malformed event history) yields no evidence", async () => {
+  const pages = [commitPage(0, 2)];
+  assertEquals(await withTokenFetch(commitsFetch(pages, timeline(1)) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, timeline("1")) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals(await withTokenFetch(commitsFetch(pages, { message: "x" }) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")), null);
+  assertEquals((await withTokenFetch(commitsFetch(pages, timeline(0)) as typeof fetch, () => fetchPrCommitShas("o/r", 1, "t")))?.length, 2);
+});
+
+// Review: REST issue-events never lists base force-pushes, so the reader must use the GraphQL
+// timeline (BaseRefForcePushedEvent / HeadRefForcePushedEvent) and fail closed when unreadable.
+function timelineFetch(respond: (itemType: string) => unknown, seen: string[] = []) {
+  return async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const u = new URL(String(url));
+    if (!u.pathname.endsWith("/graphql")) return new Response("{}", { status: 404 });
+    const q = String(JSON.parse(String(init?.body ?? "{}")).query ?? "");
+    const itemType = /itemTypes:\[(\w+)\]/.exec(q)?.[1] ?? "";
+    seen.push(itemType);
+    return new Response(JSON.stringify(respond(itemType)), { status: 200 });
+  };
+}
+
+test("#1777 prBaseRewritten: reads BaseRefForcePushedEvent from the GraphQL timeline, not REST events", async () => {
+  const seen: string[] = [];
+  const f = timelineFetch((t) => timeline(t === "BASE_REF_FORCE_PUSHED_EVENT" ? 2 : 0), seen);
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), true);
+  assertEquals(seen, ["BASE_REF_FORCE_PUSHED_EVENT"]);
+  assertEquals(await withTokenFetch(timelineFetch(() => timeline(0)) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), false);
+});
+
+test("#1777 prBaseRewritten / prHeadRewritten: query filteredCount; an unfiltered totalCount is never a rewrite", async () => {
+  const queries: string[] = [];
+  const f = async (_u: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    queries.push(String(JSON.parse(String(init?.body ?? "{}")).query ?? ""));
+    return new Response(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: { totalCount: 12, filteredCount: 0 } } } } }), { status: 200 });
+  };
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), false);
+  assertEquals(await withTokenFetch(f as typeof fetch, () => prHeadRewritten("o/r", 1, "t")), false);
+  for (const q of queries) assertEquals(/\{filteredCount\}/.test(q) && !q.includes("totalCount"), true);
+});
+
+test("#1777 prBaseRewritten / prHeadRewritten: unreadable timeline fails closed", async () => {
+  for (const bad of [{}, { data: null }, timeline(null), timeline(-1), timeline(1.5)]) {
+    assertEquals(await withTokenFetch(timelineFetch(() => bad) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")), null);
+    assertEquals(await withTokenFetch(timelineFetch(() => bad) as typeof fetch, () => prHeadRewritten("o/r", 1, "t")), null);
+  }
+  await assertRejects(() => withTokenFetch(timelineFetch(() => ({ errors: [{ message: "boom" }] })) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")));
+  assertEquals(await withTokenFetch(timelineFetch(() => timeline(1)) as typeof fetch, () => prBaseRewritten("o/r", 1, "")), null);
 });

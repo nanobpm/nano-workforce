@@ -62,7 +62,10 @@ for (const file of ["feature.bpmn", "plan-fanout.bpmn", "convergence-loop.bpmn"]
     const [src] = into("EndLockAbandoned");
     const task = new RegExp(`<bpmn:serviceTask id="${src}"[^>]*>\\s*<bpmn:extensionElements>\\s*<zeebe:taskDefinition type="([^"]+)"`).exec(proc);
     assert.equal(task?.[1], recorder);
-    assert.deepEqual(into(src ?? ""), ["lock-release-abandoned"]);
+    let [prev] = into(src ?? "");
+    // Issue #1668: a plan releases its issue claim between the lock release and the record.
+    if (prev === "issue-claim-release-abandoned") [prev] = into(prev);
+    assert.equal(prev, "lock-release-abandoned");
   });
 }
 

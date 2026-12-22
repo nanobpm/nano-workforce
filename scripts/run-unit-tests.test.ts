@@ -450,3 +450,19 @@ test("stderr reports from several concurrent workers are aggregated per file, ne
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("runFile forces the in-process GitHub client off even when the parent env enables it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "run-unit-tests-"));
+  const prev = process.env.NANO_PR_GITHUB_HTTP_CLIENT;
+  try {
+    const file = join(dir, "env.test.ts");
+    writeFileSync(file, 'import { test } from "node:test";\nimport assert from "node:assert/strict";\ntest("env", () => assert.equal(process.env.NANO_PR_GITHUB_HTTP_CLIENT, "off"));\n');
+    process.env.NANO_PR_GITHUB_HTTP_CLIENT = "on";
+    const r = await runFile(file, 60000);
+    assert.equal(r.code, 0, r.output);
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_GITHUB_HTTP_CLIENT;
+    else process.env.NANO_PR_GITHUB_HTTP_CLIENT = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

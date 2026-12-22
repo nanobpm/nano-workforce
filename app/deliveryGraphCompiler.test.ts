@@ -8,14 +8,14 @@
 //     with path-qualified errors forwarded verbatim from the validator,
 //   • the trust bound — every node inlines an embedded subProcess whose inner body delegates to an
 //     allowlisted engine-native worker (serviceTask `type`) or user task (human); no scriptTask/
-//     callActivity ever appears (call activities are a no-op on the pinned WASM engine, ADR 0005 S4),
+//     callActivity appears yet (the shared cells don't carry per-node delivery semantics — tracked from #593),
 //   • fan-in / fan-out / multi-root / multi-leaf → explicit parallel gateways,
 //   • humanNodes[] and sideEffects[] extraction.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -146,16 +146,24 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   const r = await compileOk(RELEASE_RUNBOOK);
   // Each of the 4 nodes compiles to an EMBEDDED subProcess; wait adds one nested retry-loop subProcess and
   // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
-  // engine, so delegation is an inlined subProcess sharing the parent scope — never a callActivity).
-  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, 0);
-  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
+  // engine, so delegation is an inlined subProcess sharing the parent scope). The ONE allowlisted
+  // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
+  // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
+  // agent node's work-SLA check loop calls (issue #1814) — never a caller-chosen process.
+  const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
+  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
+  assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
+  // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
+  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
   // worker (agent → its `senior:*` job; wait → `pr.readiness-probe`; connector → `pr.delivery-connector`)
   // or a `userTask` (human). Collect the service delegation targets.
   const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
   assert(types.has("senior:feature"), "agent delegates to its named job type");
-  assert(types.has("pr.readiness-probe"), "wait delegates to the readiness-probe gate");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "wait delegates to the shared wait-probe cell (pr.readiness-probe)");
   assert(types.has("pr.delivery-connector"), "connector delegates to the connector worker");
   // The human node inlines the S3 user-task body under the per-node convention id, and the bounded
   // service nodes inline a human-completable escalation userTask under the same convention.
@@ -268,8 +276,7 @@ test("#568 epic wait kind: an `epic` wait node compiles to a readiness gate and 
     edges: [{ from: "gate-epic", to: "start-b" }],
   };
   const r = await compileOk(graph);
-  const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
-  assert(types.has("pr.readiness-probe"), "the epic wait delegates to the shared readiness-probe gate");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "the epic wait delegates to the shared wait-probe cell");
   // The epic wait's element (n0 — sorted node id `gate-epic` precedes `start-b`) seeds its probe.
   assert(r.bpmn.includes('source="=nodeInputs.n0.probe" target="probe"'), "the epic wait seeds its probe descriptor verbatim");
 });
@@ -318,8 +325,7 @@ test("#997 issue wait kind: an `issue` wait node compiles to the shared readines
     edges: [{ from: "gate-issue", to: "start-b" }],
   };
   const r = await compileOk(graph);
-  const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
-  assert(types.has("pr.readiness-probe"), "the issue wait delegates to the shared readiness-probe gate");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "the issue wait delegates to the shared wait-probe cell");
   // The issue wait's element (n0 — sorted node id `gate-issue` precedes `start-b`) seeds its probe.
   assert(r.bpmn.includes('source="=nodeInputs.n0.probe" target="probe"'), "the issue wait seeds its probe descriptor verbatim");
 });
@@ -342,11 +348,10 @@ test("#997 issue wait kind: issue wait nodes compile as branches of a parallel j
     ],
   };
   const r = await compileOk(graph);
-  // Each wait body carries exactly two `pr.readiness-probe` activations (the poll task + its
-  // last-attempt twin) — so three parallel issue waits yield six, and the count SCALES with the
-  // number of joined issue gates (the AND-join shape compiles).
-  const probes = r.bpmn.match(/<zeebe:taskDefinition type="pr\.readiness-probe"/g) ?? [];
-  assertEquals(probes.length, 6, "each issue wait compiles to its own readiness-probe branch of the join");
+  // Each wait body calls the shared `wait-probe` cell once (issue #1812) — so three parallel issue waits
+  // yield three calls, and the count SCALES with the number of joined issue gates (the AND-join compiles).
+  const probes = r.bpmn.match(/<zeebe:calledElement processId="wait-probe"/g) ?? [];
+  assertEquals(probes.length, 3, "each issue wait compiles to its own wait-probe branch of the join");
 });
 
 test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is rejected at compile", () => {
@@ -1434,15 +1439,17 @@ test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the g
   const endStart = r.bpmn.indexOf(`<bpmn:endEvent id="${wEl}_end">`);
   const endTag = r.bpmn.slice(endStart, r.bpmn.indexOf("</bpmn:endEvent>", endStart));
   assert(!endTag.includes(`${wEl}_i5`), "the node end has no escalation-return incoming");
-  const loopStart = r.bpmn.indexOf(`<bpmn:subProcess id="${wEl}_probeLoop"`);
-  const loopHead = r.bpmn.slice(loopStart, r.bpmn.indexOf("<bpmn:startEvent", loopStart));
+  const loopStart = r.bpmn.indexOf(`<bpmn:callActivity id="${wEl}_probeLoop"`);
+  const loopHead = r.bpmn.slice(loopStart, r.bpmn.indexOf("</bpmn:callActivity>", loopStart));
   assert(loopHead.includes(`<bpmn:incoming>${wEl}_i5</bpmn:incoming>`), "the probe loop accepts the re-arm flow");
   const escBlock = escBlockForNodeSuffix(r.bpmn, "w", "esc__wait");
   assert(escBlock.includes('="none"') && escBlock.includes('target="emitMode"'), "a multi-emit wait escalation hides its value field (emitMode none)");
   assert(!/then value else null/.test(escBlock), "a multi-emit wait escalation writes NO value→emit mapping");
   assert(escBlock.includes("RE-ARMS this gate") && escBlock.includes("does NOT advance"), "the prompt says Continue re-arms and does not advance");
   // #878 review r4941368194: BOTH ready exits require every emitted fact's source to be bound.
-  for (const [id, src] of [[`${wEl}_li2`, `${wEl}_gw`], [`${wEl}_i7`, `${wEl}_lastGw`]]) {
+  // The in-loop exit lives in the shared cell and is driven by the node's `requiredFacts` data (#1812).
+  assert(/<zeebe:input source='=\["\w+"(, "\w+")+\]' target="requiredFacts" \/>/.test(loopHead), `the re-arming wait passes its required facts to the cell: ${loopHead}`);
+  for (const [id, src] of [[`${wEl}_i7`, `${wEl}_lastGw`]]) {
     const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
     assert(m, `ready exit ${id} present`);
     // (issue #1028: a typed skip — `waitSkipped` — bypasses the fact checks; every normal ready needs them)
@@ -3012,18 +3019,9 @@ test("#778 the wait + human inner tasks carry the descriptive display name (not 
   };
   const r = await compileOk(graph);
   const waitEl = elementForNode(r.bpmn, "gate");
-  // All three wait inner elements (loop, probe, boundary retry) now use the descriptive display name.
-  assert(r.bpmn.includes(`<bpmn:subProcess id="${waitEl}_probeLoop" name="Probe readiness loop: Wait: pr owner/repo#42 · gate">`), "probe loop uses the display name");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${waitEl}_task" name="Probe readiness: Wait: pr owner/repo#42 · gate">`), "probe task uses the display name");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${waitEl}_lastAttempt" name="Probe readiness at boundary: Wait: pr owner/repo#42 · gate">`), "boundary probe uses the display name");
-  // Issue #1055: the probe result is seeded INTO the probeLoop scope so each poll overwrites it there
-  // (not at the run root), ahead of the loop's output mapping.
-  const loopXml = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${waitEl}_probeLoop"`));
-  const loopIo = loopXml.slice(0, loopXml.indexOf("</zeebe:ioMapping>"));
-  for (const v of ["ready", "detail", "observed"]) {
-    assert(loopIo.includes(`<zeebe:input source="=null" target="${v}" />`), `probeLoop seeds ${v} to null`);
-  }
-  assert(loopIo.indexOf("<zeebe:input") < loopIo.indexOf("<zeebe:output"), "inputs precede outputs");
+  // The wait's probe call (issue #1812: a callActivity into the shared wait-probe cell) uses the
+  // descriptive display name.
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${waitEl}_probeLoop" name="Probe readiness: Wait: pr owner/repo#42 · gate">`), "probe call uses the display name");
   // The old bare `...: <id>` inner names are gone.
   assert(!r.bpmn.includes('name="Probe readiness: gate"'), "no bare probe id name remains");
   // The human user task uses the descriptive display name too.
@@ -4475,11 +4473,42 @@ test("#1016 SLA-check controls grow collision-free against same-named agent emit
   });
   assertEquals(elementForNode(r.bpmn, "open"), "n0");
   assert(r.bpmn.includes('source="=agentSlaExpired = true" target="n0_slaExpired_"'), "expiry flag output is grown");
-  assert(r.bpmn.includes('source="=agentSlaReason" target="n0_slaReason_"'), "reason output is grown");
+  assert(r.bpmn.includes('source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="n0_slaReason_"'), "reason output is grown");
   assert(r.bpmn.includes(">=n0_slaExpired_ = true</bpmn:condition>"), "the expiry boundary reads the grown flag");
   assert(!r.bpmn.includes(">=n0_slaExpired = true</bpmn:condition>"), "the expiry boundary must NOT read the shadowed bare flag");
   assert(r.bpmn.includes("is defined(n0_slaReason_)"), "the escalation context reads the grown reason");
   assert(r.bpmn.includes("n0_slaExpired_ = true and is defined(n0_slaReason_)"), "the overrun reason is stated only once the SLA has actually expired (a stale within-budget check must not leak into a later enrollment-timeout escalation)");
+});
+
+// PR #1844 review: an agent may emit `claimCancelled`; the per-target claim outcome must land in a
+// collision-free node control var, never the bare name a multi-instance output propagates over.
+test("#1844 the claim outcome never reads or writes a bare `claimCancelled` an agent can emit", async () => {
+  const r = await compileOk({
+    name: "claim-control-collision",
+    nodes: [{ id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "x" }, emits: [{ name: "claimCancelled", type: "boolean" }, { name: "n0_claimOutcome", type: "boolean" }] }],
+    edges: [],
+  });
+  const el = elementForNode(r.bpmn, "open");
+  const start = r.bpmn.indexOf(`<bpmn:callActivity id="${el}_claim"`);
+  const claim = r.bpmn.slice(start, r.bpmn.indexOf("</bpmn:callActivity>", start));
+  assert(claim.includes(`target="${el}_claimOutcome_"`), "the outcome target is grown collision-free");
+  assert(!claim.includes('target="claimCancelled"'), "never writes the bare emit name");
+  assert(!/outputElement="[^"]*claimCancelled/.test(claim), "the output element reads the control var");
+  const cond = claim.slice(claim.indexOf("<bpmn:completionCondition"));
+  assert(!cond.slice(0, cond.indexOf("</bpmn:completionCondition>")).includes("claimCancelled"), "the completion condition reads the control var");
+  assert(claim.includes('<zeebe:input source="=false" target="issueClaimedByUs" />'), "each target starts un-owned (no caller-scope ownership leak)");
+  assert(claim.includes('<zeebe:input source="=false" target="claimTakeover" />'), "each target starts without a takeover");
+  assert(claim.includes('propagateAllChildVariables="false"'), "the gate's child variables never propagate into the caller (only the explicit output does)");
+});
+
+// PR #1844 review: the engine's multi-instance call-activity completion propagates child variables even
+// with explicit outputs unless propagateAllChildVariables="false" — every MI claim-gate call must set it.
+test("#1844 every multi-instance issue-claim-gate call isolates the caller from the gate's variables", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const xml = await readFile(new URL("../resources/processes/implement-cell.bpmn", import.meta.url), "utf8");
+  const calls = [...xml.matchAll(/<zeebe:calledElement processId="issue-claim-gate"[^>]*>/g)].map((m) => m[0]);
+  assert(calls.length > 0, "implement-cell calls the claim gate");
+  for (const c of calls) assert(c.includes('propagateAllChildVariables="false"'), `isolated: ${c}`);
 });
 
 // PR #1021 review: the work SLA must start on ACTIVATION and never cancel a live job. The agent's SLA
@@ -4492,17 +4521,21 @@ test("#1016 an agent node's SLA boundary is non-interrupting and only an elapsed
     edges: [],
   });
   assert(!/<bpmn:boundaryEvent id="n0_be"/.test(r.bpmn) && !r.bpmn.includes("timeCycle"), "no boundary/cycle timer on the job: the SLA check never cancels it and never piles up");
-  assert(r.bpmn.includes('<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration>'), "the SLA is re-checked on the capped cadence, not every full nodeTimeout");
-  // Serial loop: the check's ONLY outgoing flow returns to the single timer, so at most one check job
-  // can be pending even when no `pr.agent-sla-check` worker ever completes one.
-  assert(/<bpmn:sequenceFlow id="n0_s0" sourceRef="n0_slaChk" targetRef="n0_be"/.test(r.bpmn), "the check loops back to the one timer");
-  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be"/.test(r.bpmn), "the loop is forked alongside the task");
-  assertEquals((r.bpmn.match(/targetRef="n0_slaChk"/g) ?? []).length, 1, "exactly one path arms a check");
+  // Issue #1814 (option b): the serial timer→check loop lives in the shared `agent-work-sla` cell; the
+  // caller forks ONE call to it alongside its own per-node agent task and passes the cadence as data.
+  assert(/<bpmn:callActivity id="n0_slaCell"/.test(r.bpmn), "the SLA check loop is a call into the shared cell");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${AGENT_WORK_SLA_PROCESS_ID}" propagateAllChildVariables="false" />`), "the cell's variables never leak into the node");
+  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_slaCell"/.test(r.bpmn), "the loop is forked alongside the task");
+  assertEquals((r.bpmn.match(/targetRef="n0_slaCell"/g) ?? []).length, 1, "exactly one path arms the check loop");
+  assert(r.bpmn.includes(`<zeebe:input source='="n0"' target="nodeElement" />`), "the cell is told which caller task to watch");
+  assert(r.bpmn.includes('<zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />'), "the capped cadence reaches the cell as data");
+  assert(/<bpmn:serviceTask id="n0_task"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="senior:demo"/.test(r.bpmn), "the per-node agent task (static job type) stays in the caller");
   assert(/target="slaCheckEvery"/.test(r.bpmn), "the cadence is seeded on the node");
   assert(/<bpmn:endEvent id="n0_wend">.*<bpmn:terminateEventDefinition/.test(r.bpmn), "agent completion terminates the work scope, cancelling any pending SLA check");
   assert(/<bpmn:boundaryEvent id="n0_slaBe" [^>]*attachedToRef="n0_work"/.test(r.bpmn), "the escalation is reached via the work subProcess's expiry boundary");
   assert(!/<bpmn:boundaryEvent id="n0_slaBe"[^>]*cancelActivity="false"/.test(r.bpmn), "the expiry boundary interrupts the work");
-  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
+  // PR #1792 review: Retry passes the claim-cancel check first; a non-cancelled retry re-arms the SLA.
+  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_rtGw"') && r.bpmn.includes('sourceRef="n0_rtGw" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
   assert(r.bpmn.includes('<zeebe:output source="=false" target="n0_slaExpired" />'), "arming clears a stale expiry so a Retry cannot re-fire it");
 });
 
@@ -4862,7 +4895,10 @@ test("#1028 a skipped multi-emit wait can take its ready exits without its emitt
     edges: [{ from: "impl.pr", to: "merged" }],
   });
   const el = elementForNode(r.bpmn, "merged");
-  for (const flow of [`${el}_li2`, `${el}_i7`]) {
+  // The in-loop ready exit is the shared cell's (fact check as data, skip bypass included — see
+  // wait-probe.bpmn); the caller's boundary exit is generated per node.
+  assert(r.bpmn.includes('target="requiredFacts"'), "the cell receives the required facts");
+  for (const flow of [`${el}_i7`]) {
     const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${flow}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
     assert(m, `${flow} is rendered`);
     const cond = m[1] ?? "";

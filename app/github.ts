@@ -14,7 +14,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
-import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
+import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
 
@@ -27,6 +28,7 @@ import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import type { ReviewFinding, ReviewFindingHistory } from "./roundChurn.ts";
 import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
 /** A GitHub pull-request review, narrowed to the fields the poller needs. */
@@ -38,6 +40,8 @@ export interface GhReview {
    * review that predates the PR's current HEAD — a STALE review whose advisories are about code the
    * head has since moved past (issue #799). Absent on data GitHub did not carry a `commit_id` for. */
   commit_id?: string | null;
+  /** The review's author (GitHub's `user`), used to tell Copilot reviews from human ones. */
+  user?: { login?: string } | null;
 }
 
 export type GithubTransport = "gh" | "token" | "auto";
@@ -321,6 +325,66 @@ export async function fetchPrReviews(
     }
   }
   return reviews;
+}
+
+/** Read a PR's inline review-comment history for the churn detector (issue #1869): every review
+ * comment (resolved and outdated threads included — the REST list returns them all) projected to
+ * {@link ReviewFindingHistory}, plus the PR author. `null` when no transport is usable; THROWS on a
+ * transport failure or a history past the paging cap. The caller fails OPEN on both. */
+export async function fetchReviewFindingHistory(
+  repo: string,
+  number: number | string,
+  token: string,
+): Promise<ReviewFindingHistory | null> {
+  const mode = githubTransport();
+  const viaGh = mode === "gh" || (mode === "auto" && (await isGhAvailable()));
+  const prPath = `repos/${repo}/pulls/${number}`;
+  const path = `${prPath}/comments?per_page=100`;
+  let author: unknown;
+  let raw: unknown[] = [];
+  if (viaGh) {
+    const pr: unknown = JSON.parse(await runGh(["api", prPath], { site: "github.fetch-review-findings" }));
+    author = isRecord(pr) && isRecord(pr.user) ? pr.user.login : null;
+    const out = await runGh(["api", "--paginate", "--slurp", path], { site: "github.fetch-review-findings" });
+    const pages: unknown = JSON.parse(out);
+    if (!Array.isArray(pages)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+    for (const page of pages) if (Array.isArray(page)) raw.push(...page);
+  } else {
+    if (!token) return null;
+    const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
+    const pr = await githubFetch(`https://api.github.com/${prPath}`, { site: "github.fetch-review-findings", headers });
+    if (!pr.ok) throw await githubHttpErrorFrom(pr);
+    const prJson: unknown = await pr.json();
+    author = isRecord(prJson) && isRecord(prJson.user) ? prJson.user.login : null;
+    const MAX_PAGES = 20;
+    raw = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, { site: "github.fetch-review-findings", headers });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const batch: unknown = await r.json();
+      if (!Array.isArray(batch)) throw new GithubReadError(`github review comments malformed: ${repo}#${number}`);
+      raw.push(...batch);
+      if (batch.length < 100) break;
+      if (page === MAX_PAGES && /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "")) {
+        throw new Error(`github review comments truncated: ${repo}#${number} exceeds ${MAX_PAGES * 100}-comment paging cap`);
+      }
+    }
+  }
+  return { prAuthor: typeof author === "string" ? author : null, comments: raw.map(toReviewFinding) };
+}
+
+/** Project one REST pull-request review comment to a {@link ReviewFinding}. Pure. */
+export function toReviewFinding(c: unknown): ReviewFinding {
+  if (!isRecord(c)) return { path: null, commit: null, createdAt: null, author: null, isReply: false };
+  const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return {
+    path: str(c.path),
+    commit: str(c.original_commit_id) ?? str(c.commit_id),
+    createdAt: str(c.created_at),
+    author: isRecord(c.user) ? str(c.user.login) : null,
+    isReply: c.in_reply_to_id !== undefined && c.in_reply_to_id !== null,
+    isAck: isAckBody(str(c.body) ?? ""),
+  };
 }
 
 // ── Review-comment convergence gate (don't converge with unaddressed comments) ──────────────
@@ -628,6 +692,36 @@ export function reconcileReviewOpenFindings(
   return [];
 }
 
+/** True iff a head-current review's open-finding summary is FULLY accounted for by known live
+ * threads (issue #1701): no "needs a closer look", at least one count section, every section lists
+ * exactly N items, and every item links only to threads that exist (resolved OR not). Such a summary
+ * adds nothing beyond its threads, so the threads' own routing (routine remediation vs escalation)
+ * decides — the open threads still block. A summary-only / unknown / mismatched finding → false
+ * (fail closed, keeps the #923 safeguard). Pure; unit-tested. */
+export function isSummaryThreadBacked(reviewBody: string | null | undefined, threads: readonly ReviewThread[]): boolean {
+  const findings = parseReviewOpenFindings(reviewBody);
+  if (findings.length === 0 || findings.includes("needs a closer look")) return false;
+  const body = reviewBody ?? "";
+  const knownIds = new Set<string>();
+  for (const t of threads) for (const id of t.commentIds ?? []) knownIds.add(id);
+  const sectionRe =
+    /<summary>(?:<strong>)?\s*(?:(\d+)\s+open\s+issues?|Open\s*\((\d+)\))\s*(?:<\/strong>)?\s*<\/summary>([\s\S]*?)(?:<\/details>|$)/gi;
+  let sections = 0;
+  for (const m of body.matchAll(sectionRe)) {
+    const n = Number(m[1] ?? m[2]);
+    if (!(n > 0)) continue;
+    sections++;
+    if (/<details\b|<summary\b/i.test(m[3])) return false;
+    const items = m[3].split(/\r?\n/).filter((l) => /^\s*[-*]\s+\S/.test(l));
+    if (items.length !== n) return false;
+    for (const l of items) {
+      const ids = discussionLinkIds(l);
+      if (ids.length === 0 || !ids.every((id) => knownIds.has(id))) return false;
+    }
+  }
+  return sections > 0;
+}
+
 /** Thread comment ids linked from ONE summary item — taken ONLY from real markdown link
  * DESTINATIONS (`](…#discussion_r<id>)`), never from literal prose or code spans: a summary-only item
  * that merely MENTIONS `#discussion_r11` must not borrow thread 11's resolution (fail closed). Code
@@ -737,6 +831,12 @@ function canonicalAckKeys(body: string): string[] {
     if (nw) keys.push(advisoryStableKey(nw[1], nw[2]));
   }
   return keys;
+}
+
+/** True when a single comment body carries a canonical `nano-ack: <path> :: <text>` marker — the
+ * per-comment form of {@link canonicalAckKeys}, used by the churn detector to drop ack roots. */
+export function isAckBody(body: string): boolean {
+  return canonicalAckKeys(body).length > 0;
 }
 
 /** True when a review thread is a DEDICATED `nano-ack:` acknowledgement thread — one whose ROOT
@@ -1066,7 +1166,7 @@ export const COPILOT_REVIEWER = "copilot-pull-request-reviewer[bot]";
 /** The `requested_reviewers` GET surfaces the pending Copilot reviewer under its *display* login
  * `Copilot`, whereas the POST requires the `[bot]` login above — so a pending check must match
  * either spelling. */
-function isCopilot(login: string | undefined): boolean {
+export function isCopilot(login: string | undefined): boolean {
   return login === "Copilot" || login === COPILOT_REVIEWER;
 }
 
@@ -1298,6 +1398,46 @@ export async function useGh(): Promise<boolean> {
   return mode === "gh" || (mode === "auto" && (await isGhAvailable()));
 }
 
+/** On the gh transport, read `apiPath` through the shared keep-alive client (issue #1858) instead of a
+ * `gh` subprocess, so sequential reads reuse one connection and a dropped connect fails fast. Returns
+ * `undefined` when the client is disabled or holds no token — the caller then falls back to `gh`. */
+export async function readViaHttpClient(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<unknown | undefined> {
+  const r = await readViaHttpClientPage(apiPath, opts);
+  return r === undefined ? undefined : r.json;
+}
+
+/** {@link readViaHttpClient} plus whether the response advertised a `Link: rel="next"` page, so a
+ * capped pager can fail closed on truncation. Like `runGh`, the read honours the transport's default
+ * deadline ({@link githubDeadlineMs}), the ambient cancellation scope ({@link githubCancelSignal}) and a
+ * worker's in-job read retry ({@link scopedReadRetry}, whole-call budget). */
+export async function readViaHttpClientPage(apiPath: string, opts: { site: string; timeoutMs?: number; signal?: AbortSignal }): Promise<{ json: unknown; hasNext: boolean } | undefined> {
+  if (!githubHttpClientEnabled()) return undefined;
+  const client = sharedGithubHttpClient();
+  // The token lookup counts against the caller's deadline and cancellation (it can wait on `gh auth token`).
+  const started = Date.now();
+  const lookupSignal = githubCancelSignal(AbortSignal.any([AbortSignal.timeout(githubDeadlineMs(opts.timeoutMs)), ...(opts.signal ? [opts.signal] : [])]));
+  if (!(await client.hasToken(lookupSignal))) return undefined;
+  const timeoutMs = opts.timeoutMs !== undefined && opts.timeoutMs > 0 ? Math.max(1, opts.timeoutMs - (Date.now() - started)) : opts.timeoutMs;
+  return await scopedReadRetry(
+    true,
+    async (left) => {
+      const signal = githubCancelSignal(opts.signal);
+      const r = await client.request({ path: apiPath, site: opts.site, timeoutMs: githubDeadlineMs(left ?? timeoutMs), ...(signal ? { signal } : {}) });
+      if (r.status < 200 || r.status > 299) throw githubHttpError(r, r.body);
+      let json: unknown;
+      try {
+        json = JSON.parse(r.body);
+      } catch (err) {
+        throw new GithubReadError(`github malformed JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { json, hasNext: /<[^>]*>;\s*rel="next"/.test(r.headers.get("link") ?? "") };
+    },
+    undefined,
+    opts.signal,
+    timeoutMs,
+  );
+}
+
 /** Feed the quota tracker on the gh transport (issue #1183): `gh` hides response headers, so the
  * token transport's per-response `recordGithubQuota` never sees gh traffic. Sample `gh api
  * rate_limit` (free — it does not count against the quota) so poll pacing works in gh mode too.
@@ -1352,6 +1492,12 @@ export async function fetchPrMeta(
   timeoutMs?: number,
 ): Promise<PrMeta | null> {
   if (await useGh()) {
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    if (viaClient !== undefined) {
+      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+      const p = viaClient as { title?: string; body?: string | null; head?: { ref?: string | null }; base?: { ref?: string | null }; created_at?: string | null };
+      return { title: p.title ?? null, body: p.body ?? "", headRef: p.head?.ref ?? null, baseRef: p.base?.ref ?? null, createdAt: p.created_at ?? null };
+    }
     const out = await runGh(
       ["pr", "view", String(number), "--repo", repo, "--json", "title,body,headRefName,baseRefName,createdAt"],{ site: "github.fetch-pr-meta", ...(timeoutMs === undefined ? undefined : { timeoutMs }) },
     );
@@ -2705,6 +2851,23 @@ export async function fetchPrFiles(
   // AbortSignal spans every token-mode page request and body read (#1137 review: the overlap pass
   // awaits this under the repo-wide overlap lock, so a stalled request must not hold it).
   const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  if (await useGh() && githubHttpClientEnabled() && (await sharedGithubHttpClient().hasToken(signal))) {
+    const files: string[] = [];
+    for (let page = 1; page <= 5; page++) {
+      const r = await readViaHttpClientPage(`repos/${repo}/pulls/${number}/files?per_page=100&page=${page}`, { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal ? { signal } : {}) });
+      // Fail CLOSED on an unavailable or malformed page: treating it as empty would silently return a
+      // partial list (e.g. a 401-refresh that lost the token mid-pager) and miss an overlap.
+      if (r === undefined) throw new Error(`github pr files unavailable: ${repo}#${number} page ${page} could not be read`);
+      if (!Array.isArray(r.json)) throw new Error(`github pr files malformed: ${repo}#${number} page ${page} is not an array`);
+      const batch: unknown[] = r.json;
+      for (const f of batch) if (typeof f === "object" && f !== null && "filename" in f && typeof f.filename === "string" && f.filename !== "") files.push(f.filename);
+      // Fail CLOSED on truncation, exactly like the token pager: the cap still advertising `rel="next"`
+      // means files beyond 500 were not read, and an incomplete list could miss an overlap.
+      if (page === 5 && r?.hasNext) throw new Error(`github pr files truncated: ${repo}#${number} exceeds 500-file paging cap`);
+      if (batch.length < 100 || !r?.hasNext) break;
+    }
+    return files;
+  }
   if (await useGh()) {
     const out = await runGh(["pr", "view", String(number), "--repo", repo, "--json", "files"], { site: "github.fetch-pr-files", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -2799,6 +2962,46 @@ export async function updatePrTitle(
   throw await githubHttpErrorFrom(r);
 }
 
+/** Retarget a PR onto a new base branch (issue #899: the dead-end-base auto-retarget). `null` when no transport is usable. */
+export async function updatePrBase(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  // Under the PR write fence: a snapshot cached against the OLD base (its CLEAN/check state) must not
+  // be reused by the waiting_merge poller after the retarget.
+  return await withPrWrite(repo, number, () => updatePrBaseUnfenced(repo, number, base, token, timeoutMs));
+}
+
+async function updatePrBaseUnfenced(
+  repo: string,
+  number: number | string,
+  base: string,
+  token: string,
+  timeoutMs?: number,
+): Promise<"updated" | null> {
+  const path = `repos/${repo}/pulls/${number}`;
+  if (await useGh()) {
+    await runGh(["api", path, "-X", "PATCH", "-f", `base=${base}`], { site: "github.update-pr-base", ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    return "updated";
+  }
+  if (!token) return null;
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.update-pr-base",
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ base }),
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+  });
+  if (r.ok) return "updated";
+  throw await githubHttpErrorFrom(r);
+}
+
 /** The PR head ref/sha for D3's trial-merge gate. `null` when no transport is usable. `headRepo` is
  * the head branch's OWNING repository as `owner/repo` — the FORK for a cross-repo PR, else the base
  * repo — so a caller that resolves the head ref (e.g. the no-progress head reader, #786) queries the
@@ -2827,6 +3030,9 @@ export async function fetchPrHead(
     maintainerCanModify: j.maintainer_can_modify === true,
   });
   if (await useGh()) {
+    const viaClient = await readViaHttpClient(`repos/${repo}/pulls/${number}`, { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    if (viaClient !== undefined) return parse(viaClient as PullHead);
     const out = await runGh(["api", `repos/${repo}/pulls/${number}`, "-H", "Accept: application/vnd.github+json"], { site: "github.fetch-pr-head", timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
     return parse(JSON.parse(out) as PullHead);
@@ -2936,17 +3142,16 @@ export function resetDefaultBranchCache(): void {
   defaultBranchCache.clear();
 }
 
-/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
- *   • `landed`  — a merged PR exists from this branch → the branch is a dead-end target
- *   • `open`    — an open PR exists from it (still alive)
- *   • `unknown` — no PR references it, or no transport (ambiguous → never treated as dead-end)
- * The guard blocks a merge only on a positive `landed` signal, so a valid stacked merge is never
- * wrongly held. */
-export async function baseBranchLanded(
-  repo: string,
-  branch: string,
-  token: string,
-): Promise<"landed" | "open" | "unknown"> {
+/** One PR opened from a branch: its number, target branch and state. */
+export interface BranchPr {
+  number: number;
+  base: string;
+  merged: boolean;
+  open: boolean;
+}
+
+/** Every PR (up to 20) opened from `branch`, or `null` when no transport is usable. */
+export async function listBranchPrs(repo: string, branch: string, token: string): Promise<BranchPr[] | null> {
   if (await useGh()) {
     const out = await runGh([
       "pr",
@@ -2958,17 +3163,20 @@ export async function baseBranchLanded(
       "--state",
       "all",
       "--json",
-      "state",
+      "number,state,baseRefName",
       "--limit",
       "20",
     ], { site: "github.base-branch-landed" });
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { state?: string }[];
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-    if (arr.some((p) => (p.state ?? "").toUpperCase() === "OPEN")) return "open";
-    return "unknown";
+    const arr = JSON.parse(out) as { number?: number; state?: string; baseRefName?: string }[];
+    return arr.map((p) => ({
+      number: typeof p.number === "number" ? p.number : 0,
+      merged: (p.state ?? "").toUpperCase() === "MERGED",
+      open: (p.state ?? "").toUpperCase() === "OPEN",
+      base: p.baseRefName ?? "",
+    }));
   }
-  if (!token) return "unknown";
+  if (!token) return null;
   const owner = repo.split("/")[0];
   const r = await githubFetch(
     `https://api.github.com/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`,
@@ -2976,10 +3184,146 @@ export async function baseBranchLanded(
   );
   if (!r.ok) throw await githubHttpErrorFrom(r);
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-  const arr = (await r.json()) as { state?: string; merged_at?: string | null }[];
-  if (arr.some((p) => p.merged_at || (p.state ?? "").toUpperCase() === "MERGED")) return "landed";
-  if (arr.some((p) => (p.state ?? "").toLowerCase() === "open")) return "open";
+  const arr = (await r.json()) as { number?: number; state?: string; merged_at?: string | null; base?: { ref?: string } }[];
+  return arr.map((p) => ({
+    number: typeof p.number === "number" ? p.number : 0,
+    merged: Boolean(p.merged_at) || (p.state ?? "").toUpperCase() === "MERGED",
+    open: (p.state ?? "").toLowerCase() === "open",
+    base: p.base?.ref ?? "",
+  }));
+}
+
+/** The coarse landing verdict over a branch's PRs (see {@link baseBranchLanded}). Pure. */
+export function landedVerdict(prs: readonly BranchPr[], into?: string): "landed" | "landed-elsewhere" | "open" | "unknown" {
+  // An OPEN PR from the branch is a live base even when an earlier PR from a reused branch name
+  // merged: the open one's commits have not landed, so it is never treated as landed.
+  if (prs.some((p) => p.open)) return "open";
+  const merged = prs.filter((p) => p.merged);
+  if (merged.length > 0) return !into || merged.some((p) => p.base === into) ? "landed" : "landed-elsewhere";
   return "unknown";
+}
+
+/** Whether a branch has already *landed* — i.e. it is the head of a `MERGED` PR. Returns:
+ *   • `landed`           — a merged PR exists from this branch into `into` (when given)
+ *   • `landed-elsewhere` — it merged, but only into some other branch (e.g. a still-open parent)
+ *   • `open`             — an open PR exists from it (still alive)
+ *   • `unknown`          — no PR references it, or no transport (ambiguous → never a dead-end)
+ * This is branch-NAME evidence only: a reused branch name can report an older revision's merge.
+ * The dead-end recovery therefore re-binds it to the revision that contains the child's fork point
+ * (`bindLandingEvidence` in baseGuard.ts, issue #1777) before acting on it. */
+export async function baseBranchLanded(
+  repo: string,
+  branch: string,
+  token: string,
+  into?: string,
+): Promise<"landed" | "landed-elsewhere" | "open" | "unknown"> {
+  const prs = await listBranchPrs(repo, branch, token);
+  return prs === null ? "unknown" : landedVerdict(prs, into);
+}
+
+/** The commit SHAs of a PR (its own commits, as of its merge for a merged PR), or `null` when no
+ * transport is usable, the list may be truncated (GitHub lists at most 250), or the PR's head was
+ * force-pushed (its final list can hide dropped commits; see {@link prHeadRewritten}) — the caller must
+ * then fail closed. Issue #1777: binds dead-end landing evidence to the landed revision. */
+export async function fetchPrCommitShas(repo: string, number: number, token: string): Promise<string[] | null> {
+  const path = `repos/${repo}/pulls/${number}/commits?per_page=100`;
+  let pages: unknown;
+  if (await useGh()) {
+    pages = JSON.parse(await runGh(["api", "--paginate", "--slurp", path, "-H", "Accept: application/vnd.github+json"], { site: "github.pr-commits" }));
+  } else if (token) {
+    const all: unknown[] = [];
+    for (let page = 1; page <= 3; page++) {
+      const r = await githubFetch(`https://api.github.com/${path}&page=${page}`, {
+        site: "github.pr-commits",
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      const j: unknown = await r.json();
+      if (!Array.isArray(j)) return null;
+      all.push(j);
+      if (j.length < 100) break;
+    }
+    pages = all;
+  } else {
+    return null;
+  }
+  if (!Array.isArray(pages)) return null;
+  const shas: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page)) return null;
+    for (const c of page) {
+      const sha: unknown = c && typeof c === "object" && "sha" in c ? c.sha : undefined;
+      if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return null;
+      shas.push(sha);
+    }
+  }
+  // GitHub caps this listing at 250 commits: a full list may be truncated, so it cannot prove absence.
+  if (shas.length >= 250) return null;
+  // A PR whose head was force-pushed may have DROPPED commits a child forked on (M-A-B → M-A while
+  // the child stays M-A-B-C): its final commit list no longer proves the child's parent boundary,
+  // so it is no evidence at all (issue #1777). Unreadable history fails closed the same way.
+  const rewritten = await prHeadRewritten(repo, number, token);
+  return rewritten === false ? shas : null;
+}
+
+/** Whether a PR's head branch was ever force-pushed while the PR existed (a `head_ref_force_pushed`
+ * timeline event), or `null` when the event history is unreadable/malformed. Issue #1777. */
+export function prHeadRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "head_ref_force_pushed");
+}
+
+/** Whether a PR's BASE branch was force-pushed while the PR existed (a GraphQL `BaseRefForcePushedEvent`
+ * timeline item), or `null` when unreadable. A stacked child whose parent was rewritten (M-A-B → M-A) after the
+ * child PR opened sits on dropped parent commits its reviewers never saw as its own (issue #1777). */
+export function prBaseRewritten(repo: string, number: number, token: string): Promise<boolean | null> {
+  return prRefRewritten(repo, number, token, "base_ref_force_pushed");
+}
+
+async function prRefRewritten(
+  repo: string,
+  number: number,
+  token: string,
+  event: "head_ref_force_pushed" | "base_ref_force_pushed",
+): Promise<boolean | null> {
+  // The REST issue-events API surfaces only HEAD force-pushes, never base ones, so a REST read would
+  // answer `false` for a rewritten base and let dropped parent commits replay (issue #1777 review).
+  // The GraphQL timeline carries BOTH event types; `filteredCount` (NOT `totalCount`, which ignores
+  // `itemTypes` and counts every timeline item) over the filtered timeline needs no pagination, so absence is proven by a single read. Anything unreadable fails closed (`null`).
+  const itemType = event === "head_ref_force_pushed" ? "HEAD_REF_FORCE_PUSHED_EVENT" : "BASE_REF_FORCE_PUSHED_EVENT";
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(itemTypes:[${itemType}]){filteredCount}}}}`;
+  let payload: unknown;
+  if (await useGh()) {
+    payload = JSON.parse(
+      await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${number}`], { site: "github.pr-events" }),
+    );
+    throwOnGraphqlErrors(payload);
+  } else if (token) {
+    const r = await githubFetch("https://api.github.com/graphql", {
+      site: "github.pr-events",
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables: { o: owner, r: name, n: Number(number) } }),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    payload = await r.json();
+    throwOnGraphqlErrors(payload, r.headers);
+  } else {
+    return null;
+  }
+  const count = dig(payload, ["data", "repository", "pullRequest", "timelineItems", "filteredCount"]);
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+  return count > 0;
+}
+
+function dig(v: unknown, path: string[]): unknown {
+  let cur: unknown = v;
+  for (const k of path) {
+    if (!cur || typeof cur !== "object" || !(k in cur)) return undefined;
+    cur = Reflect.get(cur, k);
+  }
+  return cur;
 }
 
 /** A settled landability verdict, or `waiting` when GitHub hasn't determined it yet (or is
@@ -3625,6 +3969,18 @@ export interface ReopenRetryOpts {
   sleep?: (ms: number) => Promise<void>;
   /** The `gh` runner; tests inject it. Defaults to {@link runGh} with the fresh-head-run deadline. */
   gh?: (args: string[]) => Promise<string>;
+  /** When known, the earliest time (ms, skew already applied) nwf's own close could have landed. The
+   * last `closed` event must then be that close: at/after this time, with no `reopened` in between —
+   * a same-account close+reopen+close cycle after it is a person's deliberate re-close (PR #1780 review). */
+  closedSinceMs?: number;
+  /** When known, the issue-event id of nwf's OWN close (PR #1780 review): the strongest evidence. The PR's
+   * last `closed` event must then BE that event — timestamps alone cannot tell an earlier same-account
+   * close/reopen inside the skew window from a later re-close cycle. */
+  closedEventId?: number;
+  /** PR #1780 review: re-proves the run still owns the PR AND is live, checked after every awaited
+   * closer read and immediately before each `gh pr reopen`. `false` (or a throw) vetoes the reopen, so a
+   * run cancelled/replaced while evidence was being read never resurrects its PR. */
+  stillOwns?: () => Promise<boolean>;
 }
 
 /** Reopen a PR that nwf itself closed, retrying with exponential backoff (issue #1257). A failed
@@ -3644,6 +4000,20 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (let i = 0; i < attempts; i++) {
     if (i > 0) await sleep(base * 2 ** (i - 1));
+    // Issue #1346: never reopen a PR a person closed. nwf's own close is made under the viewer's
+    // account, so the PR's LAST `closed` event must be by the viewer; any other actor is a human
+    // (or another tool) and the reopen is refused for good. An unreadable closer is retried, then
+    // fails closed (false) so the caller escalates rather than resurrecting a deliberate close.
+    const closer = await readLastCloser(gh, repo, n, opts.closedSinceMs, opts.closedEventId);
+    if (closer.kind === "other") {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: last closed by ${closer.login}, not nwf (${closer.viewer})`);
+      return false;
+    }
+    if (closer.kind === "unknown") continue;
+    if (opts.stillOwns && !(await opts.stillOwns().catch(() => false))) {
+      console.warn(`[reopen] refusing to reopen ${repo}#${n}: the run no longer owns it or is no longer live`);
+      return false;
+    }
     try {
       await gh(["pr", "reopen", n, "--repo", repo]);
       return true;
@@ -3657,6 +4027,113 @@ async function reopenPullRequestWithRetryUnfenced(repo: string, number: number |
     }
   }
   return false;
+}
+
+/** Who closed a PR last, relative to the account nwf acts as (issue #1346). */
+export type LastCloser = { kind: "self" } | { kind: "other"; login: string; viewer: string } | { kind: "unknown" };
+
+/** Pure: classify the actor of the LAST `closed` event in a PR's issue events (pages may be
+ * `--slurp`-nested) against the viewer login. No `closed` event, or one without an actor, is unknown. */
+export function classifyLastCloser(events: unknown, viewer: string, closedSinceMs?: number, closedEventId?: number): LastCloser {
+  const flat: unknown[] = Array.isArray(events) ? events.flat() : [];
+  for (let i = flat.length - 1; i >= 0; i--) {
+    const e = flat[i];
+    if (!isRecord(e) || e.event !== "closed") continue;
+    const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+    if (actor === "" || viewer === "") return { kind: "unknown" };
+    if (!sameGithubLogin(actor, viewer)) return { kind: "other", login: actor, viewer };
+    // PR #1780 review: the persisted id of nwf's own close event identifies it exactly — any other last
+    // close (an older one, or a re-close after a reopen) is not nwf's.
+    if (closedEventId !== undefined) return e.id === closedEventId ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    if (closedSinceMs === undefined) return { kind: "self" };
+    // Bound to nwf's own close (PR #1780 review): the same account (a personal token) can also be the
+    // operator, so the latest close must be the one nwf just made — not older, and not a re-close after a reopen.
+    const at = Date.parse(typeof e.created_at === "string" ? e.created_at : "");
+    if (!Number.isFinite(at)) return { kind: "unknown" };
+    if (at < closedSinceMs) return { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+    // PR #1780 review: identify nwf's close in the ORDERED events — the first same-account close inside the
+    // evidence window — and refuse only a reopen AFTER it. A reopen before nwf's close (even within the
+    // skew allowance) is not a reopen/re-close cycle.
+    const own = flat.findIndex((x) => isRecord(x) && x.event === "closed" && isRecord(x.actor) && typeof x.actor.login === "string" && sameGithubLogin(x.actor.login, viewer) && typeof x.created_at === "string" && Date.parse(x.created_at) >= closedSinceMs);
+    const cycled = own < 0 || flat.slice(own + 1).some((x) => isRecord(x) && x.event === "reopened");
+    return !cycled ? { kind: "self" } : { kind: "other", login: `${actor} (not nwf's recorded close)`, viewer };
+  }
+  return { kind: "unknown" };
+}
+
+/** The acting account's login via the injected runner: GraphQL `viewer` first — REST `/user` rejects a
+ * GitHub App installation token (PR #1780 review, mirrors {@link fetchViewerLogin}) — then REST. */
+async function readViewerLogin(gh: (args: string[]) => Promise<string>): Promise<string> {
+  try {
+    // PR #1780 review: cost-accounted like every other GraphQL read — keep the JSON stdout (no `--jq`)
+    // so `ghGraphqlCost` can read `rateLimit.cost`, and extract the login locally.
+    const res: unknown = JSON.parse(await gh(["api", "graphql", "-f", `query=${withRateLimitCost("query{viewer{login}}")}`]));
+    const data = isRecord(res) ? res.data : undefined;
+    const viewer = isRecord(data) ? data.viewer : undefined;
+    const login = isRecord(viewer) && typeof viewer.login === "string" ? viewer.login.trim() : "";
+    if (login !== "") return login;
+  } catch {
+    // fall through to REST
+  }
+  return (await gh(["api", "user", "--jq", ".login"])).trim();
+}
+
+async function readLastCloser(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs?: number, closedEventId?: number): Promise<LastCloser> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return classifyLastCloser(events, viewer, closedSinceMs, closedEventId);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** Pure (PR #1780 review): the id of nwf's OWN close event — the LAST `closed` event, when it is by the
+ * viewer, has a numeric id and landed at/after `closedSinceMs`. Read right after the close lands, so it is
+ * the event nwf just created; `undefined` when it cannot be identified (time-based evidence only). */
+export function findOwnCloseEventId(events: unknown, viewer: string, closedSinceMs: number, preCloseCount?: number): number | undefined {
+  const all: unknown[] = Array.isArray(events) ? events.flat() : [];
+  if (viewer === "") return undefined;
+  // PR #1780 review: `preCloseCount` is the event-timeline length read just BEFORE nwf's close — every
+  // event at or past it happened after the close request, so an earlier same-account close/reopen cycle
+  // inside the skew window is excluded instead of being mistaken for nwf's close.
+  const boundary = preCloseCount !== undefined && Number.isSafeInteger(preCloseCount) && preCloseCount >= 0 ? preCloseCount : 0;
+  const flat = all.slice(boundary);
+  // PR #1780 review: the close nwf made is the FIRST close inside the evidence window, and it must still be
+  // the last event of its kind — a reopen (or any other close) after it means someone cycled the PR before
+  // the id was read, so a manual re-close is never pinned as nwf's own. Fail closed (undefined) instead.
+  const first = flat.findIndex((x) => {
+    if (!isRecord(x) || x.event !== "closed") return false;
+    const at = Date.parse(typeof x.created_at === "string" ? x.created_at : "");
+    return Number.isFinite(at) && at >= closedSinceMs;
+  });
+  if (first < 0) return undefined;
+  const e = flat[first];
+  if (!isRecord(e)) return undefined;
+  const actor = isRecord(e.actor) && typeof e.actor.login === "string" ? e.actor.login : "";
+  if (!sameGithubLogin(actor, viewer)) return undefined;
+  if (flat.slice(first + 1).some((x) => isRecord(x) && (x.event === "reopened" || x.event === "closed"))) return undefined;
+  return typeof e.id === "number" && Number.isSafeInteger(e.id) ? e.id : undefined;
+}
+
+/** The PR's event-timeline length right now (PR #1780 review): read before nwf's close as a boundary. */
+async function readEventCount(gh: (args: string[]) => Promise<string>, repo: string, n: string): Promise<number | undefined> {
+  try {
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return Array.isArray(events) ? events.flat().length : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readOwnCloseEventId(gh: (args: string[]) => Promise<string>, repo: string, n: string, closedSinceMs: number, preCloseCount?: number): Promise<number | undefined> {
+  try {
+    const viewer = await readViewerLogin(gh);
+    const events: unknown = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/events?per_page=100`, "--paginate", "--slurp"]));
+    return findOwnCloseEventId(events, viewer, closedSinceMs, preCloseCount);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Deadline for every `gh` write in {@link ensureFreshHeadRun} (PR #1480 review): the poll loop awaits
@@ -3710,7 +4187,7 @@ export async function ensureFreshHeadRun(
   verifyConverted?: () => Promise<boolean | null>,
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
@@ -3730,7 +4207,7 @@ async function ensureFreshHeadRunUnfenced(
   reopenOpts?: ReopenRetryOpts,
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
-  onClosed?: () => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -3802,12 +4279,15 @@ async function ensureFreshHeadRunUnfenced(
     } else {
       // Issue #1257: once the close landed the PR MUST come back open — a swallowed reopen failure
       // silently abandoned finished work. Retry with backoff; if it still fails report "closed" so
-      // the caller keeps its reopen-pending marker and the merge path reopens or escalates.
-      if (onClosing) await onClosing();
+      // the caller keeps its close intent (issue #1782) and the merge path reopens or escalates.
       // PR #1673 review: only a close THIS call performed may authorize recovery. `gh pr close` exits 0
       // on an already-closed PR (a person closed it after the caller's OPEN snapshot) with an
       // `is already closed` diagnostic, and a definite refusal (non-timeout failure) closed nothing —
       // neither is ours, so neither records the confirmed-close marker or reopens.
+      const preCloseCount = await readEventCount(gh, repo, n);
+      // PR #1780 review: the ownership/liveness guard runs AFTER the awaited event read, immediately
+      // before the destructive close, so a cancel/replace during the read vetoes the write.
+      if (onClosing) await onClosing();
       const closeStarted = Date.now();
       const close = await runGhIncluding(["pr", "close", n, "--repo", repo], { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
       if (close.ok && isAlreadyClosedNoop(close.stderr, close.stdout)) return false;
@@ -3819,11 +4299,17 @@ async function ensureFreshHeadRunUnfenced(
         // "unconfirmed" (not disproven): the caller keeps its intent marker for escalation.
         if (!isAmbiguousCloseFailure(close.stderr, close.timedOut)) return false;
         const landed = await closedSince(n, repo, closeStarted - CLOSE_EVIDENCE_SKEW_MS);
-        if (landed === null) return "unconfirmed";
-        if (!landed) return false;
+        if (landed === false) return false;
+        // PR #1780 review: a recent CLOSED state (or a same-account close event) cannot prove the close
+        // was nwf's — a person on the same account may have closed it while the write was in flight. An
+        // ambiguous write never authorizes a reopen: report "unconfirmed" so the caller escalates.
+        return "unconfirmed";
       }
-      if (onClosed) await onClosed().catch(() => undefined);
-      return (await reopenPullRequestWithRetryUnfenced(repo, n, reopenOpts ?? { gh })) ? true : "closed";
+      const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
+      // PR #1780 review: pin the exact close event nwf just made, so recovery is bound to it (not a window).
+      const closedEventId = await readOwnCloseEventId(gh, repo, n, closedSinceMs, preCloseCount);
+      if (onClosed) await onClosed(closedSinceMs, closedEventId).catch(() => undefined);
+      return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) })) ? true : "closed";
     }
     return true;
   } catch {
@@ -4073,6 +4559,9 @@ export interface CommitComparison {
   /** The compared head commits' messages (GitHub returns up to 250), when the response lists them.
    *  Used to tie a recovered branch's commits to its issue (issue #1138). */
   readonly commitMessages?: readonly string[];
+  /** The merge base of the two refs (`merge_base_commit.sha`), when the response carries a valid SHA.
+   *  Used to pin a dead-end base's immutable replay cutoff (issue #899). */
+  readonly mergeBase?: string;
 }
 
 export async function compareCommits(
@@ -4080,6 +4569,7 @@ export async function compareCommits(
   base: string,
   head: string,
   token: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<CommitComparison | null> {
   // Encode each ref/SHA so a branch name containing git-legal-but-URL-significant characters
   // (`#`, `?`, spaces) can't truncate the path (same hazard branchHeadSha guards). The `...`
@@ -4088,7 +4578,7 @@ export async function compareCommits(
   const apiPath = `repos/${repo}/compare/${enc(base)}...${enc(head)}`;
   const parse = (body: string): CommitComparison => {
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown };
+    const j = JSON.parse(body) as { status?: unknown; ahead_by?: unknown; behind_by?: unknown; commits?: unknown; merge_base_commit?: unknown };
     const status = j.status === "ahead" || j.status === "behind" || j.status === "identical" || j.status === "diverged" ? j.status : "diverged";
     // Validate the commit counts at THIS transport boundary rather than lean on the downstream
     // `Number.isInteger` gate (Copilot review of #819). A bare `Number(j.ahead_by ?? 0)` silently
@@ -4114,15 +4604,18 @@ export async function compareCommits(
           return typeof msg === "string" ? [msg] : [];
         })
       : undefined;
-    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by") };
+    const mb = j.merge_base_commit && typeof j.merge_base_commit === "object" && "sha" in j.merge_base_commit ? j.merge_base_commit.sha : undefined;
+    const mergeBase = typeof mb === "string" && /^[0-9a-f]{40}$/.test(mb) ? mb : undefined;
+    const counts: CommitComparison = { status, aheadBy: count(j.ahead_by, "ahead_by"), behindBy: count(j.behind_by, "behind_by"), ...(mergeBase ? { mergeBase } : {}) };
     return commitMessages ? { ...counts, commitMessages } : counts;
   };
   if (await useGh()) {
-    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits" });
+    const out = await runGh(["api", apiPath, "-H", "Accept: application/vnd.github+json"], { site: "github.compare-commits", ...(opts.signal ? { signal: opts.signal } : {}) });
     return parse(out);
   }
   if (!token) return null;
   const r = await githubFetch(`https://api.github.com/${apiPath}`, { site: "github.compare-commits",
+    ...(opts.signal ? { signal: opts.signal } : {}),
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
   });
   if (!r.ok) throw await githubHttpErrorFrom(r);
@@ -4472,6 +4965,14 @@ export interface OpenPrSummary {
   headRef: string;
   body: string;
   createdAt: string;
+  /** The PR's assignee logins (issue #1667): the orphan sweep skips a PR assigned only to other logins. */
+  assignees: string[];
+}
+
+/** Pure: assignee logins from a gh (`{login}`) or REST (`{login}`) assignee array. */
+function assigneeLogins(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((a: unknown) => (a !== null && typeof a === "object" && "login" in a && typeof a.login === "string" ? [a.login] : []));
 }
 
 /** List EVERY OPEN pull request of a repo (head ref + body, for nwf-marker detection) — issue #1221's
@@ -4498,7 +4999,7 @@ export async function listOpenPrs(
       "--state",
       "open",
       "--json",
-        "number,url,headRefName,body,createdAt",
+        "number,url,headRefName,body,createdAt,assignees",
         "--limit",
         // gh paginates internally up to this; effectively "all open PRs".
         "100000",
@@ -4506,13 +5007,14 @@ export async function listOpenPrs(
       { site: "github.list-open-prs", timeoutMs },
     );
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string }[];
+    const arr = JSON.parse(out) as { number?: number; url?: string; headRefName?: string; body?: string | null; createdAt?: string; assignees?: unknown }[];
     return arr.map((p) => ({
       number: Number(p.number),
       url: p.url ?? "",
       headRef: p.headRefName ?? "",
       body: p.body ?? "",
       createdAt: p.createdAt ?? "",
+      assignees: assigneeLogins(p.assignees),
     }));
   }
   if (!token) return null;
@@ -4526,7 +5028,7 @@ export async function listOpenPrs(
     );
     if (!r.ok) throw await githubHttpErrorFrom(r);
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string }[];
+    const arr = (await r.json()) as { number?: number; html_url?: string; head?: { ref?: string }; body?: string | null; created_at?: string; assignees?: unknown }[];
     for (const p of arr) {
       out.push({
         number: Number(p.number),
@@ -4534,6 +5036,7 @@ export async function listOpenPrs(
         headRef: p.head?.ref ?? "",
         body: p.body ?? "",
         createdAt: p.created_at ?? "",
+        assignees: assigneeLogins(p.assignees),
       });
     }
     if (arr.length < 100) break;
@@ -4763,6 +5266,146 @@ export async function fetchViewerLogin(token: string): Promise<string> {
   const res = await githubJson("github.viewer", "GET", "user", token, undefined, GITHUB_REST_TIMEOUT_MS);
   if (res === null || !isRecord(res) || typeof res.login !== "string" || res.login === "") throw new Error("viewer login unavailable");
   return res.login;
+}
+
+/** The issues a PR closes on merge (`closingIssuesReferences`, issue #1667) as `{repo, number}`, for the
+ * convergence entry's claim check. `null` on ANY failure (the claim then evaluates as unknown for them).
+ * Attributed to the `github.issue-claim-closing` quota site (issue #1345). */
+export async function fetchClosingIssues(
+  repo: string,
+  prNumber: number,
+  token: string,
+  timeoutMs: number = ISSUE_BODY_TIMEOUT_MS,
+): Promise<ClosingIssueRef[] | null> {
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return null;
+  const query = withRateLimitCost(
+    "query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){closingIssuesReferences(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner} assignees(first:100){pageInfo{hasNextPage} nodes{login}}}}}}}",
+  );
+  const site = "github.issue-claim-closing";
+  return collectClosingIssues(async (after) => {
+    let res: unknown;
+    if (await useGh()) {
+      res = JSON.parse(await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `n=${name}`, "-F", `num=${prNumber}`, ...(after === null ? [] : ["-f", `after=${after}`])], { site, timeoutMs }));
+    } else {
+      if (!token) return null;
+      const r = await githubFetch("https://api.github.com/graphql", {
+        site,
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ query, variables: { o: owner, n: name, num: prNumber, after } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!r.ok) return null;
+      res = await r.json();
+    }
+    return parseClosingIssuesPage(res);
+  });
+}
+
+/** Max closing-issue pages followed (50 refs each) before failing closed — bounds a cursor loop. */
+const CLOSING_ISSUES_MAX_PAGES = 20;
+
+/** Follows `closingIssuesReferences` cursors until `hasNextPage` is false, so the claim check sees EVERY
+ * closing issue, not just the first page. `null` (unknown) on any page failure, a non-advancing cursor,
+ * or exceeding the page cap — never a silently truncated list. */
+export async function collectClosingIssues(
+  fetchPage: (after: string | null) => Promise<ClosingIssuesPage | null>,
+): Promise<ClosingIssueRef[] | null> {
+  const all: ClosingIssueRef[] = [];
+  let after: string | null = null;
+  try {
+    for (let i = 0; i < CLOSING_ISSUES_MAX_PAGES; i++) {
+      const page = await fetchPage(after);
+      if (page === null) return null;
+      all.push(...page.refs);
+      if (!page.hasNextPage) return all;
+      if (page.endCursor === null || page.endCursor === after) return null;
+      after = page.endCursor;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** A closing issue of a PR; `assignees` is present only when read alongside the reference (issue #1787). */
+export type ClosingIssueRef = { repo: string; number: number; assignees?: string[] };
+
+export type ClosingIssuesPage = { refs: ClosingIssueRef[]; hasNextPage: boolean; endCursor: string | null };
+
+/** Pure: one `closingIssuesReferences` page with its `pageInfo`; `null` when malformed. A missing
+ * `pageInfo` reads as the last page. */
+export function parseClosingIssuesPage(res: unknown): ClosingIssuesPage | null {
+  const refs = parseClosingIssues(res);
+  if (refs === null) return null;
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const conn = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  const info = conn !== null && isRecord(conn.pageInfo) ? conn.pageInfo : null;
+  if (info === null) return { refs, hasNextPage: false, endCursor: null };
+  if (typeof info.hasNextPage !== "boolean") return null;
+  return { refs, hasNextPage: info.hasNextPage, endCursor: typeof info.endCursor === "string" && info.endCursor !== "" ? info.endCursor : null };
+}
+
+/** Pure: the closing-issue refs from a `closingIssuesReferences` GraphQL response; `null` when malformed. */
+export function parseClosingIssues(res: unknown): ClosingIssueRef[] | null {
+  const data = isRecord(res) && isRecord(res.data) ? res.data : null;
+  const repository = data !== null && isRecord(data.repository) ? data.repository : null;
+  const pr = repository !== null && isRecord(repository.pullRequest) ? repository.pullRequest : null;
+  const refs = pr !== null && isRecord(pr.closingIssuesReferences) ? pr.closingIssuesReferences : null;
+  if (refs === null || !Array.isArray(refs.nodes)) return null;
+  return refs.nodes.flatMap((n: unknown) =>
+    isRecord(n) && typeof n.number === "number" && isRecord(n.repository) && typeof n.repository.nameWithOwner === "string"
+      ? [withAssignees({ repo: n.repository.nameWithOwner, number: n.number }, n.assignees)]
+      : [],
+  );
+}
+
+/** Attaches a closing issue's assignee logins read IN the closingIssuesReferences query (issue #1787), so
+ * the PR claim check needs no per-issue read. Omitted (the caller falls back to a per-issue read) when the
+ * node carries no well-formed assignee list, or its `pageInfo` is missing/malformed or reports more pages
+ * (completeness unknown fails closed to the fallback read). */
+function withAssignees(ref: ClosingIssueRef, conn: unknown): ClosingIssueRef {
+  if (!isRecord(conn) || !Array.isArray(conn.nodes)) return ref;
+  if (!isRecord(conn.pageInfo) || conn.pageInfo.hasNextPage !== false) return ref;
+  const logins: string[] = [];
+  for (const a of conn.nodes) {
+    if (!isRecord(a) || typeof a.login !== "string") return ref;
+    logins.push(a.login);
+  }
+  return { ...ref, assignees: logins };
+}
+
+/** Pure (issue #1667): a claim target's settled state from the REST issues payload, which covers PRs too.
+ * A PR counts as `closed` (keep the assignment as the delivery record) only once MERGED; a PR closed
+ * unmerged is `open` (released), so cancel/abandon of an unmerged PR drops only nwf's own assignment. */
+export function claimTargetState(j: unknown): "open" | "closed" | null {
+  if (!isRecord(j) || typeof j.state !== "string") return null;
+  const s = j.state.toLowerCase();
+  if (s !== "open" && s !== "closed") return null;
+  if (isRecord(j.pull_request)) return typeof j.pull_request.merged_at === "string" && j.pull_request.merged_at !== "" ? "closed" : "open";
+  return s;
+}
+
+/** The issue-claim reconcile's target-state read (issue #1667): {@link claimTargetState} over
+ * `GET /repos/{repo}/issues/{n}`, which answers for issues AND PRs. `null` on any failure. */
+export async function fetchClaimTargetState(repo: string, number: number, token: string, timeoutMs: number = ISSUE_BODY_TIMEOUT_MS): Promise<"open" | "closed" | null> {
+  const site = "github.issue-claim-target-state";
+  try {
+    if (await useGh()) return claimTargetState(JSON.parse(await runGh(["api", `repos/${repo}/issues/${number}`], { site, timeoutMs })));
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${number}`, {
+      site,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    return claimTargetState(await r.json());
+  } catch {
+    return null;
+  }
 }
 
 /** Whether two GitHub logins name the same account: case-insensitive, and tolerant of the `[bot]`
@@ -5024,36 +5667,58 @@ export async function fetchIsDraft(
   timeoutMs = 15_000,
   signal?: AbortSignal,
 ): Promise<boolean | null> {
-  if (signal?.aborted) return null;
-  const [owner, name] = repo.split("/");
-  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
-  const parse = (raw: unknown): boolean | null => {
-    if (raw === null || typeof raw !== "object") return null;
-    const errors = Reflect.get(raw, "errors");
-    if (Array.isArray(errors) && errors.length > 0) return null;
-    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
-    const isDraft = Reflect.get(pull, "isDraft");
-    return typeof isDraft === "boolean" ? isDraft : null;
-  };
   try {
-    if (await useGh()) {
-      const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
-      return parse(JSON.parse(out));
-    }
-    if (!token) return null;
-    // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
-    const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
-      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-      ...fetchSignal(timeoutMs, signal),
-    });
-    if (!res.ok) return null;
-    const j: unknown = await res.json();
-    if (j === null || typeof j !== "object") return null;
-    // Same reading as fetchPrStateToken (`!!j.draft`): REST always sends the flag; absent = not draft.
-    return Reflect.get(j, "draft") === true;
+    return await fetchIsDraftOrThrow(repo, number, token, timeoutMs, signal);
   } catch {
     return null;
   }
+}
+
+/**
+ * {@link fetchIsDraft}, but an unreadable draft flag THROWS an Error naming the cause (HTTP status,
+ * GraphQL error, transport failure, abort, missing token) instead of collapsing to `null` (issue #1743):
+ * a caller that retries and escalates on exhaustion must report WHY the read failed.
+ */
+export async function fetchIsDraftOrThrow(
+  repo: string,
+  number: number | string,
+  token: string,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) throw new Error("draft read aborted");
+  const [owner, name] = repo.split("/");
+  const query = withRateLimitCost("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isDraft}}}");
+  const parse = (raw: unknown): boolean => {
+    if (raw === null || typeof raw !== "object") throw new Error("draft read returned a non-object response");
+    const errors = Reflect.get(raw, "errors");
+    if (Array.isArray(errors) && errors.length > 0) {
+      const first: unknown = errors[0];
+      const msg = first !== null && typeof first === "object" ? Reflect.get(first, "message") : undefined;
+      throw new Error(`draft read GraphQL error: ${typeof msg === "string" ? msg : "unknown"}`);
+    }
+    const pull = Reflect.get(Reflect.get(Reflect.get(raw, "data") ?? {}, "repository") ?? {}, "pullRequest") ?? {};
+    const isDraft = Reflect.get(pull, "isDraft");
+    if (typeof isDraft !== "boolean") throw new Error("draft read response carried no isDraft flag");
+    return isDraft;
+  };
+  if (await useGh()) {
+    const out = await runGh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${Number(number)}`], { timeoutMs, site: "github.fetch-is-draft", ...(signal ? { signal } : {}) });
+    return parse(JSON.parse(out));
+  }
+  if (!token) throw new Error("draft read has no GitHub token");
+  // Token transport: the single-PR REST GET (its `draft` flag), cancellable via the caller's signal.
+  const res = await githubFetch(`https://api.github.com/repos/${repo}/pulls/${Number(number)}`, { site: "github.fetch-is-draft",
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+    ...fetchSignal(timeoutMs, signal),
+  });
+  if (!res.ok) throw new Error(`draft read failed: HTTP ${res.status}`);
+  const j: unknown = await res.json();
+  if (j === null || typeof j !== "object") throw new Error("draft read returned a non-object response");
+  // Fail closed like the GraphQL branch (PR #1744 review): a missing/non-boolean flag is unreadable.
+  const draft = Reflect.get(j, "draft");
+  if (typeof draft !== "boolean") throw new Error("draft read response carried no draft flag");
+  return draft;
 }
 
 /** Pure: the draft-transition count from a `fetchDraftTransitionCount` GraphQL response, `null` when
@@ -5466,23 +6131,108 @@ export function annotationExcerpt(json: string, max = 25): string {
  * evidence — neither as a trigger (a filename containing "fail") nor as trailing context. */
 function isSuccessRow(line: string): boolean {
   const l = line.trim();
-  return /^ok\s+[\d.]+s\s+\S/.test(l) || /^[\d.]+s\s+\S+$/.test(l) || /^ok\s+\d+\b/.test(l) || /^#\s*(pass|fail\s+0$|todo|skipped|cancelled\s+0$)/i.test(l);
+  return (
+    /^ok\s+[\d.]+s\s+\S/.test(l) ||
+    /^[\d.]+s\s+\S+$/.test(l) ||
+    /^ok\s+\d+\b/.test(l) ||
+    /^(#|ℹ)\s*(pass\b|fail\s+0$|todo\b|skipped\b|cancelled\s+0$)/i.test(l) ||
+    // node:test spec reporter (issue #1734): a passing `✔` row, a skipped `﹣` row, a todo `⚠` row.
+    /^(✔|﹣)\s/.test(l) ||
+    /^⚠\s.*\s#\s*TODO\b/i.test(l) ||
+    // A TAP todo test that failed is, by spec, not a failure.
+    /^not ok\s+\d+\b.*\s#\s*TODO\b/i.test(l)
+  );
 }
 
-/** A TAP `# Subtest: <name>` heading only names a file; whether it failed is decided by its result
+/** A TAP/spec TODO or SKIP directive (`# TODO`/`# SKIP`, whitespace-preceded so an escaped `\#` in
+ * a test title is text, not a directive). */
+const TODO_SKIP_DIRECTIVE = /\s#\s*(TODO|SKIP)\b/i;
+
+/** Issue #1734: drop the whole SUBTREE of a TODO/SKIP test — at ANY nesting depth. A TODO/SKIP
+ * test failing is, by spec, not a failure, and neither is anything nested inside it: its children
+ * (which may themselves report `not ok`/`✖` with locations naming its file), its YAML diagnostic
+ * block, and its heading. Covers a TAP `# Subtest: x` … `not ok N - x # TODO` subtree (and a
+ * nameless `not ok N # TODO` row + YAML), a spec reporter `▶ x` … `⚠ x (…) # TODO` / `﹣ x # SKIP`
+ * suite, and a spec `test at <loc>` + `⚠ … # TODO` summary block. */
+function dropTodoEntries(lines: string[]): string[] {
+  const drop = new Set<number>();
+  const indentOf = (l: string): number => /^\s*/.exec(l)?.[0].length ?? 0;
+  const dropBlock = (from: number, indent: number): void => {
+    for (let j = from; j < lines.length && indentOf(lines[j]) > indent; j++) drop.add(j);
+  };
+  const dropRange = (from: number, to: number): void => {
+    for (let j = from; j <= to; j++) drop.add(j);
+  };
+  // The still-OPEN heading this result row closes: scan back, but stop at a same-indent result row
+  // (a sibling already closed — any older same-named heading belongs to IT) or an enclosing-scope
+  // boundary (a non-blank line indented less). Never reuse a closed heading: dropRange would then
+  // delete genuine failures in between (PR #1807 review). -1 when there is no open heading.
+  const SAME_INDENT_RESULT = /^(\s*)(?:(?:not )?ok \d+\b|(?:✔|✖|⚠|﹣) .+ \([\d.]+m?s\))/;
+  const openHeadingAbove = (i: number, indent: string, heading: string): number => {
+    for (let k = i - 1; k >= 0; k--) {
+      const l = lines[k];
+      if (l === heading) return k;
+      if (l.trim() === "") continue;
+      if (indentOf(l) < indent.length) return -1;
+      const r = SAME_INDENT_RESULT.exec(l);
+      if (r !== null && r[1] === indent) return -1;
+    }
+    return -1;
+  };
+  lines.forEach((l, i) => {
+    const tap = /^(\s*)(?:not )?ok \d+(?: - (.+?))?(\s+#.*)$/i.exec(l);
+    if (tap !== null && TODO_SKIP_DIRECTIVE.test(tap[3])) {
+      const [, indent, name] = tap;
+      drop.add(i);
+      dropBlock(i + 1, indent.length);
+      if (name === undefined) return;
+      const k = openHeadingAbove(i, indent, `${indent}# Subtest: ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const spec = /^(\s*)(⚠|﹣) (.+?) \([\d.]+m?s\)(\s+#.*)$/.exec(l);
+    if (spec !== null && TODO_SKIP_DIRECTIVE.test(spec[4])) {
+      const [, indent, , name] = spec;
+      const k = openHeadingAbove(i, indent, `${indent}▶ ${name}`);
+      if (k >= 0) dropRange(k, i);
+      return;
+    }
+    const next = lines[i + 1] ?? "";
+    if (/^\s*test at \S/.test(l) && /^\s*(⚠|﹣)\s/.test(next) && TODO_SKIP_DIRECTIVE.test(next)) {
+      drop.add(i);
+      drop.add(i + 1);
+      dropBlock(i + 2, indentOf(next));
+    }
+  });
+  return lines.filter((_, i) => !drop.has(i));
+}
+
+/** A TAP `# Subtest: <name>` (or spec-reporter `▶ <name>`) heading only names a file; whether it failed is decided by its result
  * row (`ok N - <name>` / `not ok N - <name>`). Drop a heading whose matching result is `ok`, so a
  * passing file named e.g. `failover.test.ts` is never failure evidence (issue #1433 review). A
  * heading with no result row (truncated log) is kept: absence of a pass is not a pass. */
 function dropPassingSubtestHeadings(lines: string[]): string[] {
   const drop = new Set<number>();
   lines.forEach((l, i) => {
-    const m = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
-    if (m === null) return;
-    const [, indent, name] = m;
+    const tap = /^(\s*)# Subtest: (.+?)\s*$/.exec(l);
+    if (tap !== null) {
+      const [, indent, name] = tap;
+      for (let j = i + 1; j < lines.length; j++) {
+        const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+        if (r === null || r[1] !== indent || r[3] !== name) continue;
+        if (r[2] === undefined) drop.add(i);
+        return;
+      }
+      return;
+    }
+    // node:test spec reporter suite: `▶ <name>` closes with a same-indent `✔|﹣|✖ <name> (…)` row.
+    const spec = /^(\s*)▶ (.+?)\s*$/.exec(l);
+    if (spec === null) return;
+    const [, indent, name] = spec;
     for (let j = i + 1; j < lines.length; j++) {
-      const r = /^(\s*)(not )?ok \d+ - (.+?)\s*(#.*)?$/.exec(lines[j]);
+      const r = /^(\s*)(✔|﹣|✖) (.+?) \([\d.]+m?s\)(\s+#.*)?$/.exec(lines[j]);
       if (r === null || r[1] !== indent || r[3] !== name) continue;
-      if (r[2] === undefined) drop.add(i);
+      if (r[2] !== "✖") drop.add(i);
       return;
     }
   });
@@ -5497,7 +6247,7 @@ export function logExcerpt(log: string, max = 25, context = 3): string {
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));
-  const lines = dropPassingSubtestHeadings(raw).filter((l) => !isSuccessRow(l));
+  const lines = dropPassingSubtestHeadings(dropTodoEntries(raw)).filter((l) => !isSuccessRow(l));
   const keep = new Set<number>();
   lines.forEach((l, i) => {
     if (!/error|fail|duplicate|✖|not ok/i.test(l)) return;
@@ -5579,7 +6329,10 @@ export async function fetchBaseRequiresLinearHistory(
   const branchPath = encodeURIComponent(branch);
   const read = async (apiPath: string, site: string): Promise<unknown | undefined> => {
     try {
-      if (await useGh()) return JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      if (await useGh()) {
+        const viaClient = await readViaHttpClient(apiPath, { site, timeoutMs });
+        return viaClient !== undefined ? viaClient : JSON.parse(await runGh(["api", apiPath], { site, timeoutMs }));
+      }
       if (!token) return undefined;
       const r = await githubFetch(`https://api.github.com/${apiPath}`, {
         site,

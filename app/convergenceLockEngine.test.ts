@@ -17,6 +17,7 @@ import release from "../workers/lock-release/worker.ts";
 import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
 import { rebindRepoLock, releaseRepoLocksConfirmed, wakeLockWaiter } from "./repoLockStore.ts";
 import { abandonClosedPr } from "./prTermination.ts";
+import { reconcileRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 
 const CONVERGE = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 const MERGE = readFileSync("resources/processes/merge-loop.bpmn", "utf8");
@@ -30,7 +31,10 @@ const C = "o/r#3";
 
 const STUBS: Record<string, Output> = {
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "" },
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha" },
+  // Issue #1367: the merge handoff below drives the dependency wait explicitly with `deps-cleared`.
+  "pr.deps-check": { depsPending: true, depsBlockedOn: null },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
   "pr.progress-check": { progressed: true },
@@ -292,4 +296,67 @@ test("(4) abandoning a closed PR (abandonClosedPr) releases its hold and grants 
   assertEquals(lock(B)?.state, "released", "B was granted and converged");
   assertEquals(called("senior:pr-review", B), 1);
   await engine.cancelInstance({ processInstanceKey: a });
+});
+
+// Issue #1415: the cancel paths above release through the cancel door itself. These cover the case
+// where that door never ran (or crashed after terminating the instance): only the poller's pending
+// reconciler — the PRODUCTION wiring `repoLockDeps` over the same store and engine — can free the hold.
+// It must release exactly the orphaned hold, grant the parked waiter through the engine, and leave
+// nothing live behind on a second pass.
+const reconcile = (w: ReturnType<typeof world>, outsideJob: <T>(call: (e: ReturnType<typeof world>["engine"]) => Promise<T>) => Promise<T>) =>
+  outsideJob((e) => reconcileRepoLocks(repoLockDeps(w.full, e)));
+const liveRows = (w: ReturnType<typeof world>) => w.raw.prepare(`SELECT run_key FROM repo_locks WHERE state IN ('held','queued')`).all();
+
+test("(5) cancel MID-HANDOFF (converged, merge not yet started): the reconciler frees the orphaned hold and grants the waiter", async () => {
+  const { engine, w, outsideJob, lock, called, startRun, instance } = await boot({ finalize: { [A]: () => ({ finalizeStatus: "waiting_deps" }) }, review: { [A]: parkThenConverge } });
+  const converge = await startRun(A, "exclusive");
+  await startRun(B, "shared");
+  await reviewReady(engine, A);
+  assertEquals(instance(converge)?.completed, true, "the convergence instance ended on the merge handoff");
+  assertEquals(lock(A), { state: "held", process_key: converge }, "the hold is carried across the handoff");
+
+  // The run is cancelled in the gap before the merge-loop instance exists; the cancel door's release never runs.
+  w.raw.prepare(`UPDATE pull_requests SET status = 'cancelled' WHERE pr_key = ?`).run(A);
+  assertEquals(lock(B)?.state, "queued", "nothing but the reconciler can free A's hold now");
+
+  const first = await reconcile(w, outsideJob);
+  assertEquals(first.released, [{ repo: REPO, runKey: A }]);
+  assertEquals(first.granted, [{ repo: REPO, runKey: B }]);
+  assertEquals(lock(A)?.state, "released");
+  assertEquals(lock(B)?.state, "released", "B was granted through the engine, converged and released");
+  assertEquals(called("senior:pr-review", B), 1);
+
+  const second = await reconcile(w, outsideJob);
+  assertEquals(second, { released: [], granted: [] }, "a second pass is a no-op");
+  assertEquals(liveRows(w), [], "no orphaned hold remains");
+});
+
+test("(5) cancel the NEW holder right after a handoff grant (door never released): the reconciler frees it for the next waiter", async () => {
+  const { engine, w, outsideJob, lock, called, startRun } = await boot({ review: { [A]: parkThenConverge, [B]: parkThenConverge } });
+  await startRun(A, "exclusive");
+  const b = await startRun(B, "exclusive");
+  await startRun(C, "shared");
+  assertEquals([lock(B)?.state, lock(C)?.state], ["queued", "queued"]);
+
+  // A converges and hands the lock to B, which runs a round and parks holding it.
+  await reviewReady(engine, A);
+  assertEquals(lock(A)?.state, "released");
+  assertEquals(lock(B), { state: "held", process_key: b });
+  assertEquals(lock(C)?.state, "queued");
+
+  // B is cancelled: the instance is terminated and the terminal state recorded, but the release is lost.
+  await engine.cancelInstance({ processInstanceKey: b });
+  w.raw.prepare(`UPDATE pull_requests SET status = 'cancelled' WHERE pr_key = ?`).run(B);
+  await engine.advanceTime(2 * 60_000);
+  assertEquals(lock(C)?.state, "queued", "C's re-check alone cannot overtake B's orphaned hold");
+
+  const first = await reconcile(w, outsideJob);
+  assertEquals(first.released, [{ repo: REPO, runKey: B }]);
+  assertEquals(first.granted, [{ repo: REPO, runKey: C }]);
+  assertEquals(lock(C)?.state, "released", "C was granted, converged and released");
+  assertEquals(called("senior:pr-review", C), 1);
+  assertEquals(called("senior:pr-review", B), 1, "the cancelled run never resumed");
+
+  assertEquals(await reconcile(w, outsideJob), { released: [], granted: [] });
+  assertEquals(liveRows(w), [], "no orphaned hold remains");
 });

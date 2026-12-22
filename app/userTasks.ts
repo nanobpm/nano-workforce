@@ -27,6 +27,7 @@ import { FRICTION_SUMMARY_ELEMENT } from "./friction.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import type { PlanReview } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { RELEASE_APPROVAL_ELEMENT } from "./releaseGateIds.ts";
 import type { UserTaskSubjectType } from "./subjectTypes.ts";
 import { TRIAGE_REVIEW_ELEMENT } from "./triage.ts";
 import type { TrialMergeAuditRow } from "./trialMerge.ts";
@@ -160,10 +161,13 @@ export const ISSUE_CLAIM_ESCALATION_ELEMENT = "issue-claim-escalation";
 
 /** Pure: the question line for an {@link ISSUE_CLAIM_ESCALATION_ELEMENT} task, naming the issue, its
  *  current holder(s) and the run. */
-export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null): string {
+export function issueClaimEscalationQuestion(issue?: string | null, holders?: string | null, run?: string | null, blocker?: string | null): string {
   const i = typeof issue === "string" && issue.trim() ? issue.trim() : "This run's issue";
   const h = typeof holders === "string" && holders.trim() ? holders.trim() : "other GitHub logins";
   const r = typeof run === "string" && run.trim() ? ` (run ${run.trim()})` : "";
+  // A PR held by one of its closing issues (issue #1667): name that issue as the claim, not the PR.
+  const b = typeof blocker === "string" && blocker.trim() ? blocker.trim() : "";
+  if (b) return `${i} closes ${b}, which is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
   return `${i} is assigned to ${h}, so another instance or person has claimed it${r}. Take over, wait for it to be unassigned, or cancel the run.`;
 }
 
@@ -298,6 +302,8 @@ export const USER_TASK_KIND_LABELS: Readonly<Record<string, string>> = {
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "Issue label review",
   // One review per merged PR that deferred follow-up issues (issue #1259): Dispatch / Hold / Close each.
   [FOLLOWUP_REVIEW_ELEMENT]: "Follow-up review",
+  // Human release approval over open deferred-from-review follow-ups (issue #1359).
+  [RELEASE_APPROVAL_ELEMENT]: "Release approval",
 };
 
 /** The Tasks-inbox label for an open user-task `elementId`, or `undefined` when the element is not a
@@ -462,7 +468,7 @@ export function latestTrialMergeQuestion(audits: readonly TrialMergeAuditRow[]):
  *  Always returns a non-empty string — the static fallback guarantees a question is never blank. */
 /** The minimum quiet re-check window an ACKNOWLEDGED feature readiness gate waits before it re-escalates
  *  (issue #1350). A probe whose own timeout is longer keeps that longer bound (issue #1393), so an
- *  acknowledgement never makes a run re-escalate sooner than it would have unacknowledged — mirrors the `be_pf_probe_timeout` FEEL in `resources/processes/feature.bpmn`. */
+ *  acknowledgement never makes a run re-escalate sooner than it would have unacknowledged — mirrors the `be_pf_reescalate` FEEL in `resources/processes/feature.bpmn`. */
 export const READINESS_ACK_RECHECK_CAP = "P1D";
 
 export function readinessEscalationQuestion(label?: string | null, gate: "feature-preflight" | "readiness-gate" = "feature-preflight"): string {
@@ -495,7 +501,7 @@ export const READINESS_GATE_ESCALATION_CHOICES =
  *  Runs started on a pre-#1350 `feature` definition stay pinned to it and still re-escalate every
  *  `probeTimeout`, so the quiet window is stated as applying to current runs only. */
 export const READINESS_ESCALATION_CHOICES =
-  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. Abandon = end the run.`;
+  `Acknowledge = keep waiting on THIS prerequisite only: its check keeps running and re-escalates only if it is still not ready after ${READINESS_ACK_RECHECK_CAP} or its own configured timeout, whichever is longer, or at once if its upstream issue/PR closes without a matching release, while its last-attempt verification keeps running on its own configured timeout (this applies to runs on the current feature definition; runs started on an older definition keep that definition's timing, e.g. re-escalating every probeTimeout or after one day). Other prerequisites keep their own checks and may still escalate, and the run proceeds only once ALL prerequisites are ready. On runs started on the current feature definition, while this task is open the prerequisite is re-checked every 10 minutes: if it goes green, this task closes by itself and the run continues to wait for any other prerequisites (runs on an older definition never re-check, so answer them). Abandon = end the run.`;
 
 export interface PrEscalationRow {
   id: number;

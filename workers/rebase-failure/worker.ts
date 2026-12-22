@@ -82,6 +82,34 @@ export function republishEnvelope(current: Record<string, unknown>, rebuilt: Rec
   return out;
 }
 
+/** Issue #899: a replay that followed a dead-end-base retarget escalates with the dead-end context, so
+ * the operator sees WHY the loop rebased and what manual recovery it needs. */
+export function withDeadEndContext(v: Vars, question: string): string {
+  const oldBase = str(v.deadEndBase);
+  if (oldBase === null) return question;
+  return (
+    `Dead-end base: this PR's base '${oldBase}' had already merged, so the merge loop retargeted it to the default branch ` +
+    `and tried to replay only its own commits onto the default branch, but that replay failed. ` +
+    `Replay the commits by hand from refs fetched from the BASE repository (never origin, which is the contributor's fork in a fork PR): ` +
+    `git remote add nano-base https://github.com/<repo>.git; git fetch nano-base <default>; ` +
+    `git rebase --onto refs/remotes/nano-base/<default> <fork point from '${oldBase}'> — then reply to retry.\n\n${question}`
+  );
+}
+
+/** Issue #899: the budget-exhausted edge (no new attempt ran) for a PR mid dead-end recovery. The
+ * operator still needs the old-base recovery context, but must not be told a replay ran and failed. */
+export function deadEndNoAttemptQuestion(v: Vars, question: string | null): string | null {
+  const oldBase = str(v.deadEndBase);
+  if (oldBase === null) return question;
+  const head =
+    `Dead-end base: this PR's base '${oldBase}' had already merged, so the merge loop retargeted it to the default branch ` +
+    `and needs to replay only its own commits onto the default branch, but its automatic rebase budget is used up, so no new replay ran. ` +
+    `Replay the commits by hand from refs fetched from the BASE repository (never origin, which is the contributor's fork in a fork PR): ` +
+    `git remote add nano-base https://github.com/<repo>.git; git fetch nano-base <default>; ` +
+    `git rebase --onto refs/remotes/nano-base/<default> <fork point from '${oldBase}'> — then reply to retry.`;
+  return question === null ? head : `${head}\n\n${question}`;
+}
+
 export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
   return async (job, app) => {
     const v: Vars = job.variables;
@@ -103,7 +131,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       return {
         rebaseFailureAction: "escalate",
         rebaseFailureCategory: null,
-        rebaseFailureQuestion: round === 0 ? null : budgetExhaustedQuestion(prKey, round, max),
+        rebaseFailureQuestion: deadEndNoAttemptQuestion(v, round === 0 ? null : budgetExhaustedQuestion(prKey, round, max)),
         agentSlaJobType: null,
       };
     }
@@ -186,7 +214,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       // Clear the SLA marker so the escalation sink keeps this classified question instead of
       // replacing it with its generic SLA one.
       agentSlaJobType: null,
-      rebaseFailureQuestion: rebaseFailureQuestion({
+      rebaseFailureQuestion: withDeadEndContext(v, rebaseFailureQuestion({
         prKey,
         category,
         decision,
@@ -208,7 +236,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
         worker,
         durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : null,
         conflictStrategy: str(v.conflictStrategy),
-      }),
+      })),
     };
   };
 }

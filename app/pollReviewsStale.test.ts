@@ -204,6 +204,7 @@ test("pollReviews #1176 review: a new verdict does not release an assessment wai
     table: withTrackingViews((name: string, key: string) =>
       memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key),
     ),
+    open: reviewCasOpen([row]),
     source: () => ({ db }),
   } as any;
   const { engine, published } = makeEngine();

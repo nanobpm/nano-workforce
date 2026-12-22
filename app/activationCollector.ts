@@ -209,3 +209,13 @@ export function setCurrentActivationCollector(c: ActivationCollector | null): vo
 export function currentCollectorHealth(): CollectorHealth | null {
   return current?.health() ?? null;
 }
+
+/** The ONE boot-time wiring for the collector (issue #1729): create it (only when the app has a data
+ * layer), publish it for the health read, and start it. `main.ts` calls this and stops the returned
+ * collector on shutdown — kept here so the wiring is unit-testable without booting `main.ts`. */
+export function startActivationCollector(opts: ActivationCollectorOptions | null): ActivationCollector | null {
+  const c = opts ? createActivationCollector(opts) : null;
+  setCurrentActivationCollector(c);
+  c?.start();
+  return c;
+}

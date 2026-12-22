@@ -11,7 +11,9 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { parsePr } from "./prParse.ts";
+import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
+import { featureRunLiveness, prLockLiveness, queuedPrKeys } from "./runLockLiveness.ts";
 import { serialTx } from "./serialTx.ts";
 
 /** The engine seam the lock store needs: only the `lock-granted` publish. */
@@ -54,6 +56,7 @@ interface RepoLockRow {
   requested_at: string;
   granted_at: string | null;
   process_key: string | null;
+  rev?: number | null;
 }
 
 const PLAN_RUN_KEY_PREFIX = "plan:";
@@ -88,7 +91,115 @@ export const normaliseRepo = (repo: string): string => repo.trim().toLowerCase()
 // the normalised repo. It is re-entrant within one async context, so an admission that holds it can
 // call the store (e.g. `admitRepoLock`) without self-deadlocking (PR #1331 review).
 const repoChains = new Map<string, Promise<void>>();
-const repoHeld = new AsyncLocalStorage<ReadonlySet<string>>();
+/** Test seam: drop every held repo mutex, as a host restart does (the map is process memory). */
+export function resetRepoLocksForRestart(): void {
+  repoChains.clear();
+}
+/** The held repos of this async context, and the engine publishes deferred until the OUTERMOST held
+ *  lock is left (issue #1366): with an in-process engine `publishMessage` awaits the woken job handler,
+ *  which queues on the repo mutex the publisher still holds — so a publish issued inside the critical
+ *  section can deadlock. Merely exiting the async context does not release the mutex. */
+interface RepoLockContext {
+  key: string;
+  parent: RepoLockContext | undefined;
+  /** Set once this level's critical section has finished: an async continuation that escaped the body
+   *  (e.g. an engine worker loop first started inside it) inherits the context but holds nothing. */
+  done: boolean;
+  deferred: DeferredQueue;
+  /** Re-entrant bodies run under this level (awaited or not): the level keeps its mutex until every
+   *  one has settled, so an un-awaited same-repo nested body never outlives the hold (issue #1366). */
+  reentrant: Set<Promise<unknown>>;
+}
+/** The deferred-publish queue shared by every nested level of one lock tree, with the count of levels
+ *  still holding (or waiting for) their mutex: it is flushed only when the LAST of them releases, so a
+ *  publish never runs while any level sharing the queue still holds its repo mutex (issue #1366 review). */
+interface DeferredQueue {
+  jobs: (() => Promise<void>)[];
+  active: number;
+}
+const repoHeld = new AsyncLocalStorage<RepoLockContext>();
+/** The settle promises of the re-entrant bodies the current async context runs inside. */
+const ownReentrant = new AsyncLocalStorage<Promise<unknown>[]>();
+/** Wait (caller holds `key`) until every re-entrant body of the holding level that is NOT one the caller
+ *  runs inside has settled (issue #1366 review): a same-repo admission paused before inserting its run
+ *  would otherwise be invisible to the grant decision, letting an exclusive waiter be granted beside it. */
+async function settleCompetingAdmissions(key: string): Promise<void> {
+  const chain = ownReentrant.getStore() ?? [];
+  // A sibling already at its own grant decision is not awaited (it may be awaiting us): two concurrent
+  // re-entrant regrants must never wait on each other. EVERY enclosing body of the decision is marked,
+  // not just the innermost: a sibling deciding in a NESTED body would otherwise await our enclosing
+  // body while we await its, deadlocking both (issue #1366 review).
+  for (const p of chain) deciding.set(p, (deciding.get(p) ?? 0) + 1);
+  if (chain.length > 0) noteDeciding();
+  try {
+    for (;;) {
+      const owner = holder(key);
+      if (!owner) return;
+      const mine = new Set(chain);
+      const others = [...owner.reentrant].filter((p) => !mine.has(p) && !deciding.has(p));
+      if (others.length === 0) return;
+      let wake: (() => void) | undefined;
+      const woken = new Promise<void>((r) => {
+        wake = r;
+        decidingChanged.add(r);
+      });
+      try {
+        await Promise.race([Promise.all(others), woken]);
+      } finally {
+        // The losing wake resolver must not linger in the process-global set (issue #1366 review).
+        if (wake) decidingChanged.delete(wake);
+      }
+    }
+  } finally {
+    for (const p of chain) {
+      const n = (deciding.get(p) ?? 1) - 1;
+      if (n > 0) deciding.set(p, n);
+      else deciding.delete(p);
+    }
+  }
+}
+/** The re-entrant bodies of `key`'s holding level the current context does NOT itself run inside. */
+function competingReentrant(key: string): number {
+  const owner = holder(key);
+  if (!owner) return 0;
+  const mine = new Set(ownReentrant.getStore() ?? []);
+  return [...owner.reentrant].filter((p) => !mine.has(p)).length;
+}
+/** Re-entrant bodies with a grant decision running in them (or in a body nested inside), ref-counted. */
+const deciding = new Map<Promise<unknown>, number>();
+/** Wakes waiters when a sibling enters its decision (so they stop awaiting it). */
+const decidingChanged = new Set<() => void>();
+/** Test seam: the number of registered decision-wake resolvers (must drain to 0 when idle). */
+export function pendingDecisionWakers(): number {
+  return decidingChanged.size;
+}
+function noteDeciding(): void {
+  for (const r of [...decidingChanged]) r();
+  decidingChanged.clear();
+}
+/** The innermost STILL-HELD level of the current async context, if any. */
+function heldContext(): RepoLockContext | undefined {
+  let c = repoHeld.getStore();
+  while (c?.done) c = c.parent;
+  return c;
+}
+/** The still-held level of the current async context that holds `key`, if any. */
+function holder(key: string): RepoLockContext | undefined {
+  for (let c = heldContext(); c; c = c.parent) if (!c.done && c.key === key) return c;
+  return undefined;
+}
+function holds(key: string): boolean {
+  return holder(key) !== undefined;
+}
+/** Per-repo critical-section counter, bumped on every entry and exit of the mutex (issue #1366): a
+ *  tracked-runs snapshot taken outside the mutex is current only if no other critical section ran (or
+ *  was running) between the snapshot and this one's entry. */
+const repoEpochs = new Map<string, number>();
+const bumpEpoch = (key: string): number => {
+  const n = (repoEpochs.get(key) ?? 0) + 1;
+  repoEpochs.set(key, n);
+  return n;
+};
 
 /** Lock-wait observability (issue #1666): a caller that waits longer than this for the per-repo lock
  *  is logged with the repo, its own label, the wait, and the label of the holder it queued behind. */
@@ -107,16 +218,65 @@ export function configureRepoLockWaitWarning(opts?: { thresholdMs?: number; sink
 /** The label of the current holder per repo key (for the slow-wait warning). */
 const repoHolders = new Map<string, string>();
 
-/** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). `label`
- *  names the caller in the slow-wait warning. */
-export function withRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T> {
+/** Per-repo ADMISSION generation (issue #1366 review): bumped on entry to every critical section that
+ *  may admit a tracked run — i.e. every one except the lock-bookkeeping sections run through
+ *  {@link withRepoLockBookkeeping} (which only move `repo_locks` rows). A pass-memoised scan is reused
+ *  only while it is unchanged, so a scan predating an admission is never trusted. */
+const admissionGens = new Map<string, number>();
+const bookkeeping = new AsyncLocalStorage<boolean>();
+/** {@link withRepoLock} for a section that only re-plans lock rows and never admits a tracked run. */
+function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>, label = "bookkeeping"): Promise<T> {
+  return bookkeeping.run(true, () => withRepoLock(repo, fn, label));
+}
+
+/** Run `fn` holding the per-repo lock of `repo` (re-entrant within the same async context). Engine
+ *  publishes scheduled with {@link deferUntilUnlocked} inside it run after the outermost lock is left.
+ *  `label` names the caller in the slow-wait warning (issue #1666). */
+export function withRepoLock<T>(repo: string, userFn: () => Promise<T>, label = "unlabelled"): Promise<T> {
   const key = normaliseRepo(repo);
-  const held = repoHeld.getStore();
-  if (held?.has(key)) return fn();
-  const next = new Set(held ?? []);
-  next.add(key);
+  // An admitting section bumps the generation on entry AND on completion (issue #1366 review): a scan
+  // taken while it ran may miss the run it admits afterwards, so it must not be reused once it completes.
+  const admitting = !bookkeeping.getStore();
+  const bumpAdmission = () => {
+    if (admitting) admissionGens.set(key, (admissionGens.get(key) ?? 0) + 1);
+  };
+  bumpAdmission();
+  // The bookkeeping mark covers only the section's own entry: anything it nests is judged on its own.
+  const fn = () => bookkeeping.run(false, userFn);
+  const owner = holder(key);
+  if (owner) {
+    // A re-entrant body may admit a run (issue #1366 review): bump the epoch on its entry and exit so a
+    // snapshot taken earlier in the same critical section is never trusted across it.
+    bumpEpoch(key);
+    let markSettled: () => void = () => {};
+    const settled = new Promise<undefined>((resolve) => {
+      markSettled = () => resolve(undefined);
+    });
+    owner.reentrant.add(settled);
+    // The body knows its OWN settle promise, so a grant decision inside it can await every COMPETING
+    // re-entrant admission without awaiting itself (see {@link settleCompetingAdmissions}).
+    // A synchronous throw becomes a rejection, so settlement always runs (issue #1366 review): an
+    // unsettled entry would hold the enclosing level's mutex forever.
+    const p = ownReentrant.run([...(ownReentrant.getStore() ?? []), settled], () => {
+      try {
+        return Promise.resolve(fn());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    });
+    p.then(markSettled, markSettled);
+    settled.then(() => {
+      owner.reentrant.delete(settled);
+      bumpEpoch(key);
+      bumpAdmission();
+    });
+    return p;
+  }
+  const parent = heldContext();
+  const next: RepoLockContext = { key, parent, done: false, deferred: parent ? parent.deferred : { jobs: [], active: 0 }, reentrant: new Set() };
+  next.deferred.active++;
   const queuedAt = Date.now();
-  const body = () => {
+  const body = async () => {
     const waitMs = Date.now() - queuedAt;
     if (waitMs > lockWaitWarnMs) {
       try {
@@ -126,7 +286,16 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unl
       }
     }
     repoHolders.set(key, label);
-    return repoHeld.run(next, fn);
+    bumpEpoch(key);
+    try {
+      return await repoHeld.run(next, fn);
+    } finally {
+      // Hold the mutex until every re-entrant body started under this level has settled.
+      while (next.reentrant.size > 0) await Promise.all([...next.reentrant]);
+      next.done = true;
+      bumpEpoch(key);
+      bumpAdmission();
+    }
   };
   const prev = repoChains.get(key) ?? Promise.resolve();
   const run = prev.then(body, body);
@@ -141,14 +310,116 @@ export function withRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unl
       repoHolders.delete(key);
     }
   });
-  return run;
+  // The mutex is released once `run` settles; flush the deferred publishes only then, outside any lock —
+  // and only when this was the LAST level sharing the queue still holding (or awaiting) its mutex: an
+  // un-awaited nested level may outlive its ancestors (it then flushes), and an ancestor finishing first
+  // must not publish while that nested level still holds its mutex (issue #1366 review).
+  // Not awaited by the caller: like a broker delivery, the grant is asynchronous to the releasing run —
+  // an in-process engine drives the woken run inside `publishMessage`, which must not hold the
+  // releaser's job open (the waiter's re-check timer covers a lost publish).
+  const flush = () => {
+    const q = next.deferred;
+    q.active--;
+    if (q.active > 0) return;
+    void outsideRepoLocks(() => runDeferred(q.jobs));
+  };
+  return run.then(
+    (v) => {
+      flush();
+      return v;
+    },
+    (err) => {
+      flush();
+      throw err;
+    },
+  );
 }
 
-/** Run `fn` OUTSIDE every held per-repo lock context. An engine call (e.g. the `lock-granted` publish)
- *  can synchronously drive OTHER runs' job handlers (an in-process engine does); they must not inherit
- *  this context's re-entrancy, or a different run would bypass the mutex instead of queueing on it. */
+async function runDeferred(jobs: (() => Promise<void>)[]): Promise<void> {
+  while (jobs.length > 0) {
+    const job = jobs.shift();
+    try {
+      await job?.();
+    } catch (err) {
+      console.warn(`[repo-lock] deferred publish failed: ${err}`);
+    }
+  }
+}
+
+/** Run `job` once this context holds no repo lock: now when none is held, else right after the
+ *  outermost held lock is released (see {@link RepoLockContext}). Resolves when queued or done. */
+function deferUntilUnlocked(job: () => Promise<void>): Promise<void> {
+  const ctx = heldContext();
+  if (ctx) {
+    ctx.deferred.jobs.push(job);
+    return Promise.resolve();
+  }
+  return job();
+}
+
+/** A tracked-runs snapshot taken OUTSIDE the mutex, with the critical-section epoch it was taken at. */
+export interface TrackedSnapshot {
+  tracked: TrackedRuns;
+  repo: string;
+  epoch: number;
+  /** The mutex was held by ANOTHER context while the snapshot was read (an admission may be
+   *  mid-flight): never trusted. */
+  busy: boolean;
+  /** Taken while THIS context held the mutex: current by construction. */
+  fresh: boolean;
+}
+
+/** Take the repository-history scan OUTSIDE the mutex (issue #1338), stamped with the repo's epoch. */
+export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promise<TrackedSnapshot> {
+  const key = normaliseRepo(repo);
+  const epoch = repoEpochs.get(key) ?? 0;
+  const heldAtStart = holds(key);
+  const busy = !heldAtStart && repoChains.has(key);
+  // A re-entrant body (possibly an admission) still in flight in this section makes the scan untrusted.
+  const reentrantAtStart = competingReentrant(key) > 0;
+  // A memo hit carries the stamp of when its scan STARTED (issue #1366 review): an older epoch or a busy
+  // start makes the snapshot untrusted, never restamped as current.
+  const stamped = scanTrackedRunsStamped(data, key);
+  const tracked = await stamped.scan;
+  // `fresh` only if the critical section that started the scan is STILL held and unchanged when it ends:
+  // an inherited context can finish its scan after that section ended (issue #1366 review).
+  const fresh =
+    heldAtStart && stamped.epoch === epoch && !stamped.busy && !reentrantAtStart && holds(key) && competingReentrant(key) === 0 && (repoEpochs.get(key) ?? 0) === epoch;
+  return { tracked, repo: key, epoch: stamped.epoch, busy: busy || stamped.busy || (heldAtStart && !fresh), fresh };
+}
+
+/** {@link snapshotTrackedRuns} bypassing (and refreshing) the pass memo (issue #1540 review): every
+ *  path that may grant scans fresh, so a lockless run turned active earlier in the pass still counts. */
+function snapshotTrackedRunsFresh(data: DataLayer, repo: string): Promise<TrackedSnapshot> {
+  invalidateTrackedRunsScan(data, repo);
+  return snapshotTrackedRuns(data, repo);
+}
+
+/** The snapshot to plan grants from, UNDER the mutex (issue #1366): the pre-mutex snapshot when no
+ *  other critical section of the repo ran (or was running) since it was taken, else a fresh scan — so
+ *  an admission (`submitPr`, `startFeature`) that turned a lockless run active while this caller waited
+ *  can never be omitted from the grant decision. Caller holds the repo mutex. */
+async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<TrackedRuns> {
+  // Our own entry bumped the epoch once; anything more is an intervening critical section.
+  // A `fresh` snapshot is trusted only inside the SAME critical section it was taken in (re-entrant
+  // calls do not bump the epoch): a snapshot that outlived its section is never permanent.
+  if (snap.fresh && holds(snap.repo) && competingReentrant(snap.repo) === 0 && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch)
+    return snap.tracked;
+  if (!snap.fresh && (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
+  return scanTrackedRunsFresh(data, snap.repo);
+}
+
+/** Test seams (issue #1366 review). */
+export const currentTrackedForTest = currentTracked;
+export const deferUntilUnlockedForTest = deferUntilUnlocked;
+export const withRepoLockBookkeepingForTest = withRepoLockBookkeeping;
+export const inBookkeepingForTest = (): boolean => bookkeeping.getStore() === true;
+
+/** Run `fn` OUTSIDE every held per-repo lock context — the held-repo context AND the bookkeeping mark
+ *  (issue #1366 review): work leaving a lock (e.g. a deferred engine publish that admits a run) must
+ *  not inherit a bookkeeping section's exemption from the admission-generation bump. */
 function outsideRepoLocks<T>(fn: () => T): T {
-  return repoHeld.exit(fn);
+  return repoHeld.exit(() => bookkeeping.exit(fn));
 }
 
 /** Run `fn` under the per-repo lock ONLY if it is free now (or held by this async context); otherwise
@@ -156,7 +427,7 @@ function outsideRepoLocks<T>(fn: () => T): T {
  *  the poller behind an admission's unbounded I/O. */
 export function tryRepoLock<T>(repo: string, fn: () => Promise<T>, label = "unlabelled"): Promise<T | undefined> {
   const key = normaliseRepo(repo);
-  if (!repoHeld.getStore()?.has(key) && repoChains.has(key)) return Promise.resolve(undefined);
+  if (!holds(key) && repoChains.has(key)) return Promise.resolve(undefined);
   return withRepoLock(repo, fn, label);
 }
 
@@ -168,30 +439,20 @@ function toEntry(r: RepoLockRow): LockEntry {
   return { runKey: r.run_key, mode: lockModeOf(r.mode), state: r.state === "held" ? "held" : "queued", requestedAt: r.requested_at };
 }
 
-interface TrackedFeature {
-  feature_key: string;
-  pr_key: string | null;
-  process_key?: string | null;
-  derived_status: string;
-}
-interface TrackedPr {
-  pr_key: string;
-  process_key?: string | null;
-  derived_status: string;
-}
-
 /** The in-flight tracked runs of a repo — the ONE repository-history scan the lock needs (issue #1338).
  *  It reads the tracking VIEWs (whose `derived_status` is a computed column, so no index can serve the
- *  status filter), so it is taken BEFORE the repo mutex, never under it: a slow history scan never
- *  serialises every other acquire/release of the repo behind it. Only active runs are returned. */
+ *  status filter), so it is taken BEFORE the repo mutex where possible (see {@link snapshotTrackedRuns}).
+ *  A run is in flight by the SAME handoff- and queue-aware liveness the stale-lock release uses (issue
+ *  #1366, {@link featureRunLiveness}/{@link prLockLiveness}): a lockless feature whose PR handoff is
+ *  unresolved, a terminal PR still in the landing queue, and a reopen still deriving `merged` all count. */
 export interface TrackedRuns {
-  /** Active feature runs, with the PR run each handed off to (if any). */
+  /** In-flight (live or unresolved) feature runs. */
   features: { feature_key: string; pr_key: string | null; process_key: string | null }[];
-  /** Active PR runs (with their process key — a lock row may be keyed by it as a rebind alias). */
+  /** In-flight PR runs (with their process key — a lock row may be keyed by it as a rebind alias). */
   prs: { pr_key: string; process_key: string | null }[];
-  /** Every feature run (any status) that handed off to a PR, and every plan-fanout run (`plan:<planKey>`)
-   *  owning a slice PR (issue #1529 review), keyed by its PR — the ownership link. */
-  prOwners: { feature_key: string; pr_key: string }[];
+  /** Every feature run (any status) that handed off to a PR, with both runs' process keys — the
+   *  ownership link that makes a feature, its PR and their instances ONE identity (issue #1366). */
+  prOwners: { feature_key: string; pr_key: string; feature_process_key?: string | null; pr_process_key?: string | null }[];
 }
 
 /** Pass-scoped memo of {@link scanTrackedRuns}, per repo (issue #1540). The poller re-checks every
@@ -200,7 +461,17 @@ export interface TrackedRuns {
  *  snapshot shared. Safe: the snapshot is already taken OUTSIDE the repo mutex (issue #1338), so every
  *  consumer tolerates a run turning active after it; the fenced writes under the mutex stay
  *  authoritative. Keyed by the DataLayer too, so two apps in one process never share a snapshot. */
-const scanMemo = new AsyncLocalStorage<WeakMap<DataLayer, Map<string, Promise<TrackedRuns>>>>();
+const scanMemo = new AsyncLocalStorage<WeakMap<DataLayer, Map<string, MemoScan>>>();
+/** A memoised scan with the stamp taken when it STARTED (issue #1366 review): a hit is restamped as
+ *  current only while no admitting critical section started since (see {@link admissionGens}), so a
+ *  scan predating an admission is never trusted. */
+interface MemoScan {
+  scan: Promise<TrackedRuns>;
+  epoch: number;
+  busy: boolean;
+  /** The admission generation when the scan started. */
+  gen: number;
+}
 
 /** Run `fn` with a fresh pass-scoped tracked-runs memo (see {@link scanMemo}). Nested calls reuse the outer memo. */
 export function withTrackedRunsScanMemo<T>(fn: () => Promise<T>): Promise<T> {
@@ -209,22 +480,34 @@ export function withTrackedRunsScanMemo<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export function scanTrackedRuns(data: DataLayer, repo: string): Promise<TrackedRuns> {
+  return scanTrackedRunsStamped(data, repo).scan;
+}
+
+/** The (possibly memoised) scan with its epoch/busy/generation stamp. */
+function scanTrackedRunsStamped(data: DataLayer, repo: string): MemoScan {
+  const key = normaliseRepo(repo);
+  const stamp = () => ({ epoch: repoEpochs.get(key) ?? 0, busy: (!holds(key) && repoChains.has(key)) || competingReentrant(key) > 0, gen: admissionGens.get(key) ?? 0 });
   const memo = scanMemo.getStore();
-  if (!memo) return scanTrackedRunsUncached(data, repo);
+  if (!memo) return { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
   let perData = memo.get(data);
   if (!perData) {
     perData = new Map();
     memo.set(data, perData);
   }
-  const key = normaliseRepo(repo);
-  let hit = perData.get(key);
-  if (!hit) {
-    hit = scanTrackedRunsUncached(data, repo);
-    // A failed scan is not cached: the next consumer retries.
-    hit.catch(() => perData.delete(key));
-    perData.set(key, hit);
+  const hit = perData.get(key);
+  // Reuse only while NO admitting critical section started since the scan began (and none was running
+  // then): only lock bookkeeping intervened, so the scan is as current as one taken now and is restamped.
+  // Otherwise the stale entry is replaced by a fresh scan.
+  if (hit && !hit.busy && hit.gen === (admissionGens.get(key) ?? 0)) {
+    return { ...stamp(), scan: hit.scan };
   }
-  return hit;
+  const entry: MemoScan = { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
+  // A failed scan is not cached: the next consumer retries.
+  entry.scan.catch(() => {
+    if (perData.get(key) === entry) perData.delete(key);
+  });
+  perData.set(key, entry);
+  return entry;
 }
 
 /** A release follows a run settling (merged / abandoned / cancelled) — exactly the change a memoised
@@ -240,18 +523,15 @@ export function invalidateTrackedRunsScan(data: DataLayer, repo: string): void {
   scanMemo.getStore()?.get(data)?.delete(normaliseRepo(repo));
 }
 
+type ViewRow = Record<string, unknown> & { derived_status: string };
+const optStr = (v: unknown): string | null => (v == null || v === "" ? null : String(v));
+
 async function scanTrackedRunsUncached(data: DataLayer, repo: string): Promise<TrackedRuns> {
   const db = data.open();
   const fv = trackingTargetFor("feature_runs");
   const pv = trackingTargetFor("pull_requests");
-  const features = await db.query<TrackedFeature>(
-    `SELECT "feature_key", "pr_key", "process_key", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ? COLLATE NOCASE`,
-    [repo],
-  );
-  const prs = await db.query<TrackedPr>(
-    `SELECT "pr_key", "process_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`,
-    [repo],
-  );
+  const features = await db.query<ViewRow>(`SELECT "feature_key", "pr_key", "process_key", "engine_completed_at", "${fv.statusColumn}" AS "derived_status" FROM "${fv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
+  const prs = await db.query<ViewRow>(`SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "repo" = ? COLLATE NOCASE`, [repo]);
   // Plan-owned slices (issue #1529 review): a slice whose plan holds (or queues) a live row is that
   // plan's own work, never a legacy holder blocking the plan's own grant.
   const planSlices = await db.query<{ run_key: string; pr_key: string }>(
@@ -262,13 +542,31 @@ async function scanTrackedRunsUncached(data: DataLayer, repo: string): Promise<T
        JOIN "plans" p ON p."plan_key" = t."plan_key" WHERE p."repo" = ? COLLATE NOCASE AND t."draft_pr_key" IS NOT NULL`,
     [repo, repo],
   );
-  const featureActive = new Set(activeStatusesFor("feature_runs"));
   const prActive = new Set(activeStatusesFor("pull_requests"));
+  // Only a PR that no longer reads active can be kept live by the queue: read the ledger for those.
+  const queued = await queuedPrKeys(
+    data,
+    prs.filter((p) => !prActive.has(p.derived_status)).map((p) => String(p.pr_key)),
+  );
+  const prByKey = new Map(prs.map((p) => [String(p.pr_key), p]));
+  const prLive = (p: ViewRow) => prLockLiveness(p, queued.has(String(p.pr_key))) === "live";
+  const featureInFlight = (f: ViewRow): boolean => {
+    const prKey = optStr(f.pr_key);
+    // Only an in-repo child PR keeps its parent in flight HERE (issue #1364 / #1366).
+    const foreign = !!prKey && !prInRepo(prKey, repo);
+    const own = prKey && !foreign ? prByKey.get(prKey) : undefined;
+    return featureRunLiveness(f, own, own ? queued.has(String(own.pr_key)) : false, foreign) !== "ended";
+  };
   return {
-    features: features.filter((f) => featureActive.has(f.derived_status)).map((f) => ({ feature_key: f.feature_key, pr_key: f.pr_key, process_key: f.process_key ?? null })),
-    prs: prs.filter((p) => prActive.has(p.derived_status)).map((p) => ({ pr_key: p.pr_key, process_key: p.process_key ?? null })),
+    features: features.filter(featureInFlight).map((f) => ({ feature_key: String(f.feature_key), pr_key: optStr(f.pr_key), process_key: optStr(f.process_key) })),
+    prs: prs.filter(prLive).map((p) => ({ pr_key: String(p.pr_key), process_key: optStr(p.process_key) })),
     prOwners: [
-      ...features.filter((f) => f.pr_key).map((f) => ({ feature_key: f.feature_key, pr_key: String(f.pr_key) })),
+      ...features
+      .filter((f) => optStr(f.pr_key))
+      .map((f) => {
+        const prKey = String(f.pr_key);
+        return { feature_key: String(f.feature_key), pr_key: prKey, feature_process_key: optStr(f.process_key), pr_process_key: optStr(prByKey.get(prKey)?.process_key) };
+      }),
       ...planSlices.map((t) => ({ feature_key: t.run_key, pr_key: t.pr_key })),
     ],
   };
@@ -276,23 +574,34 @@ async function scanTrackedRunsUncached(data: DataLayer, repo: string): Promise<T
 
 /**
  * Run keys of the runs in flight that have NO lock row — the implicit shared ("legacy") holders
- * (issue #1290 scope addition): feature runs and PR runs started before the lock shipped. A PR run
- * whose PR belongs to a feature run that has a live lock row is that feature run's own handoff, so it
- * is never counted a second time. Pure over a pre-taken {@link scanTrackedRuns} snapshot.
+ * (issue #1290 scope addition): feature runs and PR runs started before the lock shipped. A feature run,
+ * the PR it handed off to, and their process keys are ONE identity (issue #1366): when any of them has a
+ * LIVE (or parked) lock row, none of them is counted — so a run never blocks itself through its own
+ * linked handoff. Pure over a pre-taken {@link scanTrackedRuns} snapshot.
  */
 export function implicitHoldersFrom(rows: readonly RepoLockRow[], tracked: TrackedRuns): string[] {
   // Any row (live, released tombstone, or admitted) marks its run lock-aware — never a legacy holder.
   const locked = new Set(rows.map((r) => r.run_key));
-  // But only a LIVE lock covers its linked PR: once released, the PR run is unprotected and counts.
-  // A PARKED parent hold (set aside while its PR waits on dependencies) still owns its PR: the PR run is
-  // lock-aware through it and must not be counted as an implicit holder of the very hold it gave up.
+  // But only a LIVE lock covers its linked identities: once released, the PR run is unprotected and counts.
+  // A PARKED parent hold (set aside while its PR waits on dependencies) still owns its PR.
   const liveLocked = new Set(rows.filter((r) => isLive(r.state) || r.state === PARKED).map((r) => r.run_key));
-  const ownedPrs = new Set(tracked.prOwners.filter((o) => liveLocked.has(o.feature_key)).map((o) => o.pr_key));
+  const has = (set: ReadonlySet<string>, ...ks: (string | null | undefined)[]) => ks.some((k) => !!k && set.has(k));
+  const coveredFeatures = new Set<string>();
+  const coveredPrs = new Set<string>();
+  for (const o of tracked.prOwners) {
+    if (!has(liveLocked, o.feature_key, o.feature_process_key, o.pr_key, o.pr_process_key)) continue;
+    coveredFeatures.add(o.feature_key);
+    coveredPrs.add(o.pr_key);
+  }
+  // A feature whose handed-off PR is itself in flight here is represented by that PR: one identity,
+  // one implicit holder.
+  const inFlightPrs = new Set(tracked.prs.map((p) => p.pr_key));
   const out: string[] = [];
-  // A lock row may be keyed by a run's process key (a rebind alias across a merge handoff/reopen).
-  const aware = (key: string, pk: string | null | undefined) => locked.has(key) || (!!pk && locked.has(pk));
-  for (const f of tracked.features) if (!aware(f.feature_key, f.process_key)) out.push(f.feature_key);
-  for (const p of tracked.prs) if (!aware(p.pr_key, p.process_key) && !ownedPrs.has(p.pr_key)) out.push(p.pr_key);
+  for (const f of tracked.features) {
+    if (has(locked, f.feature_key, f.process_key) || coveredFeatures.has(f.feature_key) || (f.pr_key && inFlightPrs.has(f.pr_key))) continue;
+    out.push(f.feature_key);
+  }
+  for (const p of tracked.prs) if (!has(locked, p.pr_key, p.process_key) && !coveredPrs.has(p.pr_key)) out.push(p.pr_key);
   return out;
 }
 
@@ -313,7 +622,13 @@ export async function implicitHolders(data: DataLayer, repo: string, rows?: read
 export async function wakeLockWaiter(engine: LockEngine | null, runKey: string): Promise<void> {
   if (!engine) return;
   try {
-    await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} }));
+    await deferUntilUnlocked(async () => {
+      try {
+        await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: {} }));
+      } catch (err) {
+        console.warn(`[repo-lock] wake ${runKey} failed: ${err}`);
+      }
+    });
   } catch (err) {
     console.warn(`[repo-lock] wake ${runKey} failed: ${err}`);
   }
@@ -323,13 +638,17 @@ export async function wakeLockWaiter(engine: LockEngine | null, runKey: string):
  *  acquire/release and the lock reconciler (issue #1319). Returns the run keys granted. */
 export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, repo: string, now?: string): Promise<string[]> {
   const r = normaliseRepo(repo);
-  // Fresh, never the pass memo (issue #1540 review): later poll stages (pollPromotion, healFalseMerges)
-  // can turn a lockless PR active after the memo was taken; a stale snapshot would omit that implicit
-  // shared holder and grant an exclusive lock alongside it.
-  return scanTrackedRunsFresh(data, r).then((tracked) =>
-    withRepoLock(r, async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants, "regrant"),
-  );
+  return snapshotTrackedRunsFresh(data, r).then((tracked) => {
+    const run = async () => (await regrant(data, engine, r, now ?? new Date().toISOString(), tracked)).grants;
+    // A caller already holding the mutex (the reconciler under `tryRepoLock`) decides in its OWN critical
+    // section (issue #1366 review): a nested re-entry would bump the epoch and register a re-entrant body,
+    // invalidating the snapshot it just took and forcing a second history-sized scan under the mutex.
+    return holds(r) ? run() : withRepoLockBookkeeping(r, run, "regrant");
+  });
 }
+
+/** Bound on {@link regrant} restarts caused by concurrent admissions (issue #1366 review). */
+const MAX_DECISION_ATTEMPTS = 8;
 
 /** Re-run the grant rule for `repo`, persist the grants, un-park the granted feature runs, and publish
  *  `lock-granted` to each. Caller holds the repo mutex. Returns the run keys granted by this pass. */
@@ -338,30 +657,74 @@ async function regrant(
   engine: LockEngine | null,
   repo: string,
   ts: string,
-  tracked: TrackedRuns,
+  snap: TrackedSnapshot,
   self?: string,
 ): Promise<{ grants: string[]; rows: RepoLockRow[] }> {
-  const rows = await rowsFor(data, repo);
-  const live = rows.filter((r) => isLive(r.state));
-  const grants = planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked));
+  const key = normaliseRepo(repo);
   const db = data.open();
-  for (const runKey of grants) {
-    await db.exec(`UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued'`, [ts, repo, runKey]);
-    await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
+  const grants: string[] = [];
+  // A re-entrant admission may start during ANY await of the decision (issue #1366 review): the plan is
+  // valid only while no competing admission runs and none started since its inputs were read, so the
+  // decision restarts (settling the new admission first) whenever that changes — up to a bound, past
+  // which the waiters' re-check timers re-plan.
+  for (let attempt = 0; attempt < MAX_DECISION_ATTEMPTS; attempt++) {
+    // Competing same-repo admissions settle BEFORE the decision (issue #1366 review), never our own body.
+    await settleCompetingAdmissions(repo);
+    const gen = admissionGens.get(key) ?? 0;
+    const quiet = () => competingReentrant(key) === 0 && (admissionGens.get(key) ?? 0) === gen;
+    let rows = await rowsFor(data, repo);
+    let queued = rows.some((r) => r.state === "queued");
+    // Nothing queued → nothing to grant: skip the (possibly re-scanned) holder snapshot entirely.
+    const tracked = queued ? await currentTracked(data, snap) : undefined;
+    // The rows are re-read AFTER every await of the decision, so the plan sees the current modes/revisions.
+    if (tracked) {
+      rows = await rowsFor(data, repo);
+      queued = rows.some((r) => r.state === "queued");
+    }
+    if (!quiet()) continue;
+    const live = rows.filter((r) => isLive(r.state));
+    const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
+    let restart = false;
+    for (const runKey of planned) {
+      // Re-validated before every grant write: an admission begun mid-plan restarts the decision.
+      if (!quiet()) {
+        restart = true;
+        break;
+      }
+      // Each grant is guarded on the row state it was planned against (mode, request time, revision): a
+      // row rebound in between (e.g. shared → exclusive) stops the plan — the next pass re-plans.
+      const seen = rows.find((r) => r.run_key === runKey && r.state === "queued");
+      if (!seen) break;
+      const upd = await db.exec(
+        `UPDATE "repo_locks" SET "state" = 'held', "granted_at" = ?, "rev" = "rev" + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'queued' AND "mode" = ? AND "requested_at" IS ? AND "rev" IS ?`,
+        [ts, repo, runKey, seen.mode, seen.requested_at, seen.rev],
+      );
+      // Only the caller whose UPDATE changed the row performed the transition (issue #1366 review): a
+      // concurrent regrant that planned on the same revision sees the row held afterwards but must not
+      // record or publish the grant a second time.
+      if (upd.changed === 0) break;
+      const now = (await db.query<RepoLockRow>(`SELECT * FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, runKey]))[0];
+      if (now?.state !== "held" || (seen.rev != null && Number(now.rev) !== Number(seen.rev) + 1)) break;
+      grants.push(runKey);
+      await db.exec(`UPDATE "feature_runs" SET "status" = 'running', "updated_at" = ? WHERE "feature_key" = ? AND "status" = ?`, [ts, runKey, WAITING_LOCK_STATUS]);
+    }
+    if (!restart) break;
   }
   if (engine) {
     for (const runKey of grants) {
       // The acquirer learns its grant from the job result; only a parked waiter needs the message.
       if (runKey === self) continue;
-      try {
-        await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: { lockGranted: true } }));
-      } catch (err) {
-        // The waiter's re-check timer re-acquires and finds the row held, so a lost publish only delays.
-        console.warn(`[repo-lock] publish ${LOCK_GRANTED_MESSAGE} to ${runKey} failed: ${err}`);
-      }
+      // Published only once the mutex is released (issue #1366): see {@link deferUntilUnlocked}.
+      await deferUntilUnlocked(async () => {
+        try {
+          await outsideRepoLocks(() => engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: runKey, variables: { lockGranted: true } }));
+        } catch (err) {
+          // The waiter's re-check timer re-acquires and finds the row held, so a lost publish only delays.
+          console.warn(`[repo-lock] publish ${LOCK_GRANTED_MESSAGE} to ${runKey} failed: ${err}`);
+        }
+      });
     }
   }
-  if (grants.length === 0) return { grants, rows };
   return { grants, rows: await rowsFor(data, repo) };
 }
 
@@ -428,14 +791,14 @@ async function isLiveIncarnation(data: DataLayer, runKey: string, processKey: st
   return { live: await isLiveGraphIncarnation(data, runKey, processKey), prRun: false };
 }
 
-/** Whether PR run `prKey` is still in flight (its tracked status is active). */
+/** Whether PR run `prKey` is still in flight — by the ONE queue-aware {@link prLockLiveness} (issue
+ *  #1366): a terminal PR still sitting in the landing queue can land, so it is not settled. */
 async function isPrRunLive(data: DataLayer, prKey: string): Promise<boolean> {
   const pv = trackingTargetFor("pull_requests");
-  const rows = await data
-    .open()
-    .query<{ derived_status: string }>(`SELECT "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" = ?`, [prKey]);
-  const row = rows[0];
-  return !!row && new Set(activeStatusesFor("pull_requests")).has(row.derived_status);
+  const row = (await data.open().query<ViewRow>(`SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" = ?`, [prKey]))[0];
+  if (!row) return false;
+  if (new Set(activeStatusesFor("pull_requests")).has(row.derived_status)) return true;
+  return prLockLiveness(row, (await queuedPrKeys(data, [prKey])).has(prKey)) === "live";
 }
 
 /** The PR run a feature run handed its work to (`feature_runs.pr_key`), if any. */
@@ -567,7 +930,7 @@ export async function acquireRepoLock(
   // The repository-history scan runs OUTSIDE the mutex (issue #1338). A run that turns active between
   // this snapshot and the grant is no worse off than one that starts just after it: PR runs never
   // take the repo mutex to start, so the snapshot was never a fence against them.
-  const tracked = await scanTrackedRuns(data, input.repo);
+  const tracked = await snapshotTrackedRuns(data, input.repo);
   return withRepoLock(input.repo, async () => {
     const db = data.open();
     const pk = input.processKey ?? null;
@@ -678,11 +1041,14 @@ export async function releaseRepoLock(
     fencePrOwner?: boolean;
     onlyIfPrSettled?: boolean;
     releaseImplicit?: boolean;
+    /** Hand-off fallback (issue #1372 review): only release while this PR run is NOT live — checked UNDER
+     *  the mutex, so a resubmission landing after the caller's settledness read keeps the hold. */
+    unlessPrLive?: string;
   },
-): Promise<{ released: boolean; granted: string[]; retained?: boolean }> {
+): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
-  const tracked = await scanTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
+  const tracked = await snapshotTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
   return withRepoLock(input.repo, async () => {
     // PR-owner fence, UNDER the mutex (issue #1316 review): a PR run's lock follows the RUN, so once a
     // successor instance owns the PR its (possibly not yet adopted) hold must survive the predecessor's
@@ -694,6 +1060,7 @@ export async function releaseRepoLock(
     // Settled fence, UNDER the mutex (issue #1364 review): a sweep that read the PR as settled before the
     // mutex must not free a lock (own row or retained parent cover) a resubmitted, now-live successor holds.
     if (input.onlyIfPrSettled && (await isPrRunLive(data, input.runKey))) return { released: false, granted: [] };
+    if (input.unlessPrLive && (await isPrRunLive(data, input.unlessPrLive))) return { released: false, granted: [], prLive: true };
     if (input.retainWhileChildPrLive) {
       const child = await childPrOf(data, input.runKey);
       if (child && child !== input.runKey && prInRepo(child, input.repo) && (await isPrRunLive(data, child))) return { released: false, granted: [], retained: true };
@@ -726,7 +1093,9 @@ export async function releaseRepoLock(
     // released tombstone for it — a row marks the run lock-aware, so it stops counting as a holder —
     // but only when it really is an implicit holder of this repo right now.
     let tombstoned = 0;
-    if (input.releaseImplicit && res.changed === 0 && implicitHoldersFrom(await rowsFor(data, input.repo), tracked).includes(input.runKey)) {
+    // Resolved UNDER the mutex (issue #1366): never decide on a snapshot an admission has since outdated.
+    const cur = input.releaseImplicit ? await currentTracked(data, tracked) : null;
+    if (cur && res.changed === 0 && implicitHoldersFrom(await rowsFor(data, input.repo), cur).includes(input.runKey)) {
       const ins = await data
         .open()
         .exec(
@@ -739,9 +1108,9 @@ export async function releaseRepoLock(
     // Operator override (issue #1320 review): releasing a feature hold that covers a still-live child PR
     // would turn that row-less child into an implicit shared holder, so an exclusive waiter stays blocked
     // even though the release "succeeded". Tombstone every covered child that would surface as implicit.
-    if (input.releaseImplicit && res.changed + parents > 0) {
-      const covered = new Set(tracked.prOwners.filter((o) => o.feature_key === input.runKey).map((o) => o.pr_key));
-      const nowImplicit = implicitHoldersFrom(await rowsFor(data, input.repo), tracked).filter((k) => covered.has(k));
+    if (cur && res.changed + parents > 0) {
+      const covered = new Set(cur.prOwners.filter((o) => o.feature_key === input.runKey).map((o) => o.pr_key));
+      const nowImplicit = implicitHoldersFrom(await rowsFor(data, input.repo), cur).filter((k) => covered.has(k));
       for (const child of nowImplicit) {
         const ins = await data
           .open()
@@ -755,6 +1124,93 @@ export async function releaseRepoLock(
     const { grants: granted } = await regrant(data, engine, input.repo, ts, tracked);
     return { released: res.changed + parents + tombstoned > 0, granted };
   }, "release");
+}
+
+/** Issue #1372 hand-off: ATOMICALLY move a graph agent step's live hold (`runKey`, fenced on the graph
+ *  instance `processKey`) onto the PR run `prKey` it just enrolled, under the mutex of every repo either
+ *  key holds rows in. A plain release would rely on the PR counting as an implicit holder — but a PR whose
+ *  own acquire is queued behind an exclusive has a lock row and so does NOT count, letting that exclusive
+ *  in before the PR settles. Rebinding keeps the step's GRANTED hold as the PR's own hold (a held row
+ *  outranks a queued one in {@link coalesceLockRows}), so protection never gaps. When the PR is not in this
+ *  repo, or is no longer in flight, there is nothing to protect and the hold is simply released. */
+export async function transferRepoLockToPr(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean }> {
+  const repo = normaliseRepo(input.repo);
+  // Bounded retry: the settled fallback below re-checks liveness under the mutex; a PR resubmitted in
+  // the gap between the two critical sections sends us back to the transfer path instead.
+  for (let attempt = 0; ; attempt++) {
+    const r = await transferOnce(data, engine, { ...input, repo });
+    if (r !== "retry") return r;
+    if (attempt >= 3) return { transferred: false, released: false };
+  }
+}
+
+async function transferOnce(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: { repo: string; runKey: string; processKey: string | null; prKey: string },
+): Promise<{ transferred: boolean; released: boolean } | "retry"> {
+  const repo = input.repo;
+  const tracked = await snapshotTrackedRunsFresh(data, repo);
+  const moved = await withRepoLocksOf(
+    data,
+    repo,
+    async () => [input.runKey, input.prKey],
+    async () => {
+      if (!prInRepo(input.prKey, repo) || !(await isPrRunLive(data, input.prKey))) return null;
+      const pk = input.processKey;
+      const own = await data
+        .open()
+        .query<{ process_key: string | null }>(`SELECT "process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [
+          repo,
+          input.runKey,
+        ]);
+      // Incarnation fence: only this graph instance's (or an unbound) live hold is moved.
+      if (own.length === 0 || own.some((r) => pk !== null && r.process_key != null && String(r.process_key) !== pk)) return false;
+      const prOwner = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [input.prKey]))[0];
+      const owner = prOwner?.process_key == null ? null : String(prOwner.process_key);
+      const outcome = await serialTx(data.open(), async (q) => {
+        // PR #1788 review: either key may have gained a row in ANOTHER repo while the awaits above ran —
+        // never rebind a repo whose mutex is not held; withRepoLocksOf retries with the widened set.
+        await assertRepoLocksHeldIn(q, [input.runKey, input.prKey, owner]);
+        // PR #1788 review: a PR lock explicitly released for its CURRENT incarnation (`nwf lock release`)
+        // is final (as in acquireRepoLock) — never revive it by rebinding the step's hold onto it.
+        const target = await q.query(`SELECT "state","process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [repo, input.prKey]);
+        const live = target.some((r) => isLive(String(r.state)));
+        const finalRelease = !live && target.some((r) => String(r.state) === RELEASED && (r.process_key == null ? null : String(r.process_key)) === owner);
+        if (finalRelease) return "released" as const;
+        await rebindRepoLocksIn(q, input.runKey, input.prKey, owner);
+        return "moved" as const;
+      });
+      if (outcome === "released") {
+        // Release the feeding hold under the SAME mutex, without recreating the PR's released hold.
+        await data
+          .open()
+          .exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}' WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`, [repo, input.runKey]);
+        await regrant(data, engine, repo, new Date().toISOString(), tracked);
+        return "released" as const;
+      }
+      await regrant(data, engine, repo, new Date().toISOString(), tracked);
+      return true;
+    },
+    "handoff",
+  );
+  if (moved === true) return { transferred: true, released: true };
+  if (moved === "released") return { transferred: false, released: true };
+  if (moved === false) return { transferred: false, released: false };
+  // The PR is out of repo or settled: release, but only if it is STILL not live under the release's own
+  // mutex — otherwise a resubmitted PR queued behind an exclusive would let that exclusive in.
+  const rel = await releaseRepoLock(data, engine, {
+    repo,
+    runKey: input.runKey,
+    processKey: input.processKey,
+    ...(prInRepo(input.prKey, repo) ? { unlessPrLive: input.prKey } : {}),
+  });
+  if (rel.prLive) return "retry";
+  return { transferred: false, released: rel.released };
 }
 
 /**
@@ -797,7 +1253,7 @@ export async function releaseRepoLocksForProcess(data: DataLayer, engine: LockEn
   // feature run retains for this PR — the PR run is being terminated, so its cover goes too.
   for (const { k: prKey, repo } of prOwners) {
     const r = normaliseRepo(repo);
-    const tracked = await scanTrackedRunsFresh(data, r); // outside the mutex (issue #1338)
+    const tracked = await snapshotTrackedRunsFresh(data, r); // outside the mutex (issue #1338)
     const n = await withRepoLock(r, async () => {
       // Re-fence ownership UNDER the mutex: a successor may have been published (and adopted the row)
       // between the owner read above and here — its live hold and parent cover must survive.
@@ -984,7 +1440,140 @@ export async function rebindRepoLocks(
   toKey: string,
   successorProcessKey?: string | null,
 ): Promise<void> {
-  await serialTx(data.open(), (q) => rebindRepoLocksIn(q, fromKeys, toKey, successorProcessKey));
+  // Serialised under the repo mutex of every repo the keys hold rows in (issue #1366): otherwise a
+  // rebind could coalesce a queued exclusive alias between a regrant's row read and its grant. The
+  // mutexes are taken in sorted order (re-entrant for one the caller already holds), so two rebinds
+  // spanning the same repos can never deadlock.
+  // The repo set is re-read UNDER the locks (issue #1366 review): an acquire can add a row in another
+  // repo between discovery and the transaction; then retry holding the widened set, so the rebind never
+  // touches a row of a repo whose mutex it does not hold.
+  const keys = [...new Set([toKey, ...(typeof fromKeys === "string" ? [fromKeys] : fromKeys)])].filter((k) => !!k);
+  if (keys.length === 0) return;
+  const reposOf = async (q: Pick<LockTx, "query">): Promise<string[]> =>
+    [
+      ...new Set(
+        (await q.query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`, keys)).map((r) =>
+          normaliseRepo(String(r.repo)),
+        ),
+      ),
+    ].sort();
+  let repos = await reposOf(data.open());
+  for (;;) {
+    const locked = repos;
+    const run = (i: number): Promise<string[] | null> =>
+      i < locked.length
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1), "rebind")
+        : serialTx(data.open(), async (q) => {
+            const now = await reposOf(q);
+            if (now.some((r) => !locked.includes(r))) return [...new Set([...locked, ...now])].sort();
+            await rebindRepoLocksIn(q, fromKeys, toKey, successorProcessKey);
+            return null;
+          });
+    const widened = await run(0);
+    if (widened === null) return;
+    repos = widened;
+  }
+}
+
+/** Run `fn` holding the repo mutex of `baseRepo` AND of every repo a lock row keyed by any of
+ *  `keys()` lives in, all taken in SORTED order (issue #1366 review). A critical section that may
+ *  move (rebind) or later restore those rows across repos must hold every affected mutex from its
+ *  entry — acquiring an earlier-sorting repo's mutex while already holding a later one (e.g. a
+ *  submission's rollback) deadlocks against a concurrent rebind taking them in order. The key set
+ *  and repo set are re-read under the locks; if they widened, the locks are released and the whole
+ *  set is re-taken (in order) before `fn` runs, so `fn` runs at most once. */
+export async function withRepoLocksOf<T>(
+  data: DataLayer,
+  baseRepo: string,
+  keys: () => Promise<readonly (string | null | undefined)[]>,
+  fn: () => Promise<T>,
+  label = "unlabelled",
+): Promise<T> {
+  const reposOf = async (): Promise<string[]> => {
+    const ks = [...new Set((await keys()).filter((k): k is string => !!k))];
+    return [...new Set([normaliseRepo(baseRepo), ...(await lockRowReposOf(data.open(), ks))])].sort();
+  };
+  const WIDENED = Symbol("widened");
+  // Nested inside an outer lock set (PR #1613 review): acquiring a repo that sorts BEFORE one already
+  // held breaks the global ascending order and can deadlock against a sorted rebind. Such a nested call
+  // never acquires it — it fails with {@link RepoLockSetWidenedError}, so the OUTERMOST lock set
+  // releases everything and re-takes the widened set in order.
+  const nested = heldContext() !== undefined;
+  const checkNestedOrder = (needed: readonly string[]) => {
+    if (!nested) return;
+    const held = needed.filter((r) => holds(r));
+    const maxHeld = heldMax();
+    const unsafe = needed.filter((r) => !held.includes(r) && maxHeld !== null && r < maxHeld);
+    if (unsafe.length > 0) throw new RepoLockSetWidenedError(needed);
+  };
+  let repos = await reposOf();
+  for (;;) {
+    checkNestedOrder(repos);
+    const locked = repos;
+    const run = (i: number): Promise<T | typeof WIDENED> =>
+      i < locked.length
+        ? withRepoLock(locked[i] ?? "", () => run(i + 1), label)
+        : (async () => {
+            const now = await reposOf();
+            if (now.some((r) => !locked.includes(r))) {
+              repos = [...new Set([...locked, ...now])].sort();
+              return WIDENED;
+            }
+            return fn();
+          })();
+    let out: T | typeof WIDENED;
+    try {
+      out = await run(0);
+    } catch (err) {
+      // Only the outermost lock set may re-take a widened set (a nested one must not acquire out of order).
+      if (nested || !(err instanceof RepoLockSetWidenedError)) throw err;
+      const before = repos;
+      repos = [...new Set([...repos, ...err.repos.map(normaliseRepo)])].sort();
+      // A widening that adds nothing new can never be satisfied by retrying: fail instead of spinning.
+      if (repos.length === before.length) throw err;
+      continue;
+    }
+    if (out !== WIDENED) return out;
+  }
+}
+
+/** Thrown when a critical section discovers lock rows in a repo whose mutex it does not hold and cannot
+ *  safely acquire (PR #1613 review). `fn` must leave no side effect behind when it throws this: the
+ *  outermost {@link withRepoLocksOf} releases every mutex and re-runs `fn` under the widened set. */
+export class RepoLockSetWidenedError extends Error {
+  readonly repos: readonly string[];
+  constructor(repos: readonly string[]) {
+    super(`repo lock set widened to [${repos.join(", ")}]; retry holding every affected repo mutex`);
+    this.name = "RepoLockSetWidenedError";
+    this.repos = repos;
+  }
+}
+
+/** The greatest repo key the current async context holds, or null. */
+function heldMax(): string | null {
+  let max: string | null = null;
+  for (let c = heldContext(); c; c = c.parent) if (!c.done && (max === null || c.key > max)) max = c.key;
+  return max;
+}
+
+async function lockRowReposOf(q: Pick<LockTx, "query">, keys: readonly string[]): Promise<string[]> {
+  if (keys.length === 0) return [];
+  const rows = await q.query(`SELECT DISTINCT "repo" FROM "repo_locks" WHERE "run_key" IN (${keys.map(() => "?").join(",")})`, [...keys]);
+  return [...new Set(rows.map((r) => normaliseRepo(String(r.repo))))].sort();
+}
+
+/** Assert, inside the caller's transaction, that every repo a lock row keyed by `keys` lives in is a
+ *  repo whose mutex the current context holds (PR #1613 review): a row that appeared in another repo
+ *  while the critical section awaited I/O must never be mutated unlocked. Throws
+ *  {@link RepoLockSetWidenedError} (with the held + missing set) so the outermost lock set retries. */
+export async function assertRepoLocksHeldIn(q: Pick<LockTx, "query">, keys: readonly (string | null | undefined)[]): Promise<void> {
+  const ks = [...new Set(keys.filter((k): k is string => !!k))];
+  const repos = await lockRowReposOf(q, ks);
+  const missing = repos.filter((r) => !holds(r));
+  if (missing.length === 0) return;
+  const held: string[] = [];
+  for (let c = heldContext(); c; c = c.parent) if (!c.done) held.push(c.key);
+  throw new RepoLockSetWidenedError([...new Set([...held, ...repos])].sort());
 }
 
 /** {@link rebindRepoLocks} inside a caller's transaction (atomic with the write that replaces the key).
@@ -1032,7 +1621,10 @@ export async function rebindRepoLocksIn(
     byRepo.set(normaliseRepo(repo), g);
   }
   for (const g of byRepo.values()) {
-    if (!g.live.some((_, i) => g.liveRows[i]?.runKey !== toKey)) {
+    // The fast path only applies to ONE live target row (issue #1366): two target-keyed live rows on
+    // differently-spelled repos (e.g. an exclusive `O/R` and a shared `o/r`) must coalesce, or the grant
+    // rule (keyed by run key) would let the shared one overwrite the exclusive hold.
+    if (g.live.length <= 1 && !g.live.some((_, i) => g.liveRows[i]?.runKey !== toKey)) {
       // No live source row: the target already owns the hold. Still move its incarnation binding to the
       // successor, so a delayed cancel of the replaced instance cannot release the successor's lock.
       if (successorProcessKey !== undefined && g.live.some((r) => r.process_key !== successorProcessKey)) {
@@ -1060,6 +1652,69 @@ export async function rebindRepoLocksIn(
   }
 }
 
+/** A lock row exactly as stored — what {@link snapshotLockRowsIn} captures for a rollback. */
+export interface StoredLockRow extends LockRowShape {
+  run_key: string;
+}
+
+/** Capture every row (any state) keyed by `keys` inside the caller's transaction, BEFORE an identity
+ *  move, so a failed handoff can put each lock back under its ORIGINAL identity (issue #1366). */
+export async function snapshotLockRowsIn(q: LockTx, keys: readonly string[]): Promise<{ keys: string[]; rows: StoredLockRow[] }> {
+  const ks = [...new Set(keys.filter((k) => !!k))];
+  if (ks.length === 0) return { keys: [], rows: [] };
+  const rows = await q.query(
+    `SELECT "repo","run_key","mode","state","requested_at","granted_at","process_key","rev" FROM "repo_locks" WHERE "run_key" IN (${ks.map(() => "?").join(",")})`,
+    ks,
+  );
+  return {
+    keys: ks,
+    rows: rows.map((r) => ({
+      repo: String(r.repo),
+      run_key: String(r.run_key),
+      mode: String(r.mode),
+      state: String(r.state),
+      requested_at: String(r.requested_at),
+      granted_at: str(r.granted_at),
+      process_key: str(r.process_key),
+      rev: Number(r.rev ?? 0) || 0,
+    })),
+  };
+}
+
+/** Undo an identity move: restore every snapshotted row to its captured shape (bumping its revision, so
+ *  any observation taken mid-move fails its CAS) and tombstone a row under those keys the move created.
+ *  The original lock identities are preserved — a PR-keyed hold that was PR-keyed before stays PR-keyed
+ *  (rather than every hold being rekeyed onto the old process key). Runs under the repo mutex. */
+export async function restoreLockRows(data: DataLayer, snap: { keys: string[]; rows: StoredLockRow[] }): Promise<void> {
+  if (snap.keys.length === 0) return;
+  const repos = [...new Set(snap.rows.map((r) => normaliseRepo(r.repo)))].sort();
+  const body = () =>
+    serialTx(data.open(), async (q) => {
+      // Only rows in the SNAPSHOTTED repos (the ones whose mutex we hold): the failed move cannot have
+      // created a row elsewhere, and an independent acquire in another repo must not be tombstoned.
+      const cur = (await q.query(`SELECT "repo","run_key","rev" FROM "repo_locks" WHERE "run_key" IN (${snap.keys.map(() => "?").join(",")})`, snap.keys)).filter((r) =>
+        repos.includes(normaliseRepo(String(r.repo))),
+      );
+      const revOf = new Map(cur.map((r) => [`${String(r.repo)}\u0000${String(r.run_key)}`, Number(r.rev ?? 0) || 0]));
+      const restored = new Set<string>();
+      for (const r of snap.rows) {
+        const id = `${r.repo}\u0000${r.run_key}`;
+        restored.add(id);
+        await q.exec(
+          `UPDATE "repo_locks" SET "mode" = ?, "state" = ?, "requested_at" = ?, "granted_at" = ?, "process_key" = ?, "rev" = ? WHERE "repo" = ? AND "run_key" = ?`,
+          [r.mode, r.state, r.requested_at, r.granted_at, r.process_key, Math.max(r.rev, revOf.get(id) ?? 0) + 1, r.repo, r.run_key],
+        );
+      }
+      for (const c of cur) {
+        const id = `${String(c.repo)}\u0000${String(c.run_key)}`;
+        if (restored.has(id)) continue;
+        await q.exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? AND "run_key" = ?`, [c.repo, c.run_key]);
+      }
+    });
+  const run = (i: number): Promise<void> => (i < repos.length ? withRepoLock(repos[i] ?? "", () => run(i + 1)) : body());
+  await run(0);
+}
+
 /** Tombstone every live/admitted lock row keyed by a key a restart is about to replace (the run is
  *  terminal, so its old lock could never be released by liveness once the tracked key moves on). */
 export async function releaseRepoLocksOf(data: DataLayer, keys: string | null | undefined | readonly (string | null | undefined)[]): Promise<void> {
@@ -1081,8 +1736,17 @@ export interface ObservedLockRow {
 }
 
 /** The LIVE (held/queued) rows of every repo — admitted and released rows are never waiters. */
-export async function liveRepoLockRows(data: DataLayer): Promise<ObservedLockRow[]> {
-  const rows = await data.open().query<RepoLockRow & { rev: number }>(`SELECT * FROM "repo_locks" WHERE "state" IN ('held','queued')`, []);
+export async function liveRepoLockRows(data: DataLayer, repo?: string): Promise<ObservedLockRow[]> {
+  // The predicate repeats `ix_repo_locks_live`'s own WHERE terms (migration 186) so SQLite can serve it
+  // from that partial index instead of scanning retained `released` tombstones (issue #1366); the
+  // `IN` term then drops `parked` rows. An optional repo scope keeps a per-repo re-read O(repo rows).
+  const scope = repo === undefined ? "" : ` AND "repo" = ? COLLATE NOCASE`;
+  const rows = await data
+    .open()
+    .query<RepoLockRow & { rev: number }>(
+      `SELECT * FROM "repo_locks" WHERE "state" != '${RELEASED}' AND "state" != '${ADMITTED}' AND "state" IN ('held','queued')${scope}`,
+      repo === undefined ? [] : [normaliseRepo(repo)],
+    );
   return rows.map((r) => ({
     repo: r.repo,
     runKey: r.run_key,
@@ -1403,9 +2067,7 @@ export async function parkPrRunSharedHold(
       `SELECT COUNT(*) AS "n" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "mode" = 'shared' AND "state" IN ('held','queued')`,
       [repo, prKey, prKey],
     );
-  // Parking regrants (it can hand a queued exclusive the lock), so it never trusts a pass-cached
-  // snapshot: a lockless PR restored/woken earlier in the pass must still count (issue #1540 review).
-  let tracked: TrackedRuns | null = Number(eligible[0]?.n ?? 0) > 0 ? await scanTrackedRunsFresh(data, repo) : null;
+  let tracked: TrackedSnapshot | null = Number(eligible[0]?.n ?? 0) > 0 ? await snapshotTrackedRunsFresh(data, repo) : null;
   const home: ParkOutcome = await withRepoLock(repo, async () => {
     const db = data.open();
     const cur = (await db.query<{ status: string; process_key: string | number | null }>(`SELECT "status", "process_key" FROM "pull_requests" WHERE "pr_key" = ?`, [prKey]))[0];
@@ -1425,7 +2087,7 @@ export async function parkPrRunSharedHold(
     );
     if (res.changed > 0) {
       // A hold that became parkable after the eligibility check (rare race) still regrants correctly.
-      tracked ??= await scanTrackedRunsFresh(data, repo);
+      tracked ??= await snapshotTrackedRunsFresh(data, repo);
       await regrant(data, engine, repo, now ?? new Date().toISOString(), tracked);
     }
     return res.changed > 0 ? "parked" : "kept";
@@ -1452,7 +2114,7 @@ export async function reacquireParkedPrRunLock(
   const repo = normaliseRepo(pr.repo);
   const ts = now ?? new Date().toISOString();
   const tracked = await scanIfReacquireNeeded(data, repo, prKey); // outside the mutex (issue #1338)
-  return withRepoLock(repo, async () => {
+  return withRepoLockBookkeeping(repo, async () => {
     // Observed-state fence (issue #1364 review): a poller pass that read the row before a successor
     // adopted the PR must not requeue/collapse/regrant the successor's holds. Revalidate the owner and
     // stage it observed under the repo mutex, before any lock mutation; stale → keep waiting.
@@ -1550,14 +2212,14 @@ export async function commitMergeWork(
  *  that has none) regrants nothing, so the per-pass history scan is skipped. Read outside the mutex; a
  *  row that turns parked/queued after this read makes {@link reacquireUnderMutex} report "not yet" and
  *  the caller retries on its next pass, which then scans. */
-async function scanIfReacquireNeeded(data: DataLayer, repo: string, prKey: string): Promise<TrackedRuns | null> {
+async function scanIfReacquireNeeded(data: DataLayer, repo: string, prKey: string): Promise<TrackedSnapshot | null> {
   const pending = await data
     .open()
     .query<{ n: number }>(
       `SELECT COUNT(*) AS "n" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" IN ('queued','${PARKED}')`,
       [repo, prKey, prKey],
     );
-  return Number(pending[0]?.n ?? 0) > 0 ? scanTrackedRuns(data, repo) : null;
+  return Number(pending[0]?.n ?? 0) > 0 ? snapshotTrackedRuns(data, repo) : null;
 }
 
 /** Reconcile a PR run that holds the repo TWICE — its own row plus a covering parent feature hold —
@@ -1598,7 +2260,7 @@ async function reacquireUnderMutex(
   repo: string,
   prKey: string,
   ts: string,
-  tracked: TrackedRuns | null,
+  tracked: TrackedSnapshot | null,
 ): Promise<boolean> {
   const db = data.open();
   await db.exec(`UPDATE "repo_locks" SET "state" = 'queued', "requested_at" = ? WHERE "repo" = ? COLLATE NOCASE AND ${PR_HOLD_KEYS} AND "state" = '${PARKED}'`, [
@@ -1656,11 +2318,15 @@ async function sweepTerminalPrRunLocks(
   const settled = new Set<string>();
   for (let i = 0; i < prKeys.length; i += 500) {
     const chunk = prKeys.slice(i, i + 500);
-    const found = await db.query<{ pr_key: string; derived_status: string }>(
-      `SELECT "pr_key", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")})`,
+    const found = await db.query<ViewRow>(
+      `SELECT "pr_key", "process_key", "status", "${OWNER_TERMINATED_COLUMN}", "${pv.statusColumn}" AS "derived_status" FROM "${pv.view}" WHERE "pr_key" IN (${chunk.map(() => "?").join(",")})`,
       chunk,
     );
-    for (const r of found) if (!active.has(r.derived_status)) settled.add(r.pr_key);
+    // The SAME queue-aware liveness the reconciler releases by (issue #1366): a cancelled PR still in
+    // the landing queue is not settled, so this sweep can never free what the reconciler retained.
+    const inactive = found.filter((r) => !active.has(r.derived_status));
+    const queued = await queuedPrKeys(data, inactive.map((r) => String(r.pr_key)));
+    for (const r of inactive) if (prLockLiveness(r, queued.has(String(r.pr_key))) === "ended") settled.add(String(r.pr_key));
   }
   let released = 0;
   for (const { repo, prKey } of pairs.values()) {

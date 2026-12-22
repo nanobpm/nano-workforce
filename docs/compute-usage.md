@@ -127,6 +127,83 @@ engine or transcripts, and never returns raw commands, output or environment.
 - Access control matches the other Velocity reads: when `NANO_PR_WEBHOOK_SECRET` is set, callers
   must send it in `x-hook-secret`.
 
+## Sampled memory-seconds (issue #1825)
+
+Peak RSS cannot tell a brief spike from sustained load. Workers that implement nano-coder
+[#601](https://github.com/nanobpm/nano-coder/issues/601) add an optional `memorySample` to the
+`nano.toolResources.v1` block:
+
+```json
+{ "kind": "nano.toolResources.v1", "wallUs": 12000000, "userUs": 20000000, "systemUs": 4000000, "maxRssBytes": 1073741824,
+  "memorySample": { "version": 1, "rssMiBMs": 6144000, "coveredMs": 11900, "sampleCount": 119, "intervalMs": 100, "scope": "process-tree", "partial": false } }
+```
+
+The fixture `test/fixtures/agent-history-memory-sample.json` holds real-shaped history items for
+every case, and `app/computeMemory.test.ts` runs it through storage, the API and the UI.
+
+- **Parsing** (`app/toolResources.ts` `parseMemorySample`) keeps only the counters. Sample streams,
+  PIDs, paths and arguments are dropped. Each measured command gets a `memory_state` (migration 276):
+  `sampled`, `partial`, `none` (no sample: a legacy worker, an unsupported platform or a command
+  too short for one interval), `unknown_version` or `malformed`. An invalid sample never invalidates
+  the command's CPU, wall or peak RSS. Rows written before #1825 read as `none`.
+- **Units.** `gibSeconds = Σ rssMiBMs / 1024000`. The MiB·ms integers are summed first and
+  converted once. GiB·s is reported next to CPU seconds.
+- **No invention.** GiB·s sums measured samples only. It is never derived from peak × duration and
+  never extrapolated over gaps or to unsampled commands. `gibSeconds` is `null` when a bucket has
+  commands but none was sampled (unknown, not zero).
+- **Partial data stays visible.** Partial samples (missed intervals, unreadable children) count
+  toward `gibSeconds`, and they are also reported in `partialGibSeconds` and `memoryPartial`. They
+  are an undercount of those commands.
+- **Coverage.** Every metric block (summary totals, breakdown groups, test economics rows) carries
+  `memorySampled`, `memoryPartial`, `memoryCoverage` (`(sampled + partial) / commands`),
+  `memoryCoveredSeconds` and `byMemoryState`. Hourly series points carry `gibSeconds`,
+  `memorySampled` and `memoryPartial`.
+- **Not host memory.** The producer sums the RSS of every process in the command tree, so pages
+  shared between processes count once per process. GiB·s is additive per-process memory over time,
+  **not** physical host consumption. Host memory is a separate series (issue
+  [#1824](https://github.com/nanobpm/nano-workforce/issues/1824)). Peak and P95 RSS are unchanged.
+- Observability only: nothing in admission or scheduling reads these figures.
+
+**How to verify.** Pick a repository whose workers run the upgraded producer, then compare a
+filtered read against the Velocity panel:
+
+```sh
+d8ctl … compute summary --since=24h --repo=owner/name      # totals.gibSeconds, memoryCoverage, byMemoryState
+d8ctl … compute breakdown --since=24h --by=command --repo=owner/name
+d8ctl … compute breakdown --since=24h --by=worker
+d8ctl … compute tests --since=7d --repo=owner/name          # repos[].gibSeconds per test population
+```
+
+`GET /app/api/compute?since=24h&repo=owner/name` returns the same figures. A repository whose
+workers are not upgraded yet shows `memoryCoverage` 0 and `gibSeconds` null, never 0. Use
+`--repo=unknown` to inspect commands with no repository.
+
+## Drilling into executions (issue #1560)
+
+`app/computeExecutions.ts` lists the individual commands behind an aggregate, from the same rows
+and filters as the summary and breakdown, so a filtered list always adds up to the filtered total.
+
+```sh
+d8ctl … compute executions --since=24h --command=npm --sort=cpu --limit=20
+d8ctl … compute executions --since=7d --repo=owner/name --status=DISCARDED --sort=rss --cursor=<page.nextCursor>
+```
+
+- `sort` is `cpu`, `wall` or `rss`, most expensive first. Unmeasured commands (and measured ones
+  with no RSS) sort last: unknown is not zero. Ties break on the Agent History identity
+  (`agentInstanceKey`, `historyItemKey`), so the order is total and stable.
+- Pagination is keyset: pass the previous page's `page.nextCursor`. A command collected between two
+  page reads never shifts or repeats rows. `limit` is 1–200 (default 50).
+- Filter values are validated: `status` must be `PENDING`, `COMMITTED`, `DISCARDED` or `unknown`,
+  `repoSource` one of `process`, `root`, `ambiguous`, `unlinked`; a blank or unknown value is a 400.
+- Each row carries identifiers (agent instance, history item, process, root process, definition,
+  job, element instance), classification and counters. It never carries the command, its output or
+  environment. `transcriptPath` is the Cockpit route focused on the owning process and the row's agent run
+  (`#/cockpit/<process>/agent/<agentInstanceKey>`, which opens that run's history), which reads the
+  history through its own guarded door. Once the item is older than the engine's history retention
+  (`history: "expired"`) or the row has no process, the link is null.
+- Velocity: click a breakdown row's value to list its executions, re-sort them, page through them (a cursor keeps page 1's time window)
+  and open the transcript.
+
 ## Attribution (issue #1558)
 
 `app/computeAttribution.ts` is the ONE read that attributes the projection to deliveries, workflow
@@ -275,3 +352,48 @@ window that starts before this change is historical, and it falls only as new ro
 measure what is still unattributed, compare `GET /app/api/compute/breakdown?by=kind` (or
 `by=command`) over a window that starts after the upgrade: the `compound` and `unknown` groups'
 `cpuSeconds` are the residual.
+
+## Test economics (issue #1707)
+
+`GET /app/api/compute/tests` (`getComputeTestEconomics`, `d8ctl … compute tests --since=7d`) and the
+**Test economics** block at the bottom of the Velocity → Compute usage panel answer "where does measured
+test CPU go?". It is a derived read over the same canonical rows as `compute summary|breakdown`
+(`app/computeTestEconomics.ts` over `computeRows`): the same windows (24h/7d/30d/90d), the same filters
+(`kind` is fixed to `test`), the same shared-secret guard and the same repository ownership (#1705) and
+classifier scopes (#1706). One request reads the window once — no per-repo requests, no transcript
+scans, no external calls.
+
+What it shows:
+
+- **Leaderboard** — repositories ranked by measured test CPU, with the `unknown` (unattributed) row kept.
+  Per repo: invocations, measurement coverage, full-suite (workspace) share, median/P95 wall and CPU,
+  P95 per-command RSS, how its repo was resolved (`repoSources`), and the **residual** CPU of
+  `compound`/`unknown`-kind commands in the same repo (it may hide tests the classifier could not prove,
+  and is never charged to tests). The four scopes — `workspace`, `package`, `targeted`, `unknown` — sit
+  side by side.
+- **Drill-down** (all repos, or the `repo` filter / the panel's *drill-down repo* picker): by runner ×
+  scope (the runner is the classifier's command family — the only safe runner signature recorded), by
+  workflow stage (BPMN element), repeats within a run (process instance, else job; invocations with no
+  run linkage are counted apart), **tests per merged PR** with the explicit denominator (every PR merged
+  in the window, linked through `computeAttribution`'s delivery index) and a trend whose empty intervals
+  are `no-data`, `unmeasured` or `not-collected` (past the collector's watermark) — never zero.
+- **Unavailable dimensions** are named, not invented: there is no per-suite signature (no suite name or
+  argv is stored) and no model.
+- **Advisory candidates**, per (repo, runner), only with ≥ `minSamples` measured runs at ≥ `minCoverage`
+  (the thresholds ship in the response): `missing-light-path` (full-suite runs, no targeted/package run
+  seen), `targeted-guidance` (a light path is used but the full suite is ≥ `fullSuiteShare` of runs),
+  `expensive-targeted` (targeted median CPU ≥ `expensiveTargetedCpuSeconds`). Workspace and targeted
+  runs test different populations, so the read never subtracts one from the other, never claims a saving
+  or equivalence, and changes no verification gate.
+
+### Before/after workflow
+
+1. **Before:** `d8ctl … compute tests --since=30d` (or the panel at 30d). Note the top repositories, their
+   full-suite share, attribution/measurement coverage and any candidates; check the residual CPU so a
+   large `compound`/`unknown` share is not mistaken for "no tests".
+2. **Change** one thing for one repo (e.g. document a targeted test command in its `AGENTS.md`, or ship a
+   cheaper light path).
+3. **After:** wait for a full window to pass (or compare the 7d read a week later) with
+   `--repo=<owner/name>`; compare the same repo's same scope rows (run counts, full-suite share and
+   per-run medians), the per-run full-suite frequency and tests per merged PR — always with their
+   coverage and denominators. Treat a coverage or denominator shift as a confounder, not a result.

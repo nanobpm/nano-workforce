@@ -16,16 +16,20 @@
 //   • a finding the run's issue explicitly scopes in (a `nano-scope-in: <term>` line on the issue).
 //
 // OFF by default: no policy row and no repo descriptor key ⇒ the #1037 human assessment is unchanged.
+
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { startFeature } from "./feature.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
-import { clearFollowUpPolicy } from "./followUps.ts";
+import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
+import { inboundPlanDeps } from "./plan.ts";
+import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
 import { serialSync } from "./serialTx.ts";
@@ -206,13 +210,16 @@ export function followUpIssue(args: { prKey: string; prUrl: string; head: string
     .join("\n");
   return {
     title: `${FOLLOW_UP_TITLE_PREFIX}${args.prKey} (${sha7})`,
-    body:
-      `${followUpMarker(args.prKey, args.head)}\n` +
-      `Residual review findings auto-accepted on ${args.prUrl} after ${args.round} assessment round(s) ` +
-      `(opt-in \`autoAcceptAfterRounds\`, issue https://github.com/nanobpm/nano-workforce/issues/1133).\n\n` +
-      `Head sha: \`${args.head}\`\n\n` +
-      `## Findings (verbatim, head-current review)\n\n${quoted}\n\n` +
-      `This follow-up is dispatched only after ${args.prKey} has merged, so the fix works on code that is on the base branch.\n`,
+    body: deferredFollowUpBody({
+      prUrl: args.prUrl,
+      head: args.head,
+      summary: `Residual review findings on ${args.prKey} (head \`${args.head}\`) — quoted verbatim below.`,
+      reason:
+        `Auto-accepted after ${args.round} assessment round(s) by the closer-look round cap ` +
+        `(opt-in \`autoAcceptAfterRounds\`, issue https://github.com/nanobpm/nano-workforce/issues/1133). ` +
+        `This follow-up is dispatched only after ${args.prKey} has merged, so the fix works on code that is on the base branch.`,
+      extra: `${followUpMarker(args.prKey, args.head)}\n\n## Findings (verbatim, head-current review)\n\n${quoted}`,
+    }),
   };
 }
 
@@ -230,6 +237,12 @@ export function autoAcceptComment(args: { prKey: string; head: string; followUpU
 // ── Per-key serialization ───────────────────────────────────────────────────────────────────────
 
 const keyLocks = new Map<string, Promise<unknown>>();
+
+/** Test seam: drop every held per-key lock, as a host restart does (the map is process memory).
+ *  Crash/restart tests that abandon a pass mid-lock in the same Node process call this on "reboot". */
+export function resetKeyLocksForRestart(): void {
+  keyLocks.clear();
+}
 
 /** The ONE lock key every write of a (PR, head)'s auto-accept decision serializes on. */
 export function autoAcceptLockKey(prKey: string, head: string): string {
@@ -442,6 +455,9 @@ export interface AutoAcceptGithub {
   hasCommentWithMarker(repo: string, number: number, marker: string): Promise<boolean>;
   /** Rewrite a reused follow-up's body so it quotes the findings actually being accepted. */
   updateIssueBody(repo: string, number: number, body: string): Promise<void>;
+  /** Ensure an adopted/reused follow-up carries the `deferred-from-review` label (idempotent). A
+   *  follow-up filed before the label existed would otherwise stay invisible to the release gate. */
+  labelFollowUp(repo: string, number: number): Promise<void>;
 }
 
 /** Pure: may a listed issue be adopted as this (PR, head)'s follow-up? It must carry the marker, be
@@ -487,12 +503,21 @@ export function markerScanSince(createdAt: string | null | undefined): string {
 
 export function defaultAutoAcceptGithub(token: string): AutoAcceptGithub {
   const gh = frictionGithub(token);
+  const deferred = defaultDeferredGithub(token);
   return {
-    createIssue: (repo, issue) => gh.createIssue(repo, { ...issue, labels: [] }),
+    // Every deferred follow-up carries the `deferred-from-review` label, created on demand (#1359).
+    createIssue: async (repo, issue) => {
+      await deferred.ensureLabel(repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      return gh.createIssue(repo, { ...issue, labels: [DEFERRED_LABEL] });
+    },
     comment: async (repo, number, body) => {
       await gh.comment(repo, number, body);
     },
     updateIssueBody: (repo, number, body) => gh.updateIssueBody(repo, number, body),
+    labelFollowUp: async (repo, number) => {
+      await deferred.ensureLabel(repo, { name: DEFERRED_LABEL, color: DEFERRED_LABEL_COLOR, description: DEFERRED_LABEL_DESCRIPTION });
+      await deferred.addLabels(repo, number, [DEFERRED_LABEL]);
+    },
     async hasCommentWithMarker(repo, number, marker) {
       const comments = await listIssueComments(repo, number, token);
       if (comments === null) throw new Error(`auto-accept comment dedupe: cannot read comments on ${repo}#${number}`);
@@ -616,6 +641,8 @@ async function applyAutoAcceptExclusive(
     // not file — or adopt — a follow-up for the superseded head.
     if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
     const made = found ?? (await github.createIssue(ctx.repo, issue));
+    // An adopted issue may predate the label (or a crashed create) — reconcile it before recording.
+    if (found !== null) await github.labelFollowUp(ctx.repo, found.number);
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
     data
       .source()
@@ -625,13 +652,33 @@ async function applyAutoAcceptExclusive(
         ctx.prKey,
         ctx.head,
       ]);
+    recordDeferredFollowUp(data.source().db, {
+      repo: ctx.repo,
+      number: made.number,
+      url: followUpUrl,
+      title: issue.title,
+      sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+      sourceSha7: ctx.head.slice(0, 7),
+    });
     row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
   } else if (row !== null && Number(row.comment_posted) !== 1) {
     // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
     // same head: reconcile the reused follow-up's quoted findings before the acceptance is posted.
     const n = followUpNumber(row.followup_issue);
-    if (n !== null) await github.updateIssueBody(ctx.repo, n, issue.body);
+    if (n !== null) {
+      await github.updateIssueBody(ctx.repo, n, issue.body);
+      await github.labelFollowUp(ctx.repo, n);
+      // A pre-upgrade acceptance has a follow-up but no read-model row: surface it on the Deferred page.
+      recordDeferredFollowUp(data.source().db, {
+        repo: ctx.repo,
+        number: n,
+        url: followUpUrl,
+        title: issue.title,
+        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+        sourceSha7: ctx.head.slice(0, 7),
+      });
+    }
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
     // Comment-side dedupe: an earlier delivery's comment may have landed with its response lost (or
@@ -710,6 +757,8 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       baseBranch: r.base_branch ?? "main",
       autoMerge: Number(r.merge_requested ?? 0) === 1,
       converge: true,
+      // Issue #1409: the follow-up joins the epic its parent PR's run belongs to (if any).
+      epicKey: followUpParent(data, r.pr_key, null, r.base_branch ?? null).epicKey,
       attempts: Number(r.dispatch_attempts ?? 0),
       lastAttemptAt: r.dispatch_last_attempt_at,
       claimedAt: r.dispatch_claimed_at,
@@ -799,10 +848,12 @@ export function defaultFollowUpStarter(
     issueDependencyReadiness(issue, process.env.GITHUB_TOKEN ?? ""),
 ): FollowUpDispatchDeps {
   return {
-    async start(issueRef, baseBranch, autoMerge, converge = true) {
+    async start(issueRef, baseBranch, autoMerge, converge = true, epicKey = null) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
-      const readiness = await readinessFor(parsed);
+      const own = await readinessFor(parsed);
+      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
+      const readiness = epicKey ? withEpicGate(own, epicKey, await inboundPlanDeps(data, epicKey)) : own;
       const base = await admit(parsed.repo, baseBranch);
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
       // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
@@ -817,7 +868,7 @@ export function defaultFollowUpStarter(
             probes: readiness.probes,
             probeTimeout: readiness.probeTimeout,
             probePollEvery: readiness.probePollEvery,
-          }),
+          }, false, undefined, null, false, { epicKey }),
         (r) => r.outcome === "started",
       );
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);

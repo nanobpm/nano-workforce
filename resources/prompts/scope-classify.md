@@ -174,6 +174,11 @@ the worker fence says held), and do not bother writing a result.
 
 5. **Honor an operator decision — only an operator's.** If `scopeAnswer` is present,
    someone answered a scope escalation you raised. Check `scopeAnsweredBy`:
+   - The answer is followed by a **"Ruling context"** block: the exact scope question it
+     decided (affected issue, undelivered remainder, material evidence). The ruling applies
+     **only** to that issue and that material scope. If the PR now closes a different issue,
+     or the remainder/evidence has materially changed, the ruling does **not** cover it —
+     escalate again with the typed request (step 6).
    - **`operator`** — the operator ruled. Treat their decision as authoritative (e.g.
      "close it, the rest is a non-goal" is honoured): return **`scopeBlocked: false`**
      and record in `scopeBlockReason`/summary that you deferred to the operator, unless
@@ -187,6 +192,15 @@ the worker fence says held), and do not bother writing a result.
      not fully delivered: block (with `scopeRewordable: true` when rewording is the only
      fix) if a closing keyword remains. The loop posts a visible "scope reduced by agent
      decision" note on the PR and issue.
+
+6. **Name the material scope when you escalate (issue #1704).** When you block or
+   are unsure, also return the typed request — `scopeRulingIssue` (the affected issue
+   number; plus `scopeRulingRepo` as `owner/name` when the issue is in another
+   repository), `scopeRulingRemainder` (the undelivered remainder), and
+   `scopeRulingEvidence` (the unmet acceptance criteria, one per line). The operator's
+   ruling is then keyed by that material scope, not by your wording, so it is reused
+   on later rounds that raise the same remainder and reopened only when the remainder,
+   the evidence, or the issue changes. List evidence as stable criteria, not prose.
 
 ## Verdict (job result variables)
 

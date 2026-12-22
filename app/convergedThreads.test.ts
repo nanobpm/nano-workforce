@@ -216,3 +216,123 @@ test("threadHealRoute re-polls on a transient error and on a fully healed PR, ha
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 502 Bad Gateway"))), "repoll");
   assert.equal(await threadHealRoute(() => Promise.reject(new Error("HTTP 404 Not Found"))), "handoff");
 });
+
+test("a DISPUTED finding is never auto-resolved — it stays open for human escalation (#1701)", async () => {
+  const declined = t("T9", ["finding", "Declined, false positive — validated upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->"]);
+  assert.equal(hasRecordedDisposition(declined), false);
+  const resolved: string[] = [];
+  const out = await resolveConvergedThreads([declined], async (id) => {
+    resolved.push(id);
+    return true;
+  });
+  assert.deepEqual(resolved, []);
+  assert.equal(out.threads[0]?.isResolved, false);
+});
+
+test("a reviewer/human reply anywhere after the root blocks auto-resolution, even under a later closing reply (#1701)", () => {
+  assert.equal(hasRecordedDisposition(t("T", ["finding", "I disagree; the issue is still present.", AGENT])), false);
+  assert.equal(hasRecordedDisposition(t("T", ["finding", AGENT, "still broken", AGENT])), false);
+});
+
+test("the review-round prompt never tells the agent to resolve or close a disputed thread (#1701)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const md = readFileSync(new URL("../resources/prompts/review-round.md", import.meta.url), "utf8");
+  const step5 = md.slice(md.indexOf("5. **Resolve the thread**"), md.indexOf("5a."));
+  assert.doesNotMatch(step5, /every \*push back\* you consider closed/);
+  assert.match(step5, /Do \*\*not\*\* resolve a \*push back\*/);
+  assert.doesNotMatch(md, /finding you \*\*fixed or declined\*\*/);
+});
+
+test("#1749 round 7: a refusal with a hypothetical completion clause never auto-resolves", () => {
+  for (const reply of [
+    "Not changing this because if I fixed it as requested, it would break compatibility.",
+    "Working as intended because, had we fixed it, callers would break.",
+  ]) {
+    const body = `${reply}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+    assert.equal(hasRecordedDisposition(t("T", ["finding", body])), false, reply);
+  }
+  const fixed = "Not changing this because it was already fixed upstream.\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->";
+  assert.equal(hasRecordedDisposition(t("T", ["finding", fixed])), true);
+});
+
+test("#1749 round 9: soft-wrapped refusals and negated remediation reports never auto-resolve", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Working as\nintended — the cache is per request.",
+    "Not changing\nthis because the caller validates.",
+    "Not changing this because I changed my mind; the existing behaviour is intentional.",
+    "Not changing this because I fixed neither issue; both are false positives.",
+    "Working as intended because we fixed nothing here.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["Working as intended because\nI fixed the cache key in abc123.", "Working as\n\nintended reading aside, fixed in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});
+
+test("#1749 round 10: hard breaks end a paragraph join; hyphenated adjectives are not a completed fix", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this  \nFixed a documentation typo elsewhere.",
+    "Not changing this\\\nFixed a documentation typo elsewhere.",
+    "Not changing this because it is fixed-width by design.",
+    "Not changing this because it was updated_by the caller.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  assert.equal(hasRecordedDisposition(t("T", ["finding", close("Not changing this because it is fixed now.")])), true);
+});
+
+test("#1749 round 13: soft-wrap joins stop at Markdown block starts (heading, list, quote, rule, fence)", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this\n# Validation\nThe caller already validates the input.",
+    "Not changing this\n1. The caller already validates the input.",
+    "Not changing this\n2) The caller already validates the input.",
+    "Not changing this\n- The caller already validates the input.",
+    "Not changing this\n+ The caller already validates the input.",
+    "Not changing this\n---\nThe caller already validates the input.",
+    "Not changing this\n***\nThe caller already validates the input.",
+    "Not changing this\n```\ncode\n```",
+    "Not changing this\n~~~\ncode\n~~~",
+    "# Not changing this\nThe caller already validates the input.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+});
+
+test("#1749 round 14: list/heading-formatted refusals and refusals followed by an explanation never auto-resolve", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "- Not changing this",
+    "* Not changing this",
+    "+ Not changing this",
+    "1. Not changing this",
+    "2) Not changing this",
+    "# Not changing this #",
+    "## Not changing this ##",
+    "Not changing this\nThe caller already validates the input.",
+    "Working as intended\nThe cache is per request.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["- Fixed in abc123.", "1. Fixed the cache key in abc123.", "Working as intended because\nI fixed the cache key in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});
+
+test("#1749 round 16: a because-clause describing existing behaviour is a refusal and never auto-resolves", () => {
+  const close = (r: string) => `${r}\n\n<!-- nano-disposition: closed -->\n<!-- nano-agent -->`;
+  for (const reply of [
+    "Not changing this because it is updated by the caller on every request.",
+    "Not changing this because it is fixed by design.",
+    "Working as intended because it was updated on every request.",
+    "Working as intended because this is changed by the caller.",
+  ]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), false, reply);
+  }
+  for (const reply of ["Not changing this because it was already fixed upstream.", "Working as intended because it has been addressed in abc123."]) {
+    assert.equal(hasRecordedDisposition(t("T", ["finding", close(reply)])), true, reply);
+  }
+});

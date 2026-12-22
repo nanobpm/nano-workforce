@@ -22,6 +22,8 @@ test("workforceOwnedProcessKeys: includes live feature runs and excludes settled
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON;");
   applyMigrationSet(db, readMigrationSetFromDisk());
+  // Stand-in for the managed `release_gates__tracking` derived VIEW urban provisions at mount.
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
   const ins = db.prepare(
     "INSERT INTO feature_runs(feature_key,repo,issue_number,issue_url,base_branch,status,process_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
   );
@@ -36,6 +38,7 @@ test("workforceOwnedProcessKeys: includes unsettled issue-settle instances, neve
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON;");
   applyMigrationSet(db, readMigrationSetFromDisk());
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
   const ins = db.prepare("INSERT INTO feature_issue_settles(feature_key,run_process_key,settle_key,created_at,settled_at) VALUES(?,?,?,?,?)");
   ins.run("o/r#1", "run-1", "settle-live", NOW, null);
   ins.run("o/r#2", "run-2", "settle-done", NOW, NOW);
@@ -45,4 +48,20 @@ test("workforceOwnedProcessKeys: includes unsettled issue-settle instances, neve
   const keys = workforceOwnedProcessKeys(fakeData(db));
   assertEquals(keys.includes("settle-live"), true, "an unsettled settle instance is owned (revivable)");
   for (const k of ["settle-done", "starting", "starting:tok", "pre-1511"]) assertEquals(keys.includes(k), false, `${k} is not owned`);
+});
+
+test("workforceOwnedProcessKeys: includes live release gates (by derived status) so a collect incident is revivable", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("PRAGMA foreign_keys = ON;");
+  applyMigrationSet(db, readMigrationSetFromDisk());
+  // Stand-in for the managed `release_gates__tracking` derived VIEW urban provisions at mount.
+  db.exec("CREATE VIEW IF NOT EXISTS release_gates__tracking AS SELECT g.*, g.status AS derived_status FROM release_gates g;");
+  const ins = db.prepare("INSERT INTO release_gates(gate_key,repo,mode,status,process_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?)");
+  ins.run("o/r@1", "o/r", "approval", "collecting", "gate-collecting", NOW, NOW);
+  ins.run("o/r@2", "o/r", "approval", "awaiting_approval", "gate-awaiting", NOW, NOW);
+  ins.run("o/r@3", "o/r", "approval", "clear", "gate-clear", NOW, NOW);
+  const keys = workforceOwnedProcessKeys(fakeData(db));
+  assertEquals(keys.includes("gate-collecting"), true, "a gate stuck at collecting is owned (revivable)");
+  assertEquals(keys.includes("gate-awaiting"), true);
+  assertEquals(keys.includes("gate-clear"), false, "a settled gate is not scanned");
 });

@@ -31,6 +31,7 @@ import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
+import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
 import { mayAutoReplayAdjudication } from "./scopeDecision.ts";
 import { serialTx } from "./serialTx.ts";
 import { TRIAGE_REVIEW_ELEMENT, TRIAGE_REVIEW_FORM } from "./triage.ts";
@@ -164,6 +165,8 @@ export const HUMAN_COMPLETABLE_ELEMENTS: ReadonlySet<string> = new Set([
   FOLLOWUP_REVIEW_ELEMENT,
   // Human-only (issue #1511): closing an issue, or naming its remaining scope, is an operator call.
   ISSUE_OPEN_AFTER_DELIVERY_ELEMENT,
+  // Human-only (issue #1359): approving a release past open deferred follow-ups is an operator call.
+  RELEASE_APPROVAL_ELEMENT,
 ]);
 
 /** Each escalation `elementId` → the `.form` whose contract governs its completion variables (the
@@ -189,6 +192,7 @@ const ESCALATION_FORM_BY_ELEMENT: Readonly<Record<string, string>> = {
   [ISSUE_LABELLING_REVIEW_ELEMENT]: "issue-labelling-review",
   [FOLLOWUP_REVIEW_ELEMENT]: FOLLOWUP_REVIEW_FORM,
   [ISSUE_OPEN_AFTER_DELIVERY_ELEMENT]: "issue-open-after-delivery",
+  [RELEASE_APPROVAL_ELEMENT]: "release-approval",
   // NOTE: the delivery-graph `human` node (`DELIVERY_HUMAN_ELEMENT`, ADR 0005 S3) is intentionally
   // ABSENT here. Unlike the fixed-form escalations above, ONE `delivery-human-task` element is DESIGNED
   // to render DIFFERENT forms per node (explicit → category → generic → agent-router, `app/deliveryHuman.ts`
@@ -488,6 +492,9 @@ export const RESERVED_COMPLETION_VARIABLES: readonly string[] = [
   "answeredBy",
   "completedUserTaskKey",
   "completedCompletionId",
+  // The parked escalation's question is process-owned: the merge loop binds a recovery acknowledgment to
+  // it, so a completion of another task must not be able to spoof it (review r4999426263).
+  "question",
   // Merge-policy inputs: an answer must not flip the merge gate (e.g. `autoMerge: false` letting an
   // uncertain scope verdict skip human approval while the durable merge policy still merges).
   "autoMerge",
@@ -895,6 +902,10 @@ export async function completeEscalationAsHuman(
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);
   if (invalid) return { ok: false, reason: invalid };
+  if (resolved.elementId === RELEASE_APPROVAL_ELEMENT) {
+    const rejected = await releaseApprovalRejection(data, resolved.processInstanceKey ?? "", input.variables);
+    if (rejected) return { ok: false, reason: rejected };
+  }
 
   const { completionId } = await completeUserTaskAttributed(
     data,
@@ -916,6 +927,10 @@ export async function completeEscalationAsHuman(
  *  no matching open escalation task is a 404-style no-op. Pass the poller-known `processInstanceKey` so
  *  the resolve scans that one instance instead of an engine-wide `openUserTasks()` — the resume runs
  *  once per already-adjudicated PR per poll pass, so a global scan there is O(N²) (Copilot review of #806). */
+/** The most times one durable adjudication may be auto-applied in one run (process instance) before the
+ *  recurring question is surfaced to a human again (issue #1860). */
+export const MAX_ADJUDICATION_REPLAYS_PER_RUN = 3;
+
 export async function completeEscalationAutoApplied(
   data: DataLayer,
   engine: EngineClient,
@@ -945,6 +960,19 @@ export async function completeEscalationAutoApplied(
   const replayQuestion = (await userTasks(data).get(userTaskKey))?.question ?? input.question;
   if (!mayAutoReplayAdjudication(replayQuestion, input.actor.kind)) {
     return { ok: false, reason: `${resolved.elementId}: a scope escalation answered by a non-operator is not auto-replayed` };
+  }
+
+  // Bound the replay (issue #1860): one adjudication auto-applies at most MAX_ADJUDICATION_REPLAYS_PER_RUN
+  // times in one run before the question goes back to a human, so no stored answer replays without limit.
+  if (input.adjudicationId != null) {
+    const prior = await taskCompletions(data).find({
+      source_adjudication_id: input.adjudicationId,
+      process_instance_key: resolved.processInstanceKey,
+      auto_applied: 1,
+    });
+    if (prior.length >= MAX_ADJUDICATION_REPLAYS_PER_RUN) {
+      return { ok: false, reason: `adjudication ${input.adjudicationId} already replayed ${prior.length} times in this run; returning to a human` };
+    }
   }
 
   const invalid = validateEscalationVariables(resolved.elementId, input.variables);

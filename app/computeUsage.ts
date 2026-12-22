@@ -20,6 +20,7 @@ import type { ComputeBreakdown, ComputeCollection, ComputeGroup, ComputeMetrics,
 import { canonicalProducedAt } from "./computeCollect.ts";
 import { normalizeRepo, repoEvidence, resolveRepo } from "./computeRepo.ts";
 import { readEnv } from "./contracts.ts";
+import { MIB_MS_PER_GIB_S } from "./toolResources.ts";
 
 export type { ComputeBreakdown, ComputeCollection, ComputeMetrics, ComputeSummary };
 
@@ -45,6 +46,9 @@ export function parseComputeDimension(raw: string | null | undefined): ComputeDi
 
 export const UNKNOWN = "unknown";
 export const MEASUREMENT_STATES = ["measured", "absent", "unknown_version", "malformed"] as const;
+/** Memory-sample states of a row (app/toolResources.ts) plus `unmeasured` when the command itself
+ *  carried no measurement. Only `sampled`/`partial` contribute GiB·s; none of the others is zero. */
+export const MEMORY_STATES = ["sampled", "partial", "none", "unknown_version", "malformed", "unmeasured"] as const;
 export const COMMIT_STATUSES = ["PENDING", "COMMITTED", "DISCARDED"] as const;
 
 export type ComputeFilters = Partial<Record<ComputeDimension, string>>;
@@ -67,6 +71,22 @@ export interface ComputeRow {
   cpuUs: number | null;
   wallUs: number | null;
   maxRssBytes: number | null;
+  /** Memory-sample state (MEMORY_STATES) and its measured integral; NULL counters unless sampled/partial. */
+  memoryState: string;
+  rssMiBMs: number | null;
+  memoryCoveredMs: number | null;
+  /** Linkage keys (never displayed): the command's own and root process instance, and its job/activation.
+   *  Used by derived reads (app/computeTestEconomics.ts) for per-run repeats and delivery linkage. */
+  processKey: string | null;
+  rootKey: string | null;
+  runKey: string | null;
+  /** Agent History identity of the command's TOOL_RESULT item (issue #1560 drill-down): the primary key
+   *  of the projection, plus the job/element/definition it ran under. Identifiers only, never content. */
+  agentInstanceKey: string;
+  historyItemKey: string;
+  jobKey: string | null;
+  elementInstanceKey: string | null;
+  processDefinitionId: string | null;
 }
 
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -77,6 +97,48 @@ export function percentile(values: readonly number[], p: number): number | null 
   const sorted = [...values].sort((a, b) => a - b);
   const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
   return sorted[Math.min(rank, sorted.length) - 1] ?? null;
+}
+
+/** Midpoint median: the mean of the two middle values for an even-sized sample. */
+export function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? (s[mid] ?? null) : ((s[mid - 1] ?? 0) + (s[mid] ?? 0)) / 2;
+}
+
+/** Sampled memory-seconds over a row set (issue #1825). Sums MEASURED MiB·ms only and converts once
+ *  (÷ MIB_MS_PER_GIB_S). Never peak × duration and never extrapolated over gaps or unsampled commands;
+ *  partial samples are kept but reported apart. It is additive per-process RSS (shared pages counted
+ *  per process), not physical host memory. `gibSeconds` is null when commands exist but none was sampled. */
+export function memoryOf(rows: readonly ComputeRow[]): Pick<ComputeMetrics, "gibSeconds" | "partialGibSeconds" | "memorySampled" | "memoryPartial" | "memoryCoverage" | "memoryCoveredSeconds" | "byMemoryState"> {
+  let mibMs = 0;
+  let partialMibMs = 0;
+  let coveredMs = 0;
+  let sampled = 0;
+  let partial = 0;
+  const byMemoryState: Record<string, number> = Object.fromEntries(MEMORY_STATES.map((s) => [s, 0]));
+  for (const r of rows) {
+    byMemoryState[r.memoryState] = (byMemoryState[r.memoryState] ?? 0) + 1;
+    if ((r.memoryState !== "sampled" && r.memoryState !== "partial") || r.rssMiBMs === null) continue;
+    mibMs += r.rssMiBMs;
+    coveredMs += r.memoryCoveredMs ?? 0;
+    if (r.memoryState === "partial") {
+      partial++;
+      partialMibMs += r.rssMiBMs;
+    } else sampled++;
+  }
+  const any = sampled + partial;
+  const unknown = rows.length > 0 && any === 0;
+  return {
+    gibSeconds: unknown ? null : r6(mibMs / MIB_MS_PER_GIB_S),
+    partialGibSeconds: unknown ? null : r6(partialMibMs / MIB_MS_PER_GIB_S),
+    memorySampled: sampled,
+    memoryPartial: partial,
+    memoryCoverage: rows.length === 0 ? null : r6(any / rows.length),
+    memoryCoveredSeconds: unknown ? null : r6(coveredMs / 1000),
+    byMemoryState,
+  };
 }
 
 export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
@@ -113,6 +175,7 @@ export function metricsOf(rows: readonly ComputeRow[]): ComputeMetrics {
     p95RssBytes: percentile(rss, 95),
     byStatus,
     byMeasurementState,
+    ...memoryOf(rows),
   };
 }
 
@@ -144,14 +207,25 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     cpu_us: number | null;
     wall_us: number | null;
     max_rss_bytes: number | null;
+    memory_state: string | null;
+    rss_mib_ms: number | null;
+    memory_covered_ms: number | null;
+    job_key: string | null;
+    activation_key: string | null;
+    agent_instance_key: string;
+    history_item_key: string;
+    element_instance_key: string | null;
+    process_definition_id: string | null;
   }>(
-    `SELECT u.produced_at, u.command_family, u.command_kind, u.command_scope,
+    `SELECT u.agent_instance_key, u.history_item_key, u.element_instance_key, u.process_definition_id, u.produced_at, u.command_family, u.command_kind, u.command_scope,
             u.process_instance_key, u.root_process_instance_key,
             a.job_type AS agent,
             CASE WHEN COALESCE(ac.n, 0) <= 1 AND a.worker_changed_at IS NULL
                   AND (a.activated_at IS NULL OR julianday(u.produced_at) >= julianday(a.activated_at))
                  THEN a.worker END AS worker,
-            u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes
+            u.element_id, u.commit_status, u.measurement_state, u.cpu_us, u.wall_us, u.max_rss_bytes,
+            u.memory_state, u.rss_mib_ms, u.memory_covered_ms,
+            u.job_key, u.activation_key
        FROM compute_command_usage u
        LEFT JOIN agent_job_attempts a ON a.job_key = u.job_key
        LEFT JOIN (SELECT job_key, COUNT(DISTINCT activation_key) AS n FROM compute_command_usage
@@ -178,6 +252,18 @@ export function computeRows(db: SqliteDb, fromIso: string, toIso: string): Compu
     cpuUs: r.cpu_us,
     wallUs: r.wall_us,
     maxRssBytes: r.max_rss_bytes,
+    // A measured legacy row (pre-#1825) has no memory_state: it carried no sample (`none`).
+    memoryState: r.measurement_state !== "measured" ? "unmeasured" : (r.memory_state ?? "none"),
+    rssMiBMs: r.rss_mib_ms,
+    memoryCoveredMs: r.memory_covered_ms,
+    processKey: r.process_instance_key,
+    rootKey: r.root_process_instance_key,
+    runKey: r.job_key ?? r.activation_key,
+    agentInstanceKey: r.agent_instance_key,
+    historyItemKey: r.history_item_key,
+    jobKey: r.job_key,
+    elementInstanceKey: r.element_instance_key,
+    processDefinitionId: r.process_definition_id,
     };
   });
 }
@@ -191,7 +277,7 @@ export function parseComputeFilters(query: Record<string, string | undefined | n
   return f;
 }
 
-function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRow[] {
+export function applyFilters(rows: readonly ComputeRow[], f: ComputeFilters): ComputeRow[] {
   const keys = COMPUTE_DIMENSIONS.filter((d) => f[d] !== undefined);
   // Repo compares on the canonical (lower-cased) spelling, the same as the grouping key.
   return rows.filter((r) => keys.every((d) => (d === "repo" ? r.repo === (normalizeRepo(f.repo) ?? UNKNOWN) : r[d] === f[d])));
@@ -242,7 +328,7 @@ function readLagMs(watermark: string | null, nowMs: number): number | null {
   return Number.isFinite(w) ? Math.max(0, Math.round(nowMs - w)) : null;
 }
 
-function windowOf(since: ComputeRange, nowMs: number): { fromMs: number; toMs: number } {
+export function windowOf(since: ComputeRange, nowMs: number): { fromMs: number; toMs: number } {
   return { fromMs: nowMs - RANGE_MS[since], toMs: nowMs };
 }
 
@@ -263,7 +349,7 @@ export function computeSummary(db: SqliteDb, opts: { since: ComputeRange; nowMs:
   const series: ComputePoint[] = [];
   for (let h = Math.floor(fromMs / HOUR_MS) * HOUR_MS; h < toMs; h += HOUR_MS) {
     const m = metricsOf(byHour.get(h) ?? []);
-    series.push({ t: new Date(h).toISOString(), commands: m.commands, measured: m.measured, cpuSeconds: m.cpuSeconds, wallSeconds: m.wallSeconds, maxRssBytes: m.maxRssBytes });
+    series.push({ t: new Date(h).toISOString(), commands: m.commands, measured: m.measured, cpuSeconds: m.cpuSeconds, wallSeconds: m.wallSeconds, maxRssBytes: m.maxRssBytes, gibSeconds: m.gibSeconds, memorySampled: m.memorySampled, memoryPartial: m.memoryPartial });
   }
   return { since: opts.since, from, to, filters, totals: metricsOf(rows), series, collection: computeCollection(db, opts.nowMs) };
 }

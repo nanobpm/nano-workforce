@@ -225,6 +225,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Compute-usage collection switch (issue #1555): collection of foreground Bash resource usage from Agent Instance History into the `compute_command_usage` projection runs BY DEFAULT every minute, independent of the friction sweep. Set to `off` (or `false`/`0`) to disable it.",
   },
+  NANO_RELEASE_GATE_MODES: {
+    category: "env",
+    name: "NANO_RELEASE_GATE_MODES",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "Per-repo release-gate mode for open `deferred-from-review` follow-ups (issue #1359): a comma-separated `owner/repo=mode` list, mode `approval` (block the release on a release-approval human task listing them) or `notes` (list them under 'Known limitations' in the release notes). Unlisted repos default to `approval`. Read by `releaseGateMode` when the release-gate process starts.",
+  },
   NANO_COMPUTE_GUIDANCE: {
     category: "env",
     name: "NANO_COMPUTE_GUIDANCE",
@@ -436,6 +443,13 @@ export const ENV_CONTRACTS = {
     semantics: "Whether to merge with admin override (1/0).",
     default: "0",
   },
+  NANO_PR_GITHUB_HTTP_CLIENT: {
+    category: "env",
+    name: "NANO_PR_GITHUB_HTTP_CLIENT",
+    owner: "app/githubHttpClient.ts",
+    semantics: "On the gh transport, serve submit-path GitHub reads from the shared in-process keep-alive client (on|off).",
+    default: "on",
+  },
   NANO_PR_GITHUB_TRANSPORT: {
     category: "env",
     name: "NANO_PR_GITHUB_TRANSPORT",
@@ -510,6 +524,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "Project-level default for the escalation-steward opt-in `autoResolveEscalations` (issue #1357, steward #889): `true` makes every dispatch (feature, plan, converge, delivery graph) that does NOT pass `autoResolveEscalations` explicitly opt in; an explicit `false` still opts out. Any value other than true/1/yes/on is false. Resolved ONLY by `resolveAutoResolveEscalations`, which also yields the `source` (`explicit` | `default`) echoed as `EffectiveSettings.autoResolveEscalationsSource`.",
     default: "false",
+  },
+  NANO_AUTO_RESOLVE_ESCALATIONS_REPOS: {
+    category: "env",
+    name: "NANO_AUTO_RESOLVE_ESCALATIONS_REPOS",
+    owner: "app/autoResolveEscalations.ts",
+    semantics:
+      "Repository-scoped defaults for `autoResolveEscalations` (issue #1703): comma/space separated `owner/repo` (on) or `owner/repo=false` entries, case-insensitive. Applies to a dispatch for that repository that does NOT pass `autoResolveEscalations` explicitly, overriding the project default `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT`; an explicit run choice (including `false`) always wins. Source stays `default`. Unset ⇒ no repository default.",
+    default: "",
   },
   NANO_ESCALATION_SLA_TIMEOUT: {
     category: "env",
@@ -729,6 +751,14 @@ export function readEnvOr(
 // ---------------------------------------------------------------------------------------------
 
 export const WIRE_CONTRACTS = {
+  "relay.produce.processInstanceKey": {
+    category: "wire",
+    name: "relay.produce.processInstanceKey",
+    owner: "app/agentic/families/relay.family.ts",
+    semantics:
+      "Optional enrichment of the `relay.produce` frame (issue #1874): the harness that activated the job sends the job's owning engine `processInstanceKey`, so the relay scopes the stream's engine reconcile (#1509) from its first frame instead of racing the activation-poll attempt ledger. Read once per stream (the first non-blank value wins). Absent on older workers: the resolver then falls back to the attempt ledger and a keyed `/v2/jobs/search` by jobKey through the ONE `processInstanceOf` seam (app/agentic/element-instance.ts). Consume this ONE field — do not add a synonym.",
+    shape: '{ op: "produce", incarnation: number, stream: string, offset: number, chunk: string, processInstanceKey?: string }',
+  },
   "relay.produce": {
     category: "wire",
     name: "relay.produce",
@@ -787,6 +817,15 @@ export const WIRE_CONTRACTS = {
       "Batch of agent GitHub-call records the supervisor's `gh` broker POSTs to `/app/api/agentic/github-usage` (operation `ingestGithubAgentCalls`, issue #1345) so the Velocity \"GitHub quota\" panel can attribute the shared user quota to agents by command, job type and host. Authenticated like the other agentic routes: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET) when one is set. `command` is a NORMALISED class (`pr view`, `pr checks`, `issue comment`, `api graphql`, `api rest` — `ghCommandClass` in app/githubUsage.ts is the reference normaliser), never raw args. `pool` is the GitHub rate-limit pool spent, per the ONE per-command-class table `ghCommandPool` in app/githubUsage.ts (`core` for `api rest` and REST-backed porcelain such as `run *`, `workflow *`, `release *` except `release list`, `pr diff`; `graphql` by default, including the GraphQL-backed `release list` / `gist list` / `ruleset list`, issue #1429). `cost` is the points spent when the broker knows it (e.g. a GraphQL `rateLimit { cost }` or an `x-ratelimit-used` delta), omitted otherwise (counted, not costed). Each record is validated on its own: a bad record is rejected by index in the response `{accepted, rejected:[{index, error}]}` without breaking the batch. At most 5000 records per batch. Consume this ONE shape — do not re-declare a synonym.",
     shape:
       "{ records: Array<{ ts: string /* ISO */, host: string, worker: string, jobType: string, jobKey?: string, repo?: string, command: string /* normalised class */, pool: string, exitCode: number, rateLimited: boolean, durationMs: number, cost?: number }> } → { accepted: number, rejected: Array<{ index: number, error: string }> }",
+  },
+  "hostMemory.v1": {
+    category: "wire",
+    name: "hostMemory.v1",
+    owner: "app/hostMemory.ts (validateHostMemorySample, consumer); jwulf/c8ctl-plugin-nano supervisor (producer)",
+    semantics:
+      "Batch of simultaneous host-memory samples a worker host's supervisor POSTs to `/app/api/agentic/host-memory` (operation `ingestHostMemorySamples`, issue #1824) so Velocity Capacity can show host memory pressure, sampled concurrent worker RSS and swap per host — independent of per-command peak RSS. Worker-authenticated, fail-closed: `x-hook-secret` = NANO_AGENTIC_SECRET (falling back to NANO_PR_WEBHOOK_SECRET); no operator credential. Every field is REQUIRED; a metric the platform cannot read is `null`, never omitted or zeroed. Numbers are finite and nonnegative; byte/count fields are integers. `sampledAt` is UTC ISO (`…Z`), at most 5 min in the future and within the 30-day retention. `pressure` is the normalised `normal`/`warning`/`critical` (or null) and `pressureSource` names the platform signal it came from (required when pressure is set). `workerTreeRssBytes` is the summed RSS of the live worker process trees AT `sampledAt` — an estimate (shared pages count per process); `missingWorkerCount` workers could not be measured. `host` must be an enrolled worker host AND the host of the caller's per-host key (`x-host-key`, operator-provisioned with `npm run host-key:issue` and read from the supervisor config — there is no issuing endpoint; app/hostIdentity.ts, issue #1833); a sample for any other host is rejected. Unknown fields are rejected, so raw commands, paths or PID lists never cross. Duplicates per (host, sampledAt) are ignored; samples for one host must be ≥10s apart; ≤1000 samples per batch. An unsupported `version` is rejected per sample (mixed-version batches keep their v1 samples). The fixture docs/fixtures/host-memory-v1.json is the producer's conformance sample. Consume this ONE shape — do not re-declare a synonym.",
+    shape:
+      '{ samples: Array<{ version: 1, host: string, sampledAt: string /* UTC ISO */, source: string, totalBytes: number|null, availableBytes: number|null, workerTreeRssBytes: number|null, workerCount: number|null, missingWorkerCount: number|null, swapUsedBytes: number|null, swapInBytesPerSec: number|null, swapOutBytesPerSec: number|null, pressure: "normal"|"warning"|"critical"|null, pressureSource: string|null }> } → { accepted: number, duplicates: number, rejected: Array<{ index: number, error: string }> }',
   },
   DeliveryGraph: {
     category: "wire",
@@ -890,6 +929,14 @@ export const WIRE_CONTRACTS = {
 } as const satisfies Record<string, WireContract>;
 
 export const TYPE_CONTRACTS = {
+  ReleaseGateMode: {
+    category: "type",
+    name: "ReleaseGateMode",
+    owner: "app/deferredFollowUp.ts",
+    semantics:
+      "The per-repo release-gate policy for open deferred follow-ups (issue #1359): `approval` (the default: block the release on a release-approval human task) | `notes` (list them under Known limitations in the release notes). Resolved ONLY by `releaseGateMode` (app/deferredFollowUp.ts) from NANO_RELEASE_GATE_MODES; unlisted repos and unknown values fall back to `approval`, repo match case-insensitive. Consumed by app/releaseGate.ts. Every release path must reuse this resolver; do not add a second resolver or a synonym vocabulary.",
+    module: "app/deferredFollowUp.ts",
+  },
   ConflictStrategy: {
     category: "type",
     name: "ConflictStrategy",
@@ -897,6 +944,22 @@ export const TYPE_CONTRACTS = {
     semantics:
       "The per-repo policy for bringing a PR up to date with its base (issue #1537, #1626): `merge` (merge the base in, normal push, never a force-push) | `rebase` (rebase in place, force-push with lease). Resolved ONLY by `resolveConflictStrategy` / `resolveKnownConflictStrategy` (precedence NANO_CONFLICT_STRATEGY setting > DEFAULT_CONFLICT_STRATEGIES seed > base requires linear history > `merge`). On an unknown or failed detection `resolveConflictStrategy` falls back to `merge`, whereas `resolveKnownConflictStrategy` fails closed and returns `null` (so `behindBaseRemedy.ts` skips update-branch rather than risk a forbidden merge commit), seeded per run as the `conflictStrategy` + `conflictStrategyBrief` process variables (`conflictStrategyVars`, service.ts) and rendered for agents by the ONE `renderConflictStrategyBrief` — which, for fork PRs, fetches the base through the base-repository `nano-base` remote and passes `--repo` to `gh`. Agents never choose the strategy and a job result cannot override it. Do not add a second resolver, a parallel brief, or a synonym vocabulary.",
     module: "app/conflictStrategy.ts",
+  },
+  NormalizedIssueIntent: {
+    category: "type",
+    name: "NormalizedIssueIntent",
+    owner: "app/issueIntent.ts",
+    semantics:
+      "The ONE dependency-aware delivery intent shape (issue #1578, epic #1576): input `{ name, repository, baseBranch, issues: (number | { issue, id?, after? })[] }`, normalized by `parseIssueIntent` into `{ name, repository, baseBranch, issues: NormalizedIntentIssue[] }` where each entry carries its canonical `issue` number, `owner/repo#N` `ref`, optional `alias`, original input `path`, and resolved ascending de-duplicated `after` predecessor issue numbers (ALL must have merged). A number reference addresses an issue number, a string reference an alias; array order implies no dependency. Pure parse, no graph, no I/O. Every consumer (lowering, CLI, API) must import this shape and `parseIssueIntent` from app/issueIntent.ts; do not define a competing intent shape or a second parser.",
+    module: "app/issueIntent.ts",
+  },
+  IssueIntentErrorCode: {
+    category: "type",
+    name: "IssueIntentErrorCode",
+    owner: "app/issueIntent.ts",
+    semantics:
+      "The stable diagnostic-code vocabulary for an invalid issue-dependency intent (issue #1578, epic #1576), carried in `IssueIntentError { code, path, issue?, message }` by `IssueIntentResult` when `ok` is false. Codes: not_object | unknown_field | invalid_name | invalid_repository | invalid_base_branch | empty_issues | too_many_issues | invalid_entry | invalid_issue_number | invalid_alias | duplicate_issue | duplicate_alias | invalid_after | too_many_predecessors | invalid_ref | ambiguous_ref | unknown_ref | duplicate_predecessor | self_dependency | cycle. `path` is a JSON-path-like input location (e.g. `issues[3].after[1]`). Consumers branch on `code`, never on message text; extend this union rather than adding a synonym vocabulary.",
+    module: "app/issueIntent.ts",
   },
   ToolResourceParse: {
     category: "type",

@@ -9,7 +9,8 @@
 // rule ({@link shouldRelease}), and the GitHub I/O ({@link githubClaimIo}). The `pr.issue-claim` worker
 // is the single step every entry path drives — never a check copied into each operation.
 
-import { fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
+import type { ClosingIssueRef } from "./github.ts";
+import { fetchClosingIssues, fetchViewerLogin, ISSUE_BODY_TIMEOUT_MS, runGh, sameGithubLogin, useGh } from "./github.ts";
 import { githubFetch } from "./githubTransient.ts";
 
 /** Default bound on one "wait" answer to the issue-claim lock warning (feature.bpmn `claim-wait`
@@ -58,6 +59,8 @@ export interface ClaimIo {
   assignees(repo: string, issueNumber: number): Promise<string[] | null>;
   addAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
   removeAssignee(repo: string, issueNumber: number, login: string): Promise<boolean>;
+  /** The issues a PR closes on merge (issue #1667: the PR-target claim checks them too); `null` on failure. */
+  closingIssues?(repo: string, prNumber: number): Promise<ClosingIssueRef[] | null>;
 }
 
 const loginsOf = (j: unknown): string[] | null => {
@@ -110,6 +113,9 @@ export function githubClaimIo(token: string = process.env.GITHUB_TOKEN ?? "", ti
     async removeAssignee(repo, issueNumber, login) {
       return await writeAssignee("DELETE", repo, issueNumber, login);
     },
+    async closingIssues(repo, prNumber) {
+      return await fetchClosingIssues(repo, prNumber, token, timeoutMs);
+    },
   };
 
   async function writeAssignee(method: "POST" | "DELETE", repo: string, issueNumber: number, login: string): Promise<boolean> {
@@ -155,7 +161,10 @@ export interface ClaimLedger {
   /** The run's ledger state for the issue (`null` when it has no row). */
   state(runKey: string, repo: string, issueNumber: number): Promise<ClaimLedgerState | null>;
   /** Record `state`; with `instance`, also record the owning process instance (the acquirer). */
-  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState, instance?: string, priorHolders?: string[]): Promise<void>;
+  mark(runKey: string, repo: string, issueNumber: number, state: ClaimLedgerState, instance?: string, priorHolders?: string[], login?: string): Promise<void>;
+  /** The login that acquired the row (recorded with `claiming`), or `null` when unrecorded (issue #1687):
+   *  release removes only THAT login's assignment, never whichever login the app runs as now. */
+  claimLogin(runKey: string, repo: string, issueNumber: number): Promise<string | null>;
   /** The assignee set read BEFORE this run's acquisition write (recorded with `claiming`), or `null`
    *  when unrecorded. A replayed take-over yields to any login outside it (PR #1669 review). */
   priorHolders(runKey: string, repo: string, issueNumber: number): Promise<string[] | null>;
@@ -181,6 +190,10 @@ export interface ClaimRef {
   instance?: string;
   /** The acting job's launch generation (the run's seeded `launchedAt`); checked on acquisition. */
   launch?: string;
+  /** A claim-gate caller (PR #1792 review): a TRACKED row with neither a bound instance nor a launch
+   *  generation is a relaunch window in which a cancelled caller's delayed job is indistinguishable from
+   *  the replacement's, so the canonical fence FAILS such a job (retryable) instead of letting it acquire. */
+  requireBound?: boolean;
 }
 
 /** The result of one claim evaluation. */
@@ -190,6 +203,9 @@ export interface ClaimResult {
   holders: string[];
   /** Whether WE added our assignment during this run (sticky across re-checks). */
   claimedByUs: boolean;
+  /** For a PR-target hold caused by a closing issue (issue #1667): that issue (`owner/repo#N`), so the
+   *  lock warning names the actual claim instead of implying the PR itself is assigned. */
+  blocker?: string;
 }
 
 /** Evaluate (and, when free or on take-over, take) the claim on `repo#issueNumber`. `claimedByUs` is the
@@ -233,6 +249,15 @@ export async function claimIssue(
 /** Whether `ref`'s job belongs to a cancelled/replaced launch. The launch generation is persisted before
  *  the replacement instance exists, so it also fences the window where the run's `process_key` is still
  *  unbound (PR #1669 review): there, a job without the current launch token is never trusted. */
+/** The keyless relaunch-window fence (PR #1792 review): retryable, but a caller that already WROTE must
+ *  withdraw first, so it is a distinct type `withdrawIfStale` can recognise. */
+export class UnboundCallerError extends Error {
+  constructor(runKey: string) {
+    super(`issue.claim: caller run ${runKey} has no bound instance yet; retrying the claim once the relaunched run binds`);
+    this.name = "UnboundCallerError";
+  }
+}
+
 async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
   let launch: string | null;
   let current: string | null;
@@ -241,6 +266,9 @@ async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
     const run = await ref.ledger.currentRun(ref.runKey);
     launch = run?.launch ?? null;
     current = run?.instance ?? null;
+    if (ref.requireBound && run && launch === null && current === null) {
+      throw new UnboundCallerError(ref.runKey);
+    }
   } else {
     launch = ref.ledger.currentLaunch ? await ref.ledger.currentLaunch(ref.runKey) : null;
     current = ref.instance && ref.ledger.currentInstance ? await ref.ledger.currentInstance(ref.runKey) : null;
@@ -268,11 +296,23 @@ async function claimIssueUnlocked(
   // must never be re-owned through the process's sticky `claimedByUs` — a later assignment of our login
   // was made by someone else. Only a fresh acquisition below re-establishes ownership.
   const ledgerOwns = ledgerState === "claiming" || ledgerState === "held" || ledgerState === "release_pending";
-  const prior = ledgerState !== null ? ledgerOwns : opts.claimedByUs === true;
+  let prior = ledgerState !== null ? ledgerOwns : opts.claimedByUs === true;
   const self = await io.viewerLogin();
   if (!self) return { outcome: "unknown", holders: [], claimedByUs: prior };
+  // The row records ownership for the login that acquired it (issue #1687). After a credential change
+  // the current viewer is a different login: refuse to treat the old login's row as ours, untouched.
+  if (ref && ledgerOwns) {
+    const owner = await ref.ledger.claimLogin(ref.runKey, repo, issueNumber);
+    if (owner !== null && !sameGithubLogin(owner, self)) return { outcome: "unknown", holders: [], claimedByUs: true };
+  }
   const assignees = await io.assignees(repo, issueNumber);
   if (assignees === null) return { outcome: "unknown", holders: [], claimedByUs: prior };
+  // A previously acquired assignment that has disappeared is LOST (issue #1687): settle the row so a
+  // later manual assignment of our login is never treated as run-owned and removed on release.
+  if (ref && (ledgerState === "held" || ledgerState === "release_pending") && !assignees.some((a) => sameGithubLogin(a, self))) {
+    await ref.ledger.mark(ref.runKey, repo, issueNumber, "released");
+    prior = false;
+  }
   const others = assignees.filter((a) => !sameGithubLogin(a, self));
   const decision = decideClaim(assignees, self, opts.takeover === true);
   if (decision === "ours" && ref && (ledgerState === "release_pending" || (ledgerState === "claiming" && others.length > 0 && opts.takeover !== true))) {
@@ -312,14 +352,22 @@ async function claimIssueUnlocked(
     if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
     return { outcome: "ours", holders: [], claimedByUs: prior };
   }
-  if (decision === "held") return { outcome: "held", holders: assignees, claimedByUs: prior };
+  if (decision === "held") {
+    // Our login is absent and we will not write: an unverified `claiming` row owns nothing (issue #1687).
+    if (ref && prior) await ref.ledger.mark(ref.runKey, repo, issueNumber, "released");
+    return { outcome: "held", holders: assignees, claimedByUs: ref ? false : prior };
+  }
   // Re-fence right before the write (PR #1669 review): a reseed can land while the reads above await
   // GitHub, and a stale job must never assign the issue on a replacement's behalf.
   // Nothing is written to the shared ledger row: it may already belong to the replacement.
   if (ref && (await isStaleAcquirer(ref))) return { outcome: "unknown", holders: [], claimedByUs: false };
   // Record the intent BEFORE the write: if the POST lands but this job's completion is lost, the replay
   // (and the poller's release of an ended run) still knows this run added the assignment.
-  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance, assignees);
+  // A replayed `claiming` attempt keeps the holder set persisted BEFORE its original write (issue #1687):
+  // a contender that arrived since must fail the post-write check, never be absorbed as a prior holder.
+  const recorded = ref && ledgerState === "claiming" ? await ref.ledger.priorHolders(ref.runKey, repo, issueNumber) : null;
+  const preWrite = recorded ?? assignees;
+  if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "claiming", ref.instance, preWrite, self);
   // A write that GitHub CONFIRMS did not apply (a readable list without our login) owns nothing (PR #1669
   // review): clear ownership so teardown never removes an assignment a person makes later. Only an
   // ambiguous failure (the confirming read is unreadable) keeps `claiming` for recovery.
@@ -335,7 +383,7 @@ async function claimIssueUnlocked(
   // cancelled launch while the replacement waits on it.
   const stale = await withdrawIfStale(io, repo, issueNumber, self, ref);
   if (stale) return stale;
-  const before = new Set(assignees.map((a) => a.toLowerCase()));
+  const before = new Set(preWrite.map((a) => a.toLowerCase()));
   const after = await io.assignees(repo, issueNumber);
   // An unreadable verification must never certify the claim (PR #1669 review): leave the ledger
   // `claiming` so a replay re-verifies, and report `unknown` (fail-open: ambiguous ownership kept).
@@ -369,12 +417,21 @@ async function withdrawIfStale(
   self: string,
   ref: ClaimRef | undefined,
 ): Promise<ClaimResult | null> {
-  if (!ref || !(await isStaleAcquirer(ref))) return null;
+  if (!ref) return null;
+  // A binding cleared mid-write (PR #1792 review) must not skip cleanup: withdraw and settle, THEN fail.
+  let unbound: UnboundCallerError | null = null;
+  try {
+    if (!(await isStaleAcquirer(ref))) return null;
+  } catch (err) {
+    if (!(err instanceof UnboundCallerError)) throw err;
+    unbound = err;
+  }
   const removed = await io.removeAssignee(repo, issueNumber, self);
   // Settle the row only while it is still OURS (the replacement may have re-owned it since).
   if ((await ref.ledger.instance(ref.runKey, repo, issueNumber)) === (ref.instance ?? null)) {
     await ref.ledger.mark(ref.runKey, repo, issueNumber, removed ? "released" : "release_pending");
   }
+  if (unbound) throw unbound;
   return { outcome: "unknown", holders: [], claimedByUs: !removed };
 }
 
@@ -416,7 +473,9 @@ async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, c
   }
   const owned = claimedByUs || (ref ? await ref.ledger.owns(ref.runKey, repo, issueNumber) : false);
   if (!owned) return false;
-  const self = await io.viewerLogin();
+  // Release only the login that acquired the claim (issue #1687), never a different current viewer's.
+  const recordedLogin = ref ? await ref.ledger.claimLogin(ref.runKey, repo, issueNumber) : null;
+  const self = recordedLogin ?? (await io.viewerLogin());
   const assignees = self ? await io.assignees(repo, issueNumber) : null;
   let settled: boolean;
   if (!self || assignees === null) settled = false;
@@ -424,4 +483,34 @@ async function releaseUnlocked(io: ClaimIo, repo: string, issueNumber: number, c
   else settled = await io.removeAssignee(repo, issueNumber, self);
   if (ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, settled ? "released" : "release_pending");
   return settled;
+}
+
+/** The PR-target claim (issue #1667): the convergence entry claims the PR itself — GitHub's issue
+ *  assignee API covers PRs, so the SAME {@link claimIssue} acquisition and ledger apply, keyed by the PR
+ *  number under the loop's `prKey` — after checking the issues the PR closes. A closing issue assigned
+ *  only to other logins makes the PR `held` (the same lock warning) before we assign anything; a
+ *  take-over claims the PR regardless (the closing issues are never written — they belong to whichever
+ *  run claimed them). An unreadable closing-issue list is not a hold: the PR claim still decides. */
+export async function claimPr(
+  io: ClaimIo,
+  repo: string,
+  prNumber: number,
+  opts: { takeover?: boolean; claimedByUs?: boolean; ref?: ClaimRef } = {},
+): Promise<ClaimResult> {
+  if (opts.takeover !== true && io.closingIssues) {
+    const closing = await io.closingIssues(repo, prNumber);
+    const self = closing && closing.length > 0 ? await io.viewerLogin() : null;
+    if (closing && self) {
+      // Issue #1787: assignees ride the closingIssuesReferences query; any ref without them is read
+      // concurrently (never one after another), and the FIRST held issue in reference order blocks.
+      const lists = await Promise.all(closing.map((c) => (c.assignees ? Promise.resolve(c.assignees) : io.assignees(c.repo, c.number))));
+      for (const [i, c] of closing.entries()) {
+        const assignees = lists[i] ?? null;
+        if (assignees !== null && decideClaim(assignees, self) === "held") {
+          return { outcome: "held", holders: assignees, claimedByUs: opts.claimedByUs === true, blocker: `${c.repo}#${c.number}` };
+        }
+      }
+    }
+  }
+  return await claimIssue(io, repo, prNumber, opts);
 }

@@ -968,6 +968,25 @@ export interface StartPlanOptions {
   autoMerge?: boolean;
 }
 
+/** Canonicalise a seeded `probeTimeout` to a form FEEL `duration()` parses (PR #1739 review). FEEL
+ * accepts only day-time durations (`PnDTnHnMnS`) or pure year-month ones, so any calendar/week part
+ * (Y=365D, M=30D, W=7D) is folded into a single day count: `P1M5D` → `P35D`, `P1Y2M` → `P425D`,
+ * `P1M2DT6H` → `P32DT6H`. Anything not a valid ISO-8601 duration is rejected with a clear error, so
+ * only FEEL-parseable bounds reach plan-fanout.bpmn's preflight timers. */
+export function canonicalProbeTimeout(raw: string): string {
+  const v = raw.trim();
+  const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$/.exec(v);
+  if (!m || v === "P" || m[5] === "T" || /^PT?$/.test(v)) {
+    throw new Error(`probeTimeout must be an ISO-8601 duration (e.g. P2D, PT12H); got ${JSON.stringify(raw)}`);
+  }
+  const days = Number(m[1] ?? 0) * 365 + Number(m[2] ?? 0) * 30 + Number(m[3] ?? 0) * 7 + Number(m[4] ?? 0);
+  const time = m[5] ?? "";
+  if (days === 0 && !/[1-9]/.test(time)) {
+    throw new Error(`probeTimeout must be a positive duration; got ${JSON.stringify(raw)}`);
+  }
+  return days > 0 ? `P${days}D${time}` : `P${time}`;
+}
+
 /** Register a plan row (if new) and start the plan-fanout process. Idempotent on
  * planKey: a plan already in flight is not restarted. */
 export function startPlan(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions = {}) {
@@ -997,6 +1016,11 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
         "readinessPollEvery (see planLowering) before starting a gated dependent.",
     );
   }
+  // Validate + canonicalise the bound BEFORE any DB mutation: a rejected timeout (e.g. `P0D`) thrown
+  // after the plan row is inserted/reset would strand a `planning` row with no process key that blocks
+  // a corrected retry (`alreadyRunning`) and that the taskless-plan poller skips.
+  const seededProbeTimeout =
+    (opts.probeTimeout ?? "").trim() === "" ? null : canonicalProbeTimeout(opts.probeTimeout ?? "");
   const table = plans(data);
   const existing = await table.get(parsed.planKey);
   // ADR-0065: classify "already running" on the DERIVED terminal edge, not the base transient. An epic
@@ -1027,7 +1051,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
   const autoResolve =
     typeof opts.autoResolveEscalations === "boolean" && opts.autoResolveEscalationsSource === "default"
       ? { value: opts.autoResolveEscalations, source: "default" as const }
-      : resolveAutoResolveEscalations(opts.autoResolveEscalations);
+      : resolveAutoResolveEscalations(opts.autoResolveEscalations, process.env, parsed.repo);
   const token = existing?.blackboard_token ?? mintBlackboardToken();
   const bbUrl = blackboardUrl(token);
   if (existing) {
@@ -1162,7 +1186,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     // bound version. Seeded `null` here so a ROOT (which never runs the preflight) still resolves
     // the variable in that FEEL expression instead of raising an incident.
     readinessProbes: probes,
-    probeTimeout: opts.probeTimeout ?? null,
+    probeTimeout: seededProbeTimeout,
     probePollEvery: opts.probePollEvery ?? null,
     // The preflight probe worker (`pr.readiness-probe`) requires a non-blank `gateKey` correlation
     // key (it publishes `readiness-ready` on it). The typed `ReadinessProbeIn` envelope projects it
@@ -1241,6 +1265,14 @@ const IMPLEMENT_SLA = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "
 /** The `outcome` a plan carries when a human abandons it after its repo-lock wait timed out
  *  (plan-fanout.bpmn `lock-drain-escalation`, issue #1318). */
 export const PLAN_LOCK_ABANDONED_OUTCOME = "repo lock never drained (abandoned)";
+
+/** The `outcome` a plan carries when a human abandons its stalled producer-capability preflight
+ *  (plan-fanout.bpmn `readiness-escalation-pf`, issue #1303). */
+export const PLAN_READINESS_ABANDONED_OUTCOME = "producer capability never ready (abandoned)";
+
+/** The `outcome` a plan carries when a human cancels it because its epic issue is assigned only to
+ *  other logins (plan-fanout.bpmn `issue-claim-call` → `issue-claim-gate.bpmn`, issue #1668). */
+export const PLAN_CLAIM_CANCELLED_OUTCOME = "issue claimed elsewhere (cancelled)";
 
 /** Persist a human's lock-drain abandon on the EXACT plan incarnation the instance owns: a guarded CAS
  * on plan_key + process_key + a live base status, so a resubmitted plan is never clobbered and a

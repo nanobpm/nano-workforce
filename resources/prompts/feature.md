@@ -287,7 +287,9 @@ unmerged, it escalates to a human once. Do not commit speculative work for a par
 **Exception — epic (plan-fanout) slices.** When this prompt runs as a slice of a plan-fanout epic,
 the process does not park: reporting `waiting` there routes to a **human escalation** instead (no
 edge is recorded and nothing resumes automatically on merge). Report `waiting` the same way; a human
-then decides how the slice proceeds.
+then decides how the slice proceeds. When the parent PR belongs to a **sibling slice of the same wave**
+(its branch is `feat/<sibling task id>`), no human is asked: the plan is re-levelled so your slice
+depends on the sibling and re-runs in a later wave, after the sibling has merged.
 
 **Stacking is an explicit operator override, not the default.** Build on the parent's branch only
 when `variables.answer` or the operator custom instructions tell you to stack.

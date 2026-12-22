@@ -21,7 +21,7 @@ function realDb(statuses: Record<string, string>) {
     PRIMARY KEY (pr_key, depends_on_key))`);
   db.exec(readFileSync(fileURLToPath(new URL("../db/migrations/170_pr_overlaps.sql", import.meta.url)), "utf8"));
   db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, status TEXT)`);
-  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
+  db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM pull_requests`);
   for (const [k, s] of Object.entries(statuses)) db.prepare(`INSERT INTO pull_requests VALUES (?, ?)`).run(k, s);
   const q = {
     async exec(sql: string, params: unknown[] = []) {

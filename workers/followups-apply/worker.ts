@@ -18,7 +18,7 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   const v = job.variables;
   const prKey = str(v.followupPrKey);
   if (prKey === "") throw new Error("pr.followups-apply: blank followupPrKey");
-  const counts = recordReviewDecisions(app.data, prKey, { dispatch: str(v.dispatch), hold: str(v.hold), close: str(v.close) });
+  const counts = recordReviewDecisions(app.data, prKey, { dispatch: str(v.dispatch), hold: str(v.hold), close: str(v.close) }, new Date(), String(job.processInstanceKey), str(v.followupReviewClaim) || undefined);
   app.log.info("follow-up decisions recorded", { prKey, ...counts });
   return { approvedCount: counts.approved ?? 0, heldCount: counts.held ?? 0, closeCount: counts.close ?? 0 };
 };

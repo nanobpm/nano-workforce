@@ -38,7 +38,7 @@ export const RUN_TERMINAL_STATUS = {
 
 /** The `instanceTracking` tables that track a RUN (feature, convergence/merge loop, delivery graph,
  * plan/epic). Each MUST map `onTerminated` to {@link RUN_TERMINAL_STATUS}.outOfBandTerminate. */
-export const RUN_TRACKED_TABLES = ["pull_requests", "plans", "feature_runs", "delivery_graph_runs", "triage_runs"] as const;
+export const RUN_TRACKED_TABLES = ["pull_requests", "plans", "feature_runs", "delivery_graph_runs", "triage_runs", "release_gates"] as const;
 
 /** The `instanceTracking` tables that are bookkeeping over a run, not a run themselves: their
  * terminated edge settles a sub-record (`reviewed` / `settled`), not a run outcome. */
@@ -176,4 +176,37 @@ export async function removeRunCancellation(data: DataLayer, processKey: string)
 export async function readRunCancellation(data: DataLayer, processKey: string): Promise<RunCancellation | undefined> {
   const row = await data.table<RunCancellation>(RUN_CANCELLATIONS_TABLE, "process_key").get(processKey);
   return row ?? undefined;
+}
+
+/** Serialize the whole record → engine-cancel → commit/rollback sequence PER PROCESS KEY (PR #996
+ * review): two overlapping cancel requests for the same run used to interleave their provisional
+ * record write / engine cancel / rollback so a failed request could delete a successful request's
+ * provenance. A process-wide keyed mutex makes the sequence atomic per run without any cross-process
+ * locking (different keys still cancel concurrently). Exported for the race regression test, and shared with `pr.finalize` (issue #1366 review): its
+ * merge handoff runs under the owner's key so it is totally ordered with a cancel of that owner. */
+export const cancelKeyLocks = new Map<string, Promise<void>>();
+
+/** Test-only: drop every queued/acquired per-key lock so each test starts with a clean mutex map. */
+export function resetCancelKeyLocks(): void {
+  cancelKeyLocks.clear();
+}
+
+export async function withCancelKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prior = cancelKeyLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // Store and compare the SAME queued promise: comparing against `mine` (never the stored value) left
+  // every key in the map forever (unbounded growth; PR #996 review). A newer waiter replaces the entry,
+  // so the identity check also preserves its chain.
+  const queued = prior.then(() => mine);
+  cancelKeyLocks.set(key, queued);
+  await prior;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (cancelKeyLocks.get(key) === queued) cancelKeyLocks.delete(key);
+  }
 }

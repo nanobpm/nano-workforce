@@ -5,6 +5,9 @@
 //               via the bounded retry gate (no human, no remediation agent)
 //   • blocked — GitHub refused (conflict / failing gate / perms) → escalate to a human, who
 //               resolves it and replies to retry (the process re-arms and re-polls).
+//   • dead-end-base — the PR's base already landed (issue #899); this worker retargeted it onto the
+//               default branch → process replays its own commits (`senior:rebase`, when the old base
+//               was squash/rebase-merged) and re-arms the merge. A failed retarget is `blocked`.
 //   • deps-pending — a recorded dependency has not merged yet (re-checked under the dependency
 //               lock at land time, issue #1134) → process re-parks at `wait-deps`
 // HOW it lands is governed by the target repo's published merge protocol (#43): a `mergify-queue`
@@ -26,29 +29,55 @@ import { matchTags, tag } from "@nanobpm/urban/effect";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
 import { githubAssessmentCarryReader, postAssessmentCarried, postAssessmentCarriedStrict } from "../../app/assessmentCarry.ts";
-import { checkBaseTarget, classifyBaseGuard } from "../../app/baseGuard.ts";
+import {
+  advanceDeadEnd,
+  answerNamesHead,
+  bindLandingEvidence,
+  checkBaseTarget,
+  classifyBaseGuard,
+  DEAD_END_INTENT,
+  DEAD_END_REPLAY,
+  DEAD_END_RESOLVED,
+  type DeadEndDeps,
+  encodeDeadEndIntent,
+  encodeDeadEndReplay,
+  encodeDeadEndResolved,
+  escalatedHoldForJob,
+  escalationAckForJob,
+  landedElsewhereQuestion,
+  lastAckedResolution,
+  legacyResolvedUnbound,
+  pendingDeadEnd,
+  resolvedRearmForJob,
+  unprovenLandingQuestion,
+} from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
   classifyPrLiveness,
+  compareCommits,
   confirmMergedOnGitHub,
   enqueueViaComment,
   fetchBranchHead,
   fetchDraftHold,
-  fetchIsDraft,
+  fetchIsDraftOrThrow,
   fetchLatestCopilotReview,
+  fetchPrBase,
+  fetchPrCommitShas,
   fetchPrHead,
   fetchPrState,
   fetchReviewThreads,
   mergePr,
   type PrState,
   parseReviewOpenFindings,
+  prBaseRewritten,
   type ReviewThread,
   reconcileReviewOpenFindings,
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
+  updatePrBase,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -75,7 +104,7 @@ function parseCommentId(detail: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
-import { isReopenCloseConfirmed, parseReopenPending, releaseReopenMarker } from "../../app/mergeStage.ts";
+import { classifyClosedObservation, closedPrIsGone, MERGE_STAGE_LIVE_OWNER, readCloseIntent, reopenNwfClosed } from "../../app/closeIntent.ts";
 import { firstPendingDependency, withDependencyLock } from "../../app/overlapOrdering.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { abandonClosedPr } from "../../app/prTermination.ts";
@@ -94,7 +123,12 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.merge"];
 
 interface Out extends Record<string, unknown> {
-  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending";
+  mergeStatus: "merged" | "queued" | "blocked" | "retry" | "abandoned" | "review-pending" | "review-findings" | "deps-pending" | "dead-end-base";
+  /** Issue #899: on `dead-end-base`, whether the PR's own commits must be replayed onto the default
+   * branch (the old base was squash/rebase-merged), the old base, and the replay brief. */
+  deadEndRebase?: boolean;
+  deadEndBase?: string;
+  deadEndRebaseBrief?: string | null;
   /** On `retry`: true when the pass only waited out GitHub's advertised retry deadline (no merge
    * attempt was made), so the model does NOT charge it to the merge-attempt budget. */
   mergeCooldown?: boolean;
@@ -111,6 +145,9 @@ interface Out extends Record<string, unknown> {
   /** Issue #901: the failing-check count/names read at land time, for the fix-ci route. */
   attemptFailingChecks?: number;
   attemptFailingChecksList?: string;
+  /** Issue #898: on `blocked`, which guard refused the merge (`base-guard`, `github-refusal`, `uncertain-outcome`, …), so the
+   * escalation and engine variables name the cause directly. */
+  mergeBlockMethod?: string;
 }
 
 // The backstop's review reader — the SAME shape the converge-gate binds (`{ body, commitId }`,
@@ -131,6 +168,13 @@ export type MergeReviewReader = (repo: string, prNumber: number) => Promise<{ bo
 /** Absolute budget for the enqueue post phase: the 600 s `pr.merge` timeout (nano.app.json) minus the
  * 3 min confirmation wait and a safety margin. */
 export const ENQUEUE_POST_PHASE_BUDGET_MS = 6 * 60_000;
+
+/** Review #1793: ONE absolute deadline for a whole `pr.merge` invocation, anchored at job entry: the
+ * 600 s `pr.merge` timeout (nano.app.json) minus {@link MERGE_PERSIST_RESERVE_MS} kept free to persist
+ * the outcome. Every post-confirmation reconcile read (Mergify comments, merged-state verification)
+ * is capped against it, so slow retries plus the confirmation wait can never push them past the lease. */
+export const MERGE_PERSIST_RESERVE_MS = 30_000;
+export const MERGE_INVOCATION_BUDGET_MS = 600_000 - MERGE_PERSIST_RESERVE_MS;
 
 const defaultReadReview: MergeReviewReader = (repo, prNumber) =>
   fetchLatestCopilotReview(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
@@ -222,6 +266,8 @@ export function makeHandler(deps: {
   readIsDraft?: (repo: string, number: number, signal?: AbortSignal) => Promise<boolean | null>;
   /** Budget for each operator-hold GitHub read (default {@link HOLD_READ_BUDGET_MS}); a timeout holds. */
   holdReadBudgetMs?: number;
+  /** Retry bounds for the late draft-state re-read (issue #1743); tests shrink them. */
+  draftReadRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Canonical merged confirmation (state MERGED + mergedAt, issue #1221); tests stub it. */
   confirmMerged?: (repo: string, number: number, token: string) => Promise<boolean | null>;
   /** Issue #1052: carry an acceptance across merge-only heads. Omitted ⇒ exact-head only (unit fixtures). */
@@ -241,14 +287,24 @@ export function makeHandler(deps: {
   backstopRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; attemptBudgetMs?: number; sleep?: (ms: number) => Promise<void> };
   /** Deadline for each GitHub call inside the dependency lock (default {@link LOCK_IO_BUDGET_MS}). */
   lockIoBudgetMs?: number;
+  /** Whole-invocation budget (default {@link MERGE_INVOCATION_BUDGET_MS}); reconcile reads past it are `unknown`. */
+  invocationBudgetMs?: number;
   /** Merge-protocol loader (tests stub a hung read); defaults to {@link loadMergeProtocolChecked}.
    * Resolves `null` when the policy is UNREADABLE so the land fails closed instead of defaulting. */
   loadProtocol?: (repo: string, token: string, signal?: AbortSignal) => Promise<MergeProtocol | null>;
   /** Bounds for the Mergify enqueue-confirmation poll (issue #1165); tests shrink them. */
   /** Reopens a PR nwf closed for a fresh head run (issue #1257); tests inject it. */
-  reopen?: (repo: string, prNumber: number) => Promise<boolean>;
+  reopen?: (repo: string, prNumber: number, closedSinceMs: number, closedEventId?: number, stillOwns?: () => Promise<boolean>) => Promise<boolean>;
   /** Live PR-state reader for the post-refusal check re-read (issue #901); tests inject it. */
   readPrState?: (repo: string, prNumber: number) => Promise<PrState | null>;
+  /** Dead-end-base retarget + ancestry transport (issue #899); tests inject it. */
+  deadEnd?: DeadEndDeps;
+  /** Dead-end-base guard reader (issue #899); tests inject a confirmed/open base. */
+  checkBase?: typeof checkBaseTarget;
+  /** A merged base PR's own commit SHAs (issue #1777); tests inject them. */
+  landingCommits?: (repo: string, prNumber: number) => Promise<readonly string[] | null>;
+  /** Whether the child PR's base was force-pushed while it was open (issue #1777); `null` = unreadable. */
+  childBaseRewritten?: (repo: string, prNumber: number) => Promise<boolean | null>;
   enqueueConfirm?: {
     timeoutMs?: number;
     pollMs?: number;
@@ -262,15 +318,19 @@ export function makeHandler(deps: {
     deps.readIsDraft ??
     // Cancellable (issue #1430): the bounded caller's signal reaches the transport, so an abandoned
     // read never keeps running after the dependency lock is released.
-    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraft(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
+    ((r: string, n: number, signal?: AbortSignal) => fetchIsDraftOrThrow(r, n, process.env.GITHUB_TOKEN ?? "", undefined, signal));
   const holdBudgetMs = deps.holdReadBudgetMs ?? HOLD_READ_BUDGET_MS;
   const readThreads = deps.readThreads ?? defaultReadThreads;
   const readComments = deps.readComments ?? defaultReadComments;
   const confirmMerged = deps.confirmMerged ?? confirmMergedOnGitHub;
-  const reopen = deps.reopen ?? ((r: string, n: number) => reopenPullRequestWithRetry(r, n));
+  const reopen = deps.reopen ?? ((r: string, n: number, closedSinceMs: number, closedEventId?: number, stillOwns?: () => Promise<boolean>) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }));
   const carry = deps.carry ?? { reader: () => null, post: async () => {} };
   const readPrState =
     deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? ""));
+  // CONFIRMATION reads (PR #1791 review) must bypass the gh snapshot cache: a re-read that reuses `pre`'s
+  // cached CLOSED snapshot cannot see an operator reopen. Injected readers are preserved verbatim.
+  const confirmPrState =
+    deps.readPrState ?? ((r: string, n: number) => fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "", { fresh: true }));
   // Issue #901 (PR #1396 review): EVERY outcome carries an explicit `blockedByChecks`, so a later
   // non-CI `blocked` can never inherit a stale `true` from an earlier attempt's process variable.
   const lockIoMs = deps.lockIoBudgetMs ?? LOCK_IO_BUDGET_MS;
@@ -280,6 +340,7 @@ export function makeHandler(deps: {
     return r && r.mergeStatus === "blocked" ? { blockedByChecks: false, ...r } : r;
   };
   const attempt: AppJobHandler<In, Out> = async (job, app) => {
+  const invocationDeadline = (deps.enqueueConfirm?.now ?? Date.now)() + (deps.invocationBudgetMs ?? MERGE_INVOCATION_BUDGET_MS);
   const { prKey, repo, prNumber, round, abandonUrl } = job.variables;
   const token = process.env.GITHUB_TOKEN ?? "";
   const now = new Date().toISOString();
@@ -295,6 +356,8 @@ export function makeHandler(deps: {
     number: prNumber,
     round,
     abandonToken: abandonTokenFromUrl(abandonUrl),
+    // Bind the recovering job's instance as owner (issue #1366 review): insert-only, an existing owner is kept.
+    processKey: job.processInstanceKey != null ? String(job.processInstanceKey) : null,
   });
 
   // Idempotent already-merged short-circuit. When the poller routes an out-of-band-merged PR back
@@ -366,17 +429,20 @@ export function makeHandler(deps: {
       app.log.info("merge: stale merge job on a closed PR exits without mutating the replacement run", { prKey });
       return { mergeStatus: "abandoned" };
     }
-    // Only a LIVE owner holding a CONFIRMED-close marker may reopen: an intent-only marker (the close
-    // never provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
+    // Only a LIVE owner with a CONFIRMED close intent may reopen: an unconfirmed request (the close never
+    // provably landed) or a terminal/cancelled run never authorises reopening a closed PR.
     // `converged` is not excluded: the merge stage legitimately runs on a converged row.
     const liveStatus = tracked?.derived_status ?? row?.status ?? null;
     const ownerLive = row != null && liveStatus !== "abandoned" && liveStatus !== "merged";
-    const nwfClosedHead = ownerLive && isReopenCloseConfirmed(row?.fresh_head_run_head) ? parseReopenPending(row?.fresh_head_run_head ?? null) : null;
-    if (nwfClosedHead === null && ownerLive && parseReopenPending(row?.fresh_head_run_head ?? null) !== null) {
-      // An intent-only marker survives only an UNKNOWN close outcome (a disproven close releases it): the
+    // Issue #1782: the close+reopen intent is keyed by PR (not by run), read fresh here.
+    const intent = ownerLive ? await readCloseIntent(app.data, prKey) : null;
+    const closeKind = classifyClosedObservation(intent);
+    const nwfClosedHead = closeKind === "reopen" && intent !== null ? intent.head : null;
+    if (closeKind === "unknown") {
+      // An unconfirmed request survives only an UNKNOWN close outcome (a disproven close settles it): the
       // close may have been nwf's own, so neither reopen (no proof) nor abandon (it may be finished work).
       // Skip escalation only on a POSITIVE OPEN/MERGED re-check: an unreadable state escalates.
-      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      const again = classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null));
       if (again === "open" || again === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
@@ -389,16 +455,18 @@ export function makeHandler(deps: {
     if (nwfClosedHead === null) {
       // The poller may have reopened the PR (and replaced its marker) between `pre` and this read:
       // re-check liveness before abandoning, and retry if it is no longer closed.
-      const again = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
-      if (again !== "closed") return { mergeStatus: "retry", mergeCooldown: true };
+      // Fenced against a close intent committed during the re-read (PR #1791 review): the ONE shared
+      // transition-fenced gate decides, so nwf's own in-flight close never abandons the owner.
+      const reconfirm = async () => classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null)) === "closed";
+      const gone = ownerLive ? await closedPrIsGone(app.data, prKey, reconfirm, jobKey === "" ? undefined : jobKey) : await reconfirm();
+      if (!gone) return { mergeStatus: "retry", mergeCooldown: true };
     }
     if (nwfClosedHead !== null) {
-      // Capture the owner + marker this operation acts on BEFORE the awaited reopen.
+      // Capture the owner this operation acts for BEFORE the awaited reopen.
       const actedOwner = row?.process_key ?? null;
-      const actedMarker = row?.fresh_head_run_head ?? "";
-      if (await reopen(repo, prNumber).catch(() => false)) {
-        // Owner- and marker-conditional (PR #1673 review): a resubmission's marker is never clobbered.
-        await releaseReopenMarker(app.data, prKey, actedOwner, [actedMarker], nwfClosedHead).catch(() => 0);
+      // Bound to the confirmed close's evidence (PR #1780); none → fail closed (escalate below). Settles only
+      // the confirmed close this reopen answers (a newer nudge's intent is kept).
+      if (intent !== null && (await reopenNwfClosed(app.data, intent, reopen, repo, prNumber, MERGE_STAGE_LIVE_OWNER))) {
         // Superseded while the reopen was awaited (PR #1673 review): exit instead of retrying into
         // pr.arm-merge, which would re-stage the replacement run's PR.
         const nowOwner = (await app.data.table("pull_requests", "pr_key").find({ pr_key: prKey }).catch(() => []))[0]?.process_key;
@@ -411,15 +479,16 @@ export function makeHandler(deps: {
       }
       // Another actor may have reopened and merged it during the retry window: re-check before
       // escalating so a merged PR takes the merged short-circuit on the retry instead.
-      const after = classifyPrLiveness(await readPrState(repo, prNumber).catch(() => null));
+      const after = classifyPrLiveness(await confirmPrState(repo, prNumber).catch(() => null));
       // Only a POSITIVE OPEN/MERGED re-check skips escalation; `unknown` must not cycle silently.
       if (after === "open" || after === "merged") return { mergeStatus: "retry", mergeCooldown: true };
       return {
         mergeStatus: "blocked",
         status: "blocked",
         question:
-          "nwf closed this PR itself (close+reopen to trigger a fresh CI run on its head) and could not reopen it after retrying. " +
-          "The PR was NOT closed by a person and its work is not abandoned. Reopen it on GitHub, then reply to retry.",
+          "nwf closed this PR (close+reopen to trigger a fresh CI run on its head) but could not safely confirm or complete the reopen: " +
+          "it may have failed, or the PR may since have been closed again by a person, which nwf never overrides. " +
+          "If that later close was intentional, cancel this run; otherwise confirm reopening is wanted, reopen it on GitHub, then reply to retry.",
       };
     }
     // One canonical abandon writer (`abandonClosedPr`, app/service.ts) records the terminal `merges`
@@ -432,6 +501,9 @@ export function makeHandler(deps: {
       app.data,
       prKey,
       "PR was closed on GitHub without merging (e.g. superseded) — abandoning the merge loop",
+      // OWNER-bound (PR #1791 review): a resubmission that replaced this run since the ownership check
+      // above is a live run; its row and tasks must not be abandoned by this straggler.
+      ownerKey !== "" ? { expectedOwner: ownerKey } : {},
     );
     return { mergeStatus: "abandoned" };
   }
@@ -460,10 +532,22 @@ export function makeHandler(deps: {
   // the cheap LOCAL intent read runs immediately before the side effect.
   // Each remote read is BOUNDED (PR #1314 review): the worker holds the dependency lock, so a stalled
   // GitHub read must not wedge it (and the withdrawal pass waiting on that lock). Timeout = unknown = hold.
-  const remoteHold = async (): Promise<string | null> => {
-    const draft = await boundedRead((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs);
-    if (draft === null) return "draft state could not be re-read before landing";
-    if (draft && (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdBudgetMs)) !== false) return "the PR was put on a draft hold before landing";
+  // Issue #1743: an UNREADABLE draft state is a transient fault, not a human hold. Retry the bounded
+  // read with backoff (inside a total budget, so the dependency lock is never held unboundedly); only
+  // after the retries are exhausted does it fail closed — worded as a READ FAILURE with the cause.
+  // `deadlineAt` (PR #1744 review): when called inside a bounded enclosing phase (the enqueue retry's
+  // precondition re-check), the draft retry loop never outlives that phase.
+  const remoteHold = async (deadlineAt?: number, clock: () => number = Date.now): Promise<string | null> => {
+    const draftRead = await readDraftStateWithRetry((signal) => readIsDraft(repo, prNumber, signal), holdBudgetMs, {
+      ...deps.draftReadRetry,
+      ...(deadlineAt === undefined ? {} : { deadlineAt, now: clock }),
+    });
+    if (draftRead.value === null) {
+      return `${READ_FAILURE_PREFIX} draft state could not be re-read before landing after ${draftRead.attempts} attempt(s) (${draftRead.error}) — this is a GitHub read failure, not an operator hold`;
+    }
+    const draft = draftRead.value;
+    const holdReadMs = deadlineAt === undefined ? holdBudgetMs : Math.min(holdBudgetMs, deadlineAt - clock());
+    if (draft && (holdReadMs <= 0 || (await boundedRead((signal) => readDraftHold(repo, prNumber, signal), holdReadMs)) !== false)) return "the PR was put on a draft hold before landing";
     return null;
   };
   const intentHold = async (): Promise<string | null> => {
@@ -756,23 +840,230 @@ export function makeHandler(deps: {
   // GitHub only auto-retargets a PR when its base is *deleted* on merge; a merged-but-undeleted
   // base (typical in a stacked epic) stays the target and reads CLEAN, so nothing else catches it.
   // Best-effort: a transport hiccup leaves `deadEnd:false`, so this never blocks a valid merge.
-  const guard = await checkBaseTarget(repo, prNumber, token).catch(() => null);
-  if (guard && classifyBaseGuard(guard) === "decision-required") {
-    await app.data.table("merges", "id").insert({
+  const guard = await (deps.checkBase ?? checkBaseTarget)(repo, prNumber, token).catch(() => null);
+  // Issue #899: fix a dead end mechanically instead of escalating. The intent (the old base) is
+  // persisted in the audit BEFORE the retarget, so a redelivery after the retarget — or a replay
+  // agent that returned no status — resumes the replay instead of seeing a PR that already targets
+  // the default branch and landing the old base's commits. Each step is re-derived from GitHub.
+  const audit = app.data.table("merges", "id");
+  const blockedDeadEnd = async (detail: string, question: string): Promise<Out> => {
+    await audit.insert({ pr_key: prKey, outcome: "blocked", method: "base-guard", detail, at: now });
+    return { mergeStatus: "blocked", status: "blocked", mergeBlockMethod: "base-guard", question };
+  };
+  const auditRows = await audit.find({ pr_key: prKey }).catch(() => null);
+  // Fail closed: an unreadable audit could hide a pending replay, so never land past it.
+  if (auditRows === null) return { mergeStatus: "retry" };
+  const jobKey = job.jobKey == null ? "" : String(job.jobKey);
+  // The operator's reply to an unbound-intent escalation, after repairing the head (H1 -> H2), is an
+  // acknowledgment of the repaired head: re-bind the resolution to it once, so later head changes
+  // still reopen the recovery while the reply itself is not re-escalated.
+  // The ONE "an operator answered this escalation" test: the exact winning completion of this
+  // instance's `wait-merge-answer` (its ledger id rides the token as `completedCompletionId`), made by a
+  // human (or the steward) at/after the escalation. A new job key alone proves nothing (review r4998027594).
+  const answerCompletionId = Number(job.variables.completedCompletionId);
+  const answerRow =
+    Number.isInteger(answerCompletionId) && answerCompletionId > 0
+      ? await taskCompletions(app.data).get(answerCompletionId).catch(() => null)
+      : null;
+  // The answered user task must be THIS recovery's escalation (review r4998222397): the merge loop parks
+  // `wait-merge-answer` on the token's `question`, so a reply to a different escalation raised in between
+  // (e.g. a closer-look question from a redelivery after a failed completion) never releases the hold.
+  // `merge-esc-attempt` (merge-loop.bpmn) prefixes the worker's question before parking, so the reply
+  // carries the prefixed text: strip that one known prefix before comparing (review r4998461622).
+  const rawAnswered = typeof job.variables.question === "string" ? job.variables.question : "";
+  const answeredQuestion = rawAnswered.startsWith(MERGE_ESCALATION_PREFIX) ? rawAnswered.slice(MERGE_ESCALATION_PREFIX.length) : rawAnswered;
+  // Bind the verified completion to the EXACT user task the token resumed from: the engine stamps
+  // `completedUserTaskKey` on the resumed token, and the ledger row records the task it completed. A
+  // completion of any other task (a different escalation's, or an earlier park's) never matches, so the
+  // `question` compared above is provably the one parked on the answered task.
+  const answeredTaskKey = typeof job.variables.completedUserTaskKey === "string" ? job.variables.completedUserTaskKey.trim() : "";
+  const answeredSince = (escalatedAt: string, oldBase: string): boolean =>
+    answeredTaskKey !== "" &&
+    String(answerRow?.user_task_key ?? "") === answeredTaskKey &&
+    answeredQuestion === unboundIntentQuestion(oldBase, prNumber) &&
+    // The reply must name the head the operator verified (review r4998809875): a push between the reply
+    // and this job leaves a head the operator never saw, which must not be acknowledged.
+    answerNamesHead(
+      verifiedAssessmentAnswer(answerRow, {
+        elementId: PR_WAIT_MERGE_ANSWER_ELEMENT,
+        processInstanceKey: job.processInstanceKey != null ? String(job.processInstanceKey) : "",
+        parkedAt: escalatedAt,
+      }),
+      verifiedHead ?? null,
+    );
+  const ackBase = escalationAckForJob(auditRows, jobKey, verifiedHead ?? null, answeredSince);
+  if (ackBase !== null) {
+    const ackRow = {
       pr_key: prKey,
-      outcome: "blocked",
+      outcome: DEAD_END_RESOLVED,
       method: "base-guard",
-      detail: `base '${guard.base}' has already merged into '${guard.defaultBranch}' (dead-end target)`,
+      detail: encodeDeadEndResolved(ackBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, acked: true, ackCompletionId: answerCompletionId }),
+      at: now,
+    };
+    // Keep the row's real id: readers order by numeric id, so an id-less in-memory row would sort by
+    // array index and could fall before existing (higher-id) rows, reopening the acked recovery.
+    const inserted = await audit.insert(ackRow);
+    const maxId = auditRows.reduce<number>((m, r) => (typeof r.id === "number" && r.id > m ? r.id : m), 0);
+    const id = typeof inserted === "number" ? inserted : typeof inserted === "bigint" ? Number(inserted) : maxId + 1;
+    auditRows.push({ ...ackRow, id });
+  }
+  let pending = pendingDeadEnd(auditRows, jobKey, verifiedHead ?? null);
+  // Completions are reversible (review r4998809958): an ack cached by an earlier attempt is only as good
+  // as the completion behind it. Re-read it; a reverted, missing or unreadable one revokes the ack and
+  // the recovery is escalated again like an unbound intent (fail closed).
+  const priorAck = pending || ackBase !== null ? null : lastAckedResolution(auditRows);
+  if (priorAck !== null) {
+    const ackRow = priorAck.completionId === null ? null : await taskCompletions(app.data).get(priorAck.completionId).catch(() => null);
+    if (!ackRow || Number(ackRow.reverted) !== 0 || Number(ackRow.auto_applied ?? 0) !== 0) {
+      pending = { oldBase: priorAck.oldBase, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
+    }
+  }
+  if (guard && classifyBaseGuard(guard) === "decision-required") {
+    if (guard.landed === "landed-elsewhere") {
+      return await blockedDeadEnd(
+        `base '${guard.base}' merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+        landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+      );
+    }
+    // An unbound (legacy) intent on the same base is re-derived and re-bound here, never trusted.
+    if (pending?.oldBase !== guard.base || !pending.bound) {
+      // Pin the IMMUTABLE replay cutoff now, while the head still sits on the old base: the merge base
+      // of the old base and the head (the child's fork point). The old base's live tip is NOT a safe
+      // boundary — it can advance after the child branched or after it landed. Fail closed (retry,
+      // never land) when the cutoff cannot be established.
+      const cmp = verifiedHead
+        ? await (deps.deadEnd?.compare ?? ((r: string, b: string, h: string) => compareCommits(r, b, h, token)))(repo, guard.base, verifiedHead).catch(() => null)
+        : null;
+      const cutoff = cmp?.mergeBase && /^[0-9a-f]{40}$/.test(cmp.mergeBase) ? cmp.mergeBase : null;
+      if (cutoff === null) return { mergeStatus: "retry" };
+      // Issue #1777: bind the landing evidence to the base REVISION the child forked from — a merged
+      // PR from the base whose own commits contain the cutoff. Branch-name evidence alone misreads a
+      // reused branch name or a parent rewritten before its squash-merge; fail closed on either.
+      const bound = await bindLandingEvidence(
+        { prs: guard.prs ?? [], cutoff, defaultBranch: guard.defaultBranch },
+        (n) => (deps.landingCommits ?? ((r: string, x: number) => fetchPrCommitShas(r, x, token)))(repo, n),
+        () => (deps.childBaseRewritten ?? ((r: string, x: number) => prBaseRewritten(r, x, token)))(repo, prNumber),
+      );
+      if (bound === "landed-elsewhere") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' revision ${cutoff} merged into a branch other than '${guard.defaultBranch}'; not retargeted`,
+          landedElsewhereQuestion(repo, prNumber, guard.base, guard.defaultBranch),
+        );
+      }
+      if (bound === "unproven") {
+        return await blockedDeadEnd(
+          `base '${guard.base}' landing not provable for revision ${cutoff}; not retargeted`,
+          unprovenLandingQuestion(repo, prNumber, guard.base, guard.defaultBranch, cutoff),
+        );
+      }
+      await audit.insert({ pr_key: prKey, outcome: DEAD_END_INTENT, method: "base-guard", detail: encodeDeadEndIntent(guard.base, cutoff), at: now });
+      pending = { oldBase: guard.base, cutoff, dispatches: 0, dispatchedByCurrentJob: false, bound: true };
+    }
+  }
+  // A redelivery of the job that resolved-and-re-armed (its completion failed after the resolution
+  // insert) sees the default base and no pending recovery: replay the recorded re-arm, never land.
+  const replayedRearm = pending ? null : resolvedRearmForJob(auditRows, jobKey, verifiedHead ?? null);
+  if (replayedRearm !== null) {
+    return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: replayedRearm, deadEndRebaseBrief: null };
+  }
+  const unboundHold = pending ? null : escalatedHoldForJob(auditRows, answeredSince);
+  // A legacy resolution of an unbound intent (older code closed it, possibly skipping a needed replay)
+  // is held like an open unbound intent: escalate once, recording an `escalated` resolution.
+  const legacyResolved = pending || unboundHold !== null ? null : legacyResolvedUnbound(auditRows);
+  if (legacyResolved !== null) pending = { oldBase: legacyResolved, cutoff: null, dispatches: 0, dispatchedByCurrentJob: false, bound: false };
+  if (pending && !pending.bound) {
+    // Issue #1777: an intent recorded before landing evidence was bound to the revision (e.g. the PR
+    // was already retargeted by older code) cannot be revalidated: never resume it, escalate. The
+    // intent is closed for THIS head so the operator's reply (after checking the head) can proceed.
+    // The resolution is bound to THIS job (`escalated`): a redelivery after a failed completion replays
+    // the escalation below instead of landing; only a later job (after the operator's reply) proceeds.
+    await audit.insert({
+      pr_key: prKey,
+      outcome: DEAD_END_RESOLVED,
+      method: "base-guard",
+      detail: encodeDeadEndResolved(pending.oldBase, guard?.defaultBranch ?? "", verifiedHead ?? null, { rearm: false, jobKey, escalated: true }),
       at: now,
     });
-    return {
-      mergeStatus: "blocked",
-      status: "blocked",
-      question:
-        `This PR targets '${guard.base}', which has already merged into '${guard.defaultBranch}'. ` +
-        `Merging now would land into a dead-end branch and never reach '${guard.defaultBranch}'. ` +
-        `Retarget it (gh pr edit ${prNumber} --repo ${repo} --base ${guard.defaultBranch}), then reply to retry.`,
-    };
+    return await blockedDeadEnd(unboundIntentDetail(pending.oldBase), unboundIntentQuestion(pending.oldBase, prNumber));
+  }
+  if (unboundHold !== null) {
+    return await blockedDeadEnd(unboundIntentDetail(unboundHold), unboundIntentQuestion(unboundHold, prNumber));
+  }
+  if (pending) {
+    const open = pending;
+    if (!guard?.base || !guard.defaultBranch) {
+      // Fail closed: a pending replay must never land on an unresolved base read.
+      return { mergeStatus: "retry" };
+    }
+    const base = guard.base;
+    const defaultBranch = guard.defaultBranch;
+    // The retarget and the replay dispatch are GitHub side effects: run them under the dependency lock,
+    // after a LATE operator-hold re-check, so a hold placed during the review/base/audit reads above
+    // (intent withdrawn, PR re-drafted) refuses them without touching GitHub.
+    const step = await withDependencyLock(prKey, async (): Promise<Out | null> => {
+      const hold = await lateHold();
+      if (hold !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: hold, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${hold}. The dead-end base '${open.oldBase}' was not retargeted or replayed. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
+      // Every GitHub call here runs under the dependency lock, so each is bounded by `lockIoMs`
+      // (issue #1246): a timed-out compare reads as unknown (which fails closed in advanceDeadEnd).
+      const deadEndDeps: DeadEndDeps = deps.deadEnd ?? {
+        retarget: (r, n, b) => updatePrBase(r, n, b, token, lockIoMs),
+        compare: (r, b, h) => boundedRead((signal) => compareCommits(r, b, h, token, { signal }), lockIoMs),
+        readBase: (r, n) => boundedRead(() => fetchPrBase(r, n, token), lockIoMs),
+      };
+      // Re-read the LIVE base inside the lock: an operator may have re-stacked the PR onto another
+      // parent while this job waited for the lock / the hold check. Fail closed on an unreadable base.
+      const liveBase = deadEndDeps.readBase ? await deadEndDeps.readBase(repo, prNumber).catch(() => null) : base;
+      if (!liveBase) return { mergeStatus: "retry" };
+      const next = await advanceDeadEnd(
+        { repo, prNumber, oldBase: open.oldBase, cutoff: open.cutoff, defaultBranch, prBase: liveBase, head: verifiedHead ?? null, dispatches: open.dispatches },
+        deadEndDeps,
+      );
+      // advanceDeadEnd awaited GitHub (retarget, ancestry): a hold placed meanwhile must still stop
+      // the force-pushing replay handoff / re-arm.
+      const holdAfter = await lateHold();
+      if (holdAfter !== null) {
+        await audit.insert({ pr_key: prKey, outcome: "blocked", method: "operator-hold", detail: holdAfter, at: now });
+        return {
+          mergeStatus: "blocked",
+          status: "blocked",
+          mergeBlockMethod: "operator-hold",
+          question: `Merge refused: ${holdAfter}. Dead-end recovery of base '${open.oldBase}' was stopped before any replay. Release the hold and reply to retry, or cancel the run.`,
+        };
+      }
+      if (next.kind === "failed") {
+        return await blockedDeadEnd(`dead-end base '${open.oldBase}' could not be fixed automatically`, next.question);
+      }
+      if (next.kind === "replay") {
+        // Charge each handoff ONCE: a redelivery of this job (its completion failed) replays the
+        // recorded decision instead of inserting a second dispatch row.
+        if (!open.dispatchedByCurrentJob) {
+          await audit.insert({ pr_key: prKey, outcome: DEAD_END_REPLAY, method: "base-guard", detail: encodeDeadEndReplay(open.oldBase, jobKey), at: now });
+        }
+        return { mergeStatus: "dead-end-base", deadEndRebase: true, deadEndBase: open.oldBase, deadEndRebaseBrief: next.brief };
+      }
+      // Resolving a pending recovery ALWAYS re-arms, even when this pass did no retarget (`done`):
+      // a run interrupted after GitHub accepted the retarget but before this insert leaves only the
+      // intent, and its redelivery sees the PR already on the default branch. Landing then would skip
+      // the new base's readiness checks, so re-arm conservatively; the re-armed pass finds no pending
+      // recovery and lands normally.
+      await audit.insert({
+        pr_key: prKey,
+        outcome: DEAD_END_RESOLVED,
+        method: "base-guard",
+        detail: encodeDeadEndResolved(open.oldBase, defaultBranch, verifiedHead ?? null, { rearm: true, jobKey }),
+        at: now,
+      });
+      return { mergeStatus: "dead-end-base", deadEndRebase: false, deadEndBase: open.oldBase, deadEndRebaseBrief: null };
+    });
+    if (step !== null) return step;
   }
 
   // LAND-TIME DEPENDENCY RE-CHECK (issue #1134): an edge recorded after `deps-cleared` (an overlap
@@ -816,6 +1107,10 @@ export function makeHandler(deps: {
     // holds, the manual-UI protocol, Mergify enqueue failures and audit/head races are NOT — those
     // keep escalating even when an unrelated (optional) check is red.
     let checksRefusal = false;
+    // Issue #898: the cause of a `blocked` outcome, assigned at the branch that actually blocks — an
+    // operator hold, the manual-UI protocol, a Mergify enqueue failure, or a refusal GitHub returned to
+    // an issued merge call — so engine variables and the steward never mislabel a policy decision.
+    let blockMethod = "mergify-enqueue";
 
     if (method === "mergify-queue") {
       // Land via the repo's on-demand queue: post the enqueue comment; the poller's queued→landed
@@ -861,7 +1156,9 @@ export function makeHandler(deps: {
         const pendingRetryAt = [...prior]
           .filter(
             (r) =>
-              String(r.outcome ?? "") === "enqueue-abandoned" &&
+              // Issue #1241: an UNCERTAIN deferral keeps its `enqueue-posted` anchor row, which then
+              // carries GitHub's retry deadline too — it must gate a repost exactly like an abandoned one.
+              (String(r.outcome ?? "") === "enqueue-abandoned" || String(r.outcome ?? "") === "enqueue-posted") &&
               String(r.method ?? "") === "queue-comment" &&
               parseReviewHead(typeof r.detail === "string" ? r.detail : null) === verifiedHead,
           )
@@ -894,8 +1191,13 @@ export function makeHandler(deps: {
         // Mergify has not answered YET. Re-posting would duplicate the command while its ack is in
         // flight — resume awaiting the PRIOR command's reply instead. Only past the confirm bound is a
         // still-unanswered command treated as lost and re-posted.
+        // Review #1793: a prior attempt GitHub DEFERRED with a future retry deadline is not awaiting an
+        // ack — waiting out its confirm window would time out into a false `blocked`. Skip the wait so
+        // the queue-state reconcile (a positive Mergify report still parks on `queued`) and then the
+        // retry-deadline gate decide.
+        const priorDeferred = pendingRetryAt !== null && pendingRetryAt > clock();
         const priorAckPending =
-          priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
+          !priorDeferred && priorVerdict === "pending" && Number.isFinite(priorAt) && clock() - priorAt < confirmBoundMs;
         // The comment lookup can be slow (paginated): re-read the head AFTER it, so a push that
         // landed during the lookup can never get a queue command for an unreviewed head (fail closed).
         const headAfterLookup = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), lockIoMs);
@@ -912,12 +1214,43 @@ export function makeHandler(deps: {
                 priorComments.filter((c) => Math.max(Date.parse(c.createdAt), Date.parse(c.updatedAt ?? "") || 0) <= lookupAt),
               )
             : null;
+        // Review #1793: a `merged` report is evidence only when a FRESH, cancellable GitHub read
+        // confirms the PR merged — the ONE verification every queue-state reconcile goes through, so
+        // a stale merged report (1 s timestamp skew) or a cached OPEN snapshot can never decide it.
+        const verifyMergedReport = async (state: MergifyQueueState): Promise<MergifyQueueState> => {
+          if (state.kind !== "merged") return state;
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
+          const live = classifyPrLiveness(
+            await boundedRead(
+              (signal) =>
+                withGithubCancel(signal, () =>
+                  deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true }),
+                ),
+              phaseCappedTimeoutMs(lockIoMs, budget),
+            ).catch(() => null),
+          );
+          return live === "merged" ? state : { kind: "unknown" };
+        };
         const queueStateNow: MergifyQueueState =
           priorEnqueue !== undefined && priorComments !== null && !alreadyQueued && !priorAckPending
-            ? mergifyQueueState(priorComments, String(priorEnqueue?.at ?? ""))
+            ? await verifyMergedReport(mergifyQueueState(priorComments, String(priorEnqueue?.at ?? "")))
             : unscoped !== null && unscoped.kind === "queued"
             ? unscoped
             : { kind: "unknown" };
+        // Issue #1241: Mergify's current queue state for an escalation, scoped to `since` (bounded read;
+        // an unreadable lookup is `unknown`, never "not queued").
+        // `since` undefined = no enqueue of ours to scope to: read the newest report unscoped; a
+        // `merged` report counts only when the fresh GitHub read confirms the merge (review #1793).
+        const currentQueueState = async (since: string | undefined): Promise<MergifyQueueState> => {
+          // Capped against the shared invocation deadline (review #1793): after the retries and the
+          // confirmation wait this read (plus the merged verification) must still leave time to persist.
+          const budget = invocationDeadline - clock();
+          if (budget <= 0) return { kind: "unknown" };
+          const cs = await boundedRead((signal) => readComments(repo, prNumber, signal), phaseCappedTimeoutMs(lockIoMs, budget)).catch(() => null);
+          if (cs === null) return { kind: "unknown" };
+          return verifyMergedReport(mergifyQueueState(cs, since));
+        };
         if (priorComments === null) {
           // The comment lookup is unreadable: never post blind — a prior same-head command may be
           // awaiting its reply, or a maintainer may already have queued the PR (review #1220).
@@ -950,12 +1283,20 @@ export function makeHandler(deps: {
           if (v.kind === "confirmed") {
             outcome = "queued";
             detail = `already enqueued for this head (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-          } else {
+          } else if (v.kind === "rejected") {
             outcome = "blocked";
-            detail =
-              v.kind === "rejected"
-                ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+            detail = `Mergify rejected the enqueue command "${comment}": ${v.detail}`;
+          } else {
+            // Issue #1241 (replay path): mirror the fresh-post path — re-read Mergify's status before
+            // escalating, so a PR Mergify queued during the wait is not falsely escalated.
+            const state = await currentQueueState(String(priorEnqueue?.at ?? ""));
+            if (state.kind === "queued" || state.kind === "merged") {
+              outcome = "queued";
+              detail = `already enqueued for this head (${state.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+            } else {
+              outcome = "blocked";
+              detail = `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue; ${describeQueueState(state)}`;
+            }
           }
         } else if (queueStateNow.kind === "queued" || queueStateNow.kind === "merged") {
           // Never post a second `@mergifyio queue` while the PR is already in the queue (issue
@@ -999,7 +1340,8 @@ export function makeHandler(deps: {
               .update(Number(enqueueRowId), { outcome: "enqueue-abandoned", detail: `not posted: ${holdBeforePost}` })
               .catch(() => undefined);
             outcome = "blocked";
-            detail = `operator hold: ${holdBeforePost}`;
+            blockMethod = "operator-hold";
+            detail = holdDetail(holdBeforePost);
           } else if (headBeforePost === null || headBeforePost.trim() !== verifiedHead) {
             await app.data
               .table("merges", "id")
@@ -1035,7 +1377,7 @@ export function makeHandler(deps: {
               // A retry can come minutes later: re-check the head before each one so a push during the
               // backoff never gets a queue command for an unreviewed head.
               beforeRetry: async () => {
-                const hold = await remoteHold();
+                const hold = await remoteHold(postPhaseDeadline, clock);
                 if (hold !== null) return hold;
                 const h = await boundedRead((signal) => readHeadSha(repo, prNumber, undefined, { signal, throwOnError: true }), phaseCappedTimeoutMs(lockIoMs, postPhaseDeadline - clock()));
                 if (h === null) return "head could not be re-read before retrying the enqueue command";
@@ -1062,7 +1404,16 @@ export function makeHandler(deps: {
             if (!postOutcome.ok && "deferred" in postOutcome) {
               // Not a known failure: defer to a later pass. An UNCERTAIN post keeps its write-ahead row
               // (`enqueue-posted`) as the anchor so reconciliation finds it instead of a blind repost.
-              if (!postOutcome.uncertain) {
+              if (postOutcome.uncertain) {
+                // Issue #1241: keep the anchor row (`enqueue-posted`) but persist GitHub's advertised
+                // retry deadline on it, so a later pass never reposts before the rate-limit reset.
+                if (postOutcome.retryAt !== null) {
+                  await app.data
+                    .table("merges", "id")
+                    .update(Number(enqueueRowId), { detail: `${enqueueRow("").detail}${retryAtToken(postOutcome.retryAt)}` })
+                    .catch(() => undefined);
+                }
+              } else {
                 await app.data
                   .table("merges", "id")
                   .update(Number(enqueueRowId), {
@@ -1086,8 +1437,19 @@ export function makeHandler(deps: {
                   detail: `not retried: ${postOutcome.reason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              outcome = "retry";
-              detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              // remoteHold's draft retry is bounded by postPhaseDeadline (its timer is armed after, and
+              // never longer than, the enclosing one), so a stalled draft read surfaces as its own
+              // READ_FAILURE veto rather than as the enclosing phase's timeout.
+              const abortReason = postOutcome.reason;
+              if (abortReason.startsWith(READ_FAILURE_PREFIX)) {
+                // An exhausted draft re-read (issue #1743) is a GitHub read failure the bounded retry
+                // already gave up on: escalate it with its cause instead of looping as retryable.
+                outcome = "blocked";
+                detail = holdDetail(abortReason);
+              } else {
+                outcome = "retry";
+                detail = `${postOutcome.reason}; re-verifying before enqueue`;
+              }
             } else if (!ok) {
               const failReason = postOutcome.ok ? "unknown" : postOutcome.reason;
               // Correct the write-ahead row: the command was never posted, so it must neither audit as
@@ -1099,8 +1461,19 @@ export function makeHandler(deps: {
                   detail: `post failed: "${comment}" — ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`,
                 })
                 .catch(() => undefined);
-              outcome = "blocked";
-              detail = `failed to post enqueue comment "${comment}": ${failReason}`;
+              // Issue #1241: the escalation must reflect the REAL queue state — a maintainer (or a
+              // landed-but-unacknowledged earlier command) may have queued the PR meanwhile.
+              // Review #1793: the failed POST is not an enqueue, so it must not be the cutoff — a report
+              // that predates it (a maintainer queueing during the head lookup, an earlier dequeue) is
+              // the real state. Scope to the last ACTUAL same-head enqueue, else read unscoped.
+              const state = await currentQueueState(priorEnqueue !== undefined ? String(priorEnqueue.at ?? "") : undefined);
+              if (state.kind === "queued" || state.kind === "merged") {
+                outcome = "queued";
+                detail = `already in the Mergify queue (${state.detail}) although posting "${comment}" failed: ${failReason} ${reviewHeadToken(verifiedHead ?? "")}`;
+              } else {
+                outcome = "blocked";
+                detail = `failed to post enqueue comment "${comment}": ${failReason}; ${describeQueueState(state)}`;
+              }
             } else {
               // Never ASSUME the enqueue took (issue #1165): confirm it from Mergify's reply, and escalate
               // with the specific reason now rather than after the 1 h landing timeout.
@@ -1116,12 +1489,20 @@ export function makeHandler(deps: {
               if (v.kind === "confirmed") {
                 outcome = "queued";
                 detail = `enqueued via "${comment}" (Mergify confirmed: ${v.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
-              } else {
+              } else if (v.kind === "rejected") {
                 outcome = "blocked";
-                detail =
-                  v.kind === "rejected"
-                    ? `Mergify rejected the enqueue command "${comment}": ${v.detail}`
-                    : `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue`;
+                detail = `Mergify rejected the enqueue command "${comment}": ${v.detail}`;
+              } else {
+                // Issue #1241: no acknowledgement in the window — re-read Mergify's status before
+                // escalating, so the question names the actual queue state.
+                const state = await currentQueueState(posted.at);
+                if (state.kind === "queued" || state.kind === "merged") {
+                  outcome = "queued";
+                  detail = `enqueued via "${comment}" (${state.detail}) ${reviewHeadToken(verifiedHead ?? "")}`;
+                } else {
+                  outcome = "blocked";
+                  detail = `posted "${comment}" but ${v.detail}, so the PR is not confirmed to be in the merge queue; ${describeQueueState(state)}`;
+                }
               }
             }
           }
@@ -1132,6 +1513,7 @@ export function makeHandler(deps: {
       // The repo requires a human to click Merge (`land.method=ui`); the app can't. This is the
       // only decision-required land method — escalate rather than pretend.
       outcome = "blocked";
+      blockMethod = "manual-ui";
       detail = "repo merge protocol requires a manual UI merge (land.method=ui)";
       auditMethod = "ui";
     } else {
@@ -1163,7 +1545,7 @@ export function makeHandler(deps: {
       try {
         const holdAfterReserve = holdBeforeMerge ?? (await intentHold());
         if (holdAfterReserve !== null) {
-          res = { outcome: "blocked" as const, detail: `operator hold: ${holdAfterReserve}`, uncertain: false };
+          res = { outcome: "blocked" as const, detail: holdDetail(holdAfterReserve), uncertain: false };
         } else {
           attempted = true;
           // Cancellable deadline (issue #1246) — the transport is killed/aborted at `lockIoMs`; the race
@@ -1202,6 +1584,9 @@ export function makeHandler(deps: {
       // reservation is kept: never route it to a branch-modifying fix-ci (PR #1396 review).
       // A refusal with a KNOWN non-CI cause (merge conflict, draft) is never a checks refusal either:
       // fix-ci cannot clear a conflict, even while an optional check is red (PR #1396 review).
+      // A timeout / 5xx (`uncertain`) is NOT a refusal: GitHub may already have armed the merge, so name
+      // it `uncertain-outcome` rather than a false `github-refusal` cause (PR #1737 review).
+      blockMethod = !res ? "no-transport" : !attempted ? "operator-hold" : res.uncertain === true ? "uncertain-outcome" : "github-refusal";
       checksRefusal = attempted && res?.outcome === "blocked" && res.uncertain !== true && res.nonCiRefusal !== true;
       detail = res?.detail ?? "no GitHub transport available (configure gh or GITHUB_TOKEN)";
       auditMethod = outcome === "queued" ? "queue" : MERGE_METHOD;
@@ -1233,6 +1618,9 @@ export function makeHandler(deps: {
       blocked: async (o) => ({
         mergeStatus: "blocked",
         status: "blocked",
+        // PR #1744 review: ONE derivation for every path — an exhausted draft read (native, enqueue
+        // pre-post or enqueue retry) is a read failure, never an operator hold or a Mergify block.
+        mergeBlockMethod: o.detail.startsWith(READ_FAILURE_PREFIX) ? "read-failure" : blockMethod,
         ...landTimeFailingChecks(
           checksRefusal
             ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
@@ -1284,6 +1672,72 @@ async function withinDeadline<T>(
   return await Promise.race([run(ctl.signal).then((value) => ({ done: true as const, value })), expired]).finally(() => clearTimeout(timer));
 }
 
+/** Marks a late-hold reason that is an unreadable input, not a human hold (issue #1743). */
+export const READ_FAILURE_PREFIX = "read failure:";
+
+/** The audit/escalation detail for a late-hold reason: a read failure is NOT labelled an operator hold. */
+export function holdDetail(reason: string): string {
+  return reason.startsWith(READ_FAILURE_PREFIX) ? reason : `operator hold: ${reason}`;
+}
+
+/**
+ * Issue #1743: re-read the live draft flag, retrying a failed/timed-out read with capped exponential
+ * backoff inside `totalBudgetMs` (default 2× the per-read budget). Resolves the first definite value,
+ * or `null` with the last error once the attempts or the budget are exhausted (fail closed).
+ */
+export async function readDraftStateWithRetry(
+  read: (signal: AbortSignal) => Promise<boolean | null>,
+  perReadBudgetMs: number,
+  opts: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number; totalBudgetMs?: number; deadlineAt?: number; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ value: boolean | null; attempts: number; error: string }> {
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 3);
+  const base = opts.baseDelayMs ?? 1_000;
+  const cap = opts.maxDelayMs ?? 4_000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? Date.now;
+  // PR #1744 review: an ENCLOSING deadline (e.g. the enqueue post phase) bounds the whole loop too, so
+  // no draft read is started — or left running — after the enclosing operation has given up.
+  const ownDeadline = now() + (opts.totalBudgetMs ?? perReadBudgetMs * 2);
+  const deadline = opts.deadlineAt === undefined ? ownDeadline : Math.min(ownDeadline, opts.deadlineAt);
+  let error = "unknown error";
+  let attempts = 0;
+  while (attempts < maxAttempts) {
+    const budget = Math.min(perReadBudgetMs, deadline - now());
+    // Without an enclosing deadline the first read always runs (its own budget may be 0 in tests).
+    if (budget <= 0 && (attempts > 0 || opts.deadlineAt !== undefined)) {
+      if (attempts === 0) error = "the enclosing time budget was exhausted before the read";
+      break;
+    }
+    attempts++;
+    const r = await boundedReadDetailed(read, Math.max(0, budget));
+    if (r.ok && r.value !== null) return { value: r.value, attempts, error: "" };
+    error = r.ok ? "the read returned no value" : r.error;
+    if (attempts < maxAttempts) {
+      const delay = Math.min(cap, base * 2 ** (attempts - 1));
+      if (now() + delay >= deadline) break;
+      await sleep(delay);
+    }
+  }
+  return { value: null, attempts, error };
+}
+
+/** Like {@link boundedRead}, but reports WHY a read produced no value (error or timeout). */
+async function boundedReadDetailed<T>(read: (signal: AbortSignal) => Promise<T>, budgetMs: number): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ctl = new AbortController();
+  const expired = new Promise<{ ok: false; error: string }>((r) => {
+    timer = setTimeout(() => {
+      ctl.abort();
+      r({ ok: false, error: `timed out after ${budgetMs} ms` });
+    }, Math.max(0, budgetMs));
+  });
+  const run = read(ctl.signal).then(
+    (value): { ok: true; value: T } => ({ ok: true, value }),
+    (e: unknown): { ok: false; error: string } => ({ ok: false, error: e instanceof Error ? e.message : String(e) }),
+  );
+  return await Promise.race([run, expired]).finally(() => clearTimeout(timer));
+}
+
 /** Race a read against a real-time budget; a read that errors or overruns resolves to `null`. */
 async function boundedRead<T>(read: (signal: AbortSignal) => Promise<T>, budgetMs: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1317,4 +1771,27 @@ export function landTimeFailingChecks(
     attemptFailingChecks: st.failingChecks,
     attemptFailingChecksList: st.failingCheckNames.join("\n"),
   };
+}
+
+/** The prefix merge-loop.bpmn's `merge-esc-attempt` puts on a worker-provided blocked question
+ * (pinned to the BPMN by a test in worker.test.ts). */
+export const MERGE_ESCALATION_PREFIX = "This PR cannot be merged and needs a human decision. ";
+
+function unboundIntentDetail(oldBase: string): string {
+  return `dead-end intent for base '${oldBase}' predates landing-evidence binding; not resumed`;
+}
+
+function unboundIntentQuestion(oldBase: string, prNumber: number): string {
+  return (
+    `Dead-end base: a recovery for this PR from '${oldBase}' was recorded by an older merge loop without proof of its replay boundary, ` +
+    `so it will not be resumed automatically. Make sure PR #${prNumber} contains only its own commits on top of its current base, then reply with a line that is exactly ` +
+    `'checked <sha>' naming the head SHA you checked: any other reply, or one that does not name the PR's current head, is not taken as an acknowledgment.`
+  );
+}
+
+/** Issue #1241: the escalation clause naming Mergify's actual queue state (never assumed). */
+export function describeQueueState(state: MergifyQueueState): string {
+  return state.kind === "unknown"
+    ? "Mergify's current queue state is unknown (no current status report, or the comments could not be read)"
+    : `Mergify reports the PR ${state.kind === "left" ? "left the queue" : state.kind}: ${state.detail}`;
 }
