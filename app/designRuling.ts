@@ -19,6 +19,7 @@ import type { DataLayer, GatewayDataSource } from "@nanobpm/urban";
 import { adjudicationFingerprint } from "./adjudications.ts";
 import { isCapEscalationQuestion } from "./capReconcile.ts";
 import { assessmentHeadFromQuestion, NEEDS_CLOSER_LOOK } from "./humanAssessment.ts";
+import { markdownProseLines } from "./operatorFeedback.ts";
 import { serialSection } from "./serialTx.ts";
 
 /** The escalation kinds whose operator answer is a design ruling. */
@@ -42,7 +43,9 @@ export function designRulingKind(question: string | null | undefined): DesignRul
 /** Pure: the contested file a churn question names (`` on `path` across ``), or undefined. */
 export function designRulingFile(question: string | null | undefined): string | undefined {
   if (typeof question !== "string") return undefined;
-  const m = /finding\(s\) on `([^`\n]+)` across/u.exec(question);
+  // Only the CURRENT question: an appended live-rulings section quotes older churn questions, whose
+  // file must never be attributed to this ruling (#1899 review).
+  const m = /finding\(s\) on `([^`\n]+)` across/u.exec(stripDesignRulings(question));
   return m ? m[1] : undefined;
 }
 
@@ -60,7 +63,9 @@ export function supersededRulingIds(answer: string | null | undefined): number[]
   if (typeof answer !== "string") return [];
   const out = new Set<number>();
   const re = /^[ \t]*(?:[-*][ \t]+)?(?:supersedes?|replaces?|overrides?)[ \t]+(?:rulings?[ \t]+)?(R\d+(?:[ \t]*(?:,|and|&)[ \t]*R\d+)*)[ \t]*\.?[ \t]*$/gimu;
-  for (const m of answer.matchAll(re)) {
+  // Only rendered prose counts: a directive inside a fenced/indented code example, an HTML quote or
+  // an inline-code span is an illustration, never a replacement (#1899 review).
+  for (const m of markdownProseLines(answer).join("\n").matchAll(re)) {
     for (const id of m[1].matchAll(/R(\d+)/giu)) out.add(Number(id[1]));
   }
   return [...out].filter((n) => Number.isSafeInteger(n) && n > 0);
@@ -155,6 +160,8 @@ export async function recordDesignRuling(
     adjudicatorKind: string | undefined;
     /** True when the winning completion is an auto-applied replay or a reverted completion. */
     notFirstHand?: boolean | undefined;
+    /** The winning completion's ledger id, linked to a replacement adjudication it installs. */
+    sourceCompletionId?: number | undefined;
   },
 ): Promise<boolean> {
   const by = input.adjudicatorId?.trim();
@@ -175,7 +182,14 @@ export async function recordDesignRuling(
     ]);
     // The replaced decision must not be replayed to a re-raised copy of its question (#1899 review).
     const q = rows[0]?.question;
-    if (typeof q === "string") {
+    if (typeof q === "string" && adjudicationFingerprint(q) === adjudicationFingerprint(input.question)) {
+      // The SAME question answered anew: the replacement answer becomes its replayable decision
+      // (overwriting the old answer or reviving a tombstone), in this same transaction (#1899 review).
+      await db.exec(
+        `UPDATE "pr_adjudications" SET "answer" = ?, "adjudicated_by" = ?, "adjudicated_kind" = 'human', "adjudicated_at" = ?, "source_completion_id" = ?, "invalidated_at" = NULL WHERE "pr_key" = ? AND "question_fingerprint" = ?`,
+        [input.answer.trim(), by, new Date().toISOString(), input.sourceCompletionId ?? null, input.prKey, adjudicationFingerprint(q)],
+      );
+    } else if (typeof q === "string") {
       await db.exec(`UPDATE "pr_adjudications" SET "invalidated_at" = ? WHERE "pr_key" = ? AND "question_fingerprint" = ? AND "invalidated_at" IS NULL`, [
         new Date().toISOString(),
         input.prKey,
@@ -196,14 +210,12 @@ export async function recordDesignRuling(
   return true;
 }
 
-/** The longest decided question rendered with a ruling (keeps the brief bounded). */
-const QUESTION_LIMIT = 600;
-
 function describe(r: DesignRuling): string {
   const where = r.file ? ` on \`${r.file}\`` : "";
   const when = r.at ? ` at ${r.at}` : "";
   const answer = r.answer.replace(/\r?\n/gu, "\n  ");
-  const q = r.question.length > QUESTION_LIMIT ? `${r.question.slice(0, QUESTION_LIMIT)}…` : r.question;
+  // The FULL decided question: a cut could drop the option an answer like `(c)` refers to (#1899 review).
+  const q = r.question;
   const question = q === "" ? "" : `\n  Question: ${q.replace(/\r?\n/gu, "\n  ")}\n  Answer:`;
   return `- **${rulingId(r.id)}** (${r.kind}${where}, round ${r.round}, by ${r.by}${when}):${question} ${answer}`;
 }

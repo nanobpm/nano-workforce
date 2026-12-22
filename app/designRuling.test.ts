@@ -11,6 +11,7 @@ import { adjudicationFingerprint } from "./adjudications.ts";
 import { RESERVED_COMPLETION_VARIABLES } from "./agentCompletion.ts";
 import {
   DESIGN_RULINGS_SECTION,
+  designRulingFile,
   designRulingHistory,
   designRulingKind,
   designRulingsBrief,
@@ -49,6 +50,23 @@ test("supersededRulingIds: only an explicitly NAMED ruling is replaced", () => {
   assertEquals(supersededRulingIds("\"supersedes R12\""), []);
   assertEquals(supersededRulingIds("Actually do the opposite of what I said before."), []);
   assertEquals(supersededRulingIds("R12 is fine"), []);
+  // Markdown examples never retire a ruling: fenced, tilde-fenced and indented code (#1899 review).
+  assertEquals(supersededRulingIds("Keep R12.\n```\nsupersedes R12\n```"), []);
+  assertEquals(supersededRulingIds("Keep R12.\n~~~\nsupersedes R12\n~~~"), []);
+  assertEquals(supersededRulingIds("Keep R12. For example:\n\n    supersedes R12\n"), []);
+  assertEquals(supersededRulingIds("```\nexample\n```\nsupersedes R12"), [12]);
+});
+
+test("designRulingFile ignores files named by the appended live-rulings section", () => {
+  const ruling = { id: 3, kind: "churn", round: 2, file: "app/x.ts", by: "o", at: null, answer: "A", question: CHURN_Q, supersededBy: null };
+  assertEquals(designRulingFile(withDesignRulings(CLOSER_Q, [ruling])), undefined);
+  assertEquals(designRulingFile(withDesignRulings(CHURN_Q, [ruling])), "app/x.ts");
+});
+
+test("the brief carries the FULL decided question (no truncated answer choices)", () => {
+  const long = `${"context ".repeat(100)}(a) keep A (b) use B (c) use C with the tail intact`;
+  const brief = designRulingsBrief([{ id: 3, kind: "churn", round: 2, file: null, by: "o", at: null, answer: "(c)", question: long, supersededBy: null }]);
+  assert(brief.includes("(c) use C with the tail intact"), brief);
 });
 
 test("withDesignRulings shows live rulings; stripDesignRulings restores the question; fingerprint ignores it", () => {
@@ -192,5 +210,18 @@ test("superseding a ruling tombstones its replayable adjudication", async () => 
     await answer(data, second, CLOSER_Q, `Use B.\nsupersedes R${first}`);
     const rows = await data.open().query<{ invalidated_at: unknown }>(`SELECT "invalidated_at" FROM "pr_adjudications" WHERE "pr_key" = ?`, [PR]);
     assert(rows.length === 1 && typeof rows[0]?.invalidated_at === "string", JSON.stringify(rows));
+  });
+});
+
+test("superseding a ruling on the SAME question installs the replacement as its replayable decision", async () => {
+  await withData(async (data, escalate) => {
+    const first = await escalate(CHURN_Q, 3);
+    await answer(data, first, CHURN_Q, "Use approach A.");
+    const ts = new Date().toISOString();
+    await data.table("pr_adjudications", "id").insert({ pr_key: PR, question_fingerprint: adjudicationFingerprint(CHURN_Q), answer: "Use approach A.", adjudicated_by: "octo", adjudicated_kind: "human", adjudicated_at: ts, invalidated_at: ts });
+    const second = await escalate(CHURN_Q, 5);
+    await answer(data, second, CHURN_Q, `Use B.\nsupersedes R${first}`);
+    const rows = await data.open().query<{ answer: unknown; invalidated_at: unknown }>(`SELECT "answer", "invalidated_at" FROM "pr_adjudications" WHERE "pr_key" = ?`, [PR]);
+    assertEquals(rows.map((r) => [r.answer, r.invalidated_at ?? null]), [[`Use B.\nsupersedes R${first}`, null]]);
   });
 });

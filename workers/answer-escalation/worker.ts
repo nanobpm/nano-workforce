@@ -275,7 +275,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
       // Issue #1870: an operator's answer to a design escalation (churn, closer look, round cap) is a
       // ruling binding every later round; it commits with the retirement or not at all.
       if (isConvergence) {
-        await recordDesignRuling(db, { prKey, escalationId: target.id, question: target.question, answer, adjudicatorId: committed?.id, adjudicatorKind: committed?.kind, notFirstHand: committed?.notFirstHand });
+        await recordDesignRuling(db, { prKey, escalationId: target.id, question: target.question, answer, adjudicatorId: committed?.id, adjudicatorKind: committed?.kind, notFirstHand: committed?.notFirstHand, sourceCompletionId: completedCompletionId });
       }
       // Mark any OTHER still-open row `stale` (a `pr.persist-escalation` retry can leave more than one
       // open for the same question). We retire every open row except the one we just answered so a phantom
