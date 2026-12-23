@@ -1,3 +1,9 @@
+## [0.341.0](https://github.com/nanobpm/nano-workforce/compare/v0.340.0...v0.341.0) (2026-12-23)
+
+### Features
+
+* **delivery-graph:** shared delivery-human cell for human nodes ([#1935](https://github.com/nanobpm/nano-workforce/issues/1935)) ([66a408f](https://github.com/nanobpm/nano-workforce/commit/66a408f8afef4647a130488700998f70a419e49f)), closes [#1916](https://github.com/nanobpm/nano-workforce/issues/1916)
+
 ## [0.340.0](https://github.com/nanobpm/nano-workforce/compare/v0.339.4...v0.340.0) (2026-12-23)
 
 ### Features
