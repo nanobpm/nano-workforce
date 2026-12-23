@@ -527,10 +527,18 @@ export function isManualRemovalVetoed(o: unknown): o is typeof MANUAL_REMOVAL_VE
   return o === MANUAL_REMOVAL_VETOED;
 }
 
-/** Run `fn` under the per-PR eviction lock — for ledger writers (e.g. the dependency withdrawal) that
- *  must serialise with the classifiers' read → insert critical sections (PR #1925 review). */
-export function withPrEvictionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  return withEvictionLock(key, fn);
+/** Withdraw a PR from the landing queue and audit the withdrawal as ONE critical section under the
+ *  per-PR eviction lock (PR #1925 review). Holding the lock only around the audit write leaves a
+ *  window — GitHub has applied the dequeue but its response (and so our withdrawal row) is still in
+ *  flight — in which a concurrent landed-probe classifier sees the absence with no withdrawal row and
+ *  records the app's own dequeue as a person's `manual` removal. `record` runs only when `evict`
+ *  reports the entry removed; the eviction outcome is returned either way. */
+export function evictAndRecordUnderLock<E extends { kind: string }>(key: string, evict: () => Promise<E>, record: (eviction: E) => Promise<void>): Promise<E> {
+  return withEvictionLock(key, async () => {
+    const eviction = await evict();
+    if (eviction.kind === "removed") await record(eviction);
+    return eviction;
+  });
 }
 
 /** Issue #1433 review: the group behind this drop is still running and its attribution is not final.

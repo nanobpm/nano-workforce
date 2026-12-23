@@ -14,6 +14,9 @@ import {
   skewRouteOverride,
   decideEviction,
   EVICTION_CYCLE_CAP,
+  evictAndRecordUnderLock,
+  isManualRemovalVetoed,
+  recordManualRemoval,
   evictionRecord,
   MERGE_GROUP_FAILED_OUTCOME,
   MERGE_GROUP_ROUTED_OUTCOME,
@@ -703,4 +706,49 @@ test("recordMergeGroupEviction: a name-only failure matching the head's own fail
   const promoted = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null, 10, "removal:t1");
   assertEquals(promoted?.decision, "own-failure");
   assertEquals(promoted?.fresh, true);
+});
+
+// PR #1925 review: the dequeue and its withdrawal audit are ONE section under the per-PR eviction
+// lock, so a landed-probe classifier racing a delayed dequeue response re-reads the ledger only after
+// the withdrawal row exists and vetoes, instead of recording the app's own dequeue as `manual`.
+test("evictAndRecordUnderLock: a manual-removal classifier racing a delayed dequeue sees the withdrawal and vetoes", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const inserted: unknown[] = [];
+  let releaseDequeue: () => void = () => {};
+  const dequeueResponded = new Promise<void>((r) => {
+    releaseDequeue = r;
+  });
+  const evicting = evictAndRecordUnderLock(
+    "o/r#77",
+    async () => {
+      await dequeueResponded; // GitHub applied the dequeue; its response is still in flight
+      return { kind: "removed", detail: "removed" };
+    },
+    async () => {
+      rows.push({ id: 2, outcome: "dequeued", detail: "withdrawn: dependency o/r#9 open (removed) [gen 1]" });
+    },
+  );
+  const classifying = recordManualRemoval(
+    {
+      lockKey: "o/r#77",
+      readRows: async () => [...rows],
+      insert: async (r) => void inserted.push(r),
+      vetoed: (rs) => rs.some((r) => String(r.detail).startsWith("withdrawn: dependency")),
+    },
+    "abc123",
+    { createdAt: "2026-01-01T00:01:00Z", actorLogin: "operator", reason: "MANUAL" },
+  );
+  releaseDequeue();
+  assertEquals((await evicting).kind, "removed");
+  assertEquals(isManualRemovalVetoed(await classifying), true);
+  assertEquals(inserted.length, 0);
+});
+
+test("evictAndRecordUnderLock: an unconfirmed dequeue records nothing and returns the outcome", async () => {
+  let recorded = false;
+  const out = await evictAndRecordUnderLock("o/r#78", async () => ({ kind: "refused", detail: "x" }), async () => {
+    recorded = true;
+  });
+  assertEquals(out.kind, "refused");
+  assertEquals(recorded, false);
 });
