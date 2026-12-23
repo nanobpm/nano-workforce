@@ -431,7 +431,9 @@ test("worst case: an abort during a hanging connect is seen within one connect t
 test("worst case: a slow 401 token refresh after a hanging connect is cut off at the ORIGINAL deadline", async () => {
   const fake = await fakeServer((_req, res) => json(res, 401, { message: "Bad credentials" }));
   cleanups.push(() => fake.close());
-  const connectTimeoutMs = 150;
+  // The pre-refresh connect wait (300ms) exceeds the 250ms allowance below, so a budget that
+  // restarted after it would expire at ~700ms and fail the ceiling.
+  const connectTimeoutMs = 300;
   const deadlineMs = 400;
   let connects = 0;
   let lookups = 0;
