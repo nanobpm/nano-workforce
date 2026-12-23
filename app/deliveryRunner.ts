@@ -28,6 +28,7 @@ import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { parsePr } from "./prParse.ts";
 import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
@@ -144,7 +145,20 @@ type NodeInput =
   | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim?: AgentStepClaim; enrollment?: { target: string; dedupeKey: string; runKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
-  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[] };
+  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[]; targetRepo?: string | null };
+
+/** The ONE rule for the repository a `converge*` connector's PR lives in (issue #1189 review): a literal
+ *  `owner/name#N` / PR URL is its own repository; a late-bound PR bound to the producer's CANONICAL `pr`
+ *  fact (`<node>.pr`) is the producer agent's checkout repository (where it opens the PR — the post-push
+ *  reconcile refuses an agent-reported PR in any other repository); anything else is UNRESOLVED (`null`).
+ *  Shared by the dispatch write-access scope and the seeded `targetRepo` the cancel door checks. */
+export function convergeConnectorRepo(payloadPr: unknown, producerRepo: (nodeId: string) => string | null): string | null {
+  const raw = typeof payloadPr === "string" ? payloadPr.trim() : "";
+  const literal = parsePr(raw)?.repo ?? null;
+  if (literal !== null) return literal;
+  const dot = raw.lastIndexOf(".");
+  return dot > 0 && raw.slice(dot + 1) === "pr" ? producerRepo(raw.slice(0, dot)) : null;
+}
 
 /** A hold-to-end agent step's repo lock a downstream converge connector releases once its PR enrollment
  * is durable (issue #1372): the enrolled PR run is then the repo's in-flight holder (`implicitHolders`),
@@ -494,6 +508,7 @@ export async function prepareDeliveryGraph(
       lockHoldToEnd: holdToEnd.has(node.id),
       claimRepo: claimRepoByNodeId.get(node.id) ?? null,
       handoffLocks: handoffLocks.get(node.id),
+      targetRepo: node.kind === "connector" && isConvergeTarget(String(node.connector?.target ?? "").trim()) ? convergeConnectorRepo(node.connector?.payload?.pr, (id) => claimRepoByNodeId.get(id) ?? null) : undefined,
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
     const seededInput = nodeInputs[element];
@@ -1010,7 +1025,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; targetRepo?: string | null; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -1096,6 +1111,7 @@ function buildNodeInput(
         payload: node.connector.payload ?? null,
         timeout: isoDuration(node.connector.timeout, ctx.nodeTimeout),
         ...(ctx.handoffLocks && ctx.handoffLocks.length > 0 ? { handoffLocks: ctx.handoffLocks } : {}),
+        ...(ctx.targetRepo !== undefined ? { targetRepo: ctx.targetRepo } : {}),
       };
     default:
       return assertNever(node, "buildNodeInput");

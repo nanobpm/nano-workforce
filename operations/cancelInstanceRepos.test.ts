@@ -49,9 +49,17 @@ test("issue #1189 review: a connector-only graph targeting an existing PR access
 test("issue #1189 review: an unresolved converge target is a failed lookup, not a repository-free run", async () => {
   assert.equal(await runRepos(fakeApp({ nodeInputs: { a: { target: "converge", payload: { pr: "build.pr" } } } }), "1", delivery()), undefined);
   assert.equal(await runRepos(fakeApp({ nodeInputs: { a: { target: "converge-merge", payload: null } } }), "1", delivery()), undefined);
-  // Covered when the run's agent steps resolve the repository the late-bound PR is opened in.
-  const covered = fakeApp({ nodeInputs: { b: { lock: { repo: "acme/api" } }, a: { target: "converge-merge", payload: { pr: "b.pr" } } } });
-  assert.deepEqual(await runRepos(covered, "1", delivery()), ["acme/api"]);
+  // Another step's repository never covers an unresolved connector (it may target a different repo).
+  const unrelated = fakeApp({ nodeInputs: { b: { lock: { repo: "acme/api" } }, a: { target: "converge-merge", payload: { pr: "b.pr" } } } });
+  assert.equal(await runRepos(unrelated, "1", delivery()), undefined);
+  // Covered by the connector's OWN seeded targetRepo (the producer's checkout repository).
+  const covered = fakeApp({ nodeInputs: { b: { lock: { repo: "acme/api" } }, a: { target: "converge-merge", payload: { pr: "b.pr" }, targetRepo: "acme/web" } } });
+  assert.deepEqual((await runRepos(covered, "1", delivery()))?.sort(), ["acme/api", "acme/web"]);
+});
+
+test("issue #1189 review: a whitespace-padded converge target is still classified and access-checked", async () => {
+  assert.deepEqual(await runRepos(fakeApp({ nodeInputs: { a: { target: " converge ", payload: { pr: "acme/api#1" } } } }), "1", delivery()), ["acme/api"]);
+  assert.equal(await runRepos(fakeApp({ nodeInputs: { a: { target: " converge ", payload: { pr: "b.pr" } } } }), "1", delivery()), undefined);
 });
 
 test("issue #1189 review: a node-local repo variable never short-circuits a delivery run's graph repositories", async () => {

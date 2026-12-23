@@ -20,10 +20,9 @@ import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/de
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
-import { resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
+import { convergeConnectorRepo, resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
 import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
-import { parsePr } from "../app/prParse.ts";
 import { isResolvableRepo } from "../app/repoEnvelope.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
@@ -143,15 +142,8 @@ export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { reposito
       }
       case "connector": {
         if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) break;
-        const pr: unknown = n.connector?.payload?.pr;
-        const raw = typeof pr === "string" ? pr.trim() : "";
-        const literal = parsePr(raw)?.repo ?? null;
-        const dot = raw.lastIndexOf(".");
-        // Only the producer's CANONICAL `pr` fact is the PR it opened in its checkout repository (as
-        // `convergeHandoffLocks` requires); an alternate PR-valued fact (e.g. `a.otherPr`) may name a PR in
-        // any repository, so it stays UNRESOLVED rather than being authorized as the checkout repository.
-        const producer = literal === null && dot > 0 && raw.slice(dot + 1) === "pr" ? (agentRepo.get(raw.slice(0, dot)) ?? null) : null;
-        const prRepo = literal ?? producer;
+        // The ONE canonical rule the runner also seeds as the connector's `targetRepo` (cancel's check).
+        const prRepo = convergeConnectorRepo(n.connector?.payload?.pr, (id) => agentRepo.get(id) ?? null);
         if (prRepo !== null) repos.add(prRepo);
         else unresolved.push(n.id);
         break;

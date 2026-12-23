@@ -20,6 +20,7 @@ import type { BranchLookup, ComparisonLookup, OpenPrLookup, PrCreator } from "./
 import { RECOVERED_DRAFT_MARKER } from "./github.ts";
 import { isClaimedCompletion } from "./implementEscalationReason.ts";
 import { classifyAdoptablePrs } from "./implementReconcile.ts";
+import { parsePr } from "./prParse.ts";
 
 export interface DeliveryPrReconcileInput {
   /** The cell's effective `owner/repo` (runner-resolved; blank on a repoless run). */
@@ -107,6 +108,14 @@ export async function reconcileDeliveryPr(
   io: DeliveryPrIo,
   token: string,
 ): Promise<DeliveryPrReconcileResult> {
+  // Issue #1189 review: an enrolled PR must live in the cell's checkout repository — the repository the
+  // dispatch write-access check authorized (`convergeConnectorRepo`). An agent-reported PR in any other
+  // (or an unparseable) repository is dropped, so the producer gate escalates instead of enrolling it.
+  const reported = str(input.pr);
+  const cellRepo = str(input.repo);
+  if (reported !== undefined && cellRepo !== undefined && parsePr(reported)?.repo.toLowerCase() !== cellRepo.toLowerCase()) {
+    return { reconciled: false, pr: null, status: input.status ?? null, question: str(input.question) ?? null, evidence: `reported PR ${reported} is not in the cell's repository ${cellRepo}` };
+  }
   const pass: DeliveryPrReconcileResult = {
     reconciled: false,
     pr: str(input.pr) ?? null,
