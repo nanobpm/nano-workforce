@@ -137,7 +137,9 @@ test("detectChurn: an unreadable GitHub response (null) does not escalate", () =
 
 test("detectChurn: the reset after an operator's answer restarts the clock", () => {
   const comments = ["h1", "h2", "h3", "h4"].map((c) => finding(c, "src/a.ts"));
-  const answeredAt = clock;
+  // The human answers a few minutes after the last pre-escalation review (well beyond the skew tolerance).
+  const answeredAt = clock + 5 * 60_000;
+  clock = answeredAt;
   assertEquals(detectChurn(hist(comments), CHURN_WINDOW, answeredAt).churning, false);
   comments.push(...["h5", "h6", "h7"].map((c) => finding(c, "src/a.ts")));
   assertEquals(detectChurn(hist(comments), CHURN_WINDOW, answeredAt).churning, false, "3 fresh heads < window");
@@ -239,4 +241,51 @@ test("a declined finding keeps its head in the window, so it breaks a streak (A,
     if (i === 4) comments.push(finding(`h-${i}`, file, { id: 41, isReply: true, inReplyTo: 40, author: "pr-author", scopeLimit: true }));
   }
   assertEquals(detectChurn(hist(comments)).churning, false, "the B head still separates the A heads");
+});
+
+test("reviewedHeads: the reset cutoff tolerates app↔GitHub clock skew and anchors on heads (#1875)", () => {
+  const t0 = Date.parse("2026-03-01T00:00:00Z");
+  const at = (ms: number): string => new Date(t0 + ms).toISOString();
+  const f = (commit: string, ms: number): ReviewFinding => ({ path: "src/a.ts", commit, createdAt: at(ms), author: "Copilot", isReply: false });
+  // The app's clock runs 30s ahead: a post-answer finding on new head h2 carries a GitHub time BEFORE the cutoff.
+  const cutoff = t0 + 600_000;
+  const comments = [f("h1", 0), f("h1", 650_000), f("h2", 570_000), f("h3", 700_000)];
+  const heads = reviewedHeads(hist(comments), cutoff).map((h) => h.commit);
+  // h1 was reviewed before the answer: dropped entirely, even its later finding. h2 survives the skew.
+  assertEquals(heads, ["h2", "h3"]);
+  // With skew injected, four fresh post-answer heads still fire churn.
+  const fresh = ["h2", "h3", "h4", "h5"].map((c, i) => f(c, 570_000 + i * 60_000));
+  assertEquals(detectChurn(hist([f("h1", 0), ...fresh]), CHURN_WINDOW, cutoff).churning, true);
+  // Without a reset, nothing is dropped.
+  assertEquals(reviewedHeads(hist(comments)).length, 3);
+});
+
+test("reviewedHeads: only reviewer findings mark a head pre-reset (#1875)", () => {
+  const t0 = Date.parse("2026-03-01T00:00:00Z");
+  const at = (ms: number): string => new Date(t0 + ms).toISOString();
+  const f = (commit: string, ms: number, over: Partial<ReviewFinding> = {}): ReviewFinding => ({
+    path: "src/a.ts",
+    commit,
+    createdAt: at(ms),
+    author: "Copilot",
+    isReply: false,
+    ...over,
+  });
+  const cutoff = t0 + 600_000;
+  // Old ignored comments on h2/h3/h4 (author, ack root, path-less) must not discard those heads.
+  const comments = [
+    f("h1", 0),
+    f("h2", 10_000, { author: "pr-author" }),
+    f("h3", 20_000, { isAck: true }),
+    f("h4", 30_000, { path: null }),
+    f("h5", 40_000, { isReply: true }),
+    f("h2", 700_000),
+    f("h3", 710_000),
+    f("h4", 720_000),
+    f("h5", 730_000),
+  ];
+  assertEquals(
+    reviewedHeads(hist(comments), cutoff).map((h) => h.commit),
+    ["h2", "h3", "h4", "h5"],
+  );
 });
