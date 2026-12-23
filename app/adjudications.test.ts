@@ -13,7 +13,7 @@ import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { scopeRulingQuestion } from "./scopeRuling.ts";
-import { invalidateAdjudication, invalidateAdjudicationByCompletion, matchAdjudication, prAdjudications, type PrAdjudicationRow, recordAdjudication, resetAdjudications } from "./adjudications.ts";
+import { invalidateAdjudication, invalidateAdjudicationByCompletion, matchAdjudication, prAdjudications, type PrAdjudicationRow, recordAdjudication, resetAdjudications, restoreAdjudications } from "./adjudications.ts";
 import { revertAgentCompletion, taskCompletions } from "./agentCompletion.ts";
 import { CAP_QUESTION_PREFIX } from "./capReconcile.ts";
 import { questionFingerprint } from "./github.ts";
@@ -762,4 +762,50 @@ test("healBlankProvenance: an uncorrelated heal (no completion id) preserves an 
 test("matchAdjudication: a round-cap question is never matched, even against a stored row (#1860)", () => {
   const q = "Not converged after 10 rounds. A human must decide how to proceed.";
   assertEquals(matchAdjudication([row({ question_fingerprint: questionFingerprint(q), answer: "retry" })], q), undefined);
+});
+
+// Issue #1890: a revert that lands BETWEEN a reopen's commit (which deleted the PR's adjudications) and a
+// failed submit's rollback found no row to tombstone; restoring the reopen-time snapshot verbatim would
+// then revive the revoked approval. `restoreAdjudications` re-derives revocations from the ledger.
+test("restoreAdjudications: a revert landing between the reopen and its rollback stays revoked (#1890)", async () => {
+  await withData(async (data, seedPr) => {
+    await seedPr("o/r#1");
+    const first = await seedCompletion(data, { reverted: 0 });
+    await recordAdjudication(data, { prKey: "o/r#1", question: "Which retry cap?", answer: "Cap at 5.", adjudicatedBy: "alice", adjudicatedKind: "human", sourceCompletionId: first });
+    await recordAdjudication(data, { prKey: "o/r#1", question: "Which timeout?", answer: "30s", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    await recordAdjudication(data, { prKey: "o/r#1", question: "Which owner?", answer: "core", adjudicatedBy: "alice", adjudicatedKind: "human" });
+    const rows = await findAdj(data, "o/r#1");
+    const replayed = rows.find((r) => r.answer === "30s");
+    // An auto-applied completion that replayed the "timeout" ruling.
+    const replay = await taskCompletions(data).insert({
+      user_task_key: "ut-2",
+      process_instance_key: null,
+      element_id: "wait-answer",
+      actor_kind: "agent",
+      actor_id: "bot",
+      variables_json: "{}",
+      reversible: 1,
+      auto_applied: 1,
+      source_adjudication_id: replayed?.id ?? null,
+      reverted: 0,
+      reverted_by: null,
+      reverted_note: null,
+      reverted_at: null,
+      created_at: new Date().toISOString(),
+    });
+    // The reopen snapshots the rulings, then deletes them.
+    const snapshot = rows.map((r) => ({ ...r }));
+    await resetAdjudications(data, "o/r#1");
+    // Operators revert both completions while the rows are gone: nothing to tombstone.
+    await revertAgentCompletion(data, Number(replay), { kind: "human", id: "bob" }, "no");
+    await revertAgentCompletion(data, first, { kind: "human", id: "bob" }, "no");
+    // The failed reopen rolls back.
+    const src = data.open();
+    await src.tx(async (t) => restoreAdjudications(data, "o/r#1", snapshot, t));
+    const after = await findAdj(data, "o/r#1");
+    assertEquals(after.length, 3, "every saved ruling is restored");
+    assertEquals(matchAdjudication(after, "Which timeout?"), undefined, "the replay revert stays a revocation");
+    assertEquals(matchAdjudication(after, "Which retry cap?"), undefined, "the recording completion's revert stays a revocation");
+    assertEquals(matchAdjudication(after, "Which owner?")?.answer, "core", "an unrelated ruling is live again");
+  });
 });

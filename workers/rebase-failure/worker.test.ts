@@ -160,3 +160,14 @@ test("#899: a dead-end replay on the budget-exhausted edge keeps the old-base re
     assert.doesNotMatch(q, /replay failed/);
   }
 });
+
+test("the captured push stderr classifies a policy refusal the prose would retry as transient (#1845)", async () => {
+  const out = await run({
+    ...ENVELOPE,
+    rebaseLastStatus: "blocked",
+    rebaseLastSummary: "push failed after a 503 service unavailable",
+    rebaseLastPushStderr: "remote: error: GH006: Protected branch update failed for refs/heads/feat.",
+  });
+  assert.equal(out.rebaseFailureCategory, "policy-refusal");
+  assert.equal(out.rebaseFailureAction, "escalate");
+});

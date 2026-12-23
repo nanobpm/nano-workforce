@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  classifyPushStderr,
   classifyRebaseFailure,
   conflictPathsOf,
   decideRebaseFailure,
@@ -259,4 +260,62 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }
+});
+
+// Issue #1845: classify a push refusal from the captured `git push` stderr, not the agent's prose.
+test("structured push stderr: a GH00x / remote-rejected refusal is policy even beside a network error in the summary", () => {
+  const pushStderr = [
+    "remote: error: GH006: Protected branch update failed for refs/heads/main.",
+    "remote: error: Changes must be pushed by an approved actor",
+    "To https://github.com/o/r.git",
+    " ! [remote rejected] feat -> main (protected branch hook declined)",
+    "error: failed to push some refs to 'https://github.com/o/r.git'",
+  ].join("\n");
+  const summary = "push failed; the earlier fetch hit a 502 Bad Gateway, retried";
+  assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", "precondition: prose alone reads transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr }), "policy-refusal");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr: " ! [remote rejected] x -> x (refusing to allow a rule bypass)" }), "policy-refusal");
+});
+
+test("structured push stderr: a network failure is transient even when the prose mentions branch protection", () => {
+  const pushStderr = "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503";
+  const summary = "Could not push to the protected branch, push refused";
+  assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", "precondition: prose alone reads policy");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr }), "transient");
+});
+
+test("structured push stderr: unrecognised or absent stderr falls back to the text heuristics", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git fetch failed: 502 Bad Gateway", pushStderr: "Everything up-to-date" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "gave up", pushStderr: null }), "unknown");
+  assert.equal(classifyPushStderr("! [rejected] a -> a (non-fast-forward)"), null);
+});
+
+test("structured push stderr: permanent access failures are never transient (fall back to text)", () => {
+  for (const pushStderr of [
+    "remote: Permission to o/r.git denied to bot.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
+    "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights",
+    "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+    "fatal: unable to access 'https://github.com/o/r.git/': Some unexplained failure",
+    "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413\nfatal: the remote end hung up unexpectedly",
+    "error: RPC failed; HTTP 422 curl 22 The requested URL returned error: 422",
+    // The sandbox's own missing-credential failure (the supervisor pushes): never evidence either way.
+    "fatal: could not read Username for 'https://github.com': No such device or address",
+  ]) {
+    assert.equal(classifyPushStderr(pushStderr), null, pushStderr);
+  }
+  assert.equal(classifyPushStderr("fatal: unable to access 'https://x/': Could not resolve host: x"), "transient");
+  assert.equal(classifyPushStderr("error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429"), "transient");
+  // Fatal-only 408/429 (no `error: RPC failed` line) is still a retryable transport failure.
+  for (const code of ["408", "429"]) {
+    assert.equal(classifyPushStderr(`fatal: unable to access 'https://x/': The requested URL returned error: ${code}`), "transient", code);
+  }
+});
+
+test("merge-loop: pushStderr is reset on rebase-task entry so a retry never inherits stale stderr", async () => {
+  const { readFileSync } = await import("node:fs");
+  const xml = readFileSync(new URL("../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  const resets = xml.match(/<zeebe:input source="=null" target="pushStderr" \/>/g) ?? [];
+  const readers = xml.match(/then pushStderr else null" target="rebaseLastPushStderr"/g) ?? [];
+  assert.ok(readers.length > 0);
+  assert.equal(resets.length, readers.length);
 });

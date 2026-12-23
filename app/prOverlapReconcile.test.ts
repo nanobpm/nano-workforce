@@ -19,6 +19,8 @@ import {
   readOverlapsByPr,
   renderOverlapSection,
   significantFiles,
+  stripOverlapBody,
+  stripOverlapSection,
 } from "./prOverlap.ts";
 import { reconcileOverlapLeaders, retireOverlapPairEdges } from "./overlapOrdering.ts";
 
@@ -805,28 +807,45 @@ test("overlap-state recovery: an unreadable remote keeps the edge, never a stale
   }
 });
 
-test("issue #1496: ordering is off by default — an overlap is informational, adds no edge, skips merge-tree", async () => {
+test("issue #1931: ordering off — no file lists, merge-tree, body edit or informational row on submit", async () => {
   const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
   const added: string[] = [];
   const info: string[] = [];
-  let mergeTree = 0;
+  const calls: string[] = [];
   const io: OverlapIo = {
     ...detectIo(false, added, info),
-    policy: async () => DEFAULT_OVERLAP_POLICY,
-    mergesCleanly: async () => {
-      mergeTree++;
-      return false;
+    policy: async () => (calls.push("policy"), DEFAULT_OVERLAP_POLICY),
+    fetchFiles: async () => (calls.push("files"), ["src/profiles.ts"]),
+    fetchBody: async () => (calls.push("body"), ""),
+    updateBody: async () => void calls.push("update"),
+    mergesCleanly: async () => (calls.push("merge-tree"), false),
+  };
+  const out = await detectPrOverlaps(data, B, [A], new Set(), "", io);
+  assertEquals([out, added, info, calls], [[], [], [], ["policy"]]);
+  // No policy seam at all → the default (off) too: still no file list.
+  const { policy: _p, ...noPolicy } = io;
+  calls.length = 0;
+  await detectPrOverlaps(data, B, [A], new Set(), "", noPolicy);
+  assertEquals([added, calls], [[], []]);
+});
+
+test("issue #1931: ordering on — peer file lists are fetched concurrently, at most 6 in flight", async () => {
+  const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
+  const peers = Array.from({ length: 15 }, (_, i) => ({ ...A, number: 10 + i, prKey: `o/r#${10 + i}` }));
+  let inFlight = 0;
+  let peak = 0;
+  const io: OverlapIo = {
+    ...detectIo(false, [], []),
+    fetchFiles: async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return ["src/other.ts"];
     },
   };
-  await detectPrOverlaps(data, B, [A], new Set(), "", io);
-  assertEquals(added, []);
-  assertEquals(info.sort(), ["o/r#1~o/r#2", "o/r#2~o/r#1"]);
-  assertEquals(mergeTree, 0);
-  // No policy seam at all → the default (off) too.
-  const added2: string[] = [];
-  const { policy: _p, ...noPolicy } = io;
-  await detectPrOverlaps(data, B, [A], new Set(), "", { ...noPolicy, addDependency: async (p, d) => (added2.push(`${p}->${d}`), true) });
-  assertEquals(added2, []);
+  await detectPrOverlaps(data, B, peers, new Set(), "", io);
+  assertEquals(peak, 6);
 });
 
 test("issue #1496: an opted-in repo orders only pairs sharing at least minSharedFiles", () => {
@@ -842,16 +861,40 @@ test("issue #1496: an opted-in repo orders only pairs sharing at least minShared
   assertEquals(at.map((o) => `${o.prKey}:${o.relation}`), ["o/r#2:waits-on", "o/r#1:leads"]);
 });
 
-test("issue #1496: an opted-out repo retires a pair's stale automatic edge on the next enrollment", async () => {
+test("issue #1931: an opted-out repo retires the PR's stale automatic edges without reading files", async () => {
   const data = { table: () => ({ all: async () => [] }) } as unknown as DataLayer;
   const retired: string[] = [];
+  let files = 0;
   const io: OverlapIo = {
     ...detectIo(false, [], []),
     policy: async () => DEFAULT_OVERLAP_POLICY,
+    fetchFiles: async () => (files++, []),
     retirePairEdges: async (a, b, rows) => void retired.push(`${a}|${b}:${rows.length}`),
   };
-  await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`]), "", io);
-  assertEquals(retired, ["o/r#2|o/r#1:2"]);
+  await detectPrOverlaps(data, B, [A], new Set([`${B.prKey}->${A.prKey}`, "o/r#7->o/r#8"]), "", io);
+  assertEquals([retired, files], [["o/r#2|o/r#1:0"], 0]);
+});
+
+test("issue #1931: stripOverlapSection removes only the nwf-overlap section", () => {
+  const section = renderOverlapSection("", [{ prKey: B.prKey, other: A.prKey, relation: "informational", files: ["x"] }]);
+  const body = `Intro\n\n${section.trim()}\n\nOutro`;
+  assertEquals(stripOverlapSection(body), "Intro\n\nOutro");
+  assertEquals(stripOverlapSection("no section"), "no section");
+});
+
+test("issue #1931: body cleanup is compare-and-set — a concurrent edit is never overwritten", async () => {
+  const section = renderOverlapSection("Intro", [{ prKey: B.prKey, other: A.prKey, relation: "informational", files: ["x"] }]);
+  const writes: string[] = [];
+  let reads = 0;
+  const racing = {
+    fetchBody: async () => (reads++ === 0 ? section : `${section}\nhuman edit`),
+    updateBody: async (_r: string, _n: number, b: string) => void writes.push(b),
+  };
+  assertEquals(await stripOverlapBody(B.prKey, "", racing), false);
+  assertEquals(writes, []);
+  const stable = { fetchBody: async () => section, updateBody: racing.updateBody };
+  assertEquals(await stripOverlapBody(B.prKey, "", stable), true);
+  assertEquals(writes, ["Intro"]);
 });
 
 test("issue #1496 review: a pair below minSharedFiles never runs the merge-tree check", async () => {

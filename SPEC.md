@@ -989,15 +989,20 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   parks at *wait: deps merged*; the poller checks each dependency (own tracked row
   first, else GitHub `merged` state) and publishes `deps-cleared` once all have landed.
 - **Automatic overlap detection** (issue #1134) — **ordering is off by default**
-  (issue #1496). Overlaps are always detected and recorded as `informational` (shown in
-  `/status` and the PR body), but they add **no** `pr_dependencies` edge and no
-  *wait: deps merged*: the merge queue and the rebase agent handle the conflicts. Only an
+  (issue #1496). With ordering off, enrollment reads only the policy and makes **no**
+  other overlap GitHub call (issue #1931): no peer file lists, merge-tree checks, body edits
+  or `informational` rows, and **no** `pr_dependencies` edge and no *wait: deps merged*. A
+  background poll pass (`sweepOptedOutOverlaps`) retires automatic (`source = 'overlap'`)
+  edges left from when ordering was on (explicit edges untouched), clears the in-flight PRs'
+  informational/released rows, and strips the `nwf-overlap` section from their bodies once
+  (compare-and-set); an unreadable policy changes nothing. Otherwise: the merge queue and the rebase agent handle the conflicts. Only an
   explicit `Depends-on:` / `dependsOn` blocks. A repo opts back into the ordering below in
   its merge-protocol descriptor: `"overlap": { "serialize": true, "minSharedFiles": N }`
   (a pair sharing fewer than N significant files, default 1, stays informational).
   Migration 211 dropped every existing `source = 'overlap'` edge; the poller's dependency
   pass then publishes `deps-cleared` for each `waiting_deps` PR left with none. With
-  `serialize` on, overlap detection is a fourth way a
+  `serialize` on, peer file lists are read with bounded concurrency (6 in flight).
+  With `serialize` on, overlap detection is a fourth way a
   dependency is declared. When a PR enrolls (`submitPr`), `app/prOverlap.ts` compares its
   changed files with every other in-flight tracked PR in the same repo (lockfiles and
   `CHANGELOG.md` don't count; the overlap itself is the canonical `deriveExclusions`).

@@ -17,7 +17,7 @@ import { flipToMergingThenPublish, mergeLaneDecisionForPr } from "./mergeStage.t
 import { laneOrderEdges } from "./mergeTrain.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import { planTasks } from "./plan.ts";
-import { defaultOverlapIo, detectPrOverlaps, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
+import { defaultOverlapIo, detectPrOverlaps, dropOverlapBodyRefresh, forgetStaleOverlapBody, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, overlapOptOutCleaned, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, stripOverlapBody, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { isEnrolling, nativeArmProbeFor } from "./prProjection.ts";
 import { deps, escs, laneEdgesBestEffort, type PrDependency, prs, prsTracking } from "./prSubmit.ts";
@@ -414,8 +414,37 @@ export async function isOverlapCandidatePeer(
 
 /** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
  * and enrollment proceeds. */
-export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string) {
+export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string, policyReader?: (repo: string, token: string) => Promise<OverlapPolicy | null>) {
   try {
+    // Policy FIRST (issue #1931): an opted-out repo makes no other overlap GitHub call on submit — no
+    // peer liveness probes, file lists, merge-tree checks, or body edits. Unknown → no change at all.
+    const readPolicy = policyReader ?? defaultOverlapIo(async () => false).policy ?? (async () => null);
+    const policy = await withOverlapDeadline(
+      readPolicy(parsed.repo, token),
+      OVERLAP_IO_TIMEOUT_MS,
+      `${parsed.repo} overlap policy`,
+    ).catch((err) => {
+      console.warn(`[overlap] ${parsed.repo} policy: ${err}`);
+      return null;
+    });
+    if (!policy) {
+      console.warn(`[overlap] ${parsed.prKey}: overlap policy unknown — leaving overlap edges unchanged`);
+      return;
+    }
+    if (!policy.serialize) {
+      // Ordering off: retire this PR's automatic edges left from when it was on (explicit edges stay).
+      const own = (await deps(data).all()).filter(
+        (d) => d.source === "overlap" && (d.pr_key === parsed.prKey || d.depends_on_key === parsed.prKey),
+      );
+      for (const other of new Set(own.map((d) => (d.pr_key === parsed.prKey ? d.depends_on_key : d.pr_key)))) {
+        await retireOverlapPairEdges(data, parsed.prKey, other, []).catch((err) =>
+          console.warn(`[overlap] ${parsed.prKey}+${other}: stale automatic edge not retired (${err})`),
+        );
+      }
+      return;
+    }
+    // Opted in: detection may recreate overlap rows/sections, so a later opt-out must re-clean them.
+    forgetOverlapOptOutCleanup(parsed.repo);
     const enrolling = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     const peers = (await prsTracking(data).all()).filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey);
     const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling, token)));
@@ -443,6 +472,7 @@ export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, 
       token,
       {
         ...defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
+        policy: async () => policy,
         retirePairEdges: (a, b, rows) => retireOverlapPairEdges(data, a, b, rows),
         // Retirement eligibility uses the UNFILTERED stored automatic edges (#1279 review): the
         // cycle-check graph above drops this PR's own overlap edges, which are the ones to retire.
@@ -1283,4 +1313,157 @@ export async function reconcileStrandedDepsWaiters(
     }
   }
   return woken;
+}
+
+/** PRs whose `nwf-overlap` body section the opt-out sweep already removed (issue #1931): the cleanup
+ * runs once per PR per opted-out period, so a clean body is not re-read on every poll pass. Any time
+ * a repo reads as opted IN, its acknowledgements are dropped ({@link forgetOverlapOptOutCleanup}), so
+ * an off → on → off transition re-cleans the state the opted-in period recreated. The set lives in
+ * `prOverlap.ts` so a body refresh that re-renders the section drops its acknowledgement. */
+/** Body-cleanup attempt order (issue #1931 review): prKey → sequence of its latest FAILED attempt.
+ * Never-attempted keys go first, then failures oldest-first, so failing PRs cannot starve the cap. */
+const overlapOptOutFailed = new Map<string, number>();
+let overlapOptOutSeq = 0;
+
+/** Drop the opt-out cleanup acknowledgements of every PR in `repo` (it reads as opted in again). */
+export function forgetOverlapOptOutCleanup(repo: string): void {
+  for (const k of [...overlapOptOutCleaned]) if (parsePr(k)?.repo === repo) overlapOptOutCleaned.delete(k);
+}
+
+/** Seams for {@link sweepOptedOutOverlaps} (tests). */
+export interface OverlapOptOutSweepIo {
+  /** The repo's overlap policy; `null` when unknown (then nothing changes). */
+  policy?: (repo: string) => Promise<OverlapPolicy | null>;
+  /** Strip one PR's overlap section with compare-and-set; resolves true when the body is clean. */
+  stripBody?: (prKey: string) => Promise<boolean>;
+  /** Whether a PR whose engine run is terminal is still OPEN on GitHub; `null` when unknown (then
+   * it is retried on a later pass). */
+  isOpen?: (prKey: string) => Promise<boolean | null>;
+  /** Max body cleanups per pass. Default {@link OVERLAP_OPT_OUT_BODY_CAP}. */
+  cap?: number;
+}
+
+/** Max PR bodies {@link sweepOptedOutOverlaps} cleans per poll pass. */
+export const OVERLAP_OPT_OUT_BODY_CAP = 10;
+
+/** Background cleanup for repos with overlap ordering OFF (issue #1931) — never on the submit path.
+ * Per repo with in-flight PRs whose policy reads `serialize: false`:
+ *   • retire every AUTOMATIC (`source='overlap'`) edge left from when ordering was on, releasing the
+ *     PRs waiting on them (explicit `Depends-on` / `--dependsOn` edges are never touched);
+ *   • clear the in-flight PRs' non-ordering overlap rows (informational / released), so the status
+ *     data shows no stale overlaps;
+ *   • remove the `nwf-overlap` section from each in-flight PR body once, with compare-and-set.
+ * An unreadable policy changes nothing. Best-effort; never throws. */
+export async function sweepOptedOutOverlaps(
+  data: DataLayer,
+  token: string,
+  io: OverlapOptOutSweepIo = {},
+): Promise<{ retired: string[]; cleaned: string[] }> {
+  const out: { retired: string[]; cleaned: string[] } = { retired: [], cleaned: [] };
+  try {
+    // Body-cleanup candidates are selected by GitHub open state, not run state (issue #1931 review): a
+    // `converged` review-only run or an `abandoned` run can still have an OPEN PR. A terminal run's
+    // PR is confirmed open on GitHub (once per opted-out period) before its body is touched.
+    const tracked = (await prsTracking(data).all()).filter((p) => p.status !== "merged" && !isEnrolling(p.pr_key));
+    const live = tracked.filter((p) => !TERMINAL_STATUSES.includes(p.derived_status));
+    const terminal = tracked.filter((p) => TERMINAL_STATUSES.includes(p.derived_status));
+    const isOpen =
+      io.isOpen ??
+      (async (k: string) => {
+        const pr = parsePr(k);
+        const st = pr ? await withOverlapDeadline(fetchPrState(pr.repo, pr.number, token), OVERLAP_IO_TIMEOUT_MS, `${k} state`) : null;
+        return st ? st.state === "open" : null;
+      });
+    const automatic = (await deps(data).all()).filter((d) => d.source === "overlap");
+    const repos = new Set([...tracked.map((p) => p.repo), ...automatic.map((d) => parsePr(d.pr_key)?.repo ?? "")]);
+    const readPolicy =
+      io.policy ?? (async (repo: string) => (await (defaultOverlapIo(async () => false).policy ?? (async () => null))(repo, token)) ?? null);
+    const budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
+    const bodies: string[] = [];
+    for (const repo of repos) {
+      if (!repo) continue;
+      const pending: typeof live = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
+      const edges = automatic.filter((d) => parsePr(d.pr_key)?.repo === repo);
+      // A fully cleaned repo still reads its policy, so an opt-in drops the acknowledgements and a
+      // later opt-out re-cleans what the opted-in period recreated (issue #1931 review).
+      const acked = tracked.some((p) => p.repo === repo && overlapOptOutCleaned.has(p.pr_key));
+      const terminalPending = terminal.some((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
+      if (pending.length === 0 && edges.length === 0 && !acked && !terminalPending) continue;
+      const policy = await withOverlapDeadline(readPolicy(repo), OVERLAP_IO_TIMEOUT_MS, `${repo} overlap policy`).catch(() => null);
+      if (!policy) continue;
+      if (policy.serialize) {
+        forgetOverlapOptOutCleanup(repo);
+        continue;
+      }
+      for (const e of edges) {
+        try {
+          await retireOverlapPairEdges(data, e.pr_key, e.depends_on_key, []);
+          out.retired.push(`${e.pr_key}->${e.depends_on_key}`);
+          console.log(`[overlap] ${e.pr_key} released from ${e.depends_on_key}: overlap ordering is off for ${repo}`);
+        } catch (err) {
+          console.warn(`[overlap] ${e.pr_key} -> ${e.depends_on_key}: automatic edge not retired (${err})`);
+        }
+      }
+      // Terminal runs whose PR is still OPEN on GitHub (bounded by the body budget, checked only once
+      // the repo reads as opted out): a closed PR is acknowledged with nothing to clean.
+      // Rotated under the cap (issue #1931 review): never-failed candidates first, then earlier
+      // failures first, and an unknown probe counts as a failure — so a PR that keeps failing (probe
+      // or body cleanup) cannot starve the ones behind it.
+      const failOrder = (k: string) => overlapOptOutFailed.get(k) ?? -1;
+      const probes = terminal
+        .filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key))
+        .sort((a, b) => failOrder(a.pr_key) - failOrder(b.pr_key))
+        .slice(0, Math.max(0, budget));
+      for (const p of probes) {
+        const open = await isOpen(p.pr_key).catch(() => null);
+        if (open) pending.push(p);
+        else if (open === false) {
+          overlapOptOutFailed.delete(p.pr_key);
+          overlapOptOutCleaned.add(p.pr_key);
+        } else overlapOptOutFailed.set(p.pr_key, ++overlapOptOutSeq);
+      }
+      for (const p of pending) {
+        try {
+          // On the shared queue (issue #1931 review): never join (and roll back with) another
+          // handler's suspended transaction while the PR is then cached as cleaned.
+          await serialTx(data.open(), (q) =>
+            q.exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
+              p.pr_key,
+              p.pr_key,
+            ]),
+          );
+        } catch (err) {
+          console.warn(`[overlap] ${p.pr_key}: overlap rows not cleared (${err})`);
+          continue;
+        }
+        // Drop any queued body re-render (issue #1931 review): with ordering off the section is being
+        // removed, so a durable or in-memory refresh must not recreate it after this cleanup.
+        await dropOverlapBodyRefresh(data, p.pr_key);
+        forgetStaleOverlapBody(p.pr_key);
+        bodies.push(p.pr_key);
+      }
+    }
+    // Fair order under the cap: never-failed keys first, then earlier failures first.
+    const order = (k: string) => overlapOptOutFailed.get(k) ?? -1;
+    bodies.sort((a, b) => order(a) - order(b));
+    for (const k of bodies.slice(0, Math.max(0, budget))) {
+      if (await (io.stripBody ?? ((key: string) => stripOverlapBody(key, token)))(k)) {
+        overlapOptOutFailed.delete(k);
+        overlapOptOutCleaned.add(k);
+        out.cleaned.push(k);
+      } else {
+        overlapOptOutFailed.set(k, ++overlapOptOutSeq);
+      }
+    }
+  } catch (err) {
+    console.warn(`[overlap] opt-out sweep: ${err}`);
+  }
+  return out;
+}
+
+/** Test hook: forget which PR bodies the opt-out sweep cleaned. */
+export function resetOverlapOptOutSweep(): void {
+  overlapOptOutCleaned.clear();
+  overlapOptOutFailed.clear();
+  overlapOptOutSeq = 0;
 }

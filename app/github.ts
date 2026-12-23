@@ -4277,7 +4277,7 @@ export async function ensureFreshHeadRun(
   verifyConverted?: () => Promise<boolean | null>,
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
-  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
 }
@@ -4297,7 +4297,7 @@ async function ensureFreshHeadRunUnfenced(
   reopenOpts?: ReopenRetryOpts,
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
-  onClosed?: (closedSinceMs: number, closedEventId?: number) => Promise<void>,
+  onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
@@ -4398,7 +4398,9 @@ async function ensureFreshHeadRunUnfenced(
       const closedSinceMs = closeStarted - CLOSE_EVIDENCE_SKEW_MS;
       // PR #1780 review: pin the exact close event nwf just made, so recovery is bound to it (not a window).
       const closedEventId = await readOwnCloseEventId(gh, repo, n, closedSinceMs, preCloseCount);
-      if (onClosed) await onClosed(closedSinceMs, closedEventId).catch(() => undefined);
+      // Issue #1865: the confirming read's time, only when it actually found nwf's close event.
+      const observedAt = closedEventId !== undefined ? new Date().toISOString() : undefined;
+      if (onClosed) await onClosed(closedSinceMs, closedEventId, observedAt).catch(() => undefined);
       return (await reopenPullRequestWithRetryUnfenced(repo, n, { gh, ...reopenOpts, closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) })) ? true : "closed";
     }
     return true;

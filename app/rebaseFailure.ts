@@ -52,6 +52,9 @@ export interface RebaseFailureEvidence {
   activated: boolean | null;
   /** Whether the merge-loop instance carries a repository envelope (`io.nanobpm.agentTask`). */
   hasEnvelope: boolean;
+  /** The raw stderr of the agent's failed `git push` (its `remote:` lines and `! [remote rejected]`
+   * refs), when it captured one (issue #1845). Classified structurally before any free-text heuristic. */
+  pushStderr?: string | null;
 }
 
 const TRANSIENT_RE =
@@ -104,12 +107,39 @@ function protectedBranchRefusal(text: string): boolean {
     .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }
 
+// Structured `git push` stderr (issue #1845). GitHub reports a policy refusal as `remote: error: GH00x`
+// lines and git as a `! [remote rejected] <ref> (<reason>)` line: these are machine-emitted, so they are
+// classified exactly instead of through prose heuristics. A transport failure never reaches the remote,
+// so it shows as a `fatal: unable to access …` / connection error with no remote verdict at all.
+const PUSH_POLICY_RE =
+  /^\s*(?:remote:\s*error:\s*GH0\d\d\b|remote:\s*error:.*\b(?:protected branch|repository rule violations?|ruleset)\b|!\s*\[remote rejected\][^\n]*\((?:protected branch hook declined|pre-receive hook declined|[^)]*\b(?:rule|protected|bypass|signature|signed)\b[^)]*)\))/im;
+// `fatal: unable to access` / `Could not read from remote repository` alone are NOT transport evidence:
+// git prints them for permanent access failures too (any non-retryable HTTP 4xx — 401/403/404/413…, SSH publickey denial; 408/429 stay retryable), so only an
+// explicit network symptom or a retryable 5xx counts, and an access denial is never retried (returns null).
+const PUSH_ACCESS_DENIED_RE =
+  /\b(?:permission denied|returned error: 4(?!08|29)\d\d|(?:RPC failed; )?HTTP 4(?!08|29)\d\d|authentication failed|repository not found|write access to repository not granted|access denied|invalid username or (?:password|token))\b/i;
+const PUSH_TRANSIENT_RE =
+  /^\s*(?:fatal:\s*the remote end hung up unexpectedly|error:\s*RPC failed|ssh: connect to host)|\b(?:could not resolve host|connection (?:reset|refused|timed out)|returned error: (?:5\d\d|408|429)|HTTP (?:408|429)|operation timed out|early EOF)\b/im;
+
+/** Classify a captured `git push` stderr: `policy-refusal` for a remote policy verdict, `transient` for
+ * a transport failure, or null when it carries no recognised structured signal (the caller falls back
+ * to the free-text heuristics). A policy verdict wins: it came from the server, so the push got through. */
+export function classifyPushStderr(stderr: string | null | undefined): "policy-refusal" | "transient" | null {
+  if (typeof stderr !== "string" || stderr.trim() === "") return null;
+  if (PUSH_POLICY_RE.test(stderr)) return "policy-refusal";
+  if (PUSH_ACCESS_DENIED_RE.test(stderr)) return null;
+  if (PUSH_TRANSIENT_RE.test(stderr)) return "transient";
+  return null;
+}
+
 /** Classify one failed rebase attempt from the worker evidence. Order matters: an attempt that never
  * reached a worker, or ran without a workspace, says nothing about the branch content. */
 export function classifyRebaseFailure(e: RebaseFailureEvidence): RebaseFailureCategory {
   const text = [e.summary, e.question].filter((t): t is string => typeof t === "string").join("\n");
   if (e.slaElapsed && e.activated === false) return "never-activated";
   if (!e.hasEnvelope || isWorkspaceFaultText(text)) return "missing-workspace";
+  const pushed = classifyPushStderr(e.pushStderr);
+  if (pushed !== null) return pushed;
   if (SUPERSEDED_RE.test(text)) return "superseded";
   if (conflictPathsOf(text).length > 0) return "content-conflict";
   if (POLICY_RE.test(text) || protectedBranchRefusal(text)) return "policy-refusal";

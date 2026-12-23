@@ -39,6 +39,7 @@ import { dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocol
 import { pollMerges } from "./mergeStage.ts";
 import { lookupMissingPr, reconcileMissingPrRows } from "./missingPr.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { sweepOptedOutOverlaps } from "./overlapOrdering.ts";
 import { admitPlan, ESCALATION_SLA_TIMEOUT, plansTracking } from "./plan.ts";
 import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
@@ -47,7 +48,7 @@ import { prsTracking } from "./prSubmit.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
-import { isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
+import { deliverySettleState, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
 import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 
@@ -145,6 +146,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
       liveOwner: issueLiveOwner(data, token),
       openSubIssues: (repo, n) => fetchSubIssueKeys(githubRest("service.split-parent-sub-issues", token), repo, n),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
+      deliverySettle: (run) => deliverySettleState(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
       hasComment: async (repo, n, marker) => {
@@ -284,6 +286,9 @@ async function pollOncePass(
     // #1279 review: a body refresh that exhausted its retries is retried here, independently of
     // whether any dependency edge remains or the PR still waits on one.
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
+    // Issue #1931: repos with overlap ordering OFF — retire leftover automatic edges and remove the
+    // `nwf-overlap` body sections once, here in the background instead of on the submit path.
+    await sweepOptedOutOverlaps(data, token);
   }
   await withGithubStage("feature-delivery", () =>
     pollFeatureDelivery(data, engine, {

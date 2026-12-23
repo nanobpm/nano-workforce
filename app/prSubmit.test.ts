@@ -2231,6 +2231,47 @@ test("submitPr: a failure after the reopen commits restores the prior owner AND 
   });
 });
 
+// Issue #1890: the wave poller abandons the PR (and its plan tasks) AFTER the reopen commits, then a later
+// submit step fails. The rollback must NOT restore the old owner and rulings over the abandoned row — it
+// restores only while the row still matches what the reopen wrote.
+test("submitPr: an abandonment committed after the reopen wins over the failed submit's rollback (#1890)", async () => {
+  await withGithubOff(async () => {
+    const PR_KEY = "owner/repo#85";
+    const ruling = { id: 9, pr_key: PR_KEY, question_fingerprint: "fp-a", answer: "close it", adjudicated_by: "op", adjudicated_kind: "human", adjudicated_at: "t", invalidated_at: null, source_completion_id: null };
+    const stores: Record<string, { rows: any[]; key: string }> = {
+      pull_requests: {
+        rows: [{ pr_key: PR_KEY, repo: "owner/repo", number: 85, url: "https://github.com/owner/repo/pull/85", title: "t", status: "waiting_merge", current_round: 4, process_key: "PI-MERGE" }],
+        key: "pr_key",
+      },
+      escalations: { rows: [], key: "id" },
+      pr_adjudications: { rows: [{ ...ruling }], key: "id" },
+      pr_dependencies: { rows: [], key: "pr_key" },
+    };
+    const mem = withTrackingViews((name: string, key: string) => memTable(stores[name]?.rows ?? [], stores[name]?.key ?? key));
+    const table = (name: string, key: string) => {
+      const t = mem(name, key);
+      if (name !== "auto_resolve_escalations_sources") return t;
+      const boom = () => {
+        // The poller's abandonment commits between the reopen and this failing step.
+        Object.assign(stores.pull_requests.rows[0], { status: "abandoned" });
+        return Promise.reject(new Error("boom: source persist failed"));
+      };
+      return { ...t, insert: boom, update: boom };
+    };
+    const data = { table, open: () => memOpen(stores) } as any;
+    const engine = {
+      createInstance: async () => ({ processInstanceKey: "PI-CONV-1" }),
+      cancelInstance: async () => {},
+    } as any;
+    const parsed = { repo: "owner/repo", number: 85, url: "https://github.com/owner/repo/pull/85", prKey: PR_KEY };
+    await assertRejects(() => submitPr(data, engine, parsed, [], undefined, false, null, false, false, true, "PI-MERGE"));
+    const row = stores.pull_requests.rows[0];
+    assertEquals(row.status, "abandoned", "the abandonment is not overwritten");
+    assertEquals(row.process_key, "PI-CONV-1", "the old owner is not revived");
+    assertEquals(stores.pr_adjudications.rows.length, 0, "the old rulings are not revived on an abandoned run");
+  });
+});
+
 // Issue #1160: the per-run agent SLA — explicit > inherited (feature run) > own record > default — is
 // seeded on the convergence loop, persisted, and re-seeded on the merge loop.
 test("submitPr seeds + persists the per-run agent SLA; startMerge re-seeds it (#1160)", async () => {

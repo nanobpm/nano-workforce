@@ -348,18 +348,9 @@ Migrations live in `db/migrations/*.sql` and are **auto-applied on boot** from
 - Number a new migration after the current highest prefix (they apply in order).
   Check `origin/main`, not your branch point — a fan-out epic branch forks at one
   prefix while `main` keeps advancing, so the branch-local "next" number collides
-  on merge. **In a *simultaneous* fan-out wave, checking `origin/main` isn't
-  enough**: every sibling forks at the same commit, sees the same highest prefix,
-  and independently takes the same next number (main hasn't advanced yet), so the
-  planner must **pre-assign each slice a disjoint prefix block at decomposition
-  time** (e.g. give slice A `NNN`–`NNN+1`, slice B `NNN+2`–`NNN+3`, plus a separate
-  cleanup block — start the whole allocation *after* the current highest committed
-  prefix, never at fixed literals like `060`, which are long occupied) rather than
-  have each
-  agent compute "the next free" prefix. (This is the same "coarsen parallel work on
-  a shared surface" principle as the one-task-owns-each-`.bpmn` rule above — a
-  migration-prefix block is a shared numbering surface just like a `.bpmn`
-  diagram.) When two *open* PRs still collide, the one that lands second renumbers: after merging `main` into it, run `npm run renumber:migrations` (issue #1909), which moves this branch's own unmerged migration to the next free prefix and rewrites references to its old filename — it never touches a migration already on `main`. The converge loop's branch-updating agents (rebase, fix-ci, review round) are told to do this via the conflict-strategy brief. Two files must never share a prefix; `npm run check:migrations`
+  on merge. In a *simultaneous* fan-out wave, siblings fork at the same commit and may
+  independently take the same next number. That is expected: prefix blocks are
+  **not** pre-assigned at decomposition time (issue #1909). Instead, when two *open* PRs collide, the one that lands second renumbers: after merging `main` into it, run `npm run renumber:migrations` (issue #1909), which moves this branch's own unmerged migration to the next free prefix and rewrites references to its old filename — it never touches a migration already on `main`. The converge loop's branch-updating agents (rebase, fix-ci, review round) are told to do this via the conflict-strategy brief. Two files must never share a prefix; `npm run check:migrations`
   (a CI gate) enforces this and fails the build on any new duplicate. Because a
   **merge-skew** prefix collision only exists in the *union* of two branches (a
   single branch that adds two same-prefix files is a self-collision

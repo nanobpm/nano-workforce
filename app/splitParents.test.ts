@@ -2,7 +2,7 @@
 // no follow-ups, surface a remainder lost to a not-planned follow-up.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { decideSplitParent, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
+import { decideSplitParent, deliverySettleState, type IssueClosure, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, SPLIT_PARENT_MAX_PER_PASS, SPLIT_PARENT_RECHECK_MS, type SplitParentRun, splitParentStore } from "./splitParents.ts";
 import { defaultPrMergedAt } from "./followUpGithub.ts";
 
 const run = (followUps: string[]): SplitParentRun => ({ feature_key: "o/r#969", repo: "o/r", issue_number: 969, pr_key: "o/r#1442", followUps });
@@ -904,4 +904,106 @@ test("splitParentStore: claims, links and legacy reservations round-trip per par
   await store.reserve("O/R#7:no-followups:o/r#9@3");
   await store.reserve("o/r#70:no-followups:o/r#9@3");
   assertEquals((await store.parentReservations?.(pk))?.length, 1);
+});
+
+test("#1889: a pending delivered-issue settle blocks every action; a finished one owns the no-followups task", async () => {
+  const mk = (followUps: string[], n: number): SplitParentRun => ({ feature_key: `o/r#${n}`, repo: "o/r", issue_number: n, pr_key: `o/r#${n}0`, followUps });
+  const states: Record<number, IssueClosure> = { 1: open, 2: open, 3: open, 11: done, 21: notPlanned };
+  const runs = [mk([], 3), mk(["o/r#11"], 1), mk(["o/r#21"], 2)];
+  let settle: "none" | "pending" | "settled" | null = "pending";
+  const closed: number[] = [];
+  let created = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const ledger = new Set<string>();
+  let t = 1_000;
+  const deps = {
+    listRuns: async () => runs,
+    issueClosure: async (_r: string, n: number) => states[n] ?? null,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async (_r: string, n: number) => void closed.push(n),
+    commentIssue: async () => {},
+    hasComment: async () => false,
+    deliverySettle: () => settle,
+    engine,
+    store: { has: async (fp: string) => ledger.has(fp), reserve: async (fp: string) => void ledger.add(fp), record: async () => {} },
+    slaTimeout: "PT24H",
+    now: () => t,
+    checked: new Map<string, number>(),
+    log: () => {},
+  };
+  for (const s of ["pending", null] as const) {
+    settle = s;
+    assertEquals(await pollSplitParents(deps), { closed: [], raised: [] });
+    t += SPLIT_PARENT_RECHECK_MS;
+  }
+  settle = "settled";
+  assertEquals(await pollSplitParents(deps), { closed: ["o/r#1"], raised: ["o/r#2"] });
+  assertEquals(created, 1);
+  // A run with no settle coverage (merged before #1511) keeps the split-parent escalation.
+  t += 3 * 24 * 3600_000;
+  settle = "none";
+  const r = await pollSplitParents({ ...deps, listRuns: async () => [mk([], 3)] });
+  assertEquals(r.raised, ["o/r#3"]);
+});
+
+test("#1889: deliverySettleState reads the current merged incarnation's settle row", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(
+    "CREATE TABLE feature_runs (feature_key TEXT, process_key TEXT, status TEXT);" +
+      "CREATE TABLE feature_issue_settles (feature_key TEXT, run_process_key TEXT, settle_key TEXT, settled_at TEXT);" +
+      "CREATE TABLE feature_escalations (feature_key TEXT, job_key TEXT);" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','p1','merged'),('o/r#2','p2','merged'),('o/r#3','p3','merged'),('o/r#4','p4','merged'),('o/r#5','p5','merged'),('o/r#6',NULL,'merged'),('o/r#7','p7','merged');" +
+      "INSERT INTO feature_issue_settles VALUES ('o/r#2','p2','starting:x',NULL),('o/r#3','p3','99',NULL),('o/r#4','p4','99','2026-01-01'),('o/r#5','p5','pre-1511',NULL),('o/r#1','old','98','2026-01-01'),('o/r#7','p7','97','2026-01-01');" +
+      // #4's settle raised its own question; #7's finished WITHOUT one (it bowed out to a live owner).
+      "INSERT INTO feature_escalations VALUES ('o/r#4','settle:99:j1'),('o/r#7','settle:977:j2');",
+  );
+  const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
+  const st = (n: number) => deliverySettleState(db, { feature_key: `o/r#${n}`, repo: "o/r", issue_number: n, pr_key: "o/r#9", followUps: [] });
+  // #6: a keyless merged row is never claimed by a settle, so `none` (a `null` would skip it forever);
+  // #7: an ownership-skipped settle handled nothing, so `none` (the pass's own owner check decides); #8: no merged row.
+  assertEquals([1, 2, 3, 4, 5, 6, 7, 8].map(st), ["pending", "pending", "pending", "settled", "none", "none", "none", null]);
+});
+
+test("#1889: a settle that closes the parent during the scan is re-read — no action on a stale open snapshot", async () => {
+  const runs: SplitParentRun[] = [
+    { feature_key: "o/r#3", repo: "o/r", issue_number: 3, pr_key: "o/r#30", followUps: [] },
+    { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"] },
+  ];
+  const states: Record<number, IssueClosure> = { 1: open, 3: open, 11: done };
+  let created = 0;
+  const closed: number[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const r = await pollSplitParents({
+    listRuns: async () => runs,
+    issueClosure: async (_r: string, n: number) => states[n] ?? null,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async (_r: string, n: number) => void closed.push(n),
+    commentIssue: async () => {},
+    hasComment: async () => false,
+    // The settle finishes (closing the issue, no question raised) while this pass was reading.
+    deliverySettle: (run: SplitParentRun) => {
+      states[run.issue_number] = done;
+      return "none" as const;
+    },
+    engine,
+    store: { has: async () => false, reserve: async () => {}, record: async () => {} },
+    slaTimeout: "PT24H",
+    now: () => 1_000,
+    checked: new Map<string, number>(),
+    log: () => {},
+  });
+  assertEquals(r, { closed: [], raised: [] });
+  assertEquals(created, 0);
+  assertEquals(closed, []);
 });

@@ -1,3 +1,45 @@
+## [0.340.0](https://github.com/nanobpm/nano-workforce/compare/v0.339.4...v0.340.0) (2026-12-23)
+
+### Features
+
+* **close-intent:** record close-attempt timings to measure the close lease ([#1928](https://github.com/nanobpm/nano-workforce/issues/1928)) ([f52b491](https://github.com/nanobpm/nano-workforce/commit/f52b491f1b691d41b91c84e54d7777ec79ae744f))
+
+### Bug Fixes
+
+* **merge:** classify push refusals from captured git push stderr ([#1933](https://github.com/nanobpm/nano-workforce/issues/1933)) ([60c277f](https://github.com/nanobpm/nano-workforce/commit/60c277f1718bf33854b69ac6fb17fa69da2062d4)), closes [#1845](https://github.com/nanobpm/nano-workforce/issues/1845)
+
+### Performance Improvements
+
+* **submit:** skip overlap detection when overlap ordering is off ([#1934](https://github.com/nanobpm/nano-workforce/issues/1934)) ([8b1a1e0](https://github.com/nanobpm/nano-workforce/commit/8b1a1e0f09c1141fcb398a476250b1dcab7ded53)), closes [#1931](https://github.com/nanobpm/nano-workforce/issues/1931)
+
+## [0.339.4](https://github.com/nanobpm/nano-workforce/compare/v0.339.3...v0.339.4) (2026-12-23)
+
+### Bug Fixes
+
+* **merge:** guard withdrawal replay, landed-probe classification and evidence promotion ([#1925](https://github.com/nanobpm/nano-workforce/issues/1925)) ([2edffe9](https://github.com/nanobpm/nano-workforce/commit/2edffe9cdc9f09d9b20d46b078a5efd040eef0cd)), closes [#1886](https://github.com/nanobpm/nano-workforce/issues/1886)
+
+## [0.339.3](https://github.com/nanobpm/nano-workforce/compare/v0.339.2...v0.339.3) (2026-12-23)
+
+### Bug Fixes
+
+* **scope:** keep mid-reopen revocations and abandonments on a failed reopen's rollback ([#1927](https://github.com/nanobpm/nano-workforce/issues/1927)) ([f6cb27f](https://github.com/nanobpm/nano-workforce/commit/f6cb27f781354a03ec0a4f870436659755cdd289)), closes [#1890](https://github.com/nanobpm/nano-workforce/issues/1890)
+
+## [0.339.2](https://github.com/nanobpm/nano-workforce/compare/v0.339.1...v0.339.2) (2026-12-23)
+
+### Bug Fixes
+
+* let the delivered-issue settle own the split-parent operator task ([#1921](https://github.com/nanobpm/nano-workforce/issues/1921)) ([b8de4c3](https://github.com/nanobpm/nano-workforce/commit/b8de4c30ee1ff8a32e382d9d80bf72638397e461)), closes [#1889](https://github.com/nanobpm/nano-workforce/issues/1889)
+
+### Documentation
+
+* make renumber-on-merge the single migration-prefix policy in AGENTS.md ([#1923](https://github.com/nanobpm/nano-workforce/issues/1923)) ([7ac3fbf](https://github.com/nanobpm/nano-workforce/commit/7ac3fbf52c6ba4870b4677d5815b030b31f1ce1f)), closes [#1912](https://github.com/nanobpm/nano-workforce/issues/1912)
+
+## [0.339.1](https://github.com/nanobpm/nano-workforce/compare/v0.339.0...v0.339.1) (2026-12-23)
+
+### Bug Fixes
+
+* **convergence:** anchor the churn-reset cutoff on reviewed heads with a skew tolerance ([#1920](https://github.com/nanobpm/nano-workforce/issues/1920)) ([44fcc6e](https://github.com/nanobpm/nano-workforce/commit/44fcc6eca9cc21b724116ea14583f12c7eef8ec8)), closes [#1875](https://github.com/nanobpm/nano-workforce/issues/1875)
+
 ## [0.339.0](https://github.com/nanobpm/nano-workforce/compare/v0.338.1...v0.339.0) (2026-12-23)
 
 ### Features
