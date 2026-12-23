@@ -483,6 +483,12 @@ export const HUMAN_CELL_INPUT_VARS = ["nodeId", "nodeElement", "formKey", "promp
  * from every `zeebe:output` target in resources/processes/delivery-human.bpmn so it cannot drift. */
 export const HUMAN_CELL_WRITTEN_VARS = ["humanOutcome"] as const;
 
+/** PR #1908 review: the escalation routing variables (`escalationAssignee`/`escalationCandidateGroup`)
+ * decide WHO an escalation is assigned to. An `agent`/`connector` emit's source IS the fact's own name,
+ * so an emit of one of these would let an agent- or connector-produced value pick the escalation's
+ * assignee — reserved for those kinds (a `human` reserves them via {@link HUMAN_CELL_INPUT_VARS}). */
+export const ESCALATION_ROUTING_VARS = ["escalationAssignee", "escalationCandidateGroup"] as const;
+
 export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
@@ -526,8 +532,8 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  * the same source-of-truth sets so it can never drift from them. */
 export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly string[] {
   const config =
-    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector"
-        ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS]
+    kind === "agent" ? [...AGENT_CONFIG_VARS, ...ESCALATION_ROUTING_VARS] : kind === "connector"
+        ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS, ...ESCALATION_ROUTING_VARS]
         : kind === "human"
           ? [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]
           : [];
