@@ -55,6 +55,19 @@ Tracked in https://github.com/nanobpm/nano-workforce/issues/1910:
 - **MCP message-start paths.** Runs started by MCP message correlation carry no caller identity, so
   they record no submitter and stay with `operators`.
 
+## Known limits
+
+These gaps are accepted while auth is disabled (the default, where behaviour is unchanged). They are
+tracked in https://github.com/nanobpm/nano-workforce/issues/1940, which **must land before auth is
+enabled on a multi-user deployment** — do not enable auth believing PR enrollment is covered:
+
+- **Ownership is written after launch.** `startFeature` and `startPlan` persist the submitter only
+  after the engine instance is created, so a crash before that write, or an internal launch that omits
+  ownership, can leave attribution missing or stale.
+- **No repository-authorization check at PR enrollment.** Contract-met agent results, escalation
+  resumes, cancel, and repoless agent converge/merge enrollments are not checked against the
+  repository authorized at dispatch.
+
 ## Configuration
 
 | Key | Default | Meaning |
