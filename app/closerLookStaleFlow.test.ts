@@ -444,4 +444,49 @@ for (const seq of SEQUENCES) {
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   });
 }
+
+// Issue #1897: one flow that runs a send-back, an escalation retry and a head change in sequence, and
+// asserts each instruction — the assessor's narrow fix and the human's escalation answer — reaches
+// exactly one round.
+test("send-back → escalation retry → head change: each instruction reaches exactly one round", async () => {
+  const seen: Record<string, unknown>[] = [];
+  // Round 1, the send-back round and the escalation retry share the assessed head; the retry pushes.
+  const heads = [HEAD, HEAD, HEAD, NEW_HEAD];
+  const engine = await boot({
+    ...SEND_BACK,
+    "pr.capture-head": () => ({ roundEntryHead: heads.length > 1 ? heads.shift()! : heads[0]! }),
+    "senior:pr-review": (job) => {
+      seen.push({ ...job.variables });
+      if (seen.length === 1) return { status: "converged", summary: "done" };
+      if (seen.length === 2) return { status: "needs_input", summary: "need a ruling", question: "Which bound?" };
+      return { status: "addressed", summary: "fixed" };
+    },
+  });
+  await settle();
+  assertEquals(seen.length, 2, `round 1 and the send-back round ran; saw ${seen.length}`);
+  assertEquals(seen[1]!.operatorFeedbackBrief, "## narrow fix", "the send-back round carries the narrow fix");
+  assert(await openWaitAnswer(engine), "the send-back round's escalation waits for a human");
+
+  const task = (await engine.searchUserTasks({})).find((t) => t.elementId === "wait-answer")!;
+  await engine.completeUserTask(task.userTaskKey, { answer: "Use PT15M." });
+  await settle();
+  assertEquals(seen.length, 3, `the escalation retry ran; saw ${seen.length}`);
+  assertEquals(seen[2]!.answer, "Use PT15M.", "the escalation retry carries the human's answer");
+  assert(seen[2]!.operatorFeedbackBrief == null, `the narrow fix already reached its round; saw ${JSON.stringify(seen[2]!.operatorFeedbackBrief)}`);
+
+  // The retry pushed a new head; the new review lands on it.
+  await engine.publishMessage({ name: "readiness-ready", correlationKey: "o/r#1", variables: { ready: true } });
+  await settle();
+  assertEquals(seen.length, 4, `the round on the new head ran; saw ${seen.length}`);
+  const last = seen[3]!;
+  assert(last.answer == null, `the consumed answer must not reach a later round; saw ${JSON.stringify(last.answer)}`);
+  for (const name of [...CLOSER_LOOK_VARS, "operatorFeedbackBrief", "roundFeedbackBrief", "roundFeedbackHead", "roundWaitingBrief"]) {
+    assert(last[name] == null, `${name} must not reach the round on the new head; saw ${JSON.stringify(last[name])}`);
+  }
+  for (const text of ["## narrow fix", "Use PT15M."]) {
+    assert(!String(last.appendPrompt ?? "").includes(text), `the stale instruction ${text} must not ride the prompt`);
+  }
+  assert(!String(last.convergeBlockReason ?? "").includes("Bound the wait."));
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+});
 });
