@@ -3,8 +3,8 @@
 // ONE shared `merges` ledger is driven through the canonical classifiers and effects, and the decisions
 // they hand off are fed to the real merge-loop model on the WASM engine:
 //   1. an infra `failed_checks` eviction posts its re-queue comment and counts one retry;
-//   2. a stale dependency withdrawal of an OLDER enqueue generation never suppresses the comment for
-//      a second eviction in a NEW merge group;
+//   2. a dependency withdrawal of an OLDER enqueue generation, recorded late (after the newer enqueue),
+//      never suppresses the classifier's decision or the comment for an eviction in a NEW merge group;
 //   3. a person's removal is not re-queued and the escalation names the actor;
 //   4. throughout, conflict / base-change re-arms, replayed timeline events and redeliveries never
 //      consume the `mergeRetryMax` budget.
@@ -73,6 +73,33 @@ function evictFailedChecks(l: ReturnType<typeof ledger>, group: string, failure:
     CAP,
     `removal:${removal.createdAt}`,
   );
+}
+
+/** Serve ONE failed merge-group run (`group`, one failing job) to the token transport for `fn`. */
+async function withGithubRuns<T>(group: string, job: { name: string; log: string; url: string }, fn: () => Promise<T>): Promise<T> {
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const prevFetch = globalThis.fetch;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  const json = (obj: unknown) => new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json" } });
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/actions/runs")) {
+      return json({ workflow_runs: [{ id: 11, workflow_id: 5, head_branch: group, created_at: "2030-01-01T00:00:00Z", status: "completed", conclusion: "failure" }] });
+    }
+    if (path.endsWith("/runs/11/jobs")) return json({ jobs: [{ id: 21, name: job.name, conclusion: "failure", html_url: job.url }] });
+    if (path.endsWith("/check-runs/21/annotations")) return json([]);
+    if (path.endsWith("/jobs/21/logs")) return new Response(job.log, { status: 200 });
+    if (path.endsWith("/files")) return json([{ filename: "app/feature.ts" }]);
+    if (path.includes("/commits/")) return json({ total_count: 0, check_runs: [] });
+    return new Response(`unexpected ${path}`, { status: 500 });
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
 }
 
 // --- the real merge-loop model, driven by the decisions above -------------------------------------
@@ -174,25 +201,24 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
   }
   assertEquals([posted.length, retriesUsed(l.rows)], [1, 1]);
 
-  // ── 2. the app withdraws its own generation-1 entry for a dependency, and the publish is not yet
-  // confirmed: a queue absence now is OUR withdrawal (replayed, never classified or charged) …
-  l.add("dequeued", `withdrawn: dependency acme/app#99 open (removed) [gen ${gen1.id}]`);
-  assertEquals(unpublishedDependencyWithdrawal(l.rows), true);
-  const replayed = await classifyMergeGroupEviction(l.data, PR, st(), "", async () => [{ reason: "MANUAL", actorLogin: "operator", actorType: "User", createdAt: l.at() }]);
-  assertEquals(isWithdrawalReplay(replayed), true);
-  assertEquals([posted.length, retriesUsed(l.rows)], [1, 1]);
-
-  // … but once re-enqueued (generation 2) and evicted in a NEW merge group, the stale withdrawal must
-  // not suppress that group's comment: it is a fresh, counted re-queue.
+  // ── 2. re-enqueued (generation 2). The app's dependency withdrawal of generation 1 lands LATE —
+  // after the generation-2 `queued` row — so it is the NEWEST lifecycle row. Only the generation-aware
+  // guard (issue #1886) keeps it from replaying: the same withdrawal with no newer enqueue IS a replay.
   await ready();
-  l.add("queued", "enqueued");
-  assertEquals(unpublishedDependencyWithdrawal(l.rows), false);
-  const infra2: MergeGroupFailure = { name: "lint", excerpt: "registry timeout", url: "https://example.com/runs/2/job/1" };
+  const gen2 = l.add("queued", "enqueued");
+  l.add("dequeued", `withdrawn: dependency acme/app#99 open (removed) [gen ${gen1.id}]`);
+  assertEquals(unpublishedDependencyWithdrawal(l.rows.filter((r) => r.id !== gen2.id)), true, "without a newer enqueue the withdrawal is our own replay");
+  assertEquals(unpublishedDependencyWithdrawal(l.rows), false, "a stale generation-1 withdrawal never covers generation 2");
+
+  // … so generation 2's eviction in a NEW merge group is classified through the canonical classifier
+  // (which could suppress it as a withdrawal replay) and is a fresh, counted re-queue with its comment.
   const rm2: QueueRemovalEvent = { reason: "failed_checks", actorLogin: "", actorType: "", createdAt: l.at() };
-  const second = await evictFailedChecks(l, "gh-readonly-queue/main/pr-7-g2", infra2, rm2);
-  assert(second !== null && "decision" in second);
-  assertEquals([second.decision, second.fresh], ["transient", true]);
-  const fx2 = await applyEvictionEffects(PR.repo, PR.number, "", {}, { ...second, removal: "failed_checks" }, post);
+  const second = await withGithubRuns("gh-readonly-queue/main/pr-7-g2", { name: "lint", log: "registry timeout", url: "https://example.com/runs/2/job/1" }, () =>
+    classifyMergeGroupEviction(l.data, PR, st(), "t", async () => [rm2]),
+  );
+  assert(second !== null && !isWithdrawalReplay(second) && "record" in second, "the late withdrawal does not suppress the new group's eviction");
+  assertEquals([second.decision, second.removal, second.fresh], ["transient", "failed_checks", true]);
+  const fx2 = await applyEvictionEffects(PR.repo, PR.number, "", {}, second, post);
   assertEquals(posted.length, 2, "the new group's comment is not suppressed as a duplicate");
   assertStringIncludes(posted[1] ?? "", "[lint](https://example.com/runs/2/job/1)");
   assertEquals(retriesUsed(l.rows), 2);
