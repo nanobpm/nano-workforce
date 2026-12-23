@@ -1,3 +1,15 @@
+## [0.339.0](https://github.com/nanobpm/nano-workforce/compare/v0.338.1...v0.339.0) (2026-12-23)
+
+### Features
+
+* **delivery-graph:** shared delivery-connector cell for connector nodes ([#1917](https://github.com/nanobpm/nano-workforce/issues/1917)) ([1c554e6](https://github.com/nanobpm/nano-workforce/commit/1c554e6c5b0e0a78b76e241a1948cfcdff30edab)), closes [#1916](https://github.com/nanobpm/nano-workforce/issues/1916)
+
+## [0.338.1](https://github.com/nanobpm/nano-workforce/compare/v0.338.0...v0.338.1) (2026-12-23)
+
+### Bug Fixes
+
+* **poller:** withdraw and re-request a stuck or dead Copilot review ([#1915](https://github.com/nanobpm/nano-workforce/issues/1915)) ([adc5c38](https://github.com/nanobpm/nano-workforce/commit/adc5c38a73833fe7dc7c1154d5701ea7439bce5f)), closes [#1914](https://github.com/nanobpm/nano-workforce/issues/1914)
+
 ## [0.338.0](https://github.com/nanobpm/nano-workforce/compare/v0.337.0...v0.338.0) (2026-12-22)
 
 ### Features

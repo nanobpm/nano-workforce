@@ -10,7 +10,7 @@ import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
@@ -497,6 +497,7 @@ export const DELIVERY_INCIDENT_CHILD_PROCESS_IDS: readonly string[] = [
   WAIT_PROBE_PROCESS_ID,
   AGENT_WORK_SLA_PROCESS_ID,
   CONVERGE_CELL_PROCESS_ID,
+  DELIVERY_CONNECTOR_PROCESS_ID,
 ];
 
 export async function fetchActiveDeliveryIncident(

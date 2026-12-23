@@ -148,7 +148,14 @@ export function isReviewMissingOrStale(
 // derives `waitReason: "waiting_review(<sha7>)"` from the PR's newest merge-audit rows.
 
 /** The merge-audit outcomes that mean "the loop is waiting for a head-current review". */
-export const REVIEW_WAIT_OUTCOMES: readonly string[] = ["review-pending", "review-requested"];
+export const REVIEW_WAIT_OUTCOMES: readonly string[] = ["review-pending", "review-requested", "review-recovered"];
+
+/** Issue #1914: merge-audit outcome of a successful withdraw-and-re-request of a stuck Copilot review.
+ *  A replacement review is now pending, so it is a review-wait outcome (in {@link REVIEW_WAIT_OUTCOMES}). */
+export const REVIEW_RECOVERED_OUTCOME = "review-recovered";
+/** Issue #1914: a recovery whose re-request reported Copilot unavailable — counts toward the per-head
+ *  recovery cap but never opens a review wait (no review can arrive). */
+export const REVIEW_RECOVERY_UNAVAILABLE_OUTCOME = "review-recovery-unavailable";
 
 /** The merge-audit outcome `pr.arm-merge` records when it re-arms a loop whose newest audit row is a
  *  review wait: the wait has ENDED (a clean review landed, or the timer fired), so /status must stop

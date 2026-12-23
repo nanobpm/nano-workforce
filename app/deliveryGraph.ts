@@ -465,6 +465,11 @@ export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "p
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
  * kinds. */
+/** Issue #1815: the compiler-generated inputs a connector node hands the shared `delivery-connector`
+ * cell (`connectorMode`/`callerElement`/`nodeElement`). They live in the call's scope, so a connector
+ * emit of one of these names would publish the compiler's value as the worker's fact — reserved. */
+export const CONNECTOR_CELL_INPUT_VARS = ["connectorMode", "callerElement", "nodeElement"] as const;
+
 export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
@@ -507,7 +512,7 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  * the same source-of-truth sets so it can never drift from them. */
 export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly string[] {
   const config =
-    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector" ? CONNECTOR_CONFIG_VARS : [];
+    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector" ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS] : [];
   // `status` is reserved ONLY for an agent (the producer-gate completion control — see the doc above),
   // as are the #1014 adopt-guard controls `adopted`/`goalMet`/`pushed`: the gate reads those same node-local
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would

@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -687,19 +687,22 @@ export async function readEngineFacts(
   // elements — a parallel graph can page a live `_slaCell` out, which would drop its child incident.
   // PR #1907 review (issue #1813): the same holds for an agent node's converge/merge enrollment, a CHILD
   // `converge-cell` instance called from `<el>_enroll` — its incident is re-keyed onto `<el>_enroll`.
-  const agentChildCells: readonly (readonly [string, string])[] = [
-    [AGENT_WORK_SLA_PROCESS_ID, "_slaCell"],
-    [CONVERGE_CELL_PROCESS_ID, "_enroll"],
+  // Issue #1815: a connector node's dispatch / hand-off runs in a CHILD `delivery-connector` instance
+  // called from `<el>_task` / `<el>_hoUnlock` — its incident is re-keyed onto `<el>_task` so the node fails.
+  const connectorEls = new Set(nodes.filter((n) => n.kind === "connector").map((n) => n.element));
+  const nodeChildCells: readonly (readonly [string, string, ReadonlySet<string>])[] = [
+    [AGENT_WORK_SLA_PROCESS_ID, "_slaCell", agentEls],
+    [CONVERGE_CELL_PROCESS_ID, "_enroll", agentEls],
+    [DELIVERY_CONNECTOR_PROCESS_ID, "_task", connectorEls],
   ];
-  if (agentEls.size > 0) {
     await Promise.all(
-      agentChildCells.map(async ([processDefinitionId, suffix]) => {
+      nodeChildCells.filter(([, , els]) => els.size > 0).map(async ([processDefinitionId, suffix, callerEls]) => {
         const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId, state: "ACTIVE" }));
         await Promise.all(
           page(children).map(async (child) => {
             const ck = String(child.processInstanceKey);
             const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
-            const el = waitProbeNodeElement(ne?.value, agentEls);
+            const el = waitProbeNodeElement(ne?.value, callerEls);
             if (el === null) return;
             for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
               childIncidents.push({ ...i, elementId: `${el}${suffix}` });
@@ -708,7 +711,6 @@ export async function readEngineFacts(
         );
       }),
     );
-  }
 
   // Issue #1812: the `wait-probe` children (one per `<el>_probeLoop` call; a re-armed wait calls it again).
   // Each child names its caller node in its root `nodeElement` variable. Polls loop inside the child's

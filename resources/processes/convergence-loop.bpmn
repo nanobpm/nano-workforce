@@ -1303,7 +1303,7 @@
         <zeebe:ioMapping>
           <zeebe:input source="=&#34;blocked&#34;" target="status" />
           <zeebe:input source="=false" target="recordRound" />
-          <zeebe:input source="=(if round &#62;= maxRounds then &#34;Not converged after &#34; + string(maxRounds) + &#34; rounds and the current PR head is UNREVIEWED: &#34; else &#34;&#34;) + &#34;No review arrived within the review-wait timeout (&#34; + reviewWaitTimeout + &#34;). A human must decide how to proceed (reply to resume the loop).&#34;" target="question" />
+          <zeebe:input source="=(if round &#62;= maxRounds then &#34;Not converged after &#34; + string(maxRounds) + &#34; rounds and the current PR head is UNREVIEWED: &#34; else &#34;&#34;) + &#34;No review arrived within the review-wait timeout (&#34; + reviewWaitTimeout + &#34;).&#34; + (if is defined(reviewReconcileDetail) and reviewReconcileDetail != null and reviewReconcileDetail != &#34;&#34; then &#34; Review state: &#34; + reviewReconcileDetail + &#34;.&#34; else &#34;&#34;) + &#34; A human must decide how to proceed (reply to resume the loop).&#34;" target="question" />
           <zeebe:input source="=null" target="agentSlaJobType" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>

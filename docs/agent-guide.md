@@ -268,6 +268,22 @@ The answer becomes the agent's next-round context and the loop resumes. Read the
 `question`/`findings` first and give the smallest answer that unblocks it. The history is
 durable: completed user tasks, plus the `escalations` table shown per PR on the Convergence page.
 
+### Answering a churn escalation (issue #1871)
+
+A churn escalation (`Convergence is not converging: …`) means review findings kept landing in one
+file head after head. Your answer becomes a binding ruling, and every later round runs in **class
+mode**: the round agent names the class of defect behind the findings, then either removes it by
+design or states the limit it accepts and why. Its round summary records `Defect class:` and
+`Choice:`. Patching only the reported form is not accepted.
+
+If the **same file churns again** on the same PR, the question changes. It no longer offers a plain
+retry. Choose one: simplify the design, accept a stated limit (write the limit), or split the rest
+into a follow-up issue.
+
+A stated limit counts. When the issue, the PR body or a ruling says what is out of scope, a finding
+outside it gets a thread reply starting `nano-scope-limit: <limit>` and the thread is resolved. It
+does not start another round, and the churn detector ignores it.
+
 > **A delivery-graph `wait` escalation is different.** Completing it releases the gate
 > **as not-ready**, so the downstream work runs against the unmet dependency. Read §9.2
 > before clearing one.
@@ -977,7 +993,7 @@ and nwf never infers a dependency you did not write. The tested example is
 2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
    `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
    show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
-   issue). For the example it returns digest `4c33188ca992`, depth groups
+   issue). For the example it returns digest `3654b479b4cb`, depth groups
    `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
    `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
 3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input

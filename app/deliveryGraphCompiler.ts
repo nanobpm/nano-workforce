@@ -40,6 +40,7 @@ import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
   AGENT_RESULT_LOCAL_VARS,
   analyzeExclusiveTopology,
+  CONNECTOR_CELL_INPUT_VARS,
   CONNECTOR_RESULT_LOCAL_VARS,
   canonicalJson,
   type DeliveryGraphError,
@@ -303,8 +304,8 @@ export function agentEnrollmentTarget(agent: { converge?: boolean; merge?: boole
  *   • `human`     → the S3 scheduled user-task + generic form + SLA (`delivery-human-task__<el>`,
  *                   recognised by the `isDeliveryHumanElement` convention so it routes through the ONE
  *                   canonical completer and the Tasks inbox).
- *   • `connector` → the `pr.delivery-connector` dedupe stub (forward-declared; real I/O deferred per
- *                   the ADR non-goals — but a real, idempotent node).
+ *   • `connector` → the `pr.delivery-connector` dedupe stub, run in the shared `delivery-connector` cell
+ *                   (issue #1815) together with its hold-to-end hand-off release (a real, idempotent node).
  * Kept as the single source of truth so the compiler, the resolved-preview and the runner agree on
  * the delegation target each node names. */
 const DELEGATE_TASK_TYPE: Record<Exclude<DeliveryNode["kind"], "agent" | "human">, string> = {
@@ -2690,7 +2691,7 @@ function serviceBodyLines(
       reservedTargets: reservedFlagTargets,
     },
   );
-  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => [
+  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => kind === "connector" ? connectorCellCallLines(el, taskName, taskExt, nodeEmits, incoming, outgoing, indent) : [
     `${indent}<bpmn:serviceTask id="${el}_task" name="${escapeXml(taskName)}">`,
     ...taskExt.map((l) => indent.slice(6) + l),
     ...incoming.map((id) => `${indent}  <bpmn:incoming>${id}</bpmn:incoming>`),
@@ -2899,6 +2900,9 @@ export const WAIT_PROBE_PROCESS_ID = "wait-probe";
 /** The shared converge cell (`resources/processes/converge-cell.bpmn`) an agent node's converge/merge
  * enrollment calls (issue #1813). */
 export const CONVERGE_CELL_PROCESS_ID = "converge-cell";
+/** The shared connector cell (`resources/processes/delivery-connector.bpmn`) a `connector` node calls for
+ * its dispatch and its hold-to-end hand-off release (issue #1815). */
+export const DELIVERY_CONNECTOR_PROCESS_ID = "delivery-connector";
 
 /** The shared work-SLA cell (`resources/processes/agent-work-sla.bpmn`) an `agent` node calls for its
  * activation-anchored SLA check loop (issue #1814). */
@@ -3197,17 +3201,77 @@ function connectorHandoffReleaseLines(el: string, incoming: readonly string[], s
     `        <bpmn:outgoing>${el}_hoGo</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_hoSkip</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
-    `      <bpmn:serviceTask id="${el}_hoUnlock" name="Hand off repo lock">`,
+    // Issue #1815: the hand-off runs the SAME shared `delivery-connector` cell as the dispatch, in its
+    // `handoff` mode (the `${CONNECTOR_HANDOFF_JOB_TYPE}` worker), fenced on the calling graph instance.
+    `      <bpmn:callActivity id="${el}_hoUnlock" name="Hand off repo lock">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:taskDefinition type="${CONNECTOR_HANDOFF_JOB_TYPE}" />`,
+    `          <zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}" propagateAllChildVariables="false" />`,
+    "          <zeebe:ioMapping>",
+    ...connectorCellInputLines(el, "handoff", "            "),
+    "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_hoGo</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_hoDone</bpmn:outgoing>`,
-    "      </bpmn:serviceTask>",
+    "      </bpmn:callActivity>",
     `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${successFlow}</bpmn:incoming><bpmn:incoming>${el}_hoDone</bpmn:incoming><bpmn:incoming>${el}_hoSkip</bpmn:incoming></bpmn:endEvent>`,
     `      <bpmn:sequenceFlow id="${el}_hoGo" name="release" sourceRef="${gw}" targetRef="${el}_hoUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(connectorHandoffReleaseFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:sequenceFlow id="${el}_hoSkip" name="no hand-off" sourceRef="${gw}" targetRef="${el}_end" />`,
     flow(`${el}_hoDone`, `${el}_hoUnlock`, `${el}_end`),
+  ];
+}
+
+/** The caller → `delivery-connector` cell inputs (issue #1815): the connector's own config (already
+ * node-local on the subProcess) handed to the called instance explicitly, plus the caller identity.
+ * `callerElement` is the node's `<el>_task` — the element an inline connector derived its dedupe key
+ * from — so a cell dispatch keeps the SAME `<graphInstance>:<el>_task` ledger identity (the workers
+ * resolve the graph instance as the child's parent); `nodeElement` attributes a child incident to the
+ * node in graph progress. */
+function connectorCellInputLines(el: string, mode: "dispatch" | "handoff", indent: string): string[] {
+  const guardedVar = (v: string) => `=if (is defined(${v})) then ${v} else null`;
+  const [modeVar, callerVar, nodeVar] = CONNECTOR_CELL_INPUT_VARS;
+  return [
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(mode)}`)} target="${modeVar}" />`,
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(`${el}_task`)}`)} target="${callerVar}" />`,
+    `${indent}<zeebe:input ${attr("source", `=${feelStr(el)}`)} target="${nodeVar}" />`,
+    ...["target", "dedupeKey", "payload", "boundFacts", "handoffLocks", "deliveryRunKey"].map(
+      (v) => `${indent}<zeebe:input ${attr("source", guardedVar(v))} target="${v}" />`,
+    ),
+  ];
+}
+
+/** A connector node's `<el>_task` (issue #1815): a `callActivity` into the shared
+ * {@link DELIVERY_CONNECTOR_PROCESS_ID} cell's dispatch, in place of the formerly-inlined
+ * `pr.delivery-connector` service task. The element id is unchanged, so the node's timeout boundary,
+ * escalation identity and progress reads (`<el>_task` scope carries `target`/`payload`/`boundFacts`)
+ * hold exactly as before. The `taskExt` preflight input is kept (fail loud before the cell starts when
+ * `nodeInputs` is lost). Only the dispatch's fixed result metadata and each declared emit's source
+ * (a connector emit is the fact's own name) come back — guarded, so an omitted one threads null into
+ * the node-local seed rather than a FEEL error. */
+function connectorCellCallLines(
+  el: string,
+  taskName: string,
+  taskExt: readonly string[],
+  nodeEmits: readonly DeliveryFact[],
+  incoming: readonly string[],
+  outgoing: string,
+  indent: string,
+): string[] {
+  const pad = indent.slice(6);
+  const preflight = taskExt.filter((l) => l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`));
+  const outVars = [...new Set<string>([...CONNECTOR_RESULT_LOCAL_VARS, ...nodeEmits.map((f) => factSourceVar("connector", f))])];
+  return [
+    `${indent}<bpmn:callActivity id="${el}_task" name="${escapeXml(taskName)}">`,
+    `${indent}  <bpmn:extensionElements>`,
+    `${indent}    <zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}" propagateAllChildVariables="false" />`,
+    `${indent}    <zeebe:ioMapping>`,
+    ...preflight.map((l) => pad + l),
+    ...connectorCellInputLines(el, "dispatch", `${indent}      `),
+    ...outVars.map((v) => `${indent}      <zeebe:output ${attr("source", `=if (is defined(${v})) then ${v} else null`)} target="${v}" />`),
+    `${indent}    </zeebe:ioMapping>`,
+    `${indent}  </bpmn:extensionElements>`,
+    ...incoming.map((id) => `${indent}  <bpmn:incoming>${id}</bpmn:incoming>`),
+    `${indent}  <bpmn:outgoing>${outgoing}</bpmn:outgoing>`,
+    `${indent}</bpmn:callActivity>`,
   ];
 }
 
