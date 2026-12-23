@@ -1,3 +1,13 @@
+## [0.339.2](https://github.com/nanobpm/nano-workforce/compare/v0.339.1...v0.339.2) (2026-12-23)
+
+### Bug Fixes
+
+* let the delivered-issue settle own the split-parent operator task ([#1921](https://github.com/nanobpm/nano-workforce/issues/1921)) ([b8de4c3](https://github.com/nanobpm/nano-workforce/commit/b8de4c30ee1ff8a32e382d9d80bf72638397e461)), closes [#1889](https://github.com/nanobpm/nano-workforce/issues/1889)
+
+### Documentation
+
+* make renumber-on-merge the single migration-prefix policy in AGENTS.md ([#1923](https://github.com/nanobpm/nano-workforce/issues/1923)) ([7ac3fbf](https://github.com/nanobpm/nano-workforce/commit/7ac3fbf52c6ba4870b4677d5815b030b31f1ce1f)), closes [#1912](https://github.com/nanobpm/nano-workforce/issues/1912)
+
 ## [0.339.1](https://github.com/nanobpm/nano-workforce/compare/v0.339.0...v0.339.1) (2026-12-23)
 
 ### Bug Fixes
