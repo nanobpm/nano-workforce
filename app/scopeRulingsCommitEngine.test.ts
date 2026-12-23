@@ -60,11 +60,15 @@ after(async () => {
   await Promise.all(engines.map((e) => e.close()));
 });
 
+/** A parks on its review wait (round 1 → `waiting`) and converges on round 2, so a second run can be
+ *  queued behind A's held lock BEFORE A reaches the paths under test. */
+const parkThenConverge = (n: number): Output => (n === 1 ? { status: "waiting", summary: "awaiting review" } : { status: "converged", summary: "done" });
+
 type Hook = (prKey: string, n: number) => Promise<void> | void;
 
 /** Boot the model with the REAL ruling/finalize/lock workers. `beforeFinalize` runs before the real
  *  finalize handler (throw to fail the job); `afterCheck` runs after the real re-check returned. */
-async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook } = {}) {
+async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook; review?: Record<string, (n: number) => Output> } = {}) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "convergence-loop.bpmn", content: CONVERGE, contentType: "text/xml" }]);
@@ -80,8 +84,9 @@ async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook } = {}) {
   };
   for (const [type, out] of Object.entries(STUBS)) {
     await engine.registerWorker(type, (job) => {
-      count(type, job);
-      return out;
+      const { k, n } = count(type, job);
+      const custom = type === "senior:pr-review" ? hooks.review?.[k] : undefined;
+      return custom ? custom(n) : out;
     });
   }
   const real = (type: string, handler: (job: EngineJob, app: unknown) => Promise<unknown>, hook?: { before?: Hook; after?: Hook }) =>
@@ -120,13 +125,28 @@ async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook } = {}) {
     (w.raw.prepare(`SELECT COUNT(*) AS n FROM rounds WHERE pr_key = ? AND status = 'converged'`).get(prKey) as { n: number }).n;
   const completed = (key: string) =>
     (engine.snapshot() as { instances?: { key?: unknown; completed?: boolean }[] }).instances?.find((i) => String(i.key) === key)?.completed === true;
-  return { engine, w, seen, called, startRun, recordRuling, prRow, convergedRounds, completed, lock: (k: string) => lockRow(w.raw, k) };
+  const reviewReady = (prKey: string) => engine.publishMessage({ name: "readiness-ready", correlationKey: prKey, variables: {} });
+  return { engine, w, seen, reviewReady, called, startRun, recordRuling, prRow, convergedRounds, completed, lock: (k: string) => lockRow(w.raw, k) };
 }
 
 test("#1901: a ruling recorded between the re-check and the commit is fenced by the REAL finalize and reclassified on the live set", async () => {
   let rec: ((k: string, i: number) => void) | undefined;
-  const t = await boot({ afterCheck: (k, n) => (n === 1 ? rec?.(k, 12) : undefined) });
+  let roundsBeforeRetry = -1;
+  let statusBeforeRetry: string | undefined;
+  let rounds: ((k: string) => number) | undefined;
+  let row: ((k: string) => { status: string }) | undefined;
+  const t = await boot({
+    afterCheck: (k, n) => (n === 1 ? rec?.(k, 12) : undefined),
+    beforeFinalize: (k, n) => {
+      if (n === 2) {
+        roundsBeforeRetry = rounds?.(k) ?? -1;
+        statusBeforeRetry = row?.(k).status;
+      }
+    },
+  });
   rec = t.recordRuling;
+  rounds = t.convergedRounds;
+  row = t.prRow;
   const a = await t.startRun(A);
   assertEquals(await t.engine.searchIncidents({ processInstanceKey: a }), []);
   assertEquals(t.called("pr.scope-rulings-check", A), 2, "the re-check passed, then ran again after reclassification");
@@ -136,6 +156,8 @@ test("#1901: a ruling recorded between the re-check and the commit is fenced by 
   assertEquals(cls.length, 2, "the classifier re-ran");
   assertEquals(cls[0].scopeRulings ?? null, null, "first classification saw no ruling");
   assert(String(cls[1].scopeRulings).includes("close it"), "the reclassification saw the live ruling");
+  assertEquals(roundsBeforeRetry, 0, "the fenced attempt withdrew its provisional round before the second finalize");
+  assertEquals(statusBeforeRetry, "converging");
   assertEquals(t.convergedRounds(A), 1, "the fenced attempt withdrew its provisional round; exactly one committed");
   assertEquals(t.prRow(A).status, "converged");
   assertEquals(t.called("lock.release", A), 1, "released exactly once, at the terminal commit");
@@ -144,13 +166,23 @@ test("#1901: a ruling recorded between the re-check and the commit is fenced by 
 });
 
 test("#1901: finalize failing AFTER the re-check passed keeps the lock held and commits nothing until the retry succeeds", async () => {
+  let bDuringRetry: string | undefined;
+  let lockOf: ((k: string) => { state?: string } | undefined) | undefined;
   const t = await boot({
-    beforeFinalize: (_k, n) => {
+    review: { [A]: parkThenConverge },
+    beforeFinalize: (k, n) => {
+      if (k !== A) return;
       if (n === 1) throw new Error("transient: data layer unavailable");
+      bDuringRetry = lockOf?.(B)?.state;
     },
   });
+  lockOf = t.lock;
   const a = await t.startRun(A);
+  assertEquals(t.lock(A)?.state, "held", "A holds the lock, parked on its review wait");
   await t.startRun(B);
+  assertEquals(t.lock(B)?.state, "queued", "B queues behind A's hold");
+  await t.reviewReady(A);
+  assertEquals(bDuringRetry, "queued", "B stayed queued while A's finalize failed and retried");
   // The engine retries the failed job (retries remain); the retry runs the real handler to completion.
   assert(t.called("pr.finalize", A) >= 2, "the failed finalize job was retried");
   assertEquals(t.called("pr.scope-rulings-check", A), 1, "a job retry does not re-enter the re-check");
@@ -165,12 +197,15 @@ test("#1901: finalize failing AFTER the re-check passed keeps the lock held and 
 
 test("#1901: finalize failing with no retries left raises an incident while the hold survives and nothing is committed", async () => {
   const t = await boot({
-    beforeFinalize: () => {
-      throw new Error("data layer unavailable");
+    review: { [A]: parkThenConverge },
+    beforeFinalize: (k) => {
+      if (k === A) throw new Error("data layer unavailable");
     },
   });
   const a = await t.startRun(A);
   await t.startRun(B);
+  assertEquals(t.lock(B)?.state, "queued", "B queues behind A's hold");
+  await t.reviewReady(A);
   const incidents = await t.engine.searchIncidents({ processInstanceKey: a });
   assertEquals(incidents.length, 1, "the exhausted finalize job surfaces as an incident");
   assertEquals(incidents[0].elementId, "persist-converged");
@@ -186,14 +221,17 @@ test("#1901: the gw-rulings-changed loop back through scope-rulings keeps the ho
   let rec: ((k: string, i: number) => void) | undefined;
   // The ruling lands during the first classification, BEFORE the re-check runs: the real re-check
   // reports it and gw-rulings-changed routes back through scope-rulings.
-  const t = await boot();
+  const t = await boot({ review: { [A]: parkThenConverge } });
   rec = t.recordRuling;
+  let bAtSecondClassify: string | undefined;
   let releasesAtSecondClassify = -1;
   let acquiresAtFirstClassify = -1;
   let lockAtSecondClassify: string | undefined;
   await t.engine.registerWorker("senior:scope-classify", (job) => {
     const k = String((job.variables as Output).prKey);
     (t.seen["senior:scope-classify"] ??= []).push({ ...(job.variables as Output) });
+    // Observe and inject only for A: B's own run re-enters this worker and must not overwrite A's snapshots.
+    if (k !== A) return { scopeBlocked: false, scopeBlockReason: "" };
     const n = t.seen["senior:scope-classify"].filter((v) => v.prKey === k).length;
     if (n === 1) {
       acquiresAtFirstClassify = t.called("lock.acquire", k);
@@ -202,11 +240,15 @@ test("#1901: the gw-rulings-changed loop back through scope-rulings keeps the ho
     if (n === 2) {
       releasesAtSecondClassify = t.called("lock.release", k);
       lockAtSecondClassify = t.lock(k)?.state;
+      bAtSecondClassify = t.lock(B)?.state;
     }
     return { scopeBlocked: false, scopeBlockReason: "" };
   });
   const a = await t.startRun(A);
   await t.startRun(B);
+  assertEquals(t.lock(B)?.state, "queued", "B queues behind A's hold");
+  await t.reviewReady(A);
+  assertEquals(bAtSecondClassify, "queued", "B stayed queued through A's reclassification loop");
   assertEquals(await t.engine.searchIncidents({ processInstanceKey: a }), []);
   assertEquals(t.called("pr.scope-rulings-check", A), 2, "changed, then stable");
   assertEquals(t.called("pr.finalize", A), 1, "finalize only ran once the set was stable");
