@@ -169,6 +169,7 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
 
   // ── 1. enqueue (generation 1) → an infra failed_checks eviction: comment posted, one retry counted.
   await ready();
+  assertEquals(merges(), 1, "generation 1 attempts the merge");
   const gen1 = l.add("queued", "enqueued");
   const runner: MergeGroupFailure = { name: "test (macos)", excerpt: "runner lost", url: "https://example.com/runs/1/job/1" };
   const rm1: QueueRemovalEvent = { reason: "failed_checks", actorLogin: "github-merge-queue", actorType: "Bot", createdAt: l.at() };
@@ -205,6 +206,7 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
   // after the generation-2 `queued` row — so it is the NEWEST lifecycle row. Only the generation-aware
   // guard (issue #1886) keeps it from replaying: the same withdrawal with no newer enqueue IS a replay.
   await ready();
+  assertEquals(merges(), 2, "the counted re-queue attempts the merge again");
   const gen2 = l.add("queued", "enqueued");
   l.add("dequeued", `withdrawn: dependency acme/app#99 open (removed) [gen ${gen1.id}]`);
   assertEquals(unpublishedDependencyWithdrawal(l.rows.filter((r) => r.id !== gen2.id)), true, "without a newer enqueue the withdrawal is our own replay");
@@ -229,6 +231,7 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
 
   // ── 3. re-enqueued (generation 3), then a PERSON removes it from the queue.
   await ready();
+  assertEquals(merges(), 3, "the second counted re-queue attempts the merge again");
   l.add("queued", "enqueued");
   const manual = await classifyMergeGroupEviction(l.data, PR, st(), "", async () => [{ reason: "", actorLogin: "octocat", actorType: "User", createdAt: l.at() }]);
   assert(manual !== null && !isWithdrawalReplay(manual) && "record" in manual);
@@ -240,14 +243,13 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
   assertEquals(pendingSkewRoute(l.rows, HEAD)?.decision, "manual");
   const brief = skewRouteOverride(l.rows, HEAD, "main");
   assert(brief !== null);
-  const attemptsBefore = merges();
   await engine.publishMessage({
     name: "merge-ready",
     correlationKey: PR.pr_key,
     variables: { mergeState: MANUAL_DEQUEUE_STATE, failingChecks: brief.failingChecks, failingChecksList: brief.failingChecksList },
   });
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
-  assertEquals(merges(), attemptsBefore, "a manually dequeued PR is not re-queued");
+  assertEquals(merges(), 3, "a manually dequeued PR is not re-queued");
   assertStringIncludes(String(escalation().question ?? ""), "@octocat", "the escalation names who removed it");
 
   // ── 4. the manual removal, replays and re-arms charged nothing: exactly the two infra re-queues
