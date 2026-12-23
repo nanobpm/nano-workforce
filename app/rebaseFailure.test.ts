@@ -296,10 +296,13 @@ test("structured push stderr: permanent access failures are never transient (fal
     "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights",
     "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
     "fatal: unable to access 'https://github.com/o/r.git/': Some unexplained failure",
+    "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413\nfatal: the remote end hung up unexpectedly",
+    "error: RPC failed; HTTP 422 curl 22 The requested URL returned error: 422",
   ]) {
     assert.equal(classifyPushStderr(pushStderr), null, pushStderr);
   }
   assert.equal(classifyPushStderr("fatal: unable to access 'https://x/': Could not resolve host: x"), "transient");
+  assert.equal(classifyPushStderr("error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429"), "transient");
 });
 
 test("merge-loop: pushStderr is reset on rebase-task entry so a retry never inherits stale stderr", async () => {

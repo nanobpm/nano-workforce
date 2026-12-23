@@ -114,10 +114,10 @@ function protectedBranchRefusal(text: string): boolean {
 const PUSH_POLICY_RE =
   /^\s*(?:remote:\s*error:\s*GH0\d\d\b|remote:\s*error:.*\b(?:protected branch|repository rule violations?|ruleset)\b|!\s*\[remote rejected\][^\n]*\((?:protected branch hook declined|pre-receive hook declined|[^)]*\b(?:rule|protected|bypass|signature|signed)\b[^)]*)\))/im;
 // `fatal: unable to access` / `Could not read from remote repository` alone are NOT transport evidence:
-// git prints them for permanent access failures too (HTTP 401/403/404, SSH publickey denial), so only an
+// git prints them for permanent access failures too (any non-retryable HTTP 4xx — 401/403/404/413…, SSH publickey denial; 408/429 stay retryable), so only an
 // explicit network symptom or a retryable 5xx counts, and an access denial is never retried (returns null).
 const PUSH_ACCESS_DENIED_RE =
-  /\b(?:permission denied|returned error: 40[0-9]|authentication failed|repository not found|write access to repository not granted|access denied|invalid username or (?:password|token))\b/i;
+  /\b(?:permission denied|returned error: 4(?!08|29)\d\d|(?:RPC failed; )?HTTP 4(?!08|29)\d\d|authentication failed|repository not found|write access to repository not granted|access denied|invalid username or (?:password|token))\b/i;
 const PUSH_TRANSIENT_RE =
   /^\s*(?:fatal:\s*the remote end hung up unexpectedly|error:\s*RPC failed|ssh: connect to host)|\b(?:could not resolve host|connection (?:reset|refused|timed out)|returned error: 5\d\d|operation timed out|early EOF)\b/im;
 
