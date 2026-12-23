@@ -503,8 +503,8 @@ export async function maybeEnsureFreshHeadRun(
   // is bound to nwf's own close, never to a later same-account manual re-close.
   let evidence: CloseEvidence | undefined;
   const onClosed = reopenHeadNow
-    ? async (closedSinceMs: number, closedEventId?: number) => {
-        evidence = { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}) };
+    ? async (closedSinceMs: number, closedEventId?: number, observedAt?: string) => {
+        evidence = { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(observedAt !== undefined ? { observedAt } : {}) };
         if (await confirmClosed(data, prKey, reopenHeadNow, evidence, requestId)) closedPersisted = true;
       }
     : undefined;

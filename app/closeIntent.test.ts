@@ -737,3 +737,107 @@ for (const owner of [undefined, "p1"] as const) {
     await pending;
   });
 }
+
+// Issue #1865: the close-attempt history records when a request was first confirmed CLOSED and when it was
+// dropped as never-closed, so the lease can be measured against real close latency.
+function attemptTimings(db: import("node:sqlite").DatabaseSync, requestId: string): Record<string, unknown> | undefined {
+  const row = db.prepare(`SELECT first_closed_at, dropped_never_closed_at FROM ${CLOSE_ATTEMPT_TABLE} WHERE request_id = ?`).get(requestId);
+  return row === undefined ? undefined : { ...row };
+}
+
+test("close attempt timings (issue #1865): the first confirming CLOSED read is stamped once, at the read's time", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(attemptTimings(db, "r1"), { first_closed_at: null, dropped_never_closed_at: null });
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t-read" }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t-read");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t-later" }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t-read", "a later confirmation never moves the first one");
+});
+
+test("close attempt timings (issue #1865): a confirmation with no confirming read stamps nothing", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(await confirmClosed(data, KEY, "h1", undefined, "r1"), true);
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, null);
+});
+
+test("close attempt timings (issue #1865): a confirmation without a generation stamps the intent's attempt", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, observedAt: "t" }), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t");
+});
+
+test("close attempt timings (issue #1865): an OPEN read past the lease stamps the drop; inside it, nothing", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const requestedAt = Date.parse(String(intent(KEY)?.requested_at));
+  assertEquals((await observeOpen(data, KEY, OPEN, requestedAt + 1)).kind, "in-flight");
+  assertEquals(attemptTimings(db, "r1"), { first_closed_at: null, dropped_never_closed_at: null });
+  assertEquals((await observeOpen(data, KEY, OPEN, requestedAt + CLOSE_REQUEST_LEASE_MS)).kind, "never-closed");
+  const t = attemptTimings(db, "r1");
+  assertEquals([t?.first_closed_at, typeof t?.dropped_never_closed_at], [null, "string"]);
+});
+
+test("close attempt timings (issue #1865): a nudged (confirmed) settle is not a never-closed drop", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  await confirmClosed(data, KEY, "h1", undefined, "r1");
+  assertEquals((await observeOpen(data, KEY, OPEN)).kind, "nudged");
+  assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null);
+});
+
+// Issue #1865 / PR #1928 review: a timing stamp is best-effort and runs only AFTER its transition committed, so a
+// failed stamp never blocks the transition, and a failed transition never records a stamp.
+function failingOn(data: ReturnType<typeof closeIntentDb>["data"], match: RegExp): typeof data {
+  const open = () => {
+    const src = data.open();
+    return { ...src, exec: async (sql: string, params?: unknown[]) => (match.test(sql) ? Promise.reject(new Error("crash")) : src.exec(sql, params)) };
+  };
+  return { ...data, open } as typeof data;
+}
+
+test("close attempt timings (PR #1928): a failed first_closed_at stamp never blocks the confirmation", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(await confirmClosed(failingOn(data, /first_closed_at/), KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }, "r1"), true);
+  assertEquals(intent(KEY)?.state, "closed-observed", "the confirmation commits; only the sample is lost");
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, null);
+});
+
+test("close attempt timings (PR #1928): a failed request-id lookup for the stamp never blocks the confirmation", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const failingRead = { ...data, table: () => ({ get: async () => Promise.reject(new Error("crash")) }) } as unknown as typeof data;
+  assertEquals(await confirmClosed(failingRead, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }), true);
+  assertEquals(intent(KEY)?.state, "closed-observed", "the confirmation commits; only the sample is lost");
+});
+
+test("close attempt timings (PR #1928): a failed drop stamp never blocks the settle", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const requestedAt = Date.parse(String(intent(KEY)?.requested_at));
+  assertEquals((await observeOpen(failingOn(data, /dropped_never_closed_at/), KEY, OPEN, requestedAt + CLOSE_REQUEST_LEASE_MS)).kind, "never-closed");
+  assertEquals(intent(KEY), undefined, "the expired request settles");
+  assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null);
+});
+
+test("close attempt timings (PR #1928): no stamp opens a transaction on the shared connection", async () => {
+  const { data } = closeIntentDb([{ pr_key: KEY }]);
+  const seen: string[] = [];
+  const spy = { ...data, open: () => { const src = data.open(); return { ...src, exec: async (sql: string, params?: unknown[]) => { seen.push(sql); return src.exec(sql, params); } }; } } as typeof data;
+  await requestClose(spy, KEY, "h1", { requestId: "r1" });
+  await confirmClosed(spy, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }, "r1");
+  assertEquals(seen.filter((s) => /^\s*(BEGIN|COMMIT|ROLLBACK)/i.test(s)), []);
+});
+
+test("close attempt timings (PR #1928): a failed settle rolls back the drop stamp", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const requestedAt = Date.parse(String(intent(KEY)?.requested_at));
+  await observeOpen(failingOn(data, /^DELETE FROM/), KEY, OPEN, requestedAt + CLOSE_REQUEST_LEASE_MS).catch(() => undefined);
+  assertEquals(intent(KEY)?.state, "close-requested");
+  assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null, "no drop is recorded for a live request");
+});
