@@ -124,7 +124,7 @@ export function routingRepository(repos: ReadonlySet<string>): string | null {
  *  `unresolved` names every node whose target repository cannot be determined: with auth enabled the
  *  caller refuses the dispatch on any of them (authorization cannot be verified); with auth disabled it is
  *  ignored (behaviour unchanged). */
-export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string }): { repos: string[]; unresolved: string[] } {
+export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string; repoless?: boolean }): { repos: string[]; unresolved: string[] } {
   const repos = new Set<string>();
   const unresolved: string[] = [];
   if (options.repository !== undefined) repos.add(options.repository);
@@ -143,7 +143,9 @@ export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { reposito
       case "connector": {
         if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) break;
         // The ONE canonical rule the runner also seeds as the connector's `targetRepo` (cancel's check).
-        const prRepo = convergeConnectorRepo(n.connector?.payload?.pr, (id) => agentRepo.get(id) ?? null);
+        // A `repoless` run has no checkout, so its agents' reported PRs are not pinned to any repository
+        // (the post-push reconcile is blanked): a `.pr` binding is UNRESOLVED there, never the declared repo.
+        const prRepo = convergeConnectorRepo(n.connector?.payload?.pr, (id) => (options.repoless === true ? null : (agentRepo.get(id) ?? null)));
         if (prRepo !== null) repos.add(prRepo);
         else unresolved.push(n.id);
         break;
@@ -379,7 +381,7 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   if (repository !== undefined) effectiveRepos.add(repository);
   if (validateDeliveryGraph(graph).length === 0) {
     // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
-    const scope = deliveryGraphRepoScope(graph as DeliveryGraph, { repository, baseBranch });
+    const scope = deliveryGraphRepoScope(graph as DeliveryGraph, { repository, baseBranch, repoless: repolessRaw === true });
     const refusal = unresolvedRepoRefusal(scope, caller);
     if (refusal !== null) {
       app.log.warn("dispatch-delivery-graph refused: unauthorizable repository", { digest, nodes: scope.unresolved });

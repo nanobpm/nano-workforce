@@ -224,7 +224,7 @@ test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node
   const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
   const user = { kind: "user", username: "alice", login: "alice", roles: [], groups: [], claims: {} } as unknown as Caller;
   const anonymous = { kind: "anonymous", roles: [], groups: [], claims: {} } as unknown as Caller;
-  const rows: { name: string; nodes: unknown[]; opts?: { repository?: string; baseBranch?: string }; repos: string[]; unresolved: string[] }[] = [
+  const rows: { name: string; nodes: unknown[]; opts?: { repository?: string; baseBranch?: string; repoless?: boolean }; repos: string[]; unresolved: string[] }[] = [
     { name: "agent checkout", nodes: [agent("a", "Implement it", "acme/api")], repos: ["acme/api"], unresolved: [] },
     { name: "agent run-level checkout", nodes: [agent("a", "Implement it")], opts: { repository: "acme/web", baseBranch: "main" }, repos: ["acme/web"], unresolved: [] },
     { name: "agent same-repo claim", nodes: [agent("a", "Fixes #4", "acme/api")], repos: ["acme/api"], unresolved: [] },
@@ -236,6 +236,8 @@ test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node
     { name: "connector bound to an agent's ALTERNATE PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.otherPr")], repos: ["acme/api"], unresolved: ["c"] },
     { name: "connector bound to a non-agent fact", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, connector("c", "w.pr")], repos: [], unresolved: ["c"] },
     { name: "connector bound to a repoless agent", nodes: [agent("open", "Implement it"), connector("c", "open.pr")], repos: [], unresolved: ["c"] },
+    { name: "repoless run: connector bound to a declared-repo agent's PR", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], opts: { repoless: true }, repos: ["acme/api"], unresolved: ["c"] },
+    { name: "repoless run: connector literal PR", nodes: [connector("c", "acme/api#3")], opts: { repoless: true }, repos: ["acme/api"], unresolved: [] },
     { name: "non-converge connector", nodes: [{ id: "c", kind: "connector", connector: { target: "slack", payload: {} } }], repos: [], unresolved: [] },
     { name: "wait + human act on no repository", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, { id: "h", kind: "human" }], repos: [], unresolved: [] },
   ];

@@ -508,7 +508,7 @@ export async function prepareDeliveryGraph(
       lockHoldToEnd: holdToEnd.has(node.id),
       claimRepo: claimRepoByNodeId.get(node.id) ?? null,
       handoffLocks: handoffLocks.get(node.id),
-      targetRepo: node.kind === "connector" && isConvergeTarget(String(node.connector?.target ?? "").trim()) ? convergeConnectorRepo(node.connector?.payload?.pr, (id) => claimRepoByNodeId.get(id) ?? null) : undefined,
+      targetRepo: node.kind === "connector" && isConvergeTarget(String(node.connector?.target ?? "").trim()) ? convergeConnectorRepo(node.connector?.payload?.pr, (id) => lockRepoByNodeId.get(id) ?? null) : undefined,
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
     const seededInput = nodeInputs[element];
