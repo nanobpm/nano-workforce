@@ -474,7 +474,7 @@ export const CONNECTOR_CELL_INPUT_VARS = ["connectorMode", "callerElement", "nod
  * live in the call's scope, where the callActivity's output mapping selects a fact-named answer first,
  * so a human emit of one of these names would publish the compiler's value (and satisfy the
  * required-fact gate on an empty answer) — reserved. The compiler derives its cell inputs from this. */
-export const HUMAN_CELL_INPUT_VARS = ["nodeId", "nodeElement", "formKey", "prompt", "emits", "escalationAssignee", "escalationSlaTimeout"] as const;
+export const HUMAN_CELL_INPUT_VARS = ["nodeId", "nodeElement", "formKey", "prompt", "emits", "escalationAssignee", "escalationCandidateGroup", "escalationSlaTimeout"] as const;
 
 /** Issue #1916: the variables the shared `delivery-human` cell itself WRITES into its child scope
  * (`mark-completed`/`mark-escalated` set `humanOutcome`). The caller's output mapping reads the child
