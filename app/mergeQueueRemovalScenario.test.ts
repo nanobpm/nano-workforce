@@ -253,9 +253,13 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
   assertStringIncludes(String(escalation().question ?? ""), "@octocat", "the escalation names who removed it");
 
   // ── 4. the manual removal, replays and re-arms charged nothing: exactly the two infra re-queues
-  // are counted, so one more counted eviction still re-queues and only the next one caps.
-  assertEquals(retriesUsed(l.rows), 2);
+  // are counted. Both boundaries are asserted at the SAME configured `CAP` the recorder used: with
+  // `MERGE_RETRY_MAX` re-queues spent the next counted eviction caps, and with one fewer it re-queues.
+  assertEquals(retriesUsed(l.rows), MERGE_RETRY_MAX);
   const probe = { head: HEAD, headGreen: true, failures: [{ name: "job-x", excerpt: "" }], attribution: "unattributed" as const, ownFailing: [] };
-  assertEquals(decideEviction(l.rows, probe, CAP + 1), "transient");
   assertEquals(decideEviction(l.rows, probe, CAP), "cap");
+  const lastRequeue = l.rows.findLastIndex((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME && /"decision":"(transient|innocent)"/.test(r.detail));
+  const oneFewer = l.rows.filter((_, i) => i !== lastRequeue);
+  assertEquals(retriesUsed(oneFewer), MERGE_RETRY_MAX - 1);
+  assertEquals(decideEviction(oneFewer, probe, CAP), "transient");
 });
