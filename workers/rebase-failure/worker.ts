@@ -121,6 +121,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     const status = slaElapsed ? null : str(v.rebaseLastStatus);
     const summary = slaElapsed ? null : str(v.rebaseLastSummary);
     const question = slaElapsed ? null : str(v.rebaseLastQuestion);
+    const pushStderr = slaElapsed ? null : str(v.rebaseLastPushStderr);
     // Only a just-finished attempt (agent verdict or SLA) is a failure to classify. Reaching here on the
     // budget-exhausted edge means no new attempt ran: the last attempt's fields are stale (it may even
     // have succeeded before the base moved again), so report the exhausted budget instead.
@@ -155,7 +156,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
     }
     const act = await deps.activation(app, pik);
     const hasEnvelope = hasRepoEnvelope(v);
-    const category = classifyRebaseFailure({ status, summary, question, slaElapsed, activated: act.activated, hasEnvelope });
+    const category = classifyRebaseFailure({ status, summary, question, pushStderr, slaElapsed, activated: act.activated, hasEnvelope });
     const paths = conflictPathsOf(summary, question);
 
     // Rebuild the repository settings only where it is safe: the head branch resolves and the PR is not
@@ -181,7 +182,7 @@ export function makeHandler(deps: RebaseFailureDeps): AppJobHandler<Vars> {
       paths,
       // Whether the envelope was present is NOT evidence: rebuilding it must not reset the
       // count, or a rebuilt-but-still-failing workspace would be rebuilt forever.
-      evidence: [status ?? "", summary ?? "", question ?? "", slaElapsed ? "sla" : ""].join("\n"),
+      evidence: [status ?? "", summary ?? "", question ?? "", pushStderr ?? "", slaElapsed ? "sla" : ""].join("\n"),
     });
     const decision = decideRebaseFailure({
       key,
