@@ -20,7 +20,7 @@ import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
-import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
+import { admitSubmitter } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
 import { submitPr } from "../app/prSubmit.ts";
 import { clampRounds } from "../app/rounds.ts";
@@ -144,7 +144,8 @@ async function startConvergence(...[{ body, caller }, app]: Parameters<Handler>)
     // a failed request's policy active), inside serialized admission (issue #1259 review).
     if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.prKey, followUps);
     if (followUps === undefined && !("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(app.data, parsed.prKey);
-    if (!("alreadyRunning" in r && r.alreadyRunning === true)) await recordSubmitter(app.data, { kind: "pr", subjectKey: parsed.prKey, processKey: "processKey" in r ? r.processKey : null }, access.ownership);
+    // Attribution is recorded once, under submitPr's enrollment locks (app/prSubmit.ts) — a second
+    // write here, after those locks release, could restore a key a merge handoff already rebound.
     return r;
   });
   app.log.info("convergence loop started", {
