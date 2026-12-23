@@ -1,3 +1,9 @@
+## [0.339.1](https://github.com/nanobpm/nano-workforce/compare/v0.339.0...v0.339.1) (2026-12-23)
+
+### Bug Fixes
+
+* **convergence:** anchor the churn-reset cutoff on reviewed heads with a skew tolerance ([#1920](https://github.com/nanobpm/nano-workforce/issues/1920)) ([44fcc6e](https://github.com/nanobpm/nano-workforce/commit/44fcc6eca9cc21b724116ea14583f12c7eef8ec8)), closes [#1875](https://github.com/nanobpm/nano-workforce/issues/1875)
+
 ## [0.339.0](https://github.com/nanobpm/nano-workforce/compare/v0.338.1...v0.339.0) (2026-12-23)
 
 ### Features
