@@ -187,3 +187,21 @@ test("issue #1931 review: cleanup drops queued body refreshes, and a refresh tha
   await sweepOptedOutOverlaps(data, "", io);
   assertEquals(stripped.filter((k) => k === "o/r#3").length, 2);
 });
+
+test("issue #1931 review: terminal probes rotate by failure history before the cap, so unknown or failing PRs never starve later ones", async () => {
+  for (const failure of ["unknown-probe", "failed-strip"] as const) {
+    resetOverlapOptOutSweep();
+    const { data, db } = seed();
+    const ins = db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at) VALUES (?, 'o/r', ?, 'converged', 'https://example.com', 't', 't', 't')");
+    for (const n of [4, 5, 6]) ins.run(`o/r#${n}`, n);
+    const stripped: string[] = [];
+    const io = {
+      policy: async () => DEFAULT_OVERLAP_POLICY,
+      cap: 1,
+      isOpen: async (k: string) => (failure === "unknown-probe" && k === "o/r#4" ? null : true),
+      stripBody: async (k: string) => (failure === "failed-strip" && k === "o/r#4" ? false : (stripped.push(k), true)),
+    };
+    for (let i = 0; i < 12; i++) await sweepOptedOutOverlaps(data, "", io);
+    for (const k of ["o/r#5", "o/r#6"]) assertEquals(stripped.includes(k), true, `${failure}: ${k} starved`);
+  }
+});

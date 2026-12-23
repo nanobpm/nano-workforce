@@ -1406,13 +1406,21 @@ export async function sweepOptedOutOverlaps(
       }
       // Terminal runs whose PR is still OPEN on GitHub (bounded by the body budget, checked only once
       // the repo reads as opted out): a closed PR is acknowledged with nothing to clean.
-      let checks = budget;
-      for (const p of terminal) {
-        if (p.repo !== repo || overlapOptOutCleaned.has(p.pr_key) || checks <= 0) continue;
-        checks--;
+      // Rotated under the cap (issue #1931 review): never-failed candidates first, then earlier
+      // failures first, and an unknown probe counts as a failure — so a PR that keeps failing (probe
+      // or body cleanup) cannot starve the ones behind it.
+      const failOrder = (k: string) => overlapOptOutFailed.get(k) ?? -1;
+      const probes = terminal
+        .filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key))
+        .sort((a, b) => failOrder(a.pr_key) - failOrder(b.pr_key))
+        .slice(0, Math.max(0, budget));
+      for (const p of probes) {
         const open = await isOpen(p.pr_key).catch(() => null);
         if (open) pending.push(p);
-        else if (open === false) overlapOptOutCleaned.add(p.pr_key);
+        else if (open === false) {
+          overlapOptOutFailed.delete(p.pr_key);
+          overlapOptOutCleaned.add(p.pr_key);
+        } else overlapOptOutFailed.set(p.pr_key, ++overlapOptOutSeq);
       }
       for (const p of pending) {
         try {
