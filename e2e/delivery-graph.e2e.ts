@@ -47,6 +47,14 @@ function takenFlows(app: TestApp): string[] {
     .map((f) => `${f.from}->${f.to}`);
 }
 
+/** The `delivery-connector.bpmn` child process (a connector node's call activity) has its own `End`;
+ * `takenSequenceFlows` is engine-GLOBAL, so its `connect->End` / `handoff->End` must not count as the
+ * GRAPH reaching End. */
+const CONNECTOR_CHILD_END_FLOWS = new Set(["connect->End", "handoff->End"]);
+function reachedGraphEnd(app: TestApp): boolean {
+  return takenFlows(app).some((f) => f.endsWith("->End") && !CONNECTOR_CHILD_END_FLOWS.has(f));
+}
+
 /** Read the re-parked `__esc` escalation user task after a resume. The resume-validation gateway's
  * loop-back (esc → gate → esc) is engine-synchronous: `completeUserTask` drains the engine to
  * quiescence, so the fresh task already exists in the read model by the time the completion returns.
@@ -342,7 +350,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // The agent job fired and COMPLETED — but the node did NOT succeed: it parked on its producer
     // contract escalation, the graph never reached End, and the downstream connector never fired on null.
     assert.equal(agentFired, 1, "the agent node's job fired and completed");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the broken producer did NOT thread its result to End");
+    assert.ok(!reachedGraphEnd(app), "the broken producer did NOT thread its result to End");
     assert.equal(connectorFired, 0, "the downstream connector never fired on a null required emit");
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
     const contract = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract"));
@@ -507,7 +515,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     const contract = createdTasks.find((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract"));
     assert.ok(contract, `a stale adopted PR (pushed:false, no goalMet) must escalate, got ${JSON.stringify(createdTasks.map((t) => t.elementId))}`);
     assert.equal(connectorFired, 0, "the unmet goal never threads downstream");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the node did NOT complete the graph");
+    assert.ok(!reachedGraphEnd(app), "the node did NOT complete the graph");
   });
 
   test("#1014 adopt guard (fail closed): an adoption with `pushed` OMITTED and no goalMet escalates AT the node", async () => {
@@ -579,7 +587,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.settle();
     const createdTasks = await app.engine.searchUserTasks({ state: "CREATED" });
     assert.ok(createdTasks.some((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract")), "goalMet:false must escalate even with an affirmative push");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the unmet goal never reaches End");
+    assert.ok(!reachedGraphEnd(app), "the unmet goal never reaches End");
     assert.equal(connectorFired, 0, "the unmet goal never threads downstream");
   });
 
@@ -622,7 +630,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // not trip it: the graph never reaches End (the wait never released its "ready" branch). Instead the
     // wait is BOUNDED — its poll budget elapses and it escalates onto a human-completable task, parking
     // for a human rather than silently wedging or falsely resolving.
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the wait branch never falsely resolves to End");
+    assert.ok(!reachedGraphEnd(app), "the wait branch never falsely resolves to End");
     await app.advanceTime(2_100);
     const esc = (await app.engine.searchUserTasks({ state: "CREATED" })).filter((t) => t.elementId !== undefined && isDeliveryEscalationTwin(t.elementId));
     assert.ok(
@@ -758,7 +766,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.engine.completeUserTask(esc.userTaskKey, { humanOutcome: "completed" });
     await app.settle();
     assert.equal(connectorFired, 0, "a value-less resume never fires the downstream connector");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "a value-less resume never reaches End");
+    assert.ok(!reachedGraphEnd(app), "a value-less resume never reaches End");
     const reparked = await waitForEsc(app);
     assert.ok(reparked, "the invalid resume loops back onto a fresh escalation task (fail closed)");
 
@@ -1057,7 +1065,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // to null, the compiler writes a literal `null` into the wait probe's `target` (it does NOT preserve
     // the authored `up.cmd` fact-reference), so the worker receives a null target → fails closed → the
     // gate NEVER resolves to ready.
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "a gate with a null target must NOT pass through to End");
+    assert.ok(!reachedGraphEnd(app), "a gate with a null target must NOT pass through to End");
 
     // Bounded, not wedged: the gate escalates once its poll budget elapses.
     await app.advanceTime(2_100);
@@ -1758,7 +1766,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.settle();
     // The handler is async past the engine's settle fixpoint (submitPr awaits); drain until the node
     // completes through its enrollment (bounded).
-    for (let i = 0; i < 250 && !takenFlows(app).some((f) => f.endsWith("->End")); i++) {
+    for (let i = 0; i < 250 && !reachedGraphEnd(app); i++) {
       await new Promise((r) => setTimeout(r, 20));
       await app.settle();
     }
