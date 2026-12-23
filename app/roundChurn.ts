@@ -97,10 +97,26 @@ export interface ReviewedHead {
   readonly files: ReadonlyMap<string, number>;
 }
 
+/** Clock-skew tolerance for the churn-reset cutoff (issue #1875). The cutoff is an app-recorded time
+ * (round end / human answer) compared with GitHub's comment `createdAt` — two different clocks. */
+export const CHURN_RESET_SKEW_MS = 120_000;
+
 /** Group the new reviewer findings (thread-opening comments not authored by the PR author) by the
- * head they were made on, ordered oldest→newest by each head's first finding. Findings created at or
- * before `resetAfterMs` are dropped (a human scope decision restarts the clock). Pure. */
-export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): ReviewedHead[] {
+ * head they were made on, ordered oldest→newest by each head's first finding. A human scope decision at
+ * `resetAfterMs` restarts the clock, anchored on reviewed HEADS rather than raw timestamps (issue #1875):
+ * a head that drew any finding clearly before the cutoff (beyond {@link CHURN_RESET_SKEW_MS}) is a
+ * pre-reset head and is dropped entirely — even its later findings; every other head counts in full, so
+ * clock skew between the app and GitHub cannot discard findings made just after the answer. Pure. */
+export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0, skewMs = CHURN_RESET_SKEW_MS): ReviewedHead[] {
+  const preReset = new Set<string>();
+  if (resetAfterMs > 0) {
+    for (const c of history.comments) {
+      if (c.isReply) continue;
+      const commit = typeof c.commit === "string" ? c.commit.trim() : "";
+      const at = Date.parse(c.createdAt ?? "");
+      if (commit !== "" && !Number.isNaN(at) && at <= resetAfterMs - skewMs) preReset.add(commit);
+    }
+  }
   const author = (history.prAuthor ?? "").toLowerCase();
   // Threads declined as outside a stated limit (#1871): the reply that cites the limit removes its root
   // from the signal, so an out-of-scope finding never pushes the loop toward a churn escalation.
@@ -115,7 +131,8 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0): 
     const path = typeof c.path === "string" ? c.path.trim() : "";
     const commit = typeof c.commit === "string" ? c.commit.trim() : "";
     const at = Date.parse(c.createdAt ?? "");
-    if (path === "" || commit === "" || Number.isNaN(at) || at <= resetAfterMs) continue;
+    if (path === "" || commit === "" || Number.isNaN(at) || preReset.has(commit)) continue;
+    if (resetAfterMs > 0 && at <= resetAfterMs - skewMs) continue;
     // The head is registered even when its finding is declined: a reviewed head stays in the window
     // (with no finding on that file), so declining it BREAKS a streak instead of hiding the head and
     // letting the heads either side of it look consecutive (A,A,A,B,A must not read as four A heads).
