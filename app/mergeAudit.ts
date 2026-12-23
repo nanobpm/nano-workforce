@@ -91,7 +91,10 @@ export function unpublishedDependencyWithdrawal(rows: readonly { id?: unknown; o
     if (!Number.isFinite(id) || !LIFECYCLE.has(String(r.outcome ?? ""))) continue;
     if (newest === null || id > newest.id) newest = { id, outcome: r.outcome, detail: r.detail };
   }
-  return newest !== null && newest.outcome === DEQUEUED_OUTCOME && typeof newest.detail === "string" && newest.detail.startsWith(DEPENDENCY_WITHDRAWAL_PREFIX);
+  if (newest === null || newest.outcome !== DEQUEUED_OUTCOME || typeof newest.detail !== "string" || !newest.detail.startsWith(DEPENDENCY_WITHDRAWAL_PREFIX)) return false;
+  // Generation-aware (issue #1886): a withdrawal scoped to an OLDER enqueue generation leaves a newer
+  // attempt outstanding — a departure of THAT entry is a fresh removal to classify, never our replay.
+  return outstandingQueueEntry(rows, Date.now(), { reclaimExpired: false }) === null;
 }
 
 /** Detail tag scoping a `dequeued` row to the enqueue GENERATION it observed (issue #1246). */

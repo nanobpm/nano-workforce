@@ -14,6 +14,9 @@ import {
   skewRouteOverride,
   decideEviction,
   EVICTION_CYCLE_CAP,
+  evictAndRecordUnderLock,
+  isManualRemovalVetoed,
+  recordManualRemoval,
   evictionRecord,
   MERGE_GROUP_FAILED_OUTCOME,
   MERGE_GROUP_ROUTED_OUTCOME,
@@ -620,4 +623,132 @@ test("recordMergeGroupEviction: a check red on both the PR head and an incomplet
   const got = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null);
   assertEquals(got !== null && !isMergeGroupPending(got) ? got.decision : "pending", "own-failure");
   assertEquals(rows.length, 1);
+});
+
+test("recordMergeGroupEviction: an evidence-free decision on head A is never promoted against a later head B (issue #1886)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "promote-head",
+    readRows: async () => rows,
+    fetchFailures: async () => (readable ? { failures: [mig], group: "gh-readonly-queue/main/pr-1-y" } : null),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  assertEquals((await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [] }, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const other = await recordMergeGroupEviction(ports, { headRefOid: "b".repeat(40), failingCheckNames: [] }, null, 10, "removal:t1");
+  assertEquals(other?.decision, "transient");
+  assertEquals(other?.fresh, false);
+  assertEquals(rows.filter((r) => r.outcome === MERGE_GROUP_FAILED_OUTCOME).length, 1);
+});
+
+test("recordMergeGroupEviction: a decision recorded with an empty-excerpt (unread) log is promoted once a retry reads it (issue #1886)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const ports = {
+    lockKey: "promote-empty",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [readable ? mig : { name: mig.name, excerpt: "" }], group: "gh-readonly-queue/main/pr-1-z" }),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const promoted = await recordMergeGroupEviction(ports, st, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+});
+
+test("recordMergeGroupEviction: mixed readable/unreadable logs still promote once the unread job's log is recovered (PR #1925 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const setup = { name: "setup", excerpt: "network timeout fetching toolchain" };
+  const ports = {
+    lockKey: "promote-mixed",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [setup, readable ? mig : { name: mig.name, excerpt: "" }], group: "gh-readonly-queue/main/pr-1-m" }),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const promoted = await recordMergeGroupEviction(ports, st, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+});
+
+test("recordMergeGroupEviction: a name-only failure matching the head's own failing check promotes without a readable log (PR #1925 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const unread = { name: mig.name, excerpt: "" };
+  const ports = {
+    lockKey: "promote-name-only",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [unread], group: "gh-readonly-queue/main/pr-1-n" }),
+    prFiles: async () => ["src/unrelated.ts"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  assertEquals((await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [] }, null, 10, "removal:t1"))?.decision, "transient");
+  const promoted = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+});
+
+// PR #1925 review: the dequeue and its withdrawal audit are ONE section under the per-PR eviction
+// lock, so a landed-probe classifier racing a delayed dequeue response re-reads the ledger only after
+// the withdrawal row exists and vetoes, instead of recording the app's own dequeue as `manual`.
+test("evictAndRecordUnderLock: a manual-removal classifier racing a delayed dequeue sees the withdrawal and vetoes", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const inserted: unknown[] = [];
+  let releaseDequeue: () => void = () => {};
+  const dequeueResponded = new Promise<void>((r) => {
+    releaseDequeue = r;
+  });
+  const evicting = evictAndRecordUnderLock(
+    "o/r#77",
+    async () => {
+      await dequeueResponded; // GitHub applied the dequeue; its response is still in flight
+      return { kind: "removed", detail: "removed" };
+    },
+    async () => {
+      rows.push({ id: 2, outcome: "dequeued", detail: "withdrawn: dependency o/r#9 open (removed) [gen 1]" });
+    },
+  );
+  const classifying = recordManualRemoval(
+    {
+      lockKey: "o/r#77",
+      readRows: async () => [...rows],
+      insert: async (r) => void inserted.push(r),
+      vetoed: (rs) => rs.some((r) => String(r.detail).startsWith("withdrawn: dependency")),
+    },
+    "abc123",
+    { createdAt: "2026-01-01T00:01:00Z", actorLogin: "operator", reason: "MANUAL" },
+  );
+  releaseDequeue();
+  assertEquals((await evicting).kind, "removed");
+  assertEquals(isManualRemovalVetoed(await classifying), true);
+  assertEquals(inserted.length, 0);
+});
+
+test("evictAndRecordUnderLock: an unconfirmed dequeue records nothing and returns the outcome", async () => {
+  let recorded = false;
+  const out = await evictAndRecordUnderLock("o/r#78", async () => ({ kind: "refused", detail: "x" }), async () => {
+    recorded = true;
+  });
+  assertEquals(out.kind, "refused");
+  assertEquals(recorded, false);
 });

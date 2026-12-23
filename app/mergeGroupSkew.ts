@@ -492,14 +492,19 @@ export interface EvictionOutcome {
 /** Record a PERSON's removal of the PR from the merge queue (issue #1465) as a `manual` decision, so
  *  the waiting_merge pass escalates instead of re-queueing. Idempotent per removal event. */
 export function recordManualRemoval(
-  ports: Pick<EvictionPorts, "lockKey" | "readRows" | "insert">,
+  ports: Pick<EvictionPorts, "lockKey" | "readRows" | "insert"> & {
+    /** PR #1925 review: re-checked on the in-lock ledger read — true when the removal is NOT a
+     *  person's (e.g. the app's own dependency withdrawal recorded meanwhile): nothing is recorded. */
+    vetoed?(rows: AuditRow[]): boolean;
+  },
   head: string | null,
   removal: { createdAt: string; actorLogin: string; reason: string },
-): Promise<EvictionOutcome | null> {
+): Promise<EvictionOutcome | typeof MANUAL_REMOVAL_VETOED | null> {
   return withEvictionLock(ports.lockKey, async () => {
     if (head === null || head === "") return null;
     const group = `removal:${removal.createdAt}`;
     const rows = await ports.readRows();
+    if (ports.vetoed?.(rows) === true) return MANUAL_REMOVAL_VETOED;
     const seen = evictionAlreadyRecorded(rows, group);
     if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: [] };
     const who = removal.actorLogin !== "" ? `removed by @${removal.actorLogin}` : "removed manually";
@@ -513,6 +518,26 @@ export function recordManualRemoval(
     };
     await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
     return { decision: "manual", record, fresh: true, failures: [] };
+  });
+}
+
+/** {@link recordManualRemoval}'s answer when its in-lock veto fired: nothing was recorded. */
+export const MANUAL_REMOVAL_VETOED: { readonly vetoed: true } = Object.freeze({ vetoed: true });
+export function isManualRemovalVetoed(o: unknown): o is typeof MANUAL_REMOVAL_VETOED {
+  return o === MANUAL_REMOVAL_VETOED;
+}
+
+/** Withdraw a PR from the landing queue and audit the withdrawal as ONE critical section under the
+ *  per-PR eviction lock (PR #1925 review). Holding the lock only around the audit write leaves a
+ *  window — GitHub has applied the dequeue but its response (and so our withdrawal row) is still in
+ *  flight — in which a concurrent landed-probe classifier sees the absence with no withdrawal row and
+ *  records the app's own dequeue as a person's `manual` removal. `record` runs only when `evict`
+ *  reports the entry removed; the eviction outcome is returned either way. */
+export function evictAndRecordUnderLock<E extends { kind: string }>(key: string, evict: () => Promise<E>, record: (eviction: E) => Promise<void>): Promise<E> {
+  return withEvictionLock(key, async () => {
+    const eviction = await evict();
+    if (eviction.kind === "removed") await record(eviction);
+    return eviction;
   });
 }
 
@@ -596,7 +621,7 @@ async function recordMergeGroupEvictionLocked(
     // A decision first made WITHOUT evidence (unreadable run) is re-evaluated once evidence is
     // readable: a now-attributable own failure is promoted (same removal identity, so it is never
     // counted twice), instead of a replay re-queueing it (issue #1465 review).
-    if (evidence !== null && canPromote(seen)) {
+    if (evidence !== null && canPromote(seen, head)) {
       const promoted = await evaluateEviction(ports, st, head, rows, got.failures, cap);
       if (promoted.decision === "own-failure") {
         const record: EvictionRecord = { ...evictionRecord(head, got.failures, promoted.attribution, "own-failure", seen.group ?? group), ...(seen.ref !== undefined ? { ref: seen.ref } : ref !== undefined ? { ref } : {}) };
@@ -637,10 +662,14 @@ function hasConfirmedRemovalIdentity(rows: readonly AuditRow[], rec: EvictionRec
   return false;
 }
 
-/** Was this record decided without readable failure evidence, in a way new evidence could overturn? */
-function canPromote(rec: EvictionRecord): boolean {
+/** May a recorded non-final decision be re-evaluated against newly read evidence?
+ *  Only against the SAME head it was recorded for (issue #1886): evidence recovered for head A never
+ *  promotes against a later head B. No aggregate-evidence gate (PR #1925 review): a recovered per-job
+ *  log, or a name-only failure matching the head's own failing checks, can each overturn a transient
+ *  decision; the re-evaluation only ever promotes to `own-failure` (same removal identity, counted once). */
+function canPromote(rec: EvictionRecord, head: string): boolean {
   if (rec.decision === "own-failure" || rec.decision === "manual") return false;
-  return rec.checks.length === 0 || rec.checks.every((c) => c === EVIDENCE_FREE_CHECK);
+  return rec.head === head;
 }
 
 /** Attribute and decide one eviction (the ONE evaluation shared by a fresh record and a promotion). */
