@@ -74,27 +74,20 @@ export const CLOSE_REQUEST_LEASE_MS = 10 * 60 * 1000;
  * called where the close-intent machine already made the deciding read, so it costs no GitHub call.
  * `first_closed_at` (a confirming CLOSED read) and `dropped_never_closed_at` (an OPEN read past the lease)
  * give the request → CLOSED latency distribution the lease is measured against. Caller holds the queue. */
+// PR #1928 review: a stamp is a MEASUREMENT, never part of the correctness transition. It runs only AFTER the
+// transition it measures has committed, opens no transaction (an awaiting BEGIN on the shared connection could
+// roll back another handler's unqueued write), and a failure is logged and swallowed, so a timing write can
+// never block a close confirmation, a recovery reopen, or a settle. A lost sample only undercounts.
 async function stampAttempt(data: Db, prKey: string, requestId: string | null | undefined, column: "first_closed_at" | "dropped_never_closed_at", ts: string): Promise<void> {
   if (requestId === null || requestId === undefined) return;
-  await data.open().exec(`UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "${column}" = ? WHERE "pr_key" = ? AND "request_id" = ? AND "${column}" IS NULL`, [ts, prKey, requestId]);
+  try {
+    await data.open().exec(`UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "${column}" = ? WHERE "pr_key" = ? AND "request_id" = ? AND "${column}" IS NULL`, [ts, prKey, requestId]);
+  } catch (e) {
+    console.warn(`[close-intent] ${prKey}: could not record ${column} for request ${requestId} (sample lost): ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 type Db = Pick<DataLayer, "open" | "table">;
-
-/** Runs `fn` as ONE SQLite transaction (PR #1928 review). Caller holds the queue (`serialSection`), so no
- * other handler's transaction is open on the shared connection and this BEGIN never nests. Used where a
- * timing stamp must commit together with the transition it measures: a failure in either rolls back both. */
-async function atomically<T>(data: Db, fn: () => Promise<T>): Promise<T> {
-  await data.open().exec("BEGIN IMMEDIATE");
-  try {
-    const out = await fn();
-    await data.open().exec("COMMIT");
-    return out;
-  } catch (e) {
-    await data.open().exec("ROLLBACK").catch(() => undefined);
-    throw e;
-  }
-}
 
 /** A process-wide count of close-intent write attempts (PR #1791 review). Every writer in this module bumps
  * it BEFORE its statement, so a reader that samples it, awaits something slow (a GitHub re-read) and
@@ -211,7 +204,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
   // Queued for the same reason as {@link requestClose}: the confirmed close is the only evidence nwf owes a
   // reopen, so it must never ride (and roll back with) another handler's open transaction.
   bumpEpoch();
-  return await serialSection(() => atomically(data, async () => {
+  return await serialSection(async () => {
     bumpEpoch();
     const ts = now();
     const up = await data
@@ -248,7 +241,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
     const ok = cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
     if (ok && evidence?.observedAt) await stampAttempt(data, prKey, cur?.request_id, "first_closed_at", evidence.observedAt);
     return ok;
-  }));
+  });
 }
 
 /** Any state → none, only while the record still matches `head` and one of `states`. Returns whether this
@@ -389,16 +382,16 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
   // section BEFORE anything is recorded (PR #1791 review), so a changed intent records no head.
   const where = `"pr_key" = ? AND "head" = ? AND "state" = ? AND "requested_at" = ? AND "updated_at" = ? AND "request_id" IS ?`;
   const params = [prKey, i.head, i.state, i.requested_at, i.updated_at, i.request_id];
-  const res = await serialSection(() => atomically(data, async () => {
+  const res = await serialSection(async () => {
     const match = await data.open().query(`SELECT 1 FROM "${CLOSE_INTENT_TABLE}" WHERE ${where}`, params);
     if (match.length === 0) return false;
     bumpEpoch();
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head, i.request_id ?? undefined);
-    // Issue #1865: the drop stamp commits in ONE transaction with the settle (PR #1928 review): a failure
-    // in either rolls back both, so no drop is recorded for a request that is still live.
-    if (obs.kind === "never-closed") await stampAttempt(data, prKey, i.request_id, "dropped_never_closed_at", now());
-    return await settleRow(data, where, params);
-  }));
+    const settled = await settleRow(data, where, params);
+    // Issue #1865: stamped only AFTER the settle committed, so no drop is recorded for a still-live request.
+    if (settled && obs.kind === "never-closed") await stampAttempt(data, prKey, i.request_id, "dropped_never_closed_at", now());
+    return settled;
+  });
   return res ? obs : { kind: "in-flight", intent: i };
 }
 
