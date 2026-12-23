@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_delivery_human" targetNamespace="http://nanobpm.io/nano-workforce">
-  <bpmn:process id="delivery-human" name="Delivery graph — human node (scheduled user task)" isExecutable="true">
+  <bpmn:process id="delivery-human" name="Delivery graph — human node (shared cell)" isExecutable="true">
+    <bpmn:documentation>The ONE shared human-node cell (issue #1916). A compiled delivery graph calls it once per `human` node (a callActivity, `&lt;el&gt;_humanCell`). The node is identified by the `nodeId`/`nodeElement` inputs on THIS child instance plus its parent (caller) instance — never by a per-node element id: every human node parks on the bare `delivery-human-task`, and `resolveDeliveryHumanTask` (app/deliveryHuman.ts) maps it back to its node for labels, the question and completion routing. The task captures the operator's raw answer into the child root (no output mapping, so a bespoke form's fact-named control comes back too); the caller coerces/validates it to the node's declared emit type. The SLA timer ends the cell with humanOutcome = "escalated".</bpmn:documentation>
     <bpmn:extensionElements>
       <nano:shapes>
         <nano:shape id="DeliveryHumanEmit" name="Delivery human node — typed emit">
@@ -10,9 +11,12 @@
         </nano:shape>
         <nano:shape id="DeliveryHumanStartIn" name="Delivery human node — start input">
           <nano:extend name="nodeId" type="string" optional="true" />
+          <nano:extend name="nodeElement" type="string" optional="true" />
+          <nano:extend name="formKey" type="string" optional="true" />
           <nano:extend name="prompt" type="string" optional="true" />
           <nano:reference name="emits" ref="DeliveryHumanEmit" list="true" optional="true" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="escalationSlaTimeout" type="string" />
         </nano:shape>
       </nano:shapes>
@@ -33,14 +37,10 @@
         <zeebe:ioMapping>
           <zeebe:input source="=if (is defined(prompt)) then prompt else null" target="prompt" />
           <zeebe:input source="=if (is defined(nodeId)) then nodeId else null" target="nodeId" />
-          <zeebe:input source="=if (is defined(emits) and count(emits) != 0) then &#34;typed&#34; else &#34;none&#34;" target="emitMode" />
-          <zeebe:input source="=if (is defined(emits)) then string join(for _e in emits return _e.name + &#34; (&#34; + _e.type + &#34;)&#34;, &#34;, &#34;) else &#34;&#34;" target="emitLabel" />
-          <zeebe:output source="=&#34;completed&#34;" target="humanOutcome" />
-          <zeebe:output source="=if (is defined(value)) then value else null" target="humanEmitValue" />
-          <zeebe:output source="=if (is defined(resolvedArtifact)) then resolvedArtifact else null" target="humanEmitArtifact" />
-          <zeebe:output source="=if (is defined(note)) then note else null" target="humanNote" />
-          <zeebe:output source="=value" target="value" />
-          <zeebe:output source="=note" target="note" />
+          <zeebe:input source="=if (is defined(nodeElement)) then nodeElement else null" target="nodeElement" />
+          <zeebe:input source="=if (is defined(formKey)) then formKey else null" target="formKey" />
+          <zeebe:input source="=if (is defined(emits) and emits != null and emits != []) then &#34;typed&#34; else &#34;none&#34;" target="emitMode" />
+          <zeebe:input source="=if (is defined(emits) and emits != null) then string join(for _e in emits return _e.name + &#34; (&#34; + _e.type + &#34;)&#34;, &#34;, &#34;) else &#34;&#34;" target="emitLabel" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_start</bpmn:incoming>
@@ -52,20 +52,35 @@
         <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=escalationSlaTimeout</bpmn:timeDuration>
       </bpmn:timerEventDefinition>
     </bpmn:boundaryEvent>
-    <bpmn:endEvent id="human-done" name="Human step done (fact emitted)">
-      <bpmn:incoming>f_done</bpmn:incoming>
-    </bpmn:endEvent>
-    <bpmn:endEvent id="human-escalated" name="Human step timed out (escalated)">
+    <bpmn:intermediateThrowEvent id="mark-completed" name="Mark completed">
       <bpmn:extensionElements>
         <zeebe:ioMapping>
-          <zeebe:input source="=&#34;escalated&#34;" target="humanOutcome" />
+          <zeebe:output source="=&#34;completed&#34;" target="humanOutcome" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_done</bpmn:incoming>
+      <bpmn:outgoing>f_done_end</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:intermediateThrowEvent id="mark-escalated" name="Mark escalated">
+      <bpmn:extensionElements>
+        <zeebe:ioMapping>
+          <zeebe:output source="=&#34;escalated&#34;" target="humanOutcome" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_sla</bpmn:incoming>
+      <bpmn:outgoing>f_sla_end</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="human-done" name="Human step done">
+      <bpmn:incoming>f_done_end</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="human-escalated" name="Human step timed out (escalated)">
+      <bpmn:incoming>f_sla_end</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:sequenceFlow id="f_start" sourceRef="Start" targetRef="delivery-human-task" />
-    <bpmn:sequenceFlow id="f_done" sourceRef="delivery-human-task" targetRef="human-done" />
-    <bpmn:sequenceFlow id="f_sla" sourceRef="be_delivery_human_sla" targetRef="human-escalated" />
+    <bpmn:sequenceFlow id="f_done" sourceRef="delivery-human-task" targetRef="mark-completed" />
+    <bpmn:sequenceFlow id="f_done_end" sourceRef="mark-completed" targetRef="human-done" />
+    <bpmn:sequenceFlow id="f_sla" sourceRef="be_delivery_human_sla" targetRef="mark-escalated" />
+    <bpmn:sequenceFlow id="f_sla_end" sourceRef="mark-escalated" targetRef="human-escalated" />
   </bpmn:process>
   <bpmndi:BPMNDiagram id="BPMNDiagram_delivery-human">
     <bpmndi:BPMNPlane id="BPMNPlane_delivery-human" bpmnElement="delivery-human">
@@ -78,16 +93,28 @@
       <bpmndi:BPMNShape id="BPMNShape_delivery-human-task" bpmnElement="delivery-human-task">
         <dc:Bounds x="216" y="80" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_human-done" bpmnElement="human-done">
+      <bpmndi:BPMNShape id="BPMNShape_mark-completed" bpmnElement="mark-completed">
         <dc:Bounds x="416" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="396" y="143" width="76" height="42" />
+          <dc:Bounds x="399" y="143" width="70" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_mark-escalated" bpmnElement="mark-escalated">
+        <dc:Bounds x="416" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="401" y="303" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_human-done" bpmnElement="human-done">
+        <dc:Bounds x="552" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="532" y="143" width="76" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_human-escalated" bpmnElement="human-escalated">
-        <dc:Bounds x="416" y="262" width="36" height="36" />
+        <dc:Bounds x="552" y="262" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="394" y="303" width="81" height="42" />
+          <dc:Bounds x="530" y="303" width="81" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_delivery_human_sla" bpmnElement="be_delivery_human_sla">
@@ -103,6 +130,14 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_done" bpmnElement="f_done">
         <di:waypoint x="316" y="120" />
         <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_done_end" bpmnElement="f_done_end">
+        <di:waypoint x="452" y="120" />
+        <di:waypoint x="552" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_sla_end" bpmnElement="f_sla_end">
+        <di:waypoint x="452" y="280" />
+        <di:waypoint x="552" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_sla" bpmnElement="f_sla">
         <di:waypoint x="266" y="178" />

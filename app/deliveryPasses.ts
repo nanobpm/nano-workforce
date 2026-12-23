@@ -9,6 +9,7 @@ import { deriveDelivery, EPIC_LIVE_STATUSES, TERMINAL_STATUSES } from "./deliver
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { sweepExpiredProposals } from "./deliveryGraphProposals.ts";
 import { activeElementIdsOf, DELIVERY_GRAPH_TERMINAL_STATUSES, type DeliveryGraphRun, deliveryGraphRuns, deriveDeliveryPhase, parseHumanLabels, reconcileOriginalInstanceBeforeRelaunch, reconcileStaleLaunchClaim, reopenMisclassifiedTerminalRun } from "./deliveryGraphRun.ts";
+import { deliveryHumanCellParks } from "./deliveryHuman.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { gatherHierarchyElementInstances } from "./escalationPasses.ts";
@@ -779,7 +780,10 @@ export async function pollDeliveryGraphPhase(
       if (activeElements.length > 0) {
         console.error(`[poller] delivery graph ${run.run_key}: engine reports ${state} for ${processKey} but ${activeElements.length} element(s) are still ACTIVE (${activeElements.join(", ")}) — holding the run running`);
       }
-      const derived = deriveDeliveryPhase(state, parks, parseHumanLabels(run.human_labels), activeElements);
+      // Issue #1916: a human node parks in its OWN shared `delivery-human` child instance, so add those
+      // parks (mapped to the node's canonical task id) to the graph instance's own.
+      const cellParks = state === "ACTIVE" ? await deliveryHumanCellParks(engine, processKey) : [];
+      const derived = deriveDeliveryPhase(state, [...parks, ...cellParks], parseHumanLabels(run.human_labels), activeElements);
       // An inconclusive instance read (no snapshot for this key) skips the active-element read, so it
       // cannot confirm the mismatch has cleared: preserve any stored flag rather than clearing it and
       // flipping the effective status back to the cached terminal edge (issue #1494 review).

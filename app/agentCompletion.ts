@@ -26,7 +26,7 @@ import type { Caller } from "@nanobpm/urban/runtime";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
-import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryHumanElement, isDeliveryQueueEscalationTwin, isDeliveryWaitEscalationTwin, resolveDeliveryHumanTask } from "./deliveryHuman.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
@@ -804,6 +804,12 @@ async function resolveEscalationTask(
   if (!match) return { ok: false, reason: "no open completable task" };
   if (!match.elementId || !isCompletableElement(match.elementId, allowed)) {
     return { ok: false, reason: "not a completable task" };
+  }
+  // Issue #1916: a shared-cell delivery-human task is routed to its graph node through the ONE lookup —
+  // when that node (or its calling graph instance) cannot be resolved, refuse rather than guess a node.
+  if (match.elementId === DELIVERY_HUMAN_ELEMENT) {
+    const node = await resolveDeliveryHumanTask(engine, { elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null });
+    if (node !== null && !node.ok) return { ok: false, reason: `unresolved delivery-human node: ${node.reason}` };
   }
   return { ok: true, elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null, variables: match.variables ?? {} };
 }

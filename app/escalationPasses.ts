@@ -15,7 +15,7 @@ import { readEnvOr } from "./contracts.ts";
 import { deliveredIssueEscalationRef, type GateTarget, gateTargetLive, gateTargetOwner, gateTargetsFromProbeTargetVar, gateTargetsFromProbeVar, ISSUE_OPEN_AFTER_DELIVERY_ELEMENT, issueOpenAfterDeliveryQuestion, issueSettleSubjects, readinessTargetNote, settleEscalationQuestion, withReadinessTargetNotes } from "./deliveredIssue.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { deliveryGraphRuns, parseHumanLabels } from "./deliveryGraphRun.ts";
-import { DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, type DeliveryHumanTaskResolution, decodeLivePrompt, deliveryHumanContextQuestion, deliveryHumanContextUrl, isDeliveryHumanElement, needsLiveDeliveryPrompt, resolveDeliveryHumanTask, UNRESOLVED_DELIVERY_HUMAN_QUESTION } from "./deliveryHuman.ts";
 import { caseInsensitiveOwnerReaders, deliveryOwnerReaders } from "./deliveryOwnerReaders.ts";
 import { FEATURE_ACTIVE_STATUSES, type OpenUserTask, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, PROBE_POSITION_LOOKUP_DEADLINE_MS, type UserTaskSearchItem } from "./deliveryPasses.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
@@ -750,7 +750,21 @@ async function reconcileEscalationInboxPass(
   const contextFor = async (elementId: string, userTaskKey: string, processInstanceKey: string, rootProcessInstanceKey: string, formKey: string, elementInstanceKey = ""): Promise<UserTaskContext | null> => {
     if (userTaskKindLabel(elementId) === undefined) return null;
     const root = rootProcessInstanceKey.trim();
+    // Issue #1916: a delivery-graph `human` node parks on the bare `delivery-human-task` in its OWN shared
+    // cell child, so resolve which graph node (and which CALLING instance) it belongs to through the ONE
+    // lookup. The subject, labels and form come from that node; an unresolvable one is still shown, with
+    // a fallback question, and its completion is refused by the completion door.
+    let humanTask: DeliveryHumanTaskResolution | null = null;
+    if (elementId === DELIVERY_HUMAN_ELEMENT) {
+      try {
+        humanTask = await resolveDeliveryHumanTask(engine, { elementId, processInstanceKey });
+      } catch (err) {
+        humanTask = { ok: false, reason: String(err) };
+      }
+    }
+    const nodeTaskId = humanTask?.ok ? humanTask.nodeTaskId : elementId;
     const subj =
+      (humanTask?.ok ? subjectByInstance.get(humanTask.callerInstanceKey) : undefined) ??
       subjectByInstance.get(processInstanceKey) ??
       (root && root !== processInstanceKey ? subjectByInstance.get(root) : undefined) ??
       (await prSubjectFromInstanceVars(elementId, processInstanceKey));
@@ -763,7 +777,7 @@ async function reconcileEscalationInboxPass(
     // (issue #461). Prefer the engine-resolved key the search reported; fall back to the fixed-form kind's
     // static `.form` linkage (`escalationFormId`) when the search omitted it — the delivery-graph `human`
     // node has no static form (varies per node), so it relies wholly on the engine-reported key.
-    const resolvedFormKey = formKey.trim() || escalationFormId(elementId) || null;
+    const resolvedFormKey = (humanTask?.ok ? humanTask.formKey : null) || formKey.trim() || escalationFormId(elementId) || null;
     let question: string | null = null;
     switch (elementId) {
       case FEATURE_ESCALATION_ELEMENT:
@@ -890,9 +904,11 @@ async function reconcileEscalationInboxPass(
     // detail link is clickable (issue #813); a delivery run carries no other subject URL (`subj.url` is
     // null), so this is the only link a delivery human task can offer.
     let deliverySubjectUrl: string | null = null;
-    if (question === null && isDeliveryHumanElement(elementId)) {
+    if (question === null && humanTask !== null && !humanTask.ok) {
+      question = UNRESOLVED_DELIVERY_HUMAN_QUESTION;
+    } else if (question === null && isDeliveryHumanElement(elementId)) {
       let livePrompt: string | null = null;
-      if (needsLiveDeliveryPrompt(subj?.humanLabels, elementId)) {
+      if (needsLiveDeliveryPrompt(subj?.humanLabels, nodeTaskId)) {
         // An agent/wait/connector escalation twin: read the task's OWN compiler-rendered `prompt`, local
         // to the user task's element instance (fail-open to the static fallback on any read error).
         try {
@@ -905,13 +921,13 @@ async function reconcileEscalationInboxPass(
           console.error(`[poller] delivery escalation prompt (${processInstanceKey}/${elementId}): ${err}`);
         }
       }
-      question = deliveryHumanContextQuestion(subj?.humanLabels, elementId, livePrompt);
+      question = deliveryHumanContextQuestion(subj?.humanLabels, nodeTaskId, livePrompt);
       if (elementId.endsWith(DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX) && question) {
         // The structured `probeTarget` the compiler seeds on the escalation task — not the prompt prose,
         // which carries only diagnostics (no target) for an ordinary issue wait.
         question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probeTarget", gateTargetsFromProbeTargetVar));
       }
-      deliverySubjectUrl = deliveryHumanContextUrl(subj?.humanLabels, elementId);
+      deliverySubjectUrl = deliveryHumanContextUrl(subj?.humanLabels, nodeTaskId);
     }
     return { userTaskKey, elementId, subjectType, subjectKey, subjectTitle: subj?.title ?? null, subjectUrl: subj?.url ?? deliverySubjectUrl, question, processKey: processInstanceKey, formKey: resolvedFormKey };
   };

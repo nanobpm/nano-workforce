@@ -58,7 +58,7 @@ import {
   stripXmlInvalidChars,
   validateDeliveryGraph,
 } from "./deliveryGraph.ts";
-import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
+import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_HUMAN_PROCESS_ID, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
@@ -343,10 +343,10 @@ export const AGENT_SLA_CHECK_MAX_INTERVAL = "PT5M";
  * default node SLA). The runner normally seeds `agentQueueWait(timeout)` per node. */
 export const AGENT_QUEUE_WAIT_DEFAULT = "PT2H";
 
-/** The BPMN element id a `human` node's inlined user task carries. One user task per human node (the
- * compiled one-shot inlines each), so the id is per-node (`delivery-human-task__<element>`) — the
- * `isDeliveryHumanElement` convention (single source of truth in `deliveryHuman.ts`) is what keeps it
- * recognised by `ESCALATION_TASK_ELEMENTS` / the Tasks inbox despite the per-node suffix. */
+/** A `human` node's canonical per-node task id (`delivery-human-task__<element>`). Since issue #1916 the
+ * node's task runs in the shared `delivery-human` cell under the bare id, and `resolveDeliveryHumanTask`
+ * maps it back onto THIS id — so `human_labels`, the run phase and the completion-flag name stay keyed on
+ * one per-node id, and a graph compiled before #1916 (whose task was inlined under it) keeps resolving. */
 function humanTaskElement(element: string): string {
   return `${DELIVERY_HUMAN_ELEMENT}__${element}`;
 }
@@ -2897,6 +2897,8 @@ export const ISSUE_CLAIM_GATE_PROCESS_ID = "issue-claim-gate";
 /** The shared readiness probe cell (`resources/processes/wait-probe.bpmn`) a `wait` node calls for its
  * poll loop + bounded last attempt (issue #1812). */
 export const WAIT_PROBE_PROCESS_ID = "wait-probe";
+
+export { DELIVERY_HUMAN_PROCESS_ID };
 /** The shared converge cell (`resources/processes/converge-cell.bpmn`) an agent node's converge/merge
  * enrollment calls (issue #1813). */
 export const CONVERGE_CELL_PROCESS_ID = "converge-cell";
@@ -3747,7 +3749,6 @@ function waitBodyLines(el: string, node: Extract<DeliveryNode, { kind: "wait" }>
  * would never match (PR #863 thread r4189815989). */
 function humanBodyLines(el: string, displayName: string, formId: string, singleEmit?: DeliveryFact, preferFactName = false, requiredEmit = false): string[] {
   const task = humanTaskElement(el);
-  const assignee = ESCALATION_ASSIGNEE_FEEL;
   // The canonical capture key for the single emit's TYPE (artifact → the publish form's
   // `resolvedArtifact`; anything else → the generic form's `value`). `selectExpr(canonical)` is a bare
   // (no leading `=`) null-safe FEEL expression; when `preferFactName` (an EXPLICIT bespoke form only) it
@@ -3847,50 +3848,62 @@ function humanBodyLines(el: string, displayName: string, formId: string, singleE
     const sel = selectExpr(singleEmit.type === "artifact" ? "resolvedArtifact" : "value");
     return `=if ${resumeValueCondition(singleEmit, sel, `string(${sel}) != null`)} then true else false`;
   })();
-  const endEvent = `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${gateRequired ? `${el}_cok` : `${el}_i1`}</bpmn:incoming></bpmn:endEvent>`;
+  const cell = `${el}_humanCell`;
+  const endEvent = `      <bpmn:endEvent id="${el}_end"><bpmn:incoming>${gateRequired ? `${el}_cok` : `${el}_hdone`}</bpmn:incoming></bpmn:endEvent>`;
   const completionGate: string[] = gateRequired
     ? [
         `      <bpmn:exclusiveGateway id="${el}_cg" name="required fact valid?" default="${el}_cbad">`,
-        `        <bpmn:incoming>${el}_i1</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_hdone</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_cok</bpmn:outgoing>`,
         `        <bpmn:outgoing>${el}_cbad</bpmn:outgoing>`,
         "      </bpmn:exclusiveGateway>",
         `      <bpmn:sequenceFlow id="${el}_cok" name="valid" sourceRef="${el}_cg" targetRef="${el}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${flagVar} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
-        `      <bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="${task}" />`,
+        `      <bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="${cell}" />`,
       ]
     : [];
+  // Issue #1916: the user task + its SLA live in the ONE shared `delivery-human` cell (a callActivity);
+  // the node is identified by the `nodeId`/`nodeElement` inputs on the child instance plus its parent
+  // lineage (`resolveDeliveryHumanTask`), never by a per-node element id. The per-node typed-emit
+  // coercion and the required-fact completion gate stay HERE in the caller: the cell returns the raw
+  // captured controls (its task has no output mapping), and this callActivity's output mapping selects,
+  // coerces and validates them exactly as the formerly-inlined task's output mapping did.
+  const guarded = (v: string): string => `=if (is defined(${v})) then ${v} else null`;
   return [
     `      <bpmn:startEvent id="${el}_start"><bpmn:outgoing>${el}_i0</bpmn:outgoing></bpmn:startEvent>`,
-    `      <bpmn:userTask id="${task}" name="Delivery: human step — ${escapeXml(displayName)}">`,
+    `      <bpmn:callActivity id="${cell}" name="Delivery: human step — ${escapeXml(displayName)}">`,
     "        <bpmn:extensionElements>",
-    // `formId` is the node's RESOLVED form key, which for an explicit `human.formKey` is OPERATOR-SUPPLIED
-    // text — render it through `attr()` (which switches to a single-quote delimiter when the value contains
-    // a `"`) so a quote-bearing key can never break out of the attribute and inject BPMN. Authoring-time
-    // validation (`deliveryGraph.ts`) additionally rejects a URL-/credential-/control-char-bearing formKey
-    // before it ever reaches here, so this is defence in depth, not the only gate.
-    `          <zeebe:formDefinition ${attr("formId", formId)} />`,
-    "          <zeebe:userTask />",
-    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} ${attr("assignee", assignee)} />`,
+    `          <zeebe:calledElement processId="${DELIVERY_HUMAN_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
-    `            <zeebe:output ${attr("source", '="completed"')} target="humanOutcome" />`,
+    `            <zeebe:input ${attr("source", guarded("nodeId"))} target="nodeId" />`,
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // The node's RESOLVED form key (an explicit `human.formKey` is operator-supplied text — `feelStr`
+    // quotes it as a FEEL string literal and `attr()` escapes the attribute). The cell's static
+    // `formDefinition` is the generic default; the Tasks inbox renders this per-node key instead.
+    `            <zeebe:input ${attr("source", `=${feelStr(formId)}`)} target="formKey" />`,
+    `            <zeebe:input ${attr("source", guarded("prompt"))} target="prompt" />`,
+    `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.emits)) then nodeInputs.${el}.emits else []`)} target="emits" />`,
+    `            <zeebe:input ${attr("source", guarded("escalationAssignee"))} target="escalationAssignee" />`,
+    `            <zeebe:input ${attr("source", guarded("escalationCandidateGroup"))} target="escalationCandidateGroup" />`,
+    '            <zeebe:input source="=escalationSlaTimeout" target="escalationSlaTimeout" />',
+    `            <zeebe:output ${attr("source", '=if (is defined(humanOutcome) and humanOutcome = "escalated") then "escalated" else "completed"')} target="humanOutcome" />`,
     `            <zeebe:output ${attr("source", valueSource)} target="humanEmitValue" />`,
     `            <zeebe:output ${attr("source", artifactSource)} target="humanEmitArtifact" />`,
     `            <zeebe:output ${attr("source", "=if (is defined(note)) then note else null")} target="humanNote" />`,
-    // The completion-gate validity flag — computed from the SAME `selectExpr` selection the emit uses, so
-    // it is independent of the (already fail-closed) coerced `humanEmitValue`/`humanEmitArtifact` above and
-    // routes the gateway.
+    // The completion-gate validity flag — computed from the SAME `selectExpr` selection the emit uses.
     ...(gateRequired ? [`            <zeebe:output ${attr("source", validitySource)} target="${flagVar}" />`] : []),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i0</bpmn:incoming>`,
-    // The invalid completion loops back to re-enter this task (re-park for a value correction).
+    // The invalid completion loops back to re-enter the cell (a fresh child task for a value correction).
     ...(gateRequired ? [`        <bpmn:incoming>${el}_cbad</bpmn:incoming>`] : []),
     `        <bpmn:outgoing>${el}_i1</bpmn:outgoing>`,
-    "      </bpmn:userTask>",
-    `      <bpmn:boundaryEvent id="${el}_sla" name="SLA elapsed" attachedToRef="${task}">`,
+    "      </bpmn:callActivity>",
+    `      <bpmn:exclusiveGateway id="${el}_hgw" name="SLA elapsed?" default="${el}_hdone">`,
+    `        <bpmn:incoming>${el}_i1</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_i2</bpmn:outgoing>`,
-    `        <bpmn:timerEventDefinition id="${el}_ted"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=escalationSlaTimeout</bpmn:timeDuration></bpmn:timerEventDefinition>`,
-    "      </bpmn:boundaryEvent>",
+    `        <bpmn:outgoing>${el}_hdone</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:sequenceFlow id="${el}_i2" name="escalated" sourceRef="${el}_hgw" targetRef="${el}_escEnd"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=humanOutcome = "escalated"</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     endEvent,
     `      <bpmn:endEvent id="${el}_escEnd" name="Escalated">`,
     "        <bpmn:extensionElements>",
@@ -3898,10 +3911,10 @@ function humanBodyLines(el: string, displayName: string, formId: string, singleE
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_i2</bpmn:incoming>`,
     "      </bpmn:endEvent>",
-    flow(`${el}_i0`, `${el}_start`, task),
-    // Valid completion routes task → gate → end; the gate's default (invalid) loops back to the task.
-    flow(`${el}_i1`, task, gateRequired ? `${el}_cg` : `${el}_end`),
-    flow(`${el}_i2`, `${el}_sla`, `${el}_escEnd`),
+    flow(`${el}_i0`, `${el}_start`, cell),
+    flow(`${el}_i1`, cell, `${el}_hgw`),
+    // A completion routes through the gate (when the single emit is required) or straight to the end.
+    flow(`${el}_hdone`, `${el}_hgw`, gateRequired ? `${el}_cg` : `${el}_end`),
     ...completionGate,
   ];
 }

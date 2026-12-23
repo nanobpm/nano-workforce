@@ -470,6 +470,19 @@ export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "p
  * emit of one of these names would publish the compiler's value as the worker's fact — reserved. */
 export const CONNECTOR_CELL_INPUT_VARS = ["connectorMode", "callerElement", "nodeElement"] as const;
 
+/** Issue #1916: the compiler-generated inputs a human node hands the shared `delivery-human` cell. They
+ * live in the call's scope, where the callActivity's output mapping selects a fact-named answer first,
+ * so a human emit of one of these names would publish the compiler's value (and satisfy the
+ * required-fact gate on an empty answer) — reserved. The compiler derives its cell inputs from this. */
+export const HUMAN_CELL_INPUT_VARS = ["nodeId", "nodeElement", "formKey", "prompt", "emits", "escalationAssignee", "escalationSlaTimeout"] as const;
+
+/** Issue #1916: the variables the shared `delivery-human` cell itself WRITES into its child scope
+ * (`mark-completed`/`mark-escalated` set `humanOutcome`). The caller's output mapping reads the child
+ * scope fact-name-first, so a human emit of one of these would publish the cell's own value (e.g.
+ * `"completed"`, satisfying the required-fact gate on an empty answer) — reserved. A test derives this
+ * from every `zeebe:output` target in resources/processes/delivery-human.bpmn so it cannot drift. */
+export const HUMAN_CELL_WRITTEN_VARS = ["humanOutcome"] as const;
+
 export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
@@ -491,8 +504,9 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  *
  *   • A `wait`/`human` emit's source is a FIXED intermediate (`detail`/`mergedSha`/`prCount`/
  *     `resolvedArtifact`, `humanEmitValue`/`humanEmitArtifact`), never the fact's own name, so its config
- *     vars cannot collide with an emit source — a `wait` emitting `target` or a `human` emitting `prompt`
- *     is fine. (`decision`/`value`/`escalationNote` stay reserved for these kinds via the escalation controls.)
+ *     vars cannot collide with an emit source — a `wait` emitting `target` is fine. (A `human`'s shared-cell inputs ARE in its call scope —
+ *     {@link HUMAN_CELL_INPUT_VARS} — and the cell's own writes, {@link HUMAN_CELL_WRITTEN_VARS} — so those are reserved.)
+ *     (`decision`/`value`/`escalationNote` stay reserved for these kinds via the escalation controls.)
  *
  * The node-local RESULT sets ({@link AGENT_RESULT_LOCAL_VARS} / {@link CONNECTOR_RESULT_LOCAL_VARS})
  * are deliberately NOT reserved — with ONE exception. An agent emitting `pr` (the canonical converge
@@ -512,7 +526,11 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  * the same source-of-truth sets so it can never drift from them. */
 export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly string[] {
   const config =
-    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector" ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS] : [];
+    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector"
+        ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS]
+        : kind === "human"
+          ? [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]
+          : [];
   // `status` is reserved ONLY for an agent (the producer-gate completion control — see the doc above),
   // as are the #1014 adopt-guard controls `adopted`/`goalMet`/`pushed`: the gate reads those same node-local
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would
@@ -2548,8 +2566,8 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
             // `nodeTimeout` on a connector, `appendPrompt`/`jobType`/… on an agent) is NULLED by the
             // retry reset, so the retried node activates unconfigured. The set is KIND-AWARE
             // (`reservedDeliveryFactNames`): only the kinds whose emit source is the fact's own name
-            // reserve their own config, so a `wait` emitting `target` or a `human` emitting `prompt`
-            // (whose sources are fixed intermediates) is NOT rejected. Reject the whole CLASS at
+            // reserve their own config, so a `wait` emitting `target`
+            // (whose sources are fixed intermediates) is NOT rejected (a `human`'s shared-cell inputs are). Reject the whole CLASS at
             // authoring time rather than patch one name.
             errors.push({
               path: `${path}.emits[${j}].name`,

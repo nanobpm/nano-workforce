@@ -15,9 +15,9 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
-import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
+import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, HUMAN_CELL_WRITTEN_VARS, reservedDeliveryFactNames, validateDeliveryGraph } from "./deliveryGraph.ts";
 
 /** Compile and assert success, returning the narrowed ok-result. */
 async function compileOk(graph: unknown) {
@@ -33,16 +33,17 @@ async function compileFail(graph: unknown) {
   return r.errors;
 }
 
-/** The sub-process element id of the PLANNED human user task in a compiled graph — i.e. the
- * delivery-human-task element that is NOT a bounded node's escalation twin (`__esc` timeout or
- * `__contract` producer-gate, issue #731). Returns "" if none. */
+/** The node element of the PLANNED human step in a compiled graph — issue #1916: it calls the shared
+ * `delivery-human` cell from `<el>_humanCell` (its escalation twins stay inlined, issue #731). Returns ""
+ * if none. */
 function humanTaskSubEl(bpmn: string): string {
-  const parts = bpmn.split('<bpmn:userTask id="delivery-human-task__');
-  for (let k = 1; k < parts.length; k++) {
-    const id = parts[k].slice(0, parts[k].indexOf('"'));
-    if (!isDeliveryEscalationTwin(`delivery-human-task__${id}`)) return id;
-  }
-  return "";
+  return /<bpmn:callActivity id="([A-Za-z0-9_]+)_humanCell"/.exec(bpmn)?.[1] ?? "";
+}
+
+/** The `<el>_humanCell` callActivity block of node `el` (where the per-node coercion now lives). */
+function humanCellBlock(bpmn: string, el: string): string {
+  const start = bpmn.indexOf(`<bpmn:callActivity id="${el}_humanCell"`);
+  return start < 0 ? "" : bpmn.slice(start, bpmn.indexOf("</bpmn:callActivity>", start));
 }
 
 // The ADR's motivating case: an agent merges PR #B, a `pr` wait node watches it merge and emits
@@ -153,7 +154,7 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   // connector node's dispatch + lock hand-off calls (issue #1815) — never a caller-chosen process.
   const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
-  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
   assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
@@ -166,9 +167,10 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   assert(types.has("senior:feature"), "agent delegates to its named job type");
   assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "wait delegates to the shared wait-probe cell (pr.readiness-probe)");
   assert(r.bpmn.includes(`<zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}"`), "connector delegates to the shared delivery-connector cell (pr.delivery-connector)");
-  // The human node inlines the S3 user-task body under the per-node convention id, and the bounded
-  // service nodes inline a human-completable escalation userTask under the same convention.
-  assert(/<bpmn:userTask id="delivery-human-task__n\d+"/.test(r.bpmn), "human node inlines its per-node user task");
+  // Issue #1916: the human node calls the ONE shared `delivery-human` cell (no per-node user task); the
+  // bounded service nodes still inline a human-completable escalation userTask under the per-node id.
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${DELIVERY_HUMAN_PROCESS_ID}"`), "human delegates to the shared delivery-human cell");
+  assert(!/<bpmn:userTask id="delivery-human-task__n\d+"/.test(r.bpmn), "no per-node human user task is inlined any more");
   assert(/<bpmn:userTask id="delivery-human-task__n\d+__esc"/.test(r.bpmn), "a bounded node inlines an escalation user task");
 });
 
@@ -890,8 +892,8 @@ test("#863 human multi-emit: a human node emitting several facts with no form is
   const sSub = single.bpmn.slice(single.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
   assert(/<zeebe:output source="=if \(is defined\(humanEmitValue\)\) then humanEmitValue else null" target="[^"]+_verdict" \/>/.test(sSub), "a single-emit human node still publishes its one fact from humanEmitValue");
   // The single value-emit node embeds the generic typed-emit form.
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
-  assert(sTask.includes('formId="delivery-human-generic"'), "a single value-emit human node embeds the generic form");
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
+  assert(sTask.includes(`source='="delivery-human-generic"' target="formKey"`), "a single value-emit human node embeds the generic form");
 });
 
 test("#863 human mixed emits: one scalar + one artifact (no form) is REJECTED — no static form captures both (thread deliveryGraphCompiler.ts:1859)", async () => {
@@ -919,8 +921,8 @@ test("#863 human single artifact: a human node emitting ONE artifact embeds the 
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
-  assert(task.includes('formId="delivery-human-publish"'), "a single-artifact human node embeds the manual-publish form (captures resolvedArtifact)");
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
+  assert(task.includes(`source='="delivery-human-publish"' target="formKey"`), "a single-artifact human node embeds the manual-publish form (captures resolvedArtifact)");
   // …and its artifact emit reads the distinct artifact capture.
   const io = sub.slice(0, sub.indexOf("</bpmn:subProcess>"));
   assert(/<zeebe:output source="=if \(is defined\(humanEmitArtifact\)\) then humanEmitArtifact else null" target="[^"]+_art" \/>/.test(io), "the artifact emit reads humanEmitArtifact");
@@ -940,8 +942,8 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const sEl = elementForNode(scalar.bpmn, "h");
   const sSub = scalar.bpmn.slice(scalar.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
-  assert(sTask.includes('formId="bespoke-approval"'), "the explicit bespoke form is attached");
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
+  assert(sTask.includes(`source='="bespoke-approval"' target="formKey"`), "the explicit bespoke form is attached");
   // The userTask value source must (a) read the fact-named `approval` field then fall back to `value`,
   // AND (b) COERCE that selected text to the fact's declared `boolean` type before writing
   // `humanEmitValue` — otherwise a bespoke form returning the string "true" publishes `"true"`, which the
@@ -968,7 +970,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const nEl = elementForNode(numeric.bpmn, "h");
   const nSub = numeric.bpmn.slice(numeric.bpmn.indexOf(`<bpmn:subProcess id="${nEl}"`));
-  const nTask = nSub.slice(nSub.indexOf("<bpmn:userTask"), nSub.indexOf("</bpmn:userTask>"));
+  const nTask = nSub.slice(nSub.indexOf("<bpmn:callActivity"), nSub.indexOf("</bpmn:callActivity>"));
   const nValueOut = nTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(nValueOut, "the bespoke number form maps a value onto humanEmitValue");
   const nValueFeel = nValueOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -986,7 +988,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const aEl = elementForNode(artifact.bpmn, "h");
   const aSub = artifact.bpmn.slice(artifact.bpmn.indexOf(`<bpmn:subProcess id="${aEl}"`));
-  const aTask = aSub.slice(aSub.indexOf("<bpmn:userTask"), aSub.indexOf("</bpmn:userTask>"));
+  const aTask = aSub.slice(aSub.indexOf("<bpmn:callActivity"), aSub.indexOf("</bpmn:callActivity>"));
   const aOut = aTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitArtifact"/);
   assert(aOut, "a bespoke single-artifact form maps a value onto humanEmitArtifact");
   const aFeel = aOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1007,7 +1009,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const gEl = elementForNode(generic.bpmn, "h");
   const gSub = generic.bpmn.slice(generic.bpmn.indexOf(`<bpmn:subProcess id="${gEl}"`));
-  const gTask = gSub.slice(gSub.indexOf("<bpmn:userTask"), gSub.indexOf("</bpmn:userTask>"));
+  const gTask = gSub.slice(gSub.indexOf("<bpmn:callActivity"), gSub.indexOf("</bpmn:callActivity>"));
   // A generic single-VALUE node does NOT read a fact-named field (only an explicit bespoke form does), so
   // it keeps the canonical `value` capture — now VALIDATED non-blank (the string rule) before publish.
   assert(!/is defined\(verdict\)/.test(gTask), "the generic single-value node must NOT read the fact-named field");
@@ -1026,8 +1028,8 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const gbEl = elementForNode(genBool.bpmn, "h");
   const gbSub = genBool.bpmn.slice(genBool.bpmn.indexOf(`<bpmn:subProcess id="${gbEl}"`));
-  const gbTask = gbSub.slice(gbSub.indexOf("<bpmn:userTask"), gbSub.indexOf("</bpmn:userTask>"));
-  assert(gbTask.includes('formId="delivery-human-generic"'), "a generic single-boolean node embeds the generic form");
+  const gbTask = gbSub.slice(gbSub.indexOf("<bpmn:callActivity"), gbSub.indexOf("</bpmn:callActivity>"));
+  assert(gbTask.includes(`source='="delivery-human-generic"' target="formKey"`), "a generic single-boolean node embeds the generic form");
   const gbOut = gbTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(gbOut, "the generic boolean form maps a value onto humanEmitValue");
   const gbFeel = gbOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1053,7 +1055,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const vEl = elementForNode(version.bpmn, "h");
   const vSub = version.bpmn.slice(version.bpmn.indexOf(`<bpmn:subProcess id="${vEl}"`));
-  const vTask = vSub.slice(vSub.indexOf("<bpmn:userTask"), vSub.indexOf("</bpmn:userTask>"));
+  const vTask = vSub.slice(vSub.indexOf("<bpmn:callActivity"), vSub.indexOf("</bpmn:callActivity>"));
   const vOut = vTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(vOut, "a single-version human node maps a value onto humanEmitValue");
   const vFeel = vOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1071,7 +1073,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const uEl = elementForNode(url.bpmn, "h");
   const uSub = url.bpmn.slice(url.bpmn.indexOf(`<bpmn:subProcess id="${uEl}"`));
-  const uTask = uSub.slice(uSub.indexOf("<bpmn:userTask"), uSub.indexOf("</bpmn:userTask>"));
+  const uTask = uSub.slice(uSub.indexOf("<bpmn:callActivity"), uSub.indexOf("</bpmn:callActivity>"));
   const uFeel = (uTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /matches\(trim\(string\(.*\)\), "\^\[A-Za-z\]\[A-Za-z0-9\+\.-\]\*:\/\/"\)/.test(uFeel) && /else null/.test(uFeel),
@@ -1084,7 +1086,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const pEl = elementForNode(pr.bpmn, "h");
   const pSub = pr.bpmn.slice(pr.bpmn.indexOf(`<bpmn:subProcess id="${pEl}"`));
-  const pTask = pSub.slice(pSub.indexOf("<bpmn:userTask"), pSub.indexOf("</bpmn:userTask>"));
+  const pTask = pSub.slice(pSub.indexOf("<bpmn:callActivity"), pSub.indexOf("</bpmn:callActivity>"));
   const pFeel = (pTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /github\\\\\.com/.test(pFeel) && /else null/.test(pFeel),
@@ -1098,7 +1100,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const sEl = elementForNode(str.bpmn, "h");
   const sSub = str.bpmn.slice(str.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
   const sFeel = (sTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /trim\(string\(.*\)\) != ""/.test(sFeel) && /else null/.test(sFeel),
@@ -1118,7 +1120,7 @@ test("#863 human single-artifact: the artifact handle is VALIDATED against the p
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const aOut = task.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitArtifact"/);
   assert(aOut, "a single-artifact human node maps a value onto humanEmitArtifact");
   const aFeel = aOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1146,7 +1148,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const flagVar = resumeValidVar(`delivery-human-task__${el}`);
   // (1) The task publishes the completion-validity flag, computed from the SAME `selectExpr` SELECTION the
   //     emit uses (for a generic form that is the bare `value`, wrapped null-safe) via the number grammar
@@ -1165,7 +1167,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
     `the validity flag validates the emit's selection via the number grammar with a flat presence guard (fail closed), got: ${flagFeel}`,
   );
   // (2) The task no longer flows straight to the node end — it routes into a completion gateway…
-  assert(sub.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="delivery-human-task__${el}" targetRef="${el}_cg" />`), "the human task routes into the completion gate, not straight to the node end");
+  assert(sub.includes(`<bpmn:sequenceFlow id="${el}_hdone" sourceRef="${el}_hgw" targetRef="${el}_cg" />`), "the human cell routes into the completion gate, not straight to the node end");
   assert(sub.includes(`<bpmn:exclusiveGateway id="${el}_cg"`), "a required-emit human node grows a completion gateway");
   // (3) …whose VALID branch reaches the node end and whose DEFAULT (invalid) branch loops back to the task.
   assert(
@@ -1173,7 +1175,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
     "the valid branch reaches the node end on `<flag> = true`",
   );
   assert(
-    sub.includes(`<bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="delivery-human-task__${el}" />`),
+    sub.includes(`<bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="${el}_humanCell" />`),
     "the invalid (default) branch loops back to the human task for re-entry",
   );
   assert(sub.includes(`<bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_cok</bpmn:incoming></bpmn:endEvent>`), "the node end is reached only via the valid branch");
@@ -1204,7 +1206,7 @@ test("#863 human required emit on an EXPLICIT bespoke form: the completion-valid
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const flagVar = resumeValidVar(`delivery-human-task__${el}`);
   // The explicit-form selection prefers the fact-named control `count`, falling back to `value`.
   const explicitSel = "if (is defined(count) and count != null and string(count) != null) then count else if (is defined(value)) then value else null";
@@ -1256,7 +1258,7 @@ test("#863 review r4201222762: a human node's completion-gate flag dodges a decl
   const el = elementForNode(r.bpmn, "h");
   assertEquals(el, elementForNode(probe.bpmn, "h"), "sanity: renaming the emit leaves topology (and the element id) unchanged");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   // The declared emit's fact name is STILL null-seeded node-local (its anti-leak isolation is untouched);
   // the seed lives in the subProcess ioMapping, outside the userTask.
   assert(r.bpmn.includes(`<zeebe:input source="=null" target="${collisionName}" />`), "the declared emit's fact name stays null-seeded node-local");
@@ -1802,8 +1804,8 @@ test("#863 human.formKey: a quote-bearing formKey can never break out of the `<z
   // single-quote-delimited attribute, so the payload stays contained as attribute text.
   assert(!r.bpmn.includes('<bpmn:userTask id="pwn'), "a quote-bearing formKey must not inject a sibling element");
   assert(
-    r.bpmn.includes(`formId='a"/&gt;&lt;bpmn:userTask id="pwn'`),
-    `formKey must be single-quote delimited with < > escaped, BPMN: ${r.bpmn.slice(r.bpmn.indexOf("formDefinition") - 10, r.bpmn.indexOf("formDefinition") + 90)}`,
+    r.bpmn.includes(`source='="a\\"/&gt;&lt;bpmn:userTask id=\\"pwn"' target="formKey"`),
+    `formKey must be a single-quote delimited FEEL string with < > escaped, BPMN: ${r.bpmn.slice(r.bpmn.indexOf('target="formKey"') - 90, r.bpmn.indexOf('target="formKey"') + 20)}`,
   );
 });
 
@@ -3036,8 +3038,8 @@ test("#778 the wait + human inner tasks carry the descriptive display name (not 
   // The old bare `...: <id>` inner names are gone.
   assert(!r.bpmn.includes('name="Probe readiness: gate"'), "no bare probe id name remains");
   // The human user task uses the descriptive display name too.
-  const humanEl = `delivery-human-task__${humanTaskSubEl(r.bpmn)}`;
-  assert(r.bpmn.includes(`<bpmn:userTask id="${humanEl}" name="Delivery: human step — Run the manual OTP publish · otp">`), "the human user task uses the display name");
+  const humanEl = `${humanTaskSubEl(r.bpmn)}_humanCell`;
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${humanEl}" name="Delivery: human step — Run the manual OTP publish · otp">`), "the human cell call uses the display name");
   assert(!r.bpmn.includes('name="Delivery: human step — otp"'), "no bare human id name remains");
 });
 
@@ -4289,10 +4291,10 @@ test("escalation forms: service-node escalations attach delivery-escalation (ret
   assert(waitEsc.includes('formId="delivery-human-generic"'), "the wait-gate escalation keeps the generic form (no retry semantics)");
   assert(!waitEsc.includes('formId="delivery-escalation"'), "no retry select on a wait-gate escalation");
   const humanGraph = await compileOk({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve" } }], edges: [] });
-  const humanTask = humanGraph.bpmn.slice(humanGraph.bpmn.indexOf("<bpmn:userTask"), humanGraph.bpmn.indexOf("</bpmn:userTask>"));
+  const humanTask = humanGraph.bpmn.slice(humanGraph.bpmn.indexOf("<bpmn:callActivity"), humanGraph.bpmn.indexOf("</bpmn:callActivity>"));
   // A no-emit human node is a pure acknowledgement — resolveHumanForm selects the ack form (no value
   // field), not the generic typed-emit form (PR #863 thread deliveryGraphCompiler.ts:1859).
-  assert(humanTask.includes('formId="delivery-human-ack"'), "a no-emit human node uses the acknowledgement form");
+  assert(humanTask.includes(`source='="delivery-human-ack"' target="formKey"`), "a no-emit human node uses the acknowledgement form");
   assert(!humanTask.includes('formId="delivery-escalation"'), "no retry select on a plain human step");
 });
 
@@ -5058,4 +5060,31 @@ test("#1887 wait[pr] replacement handoff: the adopted replacement PR is the node
     "the pr emit publishes the bound (replacement) PR",
   );
   assert(r.bpmn.includes('target="boundFacts"'), "the downstream wait late-binds the threaded pr fact");
+});
+
+test("every delivery-human cell input is a reserved human fact name (issue #1916: no emit/metadata collision)", async () => {
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve", formKey: "bespoke-approval" }, emits: [{ name: "verdict", type: "string" }] }] });
+  assert(r.ok, JSON.stringify(r));
+  const block = humanCellBlock(r.bpmn, humanTaskSubEl(r.bpmn));
+  const targets = [...block.matchAll(/<zeebe:input [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(targets.length > 0, "the cell call carries inputs");
+  for (const t of targets) assert((HUMAN_CELL_INPUT_VARS as readonly string[]).includes(t), `cell input '${t}' must be in HUMAN_CELL_INPUT_VARS`);
+});
+
+test("every variable the delivery-human cell writes is a reserved human fact name (issue #1916: humanOutcome cannot shadow an answer)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const cell = await readFile(new URL("../resources/processes/delivery-human.bpmn", import.meta.url), "utf8");
+  const written = [...cell.matchAll(/<zeebe:output [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(written.includes("humanOutcome"), "the cell marks its outcome");
+  const reserved = reservedDeliveryFactNames("human");
+  for (const t of written) {
+    assert((HUMAN_CELL_WRITTEN_VARS as readonly string[]).includes(t), `cell write '${t}' must be in HUMAN_CELL_WRITTEN_VARS`);
+    assert(reserved.includes(t), `cell write '${t}' must be reserved for human emits`);
+  }
+  // The empty-answer case: a human emitting `humanOutcome` is rejected at authoring time, so the cell's
+  // "completed" can never be published as (or satisfy the required-fact gate for) a blank answer.
+  const errs = validateDeliveryGraph({
+    nodes: [{ id: "h", kind: "human", human: { prompt: "p", formKey: "bespoke-approval" }, emits: [{ name: "humanOutcome", type: "string" }] }],
+  });
+  assert(errs.some((e) => e.code === "invalid-fact-name"), JSON.stringify(errs));
 });

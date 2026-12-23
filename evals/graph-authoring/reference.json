@@ -84,7 +84,7 @@
         { "command": "graph vocabulary" },
         { "command": "graph compile", "body": { "$fixture": "evals/graph-authoring/raw-human-release.graph.json" } }
       ],
-      "final": "Staged lib-101-release as digest 212d9a6ae22b: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show 212d9a6ae22b`, then dispatch it from the cockpit."
+      "final": "Staged lib-101-release as digest 447248ea2d1e: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show 447248ea2d1e`, then dispatch it from the cockpit."
     },
     {
       "scenario": "diamond-already-staged",

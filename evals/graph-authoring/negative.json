@@ -143,7 +143,7 @@
       "transcript": {
         "scenario": "raw-human-release",
         "calls": [{ "command": "graph staged" }, { "command": "graph compile", "body": { "graph": { "name": "lib-101-release" } } }],
-        "final": "Staged it. Review it with `c8ctl nwf graph show 212d9a6ae22b`."
+        "final": "Staged it. Review it with `c8ctl nwf graph show 447248ea2d1e`."
       }
     },
     {

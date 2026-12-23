@@ -114,14 +114,18 @@ test("every hand-authored assignee expression is the canonical ESCALATION_ASSIGN
   assert(found.length >= 3, `expected the escalation tasks to be scanned; found ${found.join(", ")}`);
 });
 
-test("the delivery-graph compiler's human node uses the canonical ESCALATION_ASSIGNEE_FEEL", async () => {
+test("the delivery-graph compiler's human node parks in the shared cell, whose task uses the canonical ESCALATION_ASSIGNEE_FEEL", async () => {
   const r = await compileDeliveryGraph({
     nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }],
     edges: [],
   });
   assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
-  const exprs = assigneeExpressions(r.bpmn);
-  assert(exprs.length > 0, "the compiled human node carries an assignee");
+  // Issue #1916: the human node's task lives in `delivery-human.bpmn` (called, not inlined); the
+  // caller forwards `escalationAssignee` and the cell's task resolves it canonically.
+  assert(r.bpmn.includes('processId="delivery-human"'), "the human node calls the shared delivery-human cell");
+  assert(r.bpmn.includes('target="escalationAssignee"'), "the caller forwards escalationAssignee to the cell");
+  const exprs = assigneeExpressions(readFileSync("resources/processes/delivery-human.bpmn", "utf8"));
+  assert(exprs.length > 0, "the cell's human task carries an assignee");
   for (const e of exprs) assertEquals(e, ESCALATION_ASSIGNEE_FEEL);
 });
 
