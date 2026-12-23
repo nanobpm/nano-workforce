@@ -699,7 +699,7 @@ test("pollIncidents mirrors a delivery run's converge-cell CHILD incident onto t
   assertEquals(running.incident_message, "enroll failed");
 });
 
-test("fetchActiveDeliveryIncident walks every delivery child process (converge-cell included)", async () => {
+test("fetchActiveDeliveryIncident walks every delivery child process (converge-cell and delivery-connector included)", async () => {
   const seen: string[] = [];
   const prevFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -712,7 +712,7 @@ test("fetchActiveDeliveryIncident walks every delivery child process (converge-c
   } finally {
     globalThis.fetch = prevFetch;
   }
-  assertEquals(seen, ["wait-probe", "agent-work-sla", "converge-cell"]);
+  assertEquals(seen, ["wait-probe", "agent-work-sla", "converge-cell", "delivery-connector"]);
 });
 
 // PR #1839 closer-look: the wait-probe child lookup must page past the first 100 ACTIVE children.

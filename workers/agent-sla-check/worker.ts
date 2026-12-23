@@ -13,6 +13,7 @@ import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { deliveryNodeActivationJobType } from "../../app/agentActivationLedger.ts";
 import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapacity } from "../../app/agentSlaEscalation.ts";
 import type { AGENT_QUEUE_WAIT_RESULT_VARS, AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
+import { callerInstanceKey } from "../../app/engineCaller.ts";
 
 interface In extends Record<string, unknown> {
   jobType?: string | null;
@@ -93,17 +94,8 @@ export async function currentWatchedJobKey(
   return attempt.status === "found" ? attempt.jobKey : null;
 }
 
-/** Issue #1814: the caller instance of a called `agent-work-sla` child — its immediate parent. Throws
- * when the engine cannot name it, so the check retries (and incidents once exhausted) instead of
- * watching the wrong instance and failing open or closed on a guess. */
-export async function callerInstanceKey(engine: Pick<EngineClient, "searchProcessInstances">, childKey: string): Promise<string> {
-  const [child] = childKey.length > 0 ? await engine.searchProcessInstances({ processInstanceKeys: [childKey] }) : [];
-  const parent = child?.parentProcessInstanceKey;
-  if (typeof parent !== "string" || parent.length === 0) {
-    throw new Error(`agent-sla-check: could not resolve the caller instance of agent-work-sla child ${childKey || "<no instance>"}; retrying`);
-  }
-  return parent;
-}
+/** Issue #1814: the caller instance of a called `agent-work-sla` child — the shared lookup (issue #1815). */
+export { callerInstanceKey } from "../../app/engineCaller.ts";
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const jobType = typeof job.variables.jobType === "string" ? job.variables.jobType : "";

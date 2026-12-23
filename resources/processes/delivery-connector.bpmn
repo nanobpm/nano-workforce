@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_delivery_connector" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="delivery-connector" name="Delivery graph — connector cell (dispatch + hand-off release)" isExecutable="true">
+    <bpmn:documentation>The shared execution half of a delivery-graph connector node (issue #1815). The caller (a compiled connector node) calls this cell for BOTH of its host-worker steps: the at-most-once pr.delivery-connector dispatch (connectorMode "dispatch", the default) and the hold-to-end lock hand-off its escalation Continue/resume runs instead of the dispatch (connectorMode "handoff", pr.delivery-connector-handoff). callerElement names the caller's connector element; the workers resolve the CALLING graph instance as this instance's parent, so the derived dedupe key and the lock fence keep the graph identity across a retry. The caller owns the node timeout, every escalation and the emit publication; the dispatch's fixed result (connectorOutcome / connectorDedupeKey / connectorDetail) is mapped back by the caller. The caller also maps callerElement, nodeElement, target, dedupeKey, payload, boundFacts, handoffLocks and deliveryRunKey, which only the workers read, so they are not part of the start envelope.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="DeliveryConnectorStartIn" name="Delivery connector cell — start input">
+          <nano:extend name="connectorMode" type="string" optional="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Connector step">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="DeliveryConnectorStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>dc_toMode</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="dc_gw_mode" name="mode?" default="dc_toDispatch">
+      <bpmn:incoming>dc_toMode</bpmn:incoming>
+      <bpmn:outgoing>dc_toDispatch</bpmn:outgoing>
+      <bpmn:outgoing>dc_toHandoff</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="connect" name="Dispatch connector (ledger-deduped)">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.delivery-connector" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>dc_toDispatch</bpmn:incoming>
+      <bpmn:outgoing>dc_dispatchToEnd</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="handoff" name="Hand off repo lock">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.delivery-connector-handoff" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>dc_toHandoff</bpmn:incoming>
+      <bpmn:outgoing>dc_handoffToEnd</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="End" name="Connector step done">
+      <bpmn:incoming>dc_dispatchToEnd</bpmn:incoming>
+      <bpmn:incoming>dc_handoffToEnd</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="dc_toMode" sourceRef="Start" targetRef="dc_gw_mode" />
+    <bpmn:sequenceFlow id="dc_toDispatch" name="dispatch" sourceRef="dc_gw_mode" targetRef="connect" />
+    <bpmn:sequenceFlow id="dc_toHandoff" name="hand-off" sourceRef="dc_gw_mode" targetRef="handoff">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(connectorMode) and connectorMode = "handoff"</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="dc_dispatchToEnd" sourceRef="connect" targetRef="End" />
+    <bpmn:sequenceFlow id="dc_handoffToEnd" sourceRef="handoff" targetRef="End" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_delivery-connector">
+    <bpmndi:BPMNPlane id="BPMNPlane_delivery-connector" bpmnElement="delivery-connector">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="64" y="143" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_dc_gw_mode" bpmnElement="dc_gw_mode" isMarkerVisible="true">
+        <dc:Bounds x="216" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="220" y="76" width="42" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_connect" bpmnElement="connect">
+        <dc:Bounds x="366" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_handoff" bpmnElement="handoff">
+        <dc:Bounds x="366" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
+        <dc:Bounds x="566" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="550" y="69" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_dc_toMode" bpmnElement="dc_toMode">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_dc_toDispatch" bpmnElement="dc_toDispatch">
+        <di:waypoint x="266" y="120" />
+        <di:waypoint x="366" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="286" y="98" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_dc_dispatchToEnd" bpmnElement="dc_dispatchToEnd">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="566" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_dc_toHandoff" bpmnElement="dc_toHandoff">
+        <di:waypoint x="241" y="145" />
+        <di:waypoint x="241" y="280" />
+        <di:waypoint x="366" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="246" y="206" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_dc_handoffToEnd" bpmnElement="dc_handoffToEnd">
+        <di:waypoint x="466" y="280" />
+        <di:waypoint x="584" y="280" />
+        <di:waypoint x="584" y="138" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

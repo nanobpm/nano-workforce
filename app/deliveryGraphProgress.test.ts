@@ -19,6 +19,7 @@ import {
   renderProgressMermaid,
   type VariableFact,
 } from "./deliveryGraphProgress.ts";
+import { DELIVERY_CONNECTOR_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 const PIK = "100";
@@ -904,6 +905,60 @@ test("an agent-work-sla child's incident fails its node even when `_slaCell` is 
   const build = deriveNodeProgress({ nodes: NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "build");
   assert.equal(build?.incident?.incidentKey, "inc-sla");
   assert.equal(build?.state, "failed");
+});
+
+// Issue #1815 (PR #1917 review): a connector node's dispatch runs in a called `delivery-connector` CHILD
+// instance, so its incident must still fail the calling connector node (attributed via `nodeElement`).
+const CONNECTOR_NODES: ResolvedNodeRef[] = [
+  { id: "build", kind: "agent", element: "n1", emits: [], dependsOn: [] },
+  { id: "ship", kind: "connector", element: "n4", emits: [], dependsOn: ["build"] },
+];
+function connectorChildEngine(child: string, nodeElement: string, elements: ElementInstanceFact[]) {
+  const base = pagedEngine({ elements, variables: [] });
+  return {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === DELIVERY_CONNECTOR_PROCESS_ID ? [{ processInstanceKey: child, state: "ACTIVE" }] : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === child && f.name === "nodeElement"
+        ? [{ name: "nodeElement", value: JSON.stringify(nodeElement), scopeKey: child, variableKey: "v1", isTruncated: false }]
+        : base.searchVariables(f),
+    searchIncidents: async (f: { processInstanceKey?: string; state?: string } = {}) =>
+      f.processInstanceKey === child && f.state === "ACTIVE" ? [{ incidentKey: "inc-conn", elementId: "dispatch" }] : [],
+  };
+}
+
+test("a delivery-connector child's incident fails the calling connector node", async () => {
+  const elements: ElementInstanceFact[] = [
+    { elementId: "n4", elementInstanceKey: "5", state: "ACTIVE" },
+    { elementId: "n4_task", elementInstanceKey: "6", state: "ACTIVE" },
+  ];
+  const read = await readEngineFacts(connectorChildEngine("980", "n4", elements), PIK, CONNECTOR_NODES);
+  const ship = deriveNodeProgress({ nodes: CONNECTOR_NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "ship");
+  assert.equal(ship?.incident?.incidentKey, "inc-conn");
+  assert.equal(ship?.incident?.elementId, "n4_task");
+  assert.equal(ship?.state, "failed");
+});
+
+test("a delivery-connector child's incident fails its node even when `_task` is paged out", async () => {
+  const elements: ElementInstanceFact[] = [{ elementId: "n4", elementInstanceKey: "5", state: "ACTIVE" }];
+  const read = await readEngineFacts(connectorChildEngine("981", "n4", elements), PIK, CONNECTOR_NODES);
+  const ship = deriveNodeProgress({ nodes: CONNECTOR_NODES, processInstanceKey: PIK, ...read }).find((n) => n.id === "ship");
+  assert.equal(ship?.incident?.incidentKey, "inc-conn");
+  assert.equal(ship?.state, "failed");
+});
+
+test("a delivery-connector child naming a non-connector element is not attributed", async () => {
+  const elements: ElementInstanceFact[] = [
+    { elementId: "n1", elementInstanceKey: "2", state: "ACTIVE" },
+    { elementId: "n4", elementInstanceKey: "5", state: "ACTIVE" },
+  ];
+  const read = await readEngineFacts(connectorChildEngine("982", "n1", elements), PIK, CONNECTOR_NODES);
+  const progress = deriveNodeProgress({ nodes: CONNECTOR_NODES, processInstanceKey: PIK, ...read });
+  for (const n of progress) {
+    assert.equal(n.incident ?? null, null, `${n.id} must not carry the connector child's incident`);
+    assert.notEqual(n.state, "failed");
+  }
 });
 
 // Issue #1812: a wait node's probe loop + last attempt run in a called `wait-probe` CHILD instance; its

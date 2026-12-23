@@ -605,10 +605,11 @@ test("PR #1788 review: a converge connector's escalation Continue releases the h
   const continueFlows = [...xml.matchAll(new RegExp(`<bpmn:sequenceFlow id="(delivery-human-task__${el}__esc(?:Vok|Rc))"[^>]*targetRef="([^"]+)"`, "g"))];
   assert(continueFlows.length > 0, "the connector's escalation Continue flow exists");
   for (const [, id, target] of continueFlows) assertEquals(target, `${el}_hoGw`, `${id} must route through the hand-off release`);
-  assert(xml.includes(`<bpmn:serviceTask id="${el}_hoUnlock"`), "the release task exists");
+  // Issue #1815: the release runs the shared `delivery-connector` cell in its `handoff` mode.
+  assert(xml.includes(`<bpmn:callActivity id="${el}_hoUnlock"`), "the release task exists");
   // PR #1788 review: NOT a bare lock.release — the connector may have enrolled its PR before timing out, so
   // the exit runs the enrollment-aware hand-off (transfer to a live PR, release only when none is live).
-  assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?type="pr\\.delivery-connector-handoff"`).test(xml), "it is the canonical connector hand-off worker");
+  assert(new RegExp(`id="${el}_hoUnlock"[\\s\\S]*?processId="delivery-connector"[\\s\\S]*?source='="handoff"' target="connectorMode"`).test(xml), "it is the canonical connector hand-off cell");
 });
 
 test("issue #1798: a converge connector that times out hands its hold off on Continue and the graph continues", async () => {

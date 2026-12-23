@@ -8,8 +8,10 @@ export const WAIT_PROBE_BPMN_PATH = new URL("../resources/processes/wait-probe.b
 export const AGENT_WORK_SLA_BPMN_PATH = new URL("../resources/processes/agent-work-sla.bpmn", import.meta.url);
 // Issue #1813: a converge/merge `agent` node enrolls its PR through the shared `converge-cell`.
 export const CONVERGE_CELL_BPMN_PATH = new URL("../resources/processes/converge-cell.bpmn", import.meta.url);
+// Issue #1815: a `connector` node dispatches (and hands off its lock) through the shared `delivery-connector` cell.
+export const DELIVERY_CONNECTOR_BPMN_PATH = new URL("../resources/processes/delivery-connector.bpmn", import.meta.url);
 
-/** Deploys every shared cell a compiled delivery graph calls (`wait-probe` + `agent-work-sla` + `converge-cell`). */
+/** Deploys every shared cell a compiled delivery graph calls (`wait-probe` + `agent-work-sla` + `converge-cell` + `delivery-connector`). */
 export async function deployWaitProbeCell(engine: {
   deployResources(resources: { name: string; content: string; contentType: string }[]): Promise<unknown>;
 }): Promise<void> {
@@ -17,6 +19,7 @@ export async function deployWaitProbeCell(engine: {
     ["wait-probe.bpmn", WAIT_PROBE_BPMN_PATH],
     ["agent-work-sla.bpmn", AGENT_WORK_SLA_BPMN_PATH],
     ["converge-cell.bpmn", CONVERGE_CELL_BPMN_PATH],
+    ["delivery-connector.bpmn", DELIVERY_CONNECTOR_BPMN_PATH],
   ] as const) {
     const content = await readFile(path, "utf8");
     await engine.deployResources([{ name, content, contentType: "application/xml" }]);

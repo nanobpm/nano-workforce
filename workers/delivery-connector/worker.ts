@@ -19,6 +19,7 @@ import {
   skippedConvergeSources,
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
+import { callerInstanceKey } from "../../app/engineCaller.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ParsedPr, parsePr } from "../../app/prParse.ts";
 import { isPrSettled } from "../../app/prProjection.ts";
@@ -38,6 +39,26 @@ interface In extends Record<string, unknown> {
   /** The owning delivery-graph run's key, passed by a node that enrolls through the shared `converge-cell`
    * (issue #1813): the job then runs in a CALLED instance whose `processInstanceKey` is not the run's. */
   deliveryRunKey?: string | null;
+  /** Issue #1815: the caller's connector element (`<el>_task`) when this job runs inside the shared
+   * `delivery-connector` cell. The job then lives in a CALLED instance, so its stable identity (the
+   * derived dedupe key and the hand-off fence) is the CALLER's `<processInstanceKey>:<el>_task`. */
+  callerElement?: string | null;
+}
+
+/** The engine identity a connector job acts as (issue #1815): its own `processInstanceKey`/`elementId`
+ * when it runs inline, else — inside the shared `delivery-connector` cell (`callerElement` set) — the
+ * CALLING graph instance and the caller's `<el>_task` element. Keeping the caller identity means the
+ * derived dedupe key is the SAME `<graphInstance>:<el>_task` an inline connector derived (at-most-once
+ * across a retry that re-enters the cell as a fresh child) and the hold-to-end hand-off is fenced on the
+ * graph instance that holds the lock, never on a short-lived child. */
+export async function connectorIdentity(
+  job: { processInstanceKey?: string | number | null; elementId?: string | null; variables: { callerElement?: unknown } },
+  engine: Parameters<typeof callerInstanceKey>[0],
+): Promise<{ processKey: string | null; elementId: string | null }> {
+  const own = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+  const caller = typeof job.variables.callerElement === "string" ? job.variables.callerElement.trim() : "";
+  if (caller === "" || own === null) return { processKey: own, elementId: job.elementId ?? null };
+  return { processKey: await callerInstanceKey(engine, own, "delivery-connector", "delivery-connector"), elementId: caller };
 }
 
 /** The feeding hold-to-end steps' locks this converge connector takes over (issue #1372), validated off
@@ -240,6 +261,7 @@ export function readConvergeInput(
 
 const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => {
   const { target, payload, boundFacts, warnings } = readConnectorInput(job.variables);
+  const id = await connectorIdentity(job, app.engine);
   // A `converge`/`converge-merge` target enrolls a PR into the shared convergence (+ merge) loop.
   // Parse + validate its payload BEFORE claiming a ledger row, so a misconfigured converge node (no
   // parseable `pr`) fails CLOSED without writing a junk dispatch row it could never act on.
@@ -251,10 +273,10 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
     if (skippedFrom) {
       const detail = `skipped — upstream ${skippedFrom.join(", ")} skipped (no PR to enroll)`;
       app.log.info("delivery-connector: skipped", { target, detail });
-      await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey), null);
+      await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), id.processKey, null);
       return {
         connectorOutcome: "skipped",
-        connectorDedupeKey: connectorDedupeKey({ dedupeKey: job.variables.dedupeKey ?? null, processInstanceKey: job.processInstanceKey ?? null, elementId: job.elementId ?? null }) ?? "",
+        connectorDedupeKey: connectorDedupeKey({ dedupeKey: job.variables.dedupeKey ?? null, processInstanceKey: id.processKey, elementId: id.elementId }) ?? "",
         connectorDetail: detail,
       };
     }
@@ -262,8 +284,8 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
   const converge = isConvergeTarget(target) ? readConvergeInput(target, payload, boundFacts) : null;
   const dedupeKey = connectorDedupeKey({
     dedupeKey: job.variables.dedupeKey ?? null,
-    processInstanceKey: job.processInstanceKey ?? null,
-    elementId: job.elementId ?? null,
+    processInstanceKey: id.processKey,
+    elementId: id.elementId,
   });
   if (!dedupeKey) {
     // No author key AND no engine identity to derive one — un-dedupable. Fail closed rather than
@@ -312,7 +334,7 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
           // (issue #889 review). Fails closed (false) when no run row matches.
           const run = await resolveEnrollingRun(
             app.data,
-            job.processInstanceKey != null ? String(job.processInstanceKey) : null,
+            id.processKey,
             typeof job.variables.deliveryRunKey === "string" ? job.variables.deliveryRunKey : null,
           );
           const autoResolve = run?.autoResolve ?? false;
@@ -333,7 +355,7 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
       : undefined,
   );
   app.log.info("delivery-connector", { target, dedupeKey, outcome: result.connectorOutcome });
-  if (converge) await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), job.processInstanceKey == null ? null : String(job.processInstanceKey), converge.parsed.prKey);
+  if (converge) await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), id.processKey, converge.parsed.prKey);
   return result;
 };
 
