@@ -1,3 +1,17 @@
+## [0.340.0](https://github.com/nanobpm/nano-workforce/compare/v0.339.4...v0.340.0) (2026-12-23)
+
+### Features
+
+* **close-intent:** record close-attempt timings to measure the close lease ([#1928](https://github.com/nanobpm/nano-workforce/issues/1928)) ([f52b491](https://github.com/nanobpm/nano-workforce/commit/f52b491f1b691d41b91c84e54d7777ec79ae744f))
+
+### Bug Fixes
+
+* **merge:** classify push refusals from captured git push stderr ([#1933](https://github.com/nanobpm/nano-workforce/issues/1933)) ([60c277f](https://github.com/nanobpm/nano-workforce/commit/60c277f1718bf33854b69ac6fb17fa69da2062d4)), closes [#1845](https://github.com/nanobpm/nano-workforce/issues/1845)
+
+### Performance Improvements
+
+* **submit:** skip overlap detection when overlap ordering is off ([#1934](https://github.com/nanobpm/nano-workforce/issues/1934)) ([8b1a1e0](https://github.com/nanobpm/nano-workforce/commit/8b1a1e0f09c1141fcb398a476250b1dcab7ded53)), closes [#1931](https://github.com/nanobpm/nano-workforce/issues/1931)
+
 ## [0.339.4](https://github.com/nanobpm/nano-workforce/compare/v0.339.3...v0.339.4) (2026-12-23)
 
 ### Bug Fixes
