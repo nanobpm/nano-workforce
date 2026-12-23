@@ -2,7 +2,7 @@
 // round it was meant for (and a same-head retry of it), never a later round; and a `waiting` round on
 // an already-reviewed head is re-run once with its open threads, then escalated — never parked for a
 // review that already landed.
-import { after, test } from "node:test";
+import { after, describe, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
@@ -319,67 +319,129 @@ test("send-back → fix push → adversarial findings back-edge: neither agent s
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
 });
 
-// Combinatorial coverage (issue #1893): every sequence of two same-round retries (a lost worker / husk,
-// or a workspace fault) after a send-back round, each re-capturing the head as the same head, an empty
-// (failed) read, or a new head. The narrow-fix brief must reach the send-back round and each retry of
-// it only while the head is unchanged (an empty read is unknown, not a change); once the head changes
-// it is gone for good, and it never reaches the next review round.
-type RetryKind = "husk" | "fault";
+// Combinatorial coverage (issues #1893, #1930): every sequence of two steps after an initial send-back
+// round, each step drawn from {husk retry, workspace-fault retry, waiting re-run, send-back} and each
+// re-capturing the head as the same head, an empty (failed) read, or a new head. The invariants:
+// - a send-back brings the narrow-fix brief to its round, unless that round's head differs from the
+//   assessed head;
+// - a same-round retry (husk / workspace fault) carries the previous dispatch's briefs over while the
+//   head is unchanged (an empty read is unknown, not a change); once the head changes the narrow-fix
+//   brief is gone for good;
+// - a waiting re-run carries only its open-thread brief, never a stale narrow-fix brief;
+// - neither brief ever reaches the next review round.
+type StepKind = "husk" | "fault" | "waiting" | "send-back";
 type HeadRead = "same" | "empty" | "changed";
+type Step = [StepKind, HeadRead];
+const NARROW = "## narrow fix";
 const NEW_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
-const STEPS: [RetryKind, HeadRead][] = (["husk", "fault"] as const).flatMap((k) =>
-  (["same", "empty", "changed"] as const).map((h): [RetryKind, HeadRead] => [k, h]),
+const WAITING = "\n## Open review threads on the current head\n1. fix it";
+const STEPS: Step[] = (["husk", "fault", "waiting", "send-back"] as const).flatMap((k) =>
+  (["same", "empty", "changed"] as const).map((h): Step => [k, h]),
 );
-const SEQUENCES: [RetryKind, HeadRead][][] = STEPS.flatMap((a) => STEPS.map((b) => [a, b]));
+const SEQUENCES: Step[][] = STEPS.flatMap((a) => STEPS.map((b) => [["send-back", "same"], a, b]));
 
+interface Expected {
+  narrow: boolean;
+  waiting: boolean;
+}
+
+/** The reference model of the carry-over invariants: what each dispatch after round 1 must see. */
+function expectedBriefs(seq: Step[]): Expected[] {
+  const out: Expected[] = [{ narrow: false, waiting: false }];
+  let head = HEAD;
+  let fresh = 0;
+  let prev: Expected = out[0]!;
+  let briefHead: string | null = null; // the head the live narrow-fix brief was assessed for
+  for (const [kind, read] of seq) {
+    const dispatchHead = head; // the head the triggering dispatch ran on
+    const captured = read === "same" ? head : read === "empty" ? "" : `${NEW_HEAD.slice(0, -2)}${String(++fresh).padStart(2, "0")}`;
+    if (captured !== "") head = captured;
+    const moved = (anchor: string | null): boolean => anchor != null && captured !== "" && captured !== anchor;
+    let next: Expected;
+    if (kind === "send-back") {
+      briefHead = dispatchHead;
+      next = { narrow: !moved(briefHead), waiting: false };
+    } else if (kind === "waiting") {
+      next = { narrow: false, waiting: true };
+    } else {
+      next = { narrow: prev.narrow && !moved(briefHead), waiting: prev.waiting };
+    }
+    if (!next.narrow) briefHead = null;
+    out.push(next);
+    prev = next;
+  }
+  return out;
+}
+
+// Each sequence boots its own engine, so they run concurrently to keep the file well inside the
+// per-file test timeout.
+describe("convergence-loop retry-state sequences", { concurrency: 16 }, () => {
 for (const seq of SEQUENCES) {
   const label = seq.map(([k, h]) => `${k}/${h}`).join(" → ");
-  test(`retry-state sequence send-back → ${label}: the brief reaches only its round and same-head retries`, async () => {
-    // Head reads: round 1, the send-back round, then one per retry; afterwards the last known head.
-    const captureQueue = [HEAD, HEAD, ...seq.map(([, h]) => (h === "same" ? HEAD : h === "empty" ? "" : NEW_HEAD))];
+  test(`retry-state sequence ${label}: briefs reach only their round and same-head retries`, async () => {
+    const expected = expectedBriefs(seq);
+    // Head reads: round 1, then one per step (in the same derivation as the model); afterwards the
+    // last known head.
+    let fresh = 0;
+    const captureQueue = [HEAD, ...seq.map(([, h]) => h)];
     let lastKnown = HEAD;
-    const expected: boolean[] = [false, true];
-    let changed = false;
-    for (const [, h] of seq) {
-      if (h === "changed") changed = true;
-      expected.push(!changed);
-    }
-    const briefs: unknown[] = [];
-    let huskPending = false;
+    const seen: { narrow: unknown; prompt: string }[] = [];
+    let pending: StepKind | null = null;
+    let gateAssess = false;
     const engine = await boot({
       ...SEND_BACK,
       "pr.capture-head": () => {
-        const next = captureQueue.length > 0 ? captureQueue.shift()! : lastKnown;
+        const read = captureQueue.length > 0 ? captureQueue.shift()! : "same";
+        const next = read === "empty" ? "" : read === "changed" ? `${NEW_HEAD.slice(0, -2)}${String(++fresh).padStart(2, "0")}` : read === "same" ? lastKnown : read;
         if (next !== "") lastKnown = next;
         return { roundEntryHead: next };
       },
+      "pr.converge-gate": () => {
+        if (!gateAssess) return GATE_CLEAR;
+        gateAssess = false;
+        return { ...GATE_ASSESS, assessorHead: lastKnown };
+      },
       "pr.workspace-fault": { workspaceFaultCount: 1, workspaceFaultHosts: "h", workspaceFaultEscalate: false },
       "pr.progress-check": () => {
-        if (!huskPending) return { progressed: true };
-        huskPending = false;
-        return { progressed: false, huskRetries: 1, huskRetry: true };
+        const step = pending;
+        pending = null;
+        if (step === "husk") return { progressed: false, huskRetries: 1, huskRetry: true };
+        if (step === "waiting") return { progressed: false, huskRetries: 0, huskRetry: false, waitingRerun: true, waitingRerunHead: lastKnown, waitingRerunBrief: WAITING };
+        return { progressed: true };
       },
       "senior:pr-review": (job) => {
-        briefs.push(job.variables.operatorFeedbackBrief);
-        const n = briefs.length;
-        if (n === 1) return { status: "converged", summary: "done" };
-        const next = seq[n - 2]; // the retry this dispatch triggers (none after the last)
-        if (next?.[0] === "fault") return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset", question: "" };
-        if (next?.[0] === "husk") huskPending = true;
+        seen.push({ narrow: job.variables.operatorFeedbackBrief, prompt: String(job.variables.appendPrompt ?? "") });
+        const next = seq[seen.length - 1]?.[0]; // the step this dispatch triggers (none after the last)
+        if (next === "fault") return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset", question: "" };
+        if (next === "send-back") {
+          gateAssess = true;
+          return { status: "converged", summary: "done" };
+        }
+        pending = next ?? null;
+        if (next === "waiting") return { status: "waiting", summary: "waiting for review" };
         return { status: "addressed", summary: "fixed" };
       },
-    });
+    }, { ackRetryMax: SEQUENCES[0]!.length + 1 }); // room for every send-back's ack-only round
     await settle();
-    assertEquals(briefs.length, expected.length, `round 1, the send-back round and both retries ran; saw ${JSON.stringify(briefs)}`);
+    assertEquals(seen.length, expected.length, `round 1 and every step's dispatch ran; saw ${seen.length}`);
     expected.forEach((want, i) => {
-      if (want) assertEquals(briefs[i], "## narrow fix", `dispatch ${i} (same head) must carry the brief`);
-      else assert(briefs[i] == null, `dispatch ${i} must not carry the brief; saw ${JSON.stringify(briefs[i])}`);
+      if (want.narrow) {
+        assertEquals(seen[i]!.narrow, NARROW, `dispatch ${i} must carry the narrow-fix brief`);
+        assert(seen[i]!.prompt.includes(NARROW), `dispatch ${i} prompt must include the narrow-fix brief`);
+      } else {
+        assert(seen[i]!.narrow == null, `dispatch ${i} must not carry the narrow-fix brief; saw ${JSON.stringify(seen[i]!.narrow)}`);
+        assert(!seen[i]!.prompt.includes(NARROW), `dispatch ${i} prompt must not include the narrow-fix brief`);
+      }
+      assertEquals(seen[i]!.prompt.includes("Open review threads on the current head"), want.waiting, `dispatch ${i} open-thread brief presence`);
     });
-    // The next review lands: the following round must never see the brief.
+    // The next review lands: the following round must see neither brief.
     await engine.publishMessage({ name: "readiness-ready", correlationKey: "o/r#1", variables: { ready: true } });
     await settle();
-    assertEquals(briefs.length, expected.length + 1, "the next round ran on the new review");
-    assert(briefs.at(-1) == null, `the brief must not reach the round after its retries; saw ${JSON.stringify(briefs.at(-1))}`);
+    assertEquals(seen.length, expected.length + 1, "the next round ran on the new review");
+    assert(seen.at(-1)!.narrow == null, `the narrow-fix brief must not reach the next round; saw ${JSON.stringify(seen.at(-1)!.narrow)}`);
+    assert(!seen.at(-1)!.prompt.includes(NARROW), "the narrow-fix instruction must not ride the next round's prompt");
+    assert(!seen.at(-1)!.prompt.includes("Open review threads"), "the open-thread brief must not reach the next round");
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   });
 }
+});
