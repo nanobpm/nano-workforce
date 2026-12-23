@@ -663,3 +663,44 @@ test("recordMergeGroupEviction: a decision recorded with an empty-excerpt (unrea
   assertEquals(promoted?.decision, "own-failure");
   assertEquals(promoted?.fresh, true);
 });
+
+test("recordMergeGroupEviction: mixed readable/unreadable logs still promote once the unread job's log is recovered (PR #1925 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  let readable = false;
+  const setup = { name: "setup", excerpt: "network timeout fetching toolchain" };
+  const ports = {
+    lockKey: "promote-mixed",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [setup, readable ? mig : { name: mig.name, excerpt: "" }], group: "gh-readonly-queue/main/pr-1-m" }),
+    prFiles: async () => ["db/migrations/175_foo.sql"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  const st = { headRefOid: HEAD, failingCheckNames: [] };
+  assertEquals((await recordMergeGroupEviction(ports, st, null, 10, "removal:t1"))?.decision, "transient");
+  readable = true;
+  const promoted = await recordMergeGroupEviction(ports, st, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+});
+
+test("recordMergeGroupEviction: a name-only failure matching the head's own failing check promotes without a readable log (PR #1925 review)", async () => {
+  const rows: { id: number; outcome: string; detail: string }[] = [];
+  const unread = { name: mig.name, excerpt: "" };
+  const ports = {
+    lockKey: "promote-name-only",
+    readRows: async () => rows,
+    fetchFailures: async () => ({ failures: [unread], group: "gh-readonly-queue/main/pr-1-n" }),
+    prFiles: async () => ["src/unrelated.ts"],
+    otherPrFiles: async () => [],
+    insert: async (r: { outcome: string; method: string; detail: string }) => {
+      rows.push({ id: rows.length + 1, outcome: r.outcome, detail: r.detail });
+    },
+  };
+  assertEquals((await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [] }, null, 10, "removal:t1"))?.decision, "transient");
+  const promoted = await recordMergeGroupEviction(ports, { headRefOid: HEAD, failingCheckNames: [mig.name] }, null, 10, "removal:t1");
+  assertEquals(promoted?.decision, "own-failure");
+  assertEquals(promoted?.fresh, true);
+});

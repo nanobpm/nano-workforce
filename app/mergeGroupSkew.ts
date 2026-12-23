@@ -596,7 +596,7 @@ async function recordMergeGroupEvictionLocked(
     // A decision first made WITHOUT evidence (unreadable run) is re-evaluated once evidence is
     // readable: a now-attributable own failure is promoted (same removal identity, so it is never
     // counted twice), instead of a replay re-queueing it (issue #1465 review).
-    if (evidence !== null && canPromote(seen, head) && evidence.failures.some((f) => f.excerpt !== "")) {
+    if (evidence !== null && canPromote(seen, head)) {
       const promoted = await evaluateEviction(ports, st, head, rows, got.failures, cap);
       if (promoted.decision === "own-failure") {
         const record: EvictionRecord = { ...evictionRecord(head, got.failures, promoted.attribution, "own-failure", seen.group ?? group), ...(seen.ref !== undefined ? { ref: seen.ref } : ref !== undefined ? { ref } : {}) };
@@ -637,14 +637,14 @@ function hasConfirmedRemovalIdentity(rows: readonly AuditRow[], rec: EvictionRec
   return false;
 }
 
-/** Was this record decided without readable failure evidence, in a way new evidence could overturn?
+/** May a recorded non-final decision be re-evaluated against newly read evidence?
  *  Only against the SAME head it was recorded for (issue #1886): evidence recovered for head A never
- *  promotes against a later head B. A named job whose log read failed (empty excerpt) is no evidence
- *  either, so it stays promotable. */
+ *  promotes against a later head B. No aggregate-evidence gate (PR #1925 review): a recovered per-job
+ *  log, or a name-only failure matching the head's own failing checks, can each overturn a transient
+ *  decision; the re-evaluation only ever promotes to `own-failure` (same removal identity, counted once). */
 function canPromote(rec: EvictionRecord, head: string): boolean {
   if (rec.decision === "own-failure" || rec.decision === "manual") return false;
-  if (rec.head !== head) return false;
-  return rec.checks.length === 0 || rec.checks.every((c) => c === EVIDENCE_FREE_CHECK) || rec.excerpt === "";
+  return rec.head === head;
 }
 
 /** Attribute and decide one eviction (the ONE evaluation shared by a fresh record and a promotion). */

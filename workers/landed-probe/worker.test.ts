@@ -4,7 +4,7 @@ import { assertEquals } from "#test-assert";
 import type { PrState } from "../../app/github.ts";
 import type { IssueComment } from "../../app/issuePrLink.ts";
 import { MERGE_GROUP_PENDING } from "../../app/mergeGroupSkew.ts";
-import { NO_ENTRY_EVICTED_OUTCOME } from "../../app/mergeStage.ts";
+import { NO_ENTRY_EVICTED_OUTCOME, WITHDRAWAL_REPLAY } from "../../app/mergeStage.ts";
 import { probeLanded as probe, recoveryBudget } from "./worker.ts";
 
 const noComments = async () => [];
@@ -279,5 +279,14 @@ test("the app's own unpublished dependency withdrawal re-arms without classifyin
   assertEquals(out.landedVerdict, "evicted");
   assertEquals(out.mergeStatus, undefined);
   assertEquals(classified, false);
+  assertEquals(charges.length, 0);
+});
+
+test("a withdrawal recorded after the pre-check (classifier returns the replay sentinel) re-arms without charging the budget (PR #1925 review)", async () => {
+  const charges: string[] = [];
+  const budget = { chargedByThisJob: async () => false, exhausted: async () => true, charge: async (d: string) => void charges.push(d) };
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: false }), noComments, 0, async () => WITHDRAWAL_REPLAY, budget, async () => false);
+  assertEquals(out.landedVerdict, "evicted");
+  assertEquals(out.mergeStatus, undefined);
   assertEquals(charges.length, 0);
 });

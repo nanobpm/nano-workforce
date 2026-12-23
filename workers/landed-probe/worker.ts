@@ -19,7 +19,7 @@ import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { unpublishedDependencyWithdrawal } from "../../app/mergeAudit.ts";
 import { isMergeGroupPending, type MERGE_GROUP_PENDING } from "../../app/mergeGroupSkew.ts";
 import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
-import { applyEvictionEffects, classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, RemovalReasonUnreadableError, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
+import { applyEvictionEffects, classifyMergeGroupEviction, isWithdrawalReplay, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, RemovalReasonUnreadableError, unexplainedQueueAbsence, type WITHDRAWAL_REPLAY } from "../../app/mergeStage.ts";
 import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -50,7 +50,7 @@ export interface RecordedEviction {
 }
 /** Records a queue drop into the merge-group eviction ledger (issue #1391) and applies the poller's
  *  shared eviction effects (issue #1465); the pending sentinel defers a still-running group (#1433). */
-export type EvictionRecorder = (st: PrState) => Promise<RecordedEviction | typeof MERGE_GROUP_PENDING | null>;
+export type EvictionRecorder = (st: PrState) => Promise<RecordedEviction | typeof MERGE_GROUP_PENDING | typeof WITHDRAWAL_REPLAY | null>;
 
 /** The shared missing-entry recovery budget (issue #1474): `exhausted` reads it, `charge` spends one. */
 export interface RecoveryBudget {
@@ -84,6 +84,8 @@ export function recoveryBudget(merges: MergesTable, prKey: string, jobKey: strin
 
 /** Is the queue absence the app's own unpublished dependency withdrawal (issue #1886)? */
 export type OwnWithdrawalCheck = () => Promise<boolean>;
+
+const WITHDRAWAL_REPLAY_VERDICT: Verdict = { landedVerdict: "evicted", landedDetail: "replaying the app's own dependency withdrawal" };
 
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
@@ -141,10 +143,10 @@ async function verdict(
   // classifying our dequeue as a person's removal or charging the recovery budget for it. Shares the
   // poller's canonical, generation-aware `unpublishedDependencyWithdrawal` check.
   if (v === "evicted" && ownWithdrawal !== null && (await ownWithdrawal())) {
-    return { landedVerdict: "evicted", landedDetail: "replaying the app's own dependency withdrawal" };
+    return WITHDRAWAL_REPLAY_VERDICT;
   }
   if (v === "evicted" && recordEviction !== null) {
-    let recorded: RecordedEviction | typeof MERGE_GROUP_PENDING | null = null;
+    let recorded: RecordedEviction | typeof MERGE_GROUP_PENDING | typeof WITHDRAWAL_REPLAY | null = null;
     try {
       recorded = await recordEviction(st);
     } catch (err) {
@@ -154,6 +156,8 @@ async function verdict(
     // Issue #1433 review: the failed group is still running — defer (keep waiting in the queue
     // window) rather than re-arm, so its eventual failure is counted against THIS enqueue.
     if (isMergeGroupPending(recorded)) return { landedVerdict: "queued", landedDetail: "merge group still running; attribution pending" };
+    // Issue #1886 (PR #1925 review): our own withdrawal recorded after the pre-check — replay, never charge.
+    if (isWithdrawalReplay(recorded)) return WITHDRAWAL_REPLAY_VERDICT;
     // Issue #1474 review: an unexplained confirmed absence shares the poller's bounded recovery
     // budget — once spent, escalate instead of re-arming (and restarting the landing timer) again.
     // A redelivery replays the recovery this same job already charged (never re-checks exhaustion).
@@ -194,7 +198,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       if (err instanceof RemovalReasonUnreadableError) throw err;
       return null;
     });
-    if (isMergeGroupPending(skew)) return skew;
+    if (isMergeGroupPending(skew) || isWithdrawalReplay(skew)) return skew;
     return { classification: skew, mergeStatus: dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs) };
   };
   const budget = recoveryBudget(app.data.table("merges", "id"), prKey, String(job.jobKey));

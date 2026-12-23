@@ -1575,7 +1575,10 @@ export async function pollMerges(
         // effects the landed probe also applies.
         let skew: ClassifiedEviction | null | typeof MERGE_GROUP_PENDING;
         try {
-          skew = await classifyMergeGroupEviction(data, pr, st, token);
+          const c = await classifyMergeGroupEviction(data, pr, st, token);
+          // Our own withdrawal recorded since the pre-check above: the next pass replays it (issue #1886).
+          if (isWithdrawalReplay(c)) continue;
+          skew = c;
         } catch (err) {
           // A person's removal must never be re-queued behind them: when the removal reason cannot be
           // read, keep the PR parked and retry next pass. The landing-timeout probe bounds this — it
@@ -1659,6 +1662,13 @@ export class ManualRemovalUnrecordedError extends RemovalReasonUnreadableError {
   }
 }
 
+/** Issue #1886: the queue absence is the app's OWN unpublished dependency withdrawal — callers replay
+ *  its wake-up and never classify it or charge the recovery budget for it. */
+export const WITHDRAWAL_REPLAY: { readonly withdrawalReplay: true } = Object.freeze({ withdrawalReplay: true });
+export function isWithdrawalReplay(o: unknown): o is typeof WITHDRAWAL_REPLAY {
+  return o === WITHDRAWAL_REPLAY;
+}
+
 /** Issue #1391: read the failed merge group behind a queue drop and record the classified eviction
  * (see `app/mergeGroupSkew.ts`). Null when no merge-group failure is readable. */
 /** Exported so the landed probe records a timer-won eviction through the SAME canonical path
@@ -1669,7 +1679,7 @@ export async function classifyMergeGroupEviction(
   st: PrState,
   token: string,
   readRemovals: (repo: string, number: number | string, token: string) => Promise<QueueRemovalEvent[] | null> = fetchMergeQueueRemovals,
-): Promise<ClassifiedEviction | typeof MERGE_GROUP_PENDING | null> {
+): Promise<ClassifiedEviction | typeof MERGE_GROUP_PENDING | typeof WITHDRAWAL_REPLAY | null> {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
   // The ledger read is a prerequisite of the removal timeline: its failure is just as unreadable.
@@ -1679,7 +1689,9 @@ export async function classifyMergeGroupEviction(
   // Issue #1886: the app's OWN recorded dependency withdrawal whose `merge-evicted` publish failed is
   // replayed by the caller, never classified — its removal event would read as a person's dequeue.
   // Checked here so EVERY caller (poller and landed probe) is guarded, not just the poll pass.
-  if (unpublishedDependencyWithdrawal(rows)) return null;
+  // A distinct sentinel (not null): null means "unexplained absence", which would charge the recovery
+  // budget when the withdrawal lands between a caller's pre-check and this read (PR #1925 review).
+  if (unpublishedDependencyWithdrawal(rows)) return WITHDRAWAL_REPLAY;
   const since = outstandingQueueEntry(rows)?.since ?? null;
   // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable (null / thrown) is NOT

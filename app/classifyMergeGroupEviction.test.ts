@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
-import { classifyMergeGroupEviction, RemovalReasonUnreadableError } from "./mergeStage.ts";
+import { classifyMergeGroupEviction, isWithdrawalReplay, RemovalReasonUnreadableError } from "./mergeStage.ts";
 
 const st = { headRefOid: "abc", mergeStateStatus: "BLOCKED", failingCheckNames: [], failingChecks: 0 } as unknown as PrState;
 
@@ -89,7 +89,7 @@ test("classifyMergeGroupEviction: the app's own unpublished dependency withdrawa
     read = true;
     return [{ reason: "MANUAL", actorLogin: "operator", actorType: "User", createdAt: "2026-01-01T00:01:00Z" }];
   });
-  assertEquals(out, null);
+  assertEquals(isWithdrawalReplay(out), true);
   assertEquals(read, false);
   assertEquals(inserted.length, 0);
 });
