@@ -66,6 +66,9 @@ export interface AcceptAssessmentIo {
   threads: (repo: string, n: number) => Promise<readonly { isResolved: boolean }[] | null>;
   comments: (repo: string, n: number) => Promise<IssueComment[] | null>;
   postComment: (repo: string, n: number, body: string) => Promise<boolean>;
+  /** Authorize the caller on the OPEN task, run after the replay path and before any GitHub write (the
+   *  marker cannot be undone by a later completion refusal). Returns a refusal, or null to proceed. */
+  authorize?: (userTaskKey: string) => Promise<{ status: 403 | 409; error: string } | null>;
   complete: (
     userTaskKey: string,
     task: AssessmentTask,
@@ -178,6 +181,11 @@ export async function acceptAssessment(io: AcceptAssessmentIo, input: AcceptAsse
     const raced = await io.priorAcceptance(userTaskKey);
     if (raced !== null) return replay(raced, prKey, expected, false);
     return fail(404, "no open assessment task with that key");
+  }
+
+  if (io.authorize) {
+    const refused = await io.authorize(userTaskKey);
+    if (refused) return fail(refused.status, refused.error);
   }
 
   // 2. Validate the park, the head and the verdict.

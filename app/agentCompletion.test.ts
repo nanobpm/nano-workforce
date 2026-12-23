@@ -417,6 +417,17 @@ test("issue #1189: escalationTaskGate refuses a stranger before any side effect 
   assertEquals(await escalationTaskGate(data, engine, "ut-1", undefined), null);
 });
 
+test("issue #1189: escalationTaskGate fails closed on an unresolvable engine task only when asked to", async () => {
+  const data = memData({ task_completions: { rows: [] as any[], key: "id" } });
+  const { engine } = fakeEngine([]);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  assertEquals(await escalationTaskGate(data, engine, "ut-gone", alice), null, "default: the completer refuses later");
+  const closed = await escalationTaskGate(data, engine, "ut-gone", alice, null, { failClosed: true });
+  assertEquals(closed?.ok, false);
+  assertEquals(closed?.forbidden, undefined);
+  assertEquals(await escalationTaskGate(data, engine, "ut-gone", undefined, null, { failClosed: true }), null, "auth off is unchanged");
+});
+
 test("feature-blocked is HUMAN-completable but NOT agent-completable (issue #332)", async () => {
   // Issue #332 folded the bespoke `acknowledge-blocked` door onto the canonical human completer, so a
   // HUMAN operator retires a blocked run through `completeEscalationAsHuman`. It stays OUTSIDE the agent

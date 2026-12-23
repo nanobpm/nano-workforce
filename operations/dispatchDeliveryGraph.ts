@@ -16,14 +16,15 @@ import type { Caller } from "@nanobpm/urban/runtime";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
-import { canonicalJson, validateDeliveryGraph } from "../app/deliveryGraph.ts";
+import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, stagedRun } from "../app/identity.ts";
+import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
+import { isResolvableRepo } from "../app/repoEnvelope.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -118,7 +119,19 @@ export function routingRepository(repos: ReadonlySet<string>): string | null {
 export function deliveryGraphEffectiveRepos(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string }): string[] | undefined {
   const repos = new Set<string>();
   if (options.repository !== undefined) repos.add(options.repository);
-  for (const r of resolveAgentNodeRepos(graph, options)) if (r.repository !== null) repos.add(r.repository);
+  const agentRepo = new Map<string, string | null>();
+  for (const r of resolveAgentNodeRepos(graph, options)) {
+    agentRepo.set(r.nodeId, r.repository);
+    if (r.repository !== null) repos.add(r.repository);
+  }
+  // Every issue an agent step's claim gate will assign with the app's credentials — the SAME
+  // `closingIssuesOf(prompt, stepRepo)` resolution `agentStepClaim` seeds — including a cross-repository
+  // `owner/name#N` close, so the caller must hold write access there too.
+  for (const n of graph.nodes) {
+    if (n.kind !== "agent") continue;
+    const stepRepo = agentRepo.get(n.id) ?? null;
+    for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo !== null && isResolvableRepo(stepRepo) ? stepRepo : null)) repos.add(t.repo);
+  }
   let unresolvedTarget = false;
   for (const n of graph.nodes) {
     if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) continue;
@@ -342,7 +355,9 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   if (validateDeliveryGraph(graph).length === 0) {
     // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
     const resolved = deliveryGraphEffectiveRepos(graph as DeliveryGraph, { repository, baseBranch });
-    if (resolved === undefined) {
+    // Only a caller whose repository access is actually checked is refused for an unresolvable target:
+    // anonymous (auth off) and machine clients pass every repository check anyway (issue #1189 review).
+    if (resolved === undefined && requiresRepoAuthorization(caller)) {
       app.log.warn("dispatch-delivery-graph refused: unauthorizable converge target", { digest });
       return {
         status: 400,
@@ -354,7 +369,7 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
         },
       };
     }
-    for (const r of resolved) effectiveRepos.add(r);
+    for (const r of resolved ?? []) effectiveRepos.add(r);
   }
   for (const repo of effectiveRepos) {
     const access = await checker.check(caller, repo);

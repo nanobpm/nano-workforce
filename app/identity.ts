@@ -24,6 +24,13 @@ export function isAuthenticated(caller: Caller | undefined): caller is Caller {
   return caller !== undefined && caller.kind !== "anonymous";
 }
 
+/** Whether a caller's repository write access is checked (issue #1189): only a verified USER. Anonymous
+ *  (auth off) and machine clients pass every repository check, so a door must not refuse them for a
+ *  repository it merely could not resolve. The ONE rule `RepoAccessChecker.check` gates on. */
+export function requiresRepoAuthorization(caller: Caller | undefined): caller is Caller & { kind: "user" } {
+  return isAuthenticated(caller) && caller.kind === "user";
+}
+
 /** The caller identity component of a request-coalescing key: requests from different callers must
  *  never share one caller's admission result or ownership. */
 export function callerFingerprint(caller: Caller | undefined): string | null {
@@ -185,7 +192,7 @@ export class RepoAccessChecker {
   /** Anonymous (auth off) and machine clients pass (a worker/client is authorized by its engine
    *  role). A user needs a GitHub login claim and write access to `repo`. */
   async check(caller: Caller | undefined, repo: string): Promise<Gate> {
-    if (!isAuthenticated(caller) || caller.kind !== "user") return { ok: true };
+    if (!requiresRepoAuthorization(caller)) return { ok: true };
     const login = caller.login?.trim();
     if (!login) {
       return { ok: false, status: 403, body: problemBody(403, "Insufficient permissions: the caller has no GitHub login claim, so write access to the repository cannot be verified") };

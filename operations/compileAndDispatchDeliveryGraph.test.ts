@@ -176,6 +176,35 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
     assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
   });
 
+  test("issue #1189 review: an unresolvable late-bound converge PR is refused only for a user whose access is checked", async () => {
+    const app = await boot();
+    const graph = {
+      name: "human hands over a pr",
+      nodes: [
+        { id: "pick", kind: "human", human: { prompt: "paste the PR to land" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "pick.pr" }, dedupeKey: "land" } },
+      ],
+      edges: [{ from: "pick.pr", to: "land" }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok, JSON.stringify(staged));
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const refused = await dispatchStagedProposal(edge, { digest: staged.digest, repoless: true }, undefined, alice);
+    assert.equal(refused.status, 400);
+    // Auth off: admission passes and the dispatch reaches the launch (stubbed to stop there).
+    const launching = {
+      data: app.db,
+      log: noopLog(),
+      engine: {
+        deployResources: () => Promise.reject(new Error("launch reached")),
+      },
+    } as unknown as AppApi;
+    for (const caller of [undefined, { kind: "anonymous" as const, roles: [], groups: [], claims: {} }]) {
+      await assert.rejects(dispatchStagedProposal(launching, { digest: staged.digest, repoless: true }, undefined, caller as never), /launch reached/);
+    }
+  });
+
   test("issue #1189 review: a staging attribution commits atomically with the revision (dispatchable ⇒ attributed)", async () => {
     const app = await boot();
     const staged = await compileAndStageDeliveryGraph(app.db, HUMAN_ONLY, JSON.stringify(HUMAN_ONLY), "http://localhost", (digest, seq) =>
@@ -194,6 +223,14 @@ test("deliveryGraphEffectiveRepos: connector PR repos are included; an unauthori
   assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("acme/api#3")]), {}), ["acme/api"]);
   assert.equal(deliveryGraphEffectiveRepos(g([connector("open.pr")]), {}), undefined);
   assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("open.pr")]), { repository: "acme/web", baseBranch: "main" }), ["acme/web"]);
+});
+
+test("issue #1189 review: deliveryGraphEffectiveRepos includes every claim-target repository of an agent step", () => {
+  const agent = (prompt: string, repository?: string) => ({ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt, ...(repository ? { repository } : {}) } });
+  const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
+  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Implement it. Closes acme/other#9", "acme/api")]), {}).sort(), ["acme/api", "acme/other"]);
+  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Fixes #4", "acme/api")]), {}), ["acme/api"]);
+  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Closes acme/other#9")]), {}), ["acme/other"], "a repoless step's cross-repo claim");
 });
 
 test("issue #1189 review: escalations route on the single effective repository (digest-only sequences declare it per node)", () => {

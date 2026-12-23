@@ -980,10 +980,13 @@ export async function escalationTaskGate(
   userTaskKey: string,
   caller: Caller | undefined,
   processInstanceKey?: string | null,
+  opts: { failClosed?: boolean } = {},
 ): Promise<AgentCompleteResult | null> {
   if (!isAuthenticated(caller)) return null;
   const resolved = await resolveEscalationTask(data, engine, userTaskKey.trim(), HUMAN_COMPLETABLE_ELEMENTS, processInstanceKey?.trim() || undefined);
-  if (!resolved.ok) return null;
+  // `failClosed`: a door whose side effect the later completion refusal cannot undo (e.g. a GitHub
+  // acceptance marker) must not proceed when ownership cannot be verified on the engine task.
+  if (!resolved.ok) return opts.failClosed ? { ok: false, reason: resolved.reason } : null;
   const gate = mayCompleteTask(caller, taskOwnership(resolved.variables));
   return gate.ok ? null : { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
 }

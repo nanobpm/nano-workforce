@@ -35,16 +35,11 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
     app.log.warn("accept-assessment: machine client refused");
     return { status: 403, body: { ok: false, error: "forbidden: assessment acceptance requires a human caller" } };
   }
-  // Issue #1189: authorize the verified caller on the task BEFORE any side effect (the GitHub comment,
-  // the completion). Anonymous (auth disabled) skips the lookup — behaviour unchanged.
+  // Issue #1189: the verified caller is authorized on the OPEN task inside `acceptAssessment` (io.authorize),
+  // after a completed-acceptance replay (read-only) and BEFORE any side effect (the GitHub marker, the
+  // completion). It fails closed: an engine task that cannot be resolved cannot be authorized, so no marker
+  // is posted. Anonymous (auth disabled) skips the lookup — behaviour unchanged.
   const userTaskKey = str(body.userTaskKey);
-  if (userTaskKey) {
-    const denied = await escalationTaskGate(app.data, app.engine, userTaskKey, caller);
-    if (denied?.forbidden) {
-      app.log.warn("accept-assessment: forbidden", { userTaskKey });
-      return { status: 403, body: { ...denied.forbidden.body, ok: false, error: "forbidden: not the assignee, a candidate, or an operator" } };
-    }
-  }
   // The acceptor is the verified caller, never the body; with auth off the body's name (or `operator`).
   const actor = isAuthenticated(caller) ? attributionOf(caller) : str(body.operator) || "operator";
   const token = process.env.GITHUB_TOKEN ?? "";
@@ -71,6 +66,14 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
     latestReview: (repo, n) => fetchLatestCopilotReview(repo, n, token),
     threads: (repo, n) => fetchReviewThreads(repo, n, token),
     comments: (repo, n) => listIssueComments(repo, n, token),
+    authorize: async (key) => {
+      const denied = await escalationTaskGate(app.data, app.engine, key, caller, null, { failClosed: true });
+      if (!denied) return null;
+      app.log.warn("accept-assessment: caller not authorized on the task", { userTaskKey: key });
+      return denied.forbidden
+        ? { status: 403, error: "forbidden: not the assignee, a candidate, or an operator" }
+        : { status: 409, error: `cannot verify task ownership: ${denied.reason ?? "task not open on the engine"}` };
+    },
     postComment: (repo, n, text) => postIssueComment(repo, n, text, token, POST_TIMEOUT_MS),
     complete: async (key, task, variables, acceptor) => {
       const r = await completeEscalationAsHuman(app.data, app.engine, {
