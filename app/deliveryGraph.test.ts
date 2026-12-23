@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import {
   HUMAN_CELL_INPUT_VARS,
+  HUMAN_CELL_WRITTEN_VARS,
   reservedDeliveryFactNames,
   DELIVERY_NODE_KINDS,
   type DeliveryGraphError,
@@ -649,7 +650,7 @@ test("invalid-fact-name does NOT apply a config restriction to wait/human emits,
   assertEquals(humanPrompt.length, 0, `a human emitting 'emitMode' validates, got: ${JSON.stringify(humanPrompt)}`);
   // Issue #1916: the shared delivery-human cell's inputs live in the call scope, where the output mapping
   // prefers a fact-named answer — so an emit of one would publish the compiler's value. Reserved.
-  for (const name of HUMAN_CELL_INPUT_VARS) {
+  for (const name of [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]) {
     const errs = validateDeliveryGraph({
       nodes: [{ id: "h", kind: "human", human: { prompt: "do it", formKey: "bespoke-approval" }, emits: [{ name, type: "string" }] }],
     });

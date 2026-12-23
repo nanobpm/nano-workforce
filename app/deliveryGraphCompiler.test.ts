@@ -17,7 +17,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
 import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
-import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
+import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, HUMAN_CELL_WRITTEN_VARS, reservedDeliveryFactNames, validateDeliveryGraph } from "./deliveryGraph.ts";
 
 /** Compile and assert success, returning the narrowed ok-result. */
 async function compileOk(graph: unknown) {
@@ -5069,4 +5069,22 @@ test("every delivery-human cell input is a reserved human fact name (issue #1916
   const targets = [...block.matchAll(/<zeebe:input [^>]*target="([^"]+)"/g)].map((m) => m[1]);
   assert(targets.length > 0, "the cell call carries inputs");
   for (const t of targets) assert((HUMAN_CELL_INPUT_VARS as readonly string[]).includes(t), `cell input '${t}' must be in HUMAN_CELL_INPUT_VARS`);
+});
+
+test("every variable the delivery-human cell writes is a reserved human fact name (issue #1916: humanOutcome cannot shadow an answer)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const cell = await readFile(new URL("../resources/processes/delivery-human.bpmn", import.meta.url), "utf8");
+  const written = [...cell.matchAll(/<zeebe:output [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(written.includes("humanOutcome"), "the cell marks its outcome");
+  const reserved = reservedDeliveryFactNames("human");
+  for (const t of written) {
+    assert((HUMAN_CELL_WRITTEN_VARS as readonly string[]).includes(t), `cell write '${t}' must be in HUMAN_CELL_WRITTEN_VARS`);
+    assert(reserved.includes(t), `cell write '${t}' must be reserved for human emits`);
+  }
+  // The empty-answer case: a human emitting `humanOutcome` is rejected at authoring time, so the cell's
+  // "completed" can never be published as (or satisfy the required-fact gate for) a blank answer.
+  const errs = validateDeliveryGraph({
+    nodes: [{ id: "h", kind: "human", human: { prompt: "p", formKey: "bespoke-approval" }, emits: [{ name: "humanOutcome", type: "string" }] }],
+  });
+  assert(errs.some((e) => e.code === "invalid-fact-name"), JSON.stringify(errs));
 });
