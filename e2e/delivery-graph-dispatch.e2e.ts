@@ -21,7 +21,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { pollDeliveryGraphPhase } from "../app/deliveryPasses.ts";
-import { isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT } from "../app/deliveryHuman.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -130,7 +130,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── Completion: complete the human stop → the instance ends → the poller reconciles to done ───
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
-    const human = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId));
+    const human = open.find((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
     assert.ok(human, `a human user task is open, got ${JSON.stringify(open.map((t) => t.elementId))}`);
     await app.engine.completeUserTask(human.userTaskKey, { humanOutcome: "completed" });
     await app.settle();

@@ -26,6 +26,7 @@ import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
 import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
+import { DELIVERY_HUMAN_PROCESS_ID, deliveryHumanNodeTaskId } from "./deliveryHuman.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
@@ -675,6 +676,28 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
+      }),
+    );
+  }
+
+  // Issue #1916: a `human` node's task parks in a CHILD shared `delivery-human` cell (called from
+  // `<el>_humanCell`). Attribute each active child's task/incident to its node through the cell's
+  // `nodeElement` input, re-keyed onto the node's canonical task id so it reads exactly like an inlined one.
+  const humanEls = new Set(nodes.filter((n) => n.kind === "human").map((n) => n.element));
+  if (humanEls.size > 0) {
+    const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: DELIVERY_HUMAN_PROCESS_ID, state: "ACTIVE" }));
+    await Promise.all(
+      page(children).map(async (child) => {
+        const ck = String(child.processInstanceKey);
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, humanEls);
+        if (el === null) return;
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: deliveryHumanNodeTaskId(el) });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_humanCell` });
       }),
     );
   }

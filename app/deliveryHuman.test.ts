@@ -24,6 +24,7 @@ import {
   normalizeEmits,
   renderHumanEmitBrief,
   resolveHumanForm,
+  resolveDeliveryHumanTask,
 } from "./deliveryHuman.ts";
 import { redactFreeText } from "./deliveryGraphCompiler.ts";
 import { ESCALATION_TASK_ELEMENTS } from "./agentCompletion.ts";
@@ -285,15 +286,12 @@ test("BPMN: humanOutcome is set on BOTH the completion and the SLA-timeout path"
     '<zeebe:output source="=&#34;completed&#34;" target="humanOutcome" />',
     "the completion path must set humanOutcome=completed",
   );
-  const escalated = flat.match(
-    /<bpmn:endEvent\b[^>]*\bid="human-escalated"[\s\S]*?<\/bpmn:endEvent>/,
-  );
-  assert(escalated, "the SLA-timeout end event human-escalated must exist");
-  assertStringIncludes(
-    escalated![0],
-    '<zeebe:input source="=&#34;escalated&#34;" target="humanOutcome" />',
-    "the SLA-timeout path must set humanOutcome=escalated",
-  );
+  // Issue #1916: the cell sets each outcome on an intermediate throw event ahead of its end event (the
+  // shared task itself carries no output mapping, so the caller reads the raw captured controls).
+  const escalated = flat.match(/<bpmn:intermediateThrowEvent\b[^>]*\bid="mark-escalated"[\s\S]*?<\/bpmn:intermediateThrowEvent>/);
+  assert(escalated, "the SLA-timeout path's mark-escalated event must exist");
+  assertStringIncludes(escalated![0], '<zeebe:output source="=&#34;escalated&#34;" target="humanOutcome" />', "the SLA-timeout path must set humanOutcome=escalated");
+  assertStringIncludes(flat, 'sourceRef="be_delivery_human_sla" targetRef="mark-escalated"', "the SLA boundary routes to mark-escalated");
 });
 
 test("drift guard: the human element is completer-answerable and surfaces on the inbox", () => {
@@ -557,4 +555,46 @@ test("deliveryHumanContextQuestion: a live prompt replaces the static fallback b
   assertEquals(deliveryHumanContextQuestion({}, "delivery-human-task__n1__contract", "Node a blocked."), "Node a blocked.");
   assertEquals(deliveryHumanContextQuestion({ "delivery-human-task__n3": "Approve" }, "delivery-human-task__n3__esc", "nag"), "Approve");
   assertStringIncludes(deliveryHumanContextQuestion({}, "delivery-human-task__n1__contract", null), "waiting to be completed");
+});
+
+// ── resolveDeliveryHumanTask (issue #1916) ──────────────────────────────────────────────────────
+function lookupEngine(vars: Record<string, Record<string, string>>, parents: Record<string, string | undefined>) {
+  const calls: string[] = [];
+  return {
+    calls,
+    engine: {
+      searchVariables: async (f: { processInstanceKey?: string; name?: string }) => {
+        calls.push(`var:${f.name}`);
+        const v = vars[f.processInstanceKey ?? ""]?.[f.name ?? ""];
+        return v === undefined ? [] : [{ name: f.name ?? "", value: v }];
+      },
+      searchProcessInstances: async (f: { processInstanceKeys?: string[] }) => {
+        calls.push("instances");
+        return (f.processInstanceKeys ?? []).map((k) => ({ processInstanceKey: k, parentProcessInstanceKey: parents[k] }));
+      },
+    },
+  };
+}
+
+test("resolveDeliveryHumanTask: a pre-#1916 INLINED per-node task resolves from its id, with no engine read", async () => {
+  const { engine, calls } = lookupEngine({}, {});
+  const res = await resolveDeliveryHumanTask(engine as never, { elementId: "delivery-human-task__n2", processInstanceKey: "PI-1" });
+  assertEquals(res, { ok: true, source: "inlined", nodeTaskId: "delivery-human-task__n2", nodeId: null, callerInstanceKey: "PI-1", formKey: null });
+  assertEquals(calls, []);
+});
+
+test("resolveDeliveryHumanTask: a shared-cell task resolves from the child's node inputs + its parent", async () => {
+  const { engine } = lookupEngine({ C: { nodeElement: '"n3"', nodeId: '"approve"', formKey: '"delivery-human-generic"' } }, { C: "PI-9" });
+  const res = await resolveDeliveryHumanTask(engine as never, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: "C" });
+  assertEquals(res, { ok: true, source: "cell", nodeTaskId: "delivery-human-task__n3", nodeId: "approve", callerInstanceKey: "PI-9", formKey: "delivery-human-generic" });
+});
+
+test("resolveDeliveryHumanTask: no node element or no parent → unresolved (never a guessed node); a non-human id → null", async () => {
+  const noNode = lookupEngine({ C: { nodeId: '"approve"' } }, { C: "PI-9" });
+  assertEquals((await resolveDeliveryHumanTask(noNode.engine as never, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: "C" }))?.ok, false);
+  const noParent = lookupEngine({ C: { nodeElement: '"n3"' } }, {});
+  assertEquals((await resolveDeliveryHumanTask(noParent.engine as never, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: "C" }))?.ok, false);
+  const hostile = lookupEngine({ C: { nodeElement: '"n3\\"/><x"' } }, { C: "PI-9" });
+  assertEquals((await resolveDeliveryHumanTask(hostile.engine as never, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: "C" }))?.ok, false);
+  assertEquals(await resolveDeliveryHumanTask(noNode.engine as never, { elementId: "feature-blocked", processInstanceKey: "C" }), null);
 });
