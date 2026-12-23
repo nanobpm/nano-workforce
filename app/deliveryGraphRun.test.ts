@@ -554,6 +554,45 @@ test("#596 pollDeliveryGraphPhase: an open USER_TASK park projects the parked la
   });
 });
 
+test("#1916 pollDeliveryGraphPhase: a human node parked in its shared delivery-human cell projects ITS node's label; an unresolvable cell shows the fallback", async () => {
+  await withData(async (data) => {
+    const runs = deliveryGraphRuns(data);
+    const humanEl = humanTaskElementId("n3");
+    await runs.insert({ ...claimRow("running"), process_key: "PI-1", human_labels: JSON.stringify({ [humanEl]: "approve the release" }) });
+    // Two cell children: one of THIS graph (node n3), one belonging to ANOTHER graph instance carrying the
+    // same node element — it must never label this run.
+    const children = [
+      { processInstanceKey: "C-1", processDefinitionId: "delivery-human", parentProcessInstanceKey: "PI-1", state: "ACTIVE" },
+      { processInstanceKey: "C-2", processDefinitionId: "delivery-human", parentProcessInstanceKey: "PI-OTHER", state: "ACTIVE" },
+    ];
+    const vars: Record<string, Record<string, string>> = { "C-1": { nodeElement: JSON.stringify("n3") }, "C-2": { nodeElement: JSON.stringify("n3") } };
+    const engine = {
+      searchElementInstances: async () => [],
+      searchElementInstanceWaitStates: async () => [],
+      searchProcessInstances: async (f: { processInstanceKeys?: string[]; parentProcessInstanceKey?: string }) => {
+        const all = [{ processInstanceKey: "PI-1", processDefinitionId: "graph", parentProcessInstanceKey: undefined, state: "ACTIVE" }, ...children];
+        if (f.processInstanceKeys) return all.filter((c) => f.processInstanceKeys?.includes(c.processInstanceKey));
+        if (f.parentProcessInstanceKey) return children;
+        return all;
+      },
+      searchVariables: async (f: { processInstanceKey?: string; name?: string }) => {
+        const v = vars[f.processInstanceKey ?? ""]?.[f.name ?? ""];
+        return v === undefined ? [] : [{ name: f.name, value: v }];
+      },
+    };
+    await pollDeliveryGraphPhase(data, engine as never);
+    let row = await runs.get("rk");
+    assertEquals(row?.phase, "Parked on human node: approve the release");
+    assertEquals(row?.phase_node_id, humanEl);
+    // The cell lost its node identity: still shown (never hidden), but under the bare fallback id.
+    vars["C-1"] = {};
+    await pollDeliveryGraphPhase(data, engine as never);
+    row = await runs.get("rk");
+    assertEquals(row?.phase_node_id, "delivery-human-task");
+    assertEquals(String(row?.phase).startsWith("Parked on human node"), true, `got ${row?.phase}`);
+  });
+});
+
 test("#596 pollDeliveryGraphPhase: a COMPLETED instance reconciles to done via the wait-state read", async () => {
   await withData(async (data) => {
     const runs = deliveryGraphRuns(data);

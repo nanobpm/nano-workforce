@@ -16,7 +16,7 @@ import { assert, assertEquals } from "#test-assert";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
-import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, resolveDeliveryHumanTask } from "./deliveryHuman.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const engines: WasmEngineClient[] = [];
@@ -237,26 +237,31 @@ test("a compiled delivery-graph human prompt shows in the inbox, per task, for p
     ],
     edges: [],
   };
+  // Issue #1916: each human node parks in its OWN shared `delivery-human` cell child, so deploy the cell.
+  await engine.deployResources([
+    { name: "delivery-human.bpmn", content: readFileSync(`${PROCESSES}/delivery-human.bpmn`, "utf8"), contentType: "text/xml" },
+  ]);
   const run = await runDeliveryGraph(engine, graph, { escalationSlaTimeout: "PT1H", repoless: true });
   assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
   const pik = String(run.handle.processInstanceKey);
   await engine.drain();
-  const open = (await engine.searchUserTasks({ processInstanceKey: pik, state: "CREATED" })).filter(
-    (t) => (t.elementId ?? "").startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId ?? ""),
-  );
+  const open = (await engine.searchUserTasks({ state: "CREATED" })).filter((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
   assertEquals(open.length, 2, "both parallel human nodes are open");
   const seen: string[] = [];
   for (const t of open) {
-    const elementId = t.elementId ?? "";
     const taskKey = String(t.userTaskKey);
-    const ctx = await inboxContext(engine, pik, taskKey);
-    // The compiler seeds each human subprocess with its own graph `nodeId`, so the task's scope chain
-    // names the node it belongs to — pair the shown prompt with THAT node's declared prompt.
+    const childKey = String(t.processInstanceKey);
+    const ctx = await inboxContext(engine, childKey, taskKey);
+    // The cell is seeded with its own graph `nodeId`, so the task's scope chain names the node it
+    // belongs to — pair the shown prompt with THAT node's declared prompt.
     const node = graph.nodes.find((n) => n.id === ctx.nodeId);
-    assert(node !== undefined, `task ${elementId} carries its human node's id (got ${String(ctx.nodeId)})`);
+    assert(node !== undefined, `task ${taskKey} carries its human node's id (got ${String(ctx.nodeId)})`);
     seen.push(node.id);
-    assertEquals(ctx.prompt, node.human?.prompt, `${elementId} shows its OWN prompt, never a sibling's`);
-    assertEquals(await prefilledKeys(engine, pik, ["note", "value", "resolvedArtifact"], taskKey), [], `${elementId} editable inputs open blank`);
+    assertEquals(ctx.prompt, node.human?.prompt, `${taskKey} shows its OWN prompt, never a sibling's`);
+    assertEquals(await prefilledKeys(engine, childKey, ["note", "value", "resolvedArtifact"], taskKey), [], `${taskKey} editable inputs open blank`);
+    // …and the ONE lookup routes it to that node under THIS graph instance.
+    const res = await resolveDeliveryHumanTask(engine, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: childKey });
+    assert(res?.ok === true && res.callerInstanceKey === pik && res.nodeId === node.id, `task ${taskKey} resolves to node ${node.id} of ${pik}: ${JSON.stringify(res)}`);
   }
   assertEquals(seen.sort(), graph.nodes.map((n) => n.id).sort(), "every human node has exactly one open task");
   assertEquals((await inboxContext(engine, pik)).prompt, undefined, "the prompt is not hoisted to process scope");

@@ -7,6 +7,8 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import {
+  HUMAN_CELL_INPUT_VARS,
+  HUMAN_CELL_WRITTEN_VARS,
   reservedDeliveryFactNames,
   DELIVERY_NODE_KINDS,
   type DeliveryGraphError,
@@ -642,11 +644,18 @@ test("invalid-fact-name does NOT apply a config restriction to wait/human emits,
   // deliveryGraphCompiler.ts:1859), which would otherwise mask the reserved-name intent under test here.
   const humanPrompt = validateDeliveryGraph({
     nodes: [
-      { id: "h1", kind: "human", human: { prompt: "do it" }, emits: [{ name: "prompt", type: "string" }] },
       { id: "h2", kind: "human", human: { prompt: "do it" }, emits: [{ name: "emitMode", type: "string" }] },
     ],
   });
-  assertEquals(humanPrompt.length, 0, `a human emitting 'prompt'/'emitMode' validates, got: ${JSON.stringify(humanPrompt)}`);
+  assertEquals(humanPrompt.length, 0, `a human emitting 'emitMode' validates, got: ${JSON.stringify(humanPrompt)}`);
+  // Issue #1916: the shared delivery-human cell's inputs live in the call scope, where the output mapping
+  // prefers a fact-named answer — so an emit of one would publish the compiler's value. Reserved.
+  for (const name of [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]) {
+    const errs = validateDeliveryGraph({
+      nodes: [{ id: "h", kind: "human", human: { prompt: "do it", formKey: "bespoke-approval" }, emits: [{ name, type: "string" }] }],
+    });
+    assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", `a human emitting '${name}' is rejected`);
+  }
   // …but the escalation controls + scaffolding are STILL reserved for wait/human.
   const humanDecision = validateDeliveryGraph({
     nodes: [{ id: "h", kind: "human", human: { prompt: "do it" }, emits: [{ name: "decision", type: "string" }] }],

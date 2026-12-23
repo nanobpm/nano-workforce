@@ -31,7 +31,7 @@ import {
   transcriptUrlForJob,
 } from "./agentic/transcript-url.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
-import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
+import { DELIVERY_HUMAN_PROCESS_ID, isDeliveryEscalationTwin, resolveDeliveryHumanTask } from "./deliveryHuman.ts";
 import { deployWaitProbeCell } from "../test/waitProbeCell.ts";
 
 /** A graph exercising the full node-kind matrix: `agent` (a named `senior:*` job), `wait` (the
@@ -56,6 +56,26 @@ const MATRIX_GRAPH: DeliveryGraph = {
  *  ioMapping (`value` → `humanEmitValue`, `resolvedArtifact` → `humanEmitArtifact`, `note` →
  *  `humanNote`) and the escalation task's generic form (`value` required, `note`). */
 const HUMAN_PAYLOAD = { value: "done", note: "ok", resolvedArtifact: "@nanobpm/demo@1.0.0" };
+
+/** Issue #1916: the open tasks of a graph run — its own, plus each human node's task parked in a shared
+ *  `delivery-human` cell child, re-keyed through the ONE resolver onto the node's canonical
+ *  `delivery-human-task__<element>` id so the drive loops see one per-node id either way. */
+async function openGraphTasks(
+  engine: Awaited<ReturnType<typeof createWasmEngineClient>>,
+  key: string,
+): Promise<Awaited<ReturnType<Awaited<ReturnType<typeof createWasmEngineClient>>["searchUserTasks"]>>> {
+  const own = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+  const cells = await engine.searchProcessInstances({ parentProcessInstanceKey: key, state: "ACTIVE" });
+  const out = [...own];
+  for (const c of cells) {
+    if (c.processDefinitionId !== DELIVERY_HUMAN_PROCESS_ID) continue;
+    for (const t of await engine.searchUserTasks({ processInstanceKey: c.processInstanceKey, state: "CREATED" })) {
+      const res = await resolveDeliveryHumanTask(engine, { elementId: t.elementId ?? "", processInstanceKey: c.processInstanceKey });
+      out.push(res?.ok ? { ...t, elementId: res.nodeTaskId } : t);
+    }
+  }
+  return out;
+}
 
 /** Upper bound on drive rounds — a terminal graph settles in a handful; the cap turns a wiring bug
  *  (a node that never advances) into a loud failure instead of a hang. */
@@ -99,7 +119,7 @@ test("deploy+advance: a well-formed graph deploys through the real engine and ev
       assert(pi, `no process instance snapshot for ${key} — searchProcessInstances returned empty`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       assert(open.length > 0, `instance is ${state} with no open user task — a service node never advanced`);
       for (const t of open) {
         humanTasks.push(t.elementId ?? "?");
@@ -146,12 +166,12 @@ test("deploy+advance: a stalled service node escalates on its node-timeout bound
 
     // The stalled agent has NOT escalated yet: no user task before the timeout.
     await engine.drain();
-    let open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    let open = await openGraphTasks(engine, key);
     assertEquals(open.length, 0, "the stalled agent must not surface a task before its node timeout");
 
     // Fire the PT1M node-timeout boundary → the agent node escalates onto its `__esc` user task.
     await engine.advanceTime(60_000);
-    open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    open = await openGraphTasks(engine, key);
     assertEquals(open.length, 1, "the node timeout must surface exactly one escalation user task");
     assert(open[0].elementId?.endsWith("__esc"), `expected an __esc escalation task, saw ${open[0].elementId}`);
 
@@ -165,7 +185,7 @@ test("deploy+advance: a stalled service node escalates on its node-timeout bound
       assert(pi, `no process instance snapshot for ${key} — searchProcessInstances returned empty`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const tasks = await openGraphTasks(engine, key);
       assert(tasks.length > 0, `instance is ${state} with no open task after escalation — a node never advanced`);
       for (const t of tasks) {
         completed.push(t.elementId ?? "?");
@@ -217,7 +237,7 @@ test("issue #1016: a NEVER-ACTIVATED (or within-budget) agent job is never escal
       await engine.drain();
     }
     assertEquals(checks >= 2, true, `the SLA check must run on each boundary fire (ran ${checks})`);
-    const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    const open = await openGraphTasks(engine, key);
     assertEquals(open.length, 0, "a never-activated job must not raise the work-SLA escalation");
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "ACTIVE", "the waiting node keeps the instance live");
@@ -226,7 +246,7 @@ test("issue #1016: a NEVER-ACTIVATED (or within-budget) agent job is never escal
     activated = true;
     await engine.advanceTime(60_000);
     await engine.drain();
-    const esc = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    const esc = await openGraphTasks(engine, key);
     assertEquals(esc.length, 1, "an activated job that overruns its SLA escalates");
     assert(esc[0].elementId?.endsWith("__esc"), `expected an __esc escalation task, saw ${esc[0].elementId}`);
 
@@ -235,11 +255,11 @@ test("issue #1016: a NEVER-ACTIVATED (or within-budget) agent job is never escal
     activated = false;
     await engine.completeUserTask(esc[0].userTaskKey, { decision: "retry" });
     await engine.drain();
-    const afterRetry = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    const afterRetry = await openGraphTasks(engine, key);
     assertEquals(afterRetry.length, 0, "a Retry must not re-fire the previous attempt's SLA expiry");
     await engine.advanceTime(60_000);
     await engine.drain();
-    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "the retried, not-yet-activated attempt keeps waiting");
+    assertEquals((await openGraphTasks(engine, key)).length, 0, "the retried, not-yet-activated attempt keeps waiting");
   } finally {
     await engine.close();
   }
@@ -270,7 +290,7 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
     await engine.drain();
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "COMPLETED", "the pending SLA check must not hold the node open after the agent completes");
-    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "finished work is never escalated");
+    assertEquals((await openGraphTasks(engine, key)).length, 0, "finished work is never escalated");
     const [after] = await engine.searchProcessInstances({ processInstanceKeys: [cell.processInstanceKey] });
     assert(after?.state !== "ACTIVE", "the agent's completion cancels the pending SLA cell");
   } finally {
@@ -302,13 +322,13 @@ test("issue #1020: a never-activated agent job past its queue-wait threshold rai
     // One work SLA elapses: below the (2×) queue-wait threshold — no alert yet.
     await engine.advanceTime(60_000);
     await engine.drain();
-    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "no alert before the queue-wait threshold");
+    assertEquals((await openGraphTasks(engine, key)).length, 0, "no alert before the queue-wait threshold");
 
     // The queue-wait threshold (2× the SLA + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
     await engine.advanceTime(90_000);
     await engine.drain();
     assertEquals(queueChecks, 1, "the queue-wait check runs once per attempt");
-    const alerts = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    const alerts = await openGraphTasks(engine, key);
     assertEquals(alerts.length, 1, "a capacity alert is raised");
     assert(alerts[0].elementId?.endsWith("__esc__queue"), `expected a __esc__queue alert, saw ${alerts[0].elementId}`);
     assert(isDeliveryEscalationTwin(alerts[0].elementId ?? ""), "the alert is a recognised escalation twin (Tasks inbox)");
@@ -320,7 +340,7 @@ test("issue #1020: a never-activated agent job past its queue-wait threshold rai
     await engine.drain();
     const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
     assertEquals(pi?.state, "COMPLETED", "the alert never holds the node open once the agent completes");
-    assertEquals((await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length, 0, "the alert is withdrawn");
+    assertEquals((await openGraphTasks(engine, key)).length, 0, "the alert is withdrawn");
   } finally {
     await engine.close();
   }
@@ -344,7 +364,7 @@ test("issue #1020: acknowledging the capacity alert leaves the queued agent job 
     await engine.drain();
     await engine.advanceTime(150_000);
     await engine.drain();
-    const [alert] = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+    const [alert] = await openGraphTasks(engine, key);
     assert(alert !== undefined, "precondition: a capacity alert is open");
     await engine.completeUserTask(alert.userTaskKey, HUMAN_PAYLOAD);
     await engine.drain();
@@ -453,7 +473,7 @@ test("#543 transcript correlation: a completed agent job exposes a resolvable in
     let parked = false;
     for (let round = 0; round < MAX_ROUNDS; round++) {
       await engine.drain();
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       if (open.length > 0) {
         parked = true;
         break;
@@ -685,7 +705,7 @@ test("S7 deploy+route: mutually-exclusive leaves join End on an exclusive merge 
         const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
         state = pi?.state ?? "?";
         if (state === "COMPLETED" || state === "TERMINATED") break;
-        const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        const open = await openGraphTasks(engine, key);
         assertEquals(open.length, 0, "the default path must never surface the escalate human leaf");
       }
       assertEquals(state, "COMPLETED", "the default (present) path completes without the human leaf");
@@ -711,7 +731,7 @@ test("S7 deploy+route: mutually-exclusive leaves join End on an exclusive merge 
       let parked = "";
       for (let round = 0; round < MAX_ROUNDS; round++) {
         await engine.drain();
-        const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        const open = await openGraphTasks(engine, key);
         if (open.length > 0) {
           parked = open[0].elementId ?? "";
           break;
@@ -788,7 +808,7 @@ async function driveBooleanHumanGuard(opts: { bespoke: boolean; entry: Record<st
       assert(pi, `no process instance snapshot for ${key}`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       assert(open.length > 0, `instance is ${state} with no open user task — the guarded split never advanced`);
       for (const t of open) {
         task = t.elementId ?? "?";
@@ -883,7 +903,7 @@ async function driveNumberHumanGuard(opts: { bespoke: boolean; entry: Record<str
       assert(pi, `no process instance snapshot for ${key}`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       // A blank-number io-mapping INCIDENT parks the instance ACTIVE with NO open user task — this is the
       // exact failure the null-unsafe `number(trim(string(null)))` produced, and this assert catches it.
       assert(open.length > 0, `instance is ${state} with no open user task — the number coercion incidented instead of publishing a value`);
@@ -1018,7 +1038,7 @@ async function driveStringHumanGuard(opts: { entry: Record<string, string>; emit
       assert(pi, `no process instance snapshot for ${key}`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       // A builtin-shadow selection that publishes/incidents on the FUNCTION parks the instance ACTIVE with
       // no open user task — this assert catches that regression.
       assert(open.length > 0, `instance is ${state} with no open user task — the string selection incidented on a builtin-shadow operand`);
@@ -1097,7 +1117,7 @@ test("#863 deploy+route: a BESPOKE single-ARTIFACT human form with a FEEL-builti
       assert(pi, `no process instance snapshot for ${key}`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       assert(open.length > 0, `instance is ${state} with no open user task — the artifact selection incidented on a builtin-shadow operand`);
       for (const t of open) {
         task = t.elementId ?? "?";
@@ -1160,7 +1180,7 @@ async function driveTypedHumanGuard(opts: { emitName: string; emitType: "version
       assert(pi, `no process instance snapshot for ${key}`);
       state = pi.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      const open = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+      const open = await openGraphTasks(engine, key);
       assert(open.length > 0, `instance is ${state} with no open user task — the typed-validation guard incidented`);
       for (const t of open) {
         await engine.completeUserTask(t.userTaskKey, opts.entry);
@@ -1321,7 +1341,7 @@ test("#878 deploy+route: a multi-emit wait escalation Continue re-arms (fresh bo
     const run = await runDeliveryGraph(engine, graph, { probeTimeout: "PT10M", probePollEvery: "PT1M", escalationSlaTimeout: "PT24H", repoless: true });
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
-    const escTasks = async () => (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).filter((t) => isDeliveryEscalationTwin(t.elementId ?? ""));
+    const escTasks = async () => (await openGraphTasks(engine, key)).filter((t) => isDeliveryEscalationTwin(t.elementId ?? ""));
     const tick = async (ms: number) => {
       for (let i = 0; i < ms / 60_000; i++) {
         await engine.advanceTime(60_000);
@@ -1394,7 +1414,7 @@ async function runPrHandoff(reconciledPr: string | null): Promise<{ state: strin
       const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
       state = pi?.state ?? "?";
       if (state === "COMPLETED" || state === "TERMINATED") break;
-      openTasks = (await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" })).length;
+      openTasks = (await openGraphTasks(engine, key)).length;
       if (openTasks > 0) break;
     }
     return { state, openTasks, reconcileVars, connectorVars };
@@ -1458,7 +1478,7 @@ test("issue #1201: after a failed PR reconcile, an escalation Continue re-resolv
         const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
         state = pi?.state ?? "?";
         if (state === "COMPLETED" || state === "TERMINATED") break;
-        tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        tasks = await openGraphTasks(engine, key);
         if (tasks.length > 0) break;
       }
       return { state, tasks };
@@ -1509,7 +1529,7 @@ for (const [label, result] of [
       const openTasks = async (): Promise<{ userTaskKey: string }[]> => {
         for (let round = 0; round < MAX_ROUNDS; round++) {
           await engine.drain();
-          const tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+          const tasks = await openGraphTasks(engine, key);
           if (tasks.length > 0 || connectorVars.length > 0) return tasks;
         }
         return [];
@@ -1570,7 +1590,7 @@ test("issue #1201: blocked enrollment + existing remote PR + Continue adopts the
         const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
         state = pi?.state ?? "?";
         if (state === "COMPLETED" || state === "TERMINATED") break;
-        tasks = await engine.searchUserTasks({ processInstanceKey: key, state: "CREATED" });
+        tasks = await openGraphTasks(engine, key);
         if (tasks.length > 0 || connectorVars.length > 0) break;
       }
       return { state, tasks };
