@@ -92,3 +92,7 @@ login claim (`caller.login`). A user token without it is refused for submit and 
 - **Keycloak** needs a protocol mapper that copies the GitHub identity provider's `login` into the
   token (an "Attribute Importer" on the GitHub IdP plus a "User Attribute" token mapper), and a
   group mapper if repo teams come from Keycloak groups.
+  Urban reads `caller.login` from its configured `claims.login` claim, which **defaults to the
+  username claim** (e.g. `preferred_username`). Set `claims.login` in the app's Urban auth config
+  to the claim the mapper writes (e.g. `"claims": { "login": "login" }`); otherwise, when the
+  Keycloak and GitHub usernames differ, the write-access check looks up the wrong GitHub account.
