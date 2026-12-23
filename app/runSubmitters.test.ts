@@ -9,7 +9,7 @@ import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/291_run_submitters.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
   const layer = {
     source: () => ({
       db: {

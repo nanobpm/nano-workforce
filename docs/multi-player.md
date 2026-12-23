@@ -67,6 +67,10 @@ enabled on a multi-user deployment** — do not enable auth believing PR enrollm
 - **No repository-authorization check at PR enrollment.** Contract-met agent results, escalation
   resumes, cancel, and repoless agent converge/merge enrollments are not checked against the
   repository authorized at dispatch.
+- **Escalation answering may be operator-only with auth enabled.** The ownership gate reads owner
+  variables that production task-search responses do not include, so it fails closed: until
+  https://github.com/nanobpm/nano-workforce/issues/1910 lands (deciding from the engine's own task
+  assignment), with auth enabled only operators may be able to answer escalations.
 
 ## Configuration
 
