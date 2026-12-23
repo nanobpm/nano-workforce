@@ -50,6 +50,9 @@ export interface CloseIntent {
 export interface CloseEvidence {
   closedSinceMs: number;
   closedEventId?: number;
+  /** Issue #1865: when the confirming timeline read that found nwf's own `closed` event was taken. Unset
+   * without such a read, so the close-attempt history never records an unobserved closure. */
+  observedAt?: string;
 }
 
 /** The evidence-bound reopen (`reopenPullRequestWithRetry`'s shape): it re-reads the PR's last closer and
@@ -203,7 +206,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         [...takeoverParams(head, requestId), head, requestId ?? null, ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
     if ((up?.changed ?? 0) > 0) {
-      await stampAttempt(data, prKey, requestId ?? (await readCloseIntent(data, prKey))?.request_id, "first_closed_at", ts);
+      if (evidence?.observedAt) await stampAttempt(data, prKey, requestId ?? (await readCloseIntent(data, prKey))?.request_id, "first_closed_at", evidence.observedAt);
       return true;
     }
     // The confirming attempt may be the request PARKED by a takeover (PR #1791 review): its close landed
@@ -217,7 +220,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         [ev.since, ev.id, ts, prKey, head, ...gen.params],
       );
     if ((parked?.changed ?? 0) > 0) {
-      await stampAttempt(data, prKey, requestId, "first_closed_at", ts);
+      if (evidence?.observedAt) await stampAttempt(data, prKey, requestId, "first_closed_at", evidence.observedAt);
       return true;
     }
     await data
@@ -228,7 +231,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
       );
     const cur = await readCloseIntent(data, prKey);
     const ok = cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
-    if (ok) await stampAttempt(data, prKey, cur?.request_id, "first_closed_at", ts);
+    if (ok && evidence?.observedAt) await stampAttempt(data, prKey, cur?.request_id, "first_closed_at", evidence.observedAt);
     return ok;
   });
 }
@@ -376,9 +379,10 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
     if (match.length === 0) return false;
     bumpEpoch();
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head, i.request_id ?? undefined);
-    const settled = await settleRow(data, where, params);
-    if (settled && obs.kind === "never-closed") await stampAttempt(data, prKey, i.request_id, "dropped_never_closed_at", now());
-    return settled;
+    // Issue #1865: stamp the drop BEFORE the intent is settled (same pattern as the nudge record): a crash
+    // between them leaves the intent for the next pass to retry, and the stamp is first-write-wins.
+    if (obs.kind === "never-closed") await stampAttempt(data, prKey, i.request_id, "dropped_never_closed_at", now());
+    return await settleRow(data, where, params);
   });
   return res ? obs : { kind: "in-flight", intent: i };
 }

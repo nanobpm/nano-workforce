@@ -745,23 +745,29 @@ function attemptTimings(db: import("node:sqlite").DatabaseSync, requestId: strin
   return row === undefined ? undefined : { ...row };
 }
 
-test("close attempt timings (issue #1865): the first confirming CLOSED read is stamped once", async () => {
+test("close attempt timings (issue #1865): the first confirming CLOSED read is stamped once, at the read's time", async () => {
   const { data, db } = closeIntentDb([{ pr_key: KEY }]);
   await requestClose(data, KEY, "h1", { requestId: "r1" });
   assertEquals(attemptTimings(db, "r1"), { first_closed_at: null, dropped_never_closed_at: null });
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t-read" }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t-read");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t-later" }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t-read", "a later confirmation never moves the first one");
+});
+
+test("close attempt timings (issue #1865): a confirmation with no confirming read stamps nothing", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
   assertEquals(await confirmClosed(data, KEY, "h1", undefined, "r1"), true);
-  const first = attemptTimings(db, "r1")?.first_closed_at;
-  assertEquals(typeof first, "string");
-  db.prepare(`UPDATE ${CLOSE_ATTEMPT_TABLE} SET first_closed_at = 'sentinel' WHERE request_id = 'r1'`).run();
   assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "r1"), true);
-  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "sentinel", "a later confirmation never moves the first one");
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, null);
 });
 
 test("close attempt timings (issue #1865): a confirmation without a generation stamps the intent's attempt", async () => {
   const { data, db } = closeIntentDb([{ pr_key: KEY }]);
   await requestClose(data, KEY, "h1", { requestId: "r1" });
-  assertEquals(await confirmClosed(data, KEY, "h1"), true);
-  assertEquals(typeof attemptTimings(db, "r1")?.first_closed_at, "string");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, observedAt: "t" }), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t");
 });
 
 test("close attempt timings (issue #1865): an OPEN read past the lease stamps the drop; inside it, nothing", async () => {
