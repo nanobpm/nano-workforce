@@ -246,21 +246,27 @@ function processKeyOf(v: string | null | undefined): string | null {
 
 /** Record who submitted a run (one row per kind + subject; a new launch overwrites with its submitter
  *  and process key). Call it only when a NEW run starts, never on an idempotent `alreadyRunning`. */
-export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: EscalationOwnership): Promise<void> {
+/** The one `run_submitters` upsert (issue #1189): shared by {@link recordSubmitter} and by staging, which
+ *  runs it INSIDE the proposal's staging transaction so a revision is never dispatchable unattributed. */
+export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { sql: string; params: (string | null)[] } {
   const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
+  return {
+    sql:
+      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
+    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
+  };
+}
+
+/** Record who submitted a run (one row per kind + subject; a new launch overwrites with its submitter
+ *  and process key). Call it only when a NEW run starts, never on an idempotent `alreadyRunning`. */
+export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: EscalationOwnership): Promise<void> {
   // Best-effort: attribution must never fail a run that has already started.
   // Through the process-wide SQLite queue (app/serialTx.ts): a bare write could join, and be rolled
   // back with, another handler's suspended transaction on the same connection.
+  const { sql, params } = submitterUpsert(run, ownership);
   try {
-    await serialSync(() =>
-      data
-        .source()
-        .db.run(
-          "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?, ?) " +
-            "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
-          [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
-        ),
-    );
+    await serialSync(() => data.source().db.run(sql, params));
   } catch (err) {
     console.error(`[identity] record submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
   }

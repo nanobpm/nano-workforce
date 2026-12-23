@@ -206,7 +206,11 @@ export interface StageOutcome {
  * Returns a {@link StageOutcome} — the written row plus the supersede/sibling summary (issue #740) the
  * stage doors surface so an agent can warn the operator precisely about siblings it did / did not
  * retire. */
-export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal): Promise<StageOutcome> {
+/** A write committed in the SAME transaction as a stage, given the revision's assigned `stage_seq` (issue
+ *  #1189: the revision's submitter attribution, so dispatch can never consume it unattributed). */
+export type StageAttribution = (digest: string, stageSeq: number) => { sql: string; params: (string | null)[] };
+
+export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal, attribute?: StageAttribution): Promise<StageOutcome> {
   const table = deliveryGraphProposals(data);
   // Capture the same-logical-key staged siblings that exist BEFORE this stage writes (excluding our own
   // digest) — the supersede reconcile below normally flips them all to `superseded`; we re-read them
@@ -263,6 +267,14 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
     if (typeof data.source === "function") {
       const seqRow = data.source().db.all<{ stage_seq: number }>('SELECT "stage_seq" FROM "delivery_graph_proposals" WHERE "digest" = ?', [row.digest])[0];
       if (seqRow) writtenSeq = Number(seqRow.stage_seq);
+    }
+    // Attribute THIS revision atomically with staging it (issue #1189 review): the revision becomes
+    // dispatchable at commit, so an attribution written after commit races a concurrent dispatch that
+    // would snapshot the launch ownerless.
+    if (attribute !== undefined) {
+      if (writtenSeq === null) throw new Error(`stage ${row.digest}: no stage_seq to attribute`);
+      const { sql, params } = attribute(row.digest, writtenSeq);
+      await t.exec(sql, params);
     }
     // Reconcile to EXACTLY ONE live proposal per logical graph: supersede every `staged` row for this
     // `logical_key` that has a strictly-NEWER staged sibling (by the monotonic `stage_seq` ALONE — never

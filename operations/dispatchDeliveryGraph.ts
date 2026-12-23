@@ -15,6 +15,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
+import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { canonicalJson, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
@@ -22,6 +23,7 @@ import { getStagedProposal, markProposalDispatched, markProposalExpired, markPro
 import { resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
 import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, stagedRun } from "../app/identity.ts";
+import { parsePr } from "../app/prParse.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -104,6 +106,29 @@ export function routingRepository(repos: ReadonlySet<string>): string | null {
   const distinct = new Map<string, string>();
   for (const r of repos) distinct.set(r.toLowerCase(), r);
   return distinct.size === 1 ? ([...distinct.values()][0] ?? null) : null;
+}
+
+/** Every repository a delivery graph works on, for dispatch admission (issue #1189): each agent node's
+ *  resolved repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from) PLUS each converge
+ *  connector's literal PR repository — a connector-only graph targeting an existing PR has no agent
+ *  repository, yet enrolls that PR into convergence/merging (the same targets `cancelInstance`'s
+ *  `deliveryRunRepos` access-checks). A late-bound (fact-referenced) connector PR is covered only by the
+ *  agent steps that open it; with no repository resolved at all it cannot be authorized, so this returns
+ *  `undefined` and the caller fails closed. */
+export function deliveryGraphEffectiveRepos(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string }): string[] | undefined {
+  const repos = new Set<string>();
+  if (options.repository !== undefined) repos.add(options.repository);
+  for (const r of resolveAgentNodeRepos(graph, options)) if (r.repository !== null) repos.add(r.repository);
+  let unresolvedTarget = false;
+  for (const n of graph.nodes) {
+    if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) continue;
+    const pr: unknown = n.connector?.payload?.pr;
+    const prRepo = typeof pr === "string" ? (parsePr(pr.trim())?.repo ?? null) : null;
+    if (prRepo) repos.add(prRepo);
+    else unresolvedTarget = true;
+  }
+  if (unresolvedTarget && repos.size === 0) return undefined;
+  return [...repos];
 }
 
 /** The dispatch door's result: an HTTP status plus the `DeliveryGraphTextResult` body. */
@@ -316,9 +341,20 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   if (repository !== undefined) effectiveRepos.add(repository);
   if (validateDeliveryGraph(graph).length === 0) {
     // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
-    for (const r of resolveAgentNodeRepos(graph as DeliveryGraph, { repository, baseBranch })) {
-      if (r.repository !== null) effectiveRepos.add(r.repository);
+    const resolved = deliveryGraphEffectiveRepos(graph as DeliveryGraph, { repository, baseBranch });
+    if (resolved === undefined) {
+      app.log.warn("dispatch-delivery-graph refused: unauthorizable converge target", { digest });
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error:
+            "a converge connector's PR target resolves to no repository and no agent step or run-level `repository` covers it, " +
+            "so write access cannot be verified (issue #1189) — give the connector a literal `owner/name#N` PR or a run-level repository",
+        },
+      };
     }
+    for (const r of resolved) effectiveRepos.add(r);
   }
   for (const repo of effectiveRepos) {
     const access = await checker.check(caller, repo);

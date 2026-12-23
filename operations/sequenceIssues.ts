@@ -11,7 +11,7 @@
 // Invalid input (empty `issues`, an unparseable `owner/repo#N` ref, an unknown target/probe per the
 // S3 vocabulary) is a 400 carrying the uniform `issues[{path,message}]` contract; nothing is staged.
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
-import { escalationOwnership, principalOf, recordSubmitter, stagedRun } from "../app/identity.ts";
+import { escalationOwnership, principalOf, stagedRun, submitterUpsert } from "../app/identity.ts";
 import { resolvePublicOrigin } from "../app/resolveApiBase.ts";
 import { buildSequenceGraph } from "../app/sequenceIssues.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -34,6 +34,10 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
     built.graph,
     JSON.stringify(built.graph),
     resolvePublicOrigin(req),
+    // Issue #1189: record who staged the sequence IN the staging transaction (dispatch stays the
+    // operator-only cockpit action) — the revision is dispatchable the moment it commits, so a later
+    // write would race a concurrent dispatch into launching it ownerless.
+    (digest, stageSeq) => submitterUpsert(stagedRun(digest, stageSeq), escalationOwnership(caller, null)),
   );
   if (!staged.ok) {
     // A generated graph is well-formed by construction; a compile failure here is a generator defect,
@@ -46,9 +50,6 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
     };
   }
 
-  // Issue #1189: record who staged the sequence (dispatch stays the operator-only cockpit action); the
-  // dispatch door moves it onto the launched run and assigns that run's escalations to this user.
-  await recordSubmitter(app.data, stagedRun(staged.digest, staged.stageSeq), escalationOwnership(caller, null));
   app.log.info("sequence-issues staged", {
     submittedBy: principalOf(caller),
     digest: staged.digest,

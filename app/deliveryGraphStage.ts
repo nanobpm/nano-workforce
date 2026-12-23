@@ -21,6 +21,7 @@ import {
   buildProposalRow,
   proposalLogicalKey,
   proposalReviewUrl,
+  type StageAttribution,
   stageProposal,
 } from "./deliveryGraphProposals.ts";
 import { deliveryGraphDigest } from "./deliveryRunner.ts";
@@ -70,6 +71,7 @@ export async function compileAndStageDeliveryGraph(
   graph: unknown,
   graphJson: string,
   origin: string,
+  attribute?: StageAttribution,
 ): Promise<StagedResult | StageErrors> {
   const result = await compileDeliveryGraphSemantic(graph);
   if (!result.ok) {
@@ -101,6 +103,7 @@ export async function compileAndStageDeliveryGraph(
       sideEffectCount: result.sideEffects.length,
       sideEffecting: result.sideEffects.length > 0,
     }),
+    attribute,
   );
 
   return {

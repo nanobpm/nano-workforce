@@ -15,8 +15,9 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
 import { noopLog } from "../test/log.ts";
-import { dispatchStagedProposal, routingRepository } from "./dispatchDeliveryGraph.ts";
-import { RepoAccessChecker } from "../app/identity.ts";
+import { deliveryGraphEffectiveRepos, dispatchStagedProposal, routingRepository } from "./dispatchDeliveryGraph.ts";
+import { RepoAccessChecker, recordedOwnership, stagedRun, submitterUpsert } from "../app/identity.ts";
+import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 
@@ -150,6 +151,49 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
     assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
     assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
   });
+
+  test("issue #1189 review: a connector-only graph's literal PR target repository is write-access checked (403) before launch", async () => {
+    const app = await boot();
+    const graph = {
+      name: "land existing pr",
+      nodes: [{ id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "acme/locked#7" }, dedupeKey: "land-7" } }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok);
+    const checked: string[] = [];
+    const checker = new RepoAccessChecker({
+      reader: (repo) => {
+        checked.push(repo);
+        return Promise.resolve("read");
+      },
+    });
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const res = await dispatchStagedProposal(edge, { digest: staged.digest, repoless: true }, undefined, alice, checker);
+    assert.equal(res.status, 403);
+    assert.deepEqual(checked, ["acme/locked"]);
+    assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
+  });
+
+  test("issue #1189 review: a staging attribution commits atomically with the revision (dispatchable ⇒ attributed)", async () => {
+    const app = await boot();
+    const staged = await compileAndStageDeliveryGraph(app.db, HUMAN_ONLY, JSON.stringify(HUMAN_ONLY), "http://localhost", (digest, seq) =>
+      submitterUpsert(stagedRun(digest, seq), { submittedBy: "alice", escalationAssignee: "alice", escalationCandidateGroup: null }),
+    );
+    assert.ok(staged.ok);
+    const owner = recordedOwnership(app.db, stagedRun(staged.digest, staged.stageSeq), null);
+    assert.equal(owner.submittedBy, "alice");
+    assert.equal(owner.escalationAssignee, "alice");
+  });
+});
+
+test("deliveryGraphEffectiveRepos: connector PR repos are included; an unauthorizable late-bound target fails closed", () => {
+  const connector = (pr: string) => ({ id: "c", kind: "connector", connector: { target: "converge", payload: { pr } } });
+  const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
+  assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("acme/api#3")]), {}), ["acme/api"]);
+  assert.equal(deliveryGraphEffectiveRepos(g([connector("open.pr")]), {}), undefined);
+  assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("open.pr")]), { repository: "acme/web", baseBranch: "main" }), ["acme/web"]);
 });
 
 test("issue #1189 review: escalations route on the single effective repository (digest-only sequences declare it per node)", () => {
