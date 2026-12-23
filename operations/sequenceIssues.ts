@@ -48,7 +48,7 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
 
   // Issue #1189: record who staged the sequence (dispatch stays the operator-only cockpit action); the
   // dispatch door moves it onto the launched run and assigns that run's escalations to this user.
-  await recordSubmitter(app.data, stagedRun(staged.digest), escalationOwnership(caller, null));
+  await recordSubmitter(app.data, stagedRun(staged.digest, staged.stageSeq), escalationOwnership(caller, null));
   app.log.info("sequence-issues staged", {
     submittedBy: principalOf(caller),
     digest: staged.digest,

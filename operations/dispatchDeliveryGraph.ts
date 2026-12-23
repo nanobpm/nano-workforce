@@ -20,7 +20,7 @@ import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { recordedOwnership, recordSubmitter, requireOperator, stagedRun } from "../app/identity.ts";
+import { type EscalationOwnership, ownerlessOwnership, recordedOwnership, recordSubmitter, requireOperator, stagedRun } from "../app/identity.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -342,10 +342,12 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
       consumedSeq = null;
     },
   };
-  // Issue #1189: a proposal staged by `sequenceIssues` carries its submitter under the `staged-delivery` kind;
-  // the launched run's escalations are assigned to that user (a machine client leaves them unassigned).
-  const stagedRef = stagedRun(digest);
-  const stagedOwner = recordedOwnership(app.data, stagedRef, repository ?? null);
+  // Issue #1189: a proposal staged by `sequenceIssues` carries its submitter on the staged REVISION it
+  // consumed (`stagedRun(digest, stage_seq)`) — a re-stage through any door takes a new seq and so never
+  // inherits it. The submitter is recorded on the run BEFORE the engine starts (the pre-launch hook), so a
+  // connector enrolling a PR from the new instance can never read it ownerless or as a previous launch's;
+  // the process key is bound once the instance exists.
+  let launchedOwner: EscalationOwnership = ownerlessOwnership(repository ?? null);
   const dispatched = await dispatchDeliveryGraphRun(app, graph, {
     runKey: dispatchRunKey,
     title: proposal.title,
@@ -356,13 +358,16 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     autoResolveEscalations,
     launchFence,
     ...timeouts,
-    ...(stagedOwner.escalationAssignee !== null ? { escalationAssignee: stagedOwner.escalationAssignee } : {}),
-    escalationCandidateGroup: stagedOwner.escalationCandidateGroup,
+    escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
+    beforeLaunch: async (runKey) => {
+      launchedOwner = consumedSeq === null ? ownerlessOwnership(repository ?? null) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), repository ?? null);
+      await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
+      return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
+    },
   });
-  if (dispatched.ok && !dispatched.alreadyRunning) {
-    // Record the SAME ownership snapshot the instance was launched with — never reread the mutable
-    // staged row, which a concurrent re-stage may have overwritten during the dispatch.
-    await recordSubmitter(app.data, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey ?? null }, stagedOwner);
+  if (dispatched.ok && !dispatched.alreadyRunning && dispatched.processInstanceKey) {
+    // Bind the launched instance to the attribution recorded pre-launch (same snapshot, never a reread).
+    await recordSubmitter(app.data, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey }, launchedOwner);
   }
   if (!dispatched.ok && dispatched.fenced) {
     return {

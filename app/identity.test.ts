@@ -73,6 +73,18 @@ test("task completion: assignee, candidate-group member, or operator; others 403
   assert(mayCompleteTask(user("dave", { groups: ["operators"] }), taskOwnership({}), {}).ok);
 });
 
+test("task completion: a client whose id equals the assignee's username is NOT the assignee (separate namespaces)", () => {
+  const task = taskOwnership({ escalationAssignee: "alice", escalationCandidateGroup: "acme:api-team" });
+  const aliasClient: Caller = { kind: "client", clientId: "alice", roles: [], groups: [], claims: {} };
+  const denied = mayCompleteTask(aliasClient, task, {});
+  assert(!denied.ok && denied.status === 403, "a same-named client does not inherit the assignee");
+  // A client still qualifies through the candidate-group / operator role checks.
+  const teamClient: Caller = { kind: "client", clientId: "alice", roles: ["acme:api-team"], groups: [], claims: {} };
+  assert(mayCompleteTask(teamClient, task, {}).ok, "a candidate-group client");
+  const opsClient: Caller = { kind: "client", clientId: "alice", roles: ["operator"], groups: [], claims: {} };
+  assert(mayCompleteTask(opsClient, task, {}).ok, "an operator client");
+});
+
 test("repo write check: cached per repo+login, fail closed without caching, needs a GitHub login claim", async () => {
   let calls = 0;
   let now = 0;

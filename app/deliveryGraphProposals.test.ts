@@ -121,6 +121,16 @@ test("buildProposalRow: stamps status staged, boolean→0/1, and TTL from create
 });
 
 // ── I/O: stage / supersede / get / dispatch ────────────────────────────────────
+test("#1189 review stageProposal: reports the stage_seq THIS write took — every re-stage of a digest gets a new one", async () => {
+  await withData(async (data) => {
+    const a = await stageProposal(data, row());
+    const b = await stageProposal(data, row());
+    assert(a.writtenSeq > 0, "a real seq is assigned");
+    assert(b.writtenSeq > a.writtenSeq, "a re-stage of the same digest takes a strictly newer seq");
+    assertEquals(b.writtenSeq, (await getStagedProposal(data, "d1"))?.stage_seq);
+  });
+});
+
 test("stageProposal: stages a proposal that getStagedProposal then returns as live", async () => {
   await withData(async (data) => {
     await stageProposal(data, row());

@@ -836,6 +836,9 @@
               <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
               <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
               <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
+              <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+              <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+              <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
               <zeebe:output source="=guardCiFixRound + 1" target="ciFixRound" />
               <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
               <zeebe:output source="=guardRebaseRound" target="rebaseRound" />
@@ -869,6 +872,9 @@
               <zeebe:output source="=dependsOn" target="dependsOn" />
               <zeebe:output source="=pushed" target="pushed" />
               <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+              <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+              <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+              <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>fixci_w_toTask</bpmn:incoming>
@@ -1152,6 +1158,9 @@
               <zeebe:input source="=reviewRequestMax" target="guardReviewRequestMax" />
               <zeebe:input source="=reviewRequestWait" target="guardReviewRequestWait" />
               <zeebe:input source="=reviewRequest" target="guardReviewRequest" />
+              <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+              <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+              <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
               <zeebe:output source="=guardRebaseRound + 1" target="rebaseRound" />
               <zeebe:output source="=guardCiFixRound" target="ciFixRound" />
               <zeebe:output source="=guardCiFixMax" target="ciFixMax" />
@@ -1187,6 +1196,9 @@
               <zeebe:output source="=summary" target="rebaseLastSummary" />
               <zeebe:output source="=question" target="rebaseLastQuestion" />
               <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+              <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+              <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+              <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>rebase_w_toTask</bpmn:incoming>

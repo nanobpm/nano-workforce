@@ -185,6 +185,11 @@ export interface StageOutcome {
    * siblings (e.g. an earlier stage of the same runbook under a different `name`) cluttering the
    * operator's list, so the agent can name them for cleanup. */
   siblingsStaged: number;
+  /** The `stage_seq` THIS write was assigned, read inside the same serialized transaction (issue #1189
+   * review): per-revision state (the staged submitter) binds to it, so a later re-stage of the same digest
+   * — which takes a new seq — never inherits it. Unlike `row.stage_seq` (re-read after the reconcile), a
+   * concurrent re-stage cannot move it. */
+  writtenSeq: number;
 }
 
 /** Persist a compiled graph as a `staged` proposal and SUPERSEDE any prior staged proposal for the
@@ -225,6 +230,7 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
   const at = now();
   const atExpiry = proposalExpiry(at);
   const nextSeq = `(SELECT COALESCE(MAX("stage_seq"), 0) + 1 FROM "delivery_graph_proposals")`;
+  let writtenSeq: number | null = null;
   await serialTx(data.open(), async (t) => {
     // Single idempotent UPSERT rather than a read-`existing`-then-branch INSERT/UPDATE: reading the row
     // BEFORE the transaction meant two concurrent FIRST stages of the same digest both saw `null` and
@@ -253,6 +259,11 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
       `INSERT INTO "delivery_graph_proposals" ("digest", "logical_key", "title", "graph", "preview", "node_count", "human_node_count", "side_effect_count", "side_effecting", "status", "created_at", "updated_at", "expires_at", "stage_seq") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${nextSeq}) ON CONFLICT("digest") DO UPDATE SET "logical_key" = excluded."logical_key", "title" = excluded."title", "graph" = excluded."graph", "preview" = excluded."preview", "node_count" = excluded."node_count", "human_node_count" = excluded."human_node_count", "side_effect_count" = excluded."side_effect_count", "side_effecting" = excluded."side_effecting", "status" = excluded."status", "created_at" = CASE WHEN "delivery_graph_proposals"."expires_at" > ? THEN "delivery_graph_proposals"."created_at" ELSE ? END, "updated_at" = ?, "expires_at" = CASE WHEN "delivery_graph_proposals"."expires_at" > ? THEN "delivery_graph_proposals"."expires_at" ELSE ? END, "stage_seq" = excluded."stage_seq"`,
       [row.digest, row.logical_key, row.title, row.graph, row.preview, row.node_count, row.human_node_count, row.side_effect_count, row.side_effecting, row.status, row.created_at, at, row.expires_at, at, at, at, at, atExpiry],
     );
+    // Same connection, inside the serialized transaction: the seq this write was assigned.
+    if (typeof data.source === "function") {
+      const seqRow = data.source().db.all<{ stage_seq: number }>('SELECT "stage_seq" FROM "delivery_graph_proposals" WHERE "digest" = ?', [row.digest])[0];
+      if (seqRow) writtenSeq = Number(seqRow.stage_seq);
+    }
     // Reconcile to EXACTLY ONE live proposal per logical graph: supersede every `staged` row for this
     // `logical_key` that has a strictly-NEWER staged sibling (by the monotonic `stage_seq` ALONE — never
     // the wall-clock `updated_at`, which can step backwards between two stages and invert the order,
@@ -303,7 +314,7 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
   // shouldn't — we just wrote it), keeping the return non-null.
   const persisted = (await table.get(row.digest)) ?? row;
 
-  return { row: persisted, superseded, siblingsStaged };
+  return { row: persisted, superseded, siblingsStaged, writtenSeq: writtenSeq ?? persisted.stage_seq };
 }
 
 /** The ONE definition of "a live, dispatchable-RIGHT-NOW staged proposal" (issue #608): the row is

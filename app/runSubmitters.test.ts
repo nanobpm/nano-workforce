@@ -9,7 +9,7 @@ import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../db/migrations/288_run_submitters.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/291_run_submitters.sql", import.meta.url), "utf8"));
   const layer = {
     source: () => ({
       db: {
@@ -71,7 +71,17 @@ test("issue #1189 review: staging a proposal never overwrites a live delivery ru
   // A caller-chosen run key that equals the old in-kind staged namespace.
   const live = { kind: "delivery" as const, subjectKey: `staged:${digest}`, processKey: "7" };
   await recordSubmitter(data, live, owner("alice"));
-  await recordSubmitter(data, stagedRun(digest), owner("mallory"));
+  await recordSubmitter(data, stagedRun(digest, 1), owner("mallory"));
   assertEquals(submitterOf(data, live), "alice");
-  assertEquals(recordedOwnership(data, stagedRun(digest), null).submittedBy, "mallory");
+  assertEquals(recordedOwnership(data, stagedRun(digest, 1), null).submittedBy, "mallory");
+});
+
+test("issue #1189 review: staged ownership is bound to the stage revision — a re-stage never inherits it", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, stagedRun("abc123", 4), owner("alice"));
+  // The same digest re-staged (any door) takes a newer seq: nothing recorded there, so it is ownerless.
+  const restaged = recordedOwnership(data, stagedRun("abc123", 5), "acme/api");
+  assertEquals(restaged.submittedBy, null);
+  assertEquals(restaged.escalationAssignee, null);
+  assertEquals(recordedOwnership(data, stagedRun("abc123", 4), null).submittedBy, "alice");
 });

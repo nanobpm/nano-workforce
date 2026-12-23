@@ -1770,6 +1770,9 @@
           <zeebe:input source="=if is defined(scopeAdvisories) then scopeAdvisories else null" target="guardScopeAdvisories" />
           <zeebe:input source="=null" target="scopeRewordable" />
           <zeebe:input source="=null" target="scopeUncertain" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:output source="=null" target="scopeAnswer" />
           <zeebe:output source="=null" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
@@ -1809,6 +1812,9 @@
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then (if guardScopeFixRound != null then guardScopeFixRound else 0) + 1 else guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then &#34;Scope-integrity gate (fix this before converging): &#34; + scopeBlockReason else null" target="adversarialFindings" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_scopeLive</bpmn:incoming>

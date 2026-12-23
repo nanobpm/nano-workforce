@@ -128,7 +128,9 @@ export function mayCompleteTask(
 ): Gate {
   if (!isAuthenticated(caller)) return { ok: true };
   const who = principalOf(caller);
-  if (task.assignee && who && task.assignee === who) return { ok: true };
+  // Assignees are user identities (escalationOwnership never assigns a client), and usernames and
+  // client ids are separate namespaces: only a USER caller can match by assignee.
+  if (caller?.kind === "user" && task.assignee && who && task.assignee === who) return { ok: true };
   if (callerHasRole(caller, operatorRoles(env))) return { ok: true };
   const groups = (task.candidateGroups ?? []).filter((g) => g.trim() !== "");
   if (groups.length > 0 && callerHasRole(caller, groups)) return { ok: true };
@@ -264,12 +266,14 @@ export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: E
   }
 }
 
-/** The attribution of a staged (not yet dispatched) delivery proposal. It lives under its OWN kind
+/** The attribution of ONE staged revision of a delivery proposal. It lives under its OWN kind
  *  (`staged-delivery`), never as a `delivery` subject: a delivery run key is caller-chosen and opaque,
- *  so any in-kind prefix (e.g. `staged:<digest>`) could be claimed by a live run's key and staging would
- *  overwrite that run's attribution (issue #1189 review). A disjoint kind makes the collision impossible. */
-export function stagedRun(digest: string): RunRef {
-  return { kind: "staged-delivery", subjectKey: digest };
+ *  so any in-kind prefix could be claimed by a live run's key and staging would overwrite that run's
+ *  attribution (issue #1189 review). It is keyed by digest AND the revision's `stage_seq`: every
+ *  re-stage of a digest (through any staging door) takes a new seq, so it never inherits a previous
+ *  submitter — a revision staged without one dispatches ownerless rather than as someone else. */
+export function stagedRun(digest: string, stageSeq: number): RunRef {
+  return { kind: "staged-delivery", subjectKey: `${digest}@${stageSeq}` };
 }
 
 /** Re-point a recorded attribution at a successor stage instance (issue #1189): a PR's convergence →

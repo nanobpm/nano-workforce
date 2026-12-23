@@ -44,6 +44,8 @@ export interface StagedResult {
   superseded: string[];
   /** How many OTHER live staged proposals remain after this stage — potential orphaned siblings. */
   siblingsStaged: number;
+  /** The `stage_seq` this stage wrote (see `StageOutcome.writtenSeq`). */
+  stageSeq: number;
 }
 
 /** A rejected compile — the `CompileDeliveryGraphErrors` body, verbatim from the compiler. */
@@ -121,5 +123,6 @@ export async function compileAndStageDeliveryGraph(
     sideEffectCount: result.sideEffects.length,
     superseded: outcome.superseded,
     siblingsStaged: outcome.siblingsStaged,
+    stageSeq: outcome.writtenSeq,
   };
 }
