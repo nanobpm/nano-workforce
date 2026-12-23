@@ -788,3 +788,31 @@ test("close attempt timings (issue #1865): a nudged (confirmed) settle is not a 
   assertEquals((await observeOpen(data, KEY, OPEN)).kind, "nudged");
   assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null);
 });
+
+// Issue #1865 / PR #1928 review: each timing stamp commits ATOMICALLY with the transition it measures, so a
+// crash between the two writes can neither lose a confirmed sample nor record a drop for a live request.
+function failingOn(data: ReturnType<typeof closeIntentDb>["data"], match: RegExp): typeof data {
+  const open = () => {
+    const src = data.open();
+    return { ...src, exec: async (sql: string, params?: unknown[]) => (match.test(sql) ? Promise.reject(new Error("crash")) : src.exec(sql, params)) };
+  };
+  return { ...data, open } as typeof data;
+}
+
+test("close attempt timings (PR #1928): a failed first_closed_at stamp rolls back the confirmation", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  await confirmClosed(failingOn(data, /first_closed_at/), KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }, "r1").catch(() => undefined);
+  assertEquals(intent(KEY)?.state, "close-requested", "the confirmation is not committed without its sample");
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "t");
+});
+
+test("close attempt timings (PR #1928): a failed settle rolls back the drop stamp", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const requestedAt = Date.parse(String(intent(KEY)?.requested_at));
+  await observeOpen(failingOn(data, /^DELETE FROM/), KEY, OPEN, requestedAt + CLOSE_REQUEST_LEASE_MS).catch(() => undefined);
+  assertEquals(intent(KEY)?.state, "close-requested");
+  assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null, "no drop is recorded for a live request");
+});
