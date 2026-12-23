@@ -167,9 +167,19 @@ test("every candidate-group expression (hand-authored and compiled) is the canon
   assert(n >= 10, `expected the escalation tasks to be scanned; found ${n}`);
   const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }], edges: [] });
   assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
-  const exprs = candidateGroupExpressions(r.bpmn);
-  assert(exprs.length > 0, "the compiled human node carries candidate groups");
-  for (const e of exprs) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
+  // Since the shared delivery-human cell, the compiled human node is a call activity: it must pass
+  // escalationCandidateGroup into the cell, and the cell must assign with the canonical expression.
+  const call = /<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/.exec(r.bpmn)?.[0] ?? "";
+  assert(/processId="delivery-human"/.test(call), "the compiled human node calls the shared delivery-human cell");
+  assert(
+    /<zeebe:input\b[^>]*\btarget="escalationCandidateGroup"/.test(call),
+    "the compiled human call activity passes escalationCandidateGroup into the shared cell",
+  );
+  const cellExprs = candidateGroupExpressions(readFileSync(`${dir}/delivery-human.bpmn`, "utf8"));
+  assert(cellExprs.length > 0, "the shared delivery-human cell carries candidate groups");
+  for (const e of cellExprs) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
+  // Any compiled user task that still carries a candidate-group expression must be canonical.
+  for (const e of candidateGroupExpressions(r.bpmn)) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
 });
 
 // Issue #1189 review: a user task with NO assignmentDefinition is invisible to the expression guards
