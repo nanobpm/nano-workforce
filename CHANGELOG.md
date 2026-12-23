@@ -1,3 +1,9 @@
+## [0.341.1](https://github.com/nanobpm/nano-workforce/compare/v0.341.0...v0.341.1) (2026-12-23)
+
+### Bug Fixes
+
+* **merge-loop:** clear escalation context when the merge loop re-arms ([#1943](https://github.com/nanobpm/nano-workforce/issues/1943)) ([a27d565](https://github.com/nanobpm/nano-workforce/commit/a27d565cb7f5300deacffe52c514e3d46bdbcfac)), closes [#1854](https://github.com/nanobpm/nano-workforce/issues/1854)
+
 ## [0.341.0](https://github.com/nanobpm/nano-workforce/compare/v0.340.0...v0.341.0) (2026-12-23)
 
 ### Features
