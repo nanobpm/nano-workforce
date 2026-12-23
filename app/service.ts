@@ -39,6 +39,7 @@ import { dispatchFollowUpPolicyFrom, loadMergeProtocolChecked, loadMergeProtocol
 import { pollMerges } from "./mergeStage.ts";
 import { lookupMissingPr, reconcileMissingPrRows } from "./missingPr.ts";
 import { featureEscalationsOrphanStore, pollOrphanPrSweep, sqlPrReleaseStore } from "./orphanPrSweep.ts";
+import { sweepOptedOutOverlaps } from "./overlapOrdering.ts";
 import { admitPlan, ESCALATION_SLA_TIMEOUT, plansTracking } from "./plan.ts";
 import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
@@ -285,6 +286,9 @@ async function pollOncePass(
     // #1279 review: a body refresh that exhausted its retries is retried here, independently of
     // whether any dependency edge remains or the PR still waits on one.
     await retryStaleOverlapBodies(data, token).catch((err) => console.warn(`[overlap] stale body retry: ${err}`));
+    // Issue #1931: repos with overlap ordering OFF — retire leftover automatic edges and remove the
+    // `nwf-overlap` body sections once, here in the background instead of on the submit path.
+    await sweepOptedOutOverlaps(data, token);
   }
   await withGithubStage("feature-delivery", () =>
     pollFeatureDelivery(data, engine, {
