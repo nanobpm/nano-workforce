@@ -117,7 +117,7 @@ export function routingRepository(repos: ReadonlySet<string>): string | null {
  *    every issue its claim gate assigns with the app's credentials (`closingIssuesOf`, the SAME resolution
  *    `agentStepClaim` seeds), including a cross-repository `owner/name#N` close. A sequenced-issues graph
  *    (`sequenceIssues`) is a graph of agent nodes, so its issues are covered by this arm.
- *  - `connector` (converge/merge target): the literal PR's repository; a late-bound PR (`<node>.<fact>`)
+ *  - `connector` (converge/merge target): the literal PR's repository; a late-bound PR (`<node>.pr`, the CANONICAL fact only)
  *    resolves to the producing agent's checkout repository (the agent opens it there); anything else is
  *    UNRESOLVED. Other connector targets act on no repository.
  *  - `wait` / `human`: read-only watches / human tasks — they act on no repository.
@@ -147,7 +147,10 @@ export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { reposito
         const raw = typeof pr === "string" ? pr.trim() : "";
         const literal = parsePr(raw)?.repo ?? null;
         const dot = raw.lastIndexOf(".");
-        const producer = literal === null && dot > 0 ? (agentRepo.get(raw.slice(0, dot)) ?? null) : null;
+        // Only the producer's CANONICAL `pr` fact is the PR it opened in its checkout repository (as
+        // `convergeHandoffLocks` requires); an alternate PR-valued fact (e.g. `a.otherPr`) may name a PR in
+        // any repository, so it stays UNRESOLVED rather than being authorized as the checkout repository.
+        const producer = literal === null && dot > 0 && raw.slice(dot + 1) === "pr" ? (agentRepo.get(raw.slice(0, dot)) ?? null) : null;
         const prRepo = literal ?? producer;
         if (prRepo !== null) repos.add(prRepo);
         else unresolved.push(n.id);

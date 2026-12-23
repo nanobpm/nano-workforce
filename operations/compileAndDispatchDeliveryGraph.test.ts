@@ -233,6 +233,7 @@ test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node
     { name: "sequenced issues (agent per issue)", nodes: [agent("s1", "Closes #1", "acme/api"), agent("s2", "Closes acme/web#2", "acme/api")], repos: ["acme/api", "acme/web"], unresolved: [] },
     { name: "connector literal PR", nodes: [connector("c", "acme/api#3", "converge-merge")], repos: ["acme/api"], unresolved: [] },
     { name: "connector bound to an agent's PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], repos: ["acme/api"], unresolved: [] },
+    { name: "connector bound to an agent's ALTERNATE PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.otherPr")], repos: ["acme/api"], unresolved: ["c"] },
     { name: "connector bound to a non-agent fact", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, connector("c", "w.pr")], repos: [], unresolved: ["c"] },
     { name: "connector bound to a repoless agent", nodes: [agent("open", "Implement it"), connector("c", "open.pr")], repos: [], unresolved: ["c"] },
     { name: "non-converge connector", nodes: [{ id: "c", kind: "connector", connector: { target: "slack", payload: {} } }], repos: [], unresolved: [] },
