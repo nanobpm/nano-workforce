@@ -17,7 +17,7 @@ import { flipToMergingThenPublish, mergeLaneDecisionForPr } from "./mergeStage.t
 import { laneOrderEdges } from "./mergeTrain.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import { planTasks } from "./plan.ts";
-import { defaultOverlapIo, detectPrOverlaps, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, stripOverlapBody, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
+import { defaultOverlapIo, detectPrOverlaps, dropOverlapBodyRefresh, forgetStaleOverlapBody, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, overlapOptOutCleaned, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, stripOverlapBody, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { isEnrolling, nativeArmProbeFor } from "./prProjection.ts";
 import { deps, escs, laneEdgesBestEffort, type PrDependency, prs, prsTracking } from "./prSubmit.ts";
@@ -1318,8 +1318,8 @@ export async function reconcileStrandedDepsWaiters(
 /** PRs whose `nwf-overlap` body section the opt-out sweep already removed (issue #1931): the cleanup
  * runs once per PR per opted-out period, so a clean body is not re-read on every poll pass. Any time
  * a repo reads as opted IN, its acknowledgements are dropped ({@link forgetOverlapOptOutCleanup}), so
- * an off → on → off transition re-cleans the state the opted-in period recreated. */
-const overlapOptOutCleaned = new Set<string>();
+ * an off → on → off transition re-cleans the state the opted-in period recreated. The set lives in
+ * `prOverlap.ts` so a body refresh that re-renders the section drops its acknowledgement. */
 /** Body-cleanup attempt order (issue #1931 review): prKey → sequence of its latest FAILED attempt.
  * Never-attempted keys go first, then failures oldest-first, so failing PRs cannot starve the cap. */
 const overlapOptOutFailed = new Map<string, number>();
@@ -1336,6 +1336,9 @@ export interface OverlapOptOutSweepIo {
   policy?: (repo: string) => Promise<OverlapPolicy | null>;
   /** Strip one PR's overlap section with compare-and-set; resolves true when the body is clean. */
   stripBody?: (prKey: string) => Promise<boolean>;
+  /** Whether a PR whose engine run is terminal is still OPEN on GitHub; `null` when unknown (then
+   * it is retried on a later pass). */
+  isOpen?: (prKey: string) => Promise<boolean | null>;
   /** Max body cleanups per pass. Default {@link OVERLAP_OPT_OUT_BODY_CAP}. */
   cap?: number;
 }
@@ -1358,23 +1361,34 @@ export async function sweepOptedOutOverlaps(
 ): Promise<{ retired: string[]; cleaned: string[] }> {
   const out: { retired: string[]; cleaned: string[] } = { retired: [], cleaned: [] };
   try {
-    const live = (await prsTracking(data).all()).filter(
-      (p) => p.status !== "merged" && !TERMINAL_STATUSES.includes(p.derived_status) && !isEnrolling(p.pr_key),
-    );
+    // Body-cleanup candidates are selected by GitHub open state, not run state (issue #1931 review): a
+    // `converged` review-only run or an `abandoned` run can still have an OPEN PR. A terminal run's
+    // PR is confirmed open on GitHub (once per opted-out period) before its body is touched.
+    const tracked = (await prsTracking(data).all()).filter((p) => p.status !== "merged" && !isEnrolling(p.pr_key));
+    const live = tracked.filter((p) => !TERMINAL_STATUSES.includes(p.derived_status));
+    const terminal = tracked.filter((p) => TERMINAL_STATUSES.includes(p.derived_status));
+    const isOpen =
+      io.isOpen ??
+      (async (k: string) => {
+        const pr = parsePr(k);
+        const st = pr ? await withOverlapDeadline(fetchPrState(pr.repo, pr.number, token), OVERLAP_IO_TIMEOUT_MS, `${k} state`) : null;
+        return st ? st.state === "open" : null;
+      });
     const automatic = (await deps(data).all()).filter((d) => d.source === "overlap");
-    const repos = new Set([...live.map((p) => p.repo), ...automatic.map((d) => parsePr(d.pr_key)?.repo ?? "")]);
+    const repos = new Set([...tracked.map((p) => p.repo), ...automatic.map((d) => parsePr(d.pr_key)?.repo ?? "")]);
     const readPolicy =
       io.policy ?? (async (repo: string) => (await (defaultOverlapIo(async () => false).policy ?? (async () => null))(repo, token)) ?? null);
     const budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
     const bodies: string[] = [];
     for (const repo of repos) {
       if (!repo) continue;
-      const pending = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
+      const pending: typeof live = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
       const edges = automatic.filter((d) => parsePr(d.pr_key)?.repo === repo);
       // A fully cleaned repo still reads its policy, so an opt-in drops the acknowledgements and a
       // later opt-out re-cleans what the opted-in period recreated (issue #1931 review).
-      const acked = live.some((p) => p.repo === repo && overlapOptOutCleaned.has(p.pr_key));
-      if (pending.length === 0 && edges.length === 0 && !acked) continue;
+      const acked = tracked.some((p) => p.repo === repo && overlapOptOutCleaned.has(p.pr_key));
+      const terminalPending = terminal.some((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
+      if (pending.length === 0 && edges.length === 0 && !acked && !terminalPending) continue;
       const policy = await withOverlapDeadline(readPolicy(repo), OVERLAP_IO_TIMEOUT_MS, `${repo} overlap policy`).catch(() => null);
       if (!policy) continue;
       if (policy.serialize) {
@@ -1390,6 +1404,16 @@ export async function sweepOptedOutOverlaps(
           console.warn(`[overlap] ${e.pr_key} -> ${e.depends_on_key}: automatic edge not retired (${err})`);
         }
       }
+      // Terminal runs whose PR is still OPEN on GitHub (bounded by the body budget, checked only once
+      // the repo reads as opted out): a closed PR is acknowledged with nothing to clean.
+      let checks = budget;
+      for (const p of terminal) {
+        if (p.repo !== repo || overlapOptOutCleaned.has(p.pr_key) || checks <= 0) continue;
+        checks--;
+        const open = await isOpen(p.pr_key).catch(() => null);
+        if (open) pending.push(p);
+        else if (open === false) overlapOptOutCleaned.add(p.pr_key);
+      }
       for (const p of pending) {
         try {
           // On the shared queue (issue #1931 review): never join (and roll back with) another
@@ -1404,6 +1428,10 @@ export async function sweepOptedOutOverlaps(
           console.warn(`[overlap] ${p.pr_key}: overlap rows not cleared (${err})`);
           continue;
         }
+        // Drop any queued body re-render (issue #1931 review): with ordering off the section is being
+        // removed, so a durable or in-memory refresh must not recreate it after this cleanup.
+        await dropOverlapBodyRefresh(data, p.pr_key);
+        forgetStaleOverlapBody(p.pr_key);
         bodies.push(p.pr_key);
       }
     }

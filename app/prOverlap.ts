@@ -1146,6 +1146,9 @@ export async function refreshOverlapBodies(
             const recheck = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${key} body recheck`);
             if (recheck !== body) throw new Error("body changed concurrently (CAS mismatch)");
             await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${key} body update`);
+            // The body changed after any opt-out cleanup: re-arm it (issue #1931 review), so a queued
+            // refresh that re-rendered the section while ordering is off is stripped on the next sweep.
+            overlapOptOutCleaned.delete(key);
           }
           refreshed.push(key);
           staleBodies.delete(key);
@@ -1164,6 +1167,11 @@ export async function refreshOverlapBodies(
   return refreshed;
 }
 
+/** PRs whose `nwf-overlap` body section the opt-out sweep (`sweepOptedOutOverlaps`, issue #1931)
+ * already removed. Owned here, beside the canonical body writer, so ANY body write by
+ * {@link refreshOverlapBodies} drops the acknowledgement and the sweep re-cleans that PR. */
+export const overlapOptOutCleaned = new Set<string>();
+
 /** Body-refresh retry policy: attempts per PR per pass, exponential backoff from `baseDelayMs`. */
 export const OVERLAP_BODY_RETRY = { attempts: 3, baseDelayMs: 500 };
 
@@ -1172,6 +1180,11 @@ const staleBodies = new Map<string, string>();
  * failure); cleared by the next successful refresh. */
 export function staleOverlapBodies(): ReadonlyMap<string, string> {
   return staleBodies;
+}
+
+/** Drop one PR's stale-body retry mark (the opt-out sweep removes its section instead). */
+export function forgetStaleOverlapBody(key: string): void {
+  staleBodies.delete(key);
 }
 
 /** Retry every PR body marked stale by {@link refreshOverlapBodies} (#1279 review). Called from the
@@ -1235,7 +1248,7 @@ export async function retryStaleOverlapBodies(
 /** Max PR bodies {@link retryStaleOverlapBodies} refreshes per poll pass (#1496 closer-look). */
 export const OVERLAP_BODY_REFRESH_CAP = 10;
 
-async function dropOverlapBodyRefresh(data: DataLayer, k: string): Promise<void> {
+export async function dropOverlapBodyRefresh(data: DataLayer, k: string): Promise<void> {
   try {
     await data.open().exec(`DELETE FROM "${OVERLAP_BODY_REFRESH_TABLE}" WHERE "pr_key" = ?`, [k]);
   } catch (err) {

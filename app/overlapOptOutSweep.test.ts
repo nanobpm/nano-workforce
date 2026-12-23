@@ -148,3 +148,42 @@ test("issue #1931 review: enqueueOverlapBodyRefresh writes the durable refresh q
     ["o/r#1", "o/r#2"],
   );
 });
+
+test("issue #1931 review: a terminal run whose PR is still OPEN on GitHub is cleaned; a closed one is not touched", async () => {
+  resetOverlapOptOutSweep();
+  const { data, db } = seed();
+  db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at) VALUES (?, 'o/r', ?, ?, 'https://example.com', 't', 't', 't')").run("o/r#4", 4, "converged");
+  db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at) VALUES (?, 'o/r', ?, ?, 'https://example.com', 't', 't', 't')").run("o/r#5", 5, "abandoned");
+  const stripped: string[] = [];
+  const asked: string[] = [];
+  const io = {
+    policy: async () => DEFAULT_OVERLAP_POLICY,
+    isOpen: async (k: string) => (asked.push(k), k === "o/r#4"),
+    stripBody: async (k: string) => (stripped.push(k), true),
+  };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.sort(), ["o/r#1", "o/r#2", "o/r#3", "o/r#4"]);
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(asked.sort(), ["o/r#4", "o/r#5"]); // each terminal PR checked once per opted-out period
+});
+
+test("issue #1931 review: cleanup drops queued body refreshes, and a refresh that re-renders a body re-arms the cleanup", async () => {
+  resetOverlapOptOutSweep();
+  const { data, db } = seed();
+  const { enqueueOverlapBodyRefresh, refreshOverlapBodies } = await import("./prOverlap.ts");
+  await enqueueOverlapBodyRefresh(data, ["o/r#1"]);
+  const stripped: string[] = [];
+  const io = { policy: async () => DEFAULT_OVERLAP_POLICY, stripBody: async (k: string) => (stripped.push(k), true) };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(db.prepare("SELECT COUNT(*) AS n FROM overlap_body_refresh").get()?.n, 0);
+  // A refresh that raced in and wrote a section (from surviving explicit-dependency rows) re-arms it.
+  let body = "desc";
+  await refreshOverlapBodies(data, ["o/r#3"], "", {
+    fetchBody: async () => body,
+    updateBody: async (_r, _n, b) => {
+      body = b;
+    },
+  });
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.filter((k) => k === "o/r#3").length, 2);
+});
