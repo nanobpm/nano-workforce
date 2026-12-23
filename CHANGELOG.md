@@ -1,3 +1,9 @@
+## [0.342.0](https://github.com/nanobpm/nano-workforce/compare/v0.341.1...v0.342.0) (2026-12-23)
+
+### Features
+
+* multi-player identity — submitters, answerers and escalation owners from engine identity ([#1908](https://github.com/nanobpm/nano-workforce/issues/1908)) ([fe89160](https://github.com/nanobpm/nano-workforce/commit/fe89160687d81803adfc799cfad44e064784d86c)), closes [#1189](https://github.com/nanobpm/nano-workforce/issues/1189) [#1189](https://github.com/nanobpm/nano-workforce/issues/1189) [#1910](https://github.com/nanobpm/nano-workforce/issues/1910)
+
 ## [0.341.1](https://github.com/nanobpm/nano-workforce/compare/v0.341.0...v0.341.1) (2026-12-23)
 
 ### Bug Fixes
