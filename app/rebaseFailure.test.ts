@@ -298,6 +298,8 @@ test("structured push stderr: permanent access failures are never transient (fal
     "fatal: unable to access 'https://github.com/o/r.git/': Some unexplained failure",
     "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413\nfatal: the remote end hung up unexpectedly",
     "error: RPC failed; HTTP 422 curl 22 The requested URL returned error: 422",
+    // The sandbox's own missing-credential failure (the supervisor pushes): never evidence either way.
+    "fatal: could not read Username for 'https://github.com': No such device or address",
   ]) {
     assert.equal(classifyPushStderr(pushStderr), null, pushStderr);
   }

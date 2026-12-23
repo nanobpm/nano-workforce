@@ -166,6 +166,10 @@ Return a structured result:
   paste it unedited. The process classifies a push refusal from this structured output
   (repository policy → an operator decision; network failure → a bounded retry)
   rather than from your prose, so do not paraphrase it.
+  Only include it when your push actually reached GitHub through the broker. If your
+  sandbox has no credentials and the push fails with an auth error (`could not read
+  Username`, `Authentication failed`), omit `pushStderr`: the supervisor pushes after
+  the round, and that local auth error says nothing about policy or the network.
 
 Report `rebased` when the branch tip now contains the latest base — either
 because you pushed a resolved update, or because it was **already up to date**
