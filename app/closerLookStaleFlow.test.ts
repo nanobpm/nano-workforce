@@ -318,3 +318,68 @@ test("send-back → fix push → adversarial findings back-edge: neither agent s
   }
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
 });
+
+// Combinatorial coverage (issue #1893): every sequence of two same-round retries (a lost worker / husk,
+// or a workspace fault) after a send-back round, each re-capturing the head as the same head, an empty
+// (failed) read, or a new head. The narrow-fix brief must reach the send-back round and each retry of
+// it only while the head is unchanged (an empty read is unknown, not a change); once the head changes
+// it is gone for good, and it never reaches the next review round.
+type RetryKind = "husk" | "fault";
+type HeadRead = "same" | "empty" | "changed";
+const NEW_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+const STEPS: [RetryKind, HeadRead][] = (["husk", "fault"] as const).flatMap((k) =>
+  (["same", "empty", "changed"] as const).map((h): [RetryKind, HeadRead] => [k, h]),
+);
+const SEQUENCES: [RetryKind, HeadRead][][] = STEPS.flatMap((a) => STEPS.map((b) => [a, b]));
+
+for (const seq of SEQUENCES) {
+  const label = seq.map(([k, h]) => `${k}/${h}`).join(" → ");
+  test(`retry-state sequence send-back → ${label}: the brief reaches only its round and same-head retries`, async () => {
+    // Head reads: round 1, the send-back round, then one per retry; afterwards the last known head.
+    const captureQueue = [HEAD, HEAD, ...seq.map(([, h]) => (h === "same" ? HEAD : h === "empty" ? "" : NEW_HEAD))];
+    let lastKnown = HEAD;
+    const expected: boolean[] = [false, true];
+    let changed = false;
+    for (const [, h] of seq) {
+      if (h === "changed") changed = true;
+      expected.push(!changed);
+    }
+    const briefs: unknown[] = [];
+    let huskPending = false;
+    const engine = await boot({
+      ...SEND_BACK,
+      "pr.capture-head": () => {
+        const next = captureQueue.length > 0 ? captureQueue.shift()! : lastKnown;
+        if (next !== "") lastKnown = next;
+        return { roundEntryHead: next };
+      },
+      "pr.workspace-fault": { workspaceFaultCount: 1, workspaceFaultHosts: "h", workspaceFaultEscalate: false },
+      "pr.progress-check": () => {
+        if (!huskPending) return { progressed: true };
+        huskPending = false;
+        return { progressed: false, huskRetries: 1, huskRetry: true };
+      },
+      "senior:pr-review": (job) => {
+        briefs.push(job.variables.operatorFeedbackBrief);
+        const n = briefs.length;
+        if (n === 1) return { status: "converged", summary: "done" };
+        const next = seq[n - 2]; // the retry this dispatch triggers (none after the last)
+        if (next?.[0] === "fault") return { status: "blocked", summary: "no provisioned workspace: AGENT_WORKSPACE unset", question: "" };
+        if (next?.[0] === "husk") huskPending = true;
+        return { status: "addressed", summary: "fixed" };
+      },
+    });
+    await settle();
+    assertEquals(briefs.length, expected.length, `round 1, the send-back round and both retries ran; saw ${JSON.stringify(briefs)}`);
+    expected.forEach((want, i) => {
+      if (want) assertEquals(briefs[i], "## narrow fix", `dispatch ${i} (same head) must carry the brief`);
+      else assert(briefs[i] == null, `dispatch ${i} must not carry the brief; saw ${JSON.stringify(briefs[i])}`);
+    });
+    // The next review lands: the following round must never see the brief.
+    await engine.publishMessage({ name: "readiness-ready", correlationKey: "o/r#1", variables: { ready: true } });
+    await settle();
+    assertEquals(briefs.length, expected.length + 1, "the next round ran on the new review");
+    assert(briefs.at(-1) == null, `the brief must not reach the round after its retries; saw ${JSON.stringify(briefs.at(-1))}`);
+    assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  });
+}
