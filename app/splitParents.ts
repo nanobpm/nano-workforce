@@ -17,6 +17,7 @@
 // never a harvest still in flight.
 
 import type { EngineClient } from "@nanobpm/urban";
+import { settleEscalationJobKey } from "./deliveredIssue.ts";
 import { parseIssue } from "./issueParse.ts";
 import { orphanWindowKeys } from "./orphanPrSweep.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
@@ -166,12 +167,23 @@ export interface SplitParentDeps {
      *  carry no parent claim, are discovered through these. */
     parentReservations?(parentKey: string): Promise<number[]>;
   };
+  /** Issue #1889: the run incarnation's `issue-delivery-settle` state (one parent-level owner, one task
+   *  lifecycle). `pending` = a settle is claimed/running (or not yet started) for this merged incarnation:
+   *  it may still close the issue or hold its own operator task, so this pass takes NO action. `settled` =
+   *  it finished: it already owned the "open after delivery, nothing follows" question, so a
+   *  `no-followups` escalation is never raised again (the remainder-lost and close paths proceed). `none`
+   *  = no settle covers this incarnation (merged before #1511). `null` = unreadable (decide nothing).
+   *  Absent = no settle integration (legacy behaviour). */
+  deliverySettle?: (run: SplitParentRun) => Promise<DeliverySettleState | null> | DeliverySettleState | null;
   /** SLA for the raised human task. */
   slaTimeout: string;
   now?: () => number;
   checked?: Map<string, number>;
   log?: (m: string) => void;
 }
+
+/** See {@link SplitParentDeps.deliverySettle}. */
+export type DeliverySettleState = "none" | "pending" | "settled";
 
 /** The shared human cell the pass raises (resources/processes/human-escalation.bpmn). */
 export const SPLIT_PARENT_PROCESS_ID = "human-escalation";
@@ -246,6 +258,18 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
       }
       const d = decideSplitParent({ ...run, followUps: run.followUps.filter((ref) => fu.has(ref)) }, parent, fu);
       if (d.kind === "none") continue;
+      // Issue #1889: the delivered-issue settle owns the merged incarnation's open issue while it runs, and
+      // owns the no-followups question outright: never raise a second operator task beside it.
+      if (deps.deliverySettle) {
+        const settle = await deps.deliverySettle(run);
+        if (settle === null || settle === "pending") continue;
+        if (settle === "settled" && d.kind === "escalate" && d.reason === "no-followups") continue;
+        // The settle may have finished (and closed the issue) while this pass was reading GitHub: the
+        // open-parent snapshot above is stale, so re-read it before any close or escalation. Unreadable
+        // fails closed.
+        const fresh = await deps.issueClosure(run.repo, run.issue_number);
+        if (fresh === null || fresh.state === "closed") continue;
+      }
       // A live owner (e.g. the remainder dispatched as a new plan/run) owns the parent: never close it
       // or report it unowned. Unreadable ownership fails closed (retry next pass).
       // For a lost remainder, a live sibling FOLLOW-UP owns only its own scope, not the abandoned one: it
@@ -486,6 +510,32 @@ export function listMergedSplitRuns(
     out.push({ ...row, ...(base_branch ? { base_branch } : {}), followUps: [...unique.values()], pendingPriorPrs: priors.filter((p) => !p.harvested).map((p) => p.pr_key) });
   }
   return out;
+}
+
+/** Issue #1889: the `issue-delivery-settle` state of the run's CURRENT merged incarnation (see
+ *  {@link SplitParentDeps.deliverySettle}). No ledger row yet = the settle pass has not started it: pending.
+ *  The `pre-1511` sentinel = no settle covers the incarnation. A merged row with no `process_key` (e.g. a
+ *  recovered PR row) is never claimed by a settle (`listUnsettledMergedRuns` requires one), so it is `none`
+ *  — never `null`, which would skip the run forever. A FINISHED settle only counts as `settled` when it
+ *  actually raised its own operator question (a `settle:<key>:` escalation row): a settle that finished
+ *  without one (nothing to settle, or it bowed out to a live owner) handled nothing, so it is `none` and
+ *  this pass's own live-owner check decides — once that owner is gone, the escalation is still raised. */
+export function deliverySettleState(db: { all<T>(sql: string, params?: unknown[]): T[] }, run: SplitParentRun): DeliverySettleState | null {
+  const runs = db.all<{ process_key: string | null }>("SELECT process_key FROM feature_runs WHERE feature_key = ? AND status = 'merged' LIMIT 1", [run.feature_key]);
+  if (runs.length === 0) return null;
+  const pk = runs[0]?.process_key;
+  if (!pk) return "none";
+  const rows = db.all<{ settle_key: string; settled_at: string | null }>(
+    "SELECT settle_key, settled_at FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ? LIMIT 1",
+    [run.feature_key, pk],
+  );
+  const row = rows[0];
+  if (!row) return "pending";
+  if (row.settle_key === "pre-1511") return "none";
+  if (!row.settled_at) return "pending";
+  const prefix = settleEscalationJobKey(row.settle_key, "");
+  const asked = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM feature_escalations WHERE feature_key = ? AND substr(job_key, 1, length(?)) = ?", [run.feature_key, prefix, prefix]);
+  return Number(asked[0]?.n ?? 0) > 0 ? "settled" : "none";
 }
 
 /** Is the run still the SAME merged incarnation (same feature, `merged`, same PR)? */
