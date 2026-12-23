@@ -1,3 +1,9 @@
+## [0.339.3](https://github.com/nanobpm/nano-workforce/compare/v0.339.2...v0.339.3) (2026-12-23)
+
+### Bug Fixes
+
+* **scope:** keep mid-reopen revocations and abandonments on a failed reopen's rollback ([#1927](https://github.com/nanobpm/nano-workforce/issues/1927)) ([f6cb27f](https://github.com/nanobpm/nano-workforce/commit/f6cb27f781354a03ec0a4f870436659755cdd289)), closes [#1890](https://github.com/nanobpm/nano-workforce/issues/1890)
+
 ## [0.339.2](https://github.com/nanobpm/nano-workforce/compare/v0.339.1...v0.339.2) (2026-12-23)
 
 ### Bug Fixes
