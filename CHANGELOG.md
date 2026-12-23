@@ -1,3 +1,9 @@
+## [0.339.4](https://github.com/nanobpm/nano-workforce/compare/v0.339.3...v0.339.4) (2026-12-23)
+
+### Bug Fixes
+
+* **merge:** guard withdrawal replay, landed-probe classification and evidence promotion ([#1925](https://github.com/nanobpm/nano-workforce/issues/1925)) ([2edffe9](https://github.com/nanobpm/nano-workforce/commit/2edffe9cdc9f09d9b20d46b078a5efd040eef0cd)), closes [#1886](https://github.com/nanobpm/nano-workforce/issues/1886)
+
 ## [0.339.3](https://github.com/nanobpm/nano-workforce/compare/v0.339.2...v0.339.3) (2026-12-23)
 
 ### Bug Fixes
