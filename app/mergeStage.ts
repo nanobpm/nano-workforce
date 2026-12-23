@@ -1676,6 +1676,10 @@ export async function classifyMergeGroupEviction(
   const rows = await merges.find({ pr_key: prKey }).catch(() => {
     throw new RemovalReasonUnreadableError(prKey);
   });
+  // Issue #1886: the app's OWN recorded dependency withdrawal whose `merge-evicted` publish failed is
+  // replayed by the caller, never classified — its removal event would read as a person's dequeue.
+  // Checked here so EVERY caller (poller and landed probe) is guarded, not just the poll pass.
+  if (unpublishedDependencyWithdrawal(rows)) return null;
   const since = outstandingQueueEntry(rows)?.since ?? null;
   // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable (null / thrown) is NOT

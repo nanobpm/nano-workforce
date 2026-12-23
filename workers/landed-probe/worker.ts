@@ -16,6 +16,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchPrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
+import { unpublishedDependencyWithdrawal } from "../../app/mergeAudit.ts";
 import { isMergeGroupPending, type MERGE_GROUP_PENDING } from "../../app/mergeGroupSkew.ts";
 import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
 import { applyEvictionEffects, classifyMergeGroupEviction, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, RemovalReasonUnreadableError, unexplainedQueueAbsence } from "../../app/mergeStage.ts";
@@ -81,6 +82,9 @@ export function recoveryBudget(merges: MergesTable, prKey: string, jobKey: strin
   };
 }
 
+/** Is the queue absence the app's own unpublished dependency withdrawal (issue #1886)? */
+export type OwnWithdrawalCheck = () => Promise<boolean>;
+
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
 /** Max consecutive "still queued" landing-timeout extensions before escalating anyway (the #556
@@ -98,8 +102,9 @@ export async function probeLanded(
   priorExtensions = 0,
   recordEviction: EvictionRecorder | null = null,
   budget: RecoveryBudget | null = null,
+  ownWithdrawal: OwnWithdrawalCheck | null = null,
 ): Promise<Out> {
-  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget);
+  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget, ownWithdrawal);
   if (r.landedVerdict !== "queued") return { ...r, landedExtensions: 0 };
   const n = (Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0) + 1;
   if (n > MAX_LANDED_EXTENSIONS) {
@@ -120,6 +125,7 @@ async function verdict(
   readComments: CommentsReader,
   recordEviction: EvictionRecorder | null,
   budget: RecoveryBudget | null,
+  ownWithdrawal: OwnWithdrawalCheck | null,
 ): Promise<Verdict> {
   const st = await fetch(repo, prNumber, token, { withMergeQueue: true }).catch(() => null);
   if (st === null) return { landedVerdict: "waiting", landedDetail: "the PR state could not be read" };
@@ -130,6 +136,13 @@ async function verdict(
   // classifier BEFORE re-arming, so a timer-won eviction still counts toward skew detection and the
   // cycle cap (issue #1391). Best-effort: a failure re-arms as before.
   // Every confirmed departure is classified (a person may dequeue a conflicting PR too; issue #1465).
+  // Issue #1886: the absence is the app's OWN dependency withdrawal whose `merge-evicted` publish
+  // failed — replay its wake-up (re-arm; the mergeable gate waits on the dependency) instead of
+  // classifying our dequeue as a person's removal or charging the recovery budget for it. Shares the
+  // poller's canonical, generation-aware `unpublishedDependencyWithdrawal` check.
+  if (v === "evicted" && ownWithdrawal !== null && (await ownWithdrawal())) {
+    return { landedVerdict: "evicted", landedDetail: "replaying the app's own dependency withdrawal" };
+  }
   if (v === "evicted" && recordEviction !== null) {
     let recorded: RecordedEviction | typeof MERGE_GROUP_PENDING | null = null;
     try {
@@ -185,7 +198,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     return { classification: skew, mergeStatus: dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs) };
   };
   const budget = recoveryBudget(app.data.table("merges", "id"), prKey, String(job.jobKey));
-  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record, budget);
+  const merges = app.data.table("merges", "id");
+  const ownWithdrawal: OwnWithdrawalCheck = async () => unpublishedDependencyWithdrawal(await merges.find({ pr_key: prKey }));
+  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record, budget, ownWithdrawal);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;
 };

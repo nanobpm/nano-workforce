@@ -233,3 +233,14 @@ test("unpublishedDependencyWithdrawal: only the app's own newest dependency with
   assertEquals(unpublishedDependencyWithdrawal([q, { id: 2, outcome: DEQUEUED_OUTCOME, detail: "merge intent withdrawn" }]), false);
   assertEquals(unpublishedDependencyWithdrawal([q]), false);
 });
+
+test("unpublishedDependencyWithdrawal: a withdrawal scoped to an older generation does not replay while a newer one is outstanding (issue #1886)", () => {
+  const rows = [
+    { id: 1, outcome: "queued", detail: "enqueued" },
+    { id: 2, outcome: "queued", detail: "re-enqueued" },
+    { id: 3, outcome: DEQUEUED_OUTCOME, detail: `${DEPENDENCY_WITHDRAWAL_PREFIX}o/r#9 open (removed) [gen 1]` },
+  ];
+  assertEquals(unpublishedDependencyWithdrawal(rows), false);
+  // Scoped to the newest generation, it still replays.
+  assertEquals(unpublishedDependencyWithdrawal([rows[0], rows[1], { ...rows[2], detail: `${DEPENDENCY_WITHDRAWAL_PREFIX}o/r#9 open (removed) [gen 2]` }]), true);
+});

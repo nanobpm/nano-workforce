@@ -74,3 +74,22 @@ test("classifyMergeGroupEviction: a rejected ledger read throws RemovalReasonUnr
   });
   assertEquals(caught instanceof RemovalReasonUnreadableError, true);
 });
+
+// Issue #1886: the app's own recorded dependency withdrawal (its `merge-evicted` publish failed) is
+// replayed, never classified — its MANUAL removal event must not be recorded as a person's dequeue.
+test("classifyMergeGroupEviction: the app's own unpublished dependency withdrawal is not classified as a manual removal", async () => {
+  const inserted: unknown[] = [];
+  const rows = [
+    { id: 1, outcome: "queued", detail: "enqueued", at: "2026-01-01T00:00:00Z" },
+    { id: 2, outcome: "dequeued", detail: "withdrawn: dependency o/r#9 open (removed) [gen 1]", at: "2026-01-01T00:01:00Z" },
+  ];
+  const data: any = { table: () => ({ find: async () => rows, insert: async (r: unknown) => void inserted.push(r) }) };
+  let read = false;
+  const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => {
+    read = true;
+    return [{ reason: "MANUAL", actorLogin: "operator", actorType: "User", createdAt: "2026-01-01T00:01:00Z" }];
+  });
+  assertEquals(out, null);
+  assertEquals(read, false);
+  assertEquals(inserted.length, 0);
+});

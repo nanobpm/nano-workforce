@@ -267,3 +267,17 @@ test("landed-probe: a still-running merge group defers the re-arm instead of evi
   const pending = async () => MERGE_GROUP_PENDING;
   assertEquals((await probe("a/b", 1, "", fake(dropped), noComments, 0, pending)).landedVerdict, "queued");
 });
+
+test("the app's own unpublished dependency withdrawal re-arms without classifying or charging the budget (issue #1886)", async () => {
+  const charges: string[] = [];
+  let classified = false;
+  const budget = { chargedByThisJob: async () => false, exhausted: async () => true, charge: async (d: string) => void charges.push(d) };
+  const out = await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: false }), noComments, 0, async () => {
+    classified = true;
+    return { classification: { decision: "manual" }, mergeStatus: "dequeued:manual" };
+  }, budget, async () => true);
+  assertEquals(out.landedVerdict, "evicted");
+  assertEquals(out.mergeStatus, undefined);
+  assertEquals(classified, false);
+  assertEquals(charges.length, 0);
+});
