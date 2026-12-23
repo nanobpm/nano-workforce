@@ -1713,13 +1713,14 @@ export async function classifyMergeGroupEviction(
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable (null / thrown) is NOT
   // "no removal": fail closed — callers defer (poller) or escalate (landed probe).
   const events = await readRemovals(repo, number, token).catch(() => null);
-  if (events === null) throw new RemovalReasonUnreadableError(prKey);
   // PR #1925 review: a withdrawal recorded WHILE the timeline was read must still win — re-check
-  // before ANY classification (the manual path re-checks once more inside the writer's lock).
+  // before ANY classification AND before failing closed on an unreadable timeline (the app's own
+  // withdrawal needs no removal reason). The manual path re-checks once more inside the writer's lock.
   const fresh = await merges.find({ pr_key: prKey }).catch(() => {
     throw new RemovalReasonUnreadableError(prKey);
   });
   if (unpublishedDependencyWithdrawal(fresh)) return WITHDRAWAL_REPLAY;
+  if (events === null) throw new RemovalReasonUnreadableError(prKey);
   const removal = latestRemovalSince(events, since);
   const kind = removal === null ? null : classifyQueueRemoval(removal);
   if (removal !== null && kind === "manual") {

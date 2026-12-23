@@ -112,6 +112,29 @@ test("classifyMergeGroupEviction: a withdrawal recorded during the timeline look
   assertEquals(inserted.length, 0);
 });
 
+for (const [label, outcome] of [
+  ["null", "null"],
+  ["thrown", "throw"],
+] as const) {
+  test(`classifyMergeGroupEviction: a withdrawal recorded during a ${label} timeline lookup is replayed, not unreadable`, async () => {
+    const rows: unknown[] = [ENQUEUED];
+    const inserted: unknown[] = [];
+    const data: any = { table: () => ({ find: async () => [...rows], insert: async (r: unknown) => void inserted.push(r) }) };
+    let caught: unknown = null;
+    const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => {
+      rows.push(WITHDRAWN);
+      if (outcome === "throw") throw new Error("timeout");
+      return null;
+    }).catch((e) => {
+      caught = e;
+      return null;
+    });
+    assertEquals(caught instanceof RemovalReasonUnreadableError, false);
+    assertEquals(isWithdrawalReplay(out), true);
+    assertEquals(inserted.length, 0);
+  });
+}
+
 test("classifyMergeGroupEviction: a withdrawal recorded just before the manual-removal lock is re-checked in-lock", async () => {
   const rows: unknown[] = [ENQUEUED];
   const inserted: unknown[] = [];
