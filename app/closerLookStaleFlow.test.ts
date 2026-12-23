@@ -439,6 +439,7 @@ for (const seq of SEQUENCES) {
     await settle();
     assertEquals(seen.length, expected.length + 1, "the next round ran on the new review");
     assert(seen.at(-1)!.narrow == null, `the narrow-fix brief must not reach the next round; saw ${JSON.stringify(seen.at(-1)!.narrow)}`);
+    assert(!seen.at(-1)!.prompt.includes(NARROW), "the narrow-fix instruction must not ride the next round's prompt");
     assert(!seen.at(-1)!.prompt.includes("Open review threads"), "the open-thread brief must not reach the next round");
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   });
