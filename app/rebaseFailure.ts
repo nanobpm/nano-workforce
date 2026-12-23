@@ -52,6 +52,9 @@ export interface RebaseFailureEvidence {
   activated: boolean | null;
   /** Whether the merge-loop instance carries a repository envelope (`io.nanobpm.agentTask`). */
   hasEnvelope: boolean;
+  /** The raw stderr of the agent's failed `git push` (its `remote:` lines and `! [remote rejected]`
+   * refs), when it captured one (issue #1845). Classified structurally before any free-text heuristic. */
+  pushStderr?: string | null;
 }
 
 const TRANSIENT_RE =
@@ -104,12 +107,33 @@ function protectedBranchRefusal(text: string): boolean {
     .some((c) => PROTECTED_BRANCH_RE.test(c) && REFUSAL_RE.test(c));
 }
 
+// Structured `git push` stderr (issue #1845). GitHub reports a policy refusal as `remote: error: GH00x`
+// lines and git as a `! [remote rejected] <ref> (<reason>)` line: these are machine-emitted, so they are
+// classified exactly instead of through prose heuristics. A transport failure never reaches the remote,
+// so it shows as a `fatal: unable to access …` / connection error with no remote verdict at all.
+const PUSH_POLICY_RE =
+  /^\s*(?:remote:\s*error:\s*GH0\d\d\b|remote:\s*error:.*\b(?:protected branch|repository rule violations?|ruleset)\b|!\s*\[remote rejected\][^\n]*\((?:protected branch hook declined|pre-receive hook declined|[^)]*\b(?:rule|protected|bypass|signature|signed)\b[^)]*)\))/im;
+const PUSH_TRANSIENT_RE =
+  /^\s*(?:fatal:\s*unable to access\b|fatal:\s*the remote end hung up unexpectedly|error:\s*RPC failed|fatal:\s*could not read from remote repository|ssh: connect to host)|\b(?:could not resolve host|connection (?:reset|refused|timed out)|returned error: 5\d\d|operation timed out|early EOF)\b/im;
+
+/** Classify a captured `git push` stderr: `policy-refusal` for a remote policy verdict, `transient` for
+ * a transport failure, or null when it carries no recognised structured signal (the caller falls back
+ * to the free-text heuristics). A policy verdict wins: it came from the server, so the push got through. */
+export function classifyPushStderr(stderr: string | null | undefined): "policy-refusal" | "transient" | null {
+  if (typeof stderr !== "string" || stderr.trim() === "") return null;
+  if (PUSH_POLICY_RE.test(stderr)) return "policy-refusal";
+  if (PUSH_TRANSIENT_RE.test(stderr)) return "transient";
+  return null;
+}
+
 /** Classify one failed rebase attempt from the worker evidence. Order matters: an attempt that never
  * reached a worker, or ran without a workspace, says nothing about the branch content. */
 export function classifyRebaseFailure(e: RebaseFailureEvidence): RebaseFailureCategory {
   const text = [e.summary, e.question].filter((t): t is string => typeof t === "string").join("\n");
   if (e.slaElapsed && e.activated === false) return "never-activated";
   if (!e.hasEnvelope || isWorkspaceFaultText(text)) return "missing-workspace";
+  const pushed = classifyPushStderr(e.pushStderr);
+  if (pushed !== null) return pushed;
   if (SUPERSEDED_RE.test(text)) return "superseded";
   if (conflictPathsOf(text).length > 0) return "content-conflict";
   if (POLICY_RE.test(text) || protectedBranchRefusal(text)) return "policy-refusal";

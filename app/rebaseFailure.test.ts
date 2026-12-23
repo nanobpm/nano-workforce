@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  classifyPushStderr,
   classifyRebaseFailure,
   conflictPathsOf,
   decideRebaseFailure,
@@ -259,4 +260,32 @@ test("GitHub's own protected-ref refusal wordings win over accompanying network 
   ]) {
     assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", summary);
   }
+});
+
+// Issue #1845: classify a push refusal from the captured `git push` stderr, not the agent's prose.
+test("structured push stderr: a GH00x / remote-rejected refusal is policy even beside a network error in the summary", () => {
+  const pushStderr = [
+    "remote: error: GH006: Protected branch update failed for refs/heads/main.",
+    "remote: error: Changes must be pushed by an approved actor",
+    "To https://github.com/o/r.git",
+    " ! [remote rejected] feat -> main (protected branch hook declined)",
+    "error: failed to push some refs to 'https://github.com/o/r.git'",
+  ].join("\n");
+  const summary = "push failed; the earlier fetch hit a 502 Bad Gateway, retried";
+  assert.equal(classifyRebaseFailure({ ...base, summary }), "transient", "precondition: prose alone reads transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr }), "policy-refusal");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr: " ! [remote rejected] x -> x (refusing to allow a rule bypass)" }), "policy-refusal");
+});
+
+test("structured push stderr: a network failure is transient even when the prose mentions branch protection", () => {
+  const pushStderr = "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503";
+  const summary = "Could not push to the protected branch, push refused";
+  assert.equal(classifyRebaseFailure({ ...base, summary }), "policy-refusal", "precondition: prose alone reads policy");
+  assert.equal(classifyRebaseFailure({ ...base, summary, pushStderr }), "transient");
+});
+
+test("structured push stderr: unrecognised or absent stderr falls back to the text heuristics", () => {
+  assert.equal(classifyRebaseFailure({ ...base, summary: "git fetch failed: 502 Bad Gateway", pushStderr: "Everything up-to-date" }), "transient");
+  assert.equal(classifyRebaseFailure({ ...base, summary: "gave up", pushStderr: null }), "unknown");
+  assert.equal(classifyPushStderr("! [rejected] a -> a (non-fast-forward)"), null);
 });

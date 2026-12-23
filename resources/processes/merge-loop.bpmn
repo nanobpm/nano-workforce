@@ -182,6 +182,7 @@
           <nano:extend name="summary" type="string" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
           <nano:extend name="dependsOn" type="string" optional="true" />
+          <nano:extend name="pushStderr" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="RebaseFailureIn" name="Classify rebase failure — input">
           <nano:extend name="prKey" type="string" />
@@ -192,6 +193,7 @@
           <nano:extend name="rebaseLastStatus" type="string" optional="true" />
           <nano:extend name="rebaseLastSummary" type="string" optional="true" />
           <nano:extend name="rebaseLastQuestion" type="string" optional="true" />
+          <nano:extend name="rebaseLastPushStderr" type="string" optional="true" />
           <nano:extend name="rebaseFailureLedger" type="string" optional="true" />
           <nano:extend name="rebaseOutcome" type="string" optional="true" />
           <nano:extend name="agentSlaJobType" type="string" optional="true" />
@@ -1182,6 +1184,7 @@
               <zeebe:output source="=status" target="rebaseLastStatus" />
               <zeebe:output source="=summary" target="rebaseLastSummary" />
               <zeebe:output source="=question" target="rebaseLastQuestion" />
+              <zeebe:output source="=if (is defined(pushStderr)) then pushStderr else null" target="rebaseLastPushStderr" />
               <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
@@ -1318,6 +1321,7 @@
             <zeebe:output source="=null" target="rebaseLastStatus" />
             <zeebe:output source="=null" target="rebaseLastSummary" />
             <zeebe:output source="=null" target="rebaseLastQuestion" />
+            <zeebe:output source="=null" target="rebaseLastPushStderr" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>f_reb_sla</bpmn:incoming>
