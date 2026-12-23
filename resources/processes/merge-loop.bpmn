@@ -745,6 +745,8 @@
           <zeebe:output source="=null" target="pendingTimedOut" />
           <zeebe:output source="=null" target="pendingHold" />
           <zeebe:output source="=null" target="answer" />
+          <zeebe:output source="=null" target="escalated" />
+          <zeebe:output source="=null" target="escalationId" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_m_answerRecord</bpmn:incoming>
