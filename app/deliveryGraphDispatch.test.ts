@@ -784,3 +784,23 @@ test("#1189 review dispatchDeliveryGraphRun: beforeLaunch runs after the fence a
   assertEquals(seeded?.escalationAssignee, "alice");
   assertEquals(seeded?.escalationCandidateGroup, "acme:api-team");
 });
+
+test("#1189 review dispatchDeliveryGraphRun: a stale re-claim whose reconcile FAILS never runs beforeLaunch, so a still-live original keeps its attribution", async () => {
+  const reconcileReadThrows = { on: true };
+  const { app } = makeApp({ liveOriginal: { processInstanceKey: "PI-orig", runKey: "run-attr" }, reconcileReadThrows });
+  const probe = await dispatchDeliveryGraphRun(makeApp().app, SIDE_EFFECTING, { runKey: "run-attr", repoless: true });
+  assert(probe.ok);
+  if (!probe.ok) return;
+  await seedStaleClaim(app, "run-attr", probe.digest);
+  const hooked: string[] = [];
+  const beforeLaunch = (runKey: string) => {
+    hooked.push(runKey);
+    return Promise.resolve(undefined);
+  };
+  await assertRejects(() => dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { runKey: "run-attr", repoless: true, beforeLaunch }), Error, "engine unavailable");
+  assertEquals(hooked, [], "attribution is not overwritten while the original may still be live");
+  reconcileReadThrows.on = false;
+  const res = await dispatchDeliveryGraphRun(app, SIDE_EFFECTING, { runKey: "run-attr", repoless: true, beforeLaunch });
+  assert(res.ok);
+  assertEquals(hooked, ["run-attr"], "the hook runs once the original is reconciled, before the replacement starts");
+});

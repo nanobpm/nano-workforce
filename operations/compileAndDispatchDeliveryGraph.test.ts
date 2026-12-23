@@ -15,7 +15,8 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
 import { noopLog } from "../test/log.ts";
-import { dispatchStagedProposal } from "./dispatchDeliveryGraph.ts";
+import { dispatchStagedProposal, routingRepository } from "./dispatchDeliveryGraph.ts";
+import { RepoAccessChecker } from "../app/identity.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 
@@ -120,4 +121,40 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
     assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
     assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
   });
+
+  test("issue #1189 review: a user without write access to EVERY effective repository (run-level + per-node) is refused (403) before anything launches", async () => {
+    const app = await boot();
+    const graph = {
+      name: "cross-repo",
+      nodes: [
+        { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "implement", repository: "acme/one" } },
+        { id: "b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "implement" } },
+      ],
+      edges: [{ from: "a", to: "b" }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok);
+    const checked: string[] = [];
+    const checker = new RepoAccessChecker({
+      reader: (repo) => {
+        checked.push(repo);
+        return Promise.resolve(repo === "acme/one" ? "read" : "write");
+      },
+    });
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const res = await dispatchStagedProposal(edge, { digest: staged.digest, repository: "acme/two", baseBranch: "main" }, undefined, alice, checker);
+    assert.equal(res.status, 403);
+    assert.equal(res.body.ok, false);
+    assert.deepEqual(checked.sort(), ["acme/one", "acme/two"]);
+    assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
+  });
+});
+
+test("issue #1189 review: escalations route on the single effective repository (digest-only sequences declare it per node)", () => {
+  assert.equal(routingRepository(new Set(["acme/api"])), "acme/api");
+  assert.equal(routingRepository(new Set(["acme/api", "ACME/api"])), "ACME/api");
+  assert.equal(routingRepository(new Set(["acme/api", "acme/web"])), null);
+  assert.equal(routingRepository(new Set()), null);
 });

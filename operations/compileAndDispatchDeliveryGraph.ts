@@ -26,7 +26,7 @@ export default defineOperation("compileAndDispatchDeliveryGraph", async ({ body,
   if (!operator.ok) {
     return { status: operator.status, body: { dispatched: false, compile: staged.body, dispatch: { ok: false, error: operator.body.detail } } };
   }
-  const dispatch = await dispatchStagedProposal(app, { ...(body?.dispatch ?? {}), digest: staged.digest }, graphJson);
+  const dispatch = await dispatchStagedProposal(app, { ...(body?.dispatch ?? {}), digest: staged.digest }, graphJson, caller);
   app.log.info("compile-and-dispatch-delivery-graph", { digest: staged.digest, status: dispatch.status });
   return { status: dispatch.status, body: { dispatched: dispatch.status === 202, compile: staged.body, dispatch: dispatch.body } };
 });

@@ -12,15 +12,16 @@
 
 import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
 import { canonicalJson, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
-import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
+import { resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { type EscalationOwnership, ownerlessOwnership, recordedOwnership, recordSubmitter, requireOperator, stagedRun } from "../app/identity.ts";
+import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, stagedRun } from "../app/identity.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -97,9 +98,17 @@ function validateDurationOverride(raw: unknown): { ok: true; value: string | und
 /** The app context a delegate receives — derived from the framework handler type, not hand-typed. */
 export type DispatchApp = AppApi;
 
+/** The repository escalations of a dispatched run route on: its single effective repository (case-
+ *  insensitively — GitHub names are), else none (the default candidate group). */
+export function routingRepository(repos: ReadonlySet<string>): string | null {
+  const distinct = new Map<string, string>();
+  for (const r of repos) distinct.set(r.toLowerCase(), r);
+  return distinct.size === 1 ? ([...distinct.values()][0] ?? null) : null;
+}
+
 /** The dispatch door's result: an HTTP status plus the `DeliveryGraphTextResult` body. */
 export interface StagedDispatchResult {
-  status: 202 | 400 | 409;
+  status: 202 | 400 | 401 | 403 | 409;
   body: DeliveryGraphTextResult;
 }
 
@@ -113,7 +122,7 @@ export interface StagedDispatchResult {
  * graph can overwrite the same digest row between the caller's stage and this load. When supplied, a
  * loaded proposal whose raw graph JSON differs is refused (409) BEFORE anything launches (#1061 review).
  */
-export async function dispatchStagedProposal(app: DispatchApp, body: unknown, expectedGraphJson?: string): Promise<StagedDispatchResult> {
+export async function dispatchStagedProposal(app: DispatchApp, body: unknown, expectedGraphJson?: string, caller?: Caller, checker: RepoAccessChecker = repoAccess): Promise<StagedDispatchResult> {
   const digest = body && typeof body === "object" && "digest" in body && typeof body.digest === "string" ? body.digest.trim() : "";
   if (digest === "") {
     app.log.warn("dispatch-delivery-graph rejected: missing digest");
@@ -297,6 +306,29 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     }
   }
 
+  // Issue #1189: the EFFECTIVE repositories this run works on — the run-level `repository` plus every
+  // agent node's resolved repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from). A
+  // verified user must have write access to EVERY one before anything is claimed or launched (the same
+  // admission the feature/epic/convergence doors enforce); a genuinely repository-free graph checks none.
+  // The escalation candidate group routes on the single effective repository when there is exactly one
+  // (a digest-only sequence declares its repository on the agent nodes), else the default group.
+  const effectiveRepos = new Set<string>();
+  if (repository !== undefined) effectiveRepos.add(repository);
+  if (validateDeliveryGraph(graph).length === 0) {
+    // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
+    for (const r of resolveAgentNodeRepos(graph as DeliveryGraph, { repository, baseBranch })) {
+      if (r.repository !== null) effectiveRepos.add(r.repository);
+    }
+  }
+  for (const repo of effectiveRepos) {
+    const access = await checker.check(caller, repo);
+    if (!access.ok) {
+      app.log.warn("dispatch-delivery-graph refused: no write access", { digest, repo });
+      return { status: access.status, body: { ok: false, error: access.body.detail } };
+    }
+  }
+  const routingRepo = routingRepository(effectiveRepos);
+
   // Derive the dispatch run key (issue #778, Option C). Honour an explicit operator-supplied
   // `idempotencyKey` verbatim — a BLANK/whitespace-only key is already normalised to `undefined` at the
   // request edge (`idemRaw`/`idempotencyKey` above), so `=== undefined` here covers both "omitted" and
@@ -347,7 +379,7 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   // inherits it. The submitter is recorded on the run BEFORE the engine starts (the pre-launch hook), so a
   // connector enrolling a PR from the new instance can never read it ownerless or as a previous launch's;
   // the process key is bound once the instance exists.
-  let launchedOwner: EscalationOwnership = ownerlessOwnership(repository ?? null);
+  let launchedOwner: EscalationOwnership = ownerlessOwnership(routingRepo);
   const dispatched = await dispatchDeliveryGraphRun(app, graph, {
     runKey: dispatchRunKey,
     title: proposal.title,
@@ -360,7 +392,7 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     ...timeouts,
     escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
     beforeLaunch: async (runKey) => {
-      launchedOwner = consumedSeq === null ? ownerlessOwnership(repository ?? null) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), repository ?? null);
+      launchedOwner = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
       await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
       return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
     },
@@ -506,5 +538,5 @@ export default defineOperation("dispatchDeliveryGraph", async ({ body, caller },
   // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
   const operator = requireOperator(caller);
   if (!operator.ok) return { status: operator.status, body: { ok: false, error: operator.body.detail } };
-  return dispatchStagedProposal(app, body);
+  return dispatchStagedProposal(app, body, undefined, caller);
 });

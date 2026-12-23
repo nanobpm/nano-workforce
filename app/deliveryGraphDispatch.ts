@@ -380,16 +380,20 @@ export async function dispatchDeliveryGraphRun(
     escalationCandidateGroup: options.escalationCandidateGroup,
   };
   let launchSucceeded = false;
-  try {
-    if (options.beforeLaunch) {
-      // Best-effort: attribution must never strand a won claim (the caller's defaults stand).
-      try {
-        const o = await options.beforeLaunch(runKey);
-        if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
-      } catch (err) {
-        app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
-      }
+  // Runs only AFTER a stale re-claim's possibly-live original is reconciled (cancelled) and BEFORE the
+  // replacement starts: a failed reconcile reverts to the stale claim with the original's attribution
+  // untouched, so a still-live original is never re-attributed to this caller.
+  const runBeforeLaunch = async () => {
+    if (!options.beforeLaunch) return;
+    // Best-effort: attribution must never strand a won claim (the caller's defaults stand).
+    try {
+      const o = await options.beforeLaunch(runKey);
+      if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
+    } catch (err) {
+      app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
     }
+  };
+  try {
     return await launchClaimed();
   } finally {
     if (options.launchFence && !launchSucceeded) await options.launchFence.release();
@@ -459,6 +463,7 @@ export async function dispatchDeliveryGraphRun(
       throw err;
     }
   }
+  await runBeforeLaunch();
   // The claim is ours — persist THIS run's lossless identity so a later same-key short-circuit can prove
   // the running run is this exact graph. Upsert: a relaunch off a persisted (e.g. failed) row under an
   // explicit key may carry a different graph, so overwrite the stored fingerprint. This runs AFTER the
