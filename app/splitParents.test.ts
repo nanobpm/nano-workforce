@@ -969,3 +969,41 @@ test("#1889: deliverySettleState reads the current merged incarnation's settle r
   // #7: an ownership-skipped settle handled nothing, so `none` (the pass's own owner check decides); #8: no merged row.
   assertEquals([1, 2, 3, 4, 5, 6, 7, 8].map(st), ["pending", "pending", "pending", "settled", "none", "none", "none", null]);
 });
+
+test("#1889: a settle that closes the parent during the scan is re-read — no action on a stale open snapshot", async () => {
+  const runs: SplitParentRun[] = [
+    { feature_key: "o/r#3", repo: "o/r", issue_number: 3, pr_key: "o/r#30", followUps: [] },
+    { feature_key: "o/r#1", repo: "o/r", issue_number: 1, pr_key: "o/r#10", followUps: ["o/r#11"] },
+  ];
+  const states: Record<number, IssueClosure> = { 1: open, 3: open, 11: done };
+  let created = 0;
+  const closed: number[] = [];
+  // biome-ignore lint/suspicious/noExplicitAny: test double for the engine seam
+  const engine: any = { createInstance: async () => ({ processInstanceKey: String(++created) }) };
+  const r = await pollSplitParents({
+    listRuns: async () => runs,
+    issueClosure: async (_r: string, n: number) => states[n] ?? null,
+    reopenedAt: async () => 0,
+    liveOwner: async () => false,
+    openSubIssues: async (): Promise<readonly string[] | null> => [],
+    prMergedAt: async () => 1,
+    stillCurrent: () => true,
+    closeIssue: async (_r: string, n: number) => void closed.push(n),
+    commentIssue: async () => {},
+    hasComment: async () => false,
+    // The settle finishes (closing the issue, no question raised) while this pass was reading.
+    deliverySettle: (run: SplitParentRun) => {
+      states[run.issue_number] = done;
+      return "none" as const;
+    },
+    engine,
+    store: { has: async () => false, reserve: async () => {}, record: async () => {} },
+    slaTimeout: "PT24H",
+    now: () => 1_000,
+    checked: new Map<string, number>(),
+    log: () => {},
+  });
+  assertEquals(r, { closed: [], raised: [] });
+  assertEquals(created, 0);
+  assertEquals(closed, []);
+});

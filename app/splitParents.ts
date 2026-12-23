@@ -264,6 +264,11 @@ export async function pollSplitParents(deps: SplitParentDeps): Promise<{ closed:
         const settle = await deps.deliverySettle(run);
         if (settle === null || settle === "pending") continue;
         if (settle === "settled" && d.kind === "escalate" && d.reason === "no-followups") continue;
+        // The settle may have finished (and closed the issue) while this pass was reading GitHub: the
+        // open-parent snapshot above is stale, so re-read it before any close or escalation. Unreadable
+        // fails closed.
+        const fresh = await deps.issueClosure(run.repo, run.issue_number);
+        if (fresh === null || fresh.state === "closed") continue;
       }
       // A live owner (e.g. the remainder dispatched as a new plan/run) owns the parent: never close it
       // or report it unowned. Unreadable ownership fails closed (retry next pass).
