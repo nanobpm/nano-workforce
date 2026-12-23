@@ -222,3 +222,67 @@ test("#1914: an unregistered replacement counts toward the cap but never opens a
   assertEquals(merges[0].outcome, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME);
   assertEquals(isReviewWaitOpen(merges.map((m) => ({ id: Number(m.id), outcome: String(m.outcome) }))), false);
 });
+
+// Issue #1919: combined lifecycle × per-head cap × conflict scenarios.
+test("#1919: a conflicted PR that becomes clean after the head's cap is spent stays capped (no extra ask)", async () => {
+  const { data, merges } = memData();
+  const t = at("2026-12-22T20:05:00Z");
+  const clean = fakeGithub([...DIED]);
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD; i++) {
+    assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", clean.stuck, t)).action, "retried");
+  }
+  // The PR goes conflicted: nothing is asked and no budget is recorded.
+  const conflicted = fakeGithub([...DIED], { conflicted: true });
+  assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", conflicted.stuck, t)).action, "conflicted");
+  assertEquals(conflicted.calls, { withdraw: 0, request: 0 });
+  // The conflict resolves on the SAME head: the spent cap still holds.
+  const resolved = fakeGithub([...DIED]);
+  assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", resolved.stuck, t)).action, "capped");
+  assertEquals(resolved.calls, { withdraw: 0, request: 0 });
+  assertEquals(merges.length, COPILOT_REVIEW_RECOVERIES_PER_HEAD);
+});
+
+test("#1919: conflicted polls never spend the budget — a cleaned-up PR still gets its full per-head recoveries", async () => {
+  const { data, merges } = memData();
+  const t = at("2026-12-22T20:05:00Z");
+  const conflicted = fakeGithub([...DIED], { conflicted: true });
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD + 2; i++) {
+    assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", conflicted.stuck, t)).action, "conflicted");
+  }
+  assertEquals(merges.length, 0);
+  const clean = fakeGithub([...DIED]);
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD; i++) {
+    assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", clean.stuck, t)).action, "retried");
+  }
+  assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", clean.stuck, t)).action, "capped");
+});
+
+test("#1919: a dead review on a head that already hit the cap is left to the escalation, in both stages", async () => {
+  const { data, merges, updates } = memData();
+  const t = at("2026-12-22T20:05:00Z");
+  const { stuck, ops, calls } = fakeGithub([...DIED]);
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD; i++) await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, t);
+  const before = { ...calls };
+  const r = await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, t);
+  assertEquals(r.action, "capped");
+  assertEquals(r.state?.kind, "dead");
+  // The convergence stage on the same head also asks nothing more — with NO pending reviewer, so
+  // only the capped-head safeguard (not the pending-reviewer skip) can suppress the fallback POST.
+  ops.hasPending = async () => false;
+  await maybeRerequestReview(data, pr, "", ops, 1000, t);
+  assertEquals(calls.withdraw, before.withdraw);
+  assertEquals(merges.length, COPILOT_REVIEW_RECOVERIES_PER_HEAD);
+  assertEquals(calls.request, before.request, "no fallback POST on a capped head");
+  // The capped pass spends the cooldown so the capped head is not re-probed every poll.
+  assertEquals(updates.length, 1);
+});
+
+test("#1919: a capped head that finishes its review is idle, not capped", async () => {
+  const { data } = memData();
+  const t = at("2026-12-22T20:05:00Z");
+  const events = [...DIED];
+  const { stuck } = fakeGithub(events);
+  for (let i = 0; i < COPILOT_REVIEW_RECOVERIES_PER_HEAD; i++) await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, t);
+  events.push({ event: "reviewed", submitted_at: "2026-12-22T20:04:00Z", user: { login: BOT } });
+  assertEquals((await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, t)).action, "none");
+});
