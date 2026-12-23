@@ -17,7 +17,7 @@ import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
 import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
-import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
+import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
 
 /** Compile and assert success, returning the narrowed ok-result. */
 async function compileOk(graph: unknown) {
@@ -5060,4 +5060,13 @@ test("#1887 wait[pr] replacement handoff: the adopted replacement PR is the node
     "the pr emit publishes the bound (replacement) PR",
   );
   assert(r.bpmn.includes('target="boundFacts"'), "the downstream wait late-binds the threaded pr fact");
+});
+
+test("every delivery-human cell input is a reserved human fact name (issue #1916: no emit/metadata collision)", async () => {
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve", formKey: "bespoke-approval" }, emits: [{ name: "verdict", type: "string" }] }] });
+  assert(r.ok, JSON.stringify(r));
+  const block = humanCellBlock(r.bpmn, humanTaskSubEl(r.bpmn));
+  const targets = [...block.matchAll(/<zeebe:input [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(targets.length > 0, "the cell call carries inputs");
+  for (const t of targets) assert((HUMAN_CELL_INPUT_VARS as readonly string[]).includes(t), `cell input '${t}' must be in HUMAN_CELL_INPUT_VARS`);
 });
