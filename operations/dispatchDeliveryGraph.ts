@@ -109,39 +109,72 @@ export function routingRepository(repos: ReadonlySet<string>): string | null {
   return distinct.size === 1 ? ([...distinct.values()][0] ?? null) : null;
 }
 
-/** Every repository a delivery graph works on, for dispatch admission (issue #1189): each agent node's
- *  resolved repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from) PLUS each converge
- *  connector's literal PR repository — a connector-only graph targeting an existing PR has no agent
- *  repository, yet enrolls that PR into convergence/merging (the same targets `cancelInstance`'s
- *  `deliveryRunRepos` access-checks). A late-bound (fact-referenced) connector PR is covered only by the
- *  agent steps that open it; with no repository resolved at all it cannot be authorized, so this returns
- *  `undefined` and the caller fails closed. */
-export function deliveryGraphEffectiveRepos(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string }): string[] | undefined {
+/** The ONE answer to "which repositories can this delivery graph act on?" (issue #1189 ruling): the write-
+ *  access check, the escalation candidate-group routing and the ownership snapshot all derive from it.
+ *  An EXHAUSTIVE switch over node kinds — a new `DeliveryNodeKind` fails to compile here until it says
+ *  which repositories it touches:
+ *  - `agent`: its checkout repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from) plus
+ *    every issue its claim gate assigns with the app's credentials (`closingIssuesOf`, the SAME resolution
+ *    `agentStepClaim` seeds), including a cross-repository `owner/name#N` close. A sequenced-issues graph
+ *    (`sequenceIssues`) is a graph of agent nodes, so its issues are covered by this arm.
+ *  - `connector` (converge/merge target): the literal PR's repository; a late-bound PR (`<node>.<fact>`)
+ *    resolves to the producing agent's checkout repository (the agent opens it there); anything else is
+ *    UNRESOLVED. Other connector targets act on no repository.
+ *  - `wait` / `human`: read-only watches / human tasks — they act on no repository.
+ *  A delivery graph has no nested-graph node kind; should one be added, the switch forces it to be listed.
+ *  `unresolved` names every node whose target repository cannot be determined: with auth enabled the
+ *  caller refuses the dispatch on any of them (authorization cannot be verified); with auth disabled it is
+ *  ignored (behaviour unchanged). */
+export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string }): { repos: string[]; unresolved: string[] } {
   const repos = new Set<string>();
+  const unresolved: string[] = [];
   if (options.repository !== undefined) repos.add(options.repository);
   const agentRepo = new Map<string, string | null>();
-  for (const r of resolveAgentNodeRepos(graph, options)) {
-    agentRepo.set(r.nodeId, r.repository);
-    if (r.repository !== null) repos.add(r.repository);
-  }
-  // Every issue an agent step's claim gate will assign with the app's credentials — the SAME
-  // `closingIssuesOf(prompt, stepRepo)` resolution `agentStepClaim` seeds — including a cross-repository
-  // `owner/name#N` close, so the caller must hold write access there too.
+  for (const r of resolveAgentNodeRepos(graph, options)) agentRepo.set(r.nodeId, r.repository !== null && isResolvableRepo(r.repository) ? r.repository : null);
   for (const n of graph.nodes) {
-    if (n.kind !== "agent") continue;
-    const stepRepo = agentRepo.get(n.id) ?? null;
-    for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo !== null && isResolvableRepo(stepRepo) ? stepRepo : null)) repos.add(t.repo);
+    const kind: DeliveryGraph["nodes"][number]["kind"] = n.kind;
+    switch (kind) {
+      case "agent": {
+        if (n.kind !== "agent") break;
+        const stepRepo = agentRepo.get(n.id) ?? null;
+        if (stepRepo !== null) repos.add(stepRepo);
+        for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo)) repos.add(t.repo);
+        break;
+      }
+      case "connector": {
+        if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) break;
+        const pr: unknown = n.connector?.payload?.pr;
+        const raw = typeof pr === "string" ? pr.trim() : "";
+        const literal = parsePr(raw)?.repo ?? null;
+        const dot = raw.lastIndexOf(".");
+        const producer = literal === null && dot > 0 ? (agentRepo.get(raw.slice(0, dot)) ?? null) : null;
+        const prRepo = literal ?? producer;
+        if (prRepo !== null) repos.add(prRepo);
+        else unresolved.push(n.id);
+        break;
+      }
+      case "wait":
+      case "human":
+        break;
+      default: {
+        const never: never = kind;
+        unresolved.push(String(never));
+      }
+    }
   }
-  let unresolvedTarget = false;
-  for (const n of graph.nodes) {
-    if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) continue;
-    const pr: unknown = n.connector?.payload?.pr;
-    const prRepo = typeof pr === "string" ? (parsePr(pr.trim())?.repo ?? null) : null;
-    if (prRepo) repos.add(prRepo);
-    else unresolvedTarget = true;
-  }
-  if (unresolvedTarget && repos.size === 0) return undefined;
-  return [...repos];
+  return { repos: [...repos], unresolved };
+}
+
+/** The auth-mode decision on a {@link deliveryGraphRepoScope}: with auth enabled (a verified user whose
+ *  repository access is checked) any unresolved node refuses the dispatch — its write access cannot be
+ *  verified; with auth disabled (anonymous / machine callers pass every repository check) nothing changes.
+ *  Returns the refusal message, or `null` to admit. */
+export function unresolvedRepoRefusal(scope: { unresolved: readonly string[] }, caller: Caller | undefined): string | null {
+  if (scope.unresolved.length === 0 || !requiresRepoAuthorization(caller)) return null;
+  return (
+    `node(s) ${scope.unresolved.join(", ")} act on a repository that cannot be resolved, so write access cannot be verified (issue #1189) — ` +
+    "give a converge connector a literal `owner/name#N` PR, or bind it to an agent step's PR fact"
+  );
 }
 
 /** The dispatch door's result: an HTTP status plus the `DeliveryGraphTextResult` body. */
@@ -344,32 +377,20 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     }
   }
 
-  // Issue #1189: the EFFECTIVE repositories this run works on — the run-level `repository` plus every
-  // agent node's resolved repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from). A
-  // verified user must have write access to EVERY one before anything is claimed or launched (the same
-  // admission the feature/epic/convergence doors enforce); a genuinely repository-free graph checks none.
-  // The escalation candidate group routes on the single effective repository when there is exactly one
-  // (a digest-only sequence declares its repository on the agent nodes), else the default group.
+  // Issue #1189: every repository this run can act on — ONE derivation (`deliveryGraphRepoScope`) feeds
+  // the write-access check, the escalation candidate-group routing and the ownership snapshot below. A
+  // verified user must have write access to EVERY one before anything is claimed or launched.
   const effectiveRepos = new Set<string>();
   if (repository !== undefined) effectiveRepos.add(repository);
   if (validateDeliveryGraph(graph).length === 0) {
     // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
-    const resolved = deliveryGraphEffectiveRepos(graph as DeliveryGraph, { repository, baseBranch });
-    // Only a caller whose repository access is actually checked is refused for an unresolvable target:
-    // anonymous (auth off) and machine clients pass every repository check anyway (issue #1189 review).
-    if (resolved === undefined && requiresRepoAuthorization(caller)) {
-      app.log.warn("dispatch-delivery-graph refused: unauthorizable converge target", { digest });
-      return {
-        status: 400,
-        body: {
-          ok: false,
-          error:
-            "a converge connector's PR target resolves to no repository and no agent step or run-level `repository` covers it, " +
-            "so write access cannot be verified (issue #1189) — give the connector a literal `owner/name#N` PR or a run-level repository",
-        },
-      };
+    const scope = deliveryGraphRepoScope(graph as DeliveryGraph, { repository, baseBranch });
+    const refusal = unresolvedRepoRefusal(scope, caller);
+    if (refusal !== null) {
+      app.log.warn("dispatch-delivery-graph refused: unauthorizable repository", { digest, nodes: scope.unresolved });
+      return { status: 400, body: { ok: false, error: refusal } };
     }
-    for (const r of resolved ?? []) effectiveRepos.add(r);
+    for (const r of scope.repos) effectiveRepos.add(r);
   }
   for (const repo of effectiveRepos) {
     const access = await checker.check(caller, repo);

@@ -5,6 +5,7 @@
 // dispatches nothing; a dispatch-side refusal leaves the proposal staged. The non-operator refusal
 // (it is off the agent MCP surface and an operator-audience CLI command) is pinned at the spec level
 // in `app/mcpExclusions.test.ts` / `app/cliExtension.test.ts`.
+import type { Caller } from "@nanobpm/urban/runtime";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,7 +16,7 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
 import { noopLog } from "../test/log.ts";
-import { deliveryGraphEffectiveRepos, dispatchStagedProposal, routingRepository } from "./dispatchDeliveryGraph.ts";
+import { deliveryGraphRepoScope, dispatchStagedProposal, routingRepository, unresolvedRepoRefusal } from "./dispatchDeliveryGraph.ts";
 import { RepoAccessChecker, recordedOwnership, stagedRun, submitterUpsert } from "../app/identity.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
@@ -217,20 +218,35 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
   });
 });
 
-test("deliveryGraphEffectiveRepos: connector PR repos are included; an unauthorizable late-bound target fails closed", () => {
-  const connector = (pr: string) => ({ id: "c", kind: "connector", connector: { target: "converge", payload: { pr } } });
+test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node kind, admitted per auth mode", () => {
+  const agent = (id: string, prompt: string, repository?: string) => ({ id, kind: "agent", agent: { jobType: "senior:feature", prompt, ...(repository ? { repository } : {}) } });
+  const connector = (id: string, pr: string, target = "converge") => ({ id, kind: "connector", connector: { target, payload: { pr } } });
   const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
-  assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("acme/api#3")]), {}), ["acme/api"]);
-  assert.equal(deliveryGraphEffectiveRepos(g([connector("open.pr")]), {}), undefined);
-  assert.deepEqual(deliveryGraphEffectiveRepos(g([connector("open.pr")]), { repository: "acme/web", baseBranch: "main" }), ["acme/web"]);
-});
-
-test("issue #1189 review: deliveryGraphEffectiveRepos includes every claim-target repository of an agent step", () => {
-  const agent = (prompt: string, repository?: string) => ({ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt, ...(repository ? { repository } : {}) } });
-  const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
-  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Implement it. Closes acme/other#9", "acme/api")]), {}).sort(), ["acme/api", "acme/other"]);
-  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Fixes #4", "acme/api")]), {}), ["acme/api"]);
-  assert.deepEqual(deliveryGraphEffectiveRepos(g([agent("Closes acme/other#9")]), {}), ["acme/other"], "a repoless step's cross-repo claim");
+  const user = { kind: "user", username: "alice", login: "alice", roles: [], groups: [], claims: {} } as unknown as Caller;
+  const anonymous = { kind: "anonymous", roles: [], groups: [], claims: {} } as unknown as Caller;
+  const rows: { name: string; nodes: unknown[]; opts?: { repository?: string; baseBranch?: string }; repos: string[]; unresolved: string[] }[] = [
+    { name: "agent checkout", nodes: [agent("a", "Implement it", "acme/api")], repos: ["acme/api"], unresolved: [] },
+    { name: "agent run-level checkout", nodes: [agent("a", "Implement it")], opts: { repository: "acme/web", baseBranch: "main" }, repos: ["acme/web"], unresolved: [] },
+    { name: "agent same-repo claim", nodes: [agent("a", "Fixes #4", "acme/api")], repos: ["acme/api"], unresolved: [] },
+    { name: "agent cross-repo claim", nodes: [agent("a", "Implement it. Closes acme/other#9", "acme/api")], repos: ["acme/api", "acme/other"], unresolved: [] },
+    { name: "repoless agent cross-repo claim", nodes: [agent("a", "Closes acme/other#9")], repos: ["acme/other"], unresolved: [] },
+    { name: "sequenced issues (agent per issue)", nodes: [agent("s1", "Closes #1", "acme/api"), agent("s2", "Closes acme/web#2", "acme/api")], repos: ["acme/api", "acme/web"], unresolved: [] },
+    { name: "connector literal PR", nodes: [connector("c", "acme/api#3", "converge-merge")], repos: ["acme/api"], unresolved: [] },
+    { name: "connector bound to an agent's PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], repos: ["acme/api"], unresolved: [] },
+    { name: "connector bound to a non-agent fact", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, connector("c", "w.pr")], repos: [], unresolved: ["c"] },
+    { name: "connector bound to a repoless agent", nodes: [agent("open", "Implement it"), connector("c", "open.pr")], repos: [], unresolved: ["c"] },
+    { name: "non-converge connector", nodes: [{ id: "c", kind: "connector", connector: { target: "slack", payload: {} } }], repos: [], unresolved: [] },
+    { name: "wait + human act on no repository", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, { id: "h", kind: "human" }], repos: [], unresolved: [] },
+  ];
+  for (const row of rows) {
+    const scope = deliveryGraphRepoScope(g(row.nodes), row.opts ?? {});
+    assert.deepEqual([...scope.repos].sort(), row.repos, `${row.name}: repos`);
+    assert.deepEqual(scope.unresolved, row.unresolved, `${row.name}: unresolved`);
+    // Auth disabled: never refused (behaviour unchanged). Auth enabled: refused iff any node is unresolved.
+    assert.equal(unresolvedRepoRefusal(scope, undefined), null, `${row.name}: auth off (no caller)`);
+    assert.equal(unresolvedRepoRefusal(scope, anonymous), null, `${row.name}: auth off (anonymous)`);
+    assert.equal(unresolvedRepoRefusal(scope, user) !== null, row.unresolved.length > 0, `${row.name}: auth on`);
+  }
 });
 
 test("issue #1189 review: escalations route on the single effective repository (digest-only sequences declare it per node)", () => {
