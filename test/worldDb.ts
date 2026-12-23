@@ -44,6 +44,10 @@ function gateway(db: DatabaseSync, name: string, pk: string) {
       return db.prepare(`SELECT * FROM ${quote(name)} ${clause}`).all(...keys.map((k) => coerce(where[k])));
     },
     // biome-ignore lint/suspicious/noExplicitAny: test-only gateway over dynamic row shapes.
+    async all(): Promise<any[]> {
+      return db.prepare(`SELECT * FROM ${quote(name)}`).all();
+    },
+    // biome-ignore lint/suspicious/noExplicitAny: test-only gateway over dynamic row shapes.
     async findOne(where: any = {}): Promise<any> {
       return (await this.find(where))[0];
     },

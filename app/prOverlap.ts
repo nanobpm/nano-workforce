@@ -843,6 +843,46 @@ export const defaultOverlapIo = (addDependency: OverlapIo["addDependency"]): Ove
   addDependency,
 });
 
+/** Max peer file-list reads in flight during one detection (issue #1931). */
+export const OVERLAP_FILES_CONCURRENCY = 6;
+
+/** Map `items` through `fn` with at most `limit` calls in flight; results keep input order. */
+export async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, lane));
+  return out;
+}
+
+/** Retire every stored AUTOMATIC edge touching `prKey` (issue #1931: ordering switched off). Explicit
+ * edges are never in `stored`. Best-effort per pair (logged). */
+async function retireOwnAutomaticEdges(
+  prKey: string,
+  stored: ReadonlySet<string>,
+  retire: OverlapIo["retirePairEdges"],
+): Promise<void> {
+  if (!retire) return;
+  const others = new Set<string>();
+  for (const e of stored) {
+    const [a, b] = e.split("->");
+    if (a === prKey && b) others.add(b);
+    else if (b === prKey && a) others.add(a);
+  }
+  for (const other of others) {
+    try {
+      await retire(prKey, other, []);
+    } catch (err) {
+      console.warn(`[overlap] ${prKey}+${other}: stale automatic edge not retired (${err})`);
+    }
+  }
+}
+
 /** Detect and act on `self`'s overlaps with the other in-flight PRs of its repo: record them,
  * serialise each follower behind its leader (a `pr_dependencies` edge), and refresh the overlap
  * section of every affected PR body. Returns the overlaps found. Per-PR GitHub failures skip that
@@ -859,25 +899,8 @@ export async function detectPrOverlaps(
 ): Promise<PrOverlap[]> {
   const peers = others.filter((o) => o.repo === self.repo && o.prKey !== self.prKey);
   if (peers.length === 0) return [];
-  const filesByPr = new Map<string, string[]>();
-  // Enrollment must never strand on an overlap failure (#1134): an unreadable file list for the
-  // enrolling PR means no overlap is derived — the run proceeds unserialised, and says so.
-  let selfFiles: string[] | null = null;
-  try {
-    selfFiles = await withOverlapDeadline(io.fetchFiles(self.repo, self.number, token), deadlineMs, `${self.prKey} files`);
-  } catch (err) {
-    console.warn(`[overlap] ${self.prKey} files: ${err} — enrolling without overlap ordering`);
-  }
-  if (!selfFiles) return [];
-  filesByPr.set(self.prKey, selfFiles);
-  for (const o of peers) {
-    try {
-      const f = await withOverlapDeadline(io.fetchFiles(o.repo, o.number, token), deadlineMs, `${o.prKey} files`);
-      if (f) filesByPr.set(o.prKey, f);
-    } catch (err) {
-      console.warn(`[overlap] ${o.prKey} files: ${err}`);
-    }
-  }
+  // Read the policy FIRST (issue #1931): an opted-out repo (`serialize` off, the default since #1496)
+  // pays for no peer file list, merge-tree check, or body edit on the submit path.
   let policy: OverlapPolicy = DEFAULT_OVERLAP_POLICY;
   if (io.policy) {
     // An unknown policy (read failed / timed out / nothing cached) is NOT an opt-out (#1496 review):
@@ -895,6 +918,36 @@ export async function detectPrOverlaps(
     }
     policy = read;
   }
+  if (!policy.serialize) {
+    // Opted out: retire this PR's stale automatic edges (left from when ordering was on) — DB only,
+    // explicit edges untouched — and record nothing new. Bodies are cleaned by the background sweep.
+    await retireOwnAutomaticEdges(self.prKey, io.storedAutomaticEdges ?? existingDeps, io.retirePairEdges);
+    return [];
+  }
+  const filesByPr = new Map<string, string[]>();
+  // Enrollment must never strand on an overlap failure (#1134): an unreadable file list for the
+  // enrolling PR means no overlap is derived — the run proceeds unserialised, and says so.
+  let selfFiles: string[] | null = null;
+  try {
+    selfFiles = await withOverlapDeadline(io.fetchFiles(self.repo, self.number, token), deadlineMs, `${self.prKey} files`);
+  } catch (err) {
+    console.warn(`[overlap] ${self.prKey} files: ${err} — enrolling without overlap ordering`);
+  }
+  if (!selfFiles) return [];
+  filesByPr.set(self.prKey, selfFiles);
+  // Bounded concurrency (issue #1931): sequential reads made a submit wait ~0.4 s per peer.
+  const peerFiles = await mapWithConcurrency(peers, OVERLAP_FILES_CONCURRENCY, async (o) => {
+    try {
+      return await withOverlapDeadline(io.fetchFiles(o.repo, o.number, token), deadlineMs, `${o.prKey} files`);
+    } catch (err) {
+      console.warn(`[overlap] ${o.prKey} files: ${err}`);
+      return null;
+    }
+  });
+  peers.forEach((o, i) => {
+    const f = peerFiles[i];
+    if (f) filesByPr.set(o.prKey, f);
+  });
   // Real-collision check (#1279): for each peer that shares significant files, ask git whether the
   // two heads merge cleanly. A clean pair is informational; a conflict or an unknown result keeps the
   // file rule (an edge). A pair already joined by an edge is left to that edge.
@@ -1197,4 +1250,46 @@ export const OVERLAP_BODY_REFRESH_TABLE = "overlap_body_refresh";
  * `overlap:<repo>` detection key and the `deps:<pr>` key so it never nests with either. */
 export function overlapBodyLockKey(prKey: string): string {
   return `overlap-body:${prKey}`;
+}
+
+/** Pure: `body` with its `nwf-overlap` section (begin..end markers inclusive) removed and nothing else
+ * changed (issue #1931). A body without a complete section is returned unchanged. */
+export function stripOverlapSection(body: string): string {
+  const start = body.indexOf(OVERLAP_BEGIN);
+  const end = body.indexOf(OVERLAP_END);
+  if (start < 0 || end <= start) return body;
+  const before = body.slice(0, start).trimEnd();
+  const after = body.slice(end + OVERLAP_END.length).replace(/^\n+/, "");
+  return before && after ? `${before}\n\n${after}` : `${before}${after}`;
+}
+
+/** Remove the `nwf-overlap` section from one PR body with compare-and-set (issue #1931): re-read right
+ * before writing and skip on a concurrent edit (retried on a later pass). Resolves true when the body
+ * is clean (written, or had no section); false when deferred. Never throws. */
+export async function stripOverlapBody(
+  prKey: string,
+  token: string,
+  io: Pick<OverlapIo, "fetchBody" | "updateBody"> = defaultOverlapIo(async () => false),
+  deadlineMs: number = OVERLAP_IO_TIMEOUT_MS,
+): Promise<boolean> {
+  const p = parsePr(prKey);
+  if (!p) return true;
+  return withMergePolicyLock(overlapBodyLockKey(prKey), async () => {
+    try {
+      const body = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${prKey} body`);
+      if (body === null) return false;
+      const next = stripOverlapSection(body);
+      if (next === body) return true;
+      const recheck = await withOverlapDeadline(io.fetchBody(p.repo, p.number, token), deadlineMs, `${prKey} body recheck`);
+      if (recheck !== body) {
+        console.warn(`[overlap] ${prKey} body cleanup: changed concurrently (CAS mismatch) — retried next pass`);
+        return false;
+      }
+      await withOverlapDeadline(io.updateBody(p.repo, p.number, next, token), deadlineMs, `${prKey} body cleanup`);
+      return true;
+    } catch (err) {
+      console.warn(`[overlap] ${prKey} body cleanup: ${err}`);
+      return false;
+    }
+  });
 }

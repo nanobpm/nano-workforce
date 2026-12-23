@@ -17,7 +17,7 @@ import { flipToMergingThenPublish, mergeLaneDecisionForPr } from "./mergeStage.t
 import { laneOrderEdges } from "./mergeTrain.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import { planTasks } from "./plan.ts";
-import { defaultOverlapIo, detectPrOverlaps, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
+import { defaultOverlapIo, detectPrOverlaps, isOverlapEdgeMoot, isParked, needsLiveReadiness, OVERLAP_IO_TIMEOUT_MS, type OverlapCandidate, overlapEdgeAction, overlapHold, type PrOverlap, queueEntryLiveness, readOverlapsByPr, recordOverlaps, refreshOverlapBodies, resolveReversedOverlapEdges, stripOverlapBody, withOverlapDeadline, wouldCloseCycle } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { isEnrolling, nativeArmProbeFor } from "./prProjection.ts";
 import { deps, escs, laneEdgesBestEffort, type PrDependency, prs, prsTracking } from "./prSubmit.ts";
@@ -414,8 +414,35 @@ export async function isOverlapCandidatePeer(
 
 /** Run the overlap pass for a PR being enrolled (issue #1134). Best-effort: any failure is logged
  * and enrollment proceeds. */
-export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string) {
+export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, createdAt: string, token: string, policyReader?: (repo: string, token: string) => Promise<OverlapPolicy | null>) {
   try {
+    // Policy FIRST (issue #1931): an opted-out repo makes no other overlap GitHub call on submit — no
+    // peer liveness probes, file lists, merge-tree checks, or body edits. Unknown → no change at all.
+    const readPolicy = policyReader ?? defaultOverlapIo(async () => false).policy ?? (async () => null);
+    const policy = await withOverlapDeadline(
+      readPolicy(parsed.repo, token),
+      OVERLAP_IO_TIMEOUT_MS,
+      `${parsed.repo} overlap policy`,
+    ).catch((err) => {
+      console.warn(`[overlap] ${parsed.repo} policy: ${err}`);
+      return null;
+    });
+    if (!policy) {
+      console.warn(`[overlap] ${parsed.prKey}: overlap policy unknown — leaving overlap edges unchanged`);
+      return;
+    }
+    if (!policy.serialize) {
+      // Ordering off: retire this PR's automatic edges left from when it was on (explicit edges stay).
+      const own = (await deps(data).all()).filter(
+        (d) => d.source === "overlap" && (d.pr_key === parsed.prKey || d.depends_on_key === parsed.prKey),
+      );
+      for (const other of new Set(own.map((d) => (d.pr_key === parsed.prKey ? d.depends_on_key : d.pr_key)))) {
+        await retireOverlapPairEdges(data, parsed.prKey, other, []).catch((err) =>
+          console.warn(`[overlap] ${parsed.prKey}+${other}: stale automatic edge not retired (${err})`),
+        );
+      }
+      return;
+    }
     const enrolling = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     const peers = (await prsTracking(data).all()).filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey);
     const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling, token)));
@@ -443,6 +470,7 @@ export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, 
       token,
       {
         ...defaultOverlapIo((prKey, depKey, rows) => addOverlapDependency(data, prKey, depKey, lane.edges, rows)),
+        policy: async () => policy,
         retirePairEdges: (a, b, rows) => retireOverlapPairEdges(data, a, b, rows),
         // Retirement eligibility uses the UNFILTERED stored automatic edges (#1279 review): the
         // cycle-check graph above drops this PR's own overlap edges, which are the ones to retire.
@@ -1283,4 +1311,91 @@ export async function reconcileStrandedDepsWaiters(
     }
   }
   return woken;
+}
+
+/** PRs whose `nwf-overlap` body section the opt-out sweep already removed (issue #1931): the cleanup
+ * runs once per PR per process, so a clean body is not re-read on every poll pass. */
+const overlapOptOutCleaned = new Set<string>();
+
+/** Seams for {@link sweepOptedOutOverlaps} (tests). */
+export interface OverlapOptOutSweepIo {
+  /** The repo's overlap policy; `null` when unknown (then nothing changes). */
+  policy?: (repo: string) => Promise<OverlapPolicy | null>;
+  /** Strip one PR's overlap section with compare-and-set; resolves true when the body is clean. */
+  stripBody?: (prKey: string) => Promise<boolean>;
+  /** Max body cleanups per pass. Default {@link OVERLAP_OPT_OUT_BODY_CAP}. */
+  cap?: number;
+}
+
+/** Max PR bodies {@link sweepOptedOutOverlaps} cleans per poll pass. */
+export const OVERLAP_OPT_OUT_BODY_CAP = 10;
+
+/** Background cleanup for repos with overlap ordering OFF (issue #1931) — never on the submit path.
+ * Per repo with in-flight PRs whose policy reads `serialize: false`:
+ *   • retire every AUTOMATIC (`source='overlap'`) edge left from when ordering was on, releasing the
+ *     PRs waiting on them (explicit `Depends-on` / `--dependsOn` edges are never touched);
+ *   • clear the in-flight PRs' non-ordering overlap rows (informational / released), so the status
+ *     data shows no stale overlaps;
+ *   • remove the `nwf-overlap` section from each in-flight PR body once, with compare-and-set.
+ * An unreadable policy changes nothing. Best-effort; never throws. */
+export async function sweepOptedOutOverlaps(
+  data: DataLayer,
+  token: string,
+  io: OverlapOptOutSweepIo = {},
+): Promise<{ retired: string[]; cleaned: string[] }> {
+  const out: { retired: string[]; cleaned: string[] } = { retired: [], cleaned: [] };
+  try {
+    const live = (await prsTracking(data).all()).filter(
+      (p) => p.status !== "merged" && !TERMINAL_STATUSES.includes(p.derived_status) && !isEnrolling(p.pr_key),
+    );
+    const automatic = (await deps(data).all()).filter((d) => d.source === "overlap");
+    const repos = new Set([...live.map((p) => p.repo), ...automatic.map((d) => parsePr(d.pr_key)?.repo ?? "")]);
+    const readPolicy =
+      io.policy ?? (async (repo: string) => (await (defaultOverlapIo(async () => false).policy ?? (async () => null))(repo, token)) ?? null);
+    let budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
+    for (const repo of repos) {
+      if (!repo) continue;
+      const pending = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
+      const edges = automatic.filter((d) => parsePr(d.pr_key)?.repo === repo);
+      if (pending.length === 0 && edges.length === 0) continue;
+      const policy = await withOverlapDeadline(readPolicy(repo), OVERLAP_IO_TIMEOUT_MS, `${repo} overlap policy`).catch(() => null);
+      if (!policy || policy.serialize) continue;
+      for (const e of edges) {
+        try {
+          await retireOverlapPairEdges(data, e.pr_key, e.depends_on_key, []);
+          out.retired.push(`${e.pr_key}->${e.depends_on_key}`);
+          console.log(`[overlap] ${e.pr_key} released from ${e.depends_on_key}: overlap ordering is off for ${repo}`);
+        } catch (err) {
+          console.warn(`[overlap] ${e.pr_key} -> ${e.depends_on_key}: automatic edge not retired (${err})`);
+        }
+      }
+      for (const p of pending) {
+        try {
+          await data
+            .open()
+            .exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
+              p.pr_key,
+              p.pr_key,
+            ]);
+        } catch (err) {
+          console.warn(`[overlap] ${p.pr_key}: overlap rows not cleared (${err})`);
+          continue;
+        }
+        if (budget <= 0) continue;
+        budget--;
+        if (await (io.stripBody ?? ((k: string) => stripOverlapBody(k, token)))(p.pr_key)) {
+          overlapOptOutCleaned.add(p.pr_key);
+          out.cleaned.push(p.pr_key);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[overlap] opt-out sweep: ${err}`);
+  }
+  return out;
+}
+
+/** Test hook: forget which PR bodies the opt-out sweep cleaned. */
+export function resetOverlapOptOutSweep(): void {
+  overlapOptOutCleaned.clear();
 }
