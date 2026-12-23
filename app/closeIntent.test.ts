@@ -807,6 +807,14 @@ test("close attempt timings (PR #1928): a failed first_closed_at stamp never blo
   assertEquals(attemptTimings(db, "r1")?.first_closed_at, null);
 });
 
+test("close attempt timings (PR #1928): a failed request-id lookup for the stamp never blocks the confirmation", async () => {
+  const { data, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const failingRead = { ...data, table: () => ({ get: async () => Promise.reject(new Error("crash")) }) } as unknown as typeof data;
+  assertEquals(await confirmClosed(failingRead, KEY, "h1", { closedSinceMs: 1, closedEventId: 2, observedAt: "t" }), true);
+  assertEquals(intent(KEY)?.state, "closed-observed", "the confirmation commits; only the sample is lost");
+});
+
 test("close attempt timings (PR #1928): a failed drop stamp never blocks the settle", async () => {
   const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
   await requestClose(data, KEY, "h1", { requestId: "r1" });

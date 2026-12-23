@@ -78,9 +78,19 @@ export const CLOSE_REQUEST_LEASE_MS = 10 * 60 * 1000;
 // transition it measures has committed, opens no transaction (an awaiting BEGIN on the shared connection could
 // roll back another handler's unqueued write), and a failure is logged and swallowed, so a timing write can
 // never block a close confirmation, a recovery reopen, or a settle. A lost sample only undercounts.
-async function stampAttempt(data: Db, prKey: string, requestId: string | null | undefined, column: "first_closed_at" | "dropped_never_closed_at", ts: string): Promise<void> {
-  if (requestId === null || requestId === undefined) return;
+async function stampAttempt(
+  data: Db,
+  prKey: string,
+  attempt: string | null | undefined | (() => Promise<string | null | undefined>),
+  column: "first_closed_at" | "dropped_never_closed_at",
+  ts: string,
+): Promise<void> {
+  // The request id may be resolved lazily (a lookup), INSIDE the best-effort guard: a failed timing-only
+  // lookup must never change the result of the transition it measures (PR #1928 review).
+  let requestId: string | null | undefined;
   try {
+    requestId = typeof attempt === "function" ? await attempt() : attempt;
+    if (requestId === null || requestId === undefined) return;
     await data.open().exec(`UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "${column}" = ? WHERE "pr_key" = ? AND "request_id" = ? AND "${column}" IS NULL`, [ts, prKey, requestId]);
   } catch (e) {
     console.warn(`[close-intent] ${prKey}: could not record ${column} for request ${requestId} (sample lost): ${e instanceof Error ? e.message : String(e)}`);
@@ -214,7 +224,7 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         [...takeoverParams(head, requestId), head, requestId ?? null, ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
     if ((up?.changed ?? 0) > 0) {
-      if (evidence?.observedAt) await stampAttempt(data, prKey, requestId ?? (await readCloseIntent(data, prKey))?.request_id, "first_closed_at", evidence.observedAt);
+      if (evidence?.observedAt) await stampAttempt(data, prKey, requestId ?? (async () => (await readCloseIntent(data, prKey))?.request_id), "first_closed_at", evidence.observedAt);
       return true;
     }
     // The confirming attempt may be the request PARKED by a takeover (PR #1791 review): its close landed
