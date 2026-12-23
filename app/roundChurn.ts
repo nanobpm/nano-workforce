@@ -108,16 +108,24 @@ export const CHURN_RESET_SKEW_MS = 120_000;
  * pre-reset head and is dropped entirely — even its later findings; every other head counts in full, so
  * clock skew between the app and GitHub cannot discard findings made just after the answer. Pure. */
 export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0, skewMs = CHURN_RESET_SKEW_MS): ReviewedHead[] {
+  const author = (history.prAuthor ?? "").toLowerCase();
+  // ONE eligibility filter for both passes (the reset pass and the grouping pass): a comment that is
+  // not a reviewer finding (reply, ack root, PR-author comment, no path/commit/time) must never mark a
+  // head pre-reset, or an ignored old comment could discard a head whose real findings come later.
+  const findings: { c: ReviewFinding; path: string; commit: string; at: number }[] = [];
+  for (const c of history.comments) {
+    if (c.isReply || c.isAck === true) continue;
+    if (author !== "" && (c.author ?? "").toLowerCase() === author) continue;
+    const path = typeof c.path === "string" ? c.path.trim() : "";
+    const commit = typeof c.commit === "string" ? c.commit.trim() : "";
+    const at = Date.parse(c.createdAt ?? "");
+    if (path === "" || commit === "" || Number.isNaN(at)) continue;
+    findings.push({ c, path, commit, at });
+  }
   const preReset = new Set<string>();
   if (resetAfterMs > 0) {
-    for (const c of history.comments) {
-      if (c.isReply) continue;
-      const commit = typeof c.commit === "string" ? c.commit.trim() : "";
-      const at = Date.parse(c.createdAt ?? "");
-      if (commit !== "" && !Number.isNaN(at) && at <= resetAfterMs - skewMs) preReset.add(commit);
-    }
+    for (const f of findings) if (f.at <= resetAfterMs - skewMs) preReset.add(f.commit);
   }
-  const author = (history.prAuthor ?? "").toLowerCase();
   // Threads declined as outside a stated limit (#1871): the reply that cites the limit removes its root
   // from the signal, so an out-of-scope finding never pushes the loop toward a churn escalation.
   const declined = new Set<number>();
@@ -125,14 +133,8 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0, s
     if (c.isReply && c.scopeLimit === true && typeof c.inReplyTo === "number") declined.add(c.inReplyTo);
   }
   const byCommit = new Map<string, { firstAt: number; files: Map<string, number> }>();
-  for (const c of history.comments) {
-    if (c.isReply || c.isAck === true) continue;
-    if (author !== "" && (c.author ?? "").toLowerCase() === author) continue;
-    const path = typeof c.path === "string" ? c.path.trim() : "";
-    const commit = typeof c.commit === "string" ? c.commit.trim() : "";
-    const at = Date.parse(c.createdAt ?? "");
-    if (path === "" || commit === "" || Number.isNaN(at) || preReset.has(commit)) continue;
-    if (resetAfterMs > 0 && at <= resetAfterMs - skewMs) continue;
+  for (const { c, path, commit, at } of findings) {
+    if (preReset.has(commit)) continue;
     // The head is registered even when its finding is declined: a reviewed head stays in the window
     // (with no finding on that file), so declining it BREAKS a streak instead of hiding the head and
     // letting the heads either side of it look consecutive (A,A,A,B,A must not read as four A heads).
