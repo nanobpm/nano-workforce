@@ -1688,31 +1688,36 @@ export async function snapshotLockRowsIn(q: LockTx, keys: readonly string[]): Pr
 export async function restoreLockRows(data: DataLayer, snap: { keys: string[]; rows: StoredLockRow[] }): Promise<void> {
   if (snap.keys.length === 0) return;
   const repos = [...new Set(snap.rows.map((r) => normaliseRepo(r.repo)))].sort();
-  const body = () =>
-    serialTx(data.open(), async (q) => {
-      // Only rows in the SNAPSHOTTED repos (the ones whose mutex we hold): the failed move cannot have
-      // created a row elsewhere, and an independent acquire in another repo must not be tombstoned.
-      const cur = (await q.query(`SELECT "repo","run_key","rev" FROM "repo_locks" WHERE "run_key" IN (${snap.keys.map(() => "?").join(",")})`, snap.keys)).filter((r) =>
-        repos.includes(normaliseRepo(String(r.repo))),
-      );
-      const revOf = new Map(cur.map((r) => [`${String(r.repo)}\u0000${String(r.run_key)}`, Number(r.rev ?? 0) || 0]));
-      const restored = new Set<string>();
-      for (const r of snap.rows) {
-        const id = `${r.repo}\u0000${r.run_key}`;
-        restored.add(id);
-        await q.exec(
-          `UPDATE "repo_locks" SET "mode" = ?, "state" = ?, "requested_at" = ?, "granted_at" = ?, "process_key" = ?, "rev" = ? WHERE "repo" = ? AND "run_key" = ?`,
-          [r.mode, r.state, r.requested_at, r.granted_at, r.process_key, Math.max(r.rev, revOf.get(id) ?? 0) + 1, r.repo, r.run_key],
-        );
-      }
-      for (const c of cur) {
-        const id = `${String(c.repo)}\u0000${String(c.run_key)}`;
-        if (restored.has(id)) continue;
-        await q.exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? AND "run_key" = ?`, [c.repo, c.run_key]);
-      }
-    });
+  const body = () => serialTx(data.open(), (q) => restoreLockRowsIn(q, snap));
   const run = (i: number): Promise<void> => (i < repos.length ? withRepoLock(repos[i] ?? "", () => run(i + 1)) : body());
   await run(0);
+}
+
+/** {@link restoreLockRows} INSIDE an open transaction whose caller already holds every snapshotted repo's
+ *  mutex (issue #1890): lets a failed reopen restore the PR row, its rulings and its locks atomically. */
+export async function restoreLockRowsIn(q: LockTx, snap: { keys: string[]; rows: StoredLockRow[] }): Promise<void> {
+  if (snap.keys.length === 0) return;
+  const repos = [...new Set(snap.rows.map((r) => normaliseRepo(r.repo)))].sort();
+  // Only rows in the SNAPSHOTTED repos (the ones whose mutex we hold): the failed move cannot have
+  // created a row elsewhere, and an independent acquire in another repo must not be tombstoned.
+  const cur = (await q.query(`SELECT "repo","run_key","rev" FROM "repo_locks" WHERE "run_key" IN (${snap.keys.map(() => "?").join(",")})`, snap.keys)).filter((r) =>
+    repos.includes(normaliseRepo(String(r.repo))),
+  );
+  const revOf = new Map(cur.map((r) => [`${String(r.repo)}\u0000${String(r.run_key)}`, Number(r.rev ?? 0) || 0]));
+  const restored = new Set<string>();
+  for (const r of snap.rows) {
+    const id = `${r.repo}\u0000${r.run_key}`;
+    restored.add(id);
+    await q.exec(
+      `UPDATE "repo_locks" SET "mode" = ?, "state" = ?, "requested_at" = ?, "granted_at" = ?, "process_key" = ?, "rev" = ? WHERE "repo" = ? AND "run_key" = ?`,
+      [r.mode, r.state, r.requested_at, r.granted_at, r.process_key, Math.max(r.rev, revOf.get(id) ?? 0) + 1, r.repo, r.run_key],
+    );
+  }
+  for (const c of cur) {
+    const id = `${String(c.repo)}\u0000${String(c.run_key)}`;
+    if (restored.has(id)) continue;
+    await q.exec(`UPDATE "repo_locks" SET "state" = '${RELEASED}', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? AND "run_key" = ?`, [c.repo, c.run_key]);
+  }
 }
 
 /** Tombstone every live/admitted lock row keyed by a key a restart is about to replace (the run is

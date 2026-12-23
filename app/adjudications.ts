@@ -430,6 +430,33 @@ export async function resetAdjudications(data: DataLayer, prKey: string): Promis
   await data.open().exec(`DELETE FROM "pr_adjudications" WHERE "pr_key" = ?`, [prKey]);
 }
 
+/** Restore a replaced run's saved adjudications after a failed reopen rolls back (PR #1809 review,
+ *  issue #1890), INSIDE the caller's transaction (`on`). Re-inserting the snapshot verbatim is not safe:
+ *  an operator revert landing BETWEEN the reopen commit and this rollback found no row to tombstone (the
+ *  reopen had deleted it), so the snapshot would revive the revoked approval. The revocation itself is
+ *  durable on the `task_completions` ledger, so re-derive it: after restoring, every restored row whose
+ *  linked completion is now reverted — the auto-applied replay that replayed it (`source_adjudication_id`)
+ *  or the completion that recorded it (`source_completion_id`) — is tombstoned exactly as the revert would
+ *  have done. Idempotent for revocations recorded before the reopen (their rows are already tombstoned). */
+export async function restoreAdjudications(data: DataLayer, prKey: string, saved: readonly Record<string, unknown>[], on: GatewayDataSource): Promise<void> {
+  // The whole-PR wipe and the table insert run on the same synchronous handle, so they join `on`'s tx.
+  await resetAdjudications(data, prKey);
+  const adj = data.table("pr_adjudications", "id");
+  for (const r of saved) await adj.insert({ ...r });
+  const ids = saved.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+  if (ids.length === 0) return;
+  const marks = ids.map(() => "?").join(",");
+  const replays = await data.open().query(
+    `SELECT "id", "source_adjudication_id" FROM "task_completions" WHERE "reverted" = 1 AND "auto_applied" = 1 AND "source_adjudication_id" IN (${marks})`,
+    ids,
+  );
+  for (const c of replays) await invalidateAdjudication(data, Number(c.source_adjudication_id), on, Number(c.id));
+  const sources = [...new Set(saved.map((r) => Number(r.source_completion_id)).filter((n) => Number.isFinite(n) && n > 0))];
+  if (sources.length === 0) return;
+  const recorders = await data.open().query(`SELECT "id" FROM "task_completions" WHERE "reverted" = 1 AND "id" IN (${sources.map(() => "?").join(",")})`, sources);
+  for (const c of recorders) await invalidateAdjudicationByCompletion(data, Number(c.id), on);
+}
+
 /** Invalidate a single durable adjudication by surrogate `id` — the decision is no longer replayable,
  *  so the next convergence round that re-derives the question re-parks a human (issue #806, Copilot
  *  review). Called from `revertAgentCompletion` when a human reverts the AUTO-APPLIED completion that

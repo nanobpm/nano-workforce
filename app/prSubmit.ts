@@ -5,7 +5,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { ABANDONED_STATUS, abandonUrl, mintAbandonToken, renderAbandonBrief } from "./abandon.ts";
-import { resetAdjudications } from "./adjudications.ts";
+import { resetAdjudications, restoreAdjudications } from "./adjudications.ts";
 import { AGENT_SLA_TIMEOUT, type ResolvedAgentSla } from "./agentSla.ts";
 import { adoptsAutoResolveEscalations, inheritExplicitAutoResolveEscalations, promotesAutoResolveEscalationsSource, readAutoResolveEscalationsSource, recordAutoResolveEscalationsSource, resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
@@ -27,7 +27,7 @@ import { healPrTitle } from "./prTitleHeal.ts";
 import { ENGINE_TERMINAL_STATES, ORPHANED_STATUS } from "./reconcile.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
-import { admitRepoLock, assertRepoLocksHeldIn, RepoLockSetWidenedError, rebindRepoLocksIn, restoreLockRows, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
+import { admitRepoLock, assertRepoLocksHeldIn, RepoLockSetWidenedError, rebindRepoLocksIn, restoreLockRowsIn, snapshotLockRowsIn, wakeLockWaiter, withLockFence, withRepoLocksOf } from "./repoLockStore.ts";
 import { isMissing, MissingRequiredVariableError } from "./requiredVariables.ts";
 import { clampRounds } from "./rounds.ts";
 import { getRunAgentSla, recordRunAgentSla } from "./runAgentSla.ts";
@@ -468,7 +468,7 @@ export async function submitPr(
   // reconciler can never grant between this admission being decided and being recorded.
   // Every repo holding a lock row of this PR (its stable key or the current owner's process key) is
   // locked up front in SORTED order (issue #1366 review): the reopen's rebind and a failed handoff's
-  // rollback ({@link restoreLockRows}) touch those rows, and taking an earlier-sorting repo's mutex
+  // rollback ({@link restoreLockRowsIn}) touch those rows, and taking an earlier-sorting repo's mutex
   // later — while holding this PR's — would deadlock against a concurrent in-order rebind.
   const lockKeys = async () => {
     const row = await prs(data).get(parsed.prKey);
@@ -1328,25 +1328,28 @@ async function submitPrCritical(
             // join, and roll back with, that abandon's open transaction on the shared connection).
             const restoreRow = { ...prior, updated_at: now() };
             const savedRulings = adjudicationSnapshot ?? [];
-            await serialTx(data.open(), async () => {
+            const savedLocks = rebound ? lockSnapshot : null;
+            // ONE transaction for the PR row, its rulings and its locks (issue #1890), and only while the
+            // row still matches what the reopen wrote: a concurrent writer (e.g. the wave poller abandoning
+            // the PR, which also abandons its plan tasks) that committed after the reopen must win — restoring
+            // the old owner over it would revive a run whose tasks are already abandoned.
+            await serialTx(data.open(), async (q) => {
+              const cur = await table.get(parsed.prKey);
+              const stillOurs = cur != null && String(cur.process_key ?? "") === String(processKey ?? "") && cur.status !== ABANDONED_STATUS && cur.status !== "merged";
+              if (!stillOurs) {
+                console.warn(`[submit] ${parsed.prKey} rollback-restore skipped: the row changed after the reopen (status ${cur?.status ?? "missing"})`);
+                return;
+              }
               await table.update(parsed.prKey, restoreRow);
-              // Restore the prior owner's adjudications with its ownership (PR #1809 review): the committed
-              // reopen cleared them, and the restored owner must not lose its saved rulings.
-              await resetAdjudications(data, parsed.prKey);
-              const adj = data.table("pr_adjudications", "id");
-              for (const r of savedRulings) await adj.insert(r);
+              // Restore the prior owner's adjudications with its ownership (PR #1809 review), keeping any
+              // revocation recorded while the reopen had them deleted (issue #1890).
+              await restoreAdjudications(data, parsed.prKey, savedRulings, q);
+              // The restored row carries the OLD process key again, so the lock must follow it back —
+              // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
+              if (savedLocks) await restoreLockRowsIn(q, savedLocks);
             });
           } catch (restoreErr) {
             console.warn(`[submit] ${parsed.prKey} rollback-restore failed: ${restoreErr}`);
-          }
-          // The restored row carries the OLD process key again, so the lock must follow it back —
-          // left PR-keyed on a terminal row, the next poll would release the old owner's lock.
-          if (rebound && lockSnapshot) {
-            try {
-              await restoreLockRows(data, lockSnapshot);
-            } catch (rebindErr) {
-              console.warn(`[submit] ${parsed.prKey} rollback-rebind failed: ${rebindErr}`);
-            }
           }
         }
         throw nonRetryableUnlessRolledBack(err, await rollbackInstance(), parsed.prKey);
