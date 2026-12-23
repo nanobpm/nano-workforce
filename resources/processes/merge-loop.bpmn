@@ -1128,6 +1128,7 @@
               <zeebe:input source="=null" target="status" />
               <zeebe:input source="=null" target="summary" />
               <zeebe:input source="=null" target="question" />
+              <zeebe:input source="=null" target="pushStderr" />
               <zeebe:input source="=rebaseRound" target="guardRebaseRound" />
               <zeebe:input source="=rebaseMax" target="guardRebaseMax" />
               <zeebe:input source="=mergeRetryRound" target="guardMergeRetryRound" />

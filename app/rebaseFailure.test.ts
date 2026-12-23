@@ -289,3 +289,24 @@ test("structured push stderr: unrecognised or absent stderr falls back to the te
   assert.equal(classifyRebaseFailure({ ...base, summary: "gave up", pushStderr: null }), "unknown");
   assert.equal(classifyPushStderr("! [rejected] a -> a (non-fast-forward)"), null);
 });
+
+test("structured push stderr: permanent access failures are never transient (fall back to text)", () => {
+  for (const pushStderr of [
+    "remote: Permission to o/r.git denied to bot.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403",
+    "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights",
+    "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",
+    "fatal: unable to access 'https://github.com/o/r.git/': Some unexplained failure",
+  ]) {
+    assert.equal(classifyPushStderr(pushStderr), null, pushStderr);
+  }
+  assert.equal(classifyPushStderr("fatal: unable to access 'https://x/': Could not resolve host: x"), "transient");
+});
+
+test("merge-loop: pushStderr is reset on rebase-task entry so a retry never inherits stale stderr", async () => {
+  const { readFileSync } = await import("node:fs");
+  const xml = readFileSync(new URL("../resources/processes/merge-loop.bpmn", import.meta.url), "utf8");
+  const resets = xml.match(/<zeebe:input source="=null" target="pushStderr" \/>/g) ?? [];
+  const readers = xml.match(/then pushStderr else null" target="rebaseLastPushStderr"/g) ?? [];
+  assert.ok(readers.length > 0);
+  assert.equal(resets.length, readers.length);
+});
