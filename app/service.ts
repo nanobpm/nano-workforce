@@ -47,7 +47,7 @@ import { prsTracking } from "./prSubmit.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
-import { isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
+import { deliverySettleState, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
 import { ADOPT_HEAD_TIMEOUT_MS, pollUnmanagedPrs } from "./unmanagedPrPass.ts";
 
@@ -145,6 +145,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
       liveOwner: issueLiveOwner(data, token),
       openSubIssues: (repo, n) => fetchSubIssueKeys(githubRest("service.split-parent-sub-issues", token), repo, n),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
+      deliverySettle: (run) => deliverySettleState(data.source().db, run),
       closeIssue: defaultCloseCompleted(token),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
       hasComment: async (repo, n, marker) => {
