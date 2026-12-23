@@ -5,7 +5,7 @@ import { Duplex } from "node:stream";
 import { afterEach, test } from "node:test";
 import { inspect } from "node:util";
 import { fetchBaseRequiresLinearHistory, fetchPrFiles, fetchPrHead, fetchPrMeta } from "./github.ts";
-import { classifyGithubError, withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
+import { classifyGithubError, githubQuotaPools, resetGithubBudgetForTests, withGithubCancel, withGithubReadRetry } from "./githubTransient.ts";
 import { GithubHttpClient, setSharedGithubHttpClientForTests } from "./githubHttpClient.ts";
 import { drainGithubCalls, resetGithubUsageForTests } from "./githubUsage.ts";
 
@@ -369,4 +369,85 @@ test("an aborted request records exactly one call with a null status", async () 
   const calls = drainGithubCalls().filter((r) => r.site === "test.fail-abort");
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.status, null);
+});
+
+// Issue #1868: the worst case a submit-path read can hit under the job lock — a hanging connect, then a
+// 401 token refresh, then a rate-limited answer — must stay within the caller's fixed deadline, keep the
+// Retry-After metadata, and still honour an abort within one connect timeout.
+test("worst case (hanging connect, 401 refresh, rate limit) stays within the caller deadline and keeps Retry-After", async () => {
+  let n = 0;
+  const fake = await fakeServer((_req, res) => {
+    if (++n === 1) return json(res, 401, { message: "Bad credentials" });
+    json(res, 429, { message: "API rate limit exceeded" }, { "retry-after": "42", "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600), "x-ratelimit-resource": "core" });
+  });
+  cleanups.push(() => fake.close());
+  const connectTimeoutMs = 150;
+  const deadlineMs = 2_000;
+  let connects = 0;
+  let lookups = 0;
+  const c = client(fake, {
+    connectTimeoutMs,
+    connectRetries: 2,
+    tokenSource: async () => (lookups++, FAKE_TOKEN),
+    createConnection: (_o, fallback) => (++connects === 1 ? hangingSocket() : fallback()),
+  });
+  resetGithubUsageForTests();
+  resetGithubBudgetForTests();
+  const t0 = Date.now();
+  const err = await c.getJson("x", { site: "test.worst-case", timeoutMs: deadlineMs }).catch((e: unknown) => e);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < deadlineMs, `took ${elapsed}ms, over the ${deadlineMs}ms deadline`);
+  assert.ok(elapsed >= connectTimeoutMs, "the hanging connect was waited out once");
+  assert.equal(lookups, 2, "the 401 refreshed the token exactly once");
+  assert.equal(fake.requests.length, 2, "401 then the rate-limited retry");
+  const f = classifyGithubError(err);
+  assert.equal(f.cause, "rate-limit");
+  assert.ok(f.retryAt, "Retry-After survived into the error");
+  const ahead = f.retryAt.getTime() - t0;
+  assert.ok(ahead >= 41_000 && ahead <= 43_000 + elapsed, `retryAt ${ahead}ms ahead, expected ~42s`);
+  const core = githubQuotaPools().find((q) => q.resource === "core");
+  assert.equal(core?.remaining, 0, "the quota tracker recorded the exhausted pool");
+  const calls = drainGithubCalls().filter((r) => r.site === "test.worst-case");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.status, 429);
+  assert.equal(calls[0]?.rateLimited, true);
+});
+
+test("worst case: an abort during a hanging connect is seen within one connect timeout", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 200, {}));
+  cleanups.push(() => fake.close());
+  const connectTimeoutMs = 500;
+  const c = client(fake, { connectTimeoutMs, connectRetries: 2, createConnection: () => hangingSocket() });
+  const ac = new AbortController();
+  const t0 = Date.now();
+  // Abort mid-way through the second connect attempt.
+  setTimeout(() => ac.abort(), connectTimeoutMs + 100);
+  // Match the abort error: a connect-timeout rejection ("timed out") must not pass as an observed abort.
+  await assert.rejects(c.getJson("x", { site: "test.worst-abort", timeoutMs: 10_000, signal: ac.signal }), /github request aborted/);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < connectTimeoutMs + 100 + connectTimeoutMs, `abort seen after ${elapsed}ms`);
+});
+
+test("worst case: a slow 401 token refresh after a hanging connect is cut off at the ORIGINAL deadline", async () => {
+  const fake = await fakeServer((_req, res) => json(res, 401, { message: "Bad credentials" }));
+  cleanups.push(() => fake.close());
+  // The pre-refresh connect wait (300ms) exceeds the 250ms allowance below, so a budget that
+  // restarted after it would expire at ~700ms and fail the ceiling.
+  const connectTimeoutMs = 300;
+  const deadlineMs = 400;
+  let connects = 0;
+  let lookups = 0;
+  const c = client(fake, {
+    connectTimeoutMs,
+    connectRetries: 2,
+    // The refresh after the 401 takes far longer than the remaining budget.
+    tokenSource: async () => (++lookups === 1 ? FAKE_TOKEN : new Promise<string>((r) => setTimeout(() => r(FAKE_TOKEN), 3_000).unref())),
+    createConnection: (_o, fallback) => (++connects === 1 ? hangingSocket() : fallback()),
+  });
+  const t0 = Date.now();
+  await assert.rejects(c.getJson("x", { site: "test.worst-deadline", timeoutMs: deadlineMs }), /github request aborted/);
+  const elapsed = Date.now() - t0;
+  assert.equal(lookups, 2, "the 401 started a token refresh");
+  assert.ok(elapsed >= deadlineMs - 20, `cancelled after ${elapsed}ms, before the deadline`);
+  assert.ok(elapsed < deadlineMs + 250, `cancelled after ${elapsed}ms: the deadline restarted or was ignored`);
 });
