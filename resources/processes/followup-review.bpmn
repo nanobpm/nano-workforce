@@ -38,7 +38,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="followup-review" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
       </bpmn:extensionElements>
       <bpmn:incoming>fr_toReview</bpmn:incoming>
       <bpmn:outgoing>fr_toApply</bpmn:outgoing>

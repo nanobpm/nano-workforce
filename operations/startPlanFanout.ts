@@ -13,10 +13,11 @@
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
+import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startPlanFanout", async ({ body }, app) => {
+export default defineOperation("startPlanFanout", async ({ body, caller }, app) => {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -33,6 +34,12 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
   // fan-out. It composes the four ordered admission rules — required+explicit, create-if-missing
   // (epic/* guard, run synchronously so a typo is a clean edge 400), confirm-default, and
   // shared-base — and returns the normalized base. Errors map to specific HTTP statuses at the edge.
+  // Issue #1189: the caller must have write access to the repo on GitHub (auth off → unchanged).
+  const admitted = await admitSubmitter(caller, parsed.repo);
+  if (!admitted.ok) {
+    app.log.warn("start-plan rejected: repo access", { repo: parsed.repo, status: admitted.status });
+    return { status: admitted.status, body: admitted.body };
+  }
   const rawBase = "baseBranch" in body && typeof body.baseBranch === "string" ? body.baseBranch : null;
   const allowSharedBase = "allowSharedBase" in body && body.allowSharedBase === true;
   const confirmDefaultBase = "confirmDefaultBase" in body && body.confirmDefaultBase === true;
@@ -65,8 +72,9 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
     return { status: 400, body: { error: "autoMerge must be a boolean (true or false)" } };
   }
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
-  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge });
+  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: admitted.ownership });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
+  if (!alreadyRunning) await recordSubmitter(app.data, { kind: "epic", subjectKey: parsed.planKey, processKey: "processKey" in result ? result.processKey : null }, admitted.ownership);
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,
     // The base the caller requested. When `alreadyRunning`, `startPlan` short-circuits before this

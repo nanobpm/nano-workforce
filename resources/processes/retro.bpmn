@@ -216,7 +216,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="conformance-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
       </bpmn:extensionElements>
       <bpmn:incoming>f_deviations</bpmn:incoming>
       <bpmn:outgoing>f_toConformanceAck</bpmn:outgoing>

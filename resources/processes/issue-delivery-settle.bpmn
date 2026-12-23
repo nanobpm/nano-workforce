@@ -99,6 +99,9 @@
           <zeebe:input source="=deliveredPrs" target="guardDeliveredPrs" />
           <zeebe:input source="=if is defined(runProcessKey) then runProcessKey else null" target="guardRunProcessKey" />
           <zeebe:input source="=agentSlaTimeout" target="guardAgentSlaTimeout" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:output source="=guardFeatureKey" target="featureKey" />
           <zeebe:output source="=guardRepo" target="repo" />
           <zeebe:output source="=guardIssue" target="issue" />
@@ -112,6 +115,9 @@
           <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
           <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>s_open</bpmn:incoming>
@@ -145,7 +151,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="issue-open-after-delivery" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=if (is defined(resolution)) then resolution else null" target="issueOpenResolution" />
           <zeebe:output source="=if (is defined(note)) then note else null" target="issueOpenNote" />

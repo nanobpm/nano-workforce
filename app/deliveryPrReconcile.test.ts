@@ -153,3 +153,11 @@ test("issue #1201 review: a Continue on a SUCCESS status with no existing PR sta
   assertEquals(r.reconciled, false);
   assertEquals(none.creates.length, 0, "a Continue never opens a PR, whatever the status");
 });
+
+test("issue #1189 review: an agent-reported PR outside the cell's repository is dropped, never enrolled", async () => {
+  const foreign = await reconcileDeliveryPr({ ...BASE, pr: "other/repo#4" }, io({}), "t");
+  assertEquals(foreign.pr, null);
+  assert(foreign.evidence?.includes("not in the cell's repository"));
+  assertEquals((await reconcileDeliveryPr({ ...BASE, pr: "garbage" }, io({}), "t")).pr, null);
+  assertEquals((await reconcileDeliveryPr({ ...BASE, pr: "Owner/Repo#4" }, io({}), "t")).pr, "Owner/Repo#4");
+});

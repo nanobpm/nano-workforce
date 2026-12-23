@@ -14,6 +14,7 @@
 //   • `autoMerge` = the epic's merge policy (default true: merge into the epic base branch), seeded at
 //     `start/plan-fanout`.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type EscalationOwnership, recordedOwnership } from "./identity.ts";
 import { plans, planTaskDeps, planTasks } from "./plan.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 
@@ -109,9 +110,17 @@ export function submitPrAsSliceSubmit(
     humanApproval: boolean,
     autoResolveEscalations: boolean,
     autoMerge?: boolean,
+    handoffFrom?: string | null,
+    headShaOverride?: string | null,
+    customInstructions?: string | null,
+    agentSla?: null,
+    releaseHold?: boolean,
+    clearRelease?: boolean,
+    ownership?: EscalationOwnership | null,
   ) => Promise<unknown>,
   maxRounds: number,
 ): SliceSubmit {
   return (parsed, dependsOn, rootRequestKey, autoResolve, autoMerge) =>
-    submitPr(data, engine, parsed, dependsOn, maxRounds, !autoMerge, rootRequestKey, false, autoResolve, autoMerge);
+    // Issue #1189 review: a slice PR continues its epic's submission (`rootRequestKey` = the plan key).
+    submitPr(data, engine, parsed, dependsOn, maxRounds, !autoMerge, rootRequestKey, false, autoResolve, autoMerge, null, null, null, null, false, true, recordedOwnership(data, { kind: "epic", subjectKey: rootRequestKey }, parsed.repo));
 }

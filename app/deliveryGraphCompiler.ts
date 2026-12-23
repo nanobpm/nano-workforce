@@ -60,6 +60,7 @@ import {
 } from "./deliveryGraph.ts";
 import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_HUMAN_ELEMENT, DELIVERY_HUMAN_PROCESS_ID, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, ESCALATION_FORM, GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
+import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
@@ -3882,6 +3883,7 @@ function humanBodyLines(el: string, displayName: string, formId: string, singleE
     `            <zeebe:input ${attr("source", guarded("prompt"))} target="prompt" />`,
     `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.emits)) then nodeInputs.${el}.emits else []`)} target="emits" />`,
     `            <zeebe:input ${attr("source", guarded("escalationAssignee"))} target="escalationAssignee" />`,
+    `            <zeebe:input ${attr("source", guarded("escalationCandidateGroup"))} target="escalationCandidateGroup" />`,
     '            <zeebe:input source="=escalationSlaTimeout" target="escalationSlaTimeout" />',
     `            <zeebe:output ${attr("source", '=if (is defined(humanOutcome) and humanOutcome = "escalated") then "escalated" else "completed"')} target="humanOutcome" />`,
     `            <zeebe:output ${attr("source", valueSource)} target="humanEmitValue" />`,
@@ -4192,7 +4194,9 @@ function escalationTaskLines(
     "        <bpmn:extensionElements>",
     `          <zeebe:formDefinition formId="${form}" />`,
     "          <zeebe:userTask />",
-    '          <zeebe:assignmentDefinition candidateGroups="operators" />',
+    // Bind the canonical submitter assignee too (issue #1189): timeout / queue / contract escalations
+    // must carry the run's `escalationAssignee` exactly like an explicit `human` node does.
+    `          <zeebe:assignmentDefinition ${attr("candidateGroups", ESCALATION_CANDIDATE_GROUPS_FEEL)} ${attr("assignee", ESCALATION_ASSIGNEE_FEEL)} />`,
     "          <zeebe:ioMapping>",
     ...inputs,
     ...outputs,

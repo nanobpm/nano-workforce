@@ -12,14 +12,18 @@
 
 import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
-import { canonicalJson, validateDeliveryGraph } from "../app/deliveryGraph.ts";
+import { isConvergeTarget } from "../app/convergeTargets.ts";
+import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
-import { unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
+import { convergeConnectorRepo, resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
+import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
+import { isResolvableRepo } from "../app/repoEnvelope.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -96,9 +100,83 @@ function validateDurationOverride(raw: unknown): { ok: true; value: string | und
 /** The app context a delegate receives — derived from the framework handler type, not hand-typed. */
 export type DispatchApp = AppApi;
 
+/** The repository escalations of a dispatched run route on: its single effective repository (case-
+ *  insensitively — GitHub names are), else none (the default candidate group). */
+export function routingRepository(repos: ReadonlySet<string>): string | null {
+  const distinct = new Map<string, string>();
+  for (const r of repos) distinct.set(r.toLowerCase(), r);
+  return distinct.size === 1 ? ([...distinct.values()][0] ?? null) : null;
+}
+
+/** The ONE answer to "which repositories can this delivery graph act on?" (issue #1189 ruling): the write-
+ *  access check, the escalation candidate-group routing and the ownership snapshot all derive from it.
+ *  An EXHAUSTIVE switch over node kinds — a new `DeliveryNodeKind` fails to compile here until it says
+ *  which repositories it touches:
+ *  - `agent`: its checkout repository (the ONE `resolveAgentNodeRepos` rule the runner seeds from) plus
+ *    every issue its claim gate assigns with the app's credentials (`closingIssuesOf`, the SAME resolution
+ *    `agentStepClaim` seeds), including a cross-repository `owner/name#N` close. A sequenced-issues graph
+ *    (`sequenceIssues`) is a graph of agent nodes, so its issues are covered by this arm.
+ *  - `connector` (converge/merge target): the literal PR's repository; a late-bound PR (`<node>.pr`, the CANONICAL fact only)
+ *    resolves to the producing agent's checkout repository (the agent opens it there); anything else is
+ *    UNRESOLVED. Other connector targets act on no repository.
+ *  - `wait` / `human`: read-only watches / human tasks — they act on no repository.
+ *  A delivery graph has no nested-graph node kind; should one be added, the switch forces it to be listed.
+ *  `unresolved` names every node whose target repository cannot be determined: with auth enabled the
+ *  caller refuses the dispatch on any of them (authorization cannot be verified); with auth disabled it is
+ *  ignored (behaviour unchanged). */
+export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { repository?: string; baseBranch?: string; repoless?: boolean }): { repos: string[]; unresolved: string[] } {
+  const repos = new Set<string>();
+  const unresolved: string[] = [];
+  if (options.repository !== undefined) repos.add(options.repository);
+  const agentRepo = new Map<string, string | null>();
+  for (const r of resolveAgentNodeRepos(graph, options)) agentRepo.set(r.nodeId, r.repository !== null && isResolvableRepo(r.repository) ? r.repository : null);
+  for (const n of graph.nodes) {
+    const kind: DeliveryGraph["nodes"][number]["kind"] = n.kind;
+    switch (kind) {
+      case "agent": {
+        if (n.kind !== "agent") break;
+        const stepRepo = agentRepo.get(n.id) ?? null;
+        if (stepRepo !== null) repos.add(stepRepo);
+        for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo)) repos.add(t.repo);
+        break;
+      }
+      case "connector": {
+        if (n.kind !== "connector" || !isConvergeTarget(String(n.connector?.target ?? "").trim())) break;
+        // The ONE canonical rule the runner also seeds as the connector's `targetRepo` (cancel's check).
+        // A `repoless` run has no checkout, so its agents' reported PRs are not pinned to any repository
+        // (the post-push reconcile is blanked): a `.pr` binding is UNRESOLVED there, never the declared repo.
+        const prRepo = convergeConnectorRepo(n.connector?.payload?.pr, (id) => (options.repoless === true ? null : (agentRepo.get(id) ?? null)));
+        if (prRepo !== null) repos.add(prRepo);
+        else unresolved.push(n.id);
+        break;
+      }
+      case "wait":
+      case "human":
+        break;
+      default: {
+        const never: never = kind;
+        unresolved.push(String(never));
+      }
+    }
+  }
+  return { repos: [...repos], unresolved };
+}
+
+/** The auth-mode decision on a {@link deliveryGraphRepoScope}: with auth enabled (a verified user whose
+ *  repository access is checked) any unresolved node refuses the dispatch — its write access cannot be
+ *  verified; with auth disabled (anonymous / machine callers pass every repository check) nothing changes.
+ *  Returns the refusal message, or `null` to admit. */
+export function unresolvedRepoRefusal(scope: { unresolved: readonly string[] }, caller: Caller | undefined): string | null {
+  if (scope.unresolved.length === 0 || !requiresRepoAuthorization(caller)) return null;
+  return (
+    `node(s) ${scope.unresolved.join(", ")} act on a repository that cannot be resolved, so write access cannot be verified (issue #1189) — ` +
+    "give a converge connector a literal `owner/name#N` PR, or bind it to an agent step's PR fact"
+  );
+}
+
 /** The dispatch door's result: an HTTP status plus the `DeliveryGraphTextResult` body. */
 export interface StagedDispatchResult {
-  status: 202 | 400 | 409;
+  status: 202 | 400 | 401 | 403 | 409;
   body: DeliveryGraphTextResult;
 }
 
@@ -112,7 +190,7 @@ export interface StagedDispatchResult {
  * graph can overwrite the same digest row between the caller's stage and this load. When supplied, a
  * loaded proposal whose raw graph JSON differs is refused (409) BEFORE anything launches (#1061 review).
  */
-export async function dispatchStagedProposal(app: DispatchApp, body: unknown, expectedGraphJson?: string): Promise<StagedDispatchResult> {
+export async function dispatchStagedProposal(app: DispatchApp, body: unknown, expectedGraphJson?: string, caller?: Caller, checker: RepoAccessChecker = repoAccess): Promise<StagedDispatchResult> {
   const digest = body && typeof body === "object" && "digest" in body && typeof body.digest === "string" ? body.digest.trim() : "";
   if (digest === "") {
     app.log.warn("dispatch-delivery-graph rejected: missing digest");
@@ -296,6 +374,30 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     }
   }
 
+  // Issue #1189: every repository this run can act on — ONE derivation (`deliveryGraphRepoScope`) feeds
+  // the write-access check, the escalation candidate-group routing and the ownership snapshot below. A
+  // verified user must have write access to EVERY one before anything is claimed or launched.
+  const effectiveRepos = new Set<string>();
+  if (repository !== undefined) effectiveRepos.add(repository);
+  if (validateDeliveryGraph(graph).length === 0) {
+    // biome-ignore lint/plugin: validated staged graph narrowed to its contract after validateDeliveryGraph
+    const scope = deliveryGraphRepoScope(graph as DeliveryGraph, { repository, baseBranch, repoless: repolessRaw === true });
+    const refusal = unresolvedRepoRefusal(scope, caller);
+    if (refusal !== null) {
+      app.log.warn("dispatch-delivery-graph refused: unauthorizable repository", { digest, nodes: scope.unresolved });
+      return { status: 400, body: { ok: false, error: refusal } };
+    }
+    for (const r of scope.repos) effectiveRepos.add(r);
+  }
+  for (const repo of effectiveRepos) {
+    const access = await checker.check(caller, repo);
+    if (!access.ok) {
+      app.log.warn("dispatch-delivery-graph refused: no write access", { digest, repo });
+      return { status: access.status, body: { ok: false, error: access.body.detail } };
+    }
+  }
+  const routingRepo = routingRepository(effectiveRepos);
+
   // Derive the dispatch run key (issue #778, Option C). Honour an explicit operator-supplied
   // `idempotencyKey` verbatim — a BLANK/whitespace-only key is already normalised to `undefined` at the
   // request edge (`idemRaw`/`idempotencyKey` above), so `=== undefined` here covers both "omitted" and
@@ -341,7 +443,33 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
       consumedSeq = null;
     },
   };
-  const dispatched = await dispatchDeliveryGraphRun(app, graph, { runKey: dispatchRunKey, title: proposal.title, repository, baseBranch, repoless, expectedDigest: digest, autoResolveEscalations, launchFence, ...timeouts });
+  // Issue #1189: a proposal staged by `sequenceIssues` carries its submitter on the staged REVISION it
+  // consumed (`stagedRun(digest, stage_seq)`) — a re-stage through any door takes a new seq and so never
+  // inherits it. The submitter is recorded on the run BEFORE the engine starts (the pre-launch hook), so a
+  // connector enrolling a PR from the new instance can never read it ownerless or as a previous launch's;
+  // the process key is bound once the instance exists.
+  let launchedOwner: EscalationOwnership = ownerlessOwnership(routingRepo);
+  const dispatched = await dispatchDeliveryGraphRun(app, graph, {
+    runKey: dispatchRunKey,
+    title: proposal.title,
+    repository,
+    baseBranch,
+    repoless,
+    expectedDigest: digest,
+    autoResolveEscalations,
+    launchFence,
+    ...timeouts,
+    escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
+    beforeLaunch: async (runKey) => {
+      launchedOwner = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
+      await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
+      return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
+    },
+  });
+  if (dispatched.ok && !dispatched.alreadyRunning && dispatched.processInstanceKey) {
+    // Bind the launched instance to the attribution recorded pre-launch (same snapshot, never a reread).
+    await recordSubmitter(app.data, { kind: "delivery", subjectKey: dispatched.runKey, processKey: dispatched.processInstanceKey }, launchedOwner);
+  }
   if (!dispatched.ok && dispatched.fenced) {
     return {
       status: 409,
@@ -475,4 +603,9 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
   return { status: 202, body: outBody };
 }
 
-export default defineOperation("dispatchDeliveryGraph", async ({ body }, app) => dispatchStagedProposal(app, body));
+export default defineOperation("dispatchDeliveryGraph", async ({ body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: { ok: false, error: operator.body.detail } };
+  return dispatchStagedProposal(app, body, undefined, caller);
+});

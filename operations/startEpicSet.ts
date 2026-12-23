@@ -31,6 +31,7 @@
 
 import { type AutoResolveEscalationsSource, explicitAutoResolveEscalations, resolveAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { fetchDefaultBranch } from "../app/github.ts";
+import { admitSubmitter } from "../app/identity.ts";
 import {
   admitPlan,
   admitPlanErrorResponse,
@@ -57,7 +58,7 @@ interface EpicMember {
   autoResolveEscalationsSource: AutoResolveEscalationsSource;
 }
 
-export default defineOperation("startEpicSet", async ({ body }, app) => {
+export default defineOperation("startEpicSet", async ({ body, caller }, app) => {
   // A directly-invoked delegate (or a missing body) leaves `body` undefined — guard so that is a 400,
   // not a 500 from destructuring. The runtime validates a well-formed body against openapi.yaml.
   if (!body || typeof body !== "object" || !Array.isArray(body.epics)) {
@@ -141,6 +142,16 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
     autoResolveEscalations: boolean;
     autoResolveEscalationsSource: AutoResolveEscalationsSource;
   }[] = [];
+  // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
+  // checked BEFORE any admission step (admitPlan may create an `epic/*` branch on GitHub with the
+  // server credentials, so an unauthorized request must be refused first), and the lowering records the submitter only for the epics it actually starts.
+  for (const member of members) {
+    const access = await admitSubmitter(caller, member.parsed.repo);
+    if (!access.ok) {
+      app.log.warn("start-epic-set rejected: repo access", { repo: member.parsed.repo, status: access.status });
+      return { status: access.status, body: access.body };
+    }
+  }
   // Intra-set shared-base guard: admitPlan's rule 4 only inspects DURABLE `plans` rows, and S2
   // materializes none, so two members of THIS set reaching for the same custom integration branch
   // would both slip past it and silently defeat ADR 0003 rule 4. Track each admitted member's
@@ -218,7 +229,7 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
   // DEPENDENT behind its leading capability readiness-gate (seeded from its inbound edges), and
   // materialize the durable `plan_deps` edges. Idempotent — a re-submitted set neither double-starts
   // an epic nor re-seeds a gate nor duplicates an edge (see lowerAdmittedSet).
-  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys);
+  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller);
 
   app.log.info("epic set admitted + lowered", {
     epics: admitted.length,

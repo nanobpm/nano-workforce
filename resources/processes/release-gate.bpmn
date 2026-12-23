@@ -47,7 +47,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="release-approval" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
         <zeebe:ioMapping>
           <zeebe:output source="=if (is defined(releaseDecision)) then releaseDecision else null" target="releaseDecision" />
           <zeebe:output source="=if (is defined(releaseTriage)) then releaseTriage else null" target="releaseTriage" />

@@ -28,6 +28,9 @@
           <nano:extend name="prNumber" type="integer" />
           <nano:extend name="prUrl" type="string" />
           <nano:extend name="prKey" type="string" />
+          <nano:extend name="submittedBy" type="string" optional="true" />
+          <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="round" type="integer" />
           <nano:extend name="maxRounds" type="integer" />
@@ -470,6 +473,9 @@
           <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
           <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
@@ -517,6 +523,9 @@
           <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
           <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
@@ -559,7 +568,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="issue-claim-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="claimResolution" />
           <zeebe:output source="=resolution = &#34;takeover&#34;" target="claimTakeover" />
@@ -714,7 +723,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="lock-drain-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="lockDrainResolution" />
           <zeebe:output source="=null" target="resolution" />
@@ -1000,6 +1009,9 @@
           <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
           <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
@@ -1030,6 +1042,9 @@
           <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
           <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
@@ -1149,6 +1164,9 @@
           <zeebe:input source="=if (is defined(conflictStrategyBrief)) then conflictStrategyBrief else null" target="guardConflictStrategyBrief" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
           <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
@@ -1164,6 +1182,9 @@
           <zeebe:output source="=guardConflictStrategyBrief" target="conflictStrategyBrief" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
           <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
@@ -1336,6 +1357,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="pr-escalation" />
         <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:input source="=question" target="question" />
           <zeebe:input source="=prKey" target="prKey" />
@@ -1387,6 +1409,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="merge-approval" />
         <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
         <zeebe:ioMapping>
           <zeebe:input source="=prKey" target="prKey" />
           <zeebe:output source="=0" target="huskRetries" />
@@ -1583,6 +1606,9 @@
           <zeebe:input source="=assessorVerdict" target="guardAssessorVerdict" />
           <zeebe:input source="=if is defined(scopeAnswer) then scopeAnswer else null" target="guardScopeAnswer" />
           <zeebe:input source="=if is defined(scopeAnsweredBy) then scopeAnsweredBy else null" target="guardScopeAnsweredBy" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:input source="=if is defined(scopeRulings) then scopeRulings else null" target="guardScopeRulings" />
           <zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />
           <zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />
@@ -1607,6 +1633,9 @@
           <zeebe:output source="=guardAbandonUrl" target="abandonUrl" />
           <zeebe:output source="=guardScopeAnswer" target="scopeAnswer" />
           <zeebe:output source="=guardScopeAnsweredBy" target="scopeAnsweredBy" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
           <zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />
           <zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />
@@ -1741,6 +1770,9 @@
           <zeebe:input source="=if is defined(scopeAdvisories) then scopeAdvisories else null" target="guardScopeAdvisories" />
           <zeebe:input source="=null" target="scopeRewordable" />
           <zeebe:input source="=null" target="scopeUncertain" />
+          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
+          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
+          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
           <zeebe:output source="=null" target="scopeAnswer" />
           <zeebe:output source="=null" target="scopeAnsweredBy" />
           <zeebe:output source="=guardScopeRulings" target="scopeRulings" />
@@ -1780,6 +1812,9 @@
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then (if guardScopeFixRound != null then guardScopeFixRound else 0) + 1 else guardScopeFixRound" target="scopeFixRound" />
           <zeebe:output source="=if scopeBlocked = true and (is defined(scopeRewordable) and scopeRewordable = true) then &#34;Scope-integrity gate (fix this before converging): &#34; + scopeBlockReason else null" target="adversarialFindings" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
+          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
+          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
+          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_scopeLive</bpmn:incoming>

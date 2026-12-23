@@ -1,0 +1,87 @@
+// Issue #1189 review: run attribution keys — delivery run keys are opaque and case-sensitive, GitHub
+// references are case-insensitive — and a PR's attribution follows its live stage instance.
+import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import type { DataLayer } from "@nanobpm/urban";
+import { assertEquals } from "#test-assert";
+import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
+
+function fakeData(): DataLayer {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
+  const layer = {
+    source: () => ({
+      db: {
+        run: (sql: string, params: unknown[]) => db.prepare(sql).run(...(params as never[])),
+        all: (sql: string, params: unknown[]) => db.prepare(sql).all(...(params as never[])),
+      },
+    }),
+  };
+  return layer as unknown as DataLayer;
+}
+
+const owner = (who: string) => ({ submittedBy: who, escalationAssignee: who, escalationCandidateGroup: "operators" });
+
+test("delivery run keys differing only in case keep separate attribution rows", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "delivery", subjectKey: "Release-A", processKey: "1" }, owner("alice"));
+  await recordSubmitter(data, { kind: "delivery", subjectKey: "release-a", processKey: "2" }, owner("bob"));
+  assertEquals(submitterOf(data, { kind: "delivery", subjectKey: "Release-A", processKey: "1" }), "alice");
+  assertEquals(submitterOf(data, { kind: "delivery", subjectKey: "release-a", processKey: "2" }), "bob");
+});
+
+test("GitHub references are still case-insensitive", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "Acme/Api#3", processKey: "1" }, owner("alice"));
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }), "alice");
+});
+
+test("a PR's attribution follows its merge-stage successor instance", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }, owner("alice"));
+  await rebindSubmitter(data, { kind: "pr", subjectKey: "acme/api#3" }, "2");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "2" }), "alice");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }), null);
+  assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3" }, "acme/api").escalationAssignee, "alice");
+});
+
+test("issue #1189 review: a rebind scoped to the expected predecessor never re-points a stale launch's row", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "old" }, owner("alice"));
+  await rebindSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "pred" }, "succ");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "succ" }), null);
+  // The scoped handoff lookup reads a different launch's row as unknown → unassigned.
+  assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "pred" }, "acme/api").escalationAssignee, null);
+  await rebindSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "old" }, "succ");
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "succ" }), "alice");
+});
+
+test("issue #1189 review: a fresh ownerless enrollment clears the previous launch's submitter", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "1" }, owner("alice"));
+  await recordSubmitter(data, { kind: "pr", subjectKey: "acme/api#3", processKey: "2" }, ownerlessOwnership("acme/api"));
+  assertEquals(submitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
+  assertEquals(recordedOwnership(data, { kind: "pr", subjectKey: "acme/api#3" }, "acme/api").escalationAssignee, null);
+});
+
+test("issue #1189 review: staging a proposal never overwrites a live delivery run whose key looks staged", async () => {
+  const data = fakeData();
+  const digest = "abc123";
+  // A caller-chosen run key that equals the old in-kind staged namespace.
+  const live = { kind: "delivery" as const, subjectKey: `staged:${digest}`, processKey: "7" };
+  await recordSubmitter(data, live, owner("alice"));
+  await recordSubmitter(data, stagedRun(digest, 1), owner("mallory"));
+  assertEquals(submitterOf(data, live), "alice");
+  assertEquals(recordedOwnership(data, stagedRun(digest, 1), null).submittedBy, "mallory");
+});
+
+test("issue #1189 review: staged ownership is bound to the stage revision — a re-stage never inherits it", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, stagedRun("abc123", 4), owner("alice"));
+  // The same digest re-staged (any door) takes a newer seq: nothing recorded there, so it is ownerless.
+  const restaged = recordedOwnership(data, stagedRun("abc123", 5), "acme/api");
+  assertEquals(restaged.submittedBy, null);
+  assertEquals(restaged.escalationAssignee, null);
+  assertEquals(recordedOwnership(data, stagedRun("abc123", 4), null).submittedBy, "alice");
+});

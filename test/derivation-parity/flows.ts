@@ -50,6 +50,7 @@
 // A resumed run flips any parked model to a real `flow` once the corresponding
 // upstream construct lands and `@nanobpm/workflow` is bumped to carry it.
 
+import { ESCALATION_CANDIDATE_GROUPS_FEEL } from "../../app/escalationAssignee.ts";
 import { type DeclarativeFlow, defineFlow, envelope } from "@nanobpm/workflow";
 
 /** One model's port entry: the golden basename plus EITHER the derived flow
@@ -153,7 +154,7 @@ export const retroFlow: DeclarativeFlow = defineFlow(
       then: (b) => {
         b.human("conformance-escalation", {
           form: "conformance-escalation",
-          candidateGroups: "operators",
+          candidateGroups: ESCALATION_CANDIDATE_GROUPS_FEEL,
         });
         b.task("record-conformance-ack", {
           jobType: "pr.conformance-ack",

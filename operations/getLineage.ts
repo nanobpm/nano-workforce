@@ -9,7 +9,9 @@
 //
 // The optional shared-secret guard stays HERE (the runtime does not enforce OpenAPI `security`):
 // when NANO_PR_WEBHOOK_SECRET is set, callers must present it via the x-hook-secret header.
+import type { DataLayer } from "@nanobpm/urban";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
+import { submitterOf } from "../app/identity.ts";
 import { getLineage, type LineageThread, listLineage } from "../app/lineage.ts";
 import { envVar } from "../app/version.ts";
 import type { LineageThreadView } from "../nano-generated/api-io.d.ts";
@@ -26,15 +28,16 @@ export default defineOperation("getLineage", async ({ query, req }, app) => {
   const root = typeof rawRoot === "string" ? rawRoot.trim() : "";
   if (root) {
     const thread = await getLineage(app.data, root);
-    const threads = thread ? [lineageWire(thread)] : [];
+    const threads = thread ? [lineageWire(app.data, thread)] : [];
     return { status: 200, body: { ...listEnvelope(threads) } };
   }
-  const threads = (await listLineage(app.data)).map(lineageWire);
+  const threads = (await listLineage(app.data)).map((t) => lineageWire(app.data, t));
   return { status: 200, body: { ...listEnvelope(threads) } };
 });
 
 /** A lineage thread on the wire: the engine key as the canonical `processInstanceKey`, on the
  *  thread and on each of its PRs (#972). */
-function lineageWire(thread: LineageThread): LineageThreadView {
-  return { ...withProcessInstanceKey(thread), prs: thread.prs.map(withProcessInstanceKey) };
+function lineageWire(data: DataLayer, thread: LineageThread): LineageThreadView {
+  // Issue #1189: who submitted the origin request.
+  return { ...withProcessInstanceKey(thread), submittedBy: submitterOf(data, { kind: thread.kind, subjectKey: thread.rootRequestKey }), prs: thread.prs.map(withProcessInstanceKey) };
 }

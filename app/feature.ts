@@ -30,6 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -830,6 +831,8 @@ export { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock };
  *  read OUTSIDE the per-repo lock, so the lock is held only for the critical section; `timings`
  *  collects per-phase latencies for the one per-start timing log line. */
 export interface StartFeatureOptions {
+  /** Issue #1189: who submitted the run and who owns its escalations (from the verified caller). */
+  ownership?: EscalationOwnership;
   prefetched?: { title: string | null; labels: string[] };
   timings?: StartTimings;
   /** Issue #1409: the epic this run joins (a follow-up dispatched from an epic's run). */
@@ -1342,7 +1345,10 @@ async function startFeatureSerialized(
     // Bound on one "wait" answer to the issue-claim lock warning (issue #1349): the `claim-wait`
     // subprocess's timer boundary re-escalates once it runs out.
     claimWaitTimeout: CLAIM_WAIT_TIMEOUT,
-    escalationAssignee: null,
+    escalationAssignee: opts.ownership?.escalationAssignee ?? null,
+    // Issue #1189: the submitter and the repo team that may answer this run's escalations.
+    submittedBy: opts.ownership?.submittedBy ?? null,
+    escalationCandidateGroup: opts.ownership?.escalationCandidateGroup ?? DEFAULT_ESCALATION_GROUP,
     // Agent-task liveness SLA (issue #849): bounds the implement-cell's external agent task
     // (`implement-task`) — its interrupting timer boundary evaluates `=agentSlaTimeout` at timer
     // creation, so a hung or looping implementation agent escalates instead of parking forever.

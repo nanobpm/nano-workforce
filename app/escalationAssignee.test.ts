@@ -17,7 +17,7 @@ import { after, test } from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
-import { ESCALATION_ASSIGNEE_FEEL } from "./escalationAssignee.ts";
+import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 
 const engines: WasmEngineClient[] = [];
@@ -127,4 +127,93 @@ test("the delivery-graph compiler's human node parks in the shared cell, whose t
   const exprs = assigneeExpressions(readFileSync("resources/processes/delivery-human.bpmn", "utf8"));
   assert(exprs.length > 0, "the cell's human task carries an assignee");
   for (const e of exprs) assertEquals(e, ESCALATION_ASSIGNEE_FEEL);
+});
+
+// Issue #1189: escalations are offered to the repo's team. Every candidate-group expression is the ONE
+// canonical ESCALATION_CANDIDATE_GROUPS_FEEL, and it never raises an incident (unset → `operators`).
+function candidateGroupExpressions(xml: string): string[] {
+  return [...xml.matchAll(/\bcandidateGroups=(?:"([^"]*)"|'([^']*)')/g)].map((m) => unescapeXmlAttr(m[1] ?? m[2] ?? ""));
+}
+
+function groupProbe(): string {
+  const attr = ESCALATION_CANDIDATE_GROUPS_FEEL.replaceAll("&", "&amp;").replaceAll('"', "&#34;");
+  return probeProcess("groupProbe", ESCALATION_ASSIGNEE_FEEL).replace(/candidateGroups="operators"/, `candidateGroups="${attr}"`);
+}
+
+for (const shape of [
+  { label: "absent", vars: {}, group: "operators" },
+  { label: "null", vars: { escalationCandidateGroup: null }, group: "operators" },
+  { label: "blank", vars: { escalationCandidateGroup: "  " }, group: "operators" },
+  { label: "set", vars: { escalationCandidateGroup: "nanobpm:nwf" }, group: "nanobpm:nwf" },
+]) {
+  test(`canonical escalation candidate group (${shape.label}) offers the task to ${shape.group}, never an incident`, async () => {
+    const engine = await bootWith(groupProbe(), "group-probe.bpmn");
+    await engine.createInstance({ processDefinitionId: "groupProbe", awaitCompletion: false, variables: shape.vars });
+    await settle(engine, async () => (await engine.openUserTasks()).length > 0 || (await engine.searchIncidents()).length > 0);
+    assertEquals((await engine.searchIncidents()).length, 0, "no incident");
+    assertEquals((await engine.searchUserTasks({ candidateGroup: shape.group })).length, 1, `offered to ${shape.group}`);
+  });
+}
+
+test("every candidate-group expression (hand-authored and compiled) is the canonical ESCALATION_CANDIDATE_GROUPS_FEEL", async () => {
+  const dir = "resources/processes";
+  let n = 0;
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".bpmn"))) {
+    for (const expr of candidateGroupExpressions(readFileSync(`${dir}/${f}`, "utf8"))) {
+      n++;
+      assertEquals(expr, ESCALATION_CANDIDATE_GROUPS_FEEL, `${f}: candidateGroups drifted`);
+    }
+  }
+  assert(n >= 10, `expected the escalation tasks to be scanned; found ${n}`);
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }], edges: [] });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  // Since the shared delivery-human cell, the compiled human node is a call activity: it must pass
+  // escalationCandidateGroup into the cell, and the cell must assign with the canonical expression.
+  const call = /<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/.exec(r.bpmn)?.[0] ?? "";
+  assert(/processId="delivery-human"/.test(call), "the compiled human node calls the shared delivery-human cell");
+  assert(
+    /<zeebe:input\b[^>]*\btarget="escalationCandidateGroup"/.test(call),
+    "the compiled human call activity passes escalationCandidateGroup into the shared cell",
+  );
+  const cellExprs = candidateGroupExpressions(readFileSync(`${dir}/delivery-human.bpmn`, "utf8"));
+  assert(cellExprs.length > 0, "the shared delivery-human cell carries candidate groups");
+  for (const e of cellExprs) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
+  // Any compiled user task that still carries a candidate-group expression must be canonical.
+  for (const e of candidateGroupExpressions(r.bpmn)) assertEquals(e, ESCALATION_CANDIDATE_GROUPS_FEEL);
+});
+
+// Issue #1189 review: a user task with NO assignmentDefinition is invisible to the expression guards
+// above (there is no expression to compare), yet it is offered to nobody's team and ignores the
+// submitter. Every hand-authored and compiled user task must carry both canonical expressions.
+// The submitter-owned escalations of a PR run: these must also carry the assignee (the submitter).
+const SUBMITTER_OWNED_TASKS: ReadonlySet<string> = new Set(["wait-answer", "merge-approval", "wait-merge-answer", "escalation"]);
+
+function userTasksMissingAssignment(xml: string): string[] {
+  const missing: string[] = [];
+  for (const m of xml.matchAll(/<bpmn:userTask\b([^>]*?)(?:\/>|>([\s\S]*?)<\/bpmn:userTask>)/g)) {
+    const id = /\bid="([^"]+)"/.exec(m[1] ?? "")?.[1] ?? "?";
+    const def = /<zeebe:assignmentDefinition\b[^>]*>/.exec(m[2] ?? "")?.[0] ?? "";
+    if (!/\bcandidateGroups=/.test(def)) missing.push(id);
+    else if (SUBMITTER_OWNED_TASKS.has(id) && !/\bassignee=/.test(def)) missing.push(`${id} (assignee)`);
+  }
+  return missing;
+}
+
+test("every user task (hand-authored and compiled) carries an assignmentDefinition (submitter-owned ones with the assignee)", async () => {
+  const dir = "resources/processes";
+  const missing: string[] = [];
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".bpmn"))) {
+    for (const id of userTasksMissingAssignment(readFileSync(`${dir}/${f}`, "utf8"))) missing.push(`${f}#${id}`);
+  }
+  assertEquals(missing, [], `user tasks without a canonical assignmentDefinition: ${missing.join(", ")}`);
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve?" } }], edges: [] });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  assertEquals(userTasksMissingAssignment(r.bpmn), []);
+});
+
+test("the missing-assignment guard catches a user task without an assignmentDefinition", () => {
+  const xml = '<bpmn:userTask id="t"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>';
+  assertEquals(userTasksMissingAssignment(xml), ["t"]);
+  const groupsOnly = '<bpmn:userTask id="wait-answer"><bpmn:extensionElements><zeebe:assignmentDefinition candidateGroups="x" /></bpmn:extensionElements></bpmn:userTask>';
+  assertEquals(userTasksMissingAssignment(groupsOnly), ["wait-answer (assignee)"]);
 });

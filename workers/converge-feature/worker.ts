@@ -13,6 +13,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { featureRuns } from "../../app/feature.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { recordedOwnership } from "../../app/identity.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { submitPr } from "../../app/prSubmit.ts";
 import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
@@ -64,7 +65,10 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   // so the steering survives the worker/poller interleaving.
   const rowInstructions = featureRow?.custom_instructions;
   const customInstructions = typeof rowInstructions === "string" && rowInstructions.trim() !== "" ? rowInstructions : null;
-  await submitPr(app.data, app.engine, parsed, [], MAX_ROUNDS, false, featureKey, humanApproval, autoResolve, autoMerge, null, null, customInstructions);
+  // Issue #1189 review: the convergence loop continues the feature's submission — carry its recorded
+  // submitter/team ownership onto the enrolled PR (unrecorded → unassigned, the repo's group).
+  const ownership = recordedOwnership(app.data, { kind: "feature", subjectKey: featureKey }, parsed.repo);
+  await submitPr(app.data, app.engine, parsed, [], MAX_ROUNDS, false, featureKey, humanApproval, autoResolve, autoMerge, null, null, customInstructions, null, false, true, ownership);
   app.log.info("converge-feature: enrolled PR into convergence loop", {
     featureKey,
     prKey: parsed.prKey,

@@ -21,6 +21,7 @@ import {
   buildProposalRow,
   proposalLogicalKey,
   proposalReviewUrl,
+  type StageAttribution,
   stageProposal,
 } from "./deliveryGraphProposals.ts";
 import { deliveryGraphDigest } from "./deliveryRunner.ts";
@@ -44,6 +45,8 @@ export interface StagedResult {
   superseded: string[];
   /** How many OTHER live staged proposals remain after this stage — potential orphaned siblings. */
   siblingsStaged: number;
+  /** The `stage_seq` this stage wrote (see `StageOutcome.writtenSeq`). */
+  stageSeq: number;
 }
 
 /** A rejected compile — the `CompileDeliveryGraphErrors` body, verbatim from the compiler. */
@@ -68,6 +71,7 @@ export async function compileAndStageDeliveryGraph(
   graph: unknown,
   graphJson: string,
   origin: string,
+  attribute?: StageAttribution,
 ): Promise<StagedResult | StageErrors> {
   const result = await compileDeliveryGraphSemantic(graph);
   if (!result.ok) {
@@ -99,6 +103,7 @@ export async function compileAndStageDeliveryGraph(
       sideEffectCount: result.sideEffects.length,
       sideEffecting: result.sideEffects.length > 0,
     }),
+    attribute,
   );
 
   return {
@@ -121,5 +126,6 @@ export async function compileAndStageDeliveryGraph(
     sideEffectCount: result.sideEffects.length,
     superseded: outcome.superseded,
     siblingsStaged: outcome.siblingsStaged,
+    stageSeq: outcome.writtenSeq,
   };
 }

@@ -877,6 +877,45 @@ test("#1059 runDeliveryGraph echoes `effective` derived from the EXACT seeded va
   }
 });
 
+test("issue #1189 review: the staged escalation candidate group is seeded at the run root (absent → not seeded)", async () => {
+  for (const escalationCandidateGroup of [undefined, "acme:api"]) {
+    let captured: Record<string, unknown> | undefined;
+    const engine = {
+      deployResources: async () => [],
+      createInstance: async (args: { variables: Record<string, unknown> }) => {
+        captured = args.variables;
+        return { processInstanceKey: "557" };
+      },
+    };
+    const r = await runDeliveryGraph(engine, GRAPH, { repoless: true, escalationCandidateGroup });
+    assert(r.ok && captured, "launched");
+    assertEquals(captured.escalationCandidateGroup, escalationCandidateGroup);
+  }
+});
+
+test("issue #1189 review: the submitter assignee is seeded at the run root (absent/blank → not seeded)", async () => {
+  for (const [escalationAssignee, expected] of [[undefined, undefined], ["  ", undefined], [" alice ", "alice"]] as const) {
+    let captured: Record<string, unknown> | undefined;
+    const engine = {
+      deployResources: async () => [],
+      createInstance: async (args: { variables: Record<string, unknown> }) => {
+        captured = args.variables;
+        return { processInstanceKey: "558" };
+      },
+    };
+    const r = await runDeliveryGraph(engine, GRAPH, { repoless: true, escalationAssignee });
+    assert(r.ok && captured, "launched");
+    assertEquals(captured.escalationAssignee, expected);
+  }
+});
+
+test("issue #1189 review: EVERY compiled escalation user task binds the canonical submitter assignee", async () => {
+  const { bpmn } = await prepareOk(GRAPH);
+  const defs = bpmn.match(/<zeebe:assignmentDefinition[^>]*>/g) ?? [];
+  assert(defs.length > 0, "the graph compiles at least one escalation user task");
+  for (const d of defs) assert(/\sassignee=['"]/.test(d), `unassigned escalation task: ${d}`);
+});
+
 test("two runs of the same graph get DISTINCT agent branches; a relaunch of one run re-derives the SAME branch (#1175)", async () => {
   const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
   const a = await prepareOk(GRAPH);

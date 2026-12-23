@@ -28,12 +28,13 @@
 
 import { completeEscalationAsHuman } from "../app/agentCompletion.ts";
 import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
+import { attributionOf } from "../app/identity.ts";
 import { userTasks } from "../app/userTasks.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-export default defineOperation("completeUserTask", async ({ body }, app) => {
+export default defineOperation("completeUserTask", async ({ body, caller }, app) => {
   if (!body || typeof body !== "object") {
     app.log.warn("complete-user-task rejected: missing request body");
     return { status: 400, body: { ok: false, error: "userTaskKey and variables are required" } };
@@ -47,9 +48,9 @@ export default defineOperation("completeUserTask", async ({ body }, app) => {
     return { status: 400, body: { ok: false, error: "variables must be an object" } };
   }
 
-  // The completing operator, for the attribution ledger. Optional — the UI has no per-operator auth,
-  // so default to a generic handle rather than blocking the completion.
-  const operatorId = str(body.operator) || "operator";
+  // Who answered (issue #1189): ALWAYS the verified caller (a username or client id), never the
+  // request body. With auth disabled this is the single anonymous operator, `operator`.
+  const operatorId = attributionOf(caller);
 
   const r = await completeEscalationAsHuman(app.data, app.engine, {
     userTaskKey,
@@ -57,6 +58,7 @@ export default defineOperation("completeUserTask", async ({ body }, app) => {
     variables,
     // Issue #1479: a task the read model has not projected is located via the paged engine sweep.
     processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
+    caller,
   });
   if (r.ok) {
     // Reconcile this operation's OWN action immediately: drop the read-model row so the Tasks page
@@ -74,6 +76,10 @@ export default defineOperation("completeUserTask", async ({ body }, app) => {
     }
     app.log.info("operator completed user task", { userTaskKey, elementId: r.elementId });
     return { status: 200, body: { ok: true, completionId: r.completionId, elementId: r.elementId } };
+  }
+  if (r.forbidden) {
+    app.log.warn("complete-user-task: forbidden", { userTaskKey, caller: operatorId });
+    return { status: 403, body: { ...r.forbidden.body, ok: false, error: "forbidden: not the assignee, a candidate, or an operator" } };
   }
   const status = r.reason === "no open completable task" ? 404 : 400;
   app.log.warn("complete-user-task: not completed", { userTaskKey, reason: r.reason });

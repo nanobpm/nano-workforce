@@ -5,6 +5,7 @@
 // dispatches nothing; a dispatch-side refusal leaves the proposal staged. The non-operator refusal
 // (it is off the agent MCP surface and an operator-audience CLI command) is pinned at the spec level
 // in `app/mcpExclusions.test.ts` / `app/cliExtension.test.ts`.
+import type { Caller } from "@nanobpm/urban/runtime";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,7 +16,9 @@ import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
 import { noopLog } from "../test/log.ts";
-import { dispatchStagedProposal } from "./dispatchDeliveryGraph.ts";
+import { deliveryGraphRepoScope, dispatchStagedProposal, routingRepository, unresolvedRepoRefusal } from "./dispatchDeliveryGraph.ts";
+import { RepoAccessChecker, recordedOwnership, stagedRun, submitterUpsert } from "../app/identity.ts";
+import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 
@@ -120,4 +123,138 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
     assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
     assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
   });
+
+  test("issue #1189 review: a user without write access to EVERY effective repository (run-level + per-node) is refused (403) before anything launches", async () => {
+    const app = await boot();
+    const graph = {
+      name: "cross-repo",
+      nodes: [
+        { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "implement", repository: "acme/one" } },
+        { id: "b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "implement" } },
+      ],
+      edges: [{ from: "a", to: "b" }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok);
+    const checked: string[] = [];
+    const checker = new RepoAccessChecker({
+      reader: (repo) => {
+        checked.push(repo);
+        return Promise.resolve(repo === "acme/one" ? "read" : "write");
+      },
+    });
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const res = await dispatchStagedProposal(edge, { digest: staged.digest, repository: "acme/two", baseBranch: "main" }, undefined, alice, checker);
+    assert.equal(res.status, 403);
+    assert.equal(res.body.ok, false);
+    assert.deepEqual(checked.sort(), ["acme/one", "acme/two"]);
+    assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
+  });
+
+  test("issue #1189 review: a connector-only graph's literal PR target repository is write-access checked (403) before launch", async () => {
+    const app = await boot();
+    const graph = {
+      name: "land existing pr",
+      nodes: [{ id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "acme/locked#7" }, dedupeKey: "land-7" } }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok);
+    const checked: string[] = [];
+    const checker = new RepoAccessChecker({
+      reader: (repo) => {
+        checked.push(repo);
+        return Promise.resolve("read");
+      },
+    });
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const res = await dispatchStagedProposal(edge, { digest: staged.digest, repoless: true }, undefined, alice, checker);
+    assert.equal(res.status, 403);
+    assert.deepEqual(checked, ["acme/locked"]);
+    assert.equal((await deliveryGraphRuns(app.db).all()).length, 0);
+    assert.equal((await deliveryGraphProposals(app.db).get(staged.digest))?.status, "staged");
+  });
+
+  test("issue #1189 review: an unresolvable late-bound converge PR is refused only for a user whose access is checked", async () => {
+    const app = await boot();
+    const graph = {
+      name: "human hands over a pr",
+      nodes: [
+        { id: "pick", kind: "human", human: { prompt: "paste the PR to land" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "pick.pr" }, dedupeKey: "land" } },
+      ],
+      edges: [{ from: "pick.pr", to: "land" }],
+    };
+    const staged = await compileAndStageDeliveryGraph(app.db, graph, JSON.stringify(graph), "http://localhost");
+    assert.ok(staged.ok, JSON.stringify(staged));
+    const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
+    const alice = { kind: "user" as const, username: "alice", login: "alice", roles: ["operator"], groups: [], claims: {} };
+    const refused = await dispatchStagedProposal(edge, { digest: staged.digest, repoless: true }, undefined, alice);
+    assert.equal(refused.status, 400);
+    // Auth off: admission passes and the dispatch reaches the launch (stubbed to stop there).
+    const launching = {
+      data: app.db,
+      log: noopLog(),
+      engine: {
+        deployResources: () => Promise.reject(new Error("launch reached")),
+      },
+    } as unknown as AppApi;
+    for (const caller of [undefined, { kind: "anonymous" as const, roles: [], groups: [], claims: {} }]) {
+      await assert.rejects(dispatchStagedProposal(launching, { digest: staged.digest, repoless: true }, undefined, caller as never), /launch reached/);
+    }
+  });
+
+  test("issue #1189 review: a staging attribution commits atomically with the revision (dispatchable ⇒ attributed)", async () => {
+    const app = await boot();
+    const staged = await compileAndStageDeliveryGraph(app.db, HUMAN_ONLY, JSON.stringify(HUMAN_ONLY), "http://localhost", (digest, seq) =>
+      submitterUpsert(stagedRun(digest, seq), { submittedBy: "alice", escalationAssignee: "alice", escalationCandidateGroup: null }),
+    );
+    assert.ok(staged.ok);
+    const owner = recordedOwnership(app.db, stagedRun(staged.digest, staged.stageSeq), null);
+    assert.equal(owner.submittedBy, "alice");
+    assert.equal(owner.escalationAssignee, "alice");
+  });
+});
+
+test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node kind, admitted per auth mode", () => {
+  const agent = (id: string, prompt: string, repository?: string) => ({ id, kind: "agent", agent: { jobType: "senior:feature", prompt, ...(repository ? { repository } : {}) } });
+  const connector = (id: string, pr: string, target = "converge") => ({ id, kind: "connector", connector: { target, payload: { pr } } });
+  const g = (nodes: unknown[]) => ({ name: "g", nodes }) as unknown as DeliveryGraph;
+  const user = { kind: "user", username: "alice", login: "alice", roles: [], groups: [], claims: {} } as unknown as Caller;
+  const anonymous = { kind: "anonymous", roles: [], groups: [], claims: {} } as unknown as Caller;
+  const rows: { name: string; nodes: unknown[]; opts?: { repository?: string; baseBranch?: string; repoless?: boolean }; repos: string[]; unresolved: string[] }[] = [
+    { name: "agent checkout", nodes: [agent("a", "Implement it", "acme/api")], repos: ["acme/api"], unresolved: [] },
+    { name: "agent run-level checkout", nodes: [agent("a", "Implement it")], opts: { repository: "acme/web", baseBranch: "main" }, repos: ["acme/web"], unresolved: [] },
+    { name: "agent same-repo claim", nodes: [agent("a", "Fixes #4", "acme/api")], repos: ["acme/api"], unresolved: [] },
+    { name: "agent cross-repo claim", nodes: [agent("a", "Implement it. Closes acme/other#9", "acme/api")], repos: ["acme/api", "acme/other"], unresolved: [] },
+    { name: "repoless agent cross-repo claim", nodes: [agent("a", "Closes acme/other#9")], repos: ["acme/other"], unresolved: [] },
+    { name: "sequenced issues (agent per issue)", nodes: [agent("s1", "Closes #1", "acme/api"), agent("s2", "Closes acme/web#2", "acme/api")], repos: ["acme/api", "acme/web"], unresolved: [] },
+    { name: "connector literal PR", nodes: [connector("c", "acme/api#3", "converge-merge")], repos: ["acme/api"], unresolved: [] },
+    { name: "connector bound to an agent's PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], repos: ["acme/api"], unresolved: [] },
+    { name: "connector bound to an agent's ALTERNATE PR fact", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.otherPr")], repos: ["acme/api"], unresolved: ["c"] },
+    { name: "connector bound to a non-agent fact", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, connector("c", "w.pr")], repos: [], unresolved: ["c"] },
+    { name: "connector bound to a repoless agent", nodes: [agent("open", "Implement it"), connector("c", "open.pr")], repos: [], unresolved: ["c"] },
+    { name: "repoless run: connector bound to a declared-repo agent's PR", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], opts: { repoless: true }, repos: ["acme/api"], unresolved: ["c"] },
+    { name: "repoless run: connector literal PR", nodes: [connector("c", "acme/api#3")], opts: { repoless: true }, repos: ["acme/api"], unresolved: [] },
+    { name: "non-converge connector", nodes: [{ id: "c", kind: "connector", connector: { target: "slack", payload: {} } }], repos: [], unresolved: [] },
+    { name: "wait + human act on no repository", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, { id: "h", kind: "human" }], repos: [], unresolved: [] },
+  ];
+  for (const row of rows) {
+    const scope = deliveryGraphRepoScope(g(row.nodes), row.opts ?? {});
+    assert.deepEqual([...scope.repos].sort(), row.repos, `${row.name}: repos`);
+    assert.deepEqual(scope.unresolved, row.unresolved, `${row.name}: unresolved`);
+    // Auth disabled: never refused (behaviour unchanged). Auth enabled: refused iff any node is unresolved.
+    assert.equal(unresolvedRepoRefusal(scope, undefined), null, `${row.name}: auth off (no caller)`);
+    assert.equal(unresolvedRepoRefusal(scope, anonymous), null, `${row.name}: auth off (anonymous)`);
+    assert.equal(unresolvedRepoRefusal(scope, user) !== null, row.unresolved.length > 0, `${row.name}: auth on`);
+  }
+});
+
+test("issue #1189 review: escalations route on the single effective repository (digest-only sequences declare it per node)", () => {
+  assert.equal(routingRepository(new Set(["acme/api"])), "acme/api");
+  assert.equal(routingRepository(new Set(["acme/api", "ACME/api"])), "ACME/api");
+  assert.equal(routingRepository(new Set(["acme/api", "acme/web"])), null);
+  assert.equal(routingRepository(new Set()), null);
 });

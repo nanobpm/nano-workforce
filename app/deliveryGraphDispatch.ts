@@ -115,6 +115,10 @@ async function upsertBranchScope(
   else await scopes.update(row.run_key, { branch_scope: row.branch_scope, updated_at: row.updated_at });
 }
 
+/** A pre-launch hook: called with the claimed run key after the claim and approval fence are won and
+ *  before the engine instance starts. It may return the escalation ownership to launch with. */
+export type BeforeLaunch = (runKey: string) => Promise<{ escalationAssignee: string | null; escalationCandidateGroup: string | null } | undefined>;
+
 /** Dispatch a delivery graph as a running engine-native process — the operator action. Re-validates
  * and re-compiles the (already-staged) graph to derive its content digest + run-row shape, then
  * launches it through the durable at-most-once fence. Idempotent: a re-dispatch of an already-running
@@ -122,7 +126,7 @@ async function upsertBranchScope(
 export async function dispatchDeliveryGraphRun(
   app: Pick<AppApi, "data" | "engine" | "log">,
   graph: unknown,
-  options: { runKey?: string | null; title?: string | null; repository?: string | null; baseBranch?: string | null; repoless?: boolean; expectedDigest?: string | null; launchFence?: LaunchFence } & DeliveryRunTimeouts = {},
+  options: { runKey?: string | null; title?: string | null; repository?: string | null; baseBranch?: string | null; repoless?: boolean; expectedDigest?: string | null; launchFence?: LaunchFence; beforeLaunch?: BeforeLaunch } & DeliveryRunTimeouts = {},
 ): Promise<DispatchDeliveryGraphResult> {
   const validationErrors = validateDeliveryGraph(graph);
   if (validationErrors.length > 0) {
@@ -368,7 +372,27 @@ export async function dispatchDeliveryGraphRun(
       };
     }
   }
+  // Pre-launch hook (issue #1189 review): runs once the claim AND the approval fence are ours but before
+  // the engine starts, so per-launch state (the submitter) is durable before any node of the instance can
+  // read it; its escalation ownership is the snapshot the instance launches with.
+  let ownership: Pick<DeliveryRunTimeouts, "escalationAssignee" | "escalationCandidateGroup"> = {
+    escalationAssignee: options.escalationAssignee,
+    escalationCandidateGroup: options.escalationCandidateGroup,
+  };
   let launchSucceeded = false;
+  // Runs only AFTER a stale re-claim's possibly-live original is reconciled (cancelled) and BEFORE the
+  // replacement starts: a failed reconcile reverts to the stale claim with the original's attribution
+  // untouched, so a still-live original is never re-attributed to this caller.
+  const runBeforeLaunch = async () => {
+    if (!options.beforeLaunch) return;
+    // Best-effort: attribution must never strand a won claim (the caller's defaults stand).
+    try {
+      const o = await options.beforeLaunch(runKey);
+      if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
+    } catch (err) {
+      app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
+    }
+  };
   try {
     return await launchClaimed();
   } finally {
@@ -439,6 +463,7 @@ export async function dispatchDeliveryGraphRun(
       throw err;
     }
   }
+  await runBeforeLaunch();
   // The claim is ours — persist THIS run's lossless identity so a later same-key short-circuit can prove
   // the running run is this exact graph. Upsert: a relaunch off a persisted (e.g. failed) row under an
   // explicit key may carry a different graph, so overwrite the stored fingerprint. This runs AFTER the
@@ -490,7 +515,8 @@ export async function dispatchDeliveryGraphRun(
       probeTimeout: options.probeTimeout,
       escalationSlaTimeout: options.escalationSlaTimeout,
       probePollEvery: options.probePollEvery,
-      escalationAssignee: options.escalationAssignee,
+      escalationAssignee: ownership.escalationAssignee,
+      escalationCandidateGroup: ownership.escalationCandidateGroup,
       // Host-git provisioning (#684/#686/#729): forward the run-level repo/base so the runner seeds the
       // `io.nanobpm.agentTask.repository` isolation envelope onto every agent cell's job. The envelope is
       // REQUIRED unless the run is EXPLICITLY `repoless` — an unresolved repo/base on a non-`repoless`

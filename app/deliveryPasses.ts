@@ -15,6 +15,7 @@ import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { gatherHierarchyElementInstances } from "./escalationPasses.ts";
 import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, FEATURE_TERMINAL_STATUSES, type FeatureRunStatus, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { MISSING_PR_STATUS } from "./gatePasses.ts";
+import { recordedOwnership } from "./identity.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
 import { type Plan, plans, plansTracking, planTasks } from "./plan.ts";
@@ -261,6 +262,12 @@ export async function pollFeatureDelivery(
             null,
             null,
             typeof run.custom_instructions === "string" ? run.custom_instructions : null,
+            null,
+            false,
+            true,
+            // Issue #1189: a poller-first FIRST enrollment is the feature's own PR, so it carries the
+            // feature submitter (as `converge-feature` would); a partial-enrollment repair keeps the PR's.
+            trackedPr == null ? recordedOwnership(data, { kind: "feature", subjectKey: run.feature_key }, parsed.repo) : null,
           );
           // This pass itself (re-)enrolled the PR loop: re-pin the CAS below to the loop it installed,
           // so only a CONCURRENT swap (not our own enrollment) voids the write.

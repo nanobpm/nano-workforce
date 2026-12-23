@@ -593,6 +593,20 @@ test("invalid-fact-name: AGENT emits named `adopted`/`goalMet` are reserved — 
   }
 });
 
+for (const name of ["escalationAssignee", "escalationCandidateGroup"]) {
+  for (const node of [
+    { id: "a", kind: "agent" as const, agent: { jobType: "j" } },
+    { id: "c", kind: "connector" as const, connector: { target: "slack:#a" } },
+  ]) {
+    test(`invalid-fact-name: a ${node.kind} emit named \`${name}\` is reserved — it would decide the escalation assignee (PR #1908)`, () => {
+      const errors = validateDeliveryGraph({ nodes: [{ ...node, emits: [{ name, type: "string" }] }] });
+      const err = hasCode(errors, "invalid-fact-name");
+      assertEquals(err.path, "nodes[0].emits[0].name", `a ${node.kind} emitting '${name}' is rejected`);
+      assert(err.message.includes("reserved"), `emit '${name}' names the reserved collision, got: ${err.message}`);
+    });
+  }
+}
+
 test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config name (`target`), and vice versa (r4181322008)", () => {
   // Regression guard (PR #863 Copilot Medium, thread r4181322008): the reserved set reserves only the
   // node's OWN kind's config. An agent seeds no `target`/`payload`/`dedupeKey` (connector-only), so an

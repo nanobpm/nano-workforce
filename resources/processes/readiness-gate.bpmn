@@ -211,7 +211,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="readiness-escalation" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
         <zeebe:ioMapping>
           <zeebe:output source="=resolution" target="readinessResolution" />
           <zeebe:output source="=null" target="resolution" />

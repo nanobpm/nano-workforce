@@ -28,6 +28,7 @@ import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { parsePr } from "./prParse.ts";
 import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
@@ -65,6 +66,9 @@ export interface DeliveryRunTimeouts {
   probePollEvery?: string;
   /** Optional explicit assignee for `human` nodes + escalation tasks (else candidate-group routed). */
   escalationAssignee?: string | null;
+  /** Optional candidate group for the run's escalation tasks (issue #1189), seeded as the run-root
+   *  `escalationCandidateGroup` the canonical candidateGroups FEEL reads (absent → `operators`). */
+  escalationCandidateGroup?: string | null;
   /** Opt-in escalation steward (issue #889): when true, this run's escalations (human nodes, service
    * node escalation twins, and any `converge*` connector's enrolled PR) become eligible for steward
    * auto-resolution. Seeded as a run-root variable and persisted on the `delivery_graph_runs` row. */
@@ -123,7 +127,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   activationGuidance?: (nodeId: string, repo: string | null, element: string) => { text: string };
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -141,7 +145,20 @@ type NodeInput =
   | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim?: AgentStepClaim; enrollment?: { target: string; dedupeKey: string; runKey: string } }
   | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
-  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[] };
+  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[]; targetRepo?: string | null };
+
+/** The ONE rule for the repository a `converge*` connector's PR lives in (issue #1189 review): a literal
+ *  `owner/name#N` / PR URL is its own repository; a late-bound PR bound to the producer's CANONICAL `pr`
+ *  fact (`<node>.pr`) is the producer agent's checkout repository (where it opens the PR — the post-push
+ *  reconcile refuses an agent-reported PR in any other repository); anything else is UNRESOLVED (`null`).
+ *  Shared by the dispatch write-access scope and the seeded `targetRepo` the cancel door checks. */
+export function convergeConnectorRepo(payloadPr: unknown, producerRepo: (nodeId: string) => string | null): string | null {
+  const raw = typeof payloadPr === "string" ? payloadPr.trim() : "";
+  const literal = parsePr(raw)?.repo ?? null;
+  if (literal !== null) return literal;
+  const dot = raw.lastIndexOf(".");
+  return dot > 0 && raw.slice(dot + 1) === "pr" ? producerRepo(raw.slice(0, dot)) : null;
+}
 
 /** A hold-to-end agent step's repo lock a downstream converge connector releases once its PR enrollment
  * is durable (issue #1372): the enrolled PR run is then the repo's in-flight holder (`implicitHolders`),
@@ -491,6 +508,7 @@ export async function prepareDeliveryGraph(
       lockHoldToEnd: holdToEnd.has(node.id),
       claimRepo: claimRepoByNodeId.get(node.id) ?? null,
       handoffLocks: handoffLocks.get(node.id),
+      targetRepo: node.kind === "connector" && isConvergeTarget(String(node.connector?.target ?? "").trim()) ? convergeConnectorRepo(node.connector?.payload?.pr, (id) => lockRepoByNodeId.get(id) ?? null) : undefined,
       guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
     });
     const seededInput = nodeInputs[element];
@@ -587,6 +605,10 @@ async function deployAndStart(
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
     autoResolveEscalations: options.autoResolveEscalations === true,
     autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
+    ...(options.escalationCandidateGroup?.trim() ? { escalationCandidateGroup: options.escalationCandidateGroup.trim() } : {}),
+    // Seed the submitter assignee at the run root too (issue #1189) so agent / connector / wait-node
+    // escalations inherit it, not only `human` nodes whose inputs copy it explicitly.
+    ...(options.escalationAssignee?.trim() ? { escalationAssignee: options.escalationAssignee.trim() } : {}),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and
@@ -1003,7 +1025,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; targetRepo?: string | null; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -1089,6 +1111,7 @@ function buildNodeInput(
         payload: node.connector.payload ?? null,
         timeout: isoDuration(node.connector.timeout, ctx.nodeTimeout),
         ...(ctx.handoffLocks && ctx.handoffLocks.length > 0 ? { handoffLocks: ctx.handoffLocks } : {}),
+        ...(ctx.targetRepo !== undefined ? { targetRepo: ctx.targetRepo } : {}),
       };
     default:
       return assertNever(node, "buildNodeInput");

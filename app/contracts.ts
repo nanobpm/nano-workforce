@@ -695,6 +695,29 @@ export const ENV_CONTRACTS = {
       "Per-hire opt-in master switch for the ACP permission-escalation bridge (issue #559, ADR 0056). When on ('1'/'true'/'on'/'yes'), an escalate-policy session/request_permission is bridged to a nano-workforce Tasks-inbox escalation and the operator's Allow/Deny answer is flowed back down the relay as a permission RESOLUTION. Default OFF → yolo auto-allow: no user task, no prompt. A yolo-policy request never reaches the bridge regardless.",
     default: "off",
   },
+  NANO_WORKFORCE_OPERATOR_ROLES: {
+    category: "env",
+    name: "NANO_WORKFORCE_OPERATOR_ROLES",
+    owner: "app/identity.ts",
+    semantics:
+      "Comma-separated role or group names (issue #1189) a verified caller must hold (any of) for the operator-only commands: ack, cancel, cancel-pr, incident retry and admin. Only enforced when Urban auth (OIDC) is enabled; with auth disabled every request is the anonymous single operator, unchanged.",
+    default: "operator",
+  },
+  NANO_WORKFORCE_REPO_GROUPS: {
+    category: "env",
+    name: "NANO_WORKFORCE_REPO_GROUPS",
+    owner: "app/identity.ts",
+    semantics:
+      'JSON object mapping `owner/repo` (or `owner/*`) to the candidate group of that repo\'s escalation user tasks (issue #1189), e.g. {"nanobpm/*":"nanobpm:nwf"}. Unmapped repos use the `operators` group.',
+  },
+  NANO_WORKFORCE_REPO_ACCESS_TTL_MS: {
+    category: "env",
+    name: "NANO_WORKFORCE_REPO_ACCESS_TTL_MS",
+    owner: "app/identity.ts",
+    semantics:
+      "How long (ms) a caller's GitHub repo write-access result is cached by the submit/cancel check (issue #1189).",
+    default: "300000",
+  },
 } as const satisfies Record<string, EnvContract>;
 
 /** The set of declared config-key names — the single typed vocabulary of env keys. */

@@ -871,3 +871,35 @@ test("#1222 review: the opened handoff still folds onto an unchanged PR snapshot
   await pollFeatureDelivery(data, STUB_ENGINE);
   assertEquals(stores.feature_runs[0].status, "merged");
 });
+
+test("issue #1189 review: a poller-first FIRST enrollment carries the feature's recorded submitter onto the PR loop", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#11", status: "converging", pr_key: "o/r#411", auto_merge: 0, delivery_label: null }];
+  stores.pull_requests = [];
+  const queried: unknown[][] = [];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) => {
+          if (!sql.includes("FROM run_submitters")) return [];
+          queried.push(params);
+          return params[0] === "feature" && params[1] === "o/r#11" ? [{ submitted_by: "alice", caller_kind: "user", process_key: null }] : [];
+        },
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let vars: Record<string, unknown> | undefined;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async (req: { variables?: Record<string, unknown> }) => {
+      vars = req.variables;
+      return { processInstanceKey: "pi-411" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(vars?.escalationAssignee, "alice", "the PR loop is assigned to the feature's submitter, not started unowned");
+  assertEquals(queried.some((p) => p[0] === "feature"), true);
+});

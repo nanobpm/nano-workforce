@@ -107,6 +107,30 @@ describe("acceptAssessment (issue #1699)", () => {
     assert.equal(w.completions[0].variables.assessmentResume, undefined);
   });
 
+  it("issue #1189: an unauthorized (or unverifiable) caller is refused before the marker is posted", async () => {
+    for (const refusal of [
+      { status: 403 as const, error: "forbidden" },
+      { status: 409 as const, error: "cannot verify task ownership: no open completable task" },
+    ]) {
+      const w = world("wait-answer");
+      const r = await acceptAssessment({ ...io(w), authorize: async () => refusal }, input);
+      assert.ok(!r.ok);
+      assert.equal(r.status, refusal.status);
+      assert.deepEqual(w.posts, [], "no GitHub marker before authorization");
+      assert.equal(w.completions.length, 0);
+    }
+  });
+
+  it("issue #1189: a completed-acceptance replay stays read-only and needs no task authorization", async () => {
+    const w = world("wait-answer");
+    assert.ok((await acceptAssessment(io(w), input)).ok);
+    w.task = world("wait-answer").task; // stale projection; the engine task is gone
+    const again = await acceptAssessment({ ...io(w), authorize: async () => ({ status: 409, error: "unverifiable" }) }, input);
+    assert.ok(again.ok);
+    assert.equal(again.outcome, "already-accepted");
+    assert.equal(w.posts.length, 1);
+  });
+
   it("concurrent head change before the write: refuses without a marker or a completion", async () => {
     const w = world("wait-answer", { head: OTHER });
     const r = await acceptAssessment(io(w), input);

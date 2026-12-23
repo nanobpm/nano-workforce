@@ -266,7 +266,8 @@ test("BPMN: the human node is a native SLA-bounded userTask backed by the generi
   assert(task, `${DELIVERY_HUMAN_ELEMENT} must be a <bpmn:userTask>`);
   assertStringIncludes(task![0], "<zeebe:userTask", "must be a native (Zeebe) user task");
   assertStringIncludes(task![0], `formId="${GENERIC_HUMAN_FORM}"`, "must attach the generic typed-emit form");
-  assertStringIncludes(task![0], 'candidateGroups="operators"', "must surface to operators");
+  assertStringIncludes(task![0], "candidateGroups=", "must carry a candidate group");
+  assertStringIncludes(task![0], "else [&#34;operators&#34;]", "must surface to operators by default (issue #1189)");
   // The interrupting SLA boundary timer bounds the node — it nags/times out, never silently wedges.
   const boundary = flat.match(
     new RegExp(`<bpmn:boundaryEvent\\b[^>]*\\battachedToRef="${DELIVERY_HUMAN_ELEMENT}"[\\s\\S]*?</bpmn:boundaryEvent>`),

@@ -39,7 +39,12 @@
 
 import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
+import { isConvergeTarget } from "../app/convergeTargets.ts";
+import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { parseIssue } from "../app/issueParse.ts";
+import { parsePr } from "../app/prParse.ts";
 import { closeCancelledRunEscalations, recordOperatorCancelProvenance } from "../app/prTermination.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
 import {
@@ -72,13 +77,113 @@ async function readEngineLiveness(app: AppApi, processInstanceKey: string): Prom
   }
 }
 
-export default defineOperation("cancelInstance", async ({ req, body }, app) => {
+export default defineOperation("cancelInstance", async ({ req, body, caller }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {
     app.log.warn("cancelInstance rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  return cancelTrackedRun(app, body, "/actions/cancel");
+  return cancelTrackedRun(app, body, "/actions/cancel", caller);
 });
+
+const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
+
+function repoOrNull(v: unknown): string | null {
+  return typeof v === "string" && REPO_RE.test(v.trim()) ? v.trim() : null;
+}
+
+/** Every repository a delivery-graph run's steps work on, from its seeded `nodeInputs` (each step's
+ *  repo lock and claim repo — the SAME resolution the runner uses to provision clones). `[]` only for a
+ *  genuinely repository-free (`repoless`) run; `undefined` when the variable cannot be read. */
+async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promise<string[] | undefined> {
+  try {
+    const rows = await app.engine.searchVariables({ processInstanceKey, name: "nodeInputs" });
+    if (rows.length === 0) return undefined;
+    const repos = new Set<string>();
+    for (const r of rows) {
+      const v: unknown = JSON.parse(r.value);
+      if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+      for (const input of Object.values(v)) {
+        if (!input || typeof input !== "object") continue;
+        const lock: unknown = Reflect.get(input, "lock");
+        const lockRepo = lock && typeof lock === "object" ? repoOrNull(Reflect.get(lock, "repo")) : null;
+        if (lockRepo) repos.add(lockRepo);
+        // The runner seeds the claim as `claim.repo` + `claim.targets[*].repo` (app/deliveryRunner.ts
+        // agentStepClaim) — read that nested shape, so every claimed repository is access-checked.
+        // A connector-only graph targeting an existing PR carries no lock or claim: its repository is
+        // the connector's `payload.pr` (app/deliveryRunner.ts buildNodeInput) — access-check it too.
+        // A converge connector's repository is its literal PR's, else the `targetRepo` the runner seeded
+        // from the ONE `convergeConnectorRepo` rule (the producer's checkout repository). Any connector
+        // whose own target stays unresolved fails the lookup — another step's repository never covers it.
+        const target: unknown = Reflect.get(input, "target");
+        if (typeof target === "string" && isConvergeTarget(target.trim())) {
+          const payload: unknown = Reflect.get(input, "payload");
+          const pr: unknown = payload && typeof payload === "object" ? Reflect.get(payload, "pr") : undefined;
+          const prRepo = (typeof pr === "string" ? (parsePr(pr.trim())?.repo ?? null) : null) ?? repoOrNull(Reflect.get(input, "targetRepo"));
+          if (prRepo) repos.add(prRepo);
+          else return undefined;
+        }
+        const claim: unknown = Reflect.get(input, "claim");
+        if (claim && typeof claim === "object") {
+          const claimRepo = repoOrNull(Reflect.get(claim, "repo"));
+          if (claimRepo) repos.add(claimRepo);
+          const targets: unknown = Reflect.get(claim, "targets");
+          if (Array.isArray(targets)) {
+            for (const t of targets) {
+              const tr = t && typeof t === "object" ? repoOrNull(Reflect.get(t, "repo")) : null;
+              if (tr) repos.add(tr);
+            }
+          }
+        }
+      }
+    }
+    return [...repos];
+  } catch {
+    return undefined;
+  }
+}
+
+/** The repositories a run works on, for the write-access check (issue #1189). Resolved from the
+ *  tracked run's metadata: the instance's `repo` variable, else the tracked row's `repo` / PR / issue
+ *  key, else (a delivery-graph run) its steps' repos. `[]` means the run is genuinely repository-free;
+ *  `undefined` means the lookup FAILED — the caller then fails closed rather than skipping the check. */
+export async function runRepos(app: AppApi, processInstanceKey: string, record: { table: string; row: Record<string, unknown> } | null): Promise<string[] | undefined> {
+  // A delivery-graph run spans many repositories, and its compiled lock subprocesses seed node-local
+  // `repo` variables an instance-wide search can return — so a scalar `repo` hit would check only ONE
+  // of them. Resolve a delivery run's repositories from its graph first (issue #1189 review).
+  if (record?.table === "delivery_graph_runs") {
+    // `undefined` (graph unreadable) fails closed rather than falling back to a partial scalar check.
+    return deliveryRunRepos(app, processInstanceKey);
+  }
+  let variable: string | null = null;
+  try {
+    const rows = await app.engine.searchVariables({ processInstanceKey, name: "repo" });
+    for (const r of rows) {
+      const v = repoOrNull(JSON.parse(r.value));
+      if (v) variable = v;
+      else return undefined; // a present but malformed `repo` is a failed lookup, never "no repo"
+    }
+  } catch {
+    return undefined;
+  }
+  if (variable) return [variable];
+  if (record) {
+    const fromRow =
+      repoOrNull(record.row.repo) ??
+      (typeof record.row.pr_key === "string" ? (parsePr(record.row.pr_key)?.repo ?? null) : null) ??
+      (typeof record.row.plan_key === "string" ? (parseIssue(record.row.plan_key)?.repo ?? null) : null) ??
+      (typeof record.row.feature_key === "string" ? (parseIssue(record.row.feature_key)?.repo ?? null) : null) ??
+      (typeof record.row.subject_key === "string" ? (parseIssue(record.row.subject_key)?.repo ?? null) : null);
+    if (fromRow) return [fromRow];
+    if (record.table === "delivery_graph_runs") return deliveryRunRepos(app, processInstanceKey);
+  }
+  // No repository anywhere in the tracked metadata of a non-delivery run: we cannot tell a repo-free
+  // run from a lost one, so fail closed.
+  return undefined;
+}
 
 /** The ONE record-consistent cancel implementation shared by every cancel door (this guarded API/MCP
  * door and the unguarded page door `/actions/cancel-pr`, operations/cancelPrRun.ts), so both stamp
@@ -87,6 +192,7 @@ export async function cancelTrackedRun(
   app: AppApi,
   body: unknown,
   door: string,
+  caller?: Caller,
 ): Promise<{ status: number; body: CancelInstanceResponse }> {
   if (!app.data) {
     app.log.warn("cancelInstance: no data source configured — cannot reconcile the record");
@@ -114,6 +220,7 @@ export async function cancelTrackedRun(
   // signal that distinguishes a FRESH termination (this cancel ended a live run → commit its
   // provenance) from a retry over an already-terminal run (never re-attribute; PR #996 review).
   let resolvedRecordActive = false;
+  let resolvedRecord: { table: string; row: Record<string, unknown> } | null = null;
   if (canResolveRecord) {
     const record = await resolveTrackedInstance(app.data, processInstanceKey);
     if (!record) {
@@ -135,6 +242,21 @@ export async function cancelTrackedRun(
     }
     resolvedTable = record.table;
     resolvedRecordActive = record.active;
+    resolvedRecord = record;
+  }
+
+  // Issue #1189: a verified user must also have write access to EVERY repo the run works on (Camunda
+  // has no "repo" resource), resolved from the tracked run's metadata. A failed lookup fails closed;
+  // only a genuinely repository-free run skips the check. Auth off → skipped, unchanged.
+  if (caller && caller.kind === "user") {
+    const repos = await runRepos(app, processInstanceKey, resolvedRecord);
+    if (repos === undefined) {
+      return { status: 403, body: { error: "Insufficient permissions: could not establish the run's repository to verify write access" } };
+    }
+    for (const repo of repos) {
+      const access = await repoAccess.check(caller, repo);
+      if (!access.ok) return { status: access.status, body: access.body };
+    }
   }
 
   // Operator-cancel provenance (issue #994): record WHO/WHEN/WHY BEFORE the engine cancel, so a crash
