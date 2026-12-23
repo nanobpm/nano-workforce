@@ -492,14 +492,19 @@ export interface EvictionOutcome {
 /** Record a PERSON's removal of the PR from the merge queue (issue #1465) as a `manual` decision, so
  *  the waiting_merge pass escalates instead of re-queueing. Idempotent per removal event. */
 export function recordManualRemoval(
-  ports: Pick<EvictionPorts, "lockKey" | "readRows" | "insert">,
+  ports: Pick<EvictionPorts, "lockKey" | "readRows" | "insert"> & {
+    /** PR #1925 review: re-checked on the in-lock ledger read — true when the removal is NOT a
+     *  person's (e.g. the app's own dependency withdrawal recorded meanwhile): nothing is recorded. */
+    vetoed?(rows: AuditRow[]): boolean;
+  },
   head: string | null,
   removal: { createdAt: string; actorLogin: string; reason: string },
-): Promise<EvictionOutcome | null> {
+): Promise<EvictionOutcome | typeof MANUAL_REMOVAL_VETOED | null> {
   return withEvictionLock(ports.lockKey, async () => {
     if (head === null || head === "") return null;
     const group = `removal:${removal.createdAt}`;
     const rows = await ports.readRows();
+    if (ports.vetoed?.(rows) === true) return MANUAL_REMOVAL_VETOED;
     const seen = evictionAlreadyRecorded(rows, group);
     if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: [] };
     const who = removal.actorLogin !== "" ? `removed by @${removal.actorLogin}` : "removed manually";
@@ -514,6 +519,18 @@ export function recordManualRemoval(
     await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
     return { decision: "manual", record, fresh: true, failures: [] };
   });
+}
+
+/** {@link recordManualRemoval}'s answer when its in-lock veto fired: nothing was recorded. */
+export const MANUAL_REMOVAL_VETOED: { readonly vetoed: true } = Object.freeze({ vetoed: true });
+export function isManualRemovalVetoed(o: unknown): o is typeof MANUAL_REMOVAL_VETOED {
+  return o === MANUAL_REMOVAL_VETOED;
+}
+
+/** Run `fn` under the per-PR eviction lock — for ledger writers (e.g. the dependency withdrawal) that
+ *  must serialise with the classifiers' read → insert critical sections (PR #1925 review). */
+export function withPrEvictionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  return withEvictionLock(key, fn);
 }
 
 /** Issue #1433 review: the group behind this drop is still running and its attribution is not final.

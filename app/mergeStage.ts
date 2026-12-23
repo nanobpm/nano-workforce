@@ -31,7 +31,7 @@ import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, creat
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
-import { type EvictionOutcome, isMergeGroupPending, MANUAL_DEQUEUE_STATE, type MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { type EvictionOutcome, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, type MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride, withPrEvictionLock } from "./mergeGroupSkew.ts";
 import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
@@ -1529,7 +1529,9 @@ export async function pollMerges(
         // Persist the withdrawal BEFORE publishing the wake-up (PR #1137 review): the re-armed worker
         // may re-enqueue first, and a `dequeued` row landing after its new `queued` row would falsely
         // clear the NEW entry. The entry is confirmed gone either way, so record it unconditionally.
-        await recordDequeued(data, prKey, `${DEPENDENCY_WITHDRAWAL_PREFIX}${pendingDep} open (${eviction.detail})`, now(), observedGeneration);
+        // Under the per-PR eviction lock (PR #1925 review): a concurrent classifier's in-lock re-read
+        // then sees this withdrawal before it could record the app's own dequeue as `manual`.
+        await withPrEvictionLock(prKey, () => recordDequeued(data, prKey, `${DEPENDENCY_WITHDRAWAL_PREFIX}${pendingDep} open (${eviction.detail})`, now(), observedGeneration));
         await flipToMergingThenPublish(data, engine, prKey, "queued", {
           name: "merge-evicted",
           correlationKey: prKey,
@@ -1698,6 +1700,12 @@ export async function classifyMergeGroupEviction(
   // "no removal": fail closed — callers defer (poller) or escalate (landed probe).
   const events = await readRemovals(repo, number, token).catch(() => null);
   if (events === null) throw new RemovalReasonUnreadableError(prKey);
+  // PR #1925 review: a withdrawal recorded WHILE the timeline was read must still win — re-check
+  // before ANY classification (the manual path re-checks once more inside the writer's lock).
+  const fresh = await merges.find({ pr_key: prKey }).catch(() => {
+    throw new RemovalReasonUnreadableError(prKey);
+  });
+  if (unpublishedDependencyWithdrawal(fresh)) return WITHDRAWAL_REPLAY;
   const removal = latestRemovalSince(events, since);
   const kind = removal === null ? null : classifyQueueRemoval(removal);
   if (removal !== null && kind === "manual") {
@@ -1707,6 +1715,7 @@ export async function classifyMergeGroupEviction(
       {
         lockKey: prKey,
         readRows: () => merges.find({ pr_key: prKey }),
+        vetoed: (lockedRows) => unpublishedDependencyWithdrawal(lockedRows),
         insert: async (row) => {
           await merges.insert({ pr_key: prKey, ...row, at: now() });
         },
@@ -1716,6 +1725,7 @@ export async function classifyMergeGroupEviction(
     ).catch((err: unknown) => {
       throw new ManualRemovalUnrecordedError(prKey, err);
     });
+    if (isManualRemovalVetoed(manual)) return WITHDRAWAL_REPLAY;
     if (manual === null) throw new ManualRemovalUnrecordedError(prKey, "no PR head to record against");
     return { ...manual, removal: kind };
   }

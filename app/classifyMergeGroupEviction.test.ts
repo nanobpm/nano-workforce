@@ -93,3 +93,40 @@ test("classifyMergeGroupEviction: the app's own unpublished dependency withdrawa
   assertEquals(read, false);
   assertEquals(inserted.length, 0);
 });
+
+// PR #1925 review: a dependency withdrawal recorded WHILE the removal timeline is being read must
+// still win — the app's own dequeue is replayed, never persisted as a person's `manual` removal.
+const WITHDRAWN = { id: 2, outcome: "dequeued", detail: "withdrawn: dependency o/r#9 open (removed) [gen 1]", at: "2026-01-01T00:01:00Z" };
+const ENQUEUED = { id: 1, outcome: "queued", detail: "enqueued", at: "2026-01-01T00:00:00Z" };
+const MANUAL_EVENT = [{ reason: "MANUAL", actorLogin: "operator", actorType: "User", createdAt: "2026-01-01T00:01:00Z" }];
+
+test("classifyMergeGroupEviction: a withdrawal recorded during the timeline lookup is replayed, not recorded as manual", async () => {
+  const rows: unknown[] = [ENQUEUED];
+  const inserted: unknown[] = [];
+  const data: any = { table: () => ({ find: async () => [...rows], insert: async (r: unknown) => void inserted.push(r) }) };
+  const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => {
+    rows.push(WITHDRAWN);
+    return MANUAL_EVENT;
+  });
+  assertEquals(isWithdrawalReplay(out), true);
+  assertEquals(inserted.length, 0);
+});
+
+test("classifyMergeGroupEviction: a withdrawal recorded just before the manual-removal lock is re-checked in-lock", async () => {
+  const rows: unknown[] = [ENQUEUED];
+  const inserted: unknown[] = [];
+  let reads = 0;
+  const data: any = {
+    table: () => ({
+      find: async () => {
+        reads += 1;
+        if (reads === 3) rows.push(WITHDRAWN); // the in-lock re-read: the withdrawal landed after the pre-lock checks
+        return [...rows];
+      },
+      insert: async (r: unknown) => void inserted.push(r),
+    }),
+  };
+  const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => MANUAL_EVENT);
+  assertEquals(isWithdrawalReplay(out), true);
+  assertEquals(inserted.length, 0);
+});
