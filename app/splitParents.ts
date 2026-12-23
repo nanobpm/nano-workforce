@@ -17,6 +17,7 @@
 // never a harvest still in flight.
 
 import type { EngineClient } from "@nanobpm/urban";
+import { settleEscalationJobKey } from "./deliveredIssue.ts";
 import { parseIssue } from "./issueParse.ts";
 import { orphanWindowKeys } from "./orphanPrSweep.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
@@ -508,11 +509,17 @@ export function listMergedSplitRuns(
 
 /** Issue #1889: the `issue-delivery-settle` state of the run's CURRENT merged incarnation (see
  *  {@link SplitParentDeps.deliverySettle}). No ledger row yet = the settle pass has not started it: pending.
- *  The `pre-1511` sentinel = no settle covers the incarnation. */
+ *  The `pre-1511` sentinel = no settle covers the incarnation. A merged row with no `process_key` (e.g. a
+ *  recovered PR row) is never claimed by a settle (`listUnsettledMergedRuns` requires one), so it is `none`
+ *  — never `null`, which would skip the run forever. A FINISHED settle only counts as `settled` when it
+ *  actually raised its own operator question (a `settle:<key>:` escalation row): a settle that finished
+ *  without one (nothing to settle, or it bowed out to a live owner) handled nothing, so it is `none` and
+ *  this pass's own live-owner check decides — once that owner is gone, the escalation is still raised. */
 export function deliverySettleState(db: { all<T>(sql: string, params?: unknown[]): T[] }, run: SplitParentRun): DeliverySettleState | null {
   const runs = db.all<{ process_key: string | null }>("SELECT process_key FROM feature_runs WHERE feature_key = ? AND status = 'merged' LIMIT 1", [run.feature_key]);
+  if (runs.length === 0) return null;
   const pk = runs[0]?.process_key;
-  if (!pk) return null;
+  if (!pk) return "none";
   const rows = db.all<{ settle_key: string; settled_at: string | null }>(
     "SELECT settle_key, settled_at FROM feature_issue_settles WHERE feature_key = ? AND run_process_key = ? LIMIT 1",
     [run.feature_key, pk],
@@ -520,7 +527,10 @@ export function deliverySettleState(db: { all<T>(sql: string, params?: unknown[]
   const row = rows[0];
   if (!row) return "pending";
   if (row.settle_key === "pre-1511") return "none";
-  return row.settled_at ? "settled" : "pending";
+  if (!row.settled_at) return "pending";
+  const prefix = settleEscalationJobKey(row.settle_key, "");
+  const asked = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM feature_escalations WHERE feature_key = ? AND substr(job_key, 1, length(?)) = ?", [run.feature_key, prefix, prefix]);
+  return Number(asked[0]?.n ?? 0) > 0 ? "settled" : "none";
 }
 
 /** Is the run still the SAME merged incarnation (same feature, `merged`, same PR)? */

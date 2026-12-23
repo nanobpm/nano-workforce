@@ -957,10 +957,15 @@ test("#1889: deliverySettleState reads the current merged incarnation's settle r
   raw.exec(
     "CREATE TABLE feature_runs (feature_key TEXT, process_key TEXT, status TEXT);" +
       "CREATE TABLE feature_issue_settles (feature_key TEXT, run_process_key TEXT, settle_key TEXT, settled_at TEXT);" +
-      "INSERT INTO feature_runs VALUES ('o/r#1','p1','merged'),('o/r#2','p2','merged'),('o/r#3','p3','merged'),('o/r#4','p4','merged'),('o/r#5','p5','merged'),('o/r#6',NULL,'merged');" +
-      "INSERT INTO feature_issue_settles VALUES ('o/r#2','p2','starting:x',NULL),('o/r#3','p3','99',NULL),('o/r#4','p4','99','2026-01-01'),('o/r#5','p5','pre-1511',NULL),('o/r#1','old','98','2026-01-01');",
+      "CREATE TABLE feature_escalations (feature_key TEXT, job_key TEXT);" +
+      "INSERT INTO feature_runs VALUES ('o/r#1','p1','merged'),('o/r#2','p2','merged'),('o/r#3','p3','merged'),('o/r#4','p4','merged'),('o/r#5','p5','merged'),('o/r#6',NULL,'merged'),('o/r#7','p7','merged');" +
+      "INSERT INTO feature_issue_settles VALUES ('o/r#2','p2','starting:x',NULL),('o/r#3','p3','99',NULL),('o/r#4','p4','99','2026-01-01'),('o/r#5','p5','pre-1511',NULL),('o/r#1','old','98','2026-01-01'),('o/r#7','p7','97','2026-01-01');" +
+      // #4's settle raised its own question; #7's finished WITHOUT one (it bowed out to a live owner).
+      "INSERT INTO feature_escalations VALUES ('o/r#4','settle:99:j1'),('o/r#7','settle:977:j2');",
   );
   const db = { all: <T>(sql: string, params: unknown[] = []): T[] => raw.prepare(sql).all(...params.map(String)) as T[] };
   const st = (n: number) => deliverySettleState(db, { feature_key: `o/r#${n}`, repo: "o/r", issue_number: n, pr_key: "o/r#9", followUps: [] });
-  assertEquals([1, 2, 3, 4, 5, 6].map(st), ["pending", "pending", "pending", "settled", "none", null]);
+  // #6: a keyless merged row is never claimed by a settle, so `none` (a `null` would skip it forever);
+  // #7: an ownership-skipped settle handled nothing, so `none` (the pass's own owner check decides); #8: no merged row.
+  assertEquals([1, 2, 3, 4, 5, 6, 7, 8].map(st), ["pending", "pending", "pending", "settled", "none", "none", "none", null]);
 });
