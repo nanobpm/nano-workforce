@@ -2392,6 +2392,47 @@ test("a repeat merge escalation opens with a blank answer — the previous answe
   assert(ctx.prKey === "pr-1", "the intended prKey input is still shown");
 });
 
+// Issue #1854: each `merge-esc-*` task forwards the persist-escalation job's `escalated`/`escalationId`
+// to process scope via `=if is defined(x) then x else null`. A later escalation through a DIFFERENT
+// escalate task must surface ITS id at `wait-merge-answer` — never the earlier one's — and one whose
+// job returns no id must clear it to null rather than leave the stale id behind.
+async function escalateTwiceThroughDifferentTasks(secondOutput: Record<string, unknown>): Promise<WasmEngineClient> {
+  const engine = await boot({
+    vars: { mergeStallMax: 0 },
+    responses: {
+      "pr.merge": { mergeStatus: "queued" },
+      "pr.merge-stall-probe": { mergeState: "conflict", failingChecks: 0, failingChecksList: "" },
+      "pr.persist-escalation": [{ escalated: true, escalationId: 101 }, secondOutput],
+    },
+  });
+  await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+  // First escalation: merge-esc-landed (landing timeout).
+  await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+  await engine.advanceTime(LANDED_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-landed");
+  assertEquals(instanceVars(engine).escalationId, 101, "the first answer task sees the first escalation's id");
+  assertEquals(instanceVars(engine).escalated, true);
+  await engine.completeUserTask(await mergeAnswerTaskKey(engine), { answer: "retry" });
+  assertThatInstance(engine, byProcessId("merge-loop")).isActive().hasActiveElement("gw-merge-wait");
+  // Second escalation: merge-esc-conflict (stall budget exhausted).
+  await engine.advanceTime(MERGEABLE_WAIT_MS + 1);
+  await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
+  assertThatInstance(engine, byProcessId("merge-loop")).hasCompletedElements("merge-esc-conflict");
+  return engine;
+}
+
+test("a second escalation through a different escalate task surfaces its own escalationId at the answer task (#1854)", async () => {
+  const engine = await escalateTwiceThroughDifferentTasks({ escalated: true, escalationId: 202 });
+  assertEquals(instanceVars(engine).escalationId, 202, "the second answer task must see the second escalation's id, not the first's");
+  assertEquals(instanceVars(engine).escalated, true);
+});
+
+test("a second escalation whose job returns no escalationId clears the stale id to null (#1854)", async () => {
+  const engine = await escalateTwiceThroughDifferentTasks({ escalated: true });
+  assertEquals(instanceVars(engine).escalationId, null, "a missing id must not leave the first escalation's id behind");
+});
+
 test("the merge-escalation guidance reaches the retry CI-fix agent, and is cleared before the next escalation (#915)", async () => {
   const seen: Record<string, unknown>[] = [];
   const engine = await boot({
