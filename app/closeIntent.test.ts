@@ -737,3 +737,48 @@ for (const owner of [undefined, "p1"] as const) {
     await pending;
   });
 }
+
+// Issue #1865: the close-attempt history records when a request was first confirmed CLOSED and when it was
+// dropped as never-closed, so the lease can be measured against real close latency.
+function attemptTimings(db: import("node:sqlite").DatabaseSync, requestId: string): Record<string, unknown> | undefined {
+  const row = db.prepare(`SELECT first_closed_at, dropped_never_closed_at FROM ${CLOSE_ATTEMPT_TABLE} WHERE request_id = ?`).get(requestId);
+  return row === undefined ? undefined : { ...row };
+}
+
+test("close attempt timings (issue #1865): the first confirming CLOSED read is stamped once", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(attemptTimings(db, "r1"), { first_closed_at: null, dropped_never_closed_at: null });
+  assertEquals(await confirmClosed(data, KEY, "h1", undefined, "r1"), true);
+  const first = attemptTimings(db, "r1")?.first_closed_at;
+  assertEquals(typeof first, "string");
+  db.prepare(`UPDATE ${CLOSE_ATTEMPT_TABLE} SET first_closed_at = 'sentinel' WHERE request_id = 'r1'`).run();
+  assertEquals(await confirmClosed(data, KEY, "h1", { closedSinceMs: 1 }, "r1"), true);
+  assertEquals(attemptTimings(db, "r1")?.first_closed_at, "sentinel", "a later confirmation never moves the first one");
+});
+
+test("close attempt timings (issue #1865): a confirmation without a generation stamps the intent's attempt", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  assertEquals(await confirmClosed(data, KEY, "h1"), true);
+  assertEquals(typeof attemptTimings(db, "r1")?.first_closed_at, "string");
+});
+
+test("close attempt timings (issue #1865): an OPEN read past the lease stamps the drop; inside it, nothing", async () => {
+  const { data, db, intent } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  const requestedAt = Date.parse(String(intent(KEY)?.requested_at));
+  assertEquals((await observeOpen(data, KEY, OPEN, requestedAt + 1)).kind, "in-flight");
+  assertEquals(attemptTimings(db, "r1"), { first_closed_at: null, dropped_never_closed_at: null });
+  assertEquals((await observeOpen(data, KEY, OPEN, requestedAt + CLOSE_REQUEST_LEASE_MS)).kind, "never-closed");
+  const t = attemptTimings(db, "r1");
+  assertEquals([t?.first_closed_at, typeof t?.dropped_never_closed_at], [null, "string"]);
+});
+
+test("close attempt timings (issue #1865): a nudged (confirmed) settle is not a never-closed drop", async () => {
+  const { data, db } = closeIntentDb([{ pr_key: KEY }]);
+  await requestClose(data, KEY, "h1", { requestId: "r1" });
+  await confirmClosed(data, KEY, "h1", undefined, "r1");
+  assertEquals((await observeOpen(data, KEY, OPEN)).kind, "nudged");
+  assertEquals(attemptTimings(db, "r1")?.dropped_never_closed_at, null);
+});

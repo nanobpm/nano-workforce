@@ -67,6 +67,15 @@ export interface LiveOwnerCheck {
  * an OPEN PR proves the close never landed (the request crashed or failed) and the intent is dropped. */
 export const CLOSE_REQUEST_LEASE_MS = 10 * 60 * 1000;
 
+/** Issue #1865: stamps a close attempt's timing in the history, once (the first observation wins). Only
+ * called where the close-intent machine already made the deciding read, so it costs no GitHub call.
+ * `first_closed_at` (a confirming CLOSED read) and `dropped_never_closed_at` (an OPEN read past the lease)
+ * give the request → CLOSED latency distribution the lease is measured against. Caller holds the queue. */
+async function stampAttempt(data: Db, prKey: string, requestId: string | null | undefined, column: "first_closed_at" | "dropped_never_closed_at", ts: string): Promise<void> {
+  if (requestId === null || requestId === undefined) return;
+  await data.open().exec(`UPDATE "${CLOSE_ATTEMPT_TABLE}" SET "${column}" = ? WHERE "pr_key" = ? AND "request_id" = ? AND "${column}" IS NULL`, [ts, prKey, requestId]);
+}
+
 type Db = Pick<DataLayer, "open" | "table">;
 
 /** A process-wide count of close-intent write attempts (PR #1791 review). Every writer in this module bumps
@@ -193,7 +202,10 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         `UPDATE "${CLOSE_INTENT_TABLE}" SET ${TAKEOVER_SQL}, "state" = 'closed-observed', "head" = ?, "request_id" = COALESCE(?, "request_id"), "closed_since_ms" = ?, "closed_event_id" = ?, "updated_at" = ? WHERE "pr_key" = ? AND ("state" = 'close-requested' OR ("head" = ?${gen.sql} AND "state" = 'closed-observed' AND "closed_since_ms" IS NULL AND ? IS NOT NULL))`,
         [...takeoverParams(head, requestId), head, requestId ?? null, ev.since, ev.id, ts, prKey, head, ...gen.params, ev.since],
       );
-    if ((up?.changed ?? 0) > 0) return true;
+    if ((up?.changed ?? 0) > 0) {
+      await stampAttempt(data, prKey, requestId ?? (await readCloseIntent(data, prKey))?.request_id, "first_closed_at", ts);
+      return true;
+    }
     // The confirming attempt may be the request PARKED by a takeover (PR #1791 review): its close landed
     // while the takeover's reopen was still in flight. Record the confirmation and evidence WITH the parked
     // request, so settling the takeover restores it as `closed-observed` and its recovery reopen is
@@ -204,7 +216,10 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         `UPDATE "${CLOSE_INTENT_TABLE}" SET "pending_confirmed" = 1, "pending_closed_since_ms" = CASE WHEN "pending_confirmed" = 1 AND "pending_closed_since_ms" IS NOT NULL THEN "pending_closed_since_ms" ELSE ? END, "pending_closed_event_id" = CASE WHEN "pending_confirmed" = 1 AND "pending_closed_since_ms" IS NOT NULL THEN "pending_closed_event_id" ELSE ? END, "updated_at" = ? WHERE "pr_key" = ? AND "pending_head" = ?${requestId === undefined ? "" : ` AND "pending_request_id" = ?`}`,
         [ev.since, ev.id, ts, prKey, head, ...gen.params],
       );
-    if ((parked?.changed ?? 0) > 0) return true;
+    if ((parked?.changed ?? 0) > 0) {
+      await stampAttempt(data, prKey, requestId, "first_closed_at", ts);
+      return true;
+    }
     await data
       .open()
       .exec(
@@ -212,7 +227,9 @@ export async function confirmClosed(data: Db, prKey: string, head: string, evide
         [prKey, head, ts, ts, ev.since, ev.id, requestId ?? newCloseRequestId(), prKey],
       );
     const cur = await readCloseIntent(data, prKey);
-    return cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
+    const ok = cur !== null && cur.state === "closed-observed" && cur.head === head && (requestId === undefined || cur.request_id === requestId);
+    if (ok) await stampAttempt(data, prKey, cur?.request_id, "first_closed_at", ts);
+    return ok;
   });
 }
 
@@ -359,7 +376,9 @@ export async function observeOpen(data: Db, prKey: string, confirmOpen: () => Pr
     if (match.length === 0) return false;
     bumpEpoch();
     if (obs.kind === "nudged") await recordNudgedHeadUnqueued(data, prKey, i.head, i.request_id ?? undefined);
-    return await settleRow(data, where, params);
+    const settled = await settleRow(data, where, params);
+    if (settled && obs.kind === "never-closed") await stampAttempt(data, prKey, i.request_id, "dropped_never_closed_at", now());
+    return settled;
   });
   return res ? obs : { kind: "in-flight", intent: i };
 }
