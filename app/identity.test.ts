@@ -10,6 +10,7 @@ import {
   candidateGroupFor,
   escalationOwnership,
   mayCompleteTask,
+  operatorRoles,
   RepoAccessChecker,
   requireOperator,
   taskOwnership,
@@ -134,4 +135,12 @@ test("escalation ownership keys are process-owned: a completion cannot rewrite w
     "escalationAssignee",
     "escalationCandidateGroup",
   ]);
+});
+
+test("operator roles: a delimiter-only or blank setting falls back to the default role (never an empty, grant-all list)", () => {
+  for (const v of [",", " , ,", " "]) {
+    assertEquals(operatorRoles({ NANO_WORKFORCE_OPERATOR_ROLES: v }), ["operator"]);
+    assertEquals(requireOperator(user("alice", { roles: [] }), { NANO_WORKFORCE_OPERATOR_ROLES: v }).ok, false);
+  }
+  assertEquals(operatorRoles({ NANO_WORKFORCE_OPERATOR_ROLES: "a, b" }), ["a", "b"]);
 });

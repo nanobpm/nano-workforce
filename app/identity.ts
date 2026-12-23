@@ -51,12 +51,15 @@ export function attributionOf(caller: Caller | undefined): string {
   return principalOf(caller) ?? SINGLE_OPERATOR;
 }
 
-/** The configured operator roles (any-of), from `NANO_WORKFORCE_OPERATOR_ROLES`. */
+/** The configured operator roles (any-of), from `NANO_WORKFORCE_OPERATOR_ROLES`. Never empty: Urban's
+ *  `callerHasRole(caller, [])` grants every caller, so a delimiter-only value (e.g. `,`) falls back
+ *  to the default `operator` role instead of opening operator commands to everyone (fail closed). */
 export function operatorRoles(env: Record<string, string | undefined> = process.env): string[] {
-  return readEnvOr("NANO_WORKFORCE_OPERATOR_ROLES", "operator", env)
+  const roles = readEnvOr("NANO_WORKFORCE_OPERATOR_ROLES", "operator", env)
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s !== "");
+  return roles.length > 0 ? roles : ["operator"];
 }
 
 /** A Camunda-shaped RFC 9457 problem body (`title` = upper-snake status name), matching Urban's own
