@@ -266,7 +266,9 @@ test("#1919: a dead review on a head that already hit the cap is left to the esc
   const r = await recoverStuckCopilotReview(data, "o/r#1", "o/r", 1, "abc123", stuck, t);
   assertEquals(r.action, "capped");
   assertEquals(r.state?.kind, "dead");
-  // The convergence stage on the same head also asks nothing more.
+  // The convergence stage on the same head also asks nothing more — with NO pending reviewer, so
+  // only the capped-head safeguard (not the pending-reviewer skip) can suppress the fallback POST.
+  ops.hasPending = async () => false;
   await maybeRerequestReview(data, pr, "", ops, 1000, t);
   assertEquals(calls.withdraw, before.withdraw);
   assertEquals(merges.length, COPILOT_REVIEW_RECOVERIES_PER_HEAD);
