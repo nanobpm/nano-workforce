@@ -1243,6 +1243,19 @@ async function dropOverlapBodyRefresh(data: DataLayer, k: string): Promise<void>
   }
 }
 
+/** Queue `keys` for a background body re-render by {@link retryStaleOverlapBodies} instead of
+ * refreshing inline (issue #1931 review): the submit path makes no overlap body GitHub call.
+ * Best-effort: a failed insert is logged (the next overlap change re-queues the PR). */
+export async function enqueueOverlapBodyRefresh(data: DataLayer, keys: Iterable<string>): Promise<void> {
+  for (const k of new Set(keys)) {
+    try {
+      await serialSection(() => data.open().exec(`INSERT OR IGNORE INTO "${OVERLAP_BODY_REFRESH_TABLE}" ("pr_key") VALUES (?)`, [k]));
+    } catch (err) {
+      console.warn(`[overlap] ${k}: body refresh not queued (${err})`);
+    }
+  }
+}
+
 /** Durable queue of PR bodies to re-render (migration 221, #1496): drained by {@link retryStaleOverlapBodies}. */
 export const OVERLAP_BODY_REFRESH_TABLE = "overlap_body_refresh";
 

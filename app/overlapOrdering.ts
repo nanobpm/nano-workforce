@@ -443,6 +443,8 @@ export async function detectOverlapsOnSubmit(data: DataLayer, parsed: ParsedPr, 
       }
       return;
     }
+    // Opted in: detection may recreate overlap rows/sections, so a later opt-out must re-clean them.
+    forgetOverlapOptOutCleanup(parsed.repo);
     const enrolling = enrollingByRepo.get(parsed.repo) ?? new Set<string>();
     const peers = (await prsTracking(data).all()).filter((p) => p.repo === parsed.repo && p.pr_key !== parsed.prKey);
     const eligible = await Promise.all(peers.map((p) => isOverlapCandidatePeer(data, p, enrolling, token)));
@@ -1314,8 +1316,19 @@ export async function reconcileStrandedDepsWaiters(
 }
 
 /** PRs whose `nwf-overlap` body section the opt-out sweep already removed (issue #1931): the cleanup
- * runs once per PR per process, so a clean body is not re-read on every poll pass. */
+ * runs once per PR per opted-out period, so a clean body is not re-read on every poll pass. Any time
+ * a repo reads as opted IN, its acknowledgements are dropped ({@link forgetOverlapOptOutCleanup}), so
+ * an off → on → off transition re-cleans the state the opted-in period recreated. */
 const overlapOptOutCleaned = new Set<string>();
+/** Body-cleanup attempt order (issue #1931 review): prKey → sequence of its latest FAILED attempt.
+ * Never-attempted keys go first, then failures oldest-first, so failing PRs cannot starve the cap. */
+const overlapOptOutFailed = new Map<string, number>();
+let overlapOptOutSeq = 0;
+
+/** Drop the opt-out cleanup acknowledgements of every PR in `repo` (it reads as opted in again). */
+export function forgetOverlapOptOutCleanup(repo: string): void {
+  for (const k of [...overlapOptOutCleaned]) if (parsePr(k)?.repo === repo) overlapOptOutCleaned.delete(k);
+}
 
 /** Seams for {@link sweepOptedOutOverlaps} (tests). */
 export interface OverlapOptOutSweepIo {
@@ -1352,14 +1365,22 @@ export async function sweepOptedOutOverlaps(
     const repos = new Set([...live.map((p) => p.repo), ...automatic.map((d) => parsePr(d.pr_key)?.repo ?? "")]);
     const readPolicy =
       io.policy ?? (async (repo: string) => (await (defaultOverlapIo(async () => false).policy ?? (async () => null))(repo, token)) ?? null);
-    let budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
+    const budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
+    const bodies: string[] = [];
     for (const repo of repos) {
       if (!repo) continue;
       const pending = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
       const edges = automatic.filter((d) => parsePr(d.pr_key)?.repo === repo);
-      if (pending.length === 0 && edges.length === 0) continue;
+      // A fully cleaned repo still reads its policy, so an opt-in drops the acknowledgements and a
+      // later opt-out re-cleans what the opted-in period recreated (issue #1931 review).
+      const acked = live.some((p) => p.repo === repo && overlapOptOutCleaned.has(p.pr_key));
+      if (pending.length === 0 && edges.length === 0 && !acked) continue;
       const policy = await withOverlapDeadline(readPolicy(repo), OVERLAP_IO_TIMEOUT_MS, `${repo} overlap policy`).catch(() => null);
-      if (!policy || policy.serialize) continue;
+      if (!policy) continue;
+      if (policy.serialize) {
+        forgetOverlapOptOutCleanup(repo);
+        continue;
+      }
       for (const e of edges) {
         try {
           await retireOverlapPairEdges(data, e.pr_key, e.depends_on_key, []);
@@ -1371,22 +1392,31 @@ export async function sweepOptedOutOverlaps(
       }
       for (const p of pending) {
         try {
-          await data
-            .open()
-            .exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
+          // On the shared queue (issue #1931 review): never join (and roll back with) another
+          // handler's suspended transaction while the PR is then cached as cleaned.
+          await serialTx(data.open(), (q) =>
+            q.exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
               p.pr_key,
               p.pr_key,
-            ]);
+            ]),
+          );
         } catch (err) {
           console.warn(`[overlap] ${p.pr_key}: overlap rows not cleared (${err})`);
           continue;
         }
-        if (budget <= 0) continue;
-        budget--;
-        if (await (io.stripBody ?? ((k: string) => stripOverlapBody(k, token)))(p.pr_key)) {
-          overlapOptOutCleaned.add(p.pr_key);
-          out.cleaned.push(p.pr_key);
-        }
+        bodies.push(p.pr_key);
+      }
+    }
+    // Fair order under the cap: never-failed keys first, then earlier failures first.
+    const order = (k: string) => overlapOptOutFailed.get(k) ?? -1;
+    bodies.sort((a, b) => order(a) - order(b));
+    for (const k of bodies.slice(0, Math.max(0, budget))) {
+      if (await (io.stripBody ?? ((key: string) => stripOverlapBody(key, token)))(k)) {
+        overlapOptOutFailed.delete(k);
+        overlapOptOutCleaned.add(k);
+        out.cleaned.push(k);
+      } else {
+        overlapOptOutFailed.set(k, ++overlapOptOutSeq);
       }
     }
   } catch (err) {
@@ -1398,4 +1428,6 @@ export async function sweepOptedOutOverlaps(
 /** Test hook: forget which PR bodies the opt-out sweep cleaned. */
 export function resetOverlapOptOutSweep(): void {
   overlapOptOutCleaned.clear();
+  overlapOptOutFailed.clear();
+  overlapOptOutSeq = 0;
 }

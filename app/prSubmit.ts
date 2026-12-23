@@ -20,7 +20,7 @@ import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
-import { overlapEdgesClosingCycle, refreshOverlapBodies, reverseRetiredOverlapEdges } from "./prOverlap.ts";
+import { enqueueOverlapBodyRefresh, overlapEdgesClosingCycle, refreshOverlapBodies, reverseRetiredOverlapEdges } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { adoptionSnapshotOf, hydrateLegacyMergePolicy, persistedMaxRounds, readLegacyMaxRounds, readMergePolicyVars, worldRestoreSha } from "./prProjection.ts";
 import { healPrTitle } from "./prTitleHeal.ts";
@@ -281,7 +281,7 @@ export function parseDependsOn(body: string): string[] {
  * `pollMerges` dependency read can never observe the transiently EMPTY set a DELETE-then-INSERTs
  * sequence would otherwise expose and publish a spurious `deps-cleared` ahead of unmerged
  * prerequisites (issue #1007 review, round 3). */
-async function registerDependencies(data: DataLayer, prKey: string, depKeys: string[], token: string) {
+async function registerDependencies(data: DataLayer, prKey: string, depKeys: string[]) {
   const ts = now();
   const keys = [...new Set(depKeys)].filter((k) => k !== prKey);
   const lane = await laneEdgesBestEffort(data, prKey);
@@ -300,7 +300,8 @@ async function registerDependencies(data: DataLayer, prKey: string, depKeys: str
     }),
     keys,
   );
-  await refreshOverlapBodies(data, touched, token);
+  // Deferred to the poller (issue #1931 review): the submit path makes no overlap body GitHub call.
+  await enqueueOverlapBodyRefresh(data, touched);
 }
 
 /** The merge-lane orderings around `prKey` as cycle-check edges (#1134 review) — a lane is a real
@@ -874,7 +875,7 @@ async function submitPrCritical(
     // back to the worker's launch dir (the legacy behavior) and escalates if it isn't a checkout.
     console.warn(`[submit] ${parsed.prKey} head branch unresolved — agent workspace won't be provisioned`);
   }
-  await registerDependencies(data, parsed.prKey, [...depKeys], token);
+  await registerDependencies(data, parsed.prKey, [...depKeys]);
 
   const ts = now();
   // Cooperative abandon check (#76): reuse the PR's existing capability token across re-runs (and

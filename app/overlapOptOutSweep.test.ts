@@ -89,3 +89,62 @@ test("issue #1931: with serialize on, overlap detection (edge commit) runs befor
   const create = src.indexOf("createInstance(", detect);
   assertEquals(detect > 0 && create > detect, true);
 });
+
+test("issue #1931 review: failed body cleanups rotate behind unattempted keys so the cap never starves the backlog", async () => {
+  resetOverlapOptOutSweep();
+  const { data } = seed();
+  const attempts: string[][] = [];
+  let pass: string[] = [];
+  const io = {
+    policy: async () => DEFAULT_OVERLAP_POLICY,
+    cap: 1,
+    stripBody: async (k: string) => (pass.push(k), k !== "o/r#1"),
+  };
+  for (let i = 0; i < 3; i++) {
+    pass = [];
+    await sweepOptedOutOverlaps(data, "", io);
+    attempts.push(pass);
+  }
+  // #1 fails first; #2 and #3 are then attempted before #1 is retried.
+  assertEquals(attempts, [["o/r#1"], ["o/r#2"], ["o/r#3"]]);
+  pass = [];
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(pass, ["o/r#1"]);
+});
+
+test("issue #1931 review: off → on → off re-cleans bodies the opted-in period recreated", async () => {
+  resetOverlapOptOutSweep();
+  const { data } = seed();
+  const stripped: string[] = [];
+  let serialize = false;
+  const io = {
+    policy: async () => ({ ...DEFAULT_OVERLAP_POLICY, serialize }),
+    stripBody: async (k: string) => (stripped.push(k), true),
+  };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.length, 3);
+  serialize = true;
+  await sweepOptedOutOverlaps(data, "", io);
+  serialize = false;
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.length, 6);
+});
+
+test("issue #1931 review: the submit path's dependency registration queues body refreshes instead of editing bodies inline", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./prSubmit.ts", import.meta.url), "utf8");
+  const start = src.indexOf("async function registerDependencies(");
+  const body = src.slice(start, src.indexOf("\n}\n", start));
+  assertEquals(body.includes("refreshOverlapBodies("), false);
+  assertEquals(body.includes("enqueueOverlapBodyRefresh(data, touched)"), true);
+});
+
+test("issue #1931 review: enqueueOverlapBodyRefresh writes the durable refresh queue", async () => {
+  const { data, db } = seed();
+  const { enqueueOverlapBodyRefresh } = await import("./prOverlap.ts");
+  await enqueueOverlapBodyRefresh(data, ["o/r#1", "o/r#1", "o/r#2"]);
+  assertEquals(
+    db.prepare("SELECT pr_key FROM overlap_body_refresh ORDER BY pr_key").all().map((r) => r.pr_key),
+    ["o/r#1", "o/r#2"],
+  );
+});
