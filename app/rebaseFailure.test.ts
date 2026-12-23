@@ -303,6 +303,10 @@ test("structured push stderr: permanent access failures are never transient (fal
   }
   assert.equal(classifyPushStderr("fatal: unable to access 'https://x/': Could not resolve host: x"), "transient");
   assert.equal(classifyPushStderr("error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429"), "transient");
+  // Fatal-only 408/429 (no `error: RPC failed` line) is still a retryable transport failure.
+  for (const code of ["408", "429"]) {
+    assert.equal(classifyPushStderr(`fatal: unable to access 'https://x/': The requested URL returned error: ${code}`), "transient", code);
+  }
 });
 
 test("merge-loop: pushStderr is reset on rebase-task entry so a retry never inherits stale stderr", async () => {

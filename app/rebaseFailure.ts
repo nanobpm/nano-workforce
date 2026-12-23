@@ -119,7 +119,7 @@ const PUSH_POLICY_RE =
 const PUSH_ACCESS_DENIED_RE =
   /\b(?:permission denied|returned error: 4(?!08|29)\d\d|(?:RPC failed; )?HTTP 4(?!08|29)\d\d|authentication failed|repository not found|write access to repository not granted|access denied|invalid username or (?:password|token))\b/i;
 const PUSH_TRANSIENT_RE =
-  /^\s*(?:fatal:\s*the remote end hung up unexpectedly|error:\s*RPC failed|ssh: connect to host)|\b(?:could not resolve host|connection (?:reset|refused|timed out)|returned error: 5\d\d|operation timed out|early EOF)\b/im;
+  /^\s*(?:fatal:\s*the remote end hung up unexpectedly|error:\s*RPC failed|ssh: connect to host)|\b(?:could not resolve host|connection (?:reset|refused|timed out)|returned error: (?:5\d\d|408|429)|HTTP (?:408|429)|operation timed out|early EOF)\b/im;
 
 /** Classify a captured `git push` stderr: `policy-refusal` for a remote policy verdict, `transient` for
  * a transport failure, or null when it carries no recognised structured signal (the caller falls back
