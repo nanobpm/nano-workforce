@@ -72,6 +72,8 @@ async function boot(
   hooks: {
     beforeFinalize?: Hook;
     afterCheck?: Hook;
+    /** Runs when the real `lock.release` handler starts, before it releases anything. */
+    beforeRelease?: Hook;
     review?: Record<string, (n: number) => Output>;
     /** Wrap the app the REAL finalize sees (e.g. to fail one of its writes mid-handler). */
     finalizeApp?: (app: unknown, prKey: string, n: number) => unknown;
@@ -110,7 +112,7 @@ async function boot(
       return out;
     });
   await real("lock.acquire", (job, app) => acquire(job as never, app as never));
-  await real("lock.release", (job, app) => release(job as never, app as never));
+  await real("lock.release", (job, app) => release(job as never, app as never), { before: hooks.beforeRelease });
   await real("pr.scope-rulings", (job, app) => scopeRulings(job as never, app as never));
   await real("pr.scope-rulings-check", (job, app) => scopeRulingsCheck(job as never, app as never), { after: hooks.afterCheck });
   await real("pr.finalize", (job, app) => finalize(job as never, app as never), { before: hooks.beforeFinalize, app: hooks.finalizeApp });
@@ -285,6 +287,7 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
   let bAfterFailure: string | undefined;
   let aAfterFailure: string | undefined;
   let releasesAfterFailure = -1;
+  let bAtRelease: string | undefined;
   let probe: { rounds: (k: string) => number; row: (k: string) => { status: string }; lock: (k: string) => { state?: string } | undefined; called: (t: string, k: string) => number } | undefined;
   let failedUpdate = false;
   const t = await boot({
@@ -297,6 +300,9 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
       bAfterFailure = probe.lock(B)?.state;
       aAfterFailure = probe.lock(k)?.state;
       releasesAfterFailure = probe.called("lock.release", k);
+    },
+    beforeRelease: (k) => {
+      if (k === A && probe != null) bAtRelease = probe.lock(B)?.state;
     },
     finalizeApp: (app, k, n) => {
       if (k !== A || n !== 1) return app;
@@ -344,6 +350,7 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
   assertEquals(t.convergedRounds(A), 1, "the retry reused the partial round: exactly one converged round");
   assertEquals(t.prRow(A).status, "converged");
   assertEquals(t.called("lock.release", A), 1, "exactly one lock release");
+  assertEquals(bAtRelease, "queued", "B was still queued when A's real lock.release started (no grant between the retry and the release)");
   assertEquals(t.lock(A)?.state, "released");
   assertEquals(t.lock(B)?.state, "released", "the waiter was granted after A's terminal release, and converged");
   assertEquals(t.prRow(B).status, "converged", "the granted waiter actually ran to convergence");
