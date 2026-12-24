@@ -1992,3 +1992,17 @@ test("progress-check: a finding answered as outside a stated limit does not star
   assertEquals(out.noProgressReason, undefined);
   assertEquals(updates.at(-1)!.patch.status, "waiting_review");
 });
+
+test("decideProgress: a no-result round whose completing instance is terminal or absent escalates immediately at ANY retry count (issue #824 policy)", () => {
+  // SPEC.md "Convergence: no-result rounds": permanent policy, no retry for terminal/absent reads.
+  for (const observed of [true, null, undefined] as const) {
+    for (const retries of [0, 1, MAX_HUSK_RETRIES - 1, MAX_HUSK_RETRIES]) {
+      const d = decideProgress("addressed", "sha-1", "sha-1", 2, observed, retries);
+      assertEquals(d.progressed, false);
+      assertEquals(d.huskRetry, false, `observed=${observed} retries=${retries} must not retry`);
+      assertEquals(d.huskRetries, 0);
+      assertEquals(d.reason, "no-advance");
+      assert(d.question, "the escalation carries a question");
+    }
+  }
+});
