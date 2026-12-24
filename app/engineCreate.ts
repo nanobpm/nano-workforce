@@ -24,8 +24,14 @@ export const ENGINE_BACKPRESSURE_BACKOFF_MS = 60_000;
  *  absence is trusted as "never created". A search earlier than this may simply lag the commit. */
 export const CREATE_TAG_SETTLE_MS = 2 * 60_000;
 
-/** A page this full cannot prove absence (the value-narrowed search should never get near it). */
-const SEARCH_PAGE_CAP = 100;
+/** How far before a create intent's timestamp the instance search starts (clock skew between the app
+ *  host and the engine, plus the time between stamping the intent and the engine's commit). */
+export const CREATE_TAG_START_SLACK_MS = 5 * 60_000;
+
+/** Page size of the bounded instance walk, and the most pages it reads before giving up. A walk that
+ *  hits the page bound cannot prove absence: it reports "cannot tell". */
+const INSTANCE_PAGE_SIZE = 100;
+const INSTANCE_PAGE_MAX = 50;
 
 function fieldsOf(err: unknown): { status?: number; title?: string; detail?: string; message?: string } {
   if (err == null || typeof err !== "object") return {};
@@ -101,14 +107,53 @@ export function newCreateTag(): string {
   return crypto.randomUUID();
 }
 
-/** The keys of every instance seeded with `name = tag`. `undefined` = cannot tell (a full page). */
+/** Where to look for a create: the instances of one process definition, started on or after
+ *  `startedAfterMs` — or, with no timestamp (a legacy intent), every ACTIVE one. */
+export interface CreatedInstanceScope {
+  readonly processDefinitionId: string;
+  readonly startedAfterMs: number | null;
+}
+
+/** The keys of every instance in `scope` seeded with `name = tag` (issue #1963). `undefined` = cannot
+ *  tell (a truncated or non-advancing walk): never read it as absence. A failed engine read throws.
+ *
+ *  Bounded by design: a variable search filtered on `value` with no `processInstanceKey` scans the
+ *  whole variable store on the engine and can stall reads for minutes. So this walks the candidate
+ *  INSTANCES (by definition and start date / state), then reads the one variable per instance by
+ *  `processInstanceKey` + `name` and compares the value here. */
 export async function findTaggedInstances(
-  engine: Pick<EngineClient, "searchVariables">,
+  engine: Pick<EngineClient, "searchProcessInstancesPage" | "searchVariables">,
+  scope: CreatedInstanceScope,
   name: string,
   tag: string,
 ): Promise<string[] | undefined> {
+  const filter =
+    scope.startedAfterMs === null
+      ? { processDefinitionId: scope.processDefinitionId, state: "ACTIVE" as const }
+      : { processDefinitionId: scope.processDefinitionId, startDate: { $gte: new Date(scope.startedAfterMs - CREATE_TAG_START_SLACK_MS).toISOString() } };
+  const candidates: string[] = [];
+  let after: string | undefined;
+  let total = 0;
+  for (let pageNo = 0; ; pageNo++) {
+    if (pageNo >= INSTANCE_PAGE_MAX) return undefined;
+    const res = await engine.searchProcessInstancesPage({ filter, page: after === undefined ? { limit: INSTANCE_PAGE_SIZE } : { limit: INSTANCE_PAGE_SIZE, after } });
+    for (const s of res.items) if (s.processDefinitionId === undefined || s.processDefinitionId === scope.processDefinitionId) candidates.push(String(s.processInstanceKey));
+    total = Math.max(total, res.page.totalItems);
+    const next = res.page.endCursor ?? undefined;
+    const more = res.page.hasMoreTotalItems || candidates.length < total;
+    if (res.items.length === 0 || !more) break;
+    if (next === undefined || next === after) return undefined; // cannot page on: truncated
+    after = next;
+  }
+  if (candidates.length < total) return undefined;
   const value = JSON.stringify(tag);
-  const rows = await engine.searchVariables({ name, value });
-  if (rows.length >= SEARCH_PAGE_CAP) return undefined;
-  return [...new Set(rows.filter((r) => r.name === name && r.value === value).map((r) => String(r.processInstanceKey)))];
+  const found: string[] = [];
+  for (const key of new Set(candidates)) {
+    const rows = await engine.searchVariables({ processInstanceKey: key, scopeKey: key, name });
+    const row = rows.find((r) => r.name === name && String(r.processInstanceKey) === key);
+    if (row === undefined) continue;
+    if (row.isTruncated) return undefined;
+    if (row.value === value) found.push(key);
+  }
+  return found;
 }

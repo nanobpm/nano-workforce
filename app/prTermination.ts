@@ -249,7 +249,7 @@ export async function retryPendingRetirements(data: DataLayer, engine: Pick<Engi
  * the owner (the caller's retry starts a fresh one, so exactly one merge loop runs) and clears the intent
  * once the instance is found published or stays absent past `CREATE_TAG_SETTLE_MS` — no operator needed.
  * Exported for tests. */
-export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchIncidents" | "updateJobRetries" | "resolveIncident">, nowMs: () => number = Date.now) {
+export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchProcessInstancesPage" | "searchIncidents" | "updateJobRetries" | "resolveIncident">, nowMs: () => number = Date.now) {
   const pending = await data
     .open()
     .query<{ pr_key: string; process_key: unknown; rollback_pending_key: unknown }>(
@@ -300,18 +300,17 @@ export async function retryPendingRollbacks(data: DataLayer, engine: Pick<Engine
   }
 }
 
-/** The merge-loop instances an untracked create may have started: by its unique tag, or — for a legacy
- *  untagged intent — every ACTIVE merge loop seeded with this PR's `prKey`. `undefined` = cannot tell. */
+/** The merge-loop instances an untracked create may have started: by its unique tag among the merge
+ *  loops started around the intent, or — for a legacy untagged intent — every ACTIVE merge loop seeded
+ *  with this PR's `prKey`. `undefined` = cannot tell. */
 async function findCreatedMergeLoops(
-  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstances">,
+  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstancesPage">,
   prKey: string,
-  tag: string | null,
+  parsed: { tag: string | null; at: number | null },
 ): Promise<string[] | undefined> {
-  if (tag !== null && tag !== LEGACY_CREATE_TAG) return findTaggedInstances(engine, MERGE_CREATE_TAG_VARIABLE, tag);
-  const keys = await findTaggedInstances(engine, "prKey", prKey);
-  if (keys === undefined || keys.length === 0) return keys;
-  const snaps = await engine.searchProcessInstances({ processInstanceKeys: keys });
-  return snaps.filter((s) => s.processDefinitionId === MERGE_PROCESS_ID && s.state === "ACTIVE").map((s) => String(s.processInstanceKey));
+  if (parsed.tag !== null && parsed.tag !== LEGACY_CREATE_TAG && parsed.at !== null)
+    return findTaggedInstances(engine, { processDefinitionId: MERGE_PROCESS_ID, startedAfterMs: parsed.at }, MERGE_CREATE_TAG_VARIABLE, parsed.tag);
+  return findTaggedInstances(engine, { processDefinitionId: MERGE_PROCESS_ID, startedAfterMs: null }, "prKey", prKey);
 }
 
 /** Stands in for the tag of a legacy bare `creating` intent once the pass has timestamped it. */
@@ -320,7 +319,7 @@ const LEGACY_CREATE_TAG = "legacy";
 /** Resolve one creation intent (issue #1963) under the PR's repo locks (the same set the handoff holds). */
 async function resolveCreatingIntent(
   data: DataLayer,
-  engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchIncidents" | "updateJobRetries" | "resolveIncident">,
+  engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchProcessInstancesPage" | "searchIncidents" | "updateJobRetries" | "resolveIncident">,
   prKey: string,
   intent: string,
   parsed: { tag: string | null; at: number | null },
@@ -339,7 +338,7 @@ async function resolveCreatingIntent(
       const row = await prs(data).get(prKey);
       if (row?.rollback_pending_key == null || String(row.rollback_pending_key) !== intent) return; // resolved meanwhile
       const owner = row.process_key != null ? String(row.process_key) : null;
-      const found = await findCreatedMergeLoops(engine, prKey, parsed.tag);
+      const found = await findCreatedMergeLoops(engine, prKey, parsed);
       if (found === undefined) {
         console.warn(`[poller] rollback-retry ${prKey}: cannot tell whether creation ${intent} exists (search page full); retrying next pass`);
         return;

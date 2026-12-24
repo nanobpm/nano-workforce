@@ -1519,8 +1519,22 @@ function taggedEngine() {
       const i = instances.get(processInstanceKey);
       if (i) i.state = "TERMINATED";
     },
-    searchVariables: async ({ name, value }: { name: string; value: string }) =>
-      [...instances.entries()].filter(([, i]) => JSON.stringify(i.vars[name]) === value).map(([k]) => ({ name, value, processInstanceKey: k, scopeKey: k, variableKey: `${k}-${name}`, isTruncated: false })),
+    // The engine cannot serve a value-filtered or instance-less variable search from an index (it scans
+    // the whole store): the stub fails any such call, so the create-tag lookup must stay bounded.
+    searchVariables: async (q: { processInstanceKey?: string; name?: string; value?: unknown }) => {
+      if (q.processInstanceKey === undefined || q.value !== undefined) throw new Error(`unbounded variable search: ${JSON.stringify(q)}`);
+      const i = instances.get(q.processInstanceKey);
+      const name = String(q.name);
+      return i && name in i.vars ? [{ name, value: JSON.stringify(i.vars[name]), processInstanceKey: q.processInstanceKey, scopeKey: q.processInstanceKey, variableKey: `${q.processInstanceKey}-${name}`, isTruncated: false }] : [];
+    },
+    searchProcessInstancesPage: async ({ filter, page }: { filter: { processDefinitionId?: string; state?: string; startDate?: unknown }; page?: { limit?: number; after?: string } }) => {
+      if (filter.processDefinitionId !== "merge-loop" || (filter.state === undefined && filter.startDate === undefined)) throw new Error(`unbounded instance search: ${JSON.stringify(filter)}`);
+      const all = [...instances.entries()].filter(([, i]) => filter.state === undefined || i.state === filter.state);
+      const from = page?.after ? Number(page.after) : 0;
+      const limit = page?.limit ?? 100;
+      const items = all.slice(from, from + limit).map(([k, i]) => ({ processInstanceKey: k, state: i.state, processDefinitionId: "merge-loop" }));
+      return { items, page: { totalItems: all.length, hasMoreTotalItems: false, startCursor: null, endCursor: String(from + items.length) } };
+    },
     searchProcessInstances: async ({ processInstanceKeys }: { processInstanceKeys: string[] }) =>
       processInstanceKeys.flatMap((k) => {
         const i = instances.get(k);
@@ -1675,4 +1689,29 @@ test("issue #1963: a rejected rollback cancel with a terminal readback counts as
     const pending = db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#96'`).get()?.rollback_pending_key ?? null;
     assert.equal(pending === null, cleared, state);
   }
+});
+
+test("issue #1963: findTaggedInstances walks every instance page, reads one variable per instance, and a truncated walk is never absence", async () => {
+  const { findTaggedInstances } = await import("./engineCreate.ts");
+  const vars = new Map<string, string>();
+  for (let k = 0; k < 250; k++) vars.set(`k${k}`, JSON.stringify(k === 237 ? "tag-x" : `tag-${k}`));
+  const keys = [...vars.keys()];
+  const varQueries: Array<Record<string, unknown>> = [];
+  const make = (stuck: boolean) =>
+    ({
+      searchProcessInstancesPage: async ({ page }: { page?: { limit?: number; after?: string } }) => {
+        const from = page?.after ? Number(page.after) : 0;
+        const items = keys.slice(from, from + (page?.limit ?? 100)).map((k) => ({ processInstanceKey: k, state: "ACTIVE", processDefinitionId: "merge-loop" }));
+        return { items, page: { totalItems: keys.length, hasMoreTotalItems: false, startCursor: null, endCursor: stuck ? "0" : String(from + items.length) } };
+      },
+      searchVariables: async (q: Record<string, unknown>) => {
+        varQueries.push(q);
+        if (q.processInstanceKey === undefined || "value" in q) throw new Error("unbounded variable search");
+        const k = String(q.processInstanceKey);
+        return [{ name: String(q.name), value: vars.get(k), processInstanceKey: k, scopeKey: k, variableKey: k, isTruncated: false }];
+      },
+    }) as unknown as EngineClient;
+  assert.deepEqual(await findTaggedInstances(make(false), { processDefinitionId: "merge-loop", startedAfterMs: Date.now() }, "mergeCreateTag", "tag-x"), ["k237"]);
+  assert.ok(varQueries.every((q) => q.processInstanceKey !== undefined && !("value" in q)), "every variable read is keyed by instance and never filtered by value");
+  assert.equal(await findTaggedInstances(make(true), { processDefinitionId: "merge-loop", startedAfterMs: null }, "prKey", "o/r#1"), undefined, "a non-advancing walk cannot prove absence");
 });
