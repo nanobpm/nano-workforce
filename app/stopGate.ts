@@ -1,6 +1,6 @@
 // nano-workforce — the deterministic STOP GATE (issue #1947).
 //
-// Implementing and fixing agents (`senior:feature`, `senior:review-round`, `senior:fix-ci`,
+// Implementing and fixing agents (`senior:feature`, `senior:pr-review`, `senior:fix-ci`,
 // `senior:rebase`) used to be only *told* to run lint/typecheck/tests before finishing. This module is
 // the ONE canonical implementation of the enforced version: when such an agent tries to finish, the
 // harness installs a per-job nano-coder `[[hooks.Stop]]` hook that runs `scripts/stop-gate.ts` (a thin
@@ -36,7 +36,11 @@ export const STOP_GATE_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** The agent task kinds (the `<task>` of a `<rank>:<task>` job type) that get the gate: the ones that
  * change code. Read-only roles (adversarial-review, closer-look, triage, plan, …) never do. */
-export const STOP_GATED_TASKS: readonly string[] = ["feature", "review-round", "fix-ci", "rebase"];
+export const STOP_GATED_TASKS: readonly string[] = ["feature", "pr-review", "fix-ci", "rebase"];
+
+/** The prompt files (`resources/prompts/<name>.md`) of those gated job types — the review round's job
+ * type is `senior:pr-review` but its prompt is `review-round.md`, so the two lists are distinct. */
+export const STOP_GATED_PROMPTS: readonly string[] = ["feature", "review-round", "fix-ci", "rebase"];
 
 /** Repo-owned check scripts, in precedence order (repo paths relative to the workspace root). */
 export const REPO_CHECK_SCRIPTS: readonly string[] = ["scripts/check.sh", ".nwf/check.sh"];
@@ -135,7 +139,7 @@ export interface ExecResult {
 export type Exec = (command: string, cwd: string, timeoutMs: number) => ExecResult;
 
 export const defaultExec: Exec = (command, cwd, timeoutMs) => {
-  const r = spawnSync("bash", ["-c", `${command} 2>&1`], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync("bash", ["-c", `exec 2>&1\n${command}`], { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
   if (r.error) {
     const code = "code" in r.error ? String(r.error.code) : "";
     return { status: null, output: r.stdout ?? "", error: code === "ETIMEDOUT" ? `timed out after ${timeoutMs}ms` : r.error.message };
@@ -199,7 +203,15 @@ export function runStopGate(opts: RunStopGateOptions): StopGateRun {
   const finish = (r: Omit<StopGateRun, "state">, attempt?: GateAttempt): StopGateRun => {
     if (attempt) state.attempts.push(attempt);
     state.outcome = r.outcome;
-    writeFileSync(opts.statePath, `${JSON.stringify(state, null, 2)}\n`);
+    try {
+      writeFileSync(opts.statePath, `${JSON.stringify(state, null, 2)}\n`);
+    } catch (e) {
+      // A state-storage failure is gate INFRASTRUCTURE: never break the Stop-hook protocol (an uncaught
+      // throw) — degrade to a non-blocking skip with a friction note.
+      const friction = `stop gate skipped: cannot persist state to ${opts.statePath} — ${e instanceof Error ? e.message : String(e)}`;
+      state.outcome = "skipped";
+      return { exitCode: 0, message: `${friction}\n${r.message}`, outcome: "skipped", friction, state };
+    }
     return { ...r, state };
   };
   if (!cmd) return finish({ exitCode: 0, message: "stop gate: no check command for this repo", outcome: "no-gate" });
@@ -255,7 +267,7 @@ export const STOP_GATE_PROMPT_LINE =
 
 /** Materialise the stop-gate line into a stop-gated prompt (feature/review-round/fix-ci/rebase). Idempotent. */
 export function applyStopGatePrompt(name: string, md: string): string {
-  if (!STOP_GATED_TASKS.includes(name.replace(/\.md$/, ""))) return md;
+  if (!STOP_GATED_PROMPTS.includes(name.replace(/\.md$/, ""))) return md;
   const block = `${STOP_GATE_PROMPT_BEGIN}\n${STOP_GATE_PROMPT_LINE}\n${STOP_GATE_PROMPT_END}`;
   const b = md.indexOf(STOP_GATE_PROMPT_BEGIN);
   const e = md.indexOf(STOP_GATE_PROMPT_END);

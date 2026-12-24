@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { parseArgs } from "../scripts/stop-gate.ts";
+import { agentNodeRepoEnvelope, repoEnvelopeVars } from "./repoEnvelope.ts";
 import {
   applyStopGatePrompt,
+  defaultExec,
   isStopGatedJobType,
   resolveCheckCommand,
   runStopGate,
   STOP_GATE_PROMPT_LINE,
+  STOP_GATED_TASKS,
   stopGateResultFields,
   stopGateSettingFor,
   tailOutput,
@@ -86,13 +89,63 @@ test("tail is capped to 80 lines and 8 KB", () => {
   assert.ok(Buffer.byteLength(tailOutput("x".repeat(20000))) <= 8192);
 });
 
-test("only code-changing agents are gated; the envelope carries the gate on branch-writing paths only", () => {
-  for (const t of ["senior:feature", "senior:review-round", "senior:fix-ci", "senior:rebase"]) assert.ok(isStopGatedJobType(t));
+test("only code-changing agent job types are gated (the real BPMN job types)", () => {
+  for (const t of ["senior:feature", "senior:pr-review", "senior:fix-ci", "senior:rebase"]) assert.ok(isStopGatedJobType(t));
   for (const t of ["senior:adversarial-review", "senior:closer-look-assess", "senior:triage", "senior:plan"]) assert.ok(!isStopGatedJobType(t));
-  const writing = repoEnvelopeVars("o/r", "main", null, null, "feat/x")["io.nanobpm.agentTask"];
-  assert.ok(writing && typeof writing === "object" && "stopGate" in writing);
-  const readOnly = repoEnvelopeVars("o/r", "main")["io.nanobpm.agentTask"];
-  assert.ok(readOnly && typeof readOnly === "object" && !("stopGate" in readOnly));
+});
+
+test("every gated job type is a real job type in the process models", () => {
+  const types = new Set<string>();
+  for (const f of readdirSync("resources/processes")) {
+    for (const m of readFileSync(join("resources/processes", f), "utf8").matchAll(/type="([a-z]+:[a-z-]+)"/g)) types.add(m[1].split(":")[1]);
+  }
+  for (const t of STOP_GATED_TASKS) assert.ok(types.has(t), `gated task ${t} has no job type in resources/processes`);
+});
+
+test("every dispatch envelope carries the gate: PR paths, the epic seed (no branchCreate) and delivery-graph cells", () => {
+  const gated = (env: Record<string, unknown>): boolean => {
+    const ns = env["io.nanobpm.agentTask"];
+    return ns !== null && typeof ns === "object" && "stopGate" in ns;
+  };
+  assert.ok(gated(repoEnvelopeVars("o/r", "main", null, null, "feat/x")));
+  assert.ok(gated(repoEnvelopeVars("o/r", "main")), "epic seed (startPlan) omits branchCreate yet its implement-cells are gated");
+  assert.ok(gated(agentNodeRepoEnvelope("o/r", "main", "feat/n")));
+  assert.ok(gated(agentNodeRepoEnvelope("o/r", null)));
+});
+
+test("a compound check command's stderr from an EARLY command reaches the agent", () => {
+  const ws = mkdtempSync(join(tmpdir(), "sg-"));
+  try {
+    const r = defaultExec("echo early-diag >&2 && false && echo never", ws, 10_000);
+    assert.notEqual(r.status, 0);
+    assert.match(r.output, /early-diag/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("a state-persistence failure degrades to a non-blocking skip, never a throw", () => {
+  const ws = mkdtempSync(join(tmpdir(), "sg-"));
+  try {
+    for (const status of [0, 1]) {
+      const r = runStopGate({
+        workspace: ws,
+        statePath: join(ws, "missing-dir", "state.json"),
+        setting: "true",
+        exec: () => ({ status, output: "x" }),
+      });
+      assert.equal(r.exitCode, 0);
+      assert.equal(r.outcome, "skipped");
+      assert.ok(r.friction);
+    }
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("the CLI has no shared default state path", () => {
+  assert.equal(parseArgs(["--workspace", "/tmp/job-a"]).statePath, null);
+  assert.equal(parseArgs(["--workspace", "/tmp/job-a", "--state", "/s/a.json"]).statePath, "/s/a.json");
 });
 
 test("the gate line is materialised into exactly the gated prompts", () => {
