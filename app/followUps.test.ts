@@ -7,6 +7,7 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { epicLinkedRunKeys } from "./gatePasses.ts";
 import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, followUpJoinsEpic, withKeyLock } from "./autoAccept.ts";
 import {
   applyReviewDecisions,
@@ -1427,7 +1428,7 @@ function seedApprovedFollowUp(data: DataLayer, epicKey: string | null): void {
     );
 }
 
-function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null, status = "done"): void {
+function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null, status = "done", slicePr: string | null = "merged"): void {
   const db = data.source().db;
   for (const k of dependsOn ? [planKey, dependsOn] : [planKey]) {
     const n = Number(k.split("#")[1]);
@@ -1435,6 +1436,12 @@ function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null, st
   }
   if (dependsOn) {
     db.run("INSERT INTO plan_deps (plan_key, depends_on_plan_key, package, capability_ref, created_at) VALUES (?, ?, '@o/pkg', ?, 't')", [planKey, dependsOn, dependsOn]);
+  }
+  // One slice PR in the given state (a finished epic's slices are all merged).
+  if (slicePr) {
+    const n = 900 + Number(planKey.split("#")[1]);
+    db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES (?, 0, 't0', 'opened', ?, 't', 't')", [planKey, `o/r#${n}`]);
+    db.run("INSERT INTO pull_requests (pr_key, repo, number, url, status, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', ?, 't', 't')", [`o/r#${n}`, n, slicePr]);
   }
 }
 
@@ -1505,6 +1512,38 @@ test("#1298 followUpJoinsEpic admits only a finished epic", async () => {
     assertEquals(await followUpJoinsEpic(data, "o/r#60"), "o/r#60");
     assertEquals(await followUpJoinsEpic(data, "o/r#99"), null);
     assertEquals(await followUpJoinsEpic(data, null), null);
+  });
+});
+
+test("#1298 review: an epic whose slice PR still converges is not finished, so a follow-up does not join it", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#60", null, "done", "waiting_review");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), null);
+  });
+});
+
+test("#1298 review: an epic with a still-running joined follow-up is not finished", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#60", null, "done");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), "o/r#60");
+    const db = data.source().db;
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES ('o/r#13','o/r',13,'u','running','epic/x','t','t')");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#13','o/r#60','t')");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), null);
+  });
+});
+
+test("#1298 review: a standalone follow-up linked to an epic is a promotion-tracked run of it", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#12','u','linked','o/r#3','o/r#50',1,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#14','u','linked','o/r#3','o/r#50',1,'task','review','epic/x',1,0,'t','t')",
+    );
+    assertEquals((await epicLinkedRunKeys(data, "o/r#50")).sort(), ["o/r#1", "o/r#12"]);
   });
 });
 

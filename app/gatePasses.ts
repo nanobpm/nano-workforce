@@ -452,7 +452,20 @@ export async function pollWaitGate(data: DataLayer) {
   }
 }
 
-/** True when an epic member run's PR (issue #1409) merged strictly after the epic's MERGED promotion PR —
+/** The feature runs whose PRs land on an epic's integration branch: its joined members (issue #1409)
+ *  AND the standalone follow-ups LINKED to it (issue #1298 — dispatched while the epic ran, so they
+ *  inherit `epic/*` as base without joining). Both must be seen after promotion, or a linked
+ *  follow-up's commits strand on `epic/*`. */
+export async function epicLinkedRunKeys(data: DataLayer, epicKey: string): Promise<string[]> {
+  const keys = new Set<string>();
+  for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) keys.add(m.feature_key);
+  for (const f of await data.table<{ issue_ref: string; epic_key: string; status: string }>("followups", "issue_ref").find({ epic_key: epicKey })) {
+    if (f.status === "dispatched") keys.add(f.issue_ref);
+  }
+  return [...keys];
+}
+
+/** True when an epic member (or linked follow-up) run's PR (issue #1409) merged strictly after the epic's MERGED promotion PR —
  * i.e. `epic/*` carries work the default branch has not received. */
 async function landedAfterPromotion(
   data: DataLayer,
@@ -465,8 +478,8 @@ async function landedAfterPromotion(
   const promotedAt = mergedAtByPrKey.get(promotionPr);
   if (!promotedAt) return false;
   const promotedMs = Date.parse(promotedAt);
-  for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) {
-    const run = await featureRunsTracking(data).get(m.feature_key);
+  for (const key of await epicLinkedRunKeys(data, epicKey)) {
+    const run = await featureRunsTracking(data).get(key);
     const at = run?.pr_key ? mergedAtByPrKey.get(run.pr_key) : undefined;
     if (at && statusByPrKey.get(run?.pr_key ?? "") === "merged" && Date.parse(at) > promotedMs) return true;
   }

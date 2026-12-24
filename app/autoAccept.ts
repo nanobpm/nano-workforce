@@ -19,6 +19,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { startFeature } from "./feature.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
@@ -28,7 +29,7 @@ import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
-import { inboundPlanDeps, plansTracking } from "./plan.ts";
+import { inboundPlanDeps, plans, plansTracking } from "./plan.ts";
 import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
@@ -838,13 +839,16 @@ export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIs
 }
 
 /** Issue #1298: the epic a dispatched follow-up JOINS — its parent's epic only when that epic is
- *  finished (`done`), so the follow-up lands as a new wave after the epic's last one. A running (or
+ *  finished: dispatched (`done`) AND delivered (`landed` — every slice PR and every previously joined
+ *  follow-up merged; `done` alone is stamped at dispatch, while PRs still converge), so the follow-up lands as a new wave after the epic's last one. A running (or
  *  failed/abandoned, or unknown) epic is never joined: the follow-up runs standalone and stays linked
  *  to it through its ledger row. */
 export async function followUpJoinsEpic(data: DataLayer, epicKey: string | null | undefined): Promise<string | null> {
   if (!epicKey) return null;
   const epic = await plansTracking(data).get(epicKey);
-  return epic?.derived_status === "done" ? epicKey : null;
+  if (epic?.derived_status !== "done") return null;
+  const plan = await plans(data).get(epicKey);
+  return plan && (await derivePlanDelivery(data, plan)) === "landed" ? epicKey : null;
 }
 
 /** The production follow-up starter: the canonical admission + `startFeature` (converge on). */
