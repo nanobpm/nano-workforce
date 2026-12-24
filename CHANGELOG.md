@@ -1,3 +1,9 @@
+## [0.342.1](https://github.com/nanobpm/nano-workforce/compare/v0.342.0...v0.342.1) (2026-12-24)
+
+### Bug Fixes
+
+* **friction:** scale the agent-instance byte cap with the backlog page budget ([#1953](https://github.com/nanobpm/nano-workforce/issues/1953)) ([8b5f64e](https://github.com/nanobpm/nano-workforce/commit/8b5f64e96b033a9cdc1754787b041e4c72640625)), closes [#1952](https://github.com/nanobpm/nano-workforce/issues/1952)
+
 ## [0.342.0](https://github.com/nanobpm/nano-workforce/compare/v0.341.1...v0.342.0) (2026-12-23)
 
 ### Features
