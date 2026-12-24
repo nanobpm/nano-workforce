@@ -30,7 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
+import { bindSubmitterProcess, DEFAULT_ESCALATION_GROUP, type EscalationOwnership, persistSubmitterBeforeLaunch } from "./identity.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -1404,12 +1404,15 @@ async function startFeatureSerialized(
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
   await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
+  // Issue #1940: attribution is persisted (or cleared) BEFORE the instance exists, then bound to it.
+  await persistSubmitterBeforeLaunch(data, { kind: "feature", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
   const { processInstanceKey } = await timePhase(opts.timings, "engineCreate", () =>
     engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded }),
   );
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    await bindSubmitterProcess(data, { kind: "feature", subjectKey: parsed.planKey }, processKey);
     // The instance may already have hit `lock-acquire` before its key was bound and been refused by
     // the incarnation fence; wake it so it re-acquires now rather than after its re-check timer.
     await wakeLockWaiter(engine, parsed.planKey);

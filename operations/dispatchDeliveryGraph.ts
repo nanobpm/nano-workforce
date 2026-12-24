@@ -17,7 +17,7 @@ import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/deliveryGraph.ts";
-import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
+import { agentEnrollmentTarget, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { convergeConnectorRepo, resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
@@ -137,6 +137,10 @@ export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { reposito
         if (n.kind !== "agent") break;
         const stepRepo = agentRepo.get(n.id) ?? null;
         if (stepRepo !== null) repos.add(stepRepo);
+        // Issue #1940: an implicit `converge`/`merge` enrollment enrolls the PR the agent reports, which is
+        // pinned only by the agent's checkout. A repoless run (no checkout) or an unresolvable step repository
+        // leaves that PR unpinned, so its repository cannot be authorized.
+        if (n.agent !== undefined && agentEnrollmentTarget(n.agent) !== null && (options.repoless === true || stepRepo === null)) unresolved.push(n.id);
         for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo)) repos.add(t.repo);
         break;
       }
@@ -461,7 +465,9 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     ...timeouts,
     escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
     beforeLaunch: async (runKey) => {
-      launchedOwner = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
+      const staged = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
+      // Issue #1940: the run's PR enrollments are bounded by the repositories authorized at THIS dispatch.
+      launchedOwner = { ...staged, authorizedRepos: [...effectiveRepos] };
       await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
       return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
     },

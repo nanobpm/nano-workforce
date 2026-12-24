@@ -883,7 +883,7 @@ test("issue #1189 review: a poller-first FIRST enrollment carries the feature's 
         all: (sql: string, params: unknown[]) => {
           if (!sql.includes("FROM run_submitters")) return [];
           queried.push(params);
-          return params[0] === "feature" && params[1] === "o/r#11" ? [{ submitted_by: "alice", caller_kind: "user", process_key: null }] : [];
+          return params[0] === "feature" && params[1] === "o/r#11" ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }] : [];
         },
         run: () => ({ changes: 1 }),
       },
@@ -902,4 +902,33 @@ test("issue #1189 review: a poller-first FIRST enrollment carries the feature's 
 
   assertEquals(vars?.escalationAssignee, "alice", "the PR loop is assigned to the feature's submitter, not started unowned");
   assertEquals(queried.some((p) => p[0] === "feature"), true);
+});
+
+test("issue #1940: a user-submitted feature never enrolls a PR outside the repository it was authorized for", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#12", status: "converging", pr_key: "evil/x#412", auto_merge: 0, delivery_label: null }];
+  stores.pull_requests = [];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) =>
+          sql.includes("FROM run_submitters") && params[0] === "feature" && params[1] === "o/r#12"
+            ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }]
+            : [],
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let created = false;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async () => {
+      created = true;
+      return { processInstanceKey: "pi-412" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(created, false, "no convergence loop is started for a PR in an unauthorized repository");
 });

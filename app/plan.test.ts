@@ -329,11 +329,13 @@ test("restoring planning is a CAS: a retry resetting the row in between is not c
   assertEquals(stores.plans.rows[0].process_key, null);
 });
 
-/** A `source()` stub modelling only the re-plan link purge (issue #1624); any other SQL fails loudly. */
+/** A `source()` stub modelling only the re-plan link purge (issue #1624) and the pre-launch attribution
+ *  write (issue #1940); any other SQL fails loudly. */
 function memSource() {
   return () => ({
     db: {
       run: (sql: string) => {
+        if (/^(INSERT INTO|UPDATE) run_submitters /.test(sql)) return Promise.resolve({ changes: 1 });
         if (!/^DELETE FROM plan_task_processes WHERE plan_key = \?$/.test(sql)) throw new Error(`memSource: unexpected SQL ${sql}`);
         return Promise.resolve({ changes: 0 });
       },

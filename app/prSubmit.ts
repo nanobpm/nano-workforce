@@ -15,7 +15,7 @@ import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { classifyCreateFailure, describeCreateFailure, ENGINE_BACKPRESSURE_BACKOFF_MS, EngineBackpressureError, newCreateTag } from "./engineCreate.ts";
 import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, ownerlessOwnership, rebindSubmitter, recordedOwnership, recordSubmitter } from "./identity.ts";
+import { DEFAULT_ESCALATION_GROUP, EnrollmentUnauthorizedError, type EscalationOwnership, enrollmentRepoRefusal, ownerlessOwnership, rebindSubmitter, recordedOwnership, recordSubmitter } from "./identity.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { landedRevision, retractFalseMerge } from "./mergedTruth.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
@@ -495,6 +495,9 @@ export async function submitPr(
       const continuation = handoffFrom != null || maxRoundsArg === PERSISTED_MAX_ROUNDS;
       const prRef = { kind: "pr" as const, subjectKey: parsed.prKey, processKey: handoffFrom };
       const owner = ownership ?? (continuation ? recordedOwnership(data, prRef, parsed.repo) : null);
+      // Issue #1940: the ONE repository-authorization check at PR enrollment, before anything is written.
+      const refusal = enrollmentRepoRefusal(owner, parsed.prKey, parsed.repo);
+      if (refusal !== null) throw new EnrollmentUnauthorizedError(refusal);
       const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner);
       const ownerKey = "processKey" in result && typeof result.processKey === "string" && result.processKey !== "" ? result.processKey : null;
       const startedKey = "alreadyRunning" in result && result.alreadyRunning === true ? null : ownerKey;

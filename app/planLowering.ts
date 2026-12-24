@@ -28,7 +28,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
-import { escalationOwnership, recordedOwnership, recordSubmitter } from "./identity.ts";
+import { escalationOwnership } from "./identity.ts";
 import {
   type AdmittedEpic,
   admittedEpics,
@@ -168,9 +168,11 @@ export async function lowerAdmittedSet(
     if (!parsed) continue;
     const gate = gateByKey.get(planKey);
     // Issue #1189: the submitting caller owns a NEWLY started epic's escalations; an epic that is
-    // already running keeps its original submitter (an idempotent re-submit never re-attributes it).
-    const ownership = caller === undefined ? recordedOwnership(data, { kind: "epic", subjectKey: parsed.planKey }, parsed.repo) : escalationOwnership(caller, parsed.repo);
-    const started = await startPlan(data, engine, parsed, staged.base_branch, {
+    // already running keeps its original submitter (startPlan short-circuits before writing it). An
+    // internal launch with no caller CLEARS the attribution rather than inheriting a previous
+    // launch's submitter (issue #1940); startPlan persists it before the instance exists.
+    const ownership = caller === undefined ? undefined : escalationOwnership(caller, parsed.repo);
+    await startPlan(data, engine, parsed, staged.base_branch, {
       readinessProbes: gate?.probes,
       probeTimeout: gate?.probeTimeout,
       probePollEvery: gate?.probePollEvery,
@@ -183,9 +185,6 @@ export async function lowerAdmittedSet(
       autoResolveEscalationsSource: staged.auto_resolve_escalations_source === "default" ? "default" : "explicit",
       ownership,
     });
-    if (caller !== undefined && !("alreadyRunning" in started && started.alreadyRunning === true)) {
-      await recordSubmitter(data, { kind: "epic", subjectKey: parsed.planKey, processKey: "processKey" in started ? started.processKey : null }, ownership);
-    }
   }
 
   // Materialize the durable edges now that every consumer's `plans` row exists. Idempotent: a
