@@ -230,3 +230,14 @@ test("a quoted link title is consumed atomically, so a `)` inside it can't expos
   assertEquals(parseTaskListRefs('- [ ] [x](https://github.com/o/r/issues/5 "a ) b") and #6', "o/r"), [5, 6]);
   assertEquals(parseTaskListRefs('- [ ] [x](https://example.com/ "unterminated ) #2', "o/r"), []);
 });
+
+test("parseTaskListRefs: code spans, HTML comments and escapes never adopt (issue #1968)", () => {
+  assertEquals(parseTaskListRefs("- [ ] `#5` and #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] ``a `#5` b`` #7", "o/r"), [7]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- #5 --> #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] #2\n<!--\n- [ ] #3\n- [ ] #4\n-->\n\n- [ ] #5", "o/r"), [2, 5]);
+  assertEquals(parseTaskListRefs("- [ ] \\#2 and #3", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] **#2**\n  - [x] #3\n  - plain #4", "o/r"), [2, 3]);
+  assertEquals(parseTaskListRefs("    - [ ] #2\n\n- [ ] #3", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] #2\nsee #3 in prose", "o/r"), [2]);
+});

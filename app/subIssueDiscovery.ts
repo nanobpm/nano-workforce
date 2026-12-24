@@ -9,6 +9,7 @@
 //
 // Dependency lines reuse the ONE issue-body dependency grammar (`parseIssueDependencies`,
 // app/featureReadiness.ts) and refs reuse the canonical issue grammar (`parseIssue`).
+import { marked, type Token } from "marked";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { parseIssueDependencies } from "./featureReadiness.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
@@ -37,17 +38,8 @@ const rec = (v: unknown): Record<string, unknown> | null => (typeof v === "objec
 const unreadable = (what: string): Error => new Error(`sub-issue discovery: ${UNREADABLE_GITHUB_RESPONSE} (${what})`);
 const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
 
-/** A checklist line: `- [ ] …` / `* [x] …` (optionally indented). */
-const CHECKLIST_LINE = /^\s*[-*+]\s+\[[ xX]\]\s+(.*)$/;
-
-/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
- * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
- * (compared case-insensitively). Order of first appearance, de-duplicated. Pure. */
 /** Normalise a link reference label for matching (case-insensitive, whitespace-collapsed). */
 const refKey = (label: string): string => label.trim().replace(/\s+/g, " ").toLowerCase();
-
-/** A reference definition line: `[ref]: url` (up to three spaces of indent). */
-const REF_DEF = /^\s{0,3}\[((?:\\.|[^\]\\])+)\]:\s*<?([^\s>]+)>?/;
 
 /** Index of the bracket closing the one at `open` (balanced, `\`-escapes skipped), or -1. */
 function closeOf(s: string, open: number, o: string, c: string): number {
@@ -116,37 +108,60 @@ function stripLabels(text: string, defs: Map<string, string>): string {
   return out;
 }
 
-/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
- * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
- * (compared case-insensitively). Text inside a `[...]` link label never counts: only the link's
- * destination (inline, or a resolved reference definition) does. Order of first appearance,
- * de-duplicated. Pure. */
+type MdToken = Token;
+/** A token's child tokens, when its kind has any. */
+const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
+
+/** The scannable text of a run of inline tokens: code spans, inline HTML (comments included) and
+ * escaped `\#` contribute nothing; a resolved link contributes only its destination; everything else
+ * its raw source (recursing into emphasis), so an unresolved `[label]` is left for `stripLabels`. */
+function inlineText(tokens: MdToken[] | undefined): string {
+  let out = "";
+  for (const t of tokens ?? []) {
+    if (t.type === "codespan" || t.type === "html" || t.type === "br") out += " ";
+    else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
+    else if (t.type === "link") out += /^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ";
+    else if (t.type === "image") out += " ";
+    else if (kids(t) && t.type !== "text") out += ` ${inlineText(kids(t))} `;
+    else if (kids(t)) out += inlineText(kids(t));
+    else out += t.raw;
+  }
+  return out;
+}
+
+/** An item's own block: inline text, or for an HTML block (an item that opens with `<!-- … -->`)
+ * the Markdown left after dropping its comments and tags. */
+const ownText = (t: MdToken): string =>
+  t.type === "html" ? inlineText(marked.Lexer.lexInline(t.raw.replace(/<!--[\s\S]*?(?:-->|$)/g, " ").replace(/<[^>]*>/g, " "), { gfm: true })) : inlineText(kids(t));
+
+/** Every task-list item's own text (nested lists excluded), walking lists at any depth. */
+function taskItems(tokens: MdToken[] | undefined, out: string[]): string[] {
+  for (const t of tokens ?? []) {
+    if (t.type === "list") {
+      for (const item of t.items ?? []) {
+        const own = (item.tokens ?? []).filter((c: MdToken) => c.type === "text" || c.type === "paragraph" || c.type === "html");
+        // Only the checklist line itself counts: a lazy continuation line is prose, not a child ref.
+        if (item.task && own[0]) out.push(ownText(own[0]).split("\n")[0]);
+        taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), out);
+      }
+    } else if (t.type === "blockquote") taskItems(kids(t), out);
+  }
+  return out;
+}
+
+/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body, parsed
+ * with a real (GFM) Markdown lexer. A bare `#N` is this repo; a full `owner/repo#N` or issue URL
+ * counts only when it names this same repo (compared case-insensitively). Text inside a `[...]` link
+ * label never counts: only the link's destination (inline, or a resolved reference definition)
+ * does. Code (fenced, indented or inline), HTML (block or inline, comments included) and an escaped
+ * `\#N` never count. Order of first appearance, de-duplicated. Pure. */
 export function parseTaskListRefs(body: string | null | undefined, repo: string): number[] {
   const out: number[] = [];
   const self = repo.toLowerCase();
-  const items: string[] = [];
-  const defs = new Map<string, string>();
-  let fence: string | null = null;
-  for (const line of (body ?? "").split(/\r?\n/)) {
-    // Skip fenced code blocks (``` or ~~~): a Markdown example checklist is not a child issue.
-    const f = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (f) {
-      if (fence === null) fence = f[1];
-      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
-      continue;
-    }
-    if (fence !== null) continue;
-    const d = line.match(REF_DEF);
-    if (d) {
-      const k = refKey(d[1]);
-      if (!defs.has(k)) defs.set(k, d[2]); // first definition wins (CommonMark)
-      continue;
-    }
-    const m = line.match(CHECKLIST_LINE);
-    if (m) items.push(m[1]);
-  }
-  for (const item of items) {
-    const text = stripLabels(item, defs);
+  const tokens = marked.lexer(body ?? "", { gfm: true });
+  for (const item of taskItems(tokens, [])) {
+    // Anything still in brackets is an unresolved label: it adopts nothing.
+    const text = stripLabels(item, new Map());
     for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/gi) ?? []) {
       const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
       if (!ref || ref.repo.toLowerCase() !== self) continue;
