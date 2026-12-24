@@ -3,6 +3,7 @@
 // is on, or (b) close the PR out as `converged` (review-only mode).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
+import { EngineBackpressureError } from "../../app/engineCreate.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
@@ -216,6 +217,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
       // An unconfirmed rollback may leave the successor running (PR #1613 review): fail the job — no
       // terminal bookkeeping, no lock release — and retry once the poller has retired it.
       if (err instanceof MergeRollbackUnconfirmedError) throw err;
+      // The engine refused the create under backpressure / disk pressure (issue #1963): nothing was
+      // created and the intent is cleared — retry later (no retry spent) rather than strand the PR converged.
+      if (err instanceof EngineBackpressureError) throw err;
       // The ruling fence tripped inside the ownership transaction: the successor was rolled back.
       if (err instanceof MergeHandoffFencedError) return RULINGS_CHANGED;
       app.log.error(`finalize: could not start merge-loop for ${prKey}; leaving PR converged`, {

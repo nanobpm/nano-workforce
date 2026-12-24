@@ -34,6 +34,7 @@
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="prKey" type="string" />
+          <nano:extend name="mergeCreateTag" type="string" optional="true" />
           <nano:extend name="round" type="integer" />
           <nano:extend name="ciFixRound" type="integer" optional="true" />
           <nano:extend name="ciFixMax" type="integer" optional="true" />
@@ -318,6 +319,7 @@
           <zeebe:output source="=false" target="mergeEscFixable" />
           <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
           <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if is defined(question) then question else null" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
           <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
@@ -616,6 +618,7 @@
           <zeebe:output source="=is defined(mergeState) and mergeState = &#34;blocked&#34;" target="mergeEscFixable" />
           <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
           <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if is defined(question) then question else null" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
           <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
@@ -643,6 +646,7 @@
           <zeebe:output source="=(is defined(blockedByChecks) and blockedByChecks = true) or (is defined(ciOutcome) and ciOutcome = &#34;escalate&#34;)" target="mergeEscFixable" />
           <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
           <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if is defined(question) then question else null" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
           <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
@@ -672,6 +676,7 @@
           <zeebe:output source="=false" target="mergeEscFixable" />
           <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
           <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if is defined(question) then question else null" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
           <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />
@@ -704,6 +709,7 @@
           <zeebe:output source="=true" target="mergeEscFixable" />
           <zeebe:output source="=if is defined(escalated) then escalated else null" target="escalated" />
           <zeebe:output source="=if is defined(escalationId) then escalationId else null" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=if is defined(question) then question else null" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
           <zeebe:output source="=if is defined(workspaceFaultCount) then workspaceFaultCount else null" target="workspaceFaultCount" />

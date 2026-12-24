@@ -23,6 +23,7 @@
 import { fetchReviewThreadById, fetchReviewThreads, type ReviewThread, resolveReviewThread } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { hasAgentAttributionLine, isTrustedAuthor, markdownProseLines, markdownProseLinesAt, startsMarkdownBlock } from "./operatorFeedback.ts";
+import { isReviewGuideDeclineBody } from "./reviewGuide.ts";
 
 /** The explicit closing-disposition marker (a line of its own in the agent's final reply). */
 export const NANO_DISPOSITION_CLOSED_MARKER = "<!-- nano-disposition: closed -->";
@@ -103,6 +104,13 @@ const HARD_BREAK = /(?: {2,}|\\)$/;
 const COMPLETED_FIX_PATTERN =
   /^(?:(?:i|we)(?:'ve| have)?\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|changed|updated|patched|resolved)|(?:it|this|that) (?:was|has been|is now)\s+(?:now\s+|already\s+)?(?:fixed|addressed|corrected|patched|resolved)|(?:it|this|that) is (?:fixed|addressed|corrected|patched|resolved) now)\b(?![-\w])(?!\s+(?:neither|nothing|none|no|not|never|(?:my|our) (?:mind|minds|view|position))\b)/i;
 
+/** True iff an agent reply contests the finding as a human decision: an affirmative dispute that is NOT a
+ * decline under the review guide's caps ({@link isReviewGuideDeclineBody}, issue #1948). The ONE check
+ * shared by thread auto-resolution and thread routing. */
+export function isContestingReply(body: string): boolean {
+  return isDisputeReply(body) && !isReviewGuideDeclineBody(body);
+}
+
 /** True when `t` is an unresolved thread whose finding the loop already dispositioned (see above). Pure. */
 export function hasRecordedDisposition(t: ReviewThread): boolean {
   if (t.isResolved || t.commentsTruncated || !t.id) return false;
@@ -115,7 +123,9 @@ export function hasRecordedDisposition(t: ReviewThread): boolean {
   // policy escalates it instead of the dispute silently closing the thread.
   // Any NON-agent reply (a reviewer or human pushing back, e.g. "the issue is still present") is a
   // live conversation the agent's closing marker must not paper over — leave it for routing.
-  if (t.bodies.slice(1).some((b) => !hasAgentAttributionLine(b) || isDisputeReply(b))) return false;
+  // A decline under the review guide's caps (issue #1948 — a nit over the cap, a re-raised declined point)
+  // is the repo's own policy, not a contested finding: it closes like a fix.
+  if (t.bodies.slice(1).some((b) => !hasAgentAttributionLine(b) || isContestingReply(b))) return false;
   return hasAgentAttributionLine(last) && hasClosedDispositionLine(last);
 }
 

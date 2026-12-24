@@ -52,9 +52,9 @@ jobs:
       - name: Check BPMN diagram freshness (layout)
         run: npm run layout:check
 
-      # Deploy-safety gate: every model-authored `{{template}}` agent-prompt header must resolve
-      # to a declared, non-blank prompt (and no agent prompt may ship blank). A broken/blank token
-      # means a prompt-less agent — the root of the empty escalations on nano-bpm #597/#599.
+      # Deploy-safety gate: every declared `linkName="prompt"` `zeebe:linkedResource` must resolve to a
+      # deployed, non-blank prompt under resources/ (resources/-relative id; Markdown or JSON decision
+      # prompts). A broken link means a prompt-less agent.
       - name: Check agent prompt templates
         run: npm run check:prompts
 
@@ -82,6 +82,15 @@ jobs:
       # what makes a duplicate/synonymous contract a build failure instead of a silent runtime fallback.
       - name: Check contract registry (no synonyms / undeclared keys)
         run: npm run check:contracts
+
+      # Repo invariants (issue #1951): hard rules that used to live only in AGENTS.md prose — no test
+      # retries, no cancelActivity="true", scalar-only message envelopes, no dotted agentTask ioMapping
+      # targets, no INTEGER DEFAULT 0 badge columns, public-artefact hygiene (tailnet domains + an
+      # operator denylist supplied via NWF_HYGIENE_DENYLIST, never committed with real values).
+      - name: Check repo invariants
+        run: npm run check:invariants
+        env:
+          NWF_HYGIENE_DENYLIST: ${{ secrets.NWF_HYGIENE_DENYLIST }}
 
       # MCP tool-schema gate (epic #605, S0): every projected (non-`x-mcp`) request-body operation
       # must carry a self-contained, `$ref`-free inline `body` schema — the runtime projector copies

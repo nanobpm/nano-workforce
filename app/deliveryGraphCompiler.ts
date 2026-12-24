@@ -501,6 +501,16 @@ function escapeXmlText(value: string): string {
  * literal double-quotes inside (verified empirically — an entity-escaped `"` silently yields no value,
  * not an incident). When the value has no `"`, the ordinary double-quote form (with full entity
  * escaping) is used. Deterministic. */
+/** Throws when an ioMapping target is a dotted `io.nanobpm.agentTask.*` path (issue #1951). */
+export function assertNotDottedAgentTaskTarget(target: string): void {
+  if (target.startsWith("io.nanobpm.agentTask.")) {
+    throw new Error(
+      `deliveryGraphCompiler: refusing dotted ioMapping target \`${target}\` — it builds a nested object the harness never reads; ` +
+        "return a worker result key literally named io.nanobpm.agentTask.<path> instead.",
+    );
+  }
+}
+
 function attr(name: string, value: string): string {
   if (value.includes('"')) {
     const inner = stripXmlInvalidChars(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&apos;");
@@ -2227,6 +2237,9 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     });
   }
 
+  // Issue #1951: a dotted `io.nanobpm.agentTask.*` ioMapping target builds a NESTED object the flat-key
+  // harness never reads — refuse it at emission so no compiled graph can carry one.
+  for (const m of [...inputs, ...outputs]) assertNotDottedAgentTaskTarget(m.target);
   const lines: string[] = ["        <zeebe:ioMapping>"];
   for (const i of inputs) lines.push(`          <zeebe:input ${attr("source", i.source)} target="${i.target}" />`);
   for (const o of outputs) lines.push(`          <zeebe:output ${attr("source", o.source)} target="${o.target}" />`);

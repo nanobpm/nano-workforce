@@ -52,6 +52,12 @@ export interface ReviewFinding {
    * collaborator — the agent posts under the operator's login; `toReviewFinding` enforces this from
    * GitHub's `author_association`). Its thread's root is then not a churn finding. */
   readonly scopeLimit?: boolean;
+  /** True for a trusted reply that declines its thread under the review guide's caps (a nit over the cap
+   * or a re-raised declined point — `isReviewGuideDeclineBody`, issue #1948). Like `scopeLimit`, its
+   * thread's root is then not a churn finding. */
+  readonly guideDecline?: boolean;
+  /** True for a finding labelled as a style/naming nit (`isNitBody`, issue #1948) — round metrics only. */
+  readonly nit?: boolean;
 }
 
 /** The marker a round agent puts at the START of a line of its thread reply when a finding lies outside
@@ -130,7 +136,7 @@ export function reviewedHeads(history: ReviewFindingHistory, resetAfterMs = 0, s
   // from the signal, so an out-of-scope finding never pushes the loop toward a churn escalation.
   const declined = new Set<number>();
   for (const c of history.comments) {
-    if (c.isReply && c.scopeLimit === true && typeof c.inReplyTo === "number") declined.add(c.inReplyTo);
+    if (c.isReply && (c.scopeLimit === true || c.guideDecline === true) && typeof c.inReplyTo === "number") declined.add(c.inReplyTo);
   }
   const byCommit = new Map<string, { firstAt: number; files: Map<string, number> }>();
   for (const { c, path, commit, at } of findings) {

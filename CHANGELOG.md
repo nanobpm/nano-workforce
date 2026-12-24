@@ -1,3 +1,25 @@
+## [0.344.0](https://github.com/nanobpm/nano-workforce/compare/v0.343.0...v0.344.0) (2026-12-24)
+
+### Features
+
+* **guards:** enforce prompt-only hard rules in code (part of [#1951](https://github.com/nanobpm/nano-workforce/issues/1951)) ([#1962](https://github.com/nanobpm/nano-workforce/issues/1962)) ([f5557eb](https://github.com/nanobpm/nano-workforce/commit/f5557eb84171e0ee37ff10f812795f8136a5684d))
+
+## [0.343.0](https://github.com/nanobpm/nano-workforce/compare/v0.342.1...v0.343.0) (2026-12-24)
+
+### Features
+
+* **review:** one per-repo review guide shared by Copilot and every nwf reviewer ([#1961](https://github.com/nanobpm/nano-workforce/issues/1961)) ([0caa839](https://github.com/nanobpm/nano-workforce/commit/0caa839ef0c42265b7775ef7c8a1340a757a6368)), closes [#1948](https://github.com/nanobpm/nano-workforce/issues/1948)
+
+### Documentation
+
+* **agents:** slim AGENTS.md to what agents can't learn from code or gates ([#1955](https://github.com/nanobpm/nano-workforce/issues/1955)) ([7677f49](https://github.com/nanobpm/nano-workforce/commit/7677f49d7b5c4970f27ca91d58a04e2bf03f3837)), closes [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949)
+
+## [0.342.1](https://github.com/nanobpm/nano-workforce/compare/v0.342.0...v0.342.1) (2026-12-24)
+
+### Bug Fixes
+
+* **friction:** scale the agent-instance byte cap with the backlog page budget ([#1953](https://github.com/nanobpm/nano-workforce/issues/1953)) ([8b5f64e](https://github.com/nanobpm/nano-workforce/commit/8b5f64e96b033a9cdc1754787b041e4c72640625)), closes [#1952](https://github.com/nanobpm/nano-workforce/issues/1952)
+
 ## [0.342.0](https://github.com/nanobpm/nano-workforce/compare/v0.341.1...v0.342.0) (2026-12-23)
 
 ### Features

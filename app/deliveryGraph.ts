@@ -1654,6 +1654,22 @@ function anchoredIssueKey(prompt: string, start: number, end: number): string | 
   return null;
 }
 
+/** The ONE explanation of the partial-scope-close rule, shared by the delivery-graph validator and
+ *  `pr.record-plan` (issue #1951) so the two enforcement points cannot drift. */
+export const PARTIAL_SCOPE_CLOSE_MESSAGE =
+  "`agent.prompt` closes an issue (`Closes/Fixes/Resolves #N`) but carries no full-scope " +
+              "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
+              "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
+              "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
+              "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
+              "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open.";
+
+/** Issue #1951: the canonical partial-scope-close predicate, exported so `pr.record-plan` enforces the
+ *  SAME rule on planner tasks instead of re-implementing it. */
+export function promptClosesPartialScope(prompt: string): boolean {
+  return isPartialScopeClose(prompt);
+}
+
 function isPartialScopeClose(prompt: string): boolean {
   if (!ISSUE_REF_PATTERN.test(prompt)) return false;
 
@@ -2396,13 +2412,7 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
         if (kind === "agent" && typeof config.prompt === "string" && isPartialScopeClose(config.prompt)) {
           errors.push({
             path: `${path}.${configKey}.prompt`,
-            message:
-              "`agent.prompt` closes an issue (`Closes/Fixes/Resolves #N`) but carries no full-scope " +
-              "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
-              "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
-              "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
-              "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
-              "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open.",
+            message: PARTIAL_SCOPE_CLOSE_MESSAGE,
             code: "partial-scope-close",
           });
         }

@@ -30,6 +30,20 @@ Read, read-only, before you decide:
 Do **not** push, comment, file issues or change labels. The app applies your
 decision. You only return it.
 
+<!-- review-guide:begin -->
+## The repo's review guide is the review policy
+
+Before you judge any finding, read the repo's review guide, `.github/copilot-instructions.md`, in your
+workspace (or `gh api repos/<repo>/contents/.github/copilot-instructions.md --jq .content | base64 -d`).
+Copilot reviews with the same file, so it is the ONE policy for every reviewer: what counts as a
+failure in this repo (always Important), the evidence a finding needs (`file:line` plus a concrete
+failing input or scenario, and the pattern when it is one), what to skip (the CI gates and linters it
+lists, generated files, lockfiles), the nit cap (at most 5 per review, first review only) and
+delta-only re-review (never re-raise a point already resolved or declined with a rationale). Apply it
+as written. When the repo has no guide, use those defaults. The rest of this prompt is only the
+nano-workforce protocol around that policy.
+<!-- review-guide:end -->
+
 ## Binding operator design rulings
 
 If your appended context carries a **"Binding operator design rulings"** section, treat each listed

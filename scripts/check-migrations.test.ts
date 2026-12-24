@@ -6,7 +6,7 @@
 // with origin/main; here we drive its diff classifier directly with representative
 // `git diff --find-renames --name-status` output so each violation shape is pinned.
 import test from "node:test";
-import { collisionErrorsFromFiles, immutabilityErrorsFromDiff } from "./check-migrations.ts";
+import { collisionErrorsFromFiles, immutabilityErrorsFromDiff, missingBaselineHint, skipImmutability } from "./check-migrations.ts";
 import { assert, assertEquals } from "#test-assert";
 
 test("a rename of a merged migration is a violation", () => {
@@ -124,4 +124,58 @@ test("a NEW file joining a grandfathered prefix is still caught (exact-filename 
   assertEquals(errors.length, 1, "a new file on a grandfathered prefix is one violation");
   assert(/prefix 075/.test(errors[0]));
   assert(/075_someone_elses_next_free_prefix.sql is NEW/.test(errors[0]), "the NEW file is named as the offender");
+});
+
+// Missing-baseline exit behaviour (issue #1949): a skipped immutability check is a silent hole in CI,
+// so it fails there; locally it only warns.
+{
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const script = fileURLToPath(new URL("./check-migrations.ts", import.meta.url));
+  const run = (ci: boolean) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, MIGRATION_BASELINE_REF: "refs/heads/nano-no-such-baseline-ref" };
+    delete env.CI;
+    if (ci) env.CI = "true";
+    return spawnSync(process.execPath, ["--experimental-strip-types", script], { env, encoding: "utf8" });
+  };
+
+  test("a missing migration baseline fails the gate in CI", () => {
+    const r = run(true);
+    assertEquals(r.status, 1, r.stderr);
+    assert(/MIGRATION_BASELINE_REF=.* does not resolve/.test(r.stderr), r.stderr);
+    assert(/immutability check cannot run/.test(r.stderr), r.stderr);
+  });
+
+  test("a missing migration baseline only warns locally", () => {
+    const r = run(false);
+    assertEquals(r.status, 0, r.stderr);
+    assert(/WARN — MIGRATION_BASELINE_REF=/.test(r.stderr), r.stderr);
+  });
+}
+
+test("missing-baseline hint: an invalid override says unset it, not fetch", () => {
+  const h = missingBaselineHint("bogus");
+  assert(/does not resolve/.test(h) && /unset it/.test(h), h);
+  assert(!/fetch/.test(h), "fetching cannot fix an invalid override");
+});
+
+test("missing-baseline hint: without an override it fetches origin/main explicitly", () => {
+  const h = missingBaselineHint(undefined);
+  assert(/refs\/heads\/main:refs\/remotes\/origin\/main/.test(h), h);
+  assert(!/MIGRATION_BASELINE_REF/.test(h), h);
+});
+
+// Every skip path (missing baseline AND a resolvable baseline git cannot diff) shares one policy.
+test("a failed baseline diff fails in CI and only warns locally", () => {
+  const ci: string[] = [];
+  skipImmutability(ci, "could not diff migrations against deadbeef", true);
+  assertEquals(ci.length, 1);
+  assert(/could not diff .* cannot run/.test(ci[0]), ci[0]);
+  const local: string[] = [];
+  const warn = console.warn;
+  let warned = "";
+  console.warn = (m: string) => { warned = m; };
+  try { skipImmutability(local, "could not diff migrations against deadbeef", false); } finally { console.warn = warn; }
+  assertEquals(local, []);
+  assert(/WARN — could not diff/.test(warned), warned);
 });

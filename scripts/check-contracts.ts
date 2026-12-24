@@ -23,6 +23,7 @@ import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { reconcileRegistry } from "../app/contractReconcile.ts";
 import { ENV_CONTRACTS, rejectedEnvSynonyms } from "../app/contracts.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -137,7 +138,11 @@ function main(): void {
   }
 
   for (const finding of reconcileRegistry()) {
-    errors.push(`  registry: [${finding.kind}] ${finding.detail}`);
+    errors.push(
+      `  registry: [${finding.kind}] ${finding.detail} — fix the clashing entries in their registry section of app/contracts.ts ` +
+        "(ENV_CONTRACTS, WIRE_CONTRACTS, TYPE_CONTRACTS or CAPABILITY_URL_CONTRACTS, by the contract's category) " +
+        "so each contract has exactly one canonical declaration (merge synonyms, retire the duplicate).",
+    );
   }
 
   if (errors.length > 0) {
@@ -148,4 +153,4 @@ function main(): void {
   console.log(`check-contracts: OK (${declared.size} declared env keys, registry reconciles clean).`);
 }
 
-if (import.meta.main) main();
+if (isEntryPoint(import.meta)) main();

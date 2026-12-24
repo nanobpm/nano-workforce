@@ -16,6 +16,7 @@ import { parsePr } from "../../app/prParse.ts";
 import { ensurePr } from "../../app/prSubmit.ts";
 import { terminatePrLoop } from "../../app/prTermination.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
+import { validateRoundResult } from "../../app/roundResult.ts";
 import { serialSync } from "../../app/serialTx.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -100,7 +101,10 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // This worker is the "addressed"/"waiting" path, so `status` resolves to one of those
   // domain values. `summary` is left undefined when absent: the write boundary omits it so the
   // nullable `rounds.summary` column stays NULL rather than being coerced to "".
-  const { prKey, round, status = "addressed", summary, repo, prNumber, prUrl, abandonUrl } = job.variables;
+  // Issue #1951: validate the agent's round result — fail closed (incident) on a missing/unknown status
+  // or a partial escalation instead of silently recording it as `addressed`.
+  const status = validateRoundResult(job.variables);
+  const { prKey, round, summary, repo, prNumber, prUrl, abandonUrl } = job.variables;
   const now = new Date().toISOString();
   // Ownership fence (PR #1457 review, issue #1139): a superseded run's delivery (its process instance no
   // longer named by `pull_requests.process_key`) must not advance the replacement run's `current_round`

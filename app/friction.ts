@@ -1221,9 +1221,27 @@ export const PRUNE_EXPIRED_SIGNALS =
 
 /** Pure: the page budget for the new-region listing — enlarged while the watermark lags (#1831). */
 export function newRegionMaxPages(priorWatermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): number {
+  return newRegionBudget(priorWatermark, now, intervalMs).maxPages;
+}
+
+/** Pure: whether the sweep is backlogged — the watermark lags `now` by more than one interval plus
+ *  {@link BACKLOG_LAG_MS} (#1831). Relative to the cadence: at the default 12h interval every sweep
+ *  sees ~12h of lag, which is normal. */
+export function isFrictionBacklogged(priorWatermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): boolean {
   const lag = frictionLagMs(priorWatermark, now);
-  // Relative to the cadence: at the default 12h interval every sweep sees ~12h of lag, which is normal.
-  return lag !== null && lag > intervalMs + BACKLOG_LAG_MS ? AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER : AGENT_INSTANCE_MAX_PAGES;
+  return lag !== null && lag > intervalMs + BACKLOG_LAG_MS;
+}
+
+/** Pure: the page AND byte budget for the new-region listing. Issue #1952: a backlogged sweep scales
+ *  BOTH ceilings by {@link BACKLOG_PAGE_MULTIPLIER} — scaling only pages left the byte cap binding
+ *  (~30 KB summaries fill 32 MiB in ~11 pages), so the sweep never caught up. */
+export function newRegionBudget(
+  priorWatermark: string | null,
+  now: Date,
+  intervalMs: number = frictionIntervalMs(),
+): { maxPages: number; maxBytes: number } {
+  const factor = isFrictionBacklogged(priorWatermark, now, intervalMs) ? BACKLOG_PAGE_MULTIPLIER : 1;
+  return { maxPages: AGENT_INSTANCE_MAX_PAGES * factor, maxBytes: AGENT_INSTANCE_BYTE_CAP * factor };
 }
 
 /** Pure: how far the sweep watermark trails `now` (ms, never negative), or null before the first sweep. */
@@ -1431,7 +1449,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
   // Issue #1831: a backlogged sweep reads a larger page budget so it catches up faster than real time.
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, { maxPages: newRegionMaxPages(priorWatermark, deps.now, frictionIntervalMs()) });
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, newRegionBudget(priorWatermark, deps.now, frictionIntervalMs()));
   const overlap =
     readStart === windowStart
       ? null

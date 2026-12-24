@@ -217,6 +217,7 @@
           <nano:extend name="escalationId" type="integer" optional="true" />
           <nano:extend name="escalated" type="boolean" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
+          <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="workspaceFaultEscalate" type="boolean" optional="true" />
           <nano:extend name="workspaceFaultCount" type="integer" optional="true" />
           <nano:extend name="workspaceFaultHosts" type="string" optional="true" />
@@ -841,6 +842,7 @@
           <zeebe:input source="=null" target="agentSlaJobType" />
           <zeebe:output source="=null" target="answer" />
           <zeebe:output source="=escalationId" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
@@ -1841,6 +1843,7 @@
           <zeebe:input source="=null" target="agentSlaJobType" />
           <zeebe:output source="=true" target="scopePending" />
           <zeebe:output source="=escalationId" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
