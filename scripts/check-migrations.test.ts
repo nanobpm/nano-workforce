@@ -125,3 +125,30 @@ test("a NEW file joining a grandfathered prefix is still caught (exact-filename 
   assert(/prefix 075/.test(errors[0]));
   assert(/075_someone_elses_next_free_prefix.sql is NEW/.test(errors[0]), "the NEW file is named as the offender");
 });
+
+// Missing-baseline exit behaviour (issue #1949): a skipped immutability check is a silent hole in CI,
+// so it fails there; locally it only warns.
+{
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const script = fileURLToPath(new URL("./check-migrations.ts", import.meta.url));
+  const run = (ci: boolean) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, MIGRATION_BASELINE_REF: "refs/heads/nano-no-such-baseline-ref" };
+    delete env.CI;
+    if (ci) env.CI = "true";
+    return spawnSync(process.execPath, ["--experimental-strip-types", script], { env, encoding: "utf8" });
+  };
+
+  test("a missing migration baseline fails the gate in CI", () => {
+    const r = run(true);
+    assertEquals(r.status, 1, r.stderr);
+    assert(/no origin\/main baseline resolvable/.test(r.stderr), r.stderr);
+    assert(/immutability check cannot run/.test(r.stderr), r.stderr);
+  });
+
+  test("a missing migration baseline only warns locally", () => {
+    const r = run(false);
+    assertEquals(r.status, 0, r.stderr);
+    assert(/WARN — no origin\/main baseline resolvable/.test(r.stderr), r.stderr);
+  });
+}

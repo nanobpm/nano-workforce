@@ -118,7 +118,11 @@ test("check-agent-definitions: the gate runs in CI and AGENTS.md points at the C
   // The gate list has ONE source, .github/workflows/ci.yml (issue #1949); AGENTS.md points at it
   // instead of restating it, so the gate cannot drop out of CI and the guide cannot go stale.
   const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
-  assert(ci.includes("npm run check:agent-definitions"), "ci.yml must run the check:agent-definitions gate");
+  // Match a live step `run:` line, not the raw text: a commented-out step still contains the command.
+  const runsGate = ci
+    .split("\n")
+    .some((line) => /^\s*(?:-\s+)?run:\s*npm run check:agent-definitions\s*$/.test(line));
+  assert(runsGate, "ci.yml must run the check:agent-definitions gate in an active step");
   const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
   assert(agents.includes(".github/workflows/ci.yml"), "AGENTS.md must point at ci.yml as the gate list");
 });

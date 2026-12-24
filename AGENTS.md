@@ -56,9 +56,9 @@ advisory only. Background: `docs/adr/0004-shared-contract-coordination.md`.
 
 Everything under `resources/` (recursively) deploys to the engine and nothing outside
 it does, so docs live in `docs/`. `nano.app.json` declares no `models` block. Agent
-service tasks link their prompt with
+service tasks link their prompt with a declared link, for example
 `<zeebe:linkedResource resourceId="prompts/<token>.md" bindingType="latest" resourceType="GenericScript" linkName="prompt"/>`;
-the id is the `resources/`-relative path, because a bare basename resolves to nothing
+the id is the `resources/`-relative path (Markdown or JSON prompts), because a bare basename resolves to nothing
 and the agent silently runs without a prompt (`npm run check:prompts` catches it).
 Pass per-run values as job variables or `appendPrompt` FEEL; deploy-time `{{token}}`
 templating is gone.
@@ -128,9 +128,9 @@ wedges the PR.
 `db/migrations/*.sql` apply on boot, forward-only; `npm run check:migrations` gates
 prefixes and immutability.
 
-- Expand and contract: add nullable or defaulted columns and new tables; drop or rename
-  only in a later release that has stopped reading the old shape, because a running
-  older node still reads it.
+- Expand and contract: add nullable or defaulted columns and new tables. Dropping or
+  renaming takes two releases: release N stops reading the old shape, and only release
+  N+1 drops it, because a running older node still reads it during a rolling upgrade.
 - A merged migration is immutable (no rename, delete or edit), because the ledger is
   keyed by filename. Add a new migration instead.
 - Take the next prefix from `origin/main`, not your branch point. Prefix blocks are not

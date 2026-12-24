@@ -138,7 +138,8 @@ function main(): void {
 
   for (const finding of reconcileRegistry()) {
     errors.push(
-      `  registry: [${finding.kind}] ${finding.detail} — fix the ENV_CONTRACTS entries in app/contracts.ts ` +
+      `  registry: [${finding.kind}] ${finding.detail} — fix the clashing entries in their registry section of app/contracts.ts ` +
+        "(ENV_CONTRACTS, WIRE_CONTRACTS, TYPE_CONTRACTS or CAPABILITY_URL_CONTRACTS, by the contract's category) " +
         "so each contract has exactly one canonical declaration (merge synonyms, retire the duplicate).",
     );
   }

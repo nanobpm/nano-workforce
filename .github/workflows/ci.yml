@@ -52,9 +52,9 @@ jobs:
       - name: Check BPMN diagram freshness (layout)
         run: npm run layout:check
 
-      # Deploy-safety gate: every agent task's `zeebe:linkedResource` prompt link must resolve to a
-      # deployed, non-blank `resources/prompts/*.md` (resources/-relative id). A broken link means a
-      # prompt-less agent.
+      # Deploy-safety gate: every declared `linkName="prompt"` `zeebe:linkedResource` must resolve to a
+      # deployed, non-blank prompt under resources/ (resources/-relative id; Markdown or JSON decision
+      # prompts). A broken link means a prompt-less agent.
       - name: Check agent prompt templates
         run: npm run check:prompts
 

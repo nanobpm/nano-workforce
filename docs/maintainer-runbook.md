@@ -26,9 +26,11 @@ The ruleset that protects `main` would also reject the **release** automation:
 [skip ci]` version/CHANGELOG commit and tags **directly** to `main`, which the
 `pull_request` / `merge_queue` / `required_status_checks` rules forbid.
 
-To allow exactly that push — and nothing else — the `main` ruleset lists a
-**dedicated release GitHub App** as an `Integration` **bypass actor**
-(`bypass_mode: always`). The `Release` workflow mints a short-lived token for
+To allow that push, the `main` ruleset lists a **dedicated release GitHub App** as
+an `Integration` **bypass actor** (`bypass_mode: always`). The bypass is granted to
+the App, not to a particular push: anything holding an App token may bypass every
+rule on `main`. Its intended use is only the release push, so the App's credentials
+are used solely by the `Release` workflow. The `Release` workflow mints a short-lived token for
 that App (`actions/create-github-app-token`) and hands it to `semantic-release`;
 the job's own `GITHUB_TOKEN` is scoped to `contents: read` + `id-token: write`
 (OIDC npm publish) and is **not** a bypass actor.
