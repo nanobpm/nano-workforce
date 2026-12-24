@@ -7,6 +7,7 @@
 import { AsyncResource } from "node:async_hooks";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
+import { EngineBackpressureError } from "../../app/engineCreate.ts";
 import { noopLog } from "../../test/log.ts";
 import handler from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
@@ -712,5 +713,37 @@ test("a RETRY after a COMMITTED review-only finalize with changed rulings stays 
     assertEquals(out, { finalizeStatus: "converged" });
     assertEquals(stores.pull_requests[0].status, "converged");
     assertEquals(stores.rounds.length, 1);
+  });
+});
+
+test("a merge-loop start refused under engine BACKPRESSURE fails the job for retry with no terminal bookkeeping (#1963)", async () => {
+  await withRetroOff(async () => {
+    const { app, stores, cancelled } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, merge_requested: 1, process_key: "LOOP-1", status: "converging" });
+    let attempts = 0;
+    app.engine.createInstance = () => {
+      attempts += 1;
+      return Promise.reject(Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 }));
+    };
+    let thrown: unknown;
+    try {
+      await handler(
+        // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+        { processInstanceKey: "LOOP-1", variables: { ...BASE_VARS, autoMerge: true } } as never,
+        app as never,
+      );
+    } catch (err) {
+      thrown = err;
+    }
+    // The handler rethrows the backpressure refusal: the job fails and is retried later.
+    assertEquals(thrown instanceof EngineBackpressureError, true);
+    assertEquals(attempts, 1);
+    // No terminal bookkeeping: the PR is neither converged nor handed to the merge stage, and the
+    // owning run keeps the row (no ownership rebind / lock handoff to a successor).
+    const pr = stores.pull_requests[0];
+    assertEquals(pr.status, "converging");
+    assertEquals(pr.process_key, "LOOP-1");
+    assertEquals(pr.converged_at, undefined);
+    assertEquals(cancelled.length, 0);
   });
 });

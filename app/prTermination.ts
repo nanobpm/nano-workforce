@@ -10,17 +10,18 @@ import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./cl
 import { retireAssessmentWait } from "./closerLook.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
+import { CREATE_TAG_SETTLE_MS, findTaggedInstances } from "./engineCreate.ts";
 import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError } from "./github.ts";
 import { retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
-import { clearRollbackPending, ensurePr, type PullRequest, prs, prsTracking, ROLLBACK_PENDING_CREATING } from "./prSubmit.ts";
+import { clearRollbackPending, creatingIntent, ensurePr, MERGE_CREATE_TAG_VARIABLE, type PullRequest, parseCreatingIntent, prs, prsTracking } from "./prSubmit.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
 import { isReviewMissingOrStale } from "./reviewWait.ts";
 import { serialTx } from "./serialTx.ts";
-import { now } from "./serviceConfig.ts";
+import { MERGE_PROCESS_ID, now } from "./serviceConfig.ts";
 
 
 /** Does this row carry an unfinished out-of-band retirement (#1023 review)? The instance was cancelled
@@ -243,10 +244,12 @@ export async function retryPendingRetirements(data: DataLayer, engine: Pick<Engi
 /** Poll pass (PR #1613 review): cancel every merge-loop instance `commitMergeStart` created but could not
  * confirm as published or rolled back (`rollback_pending_key`). Unlike a handed-off predecessor such an
  * instance NEVER owned the row, so it is retired whatever the owner is — including a legacy KEYLESS row,
- * which `retryPendingRetirements` must skip. The `creating` sentinel names no instance and cannot be
- * cancelled: it stays (blocking further merge starts, fail closed) and is logged for an operator.
+ * which `retryPendingRetirements` must skip. A creation intent (`creating:<tag>:<ms>`, issue #1963) names
+ * no key: the pass searches the engine for the create's tag, cancels a found instance that never became
+ * the owner (the caller's retry starts a fresh one, so exactly one merge loop runs) and clears the intent
+ * once the instance is found published or stays absent past `CREATE_TAG_SETTLE_MS` — no operator needed.
  * Exported for tests. */
-export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance">) {
+export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchProcessInstancesPage" | "searchIncidents" | "updateJobRetries" | "resolveIncident">, nowMs: () => number = Date.now) {
   const pending = await data
     .open()
     .query<{ pr_key: string; process_key: unknown; rollback_pending_key: unknown }>(
@@ -255,8 +258,13 @@ export async function retryPendingRollbacks(data: DataLayer, engine: Pick<Engine
     );
   for (const snap of pending) {
     const key = String(snap.rollback_pending_key);
-    if (key === ROLLBACK_PENDING_CREATING) {
-      console.error(`[poller] rollback-retry ${snap.pr_key}: a merge-loop creation was never confirmed; merge starts stay blocked until an operator clears rollback_pending_key`);
+    const creating = parseCreatingIntent(key);
+    if (creating !== null) {
+      try {
+        await resolveCreatingIntent(data, engine, snap.pr_key, key, creating, nowMs);
+      } catch (err) {
+        console.error(`[poller] rollback-retry ${snap.pr_key}: resolving creation intent ${key} failed (retrying next pass): ${err}`);
+      }
       continue;
     }
     // The snapshot may catch an in-progress `commitMergeStart` handoff (PR #1613 review): take the same
@@ -281,7 +289,7 @@ export async function retryPendingRollbacks(data: DataLayer, engine: Pick<Engine
             await clearRollbackPending(data, snap.pr_key, key);
             return;
           }
-          await terminatePrLoop(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)", true);
+          await cancelConfirmed(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)");
           await clearRollbackPending(data, snap.pr_key, key);
         },
         "rollback-retry",
@@ -289,6 +297,126 @@ export async function retryPendingRollbacks(data: DataLayer, engine: Pick<Engine
     } catch (err) {
       console.error(`[poller] rollback-retry ${snap.pr_key}: cancel ${key} failed: ${err}`);
     }
+  }
+}
+
+/** The merge-loop instances an untracked create may have started: by its unique tag among the merge
+ *  loops started around the intent, or — for a legacy untagged intent — every ACTIVE merge loop seeded
+ *  with this PR's `prKey`. `undefined` = cannot tell. */
+async function findCreatedMergeLoops(
+  engine: Pick<EngineClient, "searchVariables" | "searchProcessInstancesPage">,
+  prKey: string,
+  parsed: { tag: string | null; at: number | null },
+): Promise<string[] | undefined> {
+  if (parsed.tag !== null && parsed.tag !== LEGACY_CREATE_TAG && parsed.at !== null)
+    return findTaggedInstances(engine, { processDefinitionId: MERGE_PROCESS_ID, startedAfterMs: parsed.at }, MERGE_CREATE_TAG_VARIABLE, parsed.tag);
+  return findTaggedInstances(engine, { processDefinitionId: MERGE_PROCESS_ID, startedAfterMs: null }, "prKey", prKey);
+}
+
+/** Stands in for the tag of a legacy bare `creating` intent once the pass has timestamped it. */
+const LEGACY_CREATE_TAG = "legacy";
+
+/** Resolve one creation intent (issue #1963) under the PR's repo locks (the same set the handoff holds). */
+async function resolveCreatingIntent(
+  data: DataLayer,
+  engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchProcessInstancesPage" | "searchIncidents" | "updateJobRetries" | "resolveIncident">,
+  prKey: string,
+  intent: string,
+  parsed: { tag: string | null; at: number | null },
+  nowMs: () => number,
+) {
+  const row0 = await prs(data).get(prKey);
+  if (!row0) return;
+  await withRepoLocksOf(
+    data,
+    row0.repo,
+    async () => {
+      const r = await prs(data).get(prKey);
+      return [prKey, r?.process_key != null ? String(r.process_key) : null];
+    },
+    async () => {
+      const row = await prs(data).get(prKey);
+      if (row?.rollback_pending_key == null || String(row.rollback_pending_key) !== intent) return; // resolved meanwhile
+      const owner = row.process_key != null ? String(row.process_key) : null;
+      const found = await findCreatedMergeLoops(engine, prKey, parsed);
+      if (found === undefined) {
+        console.warn(`[poller] rollback-retry ${prKey}: cannot tell whether creation ${intent} exists (search page full); retrying next pass`);
+        return;
+      }
+      const strays = found.filter((k) => k !== owner);
+      for (const k of strays) {
+        await cancelConfirmed(data, engine, prKey, k, "untracked merge-loop create rolled back (rollback-retry)");
+      }
+      if (found.length > 0) {
+        console.log(`[poller] rollback-retry ${prKey}: creation ${intent} resolved (found ${found.join(",")}; cancelled ${strays.join(",") || "none"})`);
+        // Revive BEFORE clearing (the repo locks hold the revived finalize off the row until we release):
+        // a failed revival throws and keeps the intent, so the next pass retries it.
+        await reviveFinalizeIncident(engine, prKey, owner);
+        await clearRollbackPending(data, prKey, intent);
+        return;
+      }
+      if (parsed.at === null) {
+        // A legacy bare `creating`: start its settle clock now rather than trusting one early search.
+        const stamped = creatingIntent(LEGACY_CREATE_TAG, nowMs());
+        await data
+          .open()
+          .exec(`UPDATE "pull_requests" SET "rollback_pending_key" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "rollback_pending_key" = ?`, [stamped, now(), prKey, intent]);
+        return;
+      }
+      if (nowMs() - parsed.at < CREATE_TAG_SETTLE_MS) return; // the read model may still lag the commit
+      console.log(`[poller] rollback-retry ${prKey}: creation ${intent} absent after the settle window; clearing the intent`);
+      await reviveFinalizeIncident(engine, prKey, owner);
+      await clearRollbackPending(data, prKey, intent);
+    },
+    "rollback-retry",
+  );
+}
+
+/** The convergence-loop element whose `pr.finalize` job records a merge-start creation intent. */
+export const FINALIZE_ELEMENT_ID = "persist-converged";
+
+/** After a creation intent is resolved (issue #1963), a `pr.finalize` job that exhausted its retries on
+ *  the stuck intent is parked on a `JOB_NO_RETRIES` incident nothing else revives (the GitHub revival
+ *  pass only accepts GitHub failures). Restore one retry and resolve that incident — only in the row's
+ *  CURRENT owner instance (the caller holds the repo locks and has re-read the owner), so a finalize of
+ *  a superseded run is never resumed. Throws on an engine failure: the caller keeps the creation intent
+ *  (the durable pending-revival marker) so the next poll pass retries the revival. */
+async function reviveFinalizeIncident(
+  engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
+  prKey: string,
+  owner: string | null,
+): Promise<void> {
+  if (owner === null) return;
+  const incidents = await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: owner });
+  for (const inc of incidents) {
+    if (String(inc.processInstanceKey) !== owner || inc.elementId !== FINALIZE_ELEMENT_ID || !inc.jobKey) continue;
+    if (inc.errorType !== undefined && inc.errorType !== "JOB_NO_RETRIES") continue;
+    await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
+    await engine.resolveIncident({ incidentKey: inc.incidentKey });
+    console.log(`[poller] rollback-retry ${prKey}: revived finalize incident ${inc.incidentKey} in ${owner}`);
+  }
+}
+
+/** A strict rollback cancel whose lost response is not mistaken for failure: when the cancel rejects,
+ *  a POSITIVELY terminal readback (`TERMINATED`/`COMPLETED`) of that instance counts as cleaned up;
+ *  an absent or non-terminal readback rethrows the cancel error so the caller keeps its marker. */
+async function cancelConfirmed(
+  data: DataLayer,
+  engine: Pick<EngineClient, "cancelInstance" | "searchProcessInstances">,
+  prKey: string,
+  processKey: string,
+  reason: string,
+): Promise<void> {
+  try {
+    await terminatePrLoop(data, engine, prKey, processKey, reason, true);
+  } catch (err) {
+    const snaps = await engine.searchProcessInstances({ processInstanceKeys: [processKey] }).catch(() => []);
+    const snap = snaps.find((s) => String(s.processInstanceKey) === processKey);
+    if (snap?.state === "TERMINATED" || snap?.state === "COMPLETED") {
+      console.log(`[poller] rollback-retry ${prKey}: cancel ${processKey} rejected but the instance is ${snap.state}; treating as cleaned up`);
+      return;
+    }
+    throw err;
   }
 }
 

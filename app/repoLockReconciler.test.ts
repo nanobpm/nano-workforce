@@ -861,12 +861,13 @@ test("PR#1613: when the handoff, the rollback-cancel AND every marker write fail
   const pr = { repo: "o/r", number: 85, url: "https://github.com/o/r/pull/85", prKey: "o/r#85", round: 1 };
   await withHermeticGithub(async () => {
     await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+    const intent = String(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key);
+    assert.ok(intent.startsWith(`${ROLLBACK_PENDING_CREATING}:`), intent);
     flags.all = false;
     flags.rebind = false;
     await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
     await retryPendingRollbacks(failing, engine);
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING, "an unnamed intent is never cleared blindly");
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, intent, "an unnamed intent is never cleared blindly");
   });
   assert.equal(created, 1, "no second merge loop while the first is untracked");
 });
@@ -1447,7 +1448,7 @@ test("PR#1613: the rollback pass re-reads under the repo locks and never cancels
 test("PR#1613: an ambiguous createInstance failure keeps the creating intent and is unconfirmed; a confirmed 4xx clears it", async () => {
   const { startMerge, MergeRollbackUnconfirmedError, ROLLBACK_PENDING_CREATING, isConfirmedCreateRejection } = await import("./prSubmit.ts");
   assert.equal(isConfirmedCreateRejection(Object.assign(new Error("bad"), { status: 400 })), true);
-  for (const e of [new Error("socket hang up"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { statusCode: 429 }), Object.assign(new Error("x"), { status: 408 })]) {
+  for (const e of [new Error("socket hang up"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { status: 408 })]) {
     assert.equal(isConfirmedCreateRejection(e), false);
   }
   const pr = { repo: "o/r", number: 86, url: "https://github.com/o/r/pull/86", prKey: "o/r#86", round: 1 };
@@ -1458,7 +1459,7 @@ test("PR#1613: an ambiguous createInstance failure keeps the creating intent and
     await withHermeticGithub(async () => {
       await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
     });
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+    assert.match(String(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key), new RegExp(`^${ROLLBACK_PENDING_CREATING}:`));
   }
   {
     const { data, db } = fresh();
@@ -1484,4 +1485,233 @@ test("PR#1613: handoff fields commit atomically with the new owner", async () =>
   assert.equal(row?.status, "waiting_deps");
   assert.equal(row?.process_key, "m9");
   assert.equal(row?.current_round, 3);
+});
+
+// Issue #1963: an engine create that the merge loop recorded as an intent resolves without an operator.
+function taggedEngine() {
+  const instances = new Map<string, { vars: Record<string, unknown>; state: string }>();
+  let n = 0;
+  const behaviour: { next: "ok" | "disk" | "timeout-created" | "timeout-lost" } = { next: "ok" };
+  const incidents: { incidentKey: string; processInstanceKey: string; elementId: string; jobKey: string; errorType: string; state: string }[] = [];
+  const revived: string[] = [];
+  const engine = {
+    searchIncidents: async ({ processInstanceKey }: { processInstanceKey?: string }) =>
+      incidents.filter((i) => i.state === "ACTIVE" && (processInstanceKey === undefined || i.processInstanceKey === processInstanceKey)),
+    updateJobRetries: async ({ jobKey }: { jobKey: string }) => {
+      revived.push(`retries:${jobKey}`);
+    },
+    resolveIncident: async ({ incidentKey }: { incidentKey: string }) => {
+      for (const i of incidents) if (i.incidentKey === incidentKey) i.state = "RESOLVED";
+      revived.push(`resolved:${incidentKey}`);
+    },
+    createInstance: async ({ variables }: { variables: Record<string, unknown> }) => {
+      const mode = behaviour.next;
+      behaviour.next = "ok";
+      if (mode === "disk")
+        throw Object.assign(new Error("Internal Server Error"), { status: 500, title: "RESOURCE_EXHAUSTED", detail: "Expected to handle the request, but the broker is out of disk space" });
+      if (mode === "timeout-lost") throw new Error("The operation was aborted due to timeout");
+      const key = `m${++n}`;
+      instances.set(key, { vars: variables, state: "ACTIVE" });
+      if (mode === "timeout-created") throw new Error("The operation was aborted due to timeout");
+      return { processInstanceKey: key };
+    },
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      const i = instances.get(processInstanceKey);
+      if (i) i.state = "TERMINATED";
+    },
+    // The engine cannot serve a value-filtered or instance-less variable search from an index (it scans
+    // the whole store): the stub fails any such call, so the create-tag lookup must stay bounded.
+    searchVariables: async (q: { processInstanceKey?: string; name?: string; value?: unknown }) => {
+      if (q.processInstanceKey === undefined || q.value !== undefined) throw new Error(`unbounded variable search: ${JSON.stringify(q)}`);
+      const i = instances.get(q.processInstanceKey);
+      const name = String(q.name);
+      return i && name in i.vars ? [{ name, value: JSON.stringify(i.vars[name]), processInstanceKey: q.processInstanceKey, scopeKey: q.processInstanceKey, variableKey: `${q.processInstanceKey}-${name}`, isTruncated: false }] : [];
+    },
+    searchProcessInstancesPage: async ({ filter, page }: { filter: { processDefinitionId?: string; state?: string; startDate?: unknown }; page?: { limit?: number; after?: string } }) => {
+      if (filter.processDefinitionId !== "merge-loop" || (filter.state === undefined && filter.startDate === undefined)) throw new Error(`unbounded instance search: ${JSON.stringify(filter)}`);
+      const all = [...instances.entries()].filter(([, i]) => filter.state === undefined || i.state === filter.state);
+      const from = page?.after ? Number(page.after) : 0;
+      const limit = page?.limit ?? 100;
+      const items = all.slice(from, from + limit).map(([k, i]) => ({ processInstanceKey: k, state: i.state, processDefinitionId: "merge-loop" }));
+      return { items, page: { totalItems: all.length, hasMoreTotalItems: false, startCursor: null, endCursor: String(from + items.length) } };
+    },
+    searchProcessInstances: async ({ processInstanceKeys }: { processInstanceKeys: string[] }) =>
+      processInstanceKeys.flatMap((k) => {
+        const i = instances.get(k);
+        return i ? [{ processInstanceKey: k, state: i.state, processDefinitionId: "merge-loop" }] : [];
+      }),
+  };
+  const active = () => [...instances.entries()].filter(([, i]) => i.state === "ACTIVE").map(([k]) => k);
+  return { engine: engine as unknown as EngineClient, behaviour, active, incidents, revived };
+}
+
+test("issue #1963: classifyCreateFailure treats backpressure and disk-pressure refusals as confirmed, timeouts and plain 5xx as ambiguous", async () => {
+  const { classifyCreateFailure, describeCreateFailure } = await import("./engineCreate.ts");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 429 })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 503, title: "RESOURCE_EXHAUSTED" })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 500, detail: "RESOURCE_EXHAUSTED: out of disk space" })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(new Error("wrapped", { cause: Object.assign(new Error("x"), { status: 503, title: "RESOURCE_EXHAUSTED" }) })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 400 })), "refused");
+  for (const e of [new Error("timeout"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { status: 500 }), Object.assign(new Error("x"), { status: 408 }), Object.assign(new Error("x"), { status: 409 })])
+    assert.equal(classifyCreateFailure(e), "ambiguous");
+  assert.match(describeCreateFailure(Object.assign(new Error("boom"), { status: 500, title: "RESOURCE_EXHAUSTED", detail: "disk" })), /status=500 title=RESOURCE_EXHAUSTED detail=disk/);
+});
+
+test("issue #1963: a disk-pressure refusal clears the intent and retries later without a retry spent; the merge loop then starts with no operator", async () => {
+  const { startMerge } = await import("./prSubmit.ts");
+  const { EngineBackpressureError } = await import("./engineCreate.ts");
+  const { isRetryLaterError } = await import("@nanobpm/urban");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#90", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 90, url: "https://github.com/o/r/pull/90", prKey: "o/r#90", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "disk";
+    await assert.rejects(startMerge(data, engine, pr), (e: unknown) => e instanceof EngineBackpressureError && isRetryLaterError(e));
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#90'`).get()?.rollback_pending_key ?? null, null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m1");
+  });
+  assert.deepEqual(active(), ["m1"]);
+});
+
+test("issue #1963: a create that times out but exists is found by its tag and exactly one merge loop runs", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#91", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 91, url: "https://github.com/o/r/pull/91", prKey: "o/r#91", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "timeout-created";
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    await retryPendingRollbacks(data, engine);
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#91'`).get()?.rollback_pending_key ?? null, null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m2");
+  });
+  assert.deepEqual(active(), ["m2"], "the untracked create was cancelled; exactly one merge loop runs");
+});
+
+test("issue #1963: a create that times out and never existed is cleared after the settle window and the PR recovers", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#92", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 92, url: "https://github.com/o/r/pull/92", prKey: "o/r#92", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "timeout-lost";
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#92'`).get()?.rollback_pending_key ?? null;
+    await retryPendingRollbacks(data, engine);
+    assert.notEqual(pending(), null, "an early absence may be read-model lag: keep the intent");
+    await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+    assert.equal(pending(), null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m1");
+  });
+  assert.deepEqual(active(), ["m1"]);
+});
+
+test("issue #1963: a legacy bare creating intent is stamped, then resolved by the PR's merge-loop search", async () => {
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#93", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating' WHERE pr_key='o/r#93'`).run();
+  const { engine } = taggedEngine();
+  const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#93'`).get()?.rollback_pending_key ?? null;
+  await retryPendingRollbacks(data, engine);
+  assert.match(String(pending()), /^creating:legacy:\d+$/);
+  await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+  assert.equal(pending(), null);
+});
+
+test("issue #1963: resolving a legacy intent revives the owner's exhausted finalize incident, never a superseded run's", async () => {
+  const { retryPendingRollbacks, FINALIZE_ELEMENT_ID } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#94", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating' WHERE pr_key='o/r#94'`).run();
+  const { engine, incidents, revived } = taggedEngine();
+  incidents.push(
+    { incidentKey: "i1", processInstanceKey: "p1", elementId: FINALIZE_ELEMENT_ID, jobKey: "j1", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+    { incidentKey: "i2", processInstanceKey: "p0", elementId: FINALIZE_ELEMENT_ID, jobKey: "j0", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+    { incidentKey: "i3", processInstanceKey: "p1", elementId: "other", jobKey: "j3", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+  );
+  await retryPendingRollbacks(data, engine);
+  assert.deepEqual(revived, [], "nothing is revived while the intent is unresolved");
+  await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+  assert.deepEqual(revived, ["retries:j1", "resolved:i1"]);
+});
+
+test("issue #1963: a failed finalize revival keeps the intent, and a healthy later pass revives and clears it", async () => {
+  const { retryPendingRollbacks, FINALIZE_ELEMENT_ID } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  for (const failing of ["searchIncidents", "updateJobRetries", "resolveIncident"] as const) {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#95", "converged", "p1");
+    db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating:legacy:1' WHERE pr_key='o/r#95'`).run();
+    const { engine, incidents, revived } = taggedEngine();
+    incidents.push({ incidentKey: "i1", processInstanceKey: "p1", elementId: FINALIZE_ELEMENT_ID, jobKey: "j1", errorType: "JOB_NO_RETRIES", state: "ACTIVE" });
+    const e = engine as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = e[failing];
+    e[failing] = async () => {
+      throw new Error("engine unavailable");
+    };
+    const later = () => Date.now() + CREATE_TAG_SETTLE_MS + 1;
+    const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#95'`).get()?.rollback_pending_key ?? null;
+    await retryPendingRollbacks(data, engine, later);
+    assert.notEqual(pending(), null, `${failing} failure keeps the pending revival`);
+    e[failing] = real;
+    await retryPendingRollbacks(data, engine, later);
+    assert.equal(pending(), null);
+    assert.ok(revived.includes("resolved:i1"), `${failing}: revived on the healthy pass`);
+  }
+});
+
+test("issue #1963: a rejected rollback cancel with a terminal readback counts as cleaned up; a non-terminal one keeps the marker", async () => {
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  for (const [state, cleared] of [["TERMINATED", true], ["COMPLETED", true], ["ACTIVE", false]] as const) {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#96", "converged", "p1");
+    db.prepare(`UPDATE pull_requests SET rollback_pending_key='m7' WHERE pr_key='o/r#96'`).run();
+    const engine = {
+      cancelInstance: async () => {
+        throw new Error("response lost");
+      },
+      searchProcessInstances: async () => [{ processInstanceKey: "m7", state, processDefinitionId: "merge-loop" }],
+    } as unknown as EngineClient;
+    await retryPendingRollbacks(data, engine);
+    const pending = db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#96'`).get()?.rollback_pending_key ?? null;
+    assert.equal(pending === null, cleared, state);
+  }
+});
+
+test("issue #1963: findTaggedInstances walks every instance page, reads one variable per instance, and a truncated walk is never absence", async () => {
+  const { findTaggedInstances } = await import("./engineCreate.ts");
+  const vars = new Map<string, string>();
+  for (let k = 0; k < 250; k++) vars.set(`k${k}`, JSON.stringify(k === 237 ? "tag-x" : `tag-${k}`));
+  const keys = [...vars.keys()];
+  const varQueries: Array<Record<string, unknown>> = [];
+  const make = (stuck: boolean) =>
+    ({
+      searchProcessInstancesPage: async ({ page }: { page?: { limit?: number; after?: string } }) => {
+        const from = page?.after ? Number(page.after) : 0;
+        const items = keys.slice(from, from + (page?.limit ?? 100)).map((k) => ({ processInstanceKey: k, state: "ACTIVE", processDefinitionId: "merge-loop" }));
+        return { items, page: { totalItems: keys.length, hasMoreTotalItems: false, startCursor: null, endCursor: stuck ? "0" : String(from + items.length) } };
+      },
+      searchVariables: async (q: Record<string, unknown>) => {
+        varQueries.push(q);
+        if (q.processInstanceKey === undefined || "value" in q) throw new Error("unbounded variable search");
+        const k = String(q.processInstanceKey);
+        return [{ name: String(q.name), value: vars.get(k), processInstanceKey: k, scopeKey: k, variableKey: k, isTruncated: false }];
+      },
+    }) as unknown as EngineClient;
+  assert.deepEqual(await findTaggedInstances(make(false), { processDefinitionId: "merge-loop", startedAfterMs: Date.now() }, "mergeCreateTag", "tag-x"), ["k237"]);
+  assert.ok(varQueries.every((q) => q.processInstanceKey !== undefined && !("value" in q)), "every variable read is keyed by instance and never filtered by value");
+  assert.equal(await findTaggedInstances(make(true), { processDefinitionId: "merge-loop", startedAfterMs: null }, "prKey", "o/r#1"), undefined, "a non-advancing walk cannot prove absence");
 });

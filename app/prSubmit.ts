@@ -12,6 +12,7 @@ import { retireAssessmentWait } from "./closerLook.ts";
 import { type ConflictStrategy, type ConflictStrategyDeps, renderConflictStrategyBrief, resolveConflictStrategy } from "./conflictStrategy.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
+import { classifyCreateFailure, describeCreateFailure, ENGINE_BACKPRESSURE_BACKOFF_MS, EngineBackpressureError, newCreateTag } from "./engineCreate.ts";
 import { mergeAgentCloneRepo } from "./forkPr.ts";
 import { coalesceTitle, fetchBaseRequiresLinearHistory, fetchPrHead, fetchPrMeta } from "./github.ts";
 import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, ownerlessOwnership, rebindSubmitter, recordedOwnership, recordSubmitter } from "./identity.ts";
@@ -1419,7 +1420,7 @@ export type MergeStartInput = { repo: string; number: number; url: string; prKey
 export interface MergeStartPrep {
   pr: MergeStartInput;
   /** Create the merge-loop instance from the prepared seed — invoked UNDER the repo mutex. */
-  create: () => Promise<{ processInstanceKey?: string | null }>;
+  create: (createTag?: string) => Promise<{ processInstanceKey?: string | null }>;
 }
 
 /** Row fields a caller commits ATOMICALLY with the ownership handoff (PR #1613 review): finalize's
@@ -1452,14 +1453,12 @@ export async function startMerge(
   return commitMergeStart(data, engine, prep ?? (await prepareMergeStart(data, engine, pr)), handoffFields, fence);
 }
 
-/** Whether a failed `createInstance` is a CONFIRMED rejection (PR #1613 review): only an HTTP 4xx answer
- *  (other than 408/409/429) proves the engine refused the create. A transport error, a timeout or a 5xx
- *  may arrive AFTER the engine committed the instance, so it is ambiguous — fail closed. Exported for tests. */
+/** Whether a failed `createInstance` is a CONFIRMED rejection (PR #1613 review, issue #1963): a definite
+ *  4xx refusal, or the engine's explicit backpressure / disk-pressure refusal (`RESOURCE_EXHAUSTED`, see
+ *  {@link classifyCreateFailure}). A transport error, a timeout or an unexplained 5xx may arrive AFTER
+ *  the engine committed the instance, so it is ambiguous — fail closed. Exported for tests. */
 export function isConfirmedCreateRejection(err: unknown): boolean {
-  if (err == null || typeof err !== "object") return false;
-  const raw = "status" in err ? err.status : "statusCode" in err ? err.statusCode : undefined;
-  const code = typeof raw === "number" ? raw : Number.NaN;
-  return code >= 400 && code < 500 && code !== 408 && code !== 409 && code !== 429;
+  return classifyCreateFailure(err) !== "ambiguous";
 }
 
 export async function prepareMergeStart(data: DataLayer, engine: EngineClient, pr: MergeStartInput): Promise<MergeStartPrep> {
@@ -1524,7 +1523,7 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   const conflict = await conflictStrategyVars(pr.repo, baseRef);
   return {
     pr,
-    create: async () => {
+    create: async (createTag?: string) => {
       const createRow = await prs(data).get(pr.prKey);
       const rootRequestKey = createRow?.root_request_key ?? fallbackRootRequestKey;
       const runToken = createRow?.abandon_token ?? prepToken;
@@ -1597,6 +1596,8 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       // passed as `branch.create` (5th arg) so the harness commits/pushes to the PR head branch
       // instead of cutting a `nano/agent-work/*` fallback (jwulf/c8ctl-plugin-nano#231); see submitPr.
       ...repoEnvelopeVars(pr.repo, headRef, baseRef, worldSha, headRef, cloneRepo),
+      // Issue #1963: the unique tag of this create, so an ambiguous create is found (or proven absent).
+      ...(createTag !== undefined ? { [MERGE_CREATE_TAG_VARIABLE]: createTag } : {}),
         },
       });
     },
@@ -1620,6 +1621,9 @@ export function nonRetryableUnlessRolledBack(err: unknown, rolledBack: boolean, 
  *  (`retryPendingRollbacks`, keyed on the durable `rollback_pending_key`) confirms the cleanup. */
 export class MergeRollbackUnconfirmedError extends Error {
   readonly successorKey: string;
+  /** Retry-later (issue #1963): the poller resolves the pending rollback on its own, so a job that
+   *  rethrows this waits for it with back-off instead of spending retries into an incident. */
+  readonly backoffMs = ENGINE_BACKPRESSURE_BACKOFF_MS;
   constructor(prKey: string, successorKey: string, detail: string, options?: { cause?: unknown }) {
     super(`${prKey}: merge-loop instance ${successorKey} ${detail}`, options);
     this.name = "MergeRollbackUnconfirmedError";
@@ -1631,6 +1635,23 @@ export class MergeRollbackUnconfirmedError extends Error {
  *  may exist but its key is unknown, so nothing can cancel it automatically — it blocks further merge
  *  starts until an operator confirms the cleanup. */
 export const ROLLBACK_PENDING_CREATING = "creating";
+
+/** The process variable carrying a merge-loop create's unique tag (issue #1963). */
+export const MERGE_CREATE_TAG_VARIABLE = "mergeCreateTag";
+
+/** The tagged creation intent: `creating:<tag>:<epoch ms>` (issue #1963). The poller searches the
+ *  engine for the tag, adopts/cancels a found instance and clears an intent whose instance stays absent
+ *  past `CREATE_TAG_SETTLE_MS` (app/engineCreate.ts). A bare legacy `creating` carries neither. */
+export function creatingIntent(tag: string, at: number): string {
+  return `${ROLLBACK_PENDING_CREATING}:${tag}:${at}`;
+}
+
+/** Parse a creation intent; `null` when `value` names a created instance key instead. */
+export function parseCreatingIntent(value: string): { tag: string | null; at: number | null } | null {
+  if (value === ROLLBACK_PENDING_CREATING) return { tag: null, at: null };
+  const m = /^creating:([^:]+):(\d+)$/.exec(value);
+  return m ? { tag: m[1], at: Number(m[2]) } : null;
+}
 
 /** Clear a resolved creation intent, fenced on its value(s) IN the UPDATE predicate (PR #1613 review):
  *  the compare and the clear are ONE atomic statement, so a delayed caller holding a stale value can
@@ -1671,24 +1692,31 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
     throw new MergeRollbackUnconfirmedError(pr.prKey, String(pending), "is still pending rollback; not starting another merge loop");
   }
   // Persist the recoverable intent BEFORE creating the instance (PR #1613 review): if every later write
-  // fails, the sentinel still blocks further starts instead of leaving a live successor untracked.
-  await prs(data).update(pr.prKey, { rollback_pending_key: ROLLBACK_PENDING_CREATING, updated_at: now() });
+  // fails, the sentinel still blocks further starts instead of leaving a live successor untracked. It
+  // names the create's unique tag (issue #1963) so the poller resolves an ambiguous create on its own.
+  const createTag = newCreateTag();
+  const intent = creatingIntent(createTag, Date.now());
+  await prs(data).update(pr.prKey, { rollback_pending_key: intent, updated_at: now() });
   let processInstanceKey: string | null | undefined;
   // The convergence instance the merge loop succeeds: the attribution rebinds only from it.
   let predecessorKey: string | null = null;
   try {
-    ({ processInstanceKey } = await prep.create());
+    ({ processInstanceKey } = await prep.create(createTag));
   } catch (err) {
+    const kind = classifyCreateFailure(err);
+    console.error(`[merge] ${pr.prKey}: merge-loop create failed (${kind}): ${describeCreateFailure(err)}`);
     // Only a CONFIRMED refusal voids the intent (PR #1613 review): an ambiguous failure (transport, timeout,
-    // 5xx) can follow an engine-side commit, so the `creating` sentinel stays and blocks every later start
-    // — the caller must not end the PR terminal while an untracked successor may be running.
-    if (isConfirmedCreateRejection(err)) {
-      await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
+    // 5xx) can follow an engine-side commit, so the tagged intent stays and blocks every later start until
+    // the poller's `retryPendingRollbacks` finds the tagged instance or proves it absent (issue #1963).
+    if (kind !== "ambiguous") {
+      await clearRollbackPending(data, pr.prKey, intent);
+      // Backpressure / disk pressure (issue #1963): nothing was created — retry later, spending no retry.
+      if (kind === "refused-backpressure") throw new EngineBackpressureError(`${pr.prKey}: merge-loop create`, { cause: err });
       throw err;
     }
-    throw new MergeRollbackUnconfirmedError(pr.prKey, ROLLBACK_PENDING_CREATING, "creation failed ambiguously; it may exist untracked", { cause: err });
+    throw new MergeRollbackUnconfirmedError(pr.prKey, intent, "creation failed ambiguously; it may exist untracked", { cause: err });
   }
-  if (processInstanceKey == null) await clearRollbackPending(data, pr.prKey, ROLLBACK_PENDING_CREATING);
+  if (processInstanceKey == null) await clearRollbackPending(data, pr.prKey, intent);
   if (processInstanceKey != null) {
     // Name the created instance on the intent so the poller can cancel it if nothing below confirms it.
     try {
@@ -1752,7 +1780,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
       }
       // Confirmed cleanup: clear this attempt's intent whether it was named or (a failed key write above)
       // is still the unnamed `creating` sentinel — still under the repo locks (PR #1613 review).
-      await clearRollbackPending(data, pr.prKey, String(processInstanceKey), ROLLBACK_PENDING_CREATING);
+      await clearRollbackPending(data, pr.prKey, String(processInstanceKey), intent);
       throw err;
     }
   }

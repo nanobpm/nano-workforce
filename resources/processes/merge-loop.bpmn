@@ -34,6 +34,7 @@
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
           <nano:extend name="prKey" type="string" />
+          <nano:extend name="mergeCreateTag" type="string" optional="true" />
           <nano:extend name="round" type="integer" />
           <nano:extend name="ciFixRound" type="integer" optional="true" />
           <nano:extend name="ciFixMax" type="integer" optional="true" />
