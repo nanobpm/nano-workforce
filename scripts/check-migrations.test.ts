@@ -6,7 +6,7 @@
 // with origin/main; here we drive its diff classifier directly with representative
 // `git diff --find-renames --name-status` output so each violation shape is pinned.
 import test from "node:test";
-import { collisionErrorsFromFiles, immutabilityErrorsFromDiff } from "./check-migrations.ts";
+import { collisionErrorsFromFiles, immutabilityErrorsFromDiff, missingBaselineHint } from "./check-migrations.ts";
 import { assert, assertEquals } from "#test-assert";
 
 test("a rename of a merged migration is a violation", () => {
@@ -142,13 +142,25 @@ test("a NEW file joining a grandfathered prefix is still caught (exact-filename 
   test("a missing migration baseline fails the gate in CI", () => {
     const r = run(true);
     assertEquals(r.status, 1, r.stderr);
-    assert(/no origin\/main baseline resolvable/.test(r.stderr), r.stderr);
+    assert(/MIGRATION_BASELINE_REF=.* does not resolve/.test(r.stderr), r.stderr);
     assert(/immutability check cannot run/.test(r.stderr), r.stderr);
   });
 
   test("a missing migration baseline only warns locally", () => {
     const r = run(false);
     assertEquals(r.status, 0, r.stderr);
-    assert(/WARN — no origin\/main baseline resolvable/.test(r.stderr), r.stderr);
+    assert(/WARN — MIGRATION_BASELINE_REF=/.test(r.stderr), r.stderr);
   });
 }
+
+test("missing-baseline hint: an invalid override says unset it, not fetch", () => {
+  const h = missingBaselineHint("bogus");
+  assert(/does not resolve/.test(h) && /unset it/.test(h), h);
+  assert(!/fetch/.test(h), "fetching cannot fix an invalid override");
+});
+
+test("missing-baseline hint: without an override it fetches origin/main explicitly", () => {
+  const h = missingBaselineHint(undefined);
+  assert(/refs\/heads\/main:refs\/remotes\/origin\/main/.test(h), h);
+  assert(!/MIGRATION_BASELINE_REF/.test(h), h);
+});

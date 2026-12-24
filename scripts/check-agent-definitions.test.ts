@@ -6,6 +6,7 @@
 // prompt-bearing task and that the gate's compiled-output half sees a real compiled agent cell.
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parse as parseYaml } from "yaml";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, assertEquals } from "#test-assert";
@@ -118,10 +119,21 @@ test("check-agent-definitions: the gate runs in CI and AGENTS.md points at the C
   // The gate list has ONE source, .github/workflows/ci.yml (issue #1949); AGENTS.md points at it
   // instead of restating it, so the gate cannot drop out of CI and the guide cannot go stale.
   const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
-  // Match a live step `run:` line, not the raw text: a commented-out step still contains the command.
-  const runsGate = ci
-    .split("\n")
-    .some((line) => /^\s*(?:-\s+)?run:\s*npm run check:agent-definitions\s*$/.test(line));
+  // Parse the workflow (not raw lines): a `run: |` block or an inline comment is still a live gate, and
+  // a job or step disabled with a literal-false `if:` is not.
+  const wf = parseYaml(ci) as { jobs?: Record<string, { if?: unknown; steps?: { if?: unknown; run?: unknown }[] }> };
+  const disabled = (cond: unknown): boolean =>
+    cond === false || (typeof cond === "string" && /^\s*(\$\{\{\s*)?false(\s*\}\})?\s*$/.test(cond));
+  const runsGate = Object.values(wf.jobs ?? {}).some(
+    (job) =>
+      !disabled(job.if) &&
+      (job.steps ?? []).some(
+        (step) =>
+          !disabled(step.if) &&
+          typeof step.run === "string" &&
+          step.run.split("\n").some((l) => /^\s*npm run check:agent-definitions(\s|$)/.test(l.replace(/\s#.*$/, ""))),
+      ),
+  );
   assert(runsGate, "ci.yml must run the check:agent-definitions gate in an active step");
   const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
   assert(agents.includes(".github/workflows/ci.yml"), "AGENTS.md must point at ci.yml as the gate list");

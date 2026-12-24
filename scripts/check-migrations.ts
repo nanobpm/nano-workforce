@@ -138,6 +138,25 @@ export function immutabilityErrorsFromDiff(statusOutput: string): string[] {
   return errors;
 }
 
+/** Recovery guidance when no baseline resolves. The two causes need different fixes: an invalid
+ *  `MIGRATION_BASELINE_REF` override suppresses the `origin/main` fallback, so fetching cannot help;
+ *  without one, a shallow or single-branch clone lacks `origin/main` and must fetch it explicitly.
+ *  Exported for unit coverage. */
+export function missingBaselineHint(override: string | undefined): string {
+  if (override) {
+    return (
+      `MIGRATION_BASELINE_REF=${JSON.stringify(override)} does not resolve to a commit, so origin/main is ` +
+      "not tried — unset it, or set it to the commit holding the already-merged migrations (e.g. the " +
+      "merge-base with main), not an arbitrary ref such as HEAD"
+    );
+  }
+  return (
+    "no origin/main baseline resolvable (a shallow or single-branch clone?) — fetch it explicitly " +
+    "(`git fetch --unshallow origin +refs/heads/main:refs/remotes/origin/main`, or `git fetch origin " +
+    "+refs/heads/main:refs/remotes/origin/main` on a full clone; in CI use actions/checkout `fetch-depth: 0`)"
+  );
+}
+
 /** Fail on any rename, delete, or content change to a migration already present at the baseline — a
  *  merged migration is immutable (issue #357). Additions are fine. Returns whether the immutability
  *  gate actually ran (false when it was skipped because no baseline/diff was available), so the
@@ -145,10 +164,7 @@ export function immutabilityErrorsFromDiff(statusOutput: string): string[] {
 function checkImmutability(errors: string[]): boolean {
   const baseline = resolveBaseline();
   if (baseline === null) {
-    const hint =
-      "no origin/main baseline resolvable (a shallow clone?) — check out with full history and " +
-      "origin/main available (actions/checkout `fetch-depth: 0`, or `git fetch --unshallow origin main`), " +
-      "or set MIGRATION_BASELINE_REF to an existing baseline ref";
+    const hint = missingBaselineHint(process.env.MIGRATION_BASELINE_REF);
     // In CI a skipped immutability check is a silent hole, so fail; locally it stays a warning.
     if (process.env.CI) {
       errors.push(`  ${hint}; the migration immutability check cannot run without it.`);
