@@ -43,12 +43,13 @@
 // than re-implementing a second, driftable regex.
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   missingExternalMarkerAgentTaskTypes,
   promptBearingTaskTypes,
 } from "../app/agentic/vocab/job-types.ts";
 import { compileDeliveryGraph } from "../app/deliveryGraphCompiler.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PROCESSES_DIR = join(ROOT, "resources/processes");
@@ -187,7 +188,6 @@ async function main(): Promise<void> {
 }
 
 // CLI: check the repo rooted at the package root. Exit non-zero (fail CI) on any problem.
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   await main();
 }

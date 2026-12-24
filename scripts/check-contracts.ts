@@ -20,9 +20,10 @@
 // the schema documents them, but they need no fallback default.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { reconcileRegistry } from "../app/contractReconcile.ts";
 import { ENV_CONTRACTS, rejectedEnvSynonyms } from "../app/contracts.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -152,5 +153,4 @@ function main(): void {
   console.log(`check-contracts: OK (${declared.size} declared env keys, registry reconciles clean).`);
 }
 
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntryPoint(import.meta)) main();

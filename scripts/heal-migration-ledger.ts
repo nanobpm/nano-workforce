@@ -12,8 +12,8 @@
 
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { healMigrationLedger } from "../app/migrationHeal.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 function main(): void {
   const dbPath = process.argv[2];
@@ -48,5 +48,4 @@ function main(): void {
   }
 }
 
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntryPoint(import.meta)) main();

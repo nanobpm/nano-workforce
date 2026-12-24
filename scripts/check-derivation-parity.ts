@@ -33,12 +33,13 @@
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { createWasmEngineClient } from "@nanobpm/urban-testkit";
 import type { DeclarativeFlow } from "@nanobpm/workflow";
 import { declarativeToBpmn, defineFlow, toDeployableBpmn } from "@nanobpm/workflow";
 import { assertDerivationParity } from "@nanobpm/workflow/test-support";
 import { PORTS } from "../test/derivation-parity/flows.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PROCESSES_DIR = join(REPO_ROOT, "resources", "processes");
@@ -211,5 +212,4 @@ async function main(): Promise<void> {
   );
 }
 
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntryPoint(import.meta)) main();

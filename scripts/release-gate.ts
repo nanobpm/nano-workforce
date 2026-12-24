@@ -14,7 +14,7 @@
 // decision to $GITHUB_STEP_SUMMARY when set.
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entryPoint.ts";
 
 /** Required checks: the `main` ruleset's required set minus PR-only `Conventional PR title`. */
 export const REQUIRED_CHECKS: readonly string[] = ["typecheck + test (Node)", "whole-repo invariants"];
@@ -134,7 +134,7 @@ export function fetchRuns(repo: string, sha: string, event: string): GateRun[] {
   });
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isEntryPoint(import.meta)) {
   const [repo, sha] = process.argv.slice(2);
   if (!repo || !sha) {
     console.error("usage: release-gate.ts <owner/repo> <sha>");

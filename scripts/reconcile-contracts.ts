@@ -12,7 +12,6 @@
 
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { BLACKBOARD_TABLE } from "@nanobpm/agentic/blackboard";
 import {
   type ContractSignal,
@@ -20,6 +19,7 @@ import {
   reconcileContracts,
 } from "../app/contractReconcile.ts";
 import type { ContractCategory } from "../app/contracts.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 function safeDecodeURIComponent(s: string): string {
   try {
@@ -102,5 +102,4 @@ function main(): void {
   // Advisory: never fail the build. The hard, registry-only gate is `npm run check:contracts`.
 }
 
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (isEntryPoint(import.meta)) main();

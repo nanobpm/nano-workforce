@@ -31,7 +31,7 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entryPoint.ts";
 
 // The retired header that used to carry an agent's baked base prompt. Its continued presence is a
 // migration regression (the deploy no longer substitutes templates), so we flag it.
@@ -434,8 +434,7 @@ export function checkAgentPrompts(root: string): CheckResult {
 }
 
 // CLI: check the repo rooted at cwd. Exit non-zero (fail CI) on any problem.
-// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   const root = process.cwd();
   const { ok, errors, resolved } = checkAgentPrompts(root);
   if (!ok) {

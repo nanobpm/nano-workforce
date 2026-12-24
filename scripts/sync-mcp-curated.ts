@@ -10,8 +10,8 @@
 //   node --experimental-strip-types scripts/sync-mcp-curated.ts --check  # verify (CI) — non-zero on drift
 import { readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
 import { CURATED_MCP_TOOLS } from "../app/mcpToolSurface.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 export const RUNBOOK_PATH = `${ROOT}docs/mcp-runbook.md`;
@@ -72,6 +72,6 @@ function main(): void {
 }
 
 // Run as a CLI only when invoked directly (not when imported by the drift test).
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   main();
 }
