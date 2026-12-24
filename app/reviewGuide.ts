@@ -68,15 +68,22 @@ export interface ReviewMetrics {
  * (`pull_requests.converged_at`), never from history insertion order or the row's live `process_key`
  * (an auto-merge handoff re-points that at the merge instance, issue #1948 review): null unless the PR
  * is converged now (a resubmission clears `converged_at`), else the `converged` round recorded at or
- * before that stamp with the latest `endedAt` (finalize writes both from one clock read). A converged
+ * before that stamp with the latest `endedAt` — unless the row's committed `current_round` is given,
+ * which is the identity and wins outright (no converged row for it → null) (finalize writes both from one clock read). A converged
  * row written AFTER the stamp (a delayed late write from an old instance) never counts; an earlier
  * run's converged round loses to the current run's later one. A legacy row with no `endedAt` is
  * eligible but ranks below any timed row (ties: later in the input wins). Pure. */
 export function roundsToConverge(
   rounds: readonly { roundNo: number; status: string | null; endedAt?: string | null }[],
-  current: { readonly convergedAt: string | null },
+  current: { readonly convergedAt: string | null; readonly currentRound?: number | null },
 ): number | null {
   if (current.convergedAt == null) return null;
+  // The committed identity (issue #1948 review): finalize writes `current_round` and `converged_at` in ONE
+  // update, so the stamped round IS the convergence round. Timestamps cannot identify it: a finalize retry
+  // re-stamps `converged_at` while a superseded run's converged row may have been inserted in between.
+  if (current.currentRound != null) {
+    return rounds.some((r) => r.status === "converged" && r.roundNo === current.currentRound) ? current.currentRound : null;
+  }
   const stamp = Date.parse(current.convergedAt);
   let out: number | null = null;
   let best = Number.NEGATIVE_INFINITY;

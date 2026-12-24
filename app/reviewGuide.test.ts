@@ -138,6 +138,19 @@ test("roundsToConverge derives from the authoritative convergence stamp, not his
   assert.equal(roundsToConverge([{ roundNo: 8, status: "converged", endedAt: "2026-01-02T02:00:00Z" }, ...cur], at), 2);
 });
 
+test("roundsToConverge keys on the committed current_round across a finalize retry interleaving", () => {
+  // Current round 2 inserts at t1, a superseded run's round 8 inserts at t2, the retry commits at t3.
+  const rows = [
+    { roundNo: 2, status: "converged", endedAt: "2026-01-02T01:00:00Z" },
+    { roundNo: 8, status: "converged", endedAt: "2026-01-02T02:00:00Z" },
+  ];
+  const t3 = "2026-01-02T03:00:00Z";
+  assert.equal(roundsToConverge(rows, { convergedAt: t3 }), 8); // timestamp-only selection is fooled
+  assert.equal(roundsToConverge(rows, { convergedAt: t3, currentRound: 2 }), 2);
+  assert.equal(roundsToConverge(rows, { convergedAt: t3, currentRound: 3 }), null);
+  assert.equal(roundsToConverge(rows, { convergedAt: null, currentRound: 2 }), null);
+});
+
 test("the sync script refreshes a drifted guide block in a reviewer prompt only", async () => {
   const { applyReviewGuideBlock } = await import("./reviewGuide.ts");
   const drifted = `# P\n\n${REVIEW_GUIDE_BLOCK_BEGIN}\nold policy\n${REVIEW_GUIDE_BLOCK_END}\n\n## Next\n`;

@@ -47,6 +47,7 @@ interface PrKeyRow {
   pr_key: string;
   process_key: string | null;
   converged_at?: string | null;
+  current_round?: number | null;
 }
 
 /** One round in a PR's timeline: its status transition/outcome, owning worker, and timestamps. */
@@ -112,10 +113,10 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
   return {
     prKey,
     rounds: projected,
-    // Authoritative convergence stamp (the PR row's converged_at, stable across the merge handoff), never history insertion order (issue #1948).
+    // Committed convergence identity (the PR row's current_round, written with converged_at in one update), never history order or timestamps (issue #1948).
     roundsToConverge: roundsToConverge(
       roundRows.map((r) => ({ roundNo: r.round_no, status: r.status ?? null, endedAt: r.ended_at ?? null })),
-      { convergedAt: prRow?.converged_at ?? null },
+      { convergedAt: prRow?.converged_at ?? null, currentRound: prRow?.current_round ?? null },
     ),
     escalations: escRows.map((e) => ({
       roundNo: e.round_no,
