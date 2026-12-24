@@ -98,7 +98,9 @@ export function adoptedPrompt(repo: string, c: { number: number; title: string; 
     // (which keys `owner/repo#N` and `#N` as distinct identities) sees one issue, not two.
     `Implement #${c.number} (in ${repo}): ${c.title}`,
     "",
-    "Deliver this sub-issue's FULL stated scope (every acceptance criterion below).",
+    // The acknowledgement is anchored to `#N`: an unanchored one only counts when the prompt names a
+    // single issue, so a body with `Depends-on: #M` would fail the scope guard in `pr.record-plan`.
+    `Deliver #${c.number}'s full stated scope (every acceptance criterion of #${c.number}, listed below).`,
     "",
     c.body.trim() || "(the sub-issue has no body; read it and its comments for scope)",
     "",

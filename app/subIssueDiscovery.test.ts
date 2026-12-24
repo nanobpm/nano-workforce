@@ -139,3 +139,12 @@ async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
   }
   assert(threw, "expected rejection");
 }
+
+test("adopted prompts with other issue refs (e.g. Depends-on) pass the canonical partial-scope-close guard", async () => {
+  const { promptClosesPartialScope } = await import("./deliveryGraph.ts");
+  const { adoptedPrompt } = await import("./subIssueDiscovery.ts");
+  for (const body of ["Depends-on: #2", "See #7 and #9.\n\nDepends-on: #2", "", "plain scope"]) {
+    const p = adoptedPrompt("o/r", { number: 3, title: "child", body });
+    assert(!promptClosesPartialScope(p), `rejected: ${body}`);
+  }
+});
