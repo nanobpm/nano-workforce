@@ -43,9 +43,68 @@ const CHECKLIST_LINE = /^\s*[-*+]\s+\[[ xX]\]\s+(.*)$/;
 /** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
  * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
  * (compared case-insensitively). Order of first appearance, de-duplicated. Pure. */
+/** Normalise a link reference label for matching (case-insensitive, whitespace-collapsed). */
+const refKey = (label: string): string => label.trim().replace(/\s+/g, " ").toLowerCase();
+
+/** A reference definition line: `[ref]: url` (up to three spaces of indent). */
+const REF_DEF = /^\s{0,3}\[((?:\\.|[^\]\\])+)\]:\s*<?([^\s>]+)>?/;
+
+/** Index of the bracket closing the one at `open` (balanced, `\`-escapes skipped), or -1. */
+function closeOf(s: string, open: number, o: string, c: string): number {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === "\\") { i++; continue; }
+    if (s[i] === o) depth++;
+    else if (s[i] === c && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Replace every square-bracket label (nested brackets included) with only its link destination:
+ * `[label](url)` → url; `[label][ref]` / `[label][]` / `[label]` → the matching reference
+ * definition's URL, or nothing when none resolves. Text inside a label never survives, so a label
+ * can't adopt an unrelated local issue. Plain text outside labels is untouched. */
+function stripLabels(text: string, defs: Map<string, string>): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") { out += text.slice(i, i + 2); i++; continue; }
+    if (ch !== "[") { out += ch; continue; }
+    const end = closeOf(text, i, "[", "]");
+    if (end < 0) { out += " "; continue; } // unbalanced: drop the bracket, keep scanning, adopt nothing from it
+    const label = text.slice(i + 1, end);
+    let dest = "";
+    let next = end + 1;
+    if (text[next] === "(") {
+      const pe = closeOf(text, next, "(", ")");
+      if (pe >= 0) {
+        dest = text.slice(next + 1, pe).trim().match(/^<?([^\s>]*)/)?.[1] ?? "";
+        next = pe + 1;
+      } else next = text.length; // unterminated destination: adopt nothing from the rest
+    } else if (text[next] === "[") {
+      const re = closeOf(text, next, "[", "]");
+      if (re >= 0) {
+        const ref = text.slice(next + 1, re);
+        dest = defs.get(refKey(ref === "" ? label : ref)) ?? "";
+        next = re + 1;
+      }
+    } else dest = defs.get(refKey(label)) ?? "";
+    out += ` ${dest} `;
+    i = next - 1;
+  }
+  return out;
+}
+
+/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
+ * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
+ * (compared case-insensitively). Text inside a `[...]` link label never counts: only the link's
+ * destination (inline, or a resolved reference definition) does. Order of first appearance,
+ * de-duplicated. Pure. */
 export function parseTaskListRefs(body: string | null | undefined, repo: string): number[] {
   const out: number[] = [];
   const self = repo.toLowerCase();
+  const items: string[] = [];
+  const defs = new Map<string, string>();
   let fence: string | null = null;
   for (const line of (body ?? "").split(/\r?\n/)) {
     // Skip fenced code blocks (``` or ~~~): a Markdown example checklist is not a child issue.
@@ -56,11 +115,17 @@ export function parseTaskListRefs(body: string | null | undefined, repo: string)
       continue;
     }
     if (fence !== null) continue;
+    const d = line.match(REF_DEF);
+    if (d) {
+      const k = refKey(d[1]);
+      if (!defs.has(k)) defs.set(k, d[2]); // first definition wins (CommonMark)
+      continue;
+    }
     const m = line.match(CHECKLIST_LINE);
-    if (!m) continue;
-    // A Markdown link is atomic: its destination is the reference, never its label, so
-    // `[#2](https://github.com/other/repo/issues/2)` can't adopt this repo's unrelated #2.
-    const text = m[1].replace(/!?\[[^\]]*\]\(\s*<?([^)\s>]*)>?(?:\s+[^)]*)?\)/g, " $1 ");
+    if (m) items.push(m[1]);
+  }
+  for (const item of items) {
+    const text = stripLabels(item, defs);
     for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {
       const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
       if (!ref || ref.repo.toLowerCase() !== self) continue;

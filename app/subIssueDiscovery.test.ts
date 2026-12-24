@@ -193,3 +193,18 @@ test("an unreadable-response discovery incident is revivable by the poller", asy
   assert(d.revive || d.reason === "waiting", JSON.stringify(d));
   resetIncidentRevivalForTests();
 });
+
+test("text inside any link label never yields a ref: nested labels and reference-style links", () => {
+  // Nested brackets in an inline-link label: only the foreign destination counts.
+  assertEquals(parseTaskListRefs("- [ ] [[#2]](https://github.com/other/repo/issues/2)", "o/r"), []);
+  // Reference-style link with a foreign definition adopts nothing.
+  assertEquals(parseTaskListRefs("- [ ] [#2][ref]\n\n[ref]: https://github.com/other/repo/issues/2", "o/r"), []);
+  // ... with a same-repo definition adopts that issue (not the label's number).
+  assertEquals(parseTaskListRefs("- [ ] [#2][ref]\n\n[REF]: https://github.com/o/r/issues/8", "o/r"), [8]);
+  // Collapsed and shortcut forms resolve through the definition too.
+  assertEquals(parseTaskListRefs("- [ ] [#2][]\n- [ ] [#3]\n\n[#2]: https://github.com/other/repo/issues/2\n[#3]: https://github.com/o/r/issues/9", "o/r"), [9]);
+  // An unresolved reference adopts nothing.
+  assertEquals(parseTaskListRefs("- [ ] [#2][ref]", "o/r"), []);
+  // Plain text outside labels keeps today's behaviour.
+  assertEquals(parseTaskListRefs("- [ ] #2\n- [ ] https://github.com/o/r/issues/4", "o/r"), [2, 4]);
+});
