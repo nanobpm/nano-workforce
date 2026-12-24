@@ -12,6 +12,7 @@
 import { pickKey } from "../app/apiShape.ts";
 import { fetchReviewFindingHistory } from "../app/github.ts";
 import { prHistory, prKeyForProcess } from "../app/prHistory.ts";
+import { parsePr } from "../app/prParse.ts";
 import { reviewMetrics } from "../app/reviewGuide.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -43,8 +44,8 @@ export default defineOperation("getPrHistory", async ({ query, req }, app) => {
   // Opt-in (issue #1948): per-head findings split nit vs. fix need a GitHub read, so the default
   // DB-only response stays cheap. An unreadable history omits the metrics rather than failing the read.
   if (query.reviewMetrics === "true") {
-    const m = /^([^/\s]+\/[^#\s]+)#(\d+)$/.exec(prKey);
-    const findings = m ? await fetchReviewFindingHistory(m[1], m[2], process.env.GITHUB_TOKEN ?? "").catch(() => null) : null;
+    const pr = parsePr(prKey);
+    const findings = pr ? await fetchReviewFindingHistory(pr.repo, pr.number, process.env.GITHUB_TOKEN ?? "").catch(() => null) : null;
     if (findings) return { status: 200, body: { ...history, reviewMetrics: reviewMetrics(findings, history.roundsToConverge) } };
   }
   return { status: 200, body: history };
