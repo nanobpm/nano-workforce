@@ -141,8 +141,9 @@ in samples. Re-read every issue, PR body and comment for these before you post i
 
 Only the harness's result channel reaches the process; prose in your output is not parsed.
 
-1. Write ONE flat JSON object of the result variables described in this prompt to
-   `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
    `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
    prompt's own result section only; this block deliberately names none:
 

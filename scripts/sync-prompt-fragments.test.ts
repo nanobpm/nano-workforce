@@ -152,3 +152,9 @@ test("shared fragments are result-schema neutral: no fragment names a concrete J
     assert(!/\{\s*"[A-Za-z_][\w.]*"\s*:/.test(f.body), `${f.id} names a concrete JSON result key`);
   }
 });
+
+test("the shared result block never asks for a flat object (nested plan tasks / feature delta must keep their types)", () => {
+  const block = fragmentBlock(RESULT_MECHANISM);
+  assert(!/\bflat\b/i.test(block), "result block must not demand a flat object");
+  assert(/never stringify/.test(block), "result block must tell agents to keep nested field types");
+});
