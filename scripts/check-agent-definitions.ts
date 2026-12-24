@@ -111,7 +111,8 @@ export function checkAuthoredProcesses(docs: readonly AuthoredDoc[] = authoredDo
     }
   }
   if (agentTypes.size === 0) {
-    errors.push("no prompt-bearing agent task found in resources/processes — the guard would be vacuously green");
+    errors.push("no prompt-bearing agent task found in resources/processes — the scanner matched nothing, so it would pass " +
+        "without checking anything; check the scanner still recognises agent tasks");
   }
   return { ok: errors.length === 0, errors, agentTypes: [...agentTypes].sort() };
 }
@@ -154,7 +155,7 @@ export async function checkCompiledOutput(): Promise<AgentDefinitionCheckResult>
   if (!r.bpmn.includes(`type="${PROMPTLESS_PROBE_JOB_TYPE}"`)) {
     errors.push(
       `the compiled probe graph lost its prompt-less agent cell ${PROMPTLESS_PROBE_JOB_TYPE} — ` +
-        "the type-keyed marker scan would be vacuously green over it",
+        "the type-keyed marker scan would pass without checking that cell; fix the compiler probe",
     );
   }
   // The agent job types this probe compiled (for the CLI summary) — derived by the SAME type-keyed

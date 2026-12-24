@@ -12,5 +12,9 @@ if (result.ok) {
 } else {
   console.error(`Non-conventional PR title: ${result.reason}`);
   console.error(`Suggested: ${normalizePrTitle(title)}`);
+  console.error(
+    "The squash-merge title is the release trigger: feat: cuts a minor; fix:/perf:/refactor:/build:/revert:/docs: " +
+      "a patch; chore:/ci:/test:/style: are NOT released. Title user-facing work feat:.",
+  );
   process.exit(1);
 }

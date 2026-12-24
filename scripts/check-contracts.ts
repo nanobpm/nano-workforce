@@ -137,7 +137,10 @@ function main(): void {
   }
 
   for (const finding of reconcileRegistry()) {
-    errors.push(`  registry: [${finding.kind}] ${finding.detail}`);
+    errors.push(
+      `  registry: [${finding.kind}] ${finding.detail} — fix the ENV_CONTRACTS entries in app/contracts.ts ` +
+        "so each contract has exactly one canonical declaration (merge synonyms, retire the duplicate).",
+    );
   }
 
   if (errors.length > 0) {

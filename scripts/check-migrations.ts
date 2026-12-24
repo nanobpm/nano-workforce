@@ -145,10 +145,15 @@ export function immutabilityErrorsFromDiff(statusOutput: string): string[] {
 function checkImmutability(errors: string[]): boolean {
   const baseline = resolveBaseline();
   if (baseline === null) {
-    console.warn(
-      "check-migrations: WARN — no origin/main baseline resolvable; skipping the immutability check " +
-        "(CI runs it with full history via fetch-depth: 0).",
-    );
+    const hint =
+      "no origin/main baseline resolvable (a shallow clone?) — run `git fetch origin main` or check out " +
+      "with full history (actions/checkout `fetch-depth: 0`)";
+    // In CI a skipped immutability check is a silent hole, so fail; locally it stays a warning.
+    if (process.env.CI) {
+      errors.push(`  ${hint}; the migration immutability check cannot run without it.`);
+      return false;
+    }
+    console.warn(`check-migrations: WARN — ${hint}; skipping the immutability check.`);
     return false;
   }
 
