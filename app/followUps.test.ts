@@ -7,7 +7,7 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, withKeyLock } from "./autoAccept.ts";
+import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, followUpJoinsEpic, withKeyLock } from "./autoAccept.ts";
 import {
   applyReviewDecisions,
   approveFollowUp,
@@ -1427,11 +1427,11 @@ function seedApprovedFollowUp(data: DataLayer, epicKey: string | null): void {
     );
 }
 
-function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null): void {
+function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null, status = "done"): void {
   const db = data.source().db;
   for (const k of dependsOn ? [planKey, dependsOn] : [planKey]) {
     const n = Number(k.split("#")[1]);
-    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'dispatched', 1, 't', 't')", [k, n]);
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', ?, 1, 't', 't')", [k, n, k === planKey ? status : "dispatched"]);
   }
   if (dependsOn) {
     db.run("INSERT INTO plan_deps (plan_key, depends_on_plan_key, package, capability_ref, created_at) VALUES (?, ?, '@o/pkg', ?, 't')", [planKey, dependsOn, dependsOn]);
@@ -1468,7 +1468,7 @@ function capturingEngine(): { engine: never; variables: Record<string, unknown>[
   return { engine: engine as never, variables };
 }
 
-test("#1409 a follow-up started into an epic joins it and waits behind the epic's dependency gate", async () => {
+test("#1409/#1298 a follow-up started into a finished epic joins it and waits behind the epic's dependency gate", async () => {
   await withData(async (data) => {
     seedEpic(data, "o/r#50", "o/r#40");
     const { engine, variables } = capturingEngine();
@@ -1481,6 +1481,30 @@ test("#1409 a follow-up started into an epic joins it and waits behind the epic'
     assertStringIncludes(probes, "github-releases:o/r");
     assertStringIncludes(probes, "@o/pkg");
     assert(typeof variables[0]?.probeTimeout === "string" && variables[0].probeTimeout !== "");
+  });
+});
+
+for (const status of ["planning", "dispatched", "failed", "abandoned"]) {
+  test(`#1298 a follow-up of a ${status} epic runs standalone: joins no epic, carries no epic gate`, async () => {
+    await withData(async (data) => {
+      seedEpic(data, "o/r#50", "o/r#40", status);
+      const { engine, variables } = capturingEngine();
+      const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+      await starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+      assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+      assert(!JSON.stringify(variables[0]?.readinessProbes ?? null).includes("github-releases"));
+    });
+  });
+}
+
+test("#1298 followUpJoinsEpic admits only a finished epic", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null, "dispatched");
+    seedEpic(data, "o/r#60", null, "done");
+    assertEquals(await followUpJoinsEpic(data, "o/r#50"), null);
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), "o/r#60");
+    assertEquals(await followUpJoinsEpic(data, "o/r#99"), null);
+    assertEquals(await followUpJoinsEpic(data, null), null);
   });
 });
 
