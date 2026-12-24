@@ -11,6 +11,7 @@
 // app/featureReadiness.ts) and refs reuse the canonical issue grammar (`parseIssue`).
 import type { Rest } from "./deliveryPrecheck.ts";
 import { parseIssueDependencies } from "./featureReadiness.ts";
+import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
 import { parseIssue } from "./issueParse.ts";
 
 /** One adopted sub-issue, in the `RecordPlanTask` shape the planner emits. */
@@ -31,6 +32,9 @@ export interface SubIssueDiscovery {
 }
 
 const rec = (v: unknown): Record<string, unknown> | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)) : null);
+/** Every "GitHub gave no readable answer" error here carries the shared marker, so the poller's
+ * incident revival classifies it as transient and revives the job once the transport recovers. */
+const unreadable = (what: string): Error => new Error(`sub-issue discovery: ${UNREADABLE_GITHUB_RESPONSE} (${what})`);
 const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
 
 /** A checklist line: `- [ ] …` / `* [x] …` (optionally indented). */
@@ -54,7 +58,10 @@ export function parseTaskListRefs(body: string | null | undefined, repo: string)
     if (fence !== null) continue;
     const m = line.match(CHECKLIST_LINE);
     if (!m) continue;
-    for (const tok of m[1].match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {
+    // A Markdown link is atomic: its destination is the reference, never its label, so
+    // `[#2](https://github.com/other/repo/issues/2)` can't adopt this repo's unrelated #2.
+    const text = m[1].replace(/!?\[[^\]]*\]\(\s*<?([^)\s>]*)>?(?:\s+[^)]*)?\)/g, " $1 ");
+    for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {
       const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
       if (!ref || ref.repo.toLowerCase() !== self) continue;
       if (!out.includes(ref.number)) out.push(ref.number);
@@ -74,7 +81,7 @@ interface Child {
 
 function toChild(v: unknown, parentRepo: string): Child | null {
   const r = rec(v);
-  if (!r) throw new Error("sub-issue discovery: unreadable issue response");
+  if (!r) throw unreadable("issue");
   if (typeof r.number !== "number") return null;
   // A task-list `#N` can name a pull request (issues and PRs share a number space); never adopt one.
   if (r.pull_request !== undefined && r.pull_request !== null) return null;
@@ -90,7 +97,7 @@ async function nativeSubIssues(rest: Rest, repo: string, n: number): Promise<Chi
     const arr = await rest("GET", `repos/${repo}/issues/${n}/sub_issues?per_page=100&page=${page}`);
     // An unreadable listing (e.g. `null` from a tokenless transport) must never pass as "no more
     // children": that would publish a partial decomposition. Fail so the worker is retried.
-    if (!Array.isArray(arr)) throw new Error(`sub-issue discovery: unreadable sub_issues listing for ${repo}#${n}`);
+    if (!Array.isArray(arr)) throw unreadable(`sub_issues listing for ${repo}#${n}`);
     for (const s of arr) {
       const c = toChild(s, repo);
       if (c) out.push(c);
@@ -122,7 +129,7 @@ export function adoptedPrompt(repo: string, c: { number: number; title: string; 
  * propagate (the worker is retried) so a transient failure never silently re-decomposes an epic. */
 export async function discoverSubIssues(rest: Rest, repo: string, n: number): Promise<SubIssueDiscovery> {
   const issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
-  if (!issue) throw new Error(`sub-issue discovery: unreadable issue ${repo}#${n}`);
+  if (!issue) throw unreadable(`issue ${repo}#${n}`);
   const self = repo.toLowerCase();
   // Keyed by the repo-qualified identity, so a cross-repo child never collides with a same-number one.
   const children = new Map<string, Child>();

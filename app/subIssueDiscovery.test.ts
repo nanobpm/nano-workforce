@@ -153,3 +153,43 @@ test("adopted prompts with other issue refs (e.g. Depends-on) pass the canonical
     assert(!promptClosesPartialScope(p), `rejected: ${body}`);
   }
 });
+
+test("a Markdown link is read by its destination, never its label (foreign links adopt nothing)", () => {
+  assertEquals(parseTaskListRefs("- [ ] [#2](https://github.com/other/repo/issues/2)", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] [o/r#3](https://github.com/other/repo/issues/3)", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] [the child](https://github.com/o/r/issues/4)", "o/r"), [4]);
+  assertEquals(parseTaskListRefs("- [ ] [#5](https://github.com/o/r/issues/6) and #7", "o/r"), [6, 7]);
+});
+
+test("every unreadable-response error carries the shared transient marker (revivable)", async () => {
+  const { UNREADABLE_GITHUB_RESPONSE } = await import("./githubTransient.ts");
+  const cases: Rest[] = [
+    async () => null,
+    async (_m, path) => (path.includes("sub_issues") ? null : { number: 1, body: "" }),
+    async (_m, path) => (path.includes("sub_issues") ? [null] : { number: 1, body: "" }),
+    async (_m, path) => (path.includes("sub_issues") ? [] : path.endsWith("/1") ? { number: 1, body: "- [ ] #2" } : null),
+  ];
+  for (const rest of cases) {
+    let msg = "";
+    try {
+      await discoverSubIssues(rest, "o/r", 1);
+    } catch (e) {
+      msg = String(e);
+    }
+    assertStringIncludes(msg, UNREADABLE_GITHUB_RESPONSE);
+  }
+});
+
+test("an unreadable-response discovery incident is revivable by the poller", async () => {
+  const { decideRevival, resetIncidentRevivalForTests } = await import("./githubIncidentRevival.ts");
+  resetIncidentRevivalForTests();
+  let msg = "";
+  try {
+    await discoverSubIssues(async () => null, "o/r", 1);
+  } catch (e) {
+    msg = e instanceof Error ? e.message : String(e);
+  }
+  const d = decideRevival({ jobKey: "1", incidentKey: "2", errorMessage: msg } as Parameters<typeof decideRevival>[0], new Date(0));
+  assert(d.revive || d.reason === "waiting", JSON.stringify(d));
+  resetIncidentRevivalForTests();
+});
