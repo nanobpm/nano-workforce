@@ -12,7 +12,15 @@ test("isEntryPoint: import.meta.main wins when defined", () => {
 });
 
 test("isEntryPoint: no argv path is not the entry point", () => {
-  assert.equal(isEntryPoint({ url: "file:///x.ts" }, undefined), false);
+  const saved = process.argv[1];
+  process.argv[1] = "";
+  try {
+    // Default parameter reads the (now empty) process.argv[1].
+    assert.equal(isEntryPoint({ url: pathToFileURL("/").href }), false);
+    assert.equal(isEntryPoint({ url: pathToFileURL("/").href }, undefined), false);
+  } finally {
+    process.argv[1] = saved;
+  }
 });
 
 test("isEntryPoint: argv launched through a symlink matches the real module path", () => {
@@ -25,6 +33,10 @@ test("isEntryPoint: argv launched through a symlink matches the real module path
     const meta = { url: pathToFileURL(realpathSync(real)).href };
     assert.equal(isEntryPoint(meta, link), true);
     assert.equal(isEntryPoint(meta, join(dir, "other.ts")), false);
+    // --preserve-symlinks-main: import.meta.url keeps the symlink path.
+    const preserved = { url: pathToFileURL(link).href };
+    assert.equal(isEntryPoint(preserved, link), true);
+    assert.equal(isEntryPoint(preserved, join(dir, "other.ts")), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
