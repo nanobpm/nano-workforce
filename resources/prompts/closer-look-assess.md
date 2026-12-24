@@ -86,12 +86,10 @@ choose `escalate`.
 
 ## Output: mandatory final step
 
-Write one flat JSON object to `$AGENT_RESULT_FILE`, once, at the very end:
+An accept:
 
-```sh
-cat > "$AGENT_RESULT_FILE" <<'EOF'
+```json
 {"closerLookDecision":"accept","closerLookCategory":"performance","closerLookReason":"The extra query per poll is bounded by the open-PR count; caching it is an optimisation, not a defect.","followUpTitle":"perf: cache the per-poll PR lookup","followUpBody":"The review of #123 noted one extra query per poll pass. Cache it per pass once the open-PR count grows."}
-EOF
 ```
 
 A send-back:
@@ -100,9 +98,7 @@ A send-back:
 {"closerLookDecision":"send-back","closerLookCategory":"durability","closerLookReason":"A redelivered job double-writes the row.","closerLookInstruction":"In workers/foo/worker.ts make the insert idempotent on (pr_key, head_sha) (ON CONFLICT DO NOTHING) and add a test that delivers the same job twice and asserts one row."}
 ```
 
-If you cannot write the file, print a single last line
-`::nano:result:: {json}` to stdout. Prose is not parsed. A missing or
-unrecognised `closerLookDecision` is treated as `escalate`.
+A missing or unrecognised `closerLookDecision` is treated as `escalate`.
 
 <!-- push-contract:begin -->
 ## Git and GitHub access (read-only role)
@@ -139,3 +135,25 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE flat JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text):
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{"summary":"One-line account of what you did"}
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->

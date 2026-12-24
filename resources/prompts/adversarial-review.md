@@ -44,14 +44,6 @@ nano-workforce protocol around that policy.
 | `advMax`         | maximum passes per round; on the last pass, report only what matters most |
 | `prompt`         | this document                                                    |
 
-## Abort if the run was cancelled
-
-A human can **cancel** this run while you work. An **"Abort if this run was
-cancelled"** protocol with a status URL is appended below. You produce no side
-effects, so a cancel is cheap, but still **stop immediately** if the check below
-reports the run cancelled (an unreachable status URL alone is not a cancel when the worker fence
-says held), and do not write a result.
-
 ## Workspace
 
 The harness provides an isolated clone checked out on the PR head branch as your
@@ -124,32 +116,31 @@ Tag every line with its severity, `(blocking)` or `(minor)`. An untagged line in
 Do **not** return `status`, `summary`, or any other variable (the optional `friction` key is the sole exception). They belong to the
 review-round agent, and overwriting them corrupts the round record.
 
-### How to return it (the wire mechanism)
+<!-- result-mechanism:begin -->
+## How to return your result
 
-Prose in your output is **not** parsed. Write a flat JSON object to
-`$AGENT_RESULT_FILE` (an env var the harness sets), once, at the very end:
+Only the harness's result channel reaches the process; prose in your output is not parsed.
 
-```sh
-cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"adversarialFindings":"src/parse.ts:42: the new allow-list regex is unanchored, so 'xadmin' matches; anchor it with ^...$ (blocking)","adversarialMinor":"src/parse.test.ts:88: the test only covers the cited input, not the unanchored bypass; add a case (minor)","adversarialSummary":"Reviewed round-3 diff (2 files); the regex fix is incomplete."}
-EOF
-```
-
-Clean example:
+1. Write ONE flat JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text):
 
 ```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"adversarialFindings":"","adversarialMinor":"","adversarialSummary":"Reviewed round-3 diff (4 files); siblings, error paths and tests check out."}
+{"summary":"One-line account of what you did"}
 EOF
 ```
 
-**Fallback**, only if you cannot write the file: print a single last line to stdout
-of the form `::nano:result:: {json}`.
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
 
-**Emitting a result is your mandatory final step. Never exit silently.** Exit `0` on
-every path. If you cannot complete the review (tooling failure, unreadable diff),
-return an empty `adversarialFindings` and explain why in `adversarialSummary`. A
-skipped local pass only means Copilot reviews as before, but a crash stalls the round.
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->
+
+If you cannot complete the review (tooling failure, unreadable diff), return an empty
+`adversarialFindings` and say why in `adversarialSummary`: a skipped local pass only means Copilot
+reviews as before, but a crash stalls the round.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)

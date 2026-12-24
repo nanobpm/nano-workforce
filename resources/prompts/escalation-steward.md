@@ -169,9 +169,7 @@ on top of the evidence and abstain rules above (an abstain rule still wins).
 
 ## Output contract
 
-Write a JSON object to the file named by the `AGENT_RESULT_FILE` environment variable
-(or, as a fallback, print a single last stdout line `::nano:result:: {json}`). The
-object MUST carry a `resolutions` field: a JSON **string** encoding an array with one
+The result object MUST carry a `resolutions` field: a JSON **string** encoding an array with one
 entry per claimed escalation:
 
 ```json
@@ -191,8 +189,7 @@ Each entry:
 - `options` — the option values the form offered (a snapshot for the record).
 - `assessment` — closer-look gates only: `{ action: "accept" | "fix", reason, findings, followUps?, instructions? }`.
 
-**Emitting a machine-readable result is your mandatory final step — never exit
-silently.** Exit `0` on every path. If you cannot reach a confident answer for an
+If you cannot reach a confident answer for an
 escalation, record it as `abstained` with the reason — do not guess.
 
 <!-- friction-notes:begin -->
@@ -230,3 +227,39 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- comment-attribution:begin -->
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account. End **every** comment, in-thread reply, review
+body and issue body you post with this hidden marker on its own line (never add it to text a human
+wrote):
+
+```
+<!-- nano-agent -->
+```
+
+Without it your own text is mistaken for unacknowledged operator feedback and blocks convergence.
+<!-- comment-attribution:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE flat JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text):
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{"summary":"One-line account of what you did"}
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->

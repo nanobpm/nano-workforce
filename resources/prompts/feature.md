@@ -18,20 +18,24 @@ The job payload (stdin JSON) carries:
   (see below): the human's answer to the question you asked. It is null/empty on a
   first run and a non-blank string only on a resume.
 
-You have `gh` / git authenticated for the target repository.
+`gh` is brokered for you; `git commit` works, but the supervisor pushes your branch (see "Git and
+GitHub access" below).
 
-## Workspace confinement — work ONLY inside your run workspace
+<!-- workspace-contract:begin -->
+## Workspace — work only inside your run workspace
 
-Your run has a private workspace directory (the git repository you start in — the
-clone/worktree the harness checked out for you). **Do all your work there.** Never
-`cd /tmp/<repo>`, clone into a shared path, or edit files outside your workspace:
-that directory is torn down when your run ends, so edits made elsewhere are
-**silently lost** (and can collide with a sibling run sharing the path). If you
-need the repo, use the one you are already in — do not clone a second copy into
-`/tmp`. A completion that leaves no commit on `feat/<task.id>` and no PR is treated
-as a **failed, undelivered attempt** (see the reconcile/escalation behaviour the
-app applies), so your work must land in a pushed commit on your branch, nowhere
-else.
+Your current directory is the isolated per-job clone the harness provisioned (`AGENT_WORKSPACE`,
+`AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`); the harness reaps it after the job. Other
+jobs on the same host get their own clones, so:
+
+- **Work only inside it.** Do not re-clone, `cd` elsewhere or add a `git worktree`; edits made
+  elsewhere are lost.
+- **Do not touch global or host state**: no `git config --global`, no shared temp paths.
+- Before you return, remove anything you created outside it.
+<!-- workspace-contract:end -->
+
+A completion that leaves no commit on `feat/<task.id>` and no PR is a **failed, undelivered
+attempt**, so your work must land in a commit on that branch, nowhere else.
 
 ## Your branch (deterministic — the same across a resume)
 
@@ -95,11 +99,11 @@ against the wrong base will not be merged into the epic.
 3. Implement `task.prompt`. Keep the change scoped to this slice only. Run the
    **operator-feedback checkpoints** (see below) after planning and before your
    first push.
-4. Commit (sign off — this repo family enforces DCO: `git commit -s`) and push the
-   branch.
+4. Commit (sign off — this repo family enforces DCO: `git commit -s`). The supervisor
+   pushes the branch; you do not need to.
 5. Run the last operator-feedback checkpoint (**before-pr-open**). If it surfaces
-   feedback that requires code changes, make those changes, commit (`git commit
-   -s`), and push again before continuing.
+   feedback that requires code changes, make those changes and commit (`git commit
+   -s`) before continuing.
 6. Open a pull request **as a draft** with `gh pr create --draft --head feat/<task.id>`
    (**always pass `--head`** — without it `gh` infers the head from local state and can report
    the branch as not pushed), and end the PR body with the marker line
@@ -110,23 +114,16 @@ against the wrong base will not be merged into the epic.
    The marker tells the app that it opened the draft, not a person holding it back.
    Describe the slice and link the
    parent issue with a **non-blocking** ref — `Refs #N` / `Part of #N`,
-   or `Closes #N` when you delivered its full scope (but read the scope-split rule
-   below before you reach for `Closes`). **Never link a parent issue with
-   `Depends-on:`** — that keyword is a merge barrier (scraped into the PR's
-   merge-dependency set and honored natively by Mergify), so pointing it at an
-   issue registers a bogus, unmergeable dependency. Reserve `Depends-on:` strictly
-   for real PR→PR merge barriers — i.e. only when this PR genuinely cannot merge
-   until another *PR* lands first, written as `Depends-on: owner/repo#123` (never
-   pointing at an issue).
+   or `Closes #N` when you delivered its full scope (see "Closing keywords" below).
+   Use `Depends-on: owner/repo#123` only for a real PR→PR merge barrier.
    **The PR title MUST be a Conventional Commits header** — `type(scope?): subject`,
    `type` one of `feat`, `fix`, `perf`, `build`, `chore`, `ci`, `docs`, `refactor`,
    `revert`, `style`, `test`, subject starting lowercase (the grammar lives in
    `app/prTitle.ts` of nano-workforce). The title becomes the squash commit subject
    that drives releases. Put any slice/sequence number INSIDE the subject, never as a
    type-less prefix: `feat: port models to defineFlow (S5)`, not `S5 · port models …`.
-   **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (your own
-   `git push` was refused by the sandbox — the supervisor pushes your branch only *after* the
-   round), do **not** escalate and do not retry the push: complete with `status: "opened"` and
+   **If creating the PR fails because `feat/<task.id>` is not on the remote yet** (the
+   supervisor pushes your branch only *after* the round), do **not** escalate and do not push: complete with `status: "opened"` and
    **omit `pr`**. After the supervisor's push, the app reconciles your pushed `feat/<task.id>`
    branch and opens (or adopts) its PR for you.
 7. Clean up any scratch clone/worktree you created outside the commit.
@@ -139,7 +136,7 @@ start, so you MUST re-read its comments at each of these checkpoints:
 
 <!-- checkpoints:begin -->
 1. **after-planning** — once you have a plan, before writing code;
-2. **before-first-push** — before your first `git push` of `feat/<task.id>`;
+2. **before-first-push** — before your first commit on `feat/<task.id>` (the supervisor pushes it);
 3. **before-pr-open** — immediately before `gh pr create`.
 <!-- checkpoints:end -->
 
@@ -193,62 +190,46 @@ many minutes.
   own `AGENTS.md` / `CONTRIBUTING.md` build section for the exact commands — the
   Maven lines above are the common case, not a substitute for reading it.
 
-## Closing keywords vs. scope splits — don't close a broader-scoped parent
+<!-- closing-keywords:begin -->
+## Closing keywords only on full delivery
 
-The convergence loop runs a **scope-integrity classifier** on your PR before it
-can merge (the `senior:scope-classify` agent, prompt
-`resources/prompts/scope-classify.md`). It exists because a parity slice was once
-silently under-delivered: an agent shipped one half, documented the deferred
-remainder honestly in a `## Scope` section, yet still `Closes #N`'d the broader
-parent and filed **no** follow-up. The issue read as done, `gh issue list` showed
-nothing outstanding, and a downstream consumer was blocked on exactly the
-deferred half. The classifier reads each closing-keyword issue's acceptance
-criteria and **blocks** any closing keyword on an issue whose stated scope the PR
-does not fully deliver — tracked follow-up or not — but not on the mere presence of
-the word "deferred". Two rules keep
-you on the right side of it:
+A scope-integrity gate blocks a PR that closes an issue it does not fully deliver, even when the
+remainder is tracked. GitHub's closing keywords are `close/closes/closed`, `fix/fixes/fixed` and
+`resolve/resolves/resolved` (an optional colon is allowed: `Closes: #N`).
 
-1. **A `Closes/Fixes/Resolves #N` closing keyword means you delivered #N's FULL
-   stated scope.** If you split scope — shipping only part and deferring the rest
-   — do **not** close-keyword the parent. Use a non-closing ref instead
-   (`Refs #N` / `Part of #N`) and **leave #N open** (or convert #N into a
-   tracking/umbrella issue for the remainder). The classifier flags a PR that
-   closes #N while leaving part of #N's stated scope undelivered — **even when the
-   remainder is tracked by a linked follow-up** (a follow-up makes a partial PR mergeable,
-   never a reason to close the parent).
-   **This rule governs your COMMIT MESSAGES and your PR TITLE too, not just the PR
-   body.** This repo family squash-merges with `COMMIT_MESSAGES`, so a `Closes #N`
-   in **any commit body** closes the issue on merge — even after you correct the PR
-   body to `Part of #N`. The **PR title becomes the squash commit SUBJECT**, so a
-   closing keyword in the title (`fix: parser slice (Closes #N)`) likewise closes #N
-   on merge. A partial slice whose PR body says `Part of #N` but whose first commit —
-   or whose title — still carries `Closes #N` *still* closes the broader parent on
-   merge, and the scope gate scans the title and commit bodies as well as the PR
-   body. So when you split scope, write `Part of #N` (never a closing keyword) in the
-   PR **title**, the PR body, and every commit body; if an early commit already
-   closed it, amend/reword that commit before you push.
-2. **A deferred remainder must be a FILED, tracked issue — never just prose.** If
-   your PR defers part of its scope, **file a follow-up issue for each deferred
-   item** and link it in the PR body with an explicit tracking marker the classifier
-   can see: `Deferred-to: #N`, `Tracked-in: #N`, or `Follow-up: #N`. A deferral that
-   lives only in commit/PR/ADR text is an invisible, unclaimable drift surface.
+- **`Closes #N` means #N's FULL stated scope is delivered.** For a partial delivery, reference it
+  with `Part of #N` / `Refs #N` and leave #N open.
+- **This covers the PR title and every commit body, not just the PR body.** PRs squash-merge with
+  `COMMIT_MESSAGES`, so a closing keyword in any commit body, or in the title (the squash subject),
+  closes #N on merge. Reword such a commit before it is pushed.
+- **A deferred remainder is a filed issue, never prose.** File one issue per deferred item and link
+  it in the PR body with `Deferred-to: #N`, `Tracked-in: #N` or `Follow-up: #N`.
+- **Never link a parent issue with `Depends-on:`.** That keyword is a PR→PR merge barrier only.
+<!-- closing-keywords:end -->
 
-So: deliver the whole thing → `Closes #N`. Split it → `Refs #N`, file the
-remainder, and link it with `Deferred-to: #<new-issue>`.
+So: deliver the whole thing → `Closes #N`. Split it → `Part of #N`, file the remainder, and link it
+with `Deferred-to: #<new-issue>`. The gate is the `senior:scope-classify` agent
+(`resources/prompts/scope-classify.md`); it scans the PR title, body and commit bodies.
 
-**Follow-up provenance (issue #1259).** Every follow-up issue you file (a deferred remainder, a residual
-finding, an out-of-scope bug you found) MUST carry this hidden marker as the LAST line of its body, so
-the app harvests it when your PR merges even if you forget to link it:
+<!-- followup-provenance:begin -->
+## Follow-up provenance
+
+Every issue you file (a deferred remainder, a residual finding, an out-of-scope bug) ends its body
+with this hidden marker as its LAST line, so the app harvests it when the PR merges:
 
 ```
-<!-- nwf:followup parent=<variables.issue> branch=feat/<task.id> run=<task.id> -->
+<!-- nwf:followup parent=<parent issue> branch=<PR head branch> run=<run id> -->
 ```
 
-Once your PR exists you may name it instead of the branch (`pr=owner/repo#<n>`). Still link each one in
-the PR body with `Deferred-to:` / `Tracked-in:` / `Follow-up:` — the marker is the safety net, not a
-substitute. On merge the app lists every harvested follow-up and, per the run's `followUps` policy,
-opens one review task (default) or dispatches them itself.
+`parent` is the issue the work belongs to; `branch` is the PR's head branch (once the PR exists you
+may write `pr=owner/repo#<n>` instead); `run` names this run (a task id, `fix-ci` or `plan`). A run
+with no branch omits `branch`. Also link each one in the PR body with `Deferred-to:`, `Tracked-in:`
+or `Follow-up:` (the marker is the safety net). On merge the app opens a review task or dispatches
+them, per the run's `followUps` policy.
+<!-- followup-provenance:end -->
 
+For your follow-ups the marker is
+`<!-- nwf:followup parent=<variables.issue> branch=feat/<task.id> run=<task.id> -->`.
 
 > **Do not request the Copilot review yourself.** When you report your draft PR as
 > `opened`, the app enrolls it into the review-convergence loop and requests the initial
@@ -263,7 +244,7 @@ If you cannot proceed without a human decision (ambiguous requirement, a design
 choice you can't make alone, a blocking external dependency), **do not** silently
 give up. Instead:
 
-1. **Preserve your work first.** Commit what you have (`git commit -s`), push
+1. **Preserve your work first.** Commit what you have (`git commit -s`) on
    `feat/<task.id>`, and open a **draft** PR (`gh pr create --draft --head feat/<task.id>`, with the
    same `<!-- nwf:first-push-draft -->` marker line in its body as in step 6) if one does
    not exist yet (if the PR cannot be created because the branch is not pushed yet, skip it — your
@@ -296,8 +277,7 @@ when `variables.answer` or the operator custom instructions tell you to stack.
 
 ## Output contract
 
-Write a JSON object of **result variables** to the file named by the
-`AGENT_RESULT_FILE` environment variable:
+Result variables (returned as described in "How to return your result"):
 
 ```json
 {
@@ -394,19 +374,19 @@ Be honest and concrete (a misleading doc you followed, a missing instruction you
 tool that fought you); omit `friction` entirely when there was none. Never put secrets in it.
 <!-- friction-notes:end -->
 
+<!-- comment-attribution:begin -->
 ## Attribute every GitHub comment you post
 
-You post under the operator's own GitHub account, so the app cannot tell your comments from
-the operator's by author. End **every** comment, in-thread reply, and review body you post
-(`gh pr comment`, `gh issue comment`, `gh pr review`, review-thread replies) with this hidden
-marker on its own line:
+You post under the operator's own GitHub account. End **every** comment, in-thread reply, review
+body and issue body you post with this hidden marker on its own line (never add it to text a human
+wrote):
 
 ```
 <!-- nano-agent -->
 ```
 
-Without it, your own reply is mistaken for unacknowledged operator feedback and blocks
-convergence. Never add it to text a human wrote.
+Without it your own text is mistaken for unacknowledged operator feedback and blocks convergence.
+<!-- comment-attribution:end -->
 
 <!-- push-contract:begin -->
 ## Git and GitHub access — commit, don't push (the supervisor pushes)
@@ -437,3 +417,25 @@ in samples. Re-read every issue, PR body and comment for these before you post i
 <!-- stop-gate:begin -->
 **Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
 <!-- stop-gate:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE flat JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text):
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{"summary":"One-line account of what you did"}
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->

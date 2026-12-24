@@ -6,7 +6,8 @@ import { assert, assertEquals } from "#test-assert";
 import { FRICTION_NOTES_BEGIN, frictionNotesBlock, withFrictionNotes } from "../app/frictionNotes.ts";
 import { PUBLIC_HYGIENE_BEGIN, publicArtefactHygieneBlock, withPublicArtefactHygiene } from "../app/publicArtefactHygiene.ts";
 import { applyPushContract, CODE_CHANGING_PROMPTS, PUSH_CONTRACT_BEGIN, pushContractBlock, withPushContract, withoutPushContract } from "../app/pushContract.ts";
-import { applyWorkspaceContract, PR_WORKSPACE_PROMPTS, WORKSPACE_CONTRACT_BEGIN, workspaceContractBlock } from "../app/workspaceContract.ts";
+import { applyFragment, beginMarker, COMMENT_ATTRIBUTION, carriesFragment, fragmentBlock, PROMPT_FRAGMENTS, RESULT_MECHANISM } from "../app/promptFragments.ts";
+import { applyWorkspaceContract, PR_WORKSPACE_PROMPTS, RUN_WORKSPACE_PROMPTS, WORKSPACE_CONTRACT_BEGIN, workspaceContractBlock } from "../app/workspaceContract.ts";
 import { PROMPTS_DIR, staleFragmentFiles } from "./sync-prompt-fragments.ts";
 
 test("every resources/prompts/*.md carries the canonical friction-notes block exactly once", () => {
@@ -93,12 +94,53 @@ test("withPublicArtefactHygiene appends once, then replaces in place (idempotent
 test("PR-workspace prompts carry the no-workspace fail-fast contract; others do not", () => {
   for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
     const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
-    const want = PR_WORKSPACE_PROMPTS.includes(name) ? 1 : 0;
+    const want = PR_WORKSPACE_PROMPTS.includes(name) || RUN_WORKSPACE_PROMPTS.includes(name) ? 1 : 0;
     assertEquals(md.split(WORKSPACE_CONTRACT_BEGIN).length - 1, want, name);
-    if (want) assert(md.includes(workspaceContractBlock()), name);
+    if (want) assert(md.includes(workspaceContractBlock(name)), name);
+    // Issue #1950: the host-mode confinement lives only in the contract, never as a hand copy.
+    assert(!md.includes("## Workspace (host mode)"), `${name}: no hand-written host-mode section`);
     if (want) assert(!md.includes("check out the PR head branch yourself"), `${name} must not tell the agent to self-provision`);
   }
   const once = applyWorkspaceContract("fix-ci.md", "# P\n\nbody\n\n## Job input\n\nx\n");
   assertEquals(applyWorkspaceContract("fix-ci.md", once), once);
-  assertEquals(applyWorkspaceContract("feature.md", once), "# P\n\nbody\n\n## Job input\n\nx\n");
+  assertEquals(applyWorkspaceContract("plan.md", once), "# P\n\nbody\n\n## Job input\n\nx\n");
+  // The implementation round gets the confinement-only form (no PR head to require).
+  const run = applyWorkspaceContract("feature.md", once);
+  assert(run.includes(workspaceContractBlock("feature.md")) && !run.includes("exit\n  with a non-zero status"));
+});
+
+// Issue #1950: the result mechanism, comment attribution, follow-up provenance and closing-keyword rules
+// each have ONE source (app/promptFragments.ts), materialised into exactly the prompts that need them.
+test("every shared prompt fragment appears exactly once in each prompt that needs it, and nowhere else", () => {
+  const names = readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"));
+  for (const f of PROMPT_FRAGMENTS) {
+    if (f.prompts !== "all") for (const n of f.prompts) assert(names.includes(n), `${f.id}: listed prompt ${n} exists`);
+    for (const name of names) {
+      const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+      const want = carriesFragment(f, name) ? 1 : 0;
+      assertEquals(md.split(beginMarker(f.id)).length - 1, want, `${f.id} in ${name}`);
+      if (want) assert(md.includes(fragmentBlock(f)), `${f.id} in ${name} is current`);
+    }
+  }
+});
+
+test("no prompt keeps a hand-written copy of a shared block", () => {
+  for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md"))) {
+    const md = readFileSync(`${PROMPTS_DIR}/${name}`, "utf8");
+    for (const heading of ["### How to return it (the wire mechanism)", "## Follow-up provenance (issue #1259)"]) {
+      assertEquals(md.includes(heading), false, `${name}: hand copy of "${heading}"`);
+    }
+    const attribution = md.split("## Attribute every GitHub comment you post").length - 1;
+    assertEquals(attribution, carriesFragment(COMMENT_ATTRIBUTION, name) ? 1 : 0, `${name}: attribution stated once`);
+    assertEquals(md.split("::nano:result::").length - 1, 1, `${name}: the stdout fallback is stated once`);
+  }
+});
+
+test("applyFragment appends once, refreshes in place, and strips from a prompt that does not carry it", () => {
+  const once = applyFragment(RESULT_MECHANISM, "x.md", "# P\n\nbody\n");
+  assert(once.endsWith(`${fragmentBlock(RESULT_MECHANISM)}\n`));
+  assertEquals(applyFragment(RESULT_MECHANISM, "x.md", once), once);
+  assertEquals(applyFragment(RESULT_MECHANISM, "x.md", once.replace("quoted heredoc", "OLD")), once);
+  const scoped = { ...RESULT_MECHANISM, prompts: ["y.md"] };
+  assertEquals(applyFragment(scoped, "x.md", once), "# P\n\nbody\n");
 });
