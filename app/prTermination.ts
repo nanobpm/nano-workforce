@@ -289,7 +289,7 @@ export async function retryPendingRollbacks(data: DataLayer, engine: Pick<Engine
             await clearRollbackPending(data, snap.pr_key, key);
             return;
           }
-          await terminatePrLoop(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)", true);
+          await cancelConfirmed(data, engine, snap.pr_key, key, "merge-loop rollback after a failed handoff (rollback-retry)");
           await clearRollbackPending(data, snap.pr_key, key);
         },
         "rollback-retry",
@@ -346,12 +346,14 @@ async function resolveCreatingIntent(
       }
       const strays = found.filter((k) => k !== owner);
       for (const k of strays) {
-        await terminatePrLoop(data, engine, prKey, k, "untracked merge-loop create rolled back (rollback-retry)", true);
+        await cancelConfirmed(data, engine, prKey, k, "untracked merge-loop create rolled back (rollback-retry)");
       }
       if (found.length > 0) {
         console.log(`[poller] rollback-retry ${prKey}: creation ${intent} resolved (found ${found.join(",")}; cancelled ${strays.join(",") || "none"})`);
-        await clearRollbackPending(data, prKey, intent);
+        // Revive BEFORE clearing (the repo locks hold the revived finalize off the row until we release):
+        // a failed revival throws and keeps the intent, so the next pass retries it.
         await reviveFinalizeIncident(engine, prKey, owner);
+        await clearRollbackPending(data, prKey, intent);
         return;
       }
       if (parsed.at === null) {
@@ -364,8 +366,8 @@ async function resolveCreatingIntent(
       }
       if (nowMs() - parsed.at < CREATE_TAG_SETTLE_MS) return; // the read model may still lag the commit
       console.log(`[poller] rollback-retry ${prKey}: creation ${intent} absent after the settle window; clearing the intent`);
-      await clearRollbackPending(data, prKey, intent);
       await reviveFinalizeIncident(engine, prKey, owner);
+      await clearRollbackPending(data, prKey, intent);
     },
     "rollback-retry",
   );
@@ -378,25 +380,44 @@ export const FINALIZE_ELEMENT_ID = "persist-converged";
  *  the stuck intent is parked on a `JOB_NO_RETRIES` incident nothing else revives (the GitHub revival
  *  pass only accepts GitHub failures). Restore one retry and resolve that incident — only in the row's
  *  CURRENT owner instance (the caller holds the repo locks and has re-read the owner), so a finalize of
- *  a superseded run is never resumed. Best-effort: a failure is logged and the next resolved intent or
- *  an operator still can. */
+ *  a superseded run is never resumed. Throws on an engine failure: the caller keeps the creation intent
+ *  (the durable pending-revival marker) so the next poll pass retries the revival. */
 async function reviveFinalizeIncident(
   engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
   prKey: string,
   owner: string | null,
 ): Promise<void> {
   if (owner === null) return;
+  const incidents = await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: owner });
+  for (const inc of incidents) {
+    if (String(inc.processInstanceKey) !== owner || inc.elementId !== FINALIZE_ELEMENT_ID || !inc.jobKey) continue;
+    if (inc.errorType !== undefined && inc.errorType !== "JOB_NO_RETRIES") continue;
+    await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
+    await engine.resolveIncident({ incidentKey: inc.incidentKey });
+    console.log(`[poller] rollback-retry ${prKey}: revived finalize incident ${inc.incidentKey} in ${owner}`);
+  }
+}
+
+/** A strict rollback cancel whose lost response is not mistaken for failure: when the cancel rejects,
+ *  a POSITIVELY terminal readback (`TERMINATED`/`COMPLETED`) of that instance counts as cleaned up;
+ *  an absent or non-terminal readback rethrows the cancel error so the caller keeps its marker. */
+async function cancelConfirmed(
+  data: DataLayer,
+  engine: Pick<EngineClient, "cancelInstance" | "searchProcessInstances">,
+  prKey: string,
+  processKey: string,
+  reason: string,
+): Promise<void> {
   try {
-    const incidents = await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: owner });
-    for (const inc of incidents) {
-      if (String(inc.processInstanceKey) !== owner || inc.elementId !== FINALIZE_ELEMENT_ID || !inc.jobKey) continue;
-      if (inc.errorType !== undefined && inc.errorType !== "JOB_NO_RETRIES") continue;
-      await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
-      await engine.resolveIncident({ incidentKey: inc.incidentKey });
-      console.log(`[poller] rollback-retry ${prKey}: revived finalize incident ${inc.incidentKey} in ${owner}`);
-    }
+    await terminatePrLoop(data, engine, prKey, processKey, reason, true);
   } catch (err) {
-    console.error(`[poller] rollback-retry ${prKey}: reviving the finalize incident in ${owner} failed: ${err}`);
+    const snaps = await engine.searchProcessInstances({ processInstanceKeys: [processKey] }).catch(() => []);
+    const snap = snaps.find((s) => String(s.processInstanceKey) === processKey);
+    if (snap?.state === "TERMINATED" || snap?.state === "COMPLETED") {
+      console.log(`[poller] rollback-retry ${prKey}: cancel ${processKey} rejected but the instance is ${snap.state}; treating as cleaned up`);
+      return;
+    }
+    throw err;
   }
 }
 

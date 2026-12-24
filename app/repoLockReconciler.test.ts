@@ -1633,3 +1633,46 @@ test("issue #1963: resolving a legacy intent revives the owner's exhausted final
   await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
   assert.deepEqual(revived, ["retries:j1", "resolved:i1"]);
 });
+
+test("issue #1963: a failed finalize revival keeps the intent, and a healthy later pass revives and clears it", async () => {
+  const { retryPendingRollbacks, FINALIZE_ELEMENT_ID } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  for (const failing of ["searchIncidents", "updateJobRetries", "resolveIncident"] as const) {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#95", "converged", "p1");
+    db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating:legacy:1' WHERE pr_key='o/r#95'`).run();
+    const { engine, incidents, revived } = taggedEngine();
+    incidents.push({ incidentKey: "i1", processInstanceKey: "p1", elementId: FINALIZE_ELEMENT_ID, jobKey: "j1", errorType: "JOB_NO_RETRIES", state: "ACTIVE" });
+    const e = engine as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const real = e[failing];
+    e[failing] = async () => {
+      throw new Error("engine unavailable");
+    };
+    const later = () => Date.now() + CREATE_TAG_SETTLE_MS + 1;
+    const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#95'`).get()?.rollback_pending_key ?? null;
+    await retryPendingRollbacks(data, engine, later);
+    assert.notEqual(pending(), null, `${failing} failure keeps the pending revival`);
+    e[failing] = real;
+    await retryPendingRollbacks(data, engine, later);
+    assert.equal(pending(), null);
+    assert.ok(revived.includes("resolved:i1"), `${failing}: revived on the healthy pass`);
+  }
+});
+
+test("issue #1963: a rejected rollback cancel with a terminal readback counts as cleaned up; a non-terminal one keeps the marker", async () => {
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  for (const [state, cleared] of [["TERMINATED", true], ["COMPLETED", true], ["ACTIVE", false]] as const) {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#96", "converged", "p1");
+    db.prepare(`UPDATE pull_requests SET rollback_pending_key='m7' WHERE pr_key='o/r#96'`).run();
+    const engine = {
+      cancelInstance: async () => {
+        throw new Error("response lost");
+      },
+      searchProcessInstances: async () => [{ processInstanceKey: "m7", state, processDefinitionId: "merge-loop" }],
+    } as unknown as EngineClient;
+    await retryPendingRollbacks(data, engine);
+    const pending = db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#96'`).get()?.rollback_pending_key ?? null;
+    assert.equal(pending === null, cleared, state);
+  }
+});
