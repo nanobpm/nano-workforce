@@ -64,21 +64,31 @@ export interface ReviewMetrics {
   readonly roundsToConverge: number | null;
 }
 
-/** Rounds to converge for the PR's CURRENT convergence run, derived from the AUTHORITATIVE convergence
- * state (the `pull_requests` row), never from history insertion order: null unless the PR is converged
- * now (`converged_at` set — a resubmission clears it), else the highest `converged` round recorded BY
- * the current run (`process_key`). Rows from any other run — earlier runs, or a delayed late write
- * from an old instance — never count. A legacy row with no run key matches only a legacy (NULL-key)
- * current run. Pure. */
+/** Rounds to converge for the PR's CURRENT convergence, derived from the AUTHORITATIVE convergence stamp
+ * (`pull_requests.converged_at`), never from history insertion order or the row's live `process_key`
+ * (an auto-merge handoff re-points that at the merge instance, issue #1948 review): null unless the PR
+ * is converged now (a resubmission clears `converged_at`), else the `converged` round recorded at or
+ * before that stamp with the latest `endedAt` (finalize writes both from one clock read). A converged
+ * row written AFTER the stamp (a delayed late write from an old instance) never counts; an earlier
+ * run's converged round loses to the current run's later one. A legacy row with no `endedAt` is
+ * eligible but ranks below any timed row (ties: later in the input wins). Pure. */
 export function roundsToConverge(
-  rounds: readonly { roundNo: number; status: string | null; run?: string | null }[],
-  current: { readonly run: string | null; readonly converged: boolean },
+  rounds: readonly { roundNo: number; status: string | null; endedAt?: string | null }[],
+  current: { readonly convergedAt: string | null },
 ): number | null {
-  if (!current.converged) return null;
+  if (current.convergedAt == null) return null;
+  const stamp = Date.parse(current.convergedAt);
   let out: number | null = null;
+  let best = Number.NEGATIVE_INFINITY;
   for (const r of rounds) {
-    if ((r.run ?? null) !== current.run || r.status !== "converged") continue;
-    if (out === null || r.roundNo > out) out = r.roundNo;
+    if (r.status !== "converged") continue;
+    const at = r.endedAt == null ? Number.NaN : Date.parse(r.endedAt);
+    if (!Number.isNaN(at) && !Number.isNaN(stamp) && at > stamp) continue;
+    const rank = Number.isNaN(at) ? Number.NEGATIVE_INFINITY : at;
+    if (out === null || rank >= best) {
+      out = r.roundNo;
+      best = rank;
+    }
   }
   return out;
 }

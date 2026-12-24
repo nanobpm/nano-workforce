@@ -112,10 +112,10 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
   return {
     prKey,
     rounds: projected,
-    // Authoritative current-run state (the PR row), never history insertion order (issue #1948).
+    // Authoritative convergence stamp (the PR row's converged_at, stable across the merge handoff), never history insertion order (issue #1948).
     roundsToConverge: roundsToConverge(
-      roundRows.map((r) => ({ roundNo: r.round_no, status: r.status ?? null, run: r.process_instance_key ?? null })),
-      { run: prRow?.process_key ?? null, converged: prRow?.converged_at != null },
+      roundRows.map((r) => ({ roundNo: r.round_no, status: r.status ?? null, endedAt: r.ended_at ?? null })),
+      { convergedAt: prRow?.converged_at ?? null },
     ),
     escalations: escRows.map((e) => ({
       roundNo: e.round_no,

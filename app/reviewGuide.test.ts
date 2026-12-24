@@ -113,31 +113,29 @@ test("review metrics: findings per reviewed head split nit vs. fix, plus rounds 
   assert.equal(m.roundsToConverge, 3);
   assert.equal(reviewMetrics(null).findings, 0);
   assert.equal(reviewMetrics(null).nitShare, 0);
-  const legacy = { run: null, converged: true };
+  const legacy = { convergedAt: "2026-01-01T00:00:00Z" };
   assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }, { roundNo: 4, status: "converged" }], legacy), 4);
   assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }], legacy), null);
   assert.equal(roundsToConverge([], legacy), null);
 });
 
-test("roundsToConverge derives from the authoritative current run, not history order", () => {
+test("roundsToConverge derives from the authoritative convergence stamp, not history order or run key", () => {
   const prior = [
-    { roundNo: 1, status: "addressed", run: "p1" },
-    { roundNo: 8, status: "converged", run: "p1" },
+    { roundNo: 1, status: "addressed", endedAt: "2026-01-01T00:00:00Z" },
+    { roundNo: 8, status: "converged", endedAt: "2026-01-01T01:00:00Z" },
   ];
+  const cur = [
+    { roundNo: 1, status: "addressed", endedAt: "2026-01-02T00:00:00Z" },
+    { roundNo: 2, status: "converged", endedAt: "2026-01-02T01:00:00Z" },
+  ];
+  const at = { convergedAt: "2026-01-02T01:00:00Z" };
   // Current run converged at round 2: the prior run's 8 must not win.
-  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }, { roundNo: 2, status: "converged", run: "p2" }], { run: "p2", converged: true }), 2);
-  // Just resubmitted (converged_at cleared, no new round yet): null, not the prior run's 8.
-  assert.equal(roundsToConverge(prior, { run: "p2", converged: false }), null);
-  // Current run still unconverged: null.
-  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }], { run: "p2", converged: false }), null);
-  // A delayed old-run round 8 inserted AFTER the current run's rows must not replace its round 2.
-  assert.equal(
-    roundsToConverge(
-      [{ roundNo: 1, status: "addressed", run: "p2" }, { roundNo: 2, status: "converged", run: "p2" }, { roundNo: 8, status: "converged", run: "p1" }],
-      { run: "p2", converged: true },
-    ),
-    2,
-  );
+  assert.equal(roundsToConverge([...prior, ...cur], at), 2);
+  // Just resubmitted (converged_at cleared): null, not the prior run's 8.
+  assert.equal(roundsToConverge(prior, { convergedAt: null }), null);
+  // A delayed old-run round 8 written AFTER the stamp must not replace round 2, wherever it sorts.
+  assert.equal(roundsToConverge([...cur, { roundNo: 8, status: "converged", endedAt: "2026-01-02T02:00:00Z" }], at), 2);
+  assert.equal(roundsToConverge([{ roundNo: 8, status: "converged", endedAt: "2026-01-02T02:00:00Z" }, ...cur], at), 2);
 });
 
 test("the sync script refreshes a drifted guide block in a reviewer prompt only", async () => {
