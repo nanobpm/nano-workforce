@@ -68,7 +68,15 @@ type Hook = (prKey: string, n: number) => Promise<void> | void;
 
 /** Boot the model with the REAL ruling/finalize/lock workers. `beforeFinalize` runs before the real
  *  finalize handler (throw to fail the job); `afterCheck` runs after the real re-check returned. */
-async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook; review?: Record<string, (n: number) => Output> } = {}) {
+async function boot(
+  hooks: {
+    beforeFinalize?: Hook;
+    afterCheck?: Hook;
+    review?: Record<string, (n: number) => Output>;
+    /** Wrap the app the REAL finalize sees (e.g. to fail one of its writes mid-handler). */
+    finalizeApp?: (app: unknown, prKey: string, n: number) => unknown;
+  } = {},
+) {
   const engine = await createWasmEngineClient();
   engines.push(engine);
   await engine.deployResources([{ name: "convergence-loop.bpmn", content: CONVERGE, contentType: "text/xml" }]);
@@ -89,11 +97,15 @@ async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook; review?: 
       return custom ? custom(n) : out;
     });
   }
-  const real = (type: string, handler: (job: EngineJob, app: unknown) => Promise<unknown>, hook?: { before?: Hook; after?: Hook }) =>
+  const real = (
+    type: string,
+    handler: (job: EngineJob, app: unknown) => Promise<unknown>,
+    hook?: { before?: Hook; after?: Hook; app?: (app: unknown, prKey: string, n: number) => unknown },
+  ) =>
     engine.registerWorker(type, async (job) => {
       const { k, n } = count(type, job);
       await hook?.before?.(k, n);
-      const out = (await handler(job, w.app)) as Output;
+      const out = (await handler(job, hook?.app ? hook.app(w.app, k, n) : w.app)) as Output;
       await hook?.after?.(k, n);
       return out;
     });
@@ -101,7 +113,7 @@ async function boot(hooks: { beforeFinalize?: Hook; afterCheck?: Hook; review?: 
   await real("lock.release", (job, app) => release(job as never, app as never));
   await real("pr.scope-rulings", (job, app) => scopeRulings(job as never, app as never));
   await real("pr.scope-rulings-check", (job, app) => scopeRulingsCheck(job as never, app as never), { after: hooks.afterCheck });
-  await real("pr.finalize", (job, app) => finalize(job as never, app as never), { before: hooks.beforeFinalize });
+  await real("pr.finalize", (job, app) => finalize(job as never, app as never), { before: hooks.beforeFinalize, app: hooks.finalizeApp });
 
   const startRun = async (prKey: string) => {
     pr(w.raw, prKey, "converging", null);
@@ -260,4 +272,71 @@ test("#1901: the gw-rulings-changed loop back through scope-rulings keeps the ho
   assertEquals(t.lock(A)?.state, "released");
   assertEquals(t.lock(B)?.state, "released", "the waiter was granted after A's single terminal release");
   assertEquals(t.convergedRounds(A), 1);
+});
+
+// Issue #1926: the failures above throw BEFORE the real finalize writes anything. Here the real handler
+// fails AFTER a partial write: `ensurePr` and the provisional converged `rounds` insert have landed, and
+// the terminal `pull_requests` bookkeeping update throws. The engine retries the job, and the retry must
+// reuse the round this run already wrote (one converged round), release the lock once, and only then
+// grant the waiter.
+test("#1926: finalize failing AFTER a partial write is retried to exactly one converged round, one release and the waiter granted", async () => {
+  let roundsAfterFailure = -1;
+  let statusAfterFailure: string | undefined;
+  let bAfterFailure: string | undefined;
+  let releasesAfterFailure = -1;
+  let probe: { rounds: (k: string) => number; row: (k: string) => { status: string }; lock: (k: string) => { state?: string } | undefined; called: (t: string, k: string) => number } | undefined;
+  let failedUpdate = false;
+  const t = await boot({
+    review: { [A]: parkThenConverge },
+    beforeFinalize: (k, n) => {
+      if (k !== A || n !== 2 || probe == null) return;
+      // State between the failed attempt and its retry.
+      roundsAfterFailure = probe.rounds(k);
+      statusAfterFailure = probe.row(k).status;
+      bAfterFailure = probe.lock(B)?.state;
+      releasesAfterFailure = probe.called("lock.release", k);
+    },
+    finalizeApp: (app, k, n) => {
+      if (k !== A || n !== 1) return app;
+      const base = app as { data: { table: (name: string, key: string) => Record<string, unknown> } };
+      const data = new Proxy(base.data, {
+        get(target, prop, recv) {
+          if (prop !== "table") return Reflect.get(target, prop, recv);
+          return (name: string, key: string) => {
+            const tbl = target.table(name, key);
+            if (name !== "pull_requests") return tbl;
+            return new Proxy(tbl, {
+              get(ti, p, r) {
+                if (p !== "update") return Reflect.get(ti, p, r);
+                return async () => {
+                  failedUpdate = true;
+                  throw new Error("transient: data layer unavailable mid-finalize");
+                };
+              },
+            });
+          };
+        },
+      });
+      return { ...base, data };
+    },
+  });
+  probe = { rounds: t.convergedRounds, row: t.prRow, lock: t.lock, called: t.called };
+  const a = await t.startRun(A);
+  assertEquals(t.lock(A)?.state, "held", "A holds the lock, parked on its review wait");
+  await t.startRun(B);
+  assertEquals(t.lock(B)?.state, "queued", "B queues behind A's hold");
+  await t.reviewReady(A);
+  assert(failedUpdate, "the first finalize failed on its terminal bookkeeping write");
+  assertEquals(roundsAfterFailure, 1, "the failed attempt left its provisional converged round behind (a partial write)");
+  assertEquals(statusAfterFailure, "converging", "the terminal bookkeeping never landed on the failed attempt");
+  assertEquals(releasesAfterFailure, 0, "the failed attempt did not release the hold");
+  assertEquals(bAfterFailure, "queued", "B stayed queued between the failed attempt and its retry");
+  assertEquals(await t.engine.searchIncidents({ processInstanceKey: a }), []);
+  assertEquals(t.called("pr.finalize", A), 2, "the engine retried the partially-written finalize once");
+  assertEquals(t.convergedRounds(A), 1, "the retry reused the partial round: exactly one converged round");
+  assertEquals(t.prRow(A).status, "converged");
+  assertEquals(t.called("lock.release", A), 1, "exactly one lock release");
+  assertEquals(t.lock(A)?.state, "released");
+  assertEquals(t.lock(B)?.state, "released", "the waiter was granted after A's terminal release, and converged");
+  assert(t.completed(a), "the run completed");
 });
