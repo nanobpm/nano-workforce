@@ -208,3 +208,12 @@ test("text inside any link label never yields a ref: nested labels and reference
   // Plain text outside labels keeps today's behaviour.
   assertEquals(parseTaskListRefs("- [ ] #2\n- [ ] https://github.com/o/r/issues/4", "o/r"), [2, 4]);
 });
+
+test("link destinations count only as full URLs, and unmatched brackets stay linear", () => {
+  assertEquals(parseTaskListRefs("- [ ] [section](#2)", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] [section][s]\n\n[s]: #3", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] [x](https://github.com/o/r/issues/5)", "o/r"), [5]);
+  const t0 = Date.now();
+  assertEquals(parseTaskListRefs(`- [ ] #4 ${"[".repeat(200000)}`, "o/r"), [4]);
+  assert(Date.now() - t0 < 2000);
+});

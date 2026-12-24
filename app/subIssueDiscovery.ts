@@ -71,7 +71,7 @@ function stripLabels(text: string, defs: Map<string, string>): string {
     if (ch === "\\") { out += text.slice(i, i + 2); i++; continue; }
     if (ch !== "[") { out += ch; continue; }
     const end = closeOf(text, i, "[", "]");
-    if (end < 0) { out += " "; continue; } // unbalanced: drop the bracket, keep scanning, adopt nothing from it
+    if (end < 0) break; // unbalanced: adopt nothing from the rest (and keep the scan linear)
     const label = text.slice(i + 1, end);
     let dest = "";
     let next = end + 1;
@@ -89,7 +89,8 @@ function stripLabels(text: string, defs: Map<string, string>): string {
         next = re + 1;
       }
     } else dest = defs.get(refKey(label)) ?? "";
-    out += ` ${dest} `;
+    // Only a full URL destination counts: a fragment (`#2`) or relative path is not an issue ref.
+    out += /^https?:\/\//i.test(dest) ? ` ${dest} ` : " ";
     i = next - 1;
   }
   return out;
