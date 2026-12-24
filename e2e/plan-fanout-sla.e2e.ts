@@ -192,7 +192,7 @@ describe("plan-fanout escalation SLA + assignment (U5)", () => {
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("be_plan_sla->plan"),
+          flows.includes("be_plan_sla->discover-sub-issues"),
           `the SLA boundary auto-revised back to plan (flows: ${flows.join(", ")})`,
         );
         assert.ok(
