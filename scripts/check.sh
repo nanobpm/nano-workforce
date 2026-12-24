@@ -10,8 +10,11 @@ npm run --silent lint
 npm run --silent typecheck
 npm run --silent check:contracts
 base="${CHECK_BASE:-origin/main}"
-mapfile -t changed < <({ git diff --name-only --diff-filter=d "$(git merge-base "$base" HEAD 2>/dev/null || echo HEAD)"; git diff --name-only --diff-filter=d; } | sort -u)
-mapfile -t all_tests < <(git ls-files '*.test.ts')
+# Changed paths INCLUDE deletions (a removed resource must still select the tests that read it) and
+# non-ignored untracked files (a new test/file not yet `git add`ed); scheduling re-checks existence.
+mb="$(git merge-base "$base" HEAD 2>/dev/null || echo HEAD)"
+mapfile -t changed < <({ git diff --name-only "$mb"; git diff --name-only; git ls-files --others --exclude-standard; } | sort -u)
+mapfile -t all_tests < <({ git ls-files '*.test.ts'; git ls-files --others --exclude-standard '*.test.ts'; } | sort -u)
 tests=()
 for f in "${changed[@]}"; do
   [[ -n "$f" ]] || continue
@@ -19,13 +22,17 @@ for f in "${changed[@]}"; do
     *.test.ts) [[ -f "$f" ]] && tests+=("$f") ;;
     *.ts) [[ -f "${f%.ts}.test.ts" ]] && tests+=("${f%.ts}.test.ts") ;;
   esac
+  # Migrations are discovered by directory scan, never by filename: map the dir explicitly.
+  case "$f" in
+    db/migrations/*) [[ -f app/migration-upgrade-smoke.test.ts ]] && tests+=(app/migration-upgrade-smoke.test.ts) ;;
+  esac
   case "$f" in
     node_modules/* | nano-generated/*) continue ;;
   esac
   name="$(basename "$f")"
   if ((${#all_tests[@]})); then
     mapfile -t refs < <(grep -lF -- "$name" "${all_tests[@]}" 2>/dev/null || true)
-    ((${#refs[@]})) && tests+=("${refs[@]}")
+    for r in "${refs[@]}"; do if [[ -f "$r" ]]; then tests+=("$r"); fi; done
   fi
 done
 if ((${#tests[@]})); then
