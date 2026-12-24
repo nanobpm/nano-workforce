@@ -11,6 +11,7 @@ interface Iss {
   body?: string;
   state?: string;
   pull_request?: unknown;
+  html_url?: string;
 }
 
 function fakeRest(epic: Iss, native: Iss[], others: Iss[] = []): { rest: Rest; calls: string[] } {
@@ -95,3 +96,46 @@ test("a GitHub read error propagates (never silently re-decomposes)", async () =
   }
   assert(threw);
 });
+
+for (const [label, bad] of [["null (tokenless transport)", null], ["an object", { message: "x" }]] as const) {
+  test(`an unreadable sub_issues listing (${label}) fails instead of passing as empty`, async () => {
+    const rest: Rest = async (_m, path) => (path.includes("sub_issues") ? bad : { number: 1, body: "" });
+    await assertRejects(() => discoverSubIssues(rest, "o/r", 1));
+  });
+}
+
+test("an unreadable epic or task-list child fails instead of being dropped", async () => {
+  await assertRejects(() => discoverSubIssues(async () => null, "o/r", 1));
+  const rest: Rest = async (_m, path) => (path.includes("sub_issues") ? [] : path.endsWith("/1") ? { number: 1, body: "- [ ] #2" } : null);
+  await assertRejects(() => discoverSubIssues(rest, "o/r", 1));
+});
+
+test("an adopted prompt names its issue only as the bare #N the closing instruction uses", async () => {
+  const { rest } = fakeRest({ number: 1 }, [{ number: 2, title: "A", body: "do A" }]);
+  const d = await discoverSubIssues(rest, "o/r", 1);
+  const p = d.adoptedTasks[0].prompt;
+  assert(!/[\w.-]+\/[\w.-]+#\d+/.test(p), p);
+  assertStringIncludes(p, "Closes #2");
+  assertStringIncludes(p, "Implement #2");
+});
+
+test("a cross-repo native child is never adopted as a same-number local issue, and does not collide", async () => {
+  const { rest } = fakeRest({ number: 1 }, [
+    { number: 2, title: "local", html_url: "https://github.com/o/r/issues/2" },
+    { number: 2, title: "foreign", html_url: "https://github.com/o/other/issues/2" },
+  ]);
+  const d = await discoverSubIssues(rest, "o/r", 1);
+  assertEquals(d.subIssueCount, 2);
+  assertEquals(d.adoptedTasks.map((t) => t.title), ["local"]);
+  assertStringIncludes(d.subIssueBrief, "o/other#2");
+});
+
+async function assertRejects(fn: () => Promise<unknown>): Promise<void> {
+  let threw = false;
+  try {
+    await fn();
+  } catch {
+    threw = true;
+  }
+  assert(threw, "expected rejection");
+}

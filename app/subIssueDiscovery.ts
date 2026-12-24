@@ -55,18 +55,23 @@ export function parseTaskListRefs(body: string | null | undefined, repo: string)
 }
 
 interface Child {
+  /** The child's repository (`owner/name`), from its `html_url`; the parent's repo when absent. */
+  repo: string;
   number: number;
   title: string;
   body: string;
   open: boolean;
 }
 
-function toChild(v: unknown): Child | null {
+function toChild(v: unknown, parentRepo: string): Child | null {
   const r = rec(v);
-  if (!r || typeof r.number !== "number") return null;
+  if (!r) throw new Error("sub-issue discovery: unreadable issue response");
+  if (typeof r.number !== "number") return null;
   // A task-list `#N` can name a pull request (issues and PRs share a number space); never adopt one.
   if (r.pull_request !== undefined && r.pull_request !== null) return null;
-  return { number: r.number, title: strOf(r.title), body: strOf(r.body), open: strOf(r.state).toLowerCase() !== "closed" };
+  const url = strOf(r.html_url);
+  const ref = url.includes("/issues/") ? parseIssue(url) : null;
+  return { repo: ref?.repo ?? parentRepo, number: r.number, title: strOf(r.title), body: strOf(r.body), open: strOf(r.state).toLowerCase() !== "closed" };
 }
 
 /** Every native sub-issue of `repo#n`, all pages. */
@@ -74,9 +79,11 @@ async function nativeSubIssues(rest: Rest, repo: string, n: number): Promise<Chi
   const out: Child[] = [];
   for (let page = 1; ; page++) {
     const arr = await rest("GET", `repos/${repo}/issues/${n}/sub_issues?per_page=100&page=${page}`);
-    if (!Array.isArray(arr)) break;
+    // An unreadable listing (e.g. `null` from a tokenless transport) must never pass as "no more
+    // children": that would publish a partial decomposition. Fail so the worker is retried.
+    if (!Array.isArray(arr)) throw new Error(`sub-issue discovery: unreadable sub_issues listing for ${repo}#${n}`);
     for (const s of arr) {
-      const c = toChild(s);
+      const c = toChild(s, repo);
       if (c) out.push(c);
     }
     if (arr.length < 100) break;
@@ -85,9 +92,11 @@ async function nativeSubIssues(rest: Rest, repo: string, n: number): Promise<Chi
 }
 
 /** The self-contained brief for one adopted sub-issue: its full body plus the closing instruction. */
-export function adoptedPrompt(repo: string, c: Pick<Child, "number" | "title" | "body">): string {
+export function adoptedPrompt(repo: string, c: { number: number; title: string; body: string }): string {
   return [
-    `Implement ${repo}#${c.number}: ${c.title}`,
+    // Every issue reference here is the bare `#N` the closing instruction uses, so the scope guard
+    // (which keys `owner/repo#N` and `#N` as distinct identities) sees one issue, not two.
+    `Implement #${c.number} (in ${repo}): ${c.title}`,
     "",
     "Deliver this sub-issue's FULL stated scope (every acceptance criterion below).",
     "",
@@ -102,28 +111,39 @@ export function adoptedPrompt(repo: string, c: Pick<Child, "number" | "title" | 
  * propagate (the worker is retried) so a transient failure never silently re-decomposes an epic. */
 export async function discoverSubIssues(rest: Rest, repo: string, n: number): Promise<SubIssueDiscovery> {
   const issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
-  const children = new Map<number, Child>();
-  for (const c of await nativeSubIssues(rest, repo, n)) if (c.number !== n) children.set(c.number, c);
-  for (const num of parseTaskListRefs(strOf(issue?.body), repo)) {
-    if (num === n || children.has(num)) continue;
-    const c = toChild(await rest("GET", `repos/${repo}/issues/${num}`));
-    if (c) children.set(num, c);
+  if (!issue) throw new Error(`sub-issue discovery: unreadable issue ${repo}#${n}`);
+  const self = repo.toLowerCase();
+  // Keyed by the repo-qualified identity, so a cross-repo child never collides with a same-number one.
+  const children = new Map<string, Child>();
+  const key = (r: string, num: number) => `${r}#${num}`.toLowerCase();
+  for (const c of await nativeSubIssues(rest, repo, n)) if (key(c.repo, c.number) !== key(repo, n)) children.set(key(c.repo, c.number), c);
+  for (const num of parseTaskListRefs(strOf(issue.body), repo)) {
+    if (num === n || children.has(key(repo, num))) continue;
+    const c = toChild(await rest("GET", `repos/${repo}/issues/${num}`), repo);
+    if (c) children.set(key(repo, num), c);
   }
-  const open = [...children.values()].filter((c) => c.open);
-  const adoptedIds = new Set(open.map((c) => `${repo}#${c.number}`.toLowerCase()));
+  // Cross-repository children are not adopted: tasks run in this repo and close with a bare `#N`,
+  // which would name an unrelated issue here. They are reported to the planner instead.
+  const all = [...children.values()];
+  const foreign = all.filter((c) => c.open && c.repo.toLowerCase() !== self).map((c) => `${c.repo}#${c.number}`);
+  const open = all.filter((c) => c.open && c.repo.toLowerCase() === self);
+  const adoptedIds = new Set(open.map((c) => key(repo, c.number)));
   const adoptedTasks = open.map((c): AdoptedTask => {
     const dependsOn = parseIssueDependencies(c.body, repo, `${repo}#${c.number}`)
       .filter((h) => adoptedIds.has(h.toLowerCase()))
       .map((h) => `issue-${h.slice(h.lastIndexOf("#") + 1)}`);
     return { id: `issue-${c.number}`, title: c.title, prompt: adoptedPrompt(repo, c), dependsOn };
   });
-  return { adoptedTasks, subIssueCount: children.size, subIssueBrief: subIssueBrief(adoptedTasks, children.size) };
+  return { adoptedTasks, subIssueCount: children.size, subIssueBrief: subIssueBrief(adoptedTasks, children.size, foreign) };
 }
 
 /** The planner-facing statement of which Step 0 case applies. Pure. */
-export function subIssueBrief(adopted: readonly AdoptedTask[], found: number): string {
+export function subIssueBrief(adopted: readonly AdoptedTask[], found: number, foreign: readonly string[] = []): string {
   if (found === 0) return "";
   const head = "\n\n---\n\n## Sub-issue discovery (deterministic, already done for you)\n\n";
+  if (foreign.length > 0) {
+    return `${head}This issue has open sub-issue(s) in another repository (${foreign.join(", ")}), which this repo's tasks cannot deliver or close. Emit \`{ "tasks": [] }\` with a \`note\` naming them so a human decides how to proceed.`;
+  }
   if (adopted.length === 0) {
     return `${head}This issue has ${found} sub-issue(s) and every one is closed: the epic is already delivered. Emit \`{ "tasks": [] }\` with a \`note\` saying all sub-issues are closed.`;
   }
