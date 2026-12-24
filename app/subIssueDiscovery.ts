@@ -124,8 +124,8 @@ function inlineText(tokens: MdToken[] | undefined): string {
     // Dropped tokens keep their source newlines, so the first-line cutoff in `taskItems` still sees them.
     if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
     else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
-    else if (t.type === "link") out += /^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ";
-    else if (t.type === "image") out += " ";
+    else if (t.type === "link") out += (/^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ") + nl(t.raw);
+    else if (t.type === "image") out += ` ${nl(t.raw)}`;
     else if (kids(t) && t.type !== "text") out += ` ${inlineText(kids(t))} `;
     else if (kids(t)) out += inlineText(kids(t));
     else out += t.raw;

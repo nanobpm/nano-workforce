@@ -251,3 +251,12 @@ test("parseTaskListRefs: code spans, HTML comments and escapes never adopt (issu
   assertEquals(parseTaskListRefs("- [ ] <!-- note --> <https://github.com/o/r/issues/6>", "o/r"), [6]);
   assertEquals(parseTaskListRefs("- [ ] <!-- note --> `<!--` #6", "o/r"), [6]);
 });
+
+test("a link whose label spans two lines keeps its line boundary: a continuation-line ref never adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] [a\nb](https://github.com/o/r/issues/3) #7", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] [a\nb](https://example.com/x) see #7", "o/r"), []);
+});
+
+test("an image whose alt text spans two lines keeps its line boundary: a continuation-line ref never adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] ![a\nb](https://example.com/i.png) #8", "o/r"), []);
+});
