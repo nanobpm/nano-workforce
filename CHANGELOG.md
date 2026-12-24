@@ -1,3 +1,14 @@
+## [0.346.0](https://github.com/nanobpm/nano-workforce/compare/v0.345.1...v0.346.0) (2026-12-24)
+
+### Features
+
+* **plan:** deterministic pre-plan sub-issue discovery worker ([#1967](https://github.com/nanobpm/nano-workforce/issues/1967)) ([684e1f0](https://github.com/nanobpm/nano-workforce/commit/684e1f0ad95edf1dbc3dba2e4f80a72a1130674c)), closes [#1954](https://github.com/nanobpm/nano-workforce/issues/1954) [#N](https://github.com/nanobpm/nano-workforce/issues/N) [#N](https://github.com/nanobpm/nano-workforce/issues/N)
+
+### Code Refactoring
+
+* **prompts:** slim fix-ci.md and rebase.md ([#1950](https://github.com/nanobpm/nano-workforce/issues/1950) step 2) ([#1977](https://github.com/nanobpm/nano-workforce/issues/1977)) ([4a9226f](https://github.com/nanobpm/nano-workforce/commit/4a9226f9b65e56df190cb40dc62469f903cb5882)), closes [#1140](https://github.com/nanobpm/nano-workforce/issues/1140) [#1972](https://github.com/nanobpm/nano-workforce/issues/1972)
+* **prompts:** slim review-round.md ([#1950](https://github.com/nanobpm/nano-workforce/issues/1950) step 2) ([#1976](https://github.com/nanobpm/nano-workforce/issues/1976)) ([fbe3a5d](https://github.com/nanobpm/nano-workforce/commit/fbe3a5d7b586d7d1fc21e24286f3561cdfbe2aa3)), closes [#1970](https://github.com/nanobpm/nano-workforce/issues/1970)
+
 ## [0.345.1](https://github.com/nanobpm/nano-workforce/compare/v0.345.0...v0.345.1) (2026-12-24)
 
 ### Code Refactoring
