@@ -842,6 +842,7 @@
           <zeebe:input source="=null" target="agentSlaJobType" />
           <zeebe:output source="=null" target="answer" />
           <zeebe:output source="=escalationId" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />
@@ -1842,6 +1843,7 @@
           <zeebe:input source="=null" target="agentSlaJobType" />
           <zeebe:output source="=true" target="scopePending" />
           <zeebe:output source="=escalationId" target="escalationId" />
+          <zeebe:output source="=status" target="status" />
           <zeebe:output source="=escalated" target="escalated" />
           <zeebe:output source="=question" target="question" />
           <zeebe:output source="=if is defined(workspaceFaultEscalate) then workspaceFaultEscalate else null" target="workspaceFaultEscalate" />

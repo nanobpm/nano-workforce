@@ -225,29 +225,69 @@ export function checkBadgeColumns(file: string, page: unknown, intZero: Set<stri
  *  from the operator's uncommitted denylist (`NWF_HYGIENE_DENYLIST` / `NWF_HYGIENE_DENYLIST_FILE`). */
 export const BUILTIN_HYGIENE_PATTERNS: readonly RegExp[] = [/\b(?![a-z0-9.-]*example)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b/i];
 
+/** One operator denylist rule. The operator's patterns are themselves sensitive (they name real
+ *  infrastructure), so a match from one is REDACTED: a finding names only the file, line and rule
+ *  (`denylist#N`, its 1-based position among the non-comment lines) — never the matched text or the
+ *  pattern. `re` is null when the line is not a valid regex; that is reported by position only. */
+export interface DenylistRule {
+  readonly rule: string;
+  readonly re: RegExp | null;
+}
+
 /** Parse the operator denylist: ONE regex per line (`#` comments). Lines only — a comma is a legal
- *  regex character (`host[0-9]{1,3}`), so it is never a separator. */
-export function parseDenylist(raw: string | undefined): RegExp[] {
+ *  regex character (`host[0-9]{1,3}`), so it is never a separator. An invalid regex never throws
+ *  (the error message would echo the pattern); it becomes a rule with `re: null`. */
+export function parseDenylist(raw: string | undefined, prefix = "denylist"): DenylistRule[] {
   if (!raw) return [];
   return raw
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter((s) => s !== "" && !s.startsWith("#"))
-    .map((s) => new RegExp(s, "i"));
+    .map((s, i) => {
+      let re: RegExp | null = null;
+      try {
+        re = new RegExp(s, "i");
+      } catch {
+        re = null;
+      }
+      return { rule: `${prefix}#${i + 1}`, re };
+    });
 }
 
-export function checkHygiene(file: string, text: string, patterns: readonly RegExp[]): Finding[] {
+/** Findings for operator denylist lines that are not valid regexes — by rule position only. */
+export function invalidDenylistFindings(rules: readonly DenylistRule[]): Finding[] {
+  return rules
+    .filter((r) => r.re === null)
+    .map((r) => ({ rule: "public-artefact-hygiene", file: "(operator denylist)", message: `operator denylist rule ${r.rule} is not a valid regex` }));
+}
+
+/** Scan `text` line by line. A built-in `RegExp` match prints the matched text; an operator
+ *  `DenylistRule` match prints only its rule id (redacted). */
+export function checkHygiene(file: string, text: string, patterns: readonly (RegExp | DenylistRule)[]): Finding[] {
   const out: Finding[] = [];
   text.split("\n").forEach((l, i) => {
-    for (const re of patterns) {
-      const m = re.exec(l);
-      if (m) {
-        out.push({ rule: "public-artefact-hygiene", file, line: i + 1, message: `internal infrastructure detail \`${m[0]}\`` });
+    for (const p of patterns) {
+      if (p instanceof RegExp) {
+        const m = p.exec(l);
+        if (m) {
+          out.push({ rule: "public-artefact-hygiene", file, line: i + 1, message: `internal infrastructure detail \`${m[0]}\`` });
+          break;
+        }
+      } else if (p.re?.test(l)) {
+        out.push({ rule: "public-artefact-hygiene", file, line: i + 1, message: `matches operator denylist rule ${p.rule} (match redacted)` });
         break;
       }
     }
   });
   return out;
+}
+
+/** Printed when no operator denylist is configured (e.g. a fork PR, which gets no secrets). */
+export const HYGIENE_BUILTIN_ONLY_NOTICE = "check:invariants — operator hygiene denylist not configured; only the built-in pattern was checked.";
+
+export function hasOperatorDenylist(env: NodeJS.ProcessEnv): boolean {
+  const fileSet = !!env.NWF_HYGIENE_DENYLIST_FILE && existsSync(env.NWF_HYGIENE_DENYLIST_FILE);
+  return parseDenylist(env.NWF_HYGIENE_DENYLIST).length > 0 || (fileSet && parseDenylist(readFileSync(String(env.NWF_HYGIENE_DENYLIST_FILE), "utf8")).length > 0);
 }
 
 // ── driver ──────────────────────────────────────────────────────────────────────────────────────
@@ -289,7 +329,9 @@ export function runAll(root: string, env: NodeJS.ProcessEnv = process.env): Find
   }
 
   const fileList = env.NWF_HYGIENE_DENYLIST_FILE && existsSync(env.NWF_HYGIENE_DENYLIST_FILE) ? readFileSync(env.NWF_HYGIENE_DENYLIST_FILE, "utf8") : "";
-  const patterns = [...BUILTIN_HYGIENE_PATTERNS, ...parseDenylist(env.NWF_HYGIENE_DENYLIST), ...parseDenylist(fileList)];
+  const operator = [...parseDenylist(env.NWF_HYGIENE_DENYLIST, "denylist"), ...parseDenylist(fileList, "denylist-file")];
+  findings.push(...invalidDenylistFindings(operator));
+  const patterns = [...BUILTIN_HYGIENE_PATTERNS, ...operator];
   for (const f of tracked.filter(exists)) {
     if (HYGIENE_EXEMPT.some((re) => re.test(f))) continue;
     const t = read(f);
@@ -301,6 +343,8 @@ export function runAll(root: string, env: NodeJS.ProcessEnv = process.env): Find
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  // A fork PR has no secrets, so the operator denylist may be absent: say so, never fail on it.
+  if (!hasOperatorDenylist(process.env)) console.log(HYGIENE_BUILTIN_ONLY_NOTICE);
   const findings = runAll(root);
   if (findings.length > 0) {
     console.error(`check:invariants — ${findings.length} violation(s):\n`);

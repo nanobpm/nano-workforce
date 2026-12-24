@@ -13,6 +13,8 @@ import {
   formatFinding,
   intDefaultZeroColumns,
   isTestFile,
+  hasOperatorDenylist,
+  invalidDenylistFindings,
   parseDenylist,
 } from "./check-invariants.ts";
 
@@ -111,4 +113,27 @@ test("no-test-retries driver: the released-gateway suite is scanned too", () => 
   assert.ok(isTestFile("e2e/gateway/boot.gateway.ts"));
   assert.ok(isTestFile("app/x.test.ts") && isTestFile("e2e/y.e2e.ts"));
   assert.ok(!isTestFile("app/x.ts"));
+});
+
+test("hygiene denylist: an operator match is redacted (file, line, rule only); built-in still prints", () => {
+  const [f] = checkHygiene("a.md", "x\nssh secret-host now", parseDenylist("other\nsecret-host"));
+  assert.equal(f.line, 2);
+  assert.match(f.message, /denylist#2/);
+  assert.doesNotMatch(formatFinding(f), /secret-host/);
+  assert.match(checkHygiene("a.md", "box.corp.ts.net", BUILTIN_HYGIENE_PATTERNS)[0].message, /box\.corp\.ts\.net/);
+});
+
+test("hygiene denylist: an invalid regex never throws and is reported by position only", () => {
+  const rules = parseDenylist("ok\nsecret(host");
+  assert.equal(rules[1].re, null);
+  const found = invalidDenylistFindings(rules);
+  assert.equal(found.length, 1);
+  assert.match(found[0].message, /denylist#2/);
+  assert.doesNotMatch(formatFinding(found[0]), /secret/);
+});
+
+test("hygiene denylist: absence is detected (built-in-only notice), never a failure", () => {
+  assert.equal(hasOperatorDenylist({}), false);
+  assert.equal(hasOperatorDenylist({ NWF_HYGIENE_DENYLIST: "# only a comment" }), false);
+  assert.equal(hasOperatorDenylist({ NWF_HYGIENE_DENYLIST: "x" }), true);
 });
