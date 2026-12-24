@@ -109,6 +109,9 @@ function stripLabels(text: string, defs: Map<string, string>): string {
 }
 
 type MdToken = Token;
+type Links = ReturnType<typeof marked.lexer>["links"];
+/** Only the newlines of `s` (dropped source keeps its line boundaries). */
+const nl = (s: string): string => s.replace(/[^\n]/g, "");
 /** A token's child tokens, when its kind has any. */
 const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
 
@@ -118,7 +121,8 @@ const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isAr
 function inlineText(tokens: MdToken[] | undefined): string {
   let out = "";
   for (const t of tokens ?? []) {
-    if (t.type === "codespan" || t.type === "html" || t.type === "br") out += " ";
+    // Dropped tokens keep their source newlines, so the first-line cutoff in `taskItems` still sees them.
+    if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
     else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
     else if (t.type === "link") out += /^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ";
     else if (t.type === "image") out += " ";
@@ -131,20 +135,26 @@ function inlineText(tokens: MdToken[] | undefined): string {
 
 /** An item's own block: inline text, or for an HTML block (an item that opens with `<!-- … -->`)
  * the Markdown left after dropping its comments and tags. */
-const ownText = (t: MdToken): string =>
-  t.type === "html" ? inlineText(marked.Lexer.lexInline(t.raw.replace(/<!--[\s\S]*?(?:-->|$)/g, " ").replace(/<[^>]*>/g, " "), { gfm: true })) : inlineText(kids(t));
+function ownText(t: MdToken, links: Links): string {
+  if (t.type !== "html") return inlineText(kids(t));
+  const src = t.raw.replace(/<!--[\s\S]*?(?:-->|$)/g, (m) => ` ${nl(m)}`).replace(/<[^>]*>/g, (m) => ` ${nl(m)}`);
+  // Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
+  const lexer = new marked.Lexer({ gfm: true });
+  Object.assign(lexer.tokens.links, links);
+  return inlineText(lexer.inlineTokens(src));
+}
 
 /** Every task-list item's own text (nested lists excluded), walking lists at any depth. */
-function taskItems(tokens: MdToken[] | undefined, out: string[]): string[] {
+function taskItems(tokens: MdToken[] | undefined, links: Links, out: string[]): string[] {
   for (const t of tokens ?? []) {
     if (t.type === "list") {
       for (const item of t.items ?? []) {
         const own = (item.tokens ?? []).filter((c: MdToken) => c.type === "text" || c.type === "paragraph" || c.type === "html");
         // Only the checklist line itself counts: a lazy continuation line is prose, not a child ref.
-        if (item.task && own[0]) out.push(ownText(own[0]).split("\n")[0]);
-        taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), out);
+        if (item.task && own[0]) out.push(ownText(own[0], links).split("\n")[0]);
+        taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), links, out);
       }
-    } else if (t.type === "blockquote") taskItems(kids(t), out);
+    } else if (t.type === "blockquote") taskItems(kids(t), links, out);
   }
   return out;
 }
@@ -159,7 +169,7 @@ export function parseTaskListRefs(body: string | null | undefined, repo: string)
   const out: number[] = [];
   const self = repo.toLowerCase();
   const tokens = marked.lexer(body ?? "", { gfm: true });
-  for (const item of taskItems(tokens, [])) {
+  for (const item of taskItems(tokens, tokens.links, [])) {
     // Anything still in brackets is an unresolved label: it adopts nothing.
     const text = stripLabels(item, new Map());
     for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/gi) ?? []) {

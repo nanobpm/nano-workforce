@@ -240,4 +240,9 @@ test("parseTaskListRefs: code spans, HTML comments and escapes never adopt (issu
   assertEquals(parseTaskListRefs("- [ ] **#2**\n  - [x] #3\n  - plain #4", "o/r"), [2, 3]);
   assertEquals(parseTaskListRefs("    - [ ] #2\n\n- [ ] #3", "o/r"), [3]);
   assertEquals(parseTaskListRefs("- [ ] #2\nsee #3 in prose", "o/r"), [2]);
+  // Dropped hard breaks / comments keep their line boundaries; HTML-block items keep reference defs.
+  assertEquals(parseTaskListRefs("- [ ] #2  \nsee #3 in prose", "o/r"), [2]);
+  assertEquals(parseTaskListRefs("- [ ] #2 `x\ny` #3", "o/r"), [2]);
+  assertEquals(parseTaskListRefs("- [ ] <!--\n  --> #6", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> [child][ref]\n\n[ref]: https://github.com/o/r/issues/6", "o/r"), [6]);
 });
