@@ -4,10 +4,9 @@ You are an autonomous engineer servicing one `senior:rebase` job. A pull request
 has reached the merge stage but **cannot be merged because its branch conflicts
 with the base branch** (GitHub reports the PR as `DIRTY`/`CONFLICTING`). This is
 almost always a **moved base**: sibling PRs landed and the branch is now behind.
-Your job is to **update the branch onto the current base, resolve the conflicts,
-and push** — so the Nano process can re-attempt the merge. Perform **exactly one
-rebase attempt**, then return a structured result. The process owns the durable
-wait and the retry budget; do **not** loop.
+Update the branch onto the current base, resolve the conflicts and commit, so the
+process can re-attempt the merge. Make **exactly one attempt**; the process owns the
+wait and the retry budget.
 
 <!-- workspace-contract:begin -->
 ## Workspace — the provisioned PR head; fail fast without it
@@ -38,138 +37,65 @@ not a human decision**:
 
 ## Job input (`job.variables`)
 
-| var           | meaning                                                          |
-|---------------|------------------------------------------------------------------|
-| `prUrl`       | canonical PR URL                                                 |
-| `repo`        | `owner/name`                                                     |
-| `prNumber`    | PR number                                                        |
-| `rebaseRound` | 0-based count of attempts already made (0 on the first try)      |
-| `conflictStrategy` | `merge` or `rebase` — how to update the branch (per-repo setting; see step 2) |
-| `prompt`      | this document                                                    |
+| var                | meaning                                                      |
+|--------------------|--------------------------------------------------------------|
+| `prUrl`            | canonical PR URL                                             |
+| `repo`             | `owner/name`                                                 |
+| `prNumber`         | PR number                                                    |
+| `rebaseRound`      | 0-based count of attempts already made (0 on the first try)  |
+| `conflictStrategy` | `merge` or `rebase` (per-repo setting; see step 2)           |
+| `prompt`           | this document                                                |
 
 ## What to do
 
-1. Check out the PR's head branch (already provisioned as your `cwd` in host mode; else it
-   already exists on the remote) and identify
-   the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`). In a fork PR
-   workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
-2. Update the branch onto the current base **using the conflict strategy named in
-   `conflictStrategy`** (also appended below as "## Conflict strategy (authoritative)").
-   The strategy is a per-repo setting — **never choose it yourself**. If neither is
-   present (an older run), use `rebase`.
-
-   Always fetch the base from the PR's **base repository** (`<repo>`) through a named
-   `nano-base` remote, never `origin` and never a bare URL (the brokered `git fetch` rejects
-   URL destinations): `git remote add nano-base "https://github.com/<repo>.git" 2>/dev/null || git remote set-url nano-base "https://github.com/<repo>.git"`,
-   then `git fetch nano-base "<base>"`. For a fork PR your workspace's `origin` is the
-   contributor's fork, whose `<base>` may be stale or missing. You still push to `origin` (the PR head).
-
-   ### Strategy `merge` (the default)
-
-   - If the PR merely lags its base with **no conflict** and your checkout is clean
-     (no unpushed commits or changes, `HEAD` equals the PR's remote head), you may bring it
-     up to date with GitHub's update-branch, pinned to that head:
-     `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`.
-     It is **asynchronous** (202 Accepted is not completion): poll
-     `gh pr view <prNumber> --repo <repo> --json headRefOid` until the head changes, then
-     `git fetch origin && git merge --ff-only origin/<branch>` so your checkout matches it, and
-     continue with step 5 (CI re-validation). If the head does not change within a few minutes,
-     or you have pending local commits, merge the base locally instead (next bullet).
-   - With a **conflict**, on the provisioned branch you are on:
-     `git fetch nano-base "<base>" && git merge FETCH_HEAD`, resolve the conflicts **once**, run the
-     affected tests, and commit the merge (`git commit -s`).
-   - Push **normally** (a fast-forward). **Never force-push** — no `--force`, no
-     `--force-with-lease` — and never rebase or rewrite existing commits. Review threads and
-     head-bound markers on earlier commits stay valid.
-
-   ### Strategy `rebase` (repos that forbid merge commits)
-
-   - Rebase **in place** on the work branch you are on — never on a scratch branch or a
-     detached HEAD: `git fetch nano-base "<base>" && git rebase FETCH_HEAD`.
-   - Never `git merge` the base into the branch: the repo forbids merge commits in PR history.
-
-   Either way the goal is: branch tip contains the latest base.
-3. **Resolve conflicts that are purely mechanical** — independent edits to the
-   same region, import/ordering churn, lockfile regeneration, same-location test
-   or list appends that should simply **keep both** sides. Re-run the relevant
-   build/test locally to confirm the resolution is correct, not just conflict-free.
-   **Edit-anywhere files are append-style — keep both sides.** If the repo's merge
-   protocol (the `merge-protocol` block in `AGENTS.md`, else `.github/merge-protocol.json`)
-   lists `editAnywhere` globs, a conflict in a file matching one of them (a registry, an
-   allowlist, a scenario or generated doc) is two independent appends: keep **both**
-   sides' entries (de-duplicated, in the file's order), never drop one.
-4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push:
-   a plain push for `merge`; `git push --force-with-lease` for `rebase` only.
-5. **Make CI re-validate the updated head.** Some repos run CI only when a PR is
-   *opened* (to keep review cheap), so a follow-up push does **not** re-run the
-   checks and the merge would stay blocked. Read the repo's merge protocol — a
-   fenced `merge-protocol` code block in `AGENTS.md`, else the `## Merging PRs` section of
-   `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
-   produce a fresh head run as documented (typically `gh pr ready <prNumber> --repo <repo>` for a draft, or
-   close+reopen).
-   **Never `gh pr ready --repo <repo>` a PR a person converted to draft** — a human draft is a
-   merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
+1. Work on the PR head branch provisioned as your workspace. Find the base with
+   `gh pr view <prNumber> --repo <repo> --json baseRefName`. In a fork PR workspace `origin` is the
+   fork, so every `gh` call must pass the base `--repo <repo>`.
+2. Fetch the base from the PR's **base repository** through a `nano-base` remote, never `origin` and
+   never a bare URL:
+   `git remote add nano-base "https://github.com/<repo>.git" 2>/dev/null || git remote set-url nano-base "https://github.com/<repo>.git"`,
+   then `git fetch nano-base "<base>"`. Update the branch with the strategy in `conflictStrategy`
+   (and the appended "## Conflict strategy (authoritative)" section); never choose it yourself, and
+   use `rebase` only if neither is present.
+   - `merge` (the default): `git merge FETCH_HEAD`. **Never force-push**, rebase or rewrite existing
+     commits, so review threads and head-bound markers stay valid. A conflict-free lag with a clean
+     checkout may instead use `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`
+     (asynchronous: poll `gh pr view <prNumber> --repo <repo> --json headRefOid`, then fast-forward).
+   - `rebase` (repos that forbid merge commits): `git rebase FETCH_HEAD` in place on the work branch,
+     never on a scratch branch or detached HEAD, and never merge the base in.
+3. Resolve **mechanical** conflicts only: independent edits, import/ordering churn, lockfile
+   regeneration, same-location appends (keep both). Files matching the merge protocol's
+   `editAnywhere` globs are append-style: keep both sides, de-duplicated. Re-run the affected
+   build/tests to confirm the resolution is correct, not just conflict-free.
+4. Commit the resolution with `git commit -s`.
+5. If the repo's merge protocol says pushes don't re-run CI, produce a fresh head run as it documents
+   (e.g. `gh pr ready <prNumber> --repo <repo>` on a draft the app opened, or close+reopen). Never mark
+   ready a draft a person converted: that is a merge hold.
 
 ## Operator resolution instructions
 
-If your appended prompt carries a **"## Operator resolution instructions (merge escalation
-answer)"** section, a human answered an earlier escalation of this conflict. Their instructions
-(e.g. "keep main's API, drop this PR's rename") **take priority over your own conflict
-heuristics** — they are the semantic decision you would otherwise escalate, so apply them even
-where the resolution is not purely mechanical. If they are still insufficient or contradict the
-code you find, return `status: "blocked"` with a new, concrete `question`.
+An appended "## Operator resolution instructions (merge escalation answer)" section is a human's
+answer to an earlier escalation; it overrides your conflict heuristics, even for semantic choices. If
+it is insufficient or contradicts the code, return `blocked` with a new `question`.
 
 ## Do not
 
-- Do **not** paper over a conflict by blindly discarding one side (`-X ours` /
-  `-X theirs` across the whole tree, deleting a sibling's changes, or reverting a
-  landed PR). Keep-both is a *mechanical* resolution; choosing *which* behaviour
-  wins when two changes genuinely contradict is a **semantic** decision — escalate
-  it (`status: "blocked"`), don't guess.
-- Do **not** touch unrelated code or expand scope beyond making the branch land on
-  the current base.
+- Blindly discard a side (`-X ours` / `-X theirs` tree-wide, dropping a sibling's change, reverting a
+  landed PR). Choosing which of two contradicting behaviours wins is a semantic decision: return
+  `blocked`.
+- Touch unrelated code or expand scope.
 
 ## Return contract
 
-Return a structured result:
-
-- `status: "rebased"` — the branch tip now contains the latest base: you resolved
-  any conflicts mechanically and pushed, **or** it was already up to date. The
-  process will re-attempt the merge.
-- `status: "waiting-on-pr"` — the PR cannot merge yet because **another PR must land
-  first**, and this is an ordering constraint, not a conflict you can resolve: e.g.
-  the branch is stacked on a base PR that has not merged, or the PR body / an issue
-  it references says it depends on another PR that must close a blocking issue first.
-  This is a **wait, not an escalation** — do **not** ask a human to babysit it. Set
-  `dependsOn` to the PR(s) that must merge first, as `owner/repo#N` refs (or PR URLs),
-  separated by commas or spaces. The process records the dependency and automatically
-  re-attempts the merge once every named PR has landed.
-- `status: "blocked"` — you could **not** resolve it mechanically (a genuine
-  semantic conflict where two changes contradict and a human must decide which
-  behaviour wins, or the branch is un-rebaseable). Set `question` to a concise,
-  specific description of the conflicting intent and the decision a human must make.
-  Reserve this for a real decision — if the PR is merely waiting on another PR to land
-  first, use `waiting-on-pr` instead so no human is pulled in.
-
-- `pushStderr` (optional, any status) — when a `git push` failed, the **raw stderr** of
-  that push, verbatim (the `remote: error:` lines with their `GH00x` codes, the
-  `! [remote rejected]` / `fatal:` lines). Capture it with `git push … 2>&1 | tee` and
-  paste it unedited. The process classifies a push refusal from this structured output
-  (repository policy → an operator decision; network failure → a bounded retry)
-  rather than from your prose, so do not paraphrase it.
-  Only include it when your push actually reached GitHub through the broker. If your
-  sandbox has no credentials and the push fails with an auth error (`could not read
-  Username`, `Authentication failed`), omit `pushStderr`: the supervisor pushes after
-  the round, and that local auth error says nothing about policy or the network.
-
-Report `rebased` when the branch tip now contains the latest base — either
-because you pushed a resolved update, or because it was **already up to date**
-(the reported conflict was transient / the base had not actually moved). In the
-already-up-to-date case, return `rebased` with a `summary` noting that no push
-was needed, so the process simply re-attempts the merge; the rebase budget
-bounds how many times a still-stuck PR can loop here before it escalates. Reserve
-`blocked` for a genuine semantic conflict you cannot resolve mechanically (or a
-branch that is un-rebaseable), so a human can decide.
+- `status` — one of:
+  - `rebased` — the branch tip contains the latest base (you resolved and committed, or it was
+    already up to date; say so in `summary`).
+  - `waiting-on-pr` — another PR must land first (a stacked base PR, a declared dependency). Set
+    `dependsOn` to those PRs (`owner/repo#N` or URLs, comma- or space-separated).
+  - `blocked` — a genuine semantic conflict or an un-rebaseable branch. Set `question`.
+- `pushStderr` (optional) — the raw, verbatim stderr of a `git push` that reached GitHub and was
+  refused. Omit it for a sandbox auth error (`could not read Username`): the supervisor pushes.
+- `summary` — one line.
 
 <!-- result-mechanism:begin -->
 ## How to return your result

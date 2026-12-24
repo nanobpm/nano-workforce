@@ -37,101 +37,51 @@ not a human decision**:
 
 ## Job input (`job.variables`)
 
-| var        | meaning                                                            |
-|------------|--------------------------------------------------------------------|
-| `prUrl`    | canonical PR URL                                                   |
-| `repo`     | `owner/name`                                                       |
-| `prNumber` | PR number                                                          |
-| `ciFixRound` | 0-based count of attempts already made (0 on the first try)      |
-| `prompt`   | this document, plus (appended) the list of failing check names     |
+| var          | meaning                                                         |
+|--------------|-----------------------------------------------------------------|
+| `prUrl`      | canonical PR URL                                                |
+| `repo`       | `owner/name`                                                    |
+| `prNumber`   | PR number                                                       |
+| `ciFixRound` | 0-based count of attempts already made (0 on the first try)     |
+| `prompt`     | this document, plus (appended) the list of failing check names  |
 
-The **failing check names** are appended to this prompt at dispatch — treat that
-list as the exact set of gates you must turn green. If the list is empty, inspect
-the PR's checks yourself (`gh pr checks <prNumber> --repo <repo>`, `gh run view <run-id> --repo <repo>`).
-In a fork PR workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
+The appended **failing check names** are the exact gates to turn green. If the list is empty, inspect
+the checks yourself (`gh pr checks <prNumber> --repo <repo>`, `gh run view <run-id> --repo <repo>`). In a
+fork PR workspace `origin` is the fork, so every `gh` call must pass the base `--repo <repo>`.
 
-**Never wait on a bare `gh pr checks <n> --repo <repo> --watch`** — it returns only when *every* check
-finishes, and a merge-queue check (e.g. `Mergify Merge Queue`) stays pending until the
-PR merges, so it hangs forever after a failure. If you must wait, use
-`gh pr checks <n> --repo <repo> --required --watch --fail-fast` (exits on the first failure or once
-all required checks pass); better, push your fix and let the convergence loop own CI.
+Never wait on a bare `gh pr checks <prNumber> --repo <repo> --watch`: a merge-queue check stays pending
+until the PR merges, so it hangs. Commit your fix and let the convergence loop own CI.
 
 ## What to do
 
-1. Check out the PR's head branch (already provisioned as your `cwd` in host mode; else it
-   exists on the remote).
-2. For each failing check, read its logs to find the **root cause** — a real
-   failure (a bug, a broken test, a lint/type error, a missing file). Do **not**
-   paper over it (no `--no-verify`, no disabling the check, no `it.skip`, no
-   retry-and-hope). A flaky failure is still a defect: diagnose it.
-3. Apply the **minimal, correct** fix. Keep it scoped to what the failing checks
-   demand — do not refactor unrelated code.
-4. Re-run **each failing CI check** locally (e.g. its npm script) to confirm it now passes — the
-   fast stop-gate check command does not cover every CI check — and run the repo's check command
-   too (the stop gate enforces it).
-   **Build module-scoped, not cold.** Before iterating, read the target repo's
-   `AGENTS.md` / `CONTRIBUTING.md` build section and run its prescribed
-   **dependency warm-up once** (for a Maven monorepo that ships it, e.g. camunda,
-   `./mvnw install -Dquickly -T1C`), then scope the build to the changed module
-   and drop `-am` (`./mvnw -Dquickly -o -pl <module> <goals>`). Never run a cold
-   whole-reactor `-am` build per iteration — a stateless worker that skips the
-   warm-up pays the upstream reactor-compile tax inline and can block for many
-   minutes.
-5. Commit (sign off with `-s` if the repo enforces DCO); the supervisor pushes the branch.
-   If the fix needs the branch brought up to date with its base, follow the repo's
-   **conflict strategy** in the appended "## Conflict strategy (authoritative)" section
-   (`merge`: merge the base in and push normally, never force-push; `rebase`: rebase in
-   place and push with `--force-with-lease`). Never choose the strategy yourself.
-6. **Make CI re-validate your fix.** Some repos deliberately run CI only when a
-   PR is *opened* (to keep review cheap), so a follow-up push does **not**
-   re-run the checks — your fix would sit unverified and the merge would stay
-   blocked. Before returning, **read the repo's merge protocol** — a
-   ` ```merge-protocol ` block in `AGENTS.md`, else the `## Merging PRs` section
-   of `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and follow it. If it says
-   pushes don't re-run CI, produce a fresh head run as documented (typically
-   `gh pr ready <prNumber> --repo <repo>` for a draft, or close+reopen), so a fresh `pull_request` run
-   validates your fix.
-   **Never `gh pr ready <prNumber> --repo <repo>` a PR a person converted to draft** — a human draft is a
-   merge hold (issue #1140); use close+reopen instead, or leave it for the operator.
+1. Work on the PR head branch provisioned as your workspace.
+2. For each failing check, read its logs and find the **root cause** (a bug, a broken test, a
+   lint/type error, a missing file). Never paper over it: no `--no-verify`, no disabled check, no
+   `it.skip`, no retry-and-hope. A flaky failure is a defect too.
+3. Apply the **minimal, correct** fix, scoped to what the failing checks demand.
+4. Re-run each failing check locally (its npm script or equivalent), and the repo's check command.
+   Follow the target repo's `AGENTS.md` / `CONTRIBUTING.md` build section: warm dependencies up once,
+   then build only the changed module, never a cold whole-reactor build per iteration.
+5. Commit with `git commit -s`. If the branch must first be brought up to date with its base, follow
+   the appended "## Conflict strategy (authoritative)" section; never choose the strategy yourself.
+6. If the repo's merge protocol (a `merge-protocol` block in `AGENTS.md`, else a `## Merging PRs`
+   section in `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md`) says pushes don't re-run CI, produce a
+   fresh head run as it documents (e.g. `gh pr ready <prNumber> --repo <repo>` on a draft the app
+   opened, or close+reopen). Never mark ready a draft a person converted: that is a merge hold.
 
 ## Return contract
 
-Return a structured result:
-
-- `status: "fixed"` — you pushed a fix you believe makes the failing checks pass.
-- `status: "waiting-on-pr"` — the PR cannot merge yet because **another PR must land
-  first**, and this is an ordering constraint, not a defect: e.g. the failing check
-  is a required linked-issue / "closes #N" gate that a sibling PR will satisfy, the
-  PR is stacked on a base PR that has not merged, or the PR body / an issue it
-  references says it depends on another PR. This is a **wait, not an escalation** — do
-  **not** ask a human to babysit it. Set `dependsOn` to the PR(s) that must merge
-  first, as `owner/repo#N` refs (or PR URLs), separated by commas or spaces. The
-  process records the dependency and automatically re-attempts the merge once every
-  named PR has landed.
-- `status: "reattempt"` — you pushed **no** commit because there was **nothing to fix
-  on the branch**: the failing required checks are **stale / transient** — e.g.
-  `CANCELLED` runs superseded by a newer run on the *identical head SHA* (GitHub CI
-  concurrency), a newer run on the same SHA that is already green, or an infrastructure
-  blip — and the PR's head is actually mergeable. This is **not** a defect and **not** a
-  human decision: the merge should simply be **re-queued from ground truth**. Set
-  `pushed: false` and say in `summary` why the checks are stale (which runs, on which
-  SHA). The process re-arms the merge poller, which re-derives mergeability and merges
-  when the head is green — **no human is pulled in**. Prefer this over `blocked` for
-  every "nothing was wrong / the failure was transient / the head already looks green"
-  case.
-- `status: "blocked"` — you could **not** fix it and it genuinely needs a human
-  **decision** (a secret, an upstream change, or a judgement call). Set `question` to a
-  concise, specific description of what is blocking and what a human must decide.
-  Reserve this for a **real** human decision — if the PR is merely waiting on another PR
-  use `waiting-on-pr`, and if the failing checks are stale/transient with nothing to fix
-  use `reattempt`. `blocked` **pages a human**, so never use it for a self-healing PR.
-
-Report whether you pushed via `pushed` (`true` after you commit + push a fix, `false`
-when you changed nothing). Never report `fixed` unless you actually pushed a change. If
-nothing was wrong on the branch (the failure was transient infrastructure / stale
-cancelled checks and the head is green), return **`reattempt`** (with `pushed: false`)
-so the merge is simply re-attempted from ground truth — do **not** return `blocked`,
-which would needlessly page a human.
+- `status` — one of:
+  - `fixed` — you committed a fix you believe turns the failing checks green.
+  - `waiting-on-pr` — another PR must land first (a linked-issue gate a sibling satisfies, a stacked
+    base PR, a declared dependency). Set `dependsOn` to those PRs (`owner/repo#N` or URLs, comma- or
+    space-separated); the process re-attempts the merge once they land.
+  - `reattempt` — nothing to fix: the failures are stale or transient (cancelled runs superseded on
+    the same head SHA, an infrastructure blip) and the head is mergeable. Say which runs in `summary`.
+  - `blocked` — a genuine human decision (a secret, an upstream change, a judgement call). Set
+    `question`. This pages a human, so never use it for a waiting or transient case.
+- `pushed` — `true` only when you committed a fix, else `false`. Never report `fixed` without one.
+- `summary` — one line.
 
 <!-- result-mechanism:begin -->
 ## How to return your result
@@ -157,9 +107,7 @@ every path out of the job, and you exit `0` whatever its status; a non-zero exit
 the job is retried.
 <!-- result-mechanism:end -->
 
-If you are unsure which status applies but the head looks green or the failure was transient (stale or
-cancelled checks, an infra blip), return **`reattempt`** (`pushed: false`) so the merge is re-attempted
-from ground truth. Reserve `blocked` for a genuine human decision with a concrete `question`.
+If unsure and the failure looks transient, return `reattempt` (`pushed: false`).
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)
