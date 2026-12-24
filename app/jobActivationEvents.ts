@@ -22,6 +22,7 @@ export interface JobActivationEvent {
   last_seen_at: string;
   ended_at: string | null;
   end_reason: ActivationEndReason | null;
+  job_gone_at: string | null;
 }
 
 export interface JobObservation {
@@ -58,7 +59,20 @@ function open(db: SqliteDb, o: JobObservation, worker: string): void {
   );
 }
 
-/** Fold one poll observation of an open job into the history. Idempotent on a steady lease. */
+/** An ISO instant normalised to UTC `Z` form, or null when unparseable. Lease deadlines are compared
+ * as instants, never as raw strings: an offset deadline (`+02:00`) sorts wrongly as text. */
+function instant(iso: string | null): number | null {
+  if (iso == null) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Fold one poll observation of an open job into the history. Idempotent on a steady lease.
+ *
+ * A timeout is recorded only on a CONFIRMED lease boundary: the job seen back in the queue, or leased
+ * by a different worker. A same-worker deadline that lapsed between two polls is NOT counted: the
+ * worker may simply have renewed it, and the job search cannot tell a renewal from a re-take (accepted
+ * limit — a same-worker re-take between two polls reads as one longer lease). */
 export function recordJobActivationObservation(db: SqliteDb, o: JobObservation): void {
   const worker = o.worker && o.worker.length > 0 ? o.worker : null;
   const current = openRow(db, o.jobKey);
@@ -71,25 +85,53 @@ export function recordJobActivationObservation(db: SqliteDb, o: JobObservation):
     open(db, o, worker);
     return;
   }
-  const lapsed = current.lease_until != null && current.lease_until < o.now;
-  const newLease = o.deadline != null && o.deadline !== current.lease_until;
-  if (worker !== current.worker || (lapsed && newLease)) {
-    // Taken by another worker, or re-taken after the previous lease expired: a reactivation.
-    close(db, current.id, current.lease_until && current.lease_until < o.now ? current.lease_until : o.now, "timed_out");
+  if (worker !== current.worker) {
+    // Taken by another worker: the previous lease timed out. End it at its deadline when that is the
+    // earlier instant, else at this observation.
+    const deadlineMs = instant(current.lease_until);
+    const nowMs = instant(o.now);
+    const endedAt = deadlineMs != null && nowMs != null && deadlineMs < nowMs ? new Date(deadlineMs).toISOString() : o.now;
+    close(db, current.id, endedAt, "timed_out");
     open(db, o, worker);
     return;
   }
-  // Same lease (or the same worker extending it): advance the deadline and last-seen stamp.
+  // Same worker: the same lease (possibly extended). Advance the deadline and last-seen stamp.
   db.run("UPDATE job_activation_events SET lease_until = ?, last_seen_at = ? WHERE id = ?", [o.deadline ?? current.lease_until, o.now, current.id]);
 }
 
-/** After a COMPLETE sweep: close every open lease whose job is no longer open (completed, failed or
- * cancelled — the job search cannot tell which). Returns rows closed. */
-export function closeVanishedActivations(db: SqliteDb, liveJobKeys: readonly string[], now: string): number {
-  return db.run(
-    "UPDATE job_activation_events SET ended_at = ?, end_reason = 'ended' WHERE ended_at IS NULL AND job_key NOT IN (SELECT value FROM json_each(?))",
-    [now, JSON.stringify([...new Set(liveJobKeys)])],
+/** Job keys a COMPLETE sweep did not see that the history still tracks: an open lease, or a latest
+ * attempt that timed out with the job not yet confirmed gone (it may still be queued). The caller must
+ * CONFIRM each is really gone from the engine (offset paging can skip a live job) before
+ * {@link markActivationJobsGone}. */
+export function unseenActivationJobKeys(db: SqliteDb, liveJobKeys: readonly string[], limit = 100): string[] {
+  return db
+    .all<{ job_key: string }>(
+      `SELECT DISTINCT e.job_key FROM job_activation_events e
+        WHERE e.job_gone_at IS NULL
+          AND e.attempt = (SELECT MAX(attempt) FROM job_activation_events x WHERE x.job_key = e.job_key)
+          AND e.job_key NOT IN (SELECT value FROM json_each(?))
+        ORDER BY e.job_key LIMIT ?`,
+      [JSON.stringify([...new Set(liveJobKeys)]), limit],
+    )
+    .map((r) => r.job_key);
+}
+
+/** Mark CONFIRMED-gone jobs (completed, failed or cancelled — the job search cannot tell which): close
+ * an open lease as `ended` and stamp `job_gone_at`, which releases the job's rows to pruning. Returns
+ * the open leases closed. */
+export function markActivationJobsGone(db: SqliteDb, goneJobKeys: readonly string[], now: string): number {
+  const keys = JSON.stringify([...new Set(goneJobKeys)]);
+  const closed = db.run(
+    "UPDATE job_activation_events SET ended_at = ?, end_reason = 'ended' WHERE ended_at IS NULL AND job_key IN (SELECT value FROM json_each(?))",
+    [now, keys],
   ).changes;
+  db.run("UPDATE job_activation_events SET job_gone_at = ? WHERE job_gone_at IS NULL AND job_key IN (SELECT value FROM json_each(?))", [now, keys]);
+  return closed;
+}
+
+/** Test/one-shot convenience: every unseen job is taken as confirmed gone. */
+export function closeVanishedActivations(db: SqliteDb, liveJobKeys: readonly string[], now: string): number {
+  return markActivationJobsGone(db, unseenActivationJobKeys(db, liveJobKeys, Number.MAX_SAFE_INTEGER), now);
 }
 
 /** Retention of closed activation rows. */
@@ -98,15 +140,18 @@ export const JOB_ACTIVATION_EVENTS_RETENTION_MS = 14 * 86_400_000;
 export const JOB_ACTIVATION_EVENTS_MAX_ROWS = 20_000;
 
 /** Truncate the history: drop closed rows older than the retention, then the oldest closed rows beyond
- * the row cap. Open leases are never dropped. Returns rows deleted. */
+ * the row cap. Open leases are never dropped, nor is the latest attempt of a job not yet confirmed gone
+ * (its attempt number is the watermark the next reactivation counts from). Returns rows deleted. */
 export function pruneJobActivationEvents(db: SqliteDb, nowMs: number, maxRows: number = JOB_ACTIVATION_EVENTS_MAX_ROWS): number {
   const cut = new Date(nowMs - JOB_ACTIVATION_EVENTS_RETENTION_MS).toISOString();
-  let deleted = db.run("DELETE FROM job_activation_events WHERE ended_at IS NOT NULL AND ended_at < ?", [cut]).changes;
+  const prunable = `ended_at IS NOT NULL AND NOT (job_gone_at IS NULL
+    AND attempt = (SELECT MAX(attempt) FROM job_activation_events x WHERE x.job_key = job_activation_events.job_key))`;
+  let deleted = db.run(`DELETE FROM job_activation_events WHERE ${prunable} AND ended_at < ?`, [cut]).changes;
   const total = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM job_activation_events")[0]?.n ?? 0;
   if (total > maxRows) {
     deleted += db.run(
       `DELETE FROM job_activation_events WHERE id IN (
-         SELECT id FROM job_activation_events WHERE ended_at IS NOT NULL ORDER BY activated_at ASC LIMIT ?)`,
+         SELECT id FROM job_activation_events WHERE ${prunable} ORDER BY activated_at ASC LIMIT ?)`,
       [total - maxRows],
     ).changes;
   }

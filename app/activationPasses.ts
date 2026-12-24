@@ -16,12 +16,13 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./githubUsage.ts";
-import { closeVanishedActivations, pruneJobActivationEvents, recordJobActivationObservation } from "./jobActivationEvents.ts";
+import { markActivationJobsGone, pruneJobActivationEvents, recordJobActivationObservation, unseenActivationJobKeys } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { recordPipeline } from "./pipeline.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
+import { serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
 
@@ -112,9 +113,11 @@ export async function pollAgentActivationsImpl(
         }
         // Issue #683: per-activation history (timeouts / reactivations), from the same read.
         if (db && jobKey) {
-          // Advisory: a history write failure never marks the sweep incomplete.
+          // Advisory: a history write failure never marks the sweep incomplete. Serialised through the
+          // process-wide queue so the autocommitted writes never join (and roll back with) another
+          // handler's suspended `serialTx` transaction.
           try {
-            recordJobActivationObservation(db, {
+            const observation = {
               jobKey,
               processInstanceKey: pik,
               jobType: j.type ?? "",
@@ -122,7 +125,8 @@ export async function pollAgentActivationsImpl(
               worker,
               deadline: typeof j.deadline === "string" && j.deadline.length > 0 ? j.deadline : null,
               now: stamp,
-            });
+            };
+            await serialSync(() => recordJobActivationObservation(db, observation));
           } catch (err) {
             console.error(`[poller] activation history ${jobKey}: ${err}`);
           }
@@ -145,10 +149,17 @@ export async function pollAgentActivationsImpl(
   // Issue #1717: a scan aborted by the collector's timeout is not fresh — it must never write a sample,
   // and the sample is stamped with the completion time, never an older pass-start time.
   if (!complete || observationFailed || signal?.aborted) return "incomplete";
-  // Issue #683: a job gone from a complete sweep has ended; close its open lease.
+  // Issue #683: a job gone from a complete sweep has ended — but offset paging can skip a live job that
+  // shifted pages mid-sweep, so confirm each absence with a targeted read before closing its lease.
   if (db) {
     try {
-      closeVanishedActivations(db, liveJobKeys, now());
+      const unseen = await serialSync(() => unseenActivationJobKeys(db, liveJobKeys));
+      const gone: string[] = [];
+      for (const jobKey of unseen) {
+        if (signal?.aborted) break;
+        if ((await engineJobOpen(base, headers, jobKey, signal)) === false) gone.push(jobKey);
+      }
+      if (gone.length > 0) await serialSync(() => markActivationJobsGone(db, gone, now()));
     } catch (err) {
       console.error(`[poller] activation history close: ${err}`);
     }
@@ -156,6 +167,25 @@ export async function pollAgentActivationsImpl(
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
   return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
+}
+
+/** Whether the engine still holds `jobKey` open (CREATED). `undefined` when the read failed: an
+ * unconfirmed absence never closes a lease. */
+async function engineJobOpen(base: string, headers: EngineHeaderSource, jobKey: string, signal?: AbortSignal): Promise<boolean | undefined> {
+  try {
+    const res = await fetch(`${base}/jobs/search`, {
+      method: "POST",
+      ...(signal ? { signal } : {}),
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { jobKey, state: "CREATED" }, page: { from: 0, limit: 1 } }),
+    });
+    if (!res.ok) return undefined;
+    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+    const body = (await res.json()) as { items?: JobSearchItem[] };
+    return (body.items ?? []).some((j) => j.jobKey === jobKey);
+  } catch {
+    return undefined;
+  }
 }
 
 let lastGithubUsageRollupHour = -1;

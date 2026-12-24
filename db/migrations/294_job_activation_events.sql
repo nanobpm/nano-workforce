@@ -8,11 +8,12 @@
 -- it already does (`worker` + `deadline` per open job); see `app/jobActivationEvents.ts`:
 --
 -- - a leasing worker on a job with no open row opens a new attempt (attempt > 1 = a reactivation);
--- - a different worker, or a new deadline after the previous lease lapsed, closes the open row as
---   `timed_out` and opens the next attempt;
+-- - a different worker closes the open row as `timed_out` and opens the next attempt (a same-worker
+--   deadline change is a renewal: the search cannot tell it from a re-take);
 -- - a job seen queued again (no worker) closes its open row as `timed_out`;
--- - a job missing from a COMPLETE sweep closes its open row as `ended` (completed, failed or cancelled:
---   the job search cannot tell them apart).
+-- - a job missing from a COMPLETE sweep AND confirmed absent by a targeted engine read closes its open
+--   row as `ended` (completed, failed or cancelled: the search cannot tell them apart) and is stamped
+--   `job_gone_at`.
 --
 -- Advisory read model only: nothing gates on it. Bounded by the hourly prune (retention + row cap).
 -- FK-free (the job lives in the engine store). EXPAND only. No BEGIN/COMMIT (the runner wraps it).
@@ -28,7 +29,9 @@ CREATE TABLE IF NOT EXISTS job_activation_events (
   lease_until          TEXT,              -- latest observed lock deadline of this lease
   last_seen_at         TEXT NOT NULL,     -- ISO ts the poller last saw this lease held
   ended_at             TEXT,              -- NULL while the lease is open
-  end_reason           TEXT               -- NULL while open; `timed_out` | `ended`
+  end_reason           TEXT,              -- NULL while open; `timed_out` | `ended`
+  job_gone_at          TEXT               -- set once the JOB is confirmed gone from the engine; until then
+                                          -- prune keeps the job's latest attempt (the attempt watermark)
 );
 CREATE INDEX IF NOT EXISTS ix_job_activation_events_job ON job_activation_events (job_key, attempt);
 CREATE INDEX IF NOT EXISTS ix_job_activation_events_activated ON job_activation_events (activated_at);
