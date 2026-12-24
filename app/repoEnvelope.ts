@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { readEnvOr } from "./contracts.ts";
+import { stopGateEnvelope } from "./stopGate.ts";
 import { isCommitSha } from "./world/index.ts";
 
 /** The reserved namespace key the c8ctl nano worker harness reads the agent-task envelope from
@@ -352,6 +353,10 @@ export function repoEnvelopeVars(
       ...(typeof branchCreate === "string" && branchCreate.trim() !== ""
         ? { branch: { create: branchCreate.trim() } }
         : {}),
+      // Deterministic stop gate (issue #1947): a branch-writing envelope serves code-changing agents, so
+      // it carries the gate config the harness installs as a per-job Stop hook (filtered by `jobTypes`
+      // — a read-only job sharing this process-scope envelope is never gated).
+      ...(typeof branchCreate === "string" && branchCreate.trim() !== "" ? { stopGate: stopGateEnvelope(repo) } : {}),
       // Repo-provisioning auth gate (issue #770): c8ctl-plugin-nano (≥1.60.2) only resolves the
       // git credential (GITHUB_TOKEN, or the `gh` default when it's absent) for repository
       // provisioning when `task.allowPr` is truthy — `resolveJobSecrets` pulls the token behind that
