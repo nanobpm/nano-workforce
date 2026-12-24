@@ -33,7 +33,7 @@
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createWasmEngineClient } from "@nanobpm/urban-testkit";
 import type { DeclarativeFlow } from "@nanobpm/workflow";
 import { declarativeToBpmn, defineFlow, toDeployableBpmn } from "@nanobpm/workflow";
@@ -211,4 +211,5 @@ async function main(): Promise<void> {
   );
 }
 
-if (import.meta.main) main();
+// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

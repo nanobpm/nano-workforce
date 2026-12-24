@@ -26,7 +26,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const MIGRATIONS_DIR = join(REPO_ROOT, "db", "migrations");
@@ -157,6 +157,17 @@ export function missingBaselineHint(override: string | undefined): string {
   );
 }
 
+/** The single policy for every way the immutability check can be skipped (no baseline, or a baseline
+ *  git cannot diff): in CI a skipped check is a silent hole, so it is an error; locally a warning.
+ *  Exported for unit coverage. */
+export function skipImmutability(errors: string[], reason: string, ci: boolean): void {
+  if (ci) {
+    errors.push(`  ${reason}; the migration immutability check cannot run without it.`);
+    return;
+  }
+  console.warn(`check-migrations: WARN — ${reason}; skipping the immutability check.`);
+}
+
 /** Fail on any rename, delete, or content change to a migration already present at the baseline — a
  *  merged migration is immutable (issue #357). Additions are fine. Returns whether the immutability
  *  gate actually ran (false when it was skipped because no baseline/diff was available), so the
@@ -164,13 +175,7 @@ export function missingBaselineHint(override: string | undefined): string {
 function checkImmutability(errors: string[]): boolean {
   const baseline = resolveBaseline();
   if (baseline === null) {
-    const hint = missingBaselineHint(process.env.MIGRATION_BASELINE_REF);
-    // In CI a skipped immutability check is a silent hole, so fail; locally it stays a warning.
-    if (process.env.CI) {
-      errors.push(`  ${hint}; the migration immutability check cannot run without it.`);
-      return false;
-    }
-    console.warn(`check-migrations: WARN — ${hint}; skipping the immutability check.`);
+    skipImmutability(errors, missingBaselineHint(process.env.MIGRATION_BASELINE_REF), Boolean(process.env.CI));
     return false;
   }
 
@@ -187,9 +192,7 @@ function checkImmutability(errors: string[]): boolean {
       "db/migrations",
     ]);
   } catch {
-    console.warn(
-      `check-migrations: WARN — could not diff migrations against ${baseline}; skipping the immutability check.`,
-    );
+    skipImmutability(errors, `could not diff migrations against ${baseline}`, Boolean(process.env.CI));
     return false;
   }
 
@@ -266,5 +269,6 @@ function main(): void {
   );
 }
 
-if (import.meta.main) main();
+// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
 

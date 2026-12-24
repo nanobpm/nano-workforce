@@ -43,7 +43,7 @@
 // than re-implementing a second, driftable regex.
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   missingExternalMarkerAgentTaskTypes,
   promptBearingTaskTypes,
@@ -187,6 +187,7 @@ async function main(): Promise<void> {
 }
 
 // CLI: check the repo rooted at the package root. Exit non-zero (fail CI) on any problem.
-if (import.meta.main) {
+// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }

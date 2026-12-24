@@ -12,6 +12,7 @@
 
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { BLACKBOARD_TABLE } from "@nanobpm/agentic/blackboard";
 import {
   type ContractSignal,
@@ -101,4 +102,5 @@ function main(): void {
   // Advisory: never fail the build. The hard, registry-only gate is `npm run check:contracts`.
 }
 
-if (import.meta.main) main();
+// `import.meta.main` is undefined before Node 22.18 (engines allow >=22.6), so compare argv[1].
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
