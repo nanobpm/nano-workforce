@@ -64,10 +64,26 @@ export interface ReviewMetrics {
   readonly roundsToConverge: number | null;
 }
 
-/** Rounds to converge: the round number of the PR's latest `converged` round, null if none. Pure. */
-export function roundsToConverge(rounds: readonly { roundNo: number; status: string | null }[]): number | null {
+/** Rounds to converge for the PR's CURRENT convergence run: the round number of that run's latest
+ * `converged` round, null while the current run has not converged. A resubmission starts a fresh run
+ * (new `process_instance_key`, `current_round` reset to 1), so rounds of an EARLIER run never count.
+ * `rounds` must be in insertion (id) order; the current run is the trailing segment sharing the last
+ * row's `run` key and never resetting its round number (the reset also separates legacy NULL-key
+ * runs). Pure. */
+export function roundsToConverge(
+  rounds: readonly { roundNo: number; status: string | null; run?: string | null }[],
+): number | null {
+  const last = rounds.at(-1);
+  if (last === undefined) return null;
+  const run = last.run ?? null;
   let out: number | null = null;
-  for (const r of rounds) if (r.status === "converged" && (out === null || r.roundNo > out)) out = r.roundNo;
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    const r = rounds[i];
+    if ((r.run ?? null) !== run) break;
+    if (r.status === "converged" && (out === null || r.roundNo > out)) out = r.roundNo;
+    const prev = rounds[i - 1];
+    if (prev !== undefined && prev.roundNo > r.roundNo) break;
+  }
   return out;
 }
 

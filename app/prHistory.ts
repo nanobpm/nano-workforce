@@ -25,6 +25,7 @@ interface RoundRow {
   worker: string | null;
   started_at: string;
   ended_at: string | null;
+  process_instance_key?: string | null;
 }
 
 /** An `escalations` row — the escalation record the Convergence page's "Escalations" grid reads. */
@@ -109,7 +110,12 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
   return {
     prKey,
     rounds: projected,
-    roundsToConverge: roundsToConverge(projected),
+    // Insertion (id) order with run identity, so only the CURRENT convergence run counts.
+    roundsToConverge: roundsToConverge(
+      [...roundRows]
+        .sort((a, b) => a.id - b.id)
+        .map((r) => ({ roundNo: r.round_no, status: r.status ?? null, run: r.process_instance_key ?? null })),
+    ),
     escalations: escRows.map((e) => ({
       roundNo: e.round_no,
       kind: e.kind,
