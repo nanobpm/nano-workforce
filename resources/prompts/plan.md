@@ -202,60 +202,45 @@ justifies the split.
 
 ### Closing keywords → only a FULL-scope slice may close its issue
 
-When you decompose one issue into several slices, each slice delivers only **part**
-of that issue's acceptance criteria. A slice scoped to a subset of an issue's scope
-**must not be told to close that issue** — that is the exact planning defect this
-rule exists to prevent (a node scoped to one of an issue's three acceptance
-criteria was told to "close" it, the remainder was lost, and a human had to file
-the follow-up and rewrite the PR by hand).
+A slice scoped to part of an issue must **not** be told to close it (the closing-keyword rules below
+apply to every brief you write). When you author each slice's `prompt`:
 
-So, when you author each slice's `prompt`:
+- **Instruct `Closes/Fixes/Resolves #N` only in a slice whose brief delivers #N's FULL stated scope**,
+  in an issue-anchored whole-scope phrase. If one slice covers the whole issue, it may close it. If
+  you split the issue, instruct each partial slice to write `Part of #N` and leave #N open, or
+  designate one final slice whose brief owns and **re-verifies every acceptance criterion of #N**
+  (not just the remainder; `dependsOn` orders merges but does not make a brief full-scope).
+- **The `record-plan` worker enforces this** with the same predicate the delivery-graph validator
+  uses (`promptClosesPartialScope`): a plan whose task brief closes an issue without a whole-scope
+  acknowledgement **tied to that issue** fails closed. Anchor it to the issue it closes ("delivers
+  #N's full stated scope", "every acceptance criterion of #N", "all of #N"). A phrase naming a
+  different issue, attributing the scope to siblings, or a bare adverb ("fully", "end-to-end", "in
+  full") does not count. Give each closing target its own anchored acknowledgement.
+- **The remainder must be tracked, never dropped.** Collectively the slices must deliver #N's whole
+  scope.
+- Tell a partial slice to write `Part of #N` in the PR title, PR body and every commit body
+  (`COMMIT_MESSAGES` squash merges carry commit-body closing keywords).
 
-- **Only instruct a closing keyword (`Closes/Fixes/Resolves #N`) in a slice whose
-  brief delivers #N's FULL stated scope — and say so in an issue-anchored
-  whole-scope phrase the deterministic validator recognises.** If exactly one
-  slice covers the whole issue (the common single-task case), it may close it. If
-  you split the issue across slices, the parent issue is **broader** than any one
-  slice — so **no slice** closes it with a bare brief: instruct each partial slice
-  to reference the parent non-blockingly (`Part of #N` / `Refs #N`) and **leave
-  #N open**, OR designate one final slice that carries the `Closes #N`. That final
-  slice is the exception only when its brief makes it **own and verify #N's
-  COMPLETE stated scope** — every acceptance criterion, not just the remainder.
-  `dependsOn` on the sibling slices orders the merges, but it does **not** by
-  itself make the final slice's brief full-scope: a final slice scoped only to
-  "the remaining criterion" is still a partial brief and must **not** close #N.
-  Scope the final closer to re-verify the whole issue (its brief must direct it to
-  check every checkbox and confirm the siblings' merged work satisfies them)
-  before it emits `Closes #N`.
-  **The validator (`validateDeliveryGraph`) enforces this deterministically:** an
-  `agent.prompt` that closes an issue is rejected unless the brief also carries an
-  explicit **issue-anchored whole-scope acknowledgement TIED TO THE ISSUE IT
-  CLOSES**. Anchor the acknowledgement to the **same** issue — e.g. "delivers #N's
-  full stated scope", "every acceptance criterion of #N", "all of #N", "the whole
-  issue #N". A marker that names a **different** issue than the one you close
-  (acknowledge #11's scope, but `Closes #12`), or one that attributes the scope to
-  **siblings/other slices** ("the full scope of #N is handled by siblings"), does
-  **not** count — the validator credits a whole-scope phrase to issue #N only when it
-  sits in the same clause as #N (or when the prompt references exactly one issue) and
-  is not attributed to others. When a prompt closes more than one issue, give **each**
-  closing target its own anchored acknowledgement. A **bare adverb of completeness does not count** —
-  "fully", "completely", "end-to-end", "in full", "in its entirety" can modify a
-  *partial* deliverable ("implement one criterion fully"), so the validator
-  ignores them; always name the issue's whole scope, not just an adverb.
-- **The remainder must be tracked, never dropped.** Every acceptance criterion of
-  the split issue must be covered by **some** slice in this plan (collectively the
-  slices must deliver #N's whole scope). Do not emit a slice set that silently
-  under-delivers the parent while one slice closes it.
-- **This governs the COMMIT MESSAGES you tell the agent to write, too.** This repo
-  family squash-merges with `COMMIT_MESSAGES`, so a `Closes #N` in **any commit
-  body** closes the issue on merge even if the PR body says `Part of #N`. When a
-  slice is partial, instruct the agent to write `Part of #N` (never a closing
-  keyword) in **both** the PR body and every commit body.
+<!-- closing-keywords:begin -->
+## Closing keywords only on full delivery
+
+A scope-integrity gate blocks a PR that closes an issue it does not fully deliver, even when the
+remainder is tracked. GitHub's closing keywords are `close/closes/closed`, `fix/fixes/fixed` and
+`resolve/resolves/resolved` (an optional colon is allowed: `Closes: #N`).
+
+- **`Closes #N` means #N's FULL stated scope is delivered.** For a partial delivery, reference it
+  with `Part of #N` / `Refs #N` and leave #N open.
+- **This covers the PR title and every commit body, not just the PR body.** PRs squash-merge with
+  `COMMIT_MESSAGES`, so a closing keyword in any commit body, or in the title (the squash subject),
+  closes #N on merge. Reword such a commit before it is pushed.
+- **A deferred remainder is a filed issue, never prose.** File one issue per deferred item and link
+  it in the PR body with `Deferred-to: #N`, `Tracked-in: #N` or `Follow-up: #N`.
+- **Never link a parent issue with `Depends-on:`.** That keyword is a PR→PR merge barrier only.
+<!-- closing-keywords:end -->
 
 ## Output contract
 
-Write a JSON object of **result variables** to the file named by the
-`AGENT_RESULT_FILE` environment variable:
+Result variables (returned as described in "How to return your result"):
 
 ```json
 {
@@ -341,12 +326,22 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
 
-## Follow-up provenance (issue #1259)
+<!-- followup-provenance:begin -->
+## Follow-up provenance
 
-If you file any issue yourself (a deferred remainder, an out-of-scope finding), end its body with the
-hidden marker `<!-- nwf:followup parent=<variables.issue> run=plan -->` and name it in your result's
-summary. Implementation agents add `branch=feat/<task.id>` to the same marker so the app harvests their
-follow-ups when the slice's PR merges.
+Every issue you file (a deferred remainder, a residual finding, an out-of-scope bug) ends its body
+with this hidden marker as its LAST line, so the app harvests it when the PR merges:
+
+```
+<!-- nwf:followup parent=<parent issue> branch=<PR head branch> run=<run id> -->
+```
+
+`parent` is the issue the work belongs to; `branch` is the PR's head branch (once the PR exists you
+may write `pr=owner/repo#<n>` instead); `run` names this run (a task id, `fix-ci` or `plan`). A run
+with no branch omits `branch`. Also link each one in the PR body with `Deferred-to:`, `Tracked-in:`
+or `Follow-up:` (the marker is the safety net). On merge the app opens a review task or dispatches
+them, per the run's `followUps` policy.
+<!-- followup-provenance:end -->
 
 <!-- public-artefact-hygiene:begin -->
 ## Keep internal infrastructure out of public artefacts
@@ -358,3 +353,41 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- comment-attribution:begin -->
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account. End **every** comment, in-thread reply, review
+body and issue body you post with this hidden marker on its own line (never add it to text a human
+wrote):
+
+```
+<!-- nano-agent -->
+```
+
+Without it your own text is mistaken for unacknowledged operator feedback and blocks convergence.
+<!-- comment-attribution:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{ …exactly the keys this prompt's result section defines, and no others… }
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->

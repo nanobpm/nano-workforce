@@ -9,35 +9,26 @@ and push** — so the Nano process can re-attempt the merge. Perform **exactly o
 rebase attempt**, then return a structured result. The process owns the durable
 wait and the retry budget; do **not** loop.
 
-## Abort if the run was cancelled
-
-A human can **cancel** this run while you work. If it is, the orchestration instance is gone and any
-force-push you produce is an orphaned side effect. An **"Abort if this run was cancelled"** protocol
-with a status URL is appended below: **before you push the rebased branch, run that check** (the
-worker fence check `node "$NANO_FENCE_CHECK"` first — an unset `$NANO_FENCE_CHECK` is **not** a
-cancellation — then the status URL) and stop immediately if it reports the run
-cancelled — follow its rules for an unreachable URL. Re-check right before the push.
-
-## Workspace (host mode) — read this first
-
-When the worker harness (e.g. `c8ctl nano work`) provisions a workspace, your **current
-working directory is a fresh, isolated clone of the repo checked out on the PR's head
-branch** — exposed via `AGENT_WORKSPACE`, `AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`.
-When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, or add a
-`git worktree`, and do not touch global/host state — other jobs get their own clones. If
-`AGENT_WORKSPACE` is **unset** (no provisioning), follow "No provisioned workspace" below.
-
 <!-- workspace-contract:begin -->
-## No provisioned workspace — fail fast, never escalate
+## Workspace — the provisioned PR head; fail fast without it
 
-This round needs the checkout of the PR head the harness provisions. Before anything else, check it:
+Your current directory is the isolated per-job clone the harness provisioned (`AGENT_WORKSPACE`,
+`AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`); the harness reaps it after the job. Other
+jobs on the same host get their own clones, so:
+
+- **Work only inside it.** Do not re-clone, `cd` elsewhere or add a `git worktree`; edits made
+  elsewhere are lost.
+- **Do not touch global or host state**: no `git config --global`, no shared temp paths.
+- Before you return, remove anything you created outside it.
+
+Before anything else, check the workspace was provisioned on the PR head:
 
 ```sh
 test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
 ```
 
-If that fails (the variables are unset, or your current directory is not a git checkout), the worker
-host did not provision your workspace. That is an **infrastructure fault, not a human decision**:
+If that fails, the worker host did not provision your workspace. That is an **infrastructure fault,
+not a human decision**:
 
 - **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
 - **Do not** clone the repository yourself or `cd` anywhere else.
@@ -180,57 +171,32 @@ bounds how many times a still-stuck PR can loop here before it escalates. Reserv
 `blocked` for a genuine semantic conflict you cannot resolve mechanically (or a
 branch that is un-rebaseable), so a human can decide.
 
-### How to return it (the wire mechanism)
+<!-- result-mechanism:begin -->
+## How to return your result
 
-Your result variables only reach the process if you emit them through the harness's
-result channel. Prose in your normal output is **not** parsed — if you only "say"
-your status in the transcript, the process can't read it, falls back to its safe
-default (a merge escalation a human must clear), and the merge stalls. So emit a
-machine-readable result one of two ways:
+Only the harness's result channel reaches the process; prose in your output is not parsed.
 
-1. **Write a JSON object to the file at `$AGENT_RESULT_FILE`** (an env var the
-   harness sets for you). The object's keys become process variables. Examples:
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
 
-   ```sh
-# branch tip now contains the latest base (you pushed a resolved rebase, or it was already up to date):
+```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"rebased","summary":"Rebased onto main, resolved 2 conflicts in router.ts, pushed"}
+{ …exactly the keys this prompt's result section defines, and no others… }
 EOF
-# ordering constraint — must wait for another PR to land first:
-cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"waiting-on-pr","summary":"Stacked on the base PR that has not merged","dependsOn":"owner/repo#123"}
-EOF
-# genuine semantic conflict — a human must decide which behaviour wins:
-cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"blocked","summary":"main and this branch both rewrote retry() incompatibly","question":"Should retries stay capped at 3 (main) or become unbounded (this PR)?"}
-EOF
-   ```
+```
 
-   Write this file **once**, at the very end, with your final result. Keep it a flat
-   JSON object of exactly the variables named in the return contract above (plus the
-   optional `friction` key, if you hit friction).
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
 
-2. **Fallback** (only if you truly cannot write the file): print a single line to
-   stdout of the form `::nano:result:: {json}` — e.g.
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->
 
-   ```
-   ::nano:result:: {"status":"rebased","summary":"Already up to date; no push needed"}
-   ```
-
-   The harness reads the **last** such line. A trailing fenced JSON code block is also
-   accepted as a last resort.
-
-Do not put the result file inside the repo checkout or `git add` it — it lives
-outside your workspace. Exit `0` for every status (including `blocked`/`waiting-on-pr`);
-a non-zero exit means a genuine crash and the job is retried.
-
-**Emitting a machine-readable result is your mandatory final step — never exit
-silently.** It is the last thing you do on every path out of this job (including after
-a force-push, or when the branch was already up to date). If you are ever unsure which
-status applies and the branch tip contains the latest base, return **`rebased`** with a
-`summary`; otherwise return **`blocked`** with a concrete `question` — never leave
-without a result. A missing result is treated as an unclassified merge escalation that
-pulls in a human and stalls the merge, so relying on that default wastes the attempt.
+If you are unsure which status applies and the branch tip contains the latest base, return
+**`rebased`**; otherwise return **`blocked`** with a concrete `question`.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)
@@ -274,3 +240,17 @@ in samples. Re-read every issue, PR body and comment for these before you post i
 <!-- stop-gate:begin -->
 **Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
 <!-- stop-gate:end -->
+
+<!-- comment-attribution:begin -->
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account. End **every** comment, in-thread reply, review
+body and issue body you post with this hidden marker on its own line (never add it to text a human
+wrote):
+
+```
+<!-- nano-agent -->
+```
+
+Without it your own text is mistaken for unacknowledged operator feedback and blocks convergence.
+<!-- comment-attribution:end -->

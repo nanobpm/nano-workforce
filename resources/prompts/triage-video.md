@@ -66,7 +66,7 @@ asset (`--clobber`) — never another run's.
 
 ## Output contract
 
-Write a JSON object to the file named by `AGENT_RESULT_FILE`:
+Result variables (returned as described in "How to return your result"):
 
 ```json
 {
@@ -113,3 +113,27 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{ …exactly the keys this prompt's result section defines, and no others… }
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->
