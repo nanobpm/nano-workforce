@@ -16,6 +16,7 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./githubUsage.ts";
+import { closeVanishedActivations, pruneJobActivationEvents, recordJobActivationObservation } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { recordPipeline } from "./pipeline.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
@@ -66,6 +67,7 @@ export async function pollAgentActivationsImpl(
   const liveJobKeys: string[] = [];
   let complete = false;
   let observationFailed = false;
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
     try {
@@ -108,6 +110,23 @@ export async function pollAgentActivationsImpl(
         } else if (jobKey) {
           await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
         }
+        // Issue #683: per-activation history (timeouts / reactivations), from the same read.
+        if (db && jobKey) {
+          // Advisory: a history write failure never marks the sweep incomplete.
+          try {
+            recordJobActivationObservation(db, {
+              jobKey,
+              processInstanceKey: pik,
+              jobType: j.type ?? "",
+              elementId: j.elementId ?? null,
+              worker,
+              deadline: typeof j.deadline === "string" && j.deadline.length > 0 ? j.deadline : null,
+              now: stamp,
+            });
+          } catch (err) {
+            console.error(`[poller] activation history ${jobKey}: ${err}`);
+          }
+        }
         const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
         seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null, agent: true });
       } catch (err) {
@@ -126,6 +145,14 @@ export async function pollAgentActivationsImpl(
   // Issue #1717: a scan aborted by the collector's timeout is not fresh — it must never write a sample,
   // and the sample is stamped with the completion time, never an older pass-start time.
   if (!complete || observationFailed || signal?.aborted) return "incomplete";
+  // Issue #683: a job gone from a complete sweep has ended; close its open lease.
+  if (db) {
+    try {
+      closeVanishedActivations(db, liveJobKeys, now());
+    } catch (err) {
+      console.error(`[poller] activation history close: ${err}`);
+    }
+  }
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
   return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
@@ -194,6 +221,11 @@ export function sampleCapacity(
     // open on the shared connection) or a throw retries on the next pass, not next hour.
     if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
       pruneAgentActivationLedger(db, nowMs, liveJobKeys);
+      try {
+        pruneJobActivationEvents(db, nowMs);
+      } catch (err) {
+        console.error(`[poller] activation history prune: ${err}`);
+      }
       lastCapacityRollupHour = hour;
     }
   } catch (err) {
