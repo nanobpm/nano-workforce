@@ -1492,7 +1492,18 @@ function taggedEngine() {
   const instances = new Map<string, { vars: Record<string, unknown>; state: string }>();
   let n = 0;
   const behaviour: { next: "ok" | "disk" | "timeout-created" | "timeout-lost" } = { next: "ok" };
+  const incidents: { incidentKey: string; processInstanceKey: string; elementId: string; jobKey: string; errorType: string; state: string }[] = [];
+  const revived: string[] = [];
   const engine = {
+    searchIncidents: async ({ processInstanceKey }: { processInstanceKey?: string }) =>
+      incidents.filter((i) => i.state === "ACTIVE" && (processInstanceKey === undefined || i.processInstanceKey === processInstanceKey)),
+    updateJobRetries: async ({ jobKey }: { jobKey: string }) => {
+      revived.push(`retries:${jobKey}`);
+    },
+    resolveIncident: async ({ incidentKey }: { incidentKey: string }) => {
+      for (const i of incidents) if (i.incidentKey === incidentKey) i.state = "RESOLVED";
+      revived.push(`resolved:${incidentKey}`);
+    },
     createInstance: async ({ variables }: { variables: Record<string, unknown> }) => {
       const mode = behaviour.next;
       behaviour.next = "ok";
@@ -1517,7 +1528,7 @@ function taggedEngine() {
       }),
   };
   const active = () => [...instances.entries()].filter(([, i]) => i.state === "ACTIVE").map(([k]) => k);
-  return { engine: engine as unknown as EngineClient, behaviour, active };
+  return { engine: engine as unknown as EngineClient, behaviour, active, incidents, revived };
 }
 
 test("issue #1963: classifyCreateFailure treats backpressure and disk-pressure refusals as confirmed, timeouts and plain 5xx as ambiguous", async () => {
@@ -1603,4 +1614,22 @@ test("issue #1963: a legacy bare creating intent is stamped, then resolved by th
   assert.match(String(pending()), /^creating:legacy:\d+$/);
   await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
   assert.equal(pending(), null);
+});
+
+test("issue #1963: resolving a legacy intent revives the owner's exhausted finalize incident, never a superseded run's", async () => {
+  const { retryPendingRollbacks, FINALIZE_ELEMENT_ID } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#94", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating' WHERE pr_key='o/r#94'`).run();
+  const { engine, incidents, revived } = taggedEngine();
+  incidents.push(
+    { incidentKey: "i1", processInstanceKey: "p1", elementId: FINALIZE_ELEMENT_ID, jobKey: "j1", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+    { incidentKey: "i2", processInstanceKey: "p0", elementId: FINALIZE_ELEMENT_ID, jobKey: "j0", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+    { incidentKey: "i3", processInstanceKey: "p1", elementId: "other", jobKey: "j3", errorType: "JOB_NO_RETRIES", state: "ACTIVE" },
+  );
+  await retryPendingRollbacks(data, engine);
+  assert.deepEqual(revived, [], "nothing is revived while the intent is unresolved");
+  await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+  assert.deepEqual(revived, ["retries:j1", "resolved:i1"]);
 });

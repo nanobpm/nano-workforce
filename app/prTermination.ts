@@ -249,7 +249,7 @@ export async function retryPendingRetirements(data: DataLayer, engine: Pick<Engi
  * the owner (the caller's retry starts a fresh one, so exactly one merge loop runs) and clears the intent
  * once the instance is found published or stays absent past `CREATE_TAG_SETTLE_MS` — no operator needed.
  * Exported for tests. */
-export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances">, nowMs: () => number = Date.now) {
+export async function retryPendingRollbacks(data: DataLayer, engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchIncidents" | "updateJobRetries" | "resolveIncident">, nowMs: () => number = Date.now) {
   const pending = await data
     .open()
     .query<{ pr_key: string; process_key: unknown; rollback_pending_key: unknown }>(
@@ -320,7 +320,7 @@ const LEGACY_CREATE_TAG = "legacy";
 /** Resolve one creation intent (issue #1963) under the PR's repo locks (the same set the handoff holds). */
 async function resolveCreatingIntent(
   data: DataLayer,
-  engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances">,
+  engine: Pick<EngineClient, "cancelInstance" | "searchVariables" | "searchProcessInstances" | "searchIncidents" | "updateJobRetries" | "resolveIncident">,
   prKey: string,
   intent: string,
   parsed: { tag: string | null; at: number | null },
@@ -351,6 +351,7 @@ async function resolveCreatingIntent(
       if (found.length > 0) {
         console.log(`[poller] rollback-retry ${prKey}: creation ${intent} resolved (found ${found.join(",")}; cancelled ${strays.join(",") || "none"})`);
         await clearRollbackPending(data, prKey, intent);
+        await reviveFinalizeIncident(engine, prKey, owner);
         return;
       }
       if (parsed.at === null) {
@@ -364,9 +365,39 @@ async function resolveCreatingIntent(
       if (nowMs() - parsed.at < CREATE_TAG_SETTLE_MS) return; // the read model may still lag the commit
       console.log(`[poller] rollback-retry ${prKey}: creation ${intent} absent after the settle window; clearing the intent`);
       await clearRollbackPending(data, prKey, intent);
+      await reviveFinalizeIncident(engine, prKey, owner);
     },
     "rollback-retry",
   );
+}
+
+/** The convergence-loop element whose `pr.finalize` job records a merge-start creation intent. */
+export const FINALIZE_ELEMENT_ID = "persist-converged";
+
+/** After a creation intent is resolved (issue #1963), a `pr.finalize` job that exhausted its retries on
+ *  the stuck intent is parked on a `JOB_NO_RETRIES` incident nothing else revives (the GitHub revival
+ *  pass only accepts GitHub failures). Restore one retry and resolve that incident — only in the row's
+ *  CURRENT owner instance (the caller holds the repo locks and has re-read the owner), so a finalize of
+ *  a superseded run is never resumed. Best-effort: a failure is logged and the next resolved intent or
+ *  an operator still can. */
+async function reviveFinalizeIncident(
+  engine: Pick<EngineClient, "searchIncidents" | "updateJobRetries" | "resolveIncident">,
+  prKey: string,
+  owner: string | null,
+): Promise<void> {
+  if (owner === null) return;
+  try {
+    const incidents = await engine.searchIncidents({ state: "ACTIVE", processInstanceKey: owner });
+    for (const inc of incidents) {
+      if (String(inc.processInstanceKey) !== owner || inc.elementId !== FINALIZE_ELEMENT_ID || !inc.jobKey) continue;
+      if (inc.errorType !== undefined && inc.errorType !== "JOB_NO_RETRIES") continue;
+      await engine.updateJobRetries({ jobKey: inc.jobKey, retries: 1 });
+      await engine.resolveIncident({ incidentKey: inc.incidentKey });
+      console.log(`[poller] rollback-retry ${prKey}: revived finalize incident ${inc.incidentKey} in ${owner}`);
+    }
+  } catch (err) {
+    console.error(`[poller] rollback-retry ${prKey}: reviving the finalize incident in ${owner} failed: ${err}`);
+  }
 }
 
 /** Record WHY a PR loop instance was terminated (issue #943), bound to THAT instance. The ONE writer of
