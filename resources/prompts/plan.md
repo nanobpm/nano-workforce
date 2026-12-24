@@ -32,6 +32,16 @@ with the findings in the plan; fix them.
 
 ## Step 0 — is this epic already decomposed? (do this first)
 
+**The app has already done this discovery for you.** A pre-plan service task
+(`pr.discover-sub-issues`) collected the open sub-issues and their `Depends-on`
+edges and passes them as `variables.adoptedTasks` (one `{ id, title, prompt,
+dependsOn }` per open sub-issue), with `variables.subIssueCount` counting every
+child found (open and closed). When `subIssueCount` is greater than 0, follow the
+"Sub-issue discovery" section appended to this prompt: emit `adoptedTasks` as your
+tasks, or `{ "tasks": [] }` when every sub-issue is closed. When it is 0, go
+straight to Step 1. The manual procedure below is the fallback for when those
+variables are absent.
+
 Before decomposing anything yourself, check whether the issue is an **epic that
 has already been split into sub-issues**. If it has, **do not invent a new
 breakdown** — adopt the existing one, one task per sub-issue. This keeps the

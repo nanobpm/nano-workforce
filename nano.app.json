@@ -171,6 +171,10 @@
       "handler": "workers/ensure-base-branch/worker.ts"
     },
     {
+      "taskType": "pr.discover-sub-issues",
+      "handler": "workers/discover-sub-issues/worker.ts"
+    },
+    {
       "taskType": "pr.persist-round",
       "handler": "workers/persist-round/worker.ts"
     },

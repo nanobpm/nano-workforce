@@ -1,0 +1,132 @@
+// Deterministic pre-plan sub-issue discovery (issue #1954).
+//
+// Step 0 of the planner prompt used to ask the `senior:plan` agent to discover an epic's existing
+// decomposition itself: list native GitHub `sub_issues`, parse `- [ ] #N` task-list items in the body,
+// read each child, skip closed ones, and turn every `Depends-on: #M` line into a `dependsOn` edge. All
+// of that is deterministic, so the `pr.discover-sub-issues` worker does it here, before the planner
+// runs, and hands the result to the planner as the modelled `adoptedTasks` variable (plus a prose
+// `subIssueBrief` appended to its prompt). The planner then only plans the remainder.
+//
+// Dependency lines reuse the ONE issue-body dependency grammar (`parseIssueDependencies`,
+// app/featureReadiness.ts) and refs reuse the canonical issue grammar (`parseIssue`).
+import type { Rest } from "./deliveryPrecheck.ts";
+import { parseIssueDependencies } from "./featureReadiness.ts";
+import { parseIssue } from "./issueParse.ts";
+
+/** One adopted sub-issue, in the `RecordPlanTask` shape the planner emits. */
+export interface AdoptedTask {
+  id: string;
+  title: string;
+  prompt: string;
+  dependsOn: string[];
+}
+
+export interface SubIssueDiscovery {
+  /** The open sub-issues, one task each, with their sibling `dependsOn` edges. */
+  adoptedTasks: AdoptedTask[];
+  /** Every distinct child found (open and closed); 0 means the issue is not decomposed. */
+  subIssueCount: number;
+  /** The prose the planner receives on its prompt, stating which case applies. */
+  subIssueBrief: string;
+}
+
+const rec = (v: unknown): Record<string, unknown> | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)) : null);
+const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** A checklist line: `- [ ] …` / `* [x] …` (optionally indented). */
+const CHECKLIST_LINE = /^\s*[-*+]\s+\[[ xX]\]\s+(.*)$/;
+
+/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
+ * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
+ * (compared case-insensitively). Order of first appearance, de-duplicated. Pure. */
+export function parseTaskListRefs(body: string | null | undefined, repo: string): number[] {
+  const out: number[] = [];
+  const self = repo.toLowerCase();
+  for (const line of (body ?? "").split(/\r?\n/)) {
+    const m = line.match(CHECKLIST_LINE);
+    if (!m) continue;
+    for (const tok of m[1].match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {
+      const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
+      if (!ref || ref.repo.toLowerCase() !== self) continue;
+      if (!out.includes(ref.number)) out.push(ref.number);
+    }
+  }
+  return out;
+}
+
+interface Child {
+  number: number;
+  title: string;
+  body: string;
+  open: boolean;
+}
+
+function toChild(v: unknown): Child | null {
+  const r = rec(v);
+  if (!r || typeof r.number !== "number") return null;
+  // A task-list `#N` can name a pull request (issues and PRs share a number space); never adopt one.
+  if (r.pull_request !== undefined && r.pull_request !== null) return null;
+  return { number: r.number, title: strOf(r.title), body: strOf(r.body), open: strOf(r.state).toLowerCase() !== "closed" };
+}
+
+/** Every native sub-issue of `repo#n`, all pages. */
+async function nativeSubIssues(rest: Rest, repo: string, n: number): Promise<Child[]> {
+  const out: Child[] = [];
+  for (let page = 1; ; page++) {
+    const arr = await rest("GET", `repos/${repo}/issues/${n}/sub_issues?per_page=100&page=${page}`);
+    if (!Array.isArray(arr)) break;
+    for (const s of arr) {
+      const c = toChild(s);
+      if (c) out.push(c);
+    }
+    if (arr.length < 100) break;
+  }
+  return out;
+}
+
+/** The self-contained brief for one adopted sub-issue: its full body plus the closing instruction. */
+export function adoptedPrompt(repo: string, c: Pick<Child, "number" | "title" | "body">): string {
+  return [
+    `Implement ${repo}#${c.number}: ${c.title}`,
+    "",
+    "Deliver this sub-issue's FULL stated scope (every acceptance criterion below).",
+    "",
+    c.body.trim() || "(the sub-issue has no body; read it and its comments for scope)",
+    "",
+    `Read the sub-issue in full first (\`gh issue view ${c.number} -R ${repo} --json title,body,state,labels,comments\`). Open your PR against this sub-issue and include \`Closes #${c.number}\` in the PR body.`,
+  ].join("\n");
+}
+
+/** Discover `repo#n`'s existing decomposition: native sub-issues unioned with same-repo task-list
+ * refs, closed children skipped, `Depends-on` edges kept between adopted siblings. GitHub read errors
+ * propagate (the worker is retried) so a transient failure never silently re-decomposes an epic. */
+export async function discoverSubIssues(rest: Rest, repo: string, n: number): Promise<SubIssueDiscovery> {
+  const issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
+  const children = new Map<number, Child>();
+  for (const c of await nativeSubIssues(rest, repo, n)) if (c.number !== n) children.set(c.number, c);
+  for (const num of parseTaskListRefs(strOf(issue?.body), repo)) {
+    if (num === n || children.has(num)) continue;
+    const c = toChild(await rest("GET", `repos/${repo}/issues/${num}`));
+    if (c) children.set(num, c);
+  }
+  const open = [...children.values()].filter((c) => c.open);
+  const adoptedIds = new Set(open.map((c) => `${repo}#${c.number}`.toLowerCase()));
+  const adoptedTasks = open.map((c): AdoptedTask => {
+    const dependsOn = parseIssueDependencies(c.body, repo, `${repo}#${c.number}`)
+      .filter((h) => adoptedIds.has(h.toLowerCase()))
+      .map((h) => `issue-${h.slice(h.lastIndexOf("#") + 1)}`);
+    return { id: `issue-${c.number}`, title: c.title, prompt: adoptedPrompt(repo, c), dependsOn };
+  });
+  return { adoptedTasks, subIssueCount: children.size, subIssueBrief: subIssueBrief(adoptedTasks, children.size) };
+}
+
+/** The planner-facing statement of which Step 0 case applies. Pure. */
+export function subIssueBrief(adopted: readonly AdoptedTask[], found: number): string {
+  if (found === 0) return "";
+  const head = "\n\n---\n\n## Sub-issue discovery (deterministic, already done for you)\n\n";
+  if (adopted.length === 0) {
+    return `${head}This issue has ${found} sub-issue(s) and every one is closed: the epic is already delivered. Emit \`{ "tasks": [] }\` with a \`note\` saying all sub-issues are closed.`;
+  }
+  const list = adopted.map((t) => `- \`${t.id}\` — ${t.title}${t.dependsOn.length ? ` (dependsOn: ${t.dependsOn.join(", ")})` : ""}`).join("\n");
+  return `${head}This issue is already decomposed. \`variables.adoptedTasks\` holds the ${adopted.length} open sub-issue task(s) below, with their ids, full-scope prompts and declared \`dependsOn\` edges. Emit exactly these tasks (same ids and edges); do not add, merge, re-split or remove any. You may refine a prompt or add a \`dependsOn\` edge between them only to address review findings.\n\n${list}`;
+}
