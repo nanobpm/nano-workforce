@@ -1,3 +1,9 @@
+## [0.344.1](https://github.com/nanobpm/nano-workforce/compare/v0.344.0...v0.344.1) (2026-12-24)
+
+### Bug Fixes
+
+* **merge:** resolve a refused or ambiguous merge-loop create without an operator ([#1964](https://github.com/nanobpm/nano-workforce/issues/1964)) ([749383b](https://github.com/nanobpm/nano-workforce/commit/749383b96235ea236bb5977a22246d8621569086)), closes [#1963](https://github.com/nanobpm/nano-workforce/issues/1963)
+
 ## [0.344.0](https://github.com/nanobpm/nano-workforce/compare/v0.343.0...v0.344.0) (2026-12-24)
 
 ### Features
