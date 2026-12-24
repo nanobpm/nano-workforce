@@ -144,3 +144,11 @@ test("applyFragment appends once, refreshes in place, and strips from a prompt t
   const scoped = { ...RESULT_MECHANISM, prompts: ["y.md"] };
   assertEquals(applyFragment(scoped, "x.md", once), "# P\n\nbody\n");
 });
+
+test("shared fragments are result-schema neutral: no fragment names a concrete JSON result key", () => {
+  // A fragment ships into prompts with different result contracts (e.g. adversarial-review forbids
+  // `summary`), so any concrete key in a shared example contradicts some prompt's contract.
+  for (const f of PROMPT_FRAGMENTS) {
+    assert(!/\{\s*"[A-Za-z_][\w.]*"\s*:/.test(f.body), `${f.id} names a concrete JSON result key`);
+  }
+});

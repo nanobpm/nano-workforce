@@ -375,11 +375,12 @@ Only the harness's result channel reaches the process; prose in your output is n
 
 1. Write ONE flat JSON object of the result variables described in this prompt to
    `$AGENT_RESULT_FILE`, once, as your last step, with a **quoted heredoc** (a single-quoted
-   `printf '…'` breaks on the first apostrophe in your free text):
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
 
 ```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"summary":"One-line account of what you did"}
+{ …exactly the keys this prompt's result section defines, and no others… }
 EOF
 ```
 
