@@ -861,12 +861,13 @@ test("PR#1613: when the handoff, the rollback-cancel AND every marker write fail
   const pr = { repo: "o/r", number: 85, url: "https://github.com/o/r/pull/85", prKey: "o/r#85", round: 1 };
   await withHermeticGithub(async () => {
     await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+    const intent = String(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key);
+    assert.ok(intent.startsWith(`${ROLLBACK_PENDING_CREATING}:`), intent);
     flags.all = false;
     flags.rebind = false;
     await assert.rejects(startMerge(failing, engine, pr), MergeRollbackUnconfirmedError);
     await retryPendingRollbacks(failing, engine);
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING, "an unnamed intent is never cleared blindly");
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#85'`).get()?.rollback_pending_key, intent, "an unnamed intent is never cleared blindly");
   });
   assert.equal(created, 1, "no second merge loop while the first is untracked");
 });
@@ -1447,7 +1448,7 @@ test("PR#1613: the rollback pass re-reads under the repo locks and never cancels
 test("PR#1613: an ambiguous createInstance failure keeps the creating intent and is unconfirmed; a confirmed 4xx clears it", async () => {
   const { startMerge, MergeRollbackUnconfirmedError, ROLLBACK_PENDING_CREATING, isConfirmedCreateRejection } = await import("./prSubmit.ts");
   assert.equal(isConfirmedCreateRejection(Object.assign(new Error("bad"), { status: 400 })), true);
-  for (const e of [new Error("socket hang up"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { statusCode: 429 }), Object.assign(new Error("x"), { status: 408 })]) {
+  for (const e of [new Error("socket hang up"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { status: 408 })]) {
     assert.equal(isConfirmedCreateRejection(e), false);
   }
   const pr = { repo: "o/r", number: 86, url: "https://github.com/o/r/pull/86", prKey: "o/r#86", round: 1 };
@@ -1458,7 +1459,7 @@ test("PR#1613: an ambiguous createInstance failure keeps the creating intent and
     await withHermeticGithub(async () => {
       await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
     });
-    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key, ROLLBACK_PENDING_CREATING);
+    assert.match(String(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#86'`).get()?.rollback_pending_key), new RegExp(`^${ROLLBACK_PENDING_CREATING}:`));
   }
   {
     const { data, db } = fresh();
@@ -1484,4 +1485,122 @@ test("PR#1613: handoff fields commit atomically with the new owner", async () =>
   assert.equal(row?.status, "waiting_deps");
   assert.equal(row?.process_key, "m9");
   assert.equal(row?.current_round, 3);
+});
+
+// Issue #1963: an engine create that the merge loop recorded as an intent resolves without an operator.
+function taggedEngine() {
+  const instances = new Map<string, { vars: Record<string, unknown>; state: string }>();
+  let n = 0;
+  const behaviour: { next: "ok" | "disk" | "timeout-created" | "timeout-lost" } = { next: "ok" };
+  const engine = {
+    createInstance: async ({ variables }: { variables: Record<string, unknown> }) => {
+      const mode = behaviour.next;
+      behaviour.next = "ok";
+      if (mode === "disk")
+        throw Object.assign(new Error("Internal Server Error"), { status: 500, title: "RESOURCE_EXHAUSTED", detail: "Expected to handle the request, but the broker is out of disk space" });
+      if (mode === "timeout-lost") throw new Error("The operation was aborted due to timeout");
+      const key = `m${++n}`;
+      instances.set(key, { vars: variables, state: "ACTIVE" });
+      if (mode === "timeout-created") throw new Error("The operation was aborted due to timeout");
+      return { processInstanceKey: key };
+    },
+    cancelInstance: async ({ processInstanceKey }: { processInstanceKey: string }) => {
+      const i = instances.get(processInstanceKey);
+      if (i) i.state = "TERMINATED";
+    },
+    searchVariables: async ({ name, value }: { name: string; value: string }) =>
+      [...instances.entries()].filter(([, i]) => JSON.stringify(i.vars[name]) === value).map(([k]) => ({ name, value, processInstanceKey: k, scopeKey: k, variableKey: `${k}-${name}`, isTruncated: false })),
+    searchProcessInstances: async ({ processInstanceKeys }: { processInstanceKeys: string[] }) =>
+      processInstanceKeys.flatMap((k) => {
+        const i = instances.get(k);
+        return i ? [{ processInstanceKey: k, state: i.state, processDefinitionId: "merge-loop" }] : [];
+      }),
+  };
+  const active = () => [...instances.entries()].filter(([, i]) => i.state === "ACTIVE").map(([k]) => k);
+  return { engine: engine as unknown as EngineClient, behaviour, active };
+}
+
+test("issue #1963: classifyCreateFailure treats backpressure and disk-pressure refusals as confirmed, timeouts and plain 5xx as ambiguous", async () => {
+  const { classifyCreateFailure, describeCreateFailure } = await import("./engineCreate.ts");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 429 })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 503, title: "RESOURCE_EXHAUSTED" })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 500, detail: "RESOURCE_EXHAUSTED: out of disk space" })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(new Error("wrapped", { cause: Object.assign(new Error("x"), { status: 503, title: "RESOURCE_EXHAUSTED" }) })), "refused-backpressure");
+  assert.equal(classifyCreateFailure(Object.assign(new Error("x"), { status: 400 })), "refused");
+  for (const e of [new Error("timeout"), Object.assign(new Error("x"), { status: 503 }), Object.assign(new Error("x"), { status: 500 }), Object.assign(new Error("x"), { status: 408 }), Object.assign(new Error("x"), { status: 409 })])
+    assert.equal(classifyCreateFailure(e), "ambiguous");
+  assert.match(describeCreateFailure(Object.assign(new Error("boom"), { status: 500, title: "RESOURCE_EXHAUSTED", detail: "disk" })), /status=500 title=RESOURCE_EXHAUSTED detail=disk/);
+});
+
+test("issue #1963: a disk-pressure refusal clears the intent and retries later without a retry spent; the merge loop then starts with no operator", async () => {
+  const { startMerge } = await import("./prSubmit.ts");
+  const { EngineBackpressureError } = await import("./engineCreate.ts");
+  const { isRetryLaterError } = await import("@nanobpm/urban");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#90", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 90, url: "https://github.com/o/r/pull/90", prKey: "o/r#90", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "disk";
+    await assert.rejects(startMerge(data, engine, pr), (e: unknown) => e instanceof EngineBackpressureError && isRetryLaterError(e));
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#90'`).get()?.rollback_pending_key ?? null, null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m1");
+  });
+  assert.deepEqual(active(), ["m1"]);
+});
+
+test("issue #1963: a create that times out but exists is found by its tag and exactly one merge loop runs", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#91", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 91, url: "https://github.com/o/r/pull/91", prKey: "o/r#91", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "timeout-created";
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    await retryPendingRollbacks(data, engine);
+    assert.equal(db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#91'`).get()?.rollback_pending_key ?? null, null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m2");
+  });
+  assert.deepEqual(active(), ["m2"], "the untracked create was cancelled; exactly one merge loop runs");
+});
+
+test("issue #1963: a create that times out and never existed is cleared after the settle window and the PR recovers", async () => {
+  const { startMerge, MergeRollbackUnconfirmedError } = await import("./prSubmit.ts");
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#92", "converged", "p1");
+  const { engine, behaviour, active } = taggedEngine();
+  const pr = { repo: "o/r", number: 92, url: "https://github.com/o/r/pull/92", prKey: "o/r#92", round: 1 };
+  await withHermeticGithub(async () => {
+    behaviour.next = "timeout-lost";
+    await assert.rejects(startMerge(data, engine, pr), MergeRollbackUnconfirmedError);
+    const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#92'`).get()?.rollback_pending_key ?? null;
+    await retryPendingRollbacks(data, engine);
+    assert.notEqual(pending(), null, "an early absence may be read-model lag: keep the intent");
+    await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+    assert.equal(pending(), null);
+    const { mergeProcessKey } = await startMerge(data, engine, pr);
+    assert.equal(mergeProcessKey, "m1");
+  });
+  assert.deepEqual(active(), ["m1"]);
+});
+
+test("issue #1963: a legacy bare creating intent is stamped, then resolved by the PR's merge-loop search", async () => {
+  const { retryPendingRollbacks } = await import("./prTermination.ts");
+  const { CREATE_TAG_SETTLE_MS } = await import("./engineCreate.ts");
+  const { data, db } = fresh();
+  seedPr(db, "o/r#93", "converged", "p1");
+  db.prepare(`UPDATE pull_requests SET rollback_pending_key='creating' WHERE pr_key='o/r#93'`).run();
+  const { engine } = taggedEngine();
+  const pending = () => db.prepare(`SELECT rollback_pending_key FROM pull_requests WHERE pr_key='o/r#93'`).get()?.rollback_pending_key ?? null;
+  await retryPendingRollbacks(data, engine);
+  assert.match(String(pending()), /^creating:legacy:\d+$/);
+  await retryPendingRollbacks(data, engine, () => Date.now() + CREATE_TAG_SETTLE_MS + 1);
+  assert.equal(pending(), null);
 });
