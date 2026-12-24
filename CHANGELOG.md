@@ -1,3 +1,9 @@
+## [0.344.0](https://github.com/nanobpm/nano-workforce/compare/v0.343.0...v0.344.0) (2026-12-24)
+
+### Features
+
+* **guards:** enforce prompt-only hard rules in code (part of [#1951](https://github.com/nanobpm/nano-workforce/issues/1951)) ([#1962](https://github.com/nanobpm/nano-workforce/issues/1962)) ([f5557eb](https://github.com/nanobpm/nano-workforce/commit/f5557eb84171e0ee37ff10f812795f8136a5684d))
+
 ## [0.343.0](https://github.com/nanobpm/nano-workforce/compare/v0.342.1...v0.343.0) (2026-12-24)
 
 ### Features
