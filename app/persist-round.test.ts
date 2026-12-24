@@ -176,6 +176,24 @@ test("persist-round defaults a missing status to 'addressed'", async () => {
   assertEquals((inserts.rounds[0] as any).status, "addressed");
 });
 
+// Issue #1951: a PRESENT but off-vocabulary status, or a partial escalation, fails the job closed.
+for (const variables of [
+  { prKey: "o/r#1", round: 2, status: "done" },
+  { prKey: "o/r#1", round: 2, status: "needs_input" },
+]) {
+  test(`persist-round fails closed on an invalid result ${JSON.stringify(variables.status)}`, async () => {
+    const { app, inserts } = fakeApp();
+    let threw = false;
+    try {
+      await handler({ variables } as any, app as any);
+    } catch (e) {
+      threw = /invalid review-round result/.test(String(e));
+    }
+    assertEquals(threw, true);
+    assertEquals(inserts.rounds?.length ?? 0, 0, "no round recorded");
+  });
+}
+
 // When repo/prNumber process variables are absent (an older in-flight instance, or a regression)
 // the heal still runs by parsing the canonical `owner/repo#N` prKey, so the FK-child insert is
 // never left unguarded.
