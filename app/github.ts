@@ -1935,7 +1935,51 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
       newest.set(key, c);
     }
   }
-  return [...newest.values()];
+  return dropCancelledDuplicateRuns([...newest.values()]);
+}
+
+/** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
+ * (`…/actions/runs/<runId>/job/<jobId>`); `null` when unknown. */
+function workflowRunId(c: RollupEntry): string | null {
+  const m = /\/actions\/runs\/(\d+)(?:\/|$|\?)/.exec(c.detailsUrl || "");
+  return m ? m[1] : null;
+}
+
+/** True when a check name still carries an unexpanded GitHub expression (e.g.
+ * `test (${{ matrix.os }})`): the run was cancelled before its matrix expanded, so no later run can
+ * ever report under that name. */
+function isUnexpandedName(c: RollupEntry): boolean {
+  return checkKey(c).includes("${{");
+}
+
+/** Issue #1985: a CANCELLED gate left by a duplicate run of a workflow — CI started twice on one
+ * head and the concurrency group cancelled one — is not a failing check when a DIFFERENT run of the
+ * same workflow (same workflow name, event and app) on the same head succeeded. Same-name supersession
+ * is handled by the gate collapse; this covers the cancelled run whose gate name no later run reuses
+ * (a matrix cancelled before expansion). A cancelled gate is dropped only when the duplicate is
+ * provable: its run id differs from a successful sibling's (parsed from `detailsUrl`), or, when run
+ * ids are unknown, its name is an unexpanded expression. A cancelled run with no successful run of
+ * its workflow is kept, so it still reads as failing. */
+function dropCancelledDuplicateRuns(runs: RollupEntry[]): RollupEntry[] {
+  const workflowKey = (c: RollupEntry): string | null =>
+    c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
+  const greenRuns = new Map<string, Set<string | null>>();
+  for (const c of runs) {
+    const k = workflowKey(c);
+    if (k === null || (c.conclusion || "").toUpperCase() !== "SUCCESS") continue;
+    const set = greenRuns.get(k) ?? new Set<string | null>();
+    set.add(workflowRunId(c));
+    greenRuns.set(k, set);
+  }
+  return runs.filter((c) => {
+    if (!isCancelled(c)) return true;
+    const k = workflowKey(c);
+    const green = k === null ? undefined : greenRuns.get(k);
+    if (!green) return true;
+    const run = workflowRunId(c);
+    const otherRunGreen = run !== null && [...green].some((g) => g !== null && g !== run);
+    return !(otherRunGreen || isUnexpandedName(c));
+  });
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the

@@ -397,3 +397,52 @@ test("#1396: checks sharing one dashboard detailsUrl fall back to (name, started
   assertEquals(rollup[1].appId, 42);
   assertEquals(rollup[1].databaseId, 2);
 });
+
+// ── Issue #1985: a cancelled duplicate run whose matrix never expanded ───────────────────────────
+
+const RUN_A = "https://github.com/o/r/actions/runs/111/job/1";
+const RUN_B = "https://github.com/o/r/actions/runs/222/job/2";
+
+test("#1985: a cancelled duplicate run with an unexpanded matrix name does not fail when a sibling run succeeded", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", status: "COMPLETED", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (ubuntu-latest)", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos-latest)", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), [], "the orphan cancelled duplicate must not read as failing");
+  assertEquals(allCheckNames(rollup), ["test (ubuntu-latest)", "test (macos-latest)"], "the orphan name is not a check");
+  assertEquals(checkConclusions(rollup)["test (${{ matrix.os }})"], undefined);
+});
+
+test("#1985: the same holds without run ids (unexpanded name alone proves the duplicate)", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED" },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS" },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+});
+
+test("#1985: a cancelled run with no successful run of its workflow still fails", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "lint", workflowName: "Lint", conclusion: "SUCCESS", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})"]);
+});
+
+test("#1985: a cancelled job inside the SAME run as a green sibling still fails", () => {
+  const rollup = [
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (macos-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (ubuntu-latest)"]);
+});
+
+test("#1985: a genuinely failing required check still blocks next to a dropped duplicate", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos-latest)", workflowName: "CI", conclusion: "FAILURE", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (macos-latest)"]);
+});
