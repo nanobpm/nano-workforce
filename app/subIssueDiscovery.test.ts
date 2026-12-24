@@ -223,3 +223,10 @@ test("link destinations count only as full URLs, and unmatched brackets stay lin
   assertEquals(parseTaskListRefs(`- [ ] #4 ${"[".repeat(200000)}`, "o/r"), [4]);
   assert(Date.now() - t0 < 2000);
 });
+
+test("a quoted link title is consumed atomically, so a `)` inside it can't expose a ref", () => {
+  assertEquals(parseTaskListRefs('- [ ] [reference](https://example.com/ "release ) #2")', "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] [reference](https://example.com/ 'release ) #2')", "o/r"), []);
+  assertEquals(parseTaskListRefs('- [ ] [x](https://github.com/o/r/issues/5 "a ) b") and #6', "o/r"), [5, 6]);
+  assertEquals(parseTaskListRefs('- [ ] [x](https://example.com/ "unterminated ) #2', "o/r"), []);
+});

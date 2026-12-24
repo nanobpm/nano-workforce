@@ -60,6 +60,26 @@ function closeOf(s: string, open: number, o: string, c: string): number {
   return -1;
 }
 
+/** Index of the `)` closing an inline link destination opened at `open`, or -1. A quoted title
+ * (`"…"`, `'…'`) after whitespace is consumed atomically, so a `)` inside it can't end the link. */
+function closeDest(s: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") { i++; continue; }
+    if ((ch === '"' || ch === "'") && /\s/.test(s[i - 1] ?? "")) {
+      let j = i + 1;
+      while (j < s.length && s[j] !== ch) j += s[j] === "\\" ? 2 : 1;
+      if (j >= s.length) return -1;
+      i = j;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
 /** Replace every square-bracket label (nested brackets included) with only its link destination:
  * `[label](url)` → url; `[label][ref]` / `[label][]` / `[label]` → the matching reference
  * definition's URL, or nothing when none resolves. Text inside a label never survives, so a label
@@ -76,7 +96,7 @@ function stripLabels(text: string, defs: Map<string, string>): string {
     let dest = "";
     let next = end + 1;
     if (text[next] === "(") {
-      const pe = closeOf(text, next, "(", ")");
+      const pe = closeDest(text, next);
       if (pe >= 0) {
         dest = text.slice(next + 1, pe).trim().match(/^<?([^\s>]*)/)?.[1] ?? "";
         next = pe + 1;
