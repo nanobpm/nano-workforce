@@ -30,6 +30,7 @@ import { isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import { isNitBody, isReviewGuideDeclineBody } from "./reviewGuide.ts";
 import { isScopeLimitBody, type ReviewFinding, type ReviewFindingHistory } from "./roundChurn.ts";
 import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
 
@@ -391,6 +392,9 @@ export function toReviewFinding(c: unknown): ReviewFinding {
     // Only a trusted human account (the operator, under whose login the agent posts) can decline a
     // finding as out of scope — an arbitrary participant's marker must not suppress the churn guard.
     scopeLimit: isScopeLimitBody(str(c.body)) && isTrustedAuthor(str(c.author_association), isRecord(c.user) ? str(c.user.login) : null),
+    // Issue #1948: a guide-cap decline is likewise only honoured from a trusted account.
+    guideDecline: isReviewGuideDeclineBody(str(c.body)) && isTrustedAuthor(str(c.author_association), isRecord(c.user) ? str(c.user.login) : null),
+    nit: isNitBody(str(c.body)),
   };
 }
 

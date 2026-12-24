@@ -17,6 +17,20 @@ next issue: the sibling of the line just fixed, the bypass of a regex just tight
 the error path next to the happy path. A second reader who deliberately tries to break
 the change catches these in minutes. That reader is you.
 
+<!-- review-guide:begin -->
+## The repo's review guide is the review policy
+
+Before you judge any finding, read the repo's review guide, `.github/copilot-instructions.md`, in your
+workspace (or `gh api repos/<repo>/contents/.github/copilot-instructions.md --jq .content | base64 -d`).
+Copilot reviews with the same file, so it is the ONE policy for every reviewer: what counts as a
+failure in this repo (always Important), the evidence a finding needs (`file:line` plus a concrete
+failing input or scenario, and the pattern when it is one), what to skip (the CI gates and linters it
+lists, generated files, lockfiles), the nit cap (at most 5 per review, first review only) and
+delta-only re-review (never re-raise a point already resolved or declined with a rationale). Apply it
+as written. When the repo has no guide, use those defaults. The rest of this prompt is only the
+nano-workforce protocol around that policy.
+<!-- review-guide:end -->
+
 ## Job input (`job.variables`)
 
 | var              | meaning                                                          |
@@ -53,10 +67,8 @@ global/host state. You may run the project's tests and linters to confirm a susp
    so `roundEntryHead == HEAD` and the range diff would be empty), or not an ancestor —
    review the whole PR (`gh pr diff <prNumber> --repo <repo>`). Read
    enough of the surrounding code to judge each change in context.
-   - **Skip generated files.** Do not review or report on generated artifacts: `*.gen.*`
-     files, `nano-generated/` / `generated/` directories, files whose header says they are
-     generated (e.g. `// Code generated … DO NOT EDIT`, `@generated`), or paths marked
-     `linguist-generated` in `.gitattributes`. A defect there is fixed at its generator.
+   - **Skip what the guide skips** — generated files and lockfiles included (also `*.gen.*`,
+     `@generated` headers, `linguist-generated` paths). A defect there is fixed at its generator.
    - **From round 3 on, stay inside this round's diff.** When `round` is greater than 2,
      review only `roundEntryHead..HEAD` and judge only the lines it changed. Do **not**
      expand to "was the whole class fixed" across the codebase — that hunt already ran in
@@ -79,10 +91,10 @@ global/host state. You may run the project's tests and linters to confirm a susp
      match every caller, test, doc, and generated artifact?
    - **Tests.** Does a test actually exercise the fix (red before, green after), or
      would it pass against the old code too?
-4. **Keep only findings that are real, concrete, and worth a round.** Name the file
-   and line, show the failing input or scenario, and say what the fix should be.
-   Leave out style nits, speculation you could not ground in the code, and anything a
-   linter or type checker already enforces. **An empty report is a good outcome**:
+4. **Keep only findings that are real, concrete, and worth a round** — with the
+   evidence the guide requires, plus what the fix should be. Leave out nits,
+   speculation you could not ground in the code, and anything the guide says to skip.
+   **An empty report is a good outcome**:
    do not invent findings to look thorough. Each false finding costs a whole agent
    pass.
 

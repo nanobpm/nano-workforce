@@ -1510,6 +1510,44 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/PrHistoryEscalation"
+        roundsToConverge:
+          type: integer
+          nullable: true
+          description: "The round the PR converged on (its latest converged round); null while unconverged (issue #1948)."
+        reviewMetrics:
+          $ref: "#/components/schemas/PrReviewMetrics"
+    PrReviewMetrics:
+      type: object
+      description: "Per-PR review metrics (issue #1948): findings per reviewed head split nit vs. fix, the nit share, and rounds to converge. Derived from the same review-comment read the churn guard uses."
+      additionalProperties: false
+      required: [heads, findings, nits, fixes, nitShare, roundsToConverge]
+      properties:
+        heads:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [commit, findings, nits, fixes]
+            properties:
+              commit:
+                type: string
+              findings:
+                type: integer
+              nits:
+                type: integer
+              fixes:
+                type: integer
+        findings:
+          type: integer
+        nits:
+          type: integer
+        fixes:
+          type: integer
+        nitShare:
+          type: number
+        roundsToConverge:
+          type: integer
+          nullable: true
     AgenticSupplyWorker:
       type: object
       description: One connected worker in the supply mirror (H5 cockpit; sourced from the H1 presence registry).
@@ -7702,7 +7740,7 @@ paths:
       operationId: getPrHistory
       x-cli:
         command: [prs, history]
-      summary: "A PR's escalation + round history (issue #668): per-round status transitions and outcome, plus each escalation's kind, question/answer, and timestamps — the read that retires the DB-over-ssh fallback. Identify the PR by prKey, or by processInstanceKey. Reads the same rounds/escalations tables the Convergence page surfaces."
+      summary: "A PR's escalation + round history (issue #668): per-round status transitions and outcome, plus each escalation's kind, question/answer, and timestamps. Identify the PR by prKey, or by processInstanceKey. Reads the same rounds/escalations tables the Convergence page surfaces."
       security:
         - hookSecret: []
         - {}
@@ -7721,6 +7759,14 @@ paths:
           schema:
             type: string
           description: "The engine process-instance key driving the PR (Camunda name, #972); resolved to its prKey. Provide this or prKey."
+        - name: reviewMetrics
+          in: query
+          example: "true"
+          required: false
+          schema:
+            type: string
+            enum: ["true", "false"]
+          description: "When \"true\", also read the PR's review comments from GitHub and return reviewMetrics: findings per reviewed head split nit vs. fix (issue #1948). Omitted when GitHub is unreadable."
       responses:
         "200":
           description: The PR's round + escalation history (empty arrays when there is none).
