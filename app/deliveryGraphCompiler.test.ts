@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, HUMAN_CELL_WRITTEN_VARS, reservedDeliveryFactNames, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -151,10 +151,11 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
   // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
   // agent node's work-SLA check loop calls (issue #1814) and the shared `delivery-connector` cell each
-  // connector node's dispatch + lock hand-off calls (issue #1815) — never a caller-chosen process.
+  // connector node's dispatch + lock hand-off calls (issue #1815) and the shared `lock-drain-gate` each agent step's
+  // repo-lock drain timeout calls (issue #1362) — never a caller-chosen process.
   const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
-  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === LOCK_DRAIN_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
   assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)

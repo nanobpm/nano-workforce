@@ -67,6 +67,7 @@ import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
 import { redactFreeText } from "./redactText.ts";
 import { AGENT_TASK_NS } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
 
@@ -3021,6 +3022,8 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    // Issue #1362: a lock-drain abandon skips the step through the SAME skip-contract evaluation.
+    `        <bpmn:incoming>${el}_ldSkip</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clCt</bpmn:outgoing>`,
     "      </bpmn:intermediateThrowEvent>",
     flow(`${el}_clCt`, `${el}_clSkipCt`, `${el}_gate`),
@@ -3095,6 +3098,7 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
     `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3154,6 +3158,76 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
     `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
     "      </bpmn:subProcess>",
+    ...agentLockDrainLines(el, reservedTargets),
+  ];
+}
+
+/** The shared callable repo-lock drain escalation (`resources/processes/lock-drain-gate.bpmn`, issue #1362):
+ * it parks on the SAME human-only `lock-drain-escalation` task feature.bpmn raises (issue #1318). */
+export const LOCK_DRAIN_GATE_PROCESS_ID = "lock-drain-gate";
+
+/** FEEL: the drain timeout bounding an agent step's repo-lock wait — the run's `lockDrainTimeout` when
+ * seeded, else {@link LOCK_DRAIN_TIMEOUT} (the same bound and fallback feature.bpmn's `be_lock_drain` uses). */
+export const AGENT_LOCK_DRAIN_TIMEOUT_FEEL = `=if (is defined(lockDrainTimeout) and lockDrainTimeout != null) then lockDrainTimeout else "${LOCK_DRAIN_TIMEOUT}"`;
+
+/** Issue #1362: the drainTimeout escalation of an agent step's repo-lock wait. An interrupting timer
+ * boundary on `<el>_lock` calls {@link LOCK_DRAIN_GATE_PROCESS_ID}; the step keeps its queue row while the
+ * human decides. Keep waiting re-enters `<el>_lock` (re-arming the timer); abandon leaves the lock queue
+ * and skips the step through the claim-cancel skip contract (`<el>_clSkipCt`), so a Retry re-enters the
+ * claim + lock acquisition exactly like a Retry after a claim cancel. */
+function agentLockDrainLines(el: string, reservedTargets: readonly string[]): string[] {
+  const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
+  const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
+  return [
+    `      <bpmn:boundaryEvent id="${el}_ldBe" name="Lock drain timeout" attachedToRef="${el}_lock">`,
+    `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
+    `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(AGENT_LOCK_DRAIN_TIMEOUT_FEEL)}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "      </bpmn:boundaryEvent>",
+    `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"')),
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
+    `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `      <bpmn:exclusiveGateway id="${el}_ldGw" name="keep waiting?" default="${el}_ldWait">`,
+    `        <bpmn:incoming>${el}_ldDone</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWait</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldAb</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:serviceTask id="${el}_ldUnlock" name="Leave the repo lock queue">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldAb</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRel</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:intermediateThrowEvent id="${el}_ldMark" name="Mark the step skipped">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output source="=true" target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=${feelStr(AGENT_SKIPPED_STATUS)}`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldRel</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldSkip</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_ldTo`, `${el}_ldBe`, `${el}_lockDrain`),
+    flow(`${el}_ldDone`, `${el}_lockDrain`, `${el}_ldGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
+    `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
+    flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];
 }
 

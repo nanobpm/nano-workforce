@@ -33,6 +33,7 @@ import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { normaliseRepo } from "./repoLockStore.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
@@ -64,6 +65,9 @@ export interface DeliveryRunTimeouts {
   escalationSlaTimeout?: string;
   /** `wait` gate retry cadence owned by the engine. */
   probePollEvery?: string;
+  /** Bound on an agent step's repo-lock wait before it raises the lock-drain escalation (issue #1362);
+   *  seeded as the run-root `lockDrainTimeout` (default {@link LOCK_DRAIN_TIMEOUT}, as feature runs). */
+  lockDrainTimeout?: string;
   /** Optional explicit assignee for `human` nodes + escalation tasks (else candidate-group routed). */
   escalationAssignee?: string | null;
   /** Optional candidate group for the run's escalation tasks (issue #1189), seeded as the run-root
@@ -127,7 +131,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   activationGuidance?: (nodeId: string, repo: string | null, element: string) => { text: string };
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "lockDrainTimeout" | "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -600,6 +604,8 @@ async function deployAndStart(
     // bounds a node's whole retry budget; this seeds the shared `agentSlaTimeout` knob so any
     // agent cell modelled with the fleet-wide SLA boundary resolves it too.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    // Bound on every agent step's repo-lock wait (issue #1362): the compiled `<el>_ldBe` drain boundary.
+    lockDrainTimeout: options.lockDrainTimeout?.trim() || LOCK_DRAIN_TIMEOUT,
     // Opt-in escalation steward (issue #889): seeded as a run-root variable so every node's
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).

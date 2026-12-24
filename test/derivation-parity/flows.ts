@@ -357,6 +357,14 @@ export const PORTS: readonly PortEntry[] = [
     blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
   },
   {
+    model: "lock-drain-gate",
+    blockedReason:
+      "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +
+      "cell holding the human lock-drain-escalation user task (issue #1362), called by compiled " +
+      "delivery-graph agent steps through callActivity; not yet ported to a @nanobpm/workflow " +
+      "`defineFlow` with whole-model parity (its user-task assignment and ioMappings need a faithful port).",
+  },
+  {
     model: "wait-probe",
     blockedReason:
       `${MULTI_START_END_BLOCK} (wait-probe: 2 starts, 2 ends counting its embedded poll-loop ` +

@@ -23,7 +23,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { DELIVERY_HUMAN_PROCESS_ID, deliveryHumanNodeTaskId } from "./deliveryHuman.ts";
@@ -676,6 +676,33 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
+      }),
+    );
+  }
+
+  // Issue #1362: an agent step whose repo-lock wait outlived its drain timeout parks in a CHILD
+  // `${LOCK_DRAIN_GATE_PROCESS_ID}` instance (called from `<el>_lockDrain`). Attribute its task/incident
+  // to the calling node through the gate's `nodeElement` input, re-keyed onto `<el>_lockDrain`.
+  const draining = new Set(
+    page(activeElements)
+      .filter((e) => e.elementId.endsWith("_lockDrain"))
+      .map((e) => e.elementId.slice(0, -"_lockDrain".length))
+      .filter((el) => agentEls.has(el)),
+  );
+  if (draining.size > 0) {
+    const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: LOCK_DRAIN_GATE_PROCESS_ID, state: "ACTIVE" }));
+    await Promise.all(
+      page(children).map(async (child) => {
+        const ck = String(child.processInstanceKey);
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, draining);
+        if (el === null) return;
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_lockDrain` });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_lockDrain` });
       }),
     );
   }

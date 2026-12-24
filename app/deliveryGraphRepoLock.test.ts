@@ -8,11 +8,12 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
-import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
+import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -673,4 +674,79 @@ test("issue #1798: a converge connector that times out hands its hold off on Con
     // The repo is free: an exclusive is granted immediately (no leaked holder).
     assert((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, "no leaked hold blocks an exclusive");
   });
+});
+
+// Issue #1362: the step's lock wait is bounded by `lockDrainTimeout`, raising the SAME human-only
+// `lock-drain-escalation` task feature runs raise (#1318), parked in the callable lock-drain-gate.
+async function drainEscalation(app: App, timeout: string): Promise<{ run: Awaited<ReturnType<typeof runDeliveryGraph>>; task: { userTaskKey: string; elementId: string; processInstanceKey?: unknown } }> {
+  await queueExclusive(app);
+  const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main", lockDrainTimeout: timeout });
+  assert(run.ok, JSON.stringify(run));
+  type Task = { userTaskKey: string; elementId: string; state?: string; processInstanceKey?: unknown };
+  let task: Task | undefined;
+  for (let i = 0; i < 10 && task === undefined; i++) {
+    await app.engine.drain();
+    task = ((await app.engine.searchUserTasks({})) as Task[]).find((t) => t.elementId === "lock-drain-escalation" && t.state !== "COMPLETED");
+    if (task === undefined) await app.engine.advanceTime(61_000);
+  }
+  assert(task, "the drain timeout escalated to the human lock-drain task");
+  return { run, task };
+}
+
+test("issue #1362: a graph step's lock wait past lockDrainTimeout escalates; keep waiting re-arms it and a grant resumes", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT2M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    assertEquals(ran, 0, "a timed-out wait dispatches no agent job");
+    assertEquals(rowOf(app, stepKey)?.state, "queued", "the step keeps its queue position while a human decides");
+    await app.engine.completeUserTask(task.userTaskKey, { resolution: "wait" });
+    await app.engine.drain();
+    assertEquals(rowOf(app, stepKey)?.state, "queued", "keep waiting re-enters the wait");
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the re-armed wait resumes on grant");
+  });
+});
+
+test("issue #1362: abandoning a graph step's drain escalation leaves the lock queue and skips the step", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    await app.engine.completeUserTask(task.userTaskKey, { resolution: "abandon" });
+    await app.engine.drain();
+    assertEquals(rowOf(app, stepKey)?.state, "released", "the abandoned step left the lock queue");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldMark" && f.to === "n0_clSkipCt"), "the abandon skips the step through the skip contract");
+    // Free the repo: the abandoned step must never start its agent job.
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    await app.engine.drain();
+    assertEquals(ran, 0, "an abandoned step dispatches no agent job");
+  });
+});
+
+test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {
+  const compiled = await compileDeliveryGraphSemantic(oneStep());
+  assert(compiled.ok, "compile");
+  const xml = compiled.semanticBpmn;
+  assert(/<bpmn:boundaryEvent id="n0_ldBe"[^>]*attachedToRef="n0_lock">/.test(xml), "drain boundary on the lock subprocess");
+  assert(!/<bpmn:boundaryEvent id="n0_ldBe"[^>]*cancelActivity/.test(xml), "interrupting (the default)");
+  assert(xml.includes(`processId="${LOCK_DRAIN_GATE_PROCESS_ID}"`), "calls the shared lock-drain gate");
+  assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
 });
