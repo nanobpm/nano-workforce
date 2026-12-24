@@ -137,11 +137,12 @@ function inlineText(tokens: MdToken[] | undefined): string {
  * the Markdown left after dropping its comments and tags. */
 function ownText(t: MdToken, links: Links): string {
   if (t.type !== "html") return inlineText(kids(t));
-  const src = t.raw.replace(/<!--[\s\S]*?(?:-->|$)/g, (m) => ` ${nl(m)}`).replace(/<[^>]*>/g, (m) => ` ${nl(m)}`);
-  // Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
+  // Re-lex the original source as inline Markdown: the lexer, not a regex, decides what is HTML
+  // (quoted `>` in attributes), code (a `<!--` in a code span) or an autolink, and `inlineText`
+  // drops the HTML and code tokens. Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
   const lexer = new marked.Lexer({ gfm: true });
   Object.assign(lexer.tokens.links, links);
-  return inlineText(lexer.inlineTokens(src));
+  return inlineText(lexer.inlineTokens(t.raw));
 }
 
 /** Every task-list item's own text (nested lists excluded), walking lists at any depth. */

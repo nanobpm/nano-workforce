@@ -245,4 +245,9 @@ test("parseTaskListRefs: code spans, HTML comments and escapes never adopt (issu
   assertEquals(parseTaskListRefs("- [ ] #2 `x\ny` #3", "o/r"), [2]);
   assertEquals(parseTaskListRefs("- [ ] <!--\n  --> #6", "o/r"), []);
   assertEquals(parseTaskListRefs("- [ ] <!-- note --> [child][ref]\n\n[ref]: https://github.com/o/r/issues/6", "o/r"), [6]);
+  // The comment-prefixed item is lexed as Markdown, not regex-stripped: a quoted `>` in an attribute
+  // keeps `#5` hidden, an autolink still counts, and a `<!--` in a code span is code, not a comment.
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> <span title=\"a > #5\">label</span> #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> <https://github.com/o/r/issues/6>", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> `<!--` #6", "o/r"), [6]);
 });
