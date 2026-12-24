@@ -308,7 +308,10 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
             return new Proxy(tbl, {
               get(ti, p, r) {
                 if (p !== "update") return Reflect.get(ti, p, r);
-                return async () => {
+                const update = Reflect.get(ti, p, r) as (key: unknown, patch: Record<string, unknown>) => Promise<unknown>;
+                // Fail ONLY A's terminal converged bookkeeping write; forward every other update.
+                return async (key: unknown, patch: Record<string, unknown>) => {
+                  if (key !== A || patch?.status !== "converged") return update.call(ti, key, patch);
                   failedUpdate = true;
                   throw new Error("transient: data layer unavailable mid-finalize");
                 };
@@ -333,10 +336,13 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
   assertEquals(bAfterFailure, "queued", "B stayed queued between the failed attempt and its retry");
   assertEquals(await t.engine.searchIncidents({ processInstanceKey: a }), []);
   assertEquals(t.called("pr.finalize", A), 2, "the engine retried the partially-written finalize once");
+  assertEquals(t.called("pr.scope-rulings-check", A), 1, "a job retry (not a reclassification loop) re-ran finalize");
+  assertEquals(t.seen["senior:scope-classify"].filter((v) => v.prKey === A).length, 1, "no reclassification after the partial write");
   assertEquals(t.convergedRounds(A), 1, "the retry reused the partial round: exactly one converged round");
   assertEquals(t.prRow(A).status, "converged");
   assertEquals(t.called("lock.release", A), 1, "exactly one lock release");
   assertEquals(t.lock(A)?.state, "released");
   assertEquals(t.lock(B)?.state, "released", "the waiter was granted after A's terminal release, and converged");
+  assertEquals(t.prRow(B).status, "converged", "the granted waiter actually ran to convergence");
   assert(t.completed(a), "the run completed");
 });
