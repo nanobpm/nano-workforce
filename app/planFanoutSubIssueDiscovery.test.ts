@@ -68,3 +68,57 @@ test("the planner receives the discovered adopted tasks and the sub-issue brief"
   assert(typeof planned[0].appendPrompt === "string");
   assertStringIncludes(String(planned[0].appendPrompt), "SUB-ISSUE BRIEF");
 });
+
+test("a plan revision re-runs sub-issue discovery before the next plan attempt", async () => {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([model("plan-fanout"), model("issue-claim-gate")]);
+  const order: string[] = [];
+  let discoveries = 0;
+  await engine.registerWorker("pr.issue-claim", () => ({ claimOutcome: "claimed", claimHolders: "", issueClaimedByUs: true, claimTakeover: false }));
+  await engine.registerWorker("lock.acquire", () => ({ lockGranted: true }));
+  await engine.registerWorker("pr.ensure-base-branch", () => (order.push("ensure"), { baseBranchResult: "exists" }));
+  await engine.registerWorker("pr.discover-sub-issues", () => {
+    order.push("discover");
+    discoveries += 1;
+    return { adoptedTasks: [], subIssueCount: 0, subIssueBrief: `\n\nBRIEF-${discoveries}` };
+  });
+  const planned: Record<string, unknown>[] = [];
+  let resolveSecond: () => void = () => {};
+  const secondP = new Promise<void>((r) => {
+    resolveSecond = r;
+  });
+  await engine.registerWorker("senior:plan", (job) => {
+    order.push("plan");
+    planned.push(vars(job));
+    if (planned.length === 2) resolveSecond();
+    return { tasks: [], note: "" };
+  });
+  // The first plan has a task and goes to review, which rejects it (the revise path); the second
+  // plan is empty and parks on the empty-plan user task, keeping the instance live and idle.
+  let recorded = 0;
+  await engine.registerWorker("pr.record-plan", () => ({ taskCount: ++recorded === 1 ? 1 : 0 }));
+  await engine.registerWorker("senior:plan-review", () => ({ verdict: "revise" }));
+  await engine.registerWorker("pr.record-plan-review", () => ({ planApproved: false, planEscalated: false, planFindings: "fix it" }));
+  await engine.createInstance({
+    processDefinitionId: "plan-fanout",
+    awaitCompletion: false,
+    variables: {
+      planKey: "o/r#1",
+      repo: "o/r",
+      issue: "o/r#1",
+      issueNumber: 1,
+      issueUrl: "https://github.com/o/r/issues/1",
+      escalationSlaTimeout: "PT1H",
+      agentSlaTimeout: "PT1H",
+      capsWaitTimeout: "PT1H",
+      lockDrainTimeout: "PT1H",
+      baseBranch: "main",
+      readinessProbes: null,
+      planFindings: null,
+    },
+  });
+  await Promise.race([secondP, new Promise((_, rej) => setTimeout(() => rej(new Error("second plan never ran")), 20000))]);
+  assertEquals(order, ["ensure", "discover", "plan", "discover", "plan"]);
+  assertStringIncludes(String(planned[1].appendPrompt), "BRIEF-2");
+});

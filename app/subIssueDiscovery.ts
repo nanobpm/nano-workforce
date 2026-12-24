@@ -42,7 +42,16 @@ const CHECKLIST_LINE = /^\s*[-*+]\s+\[[ xX]\]\s+(.*)$/;
 export function parseTaskListRefs(body: string | null | undefined, repo: string): number[] {
   const out: number[] = [];
   const self = repo.toLowerCase();
+  let fence: string | null = null;
   for (const line of (body ?? "").split(/\r?\n/)) {
+    // Skip fenced code blocks (``` or ~~~): a Markdown example checklist is not a child issue.
+    const f = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (f) {
+      if (fence === null) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
     const m = line.match(CHECKLIST_LINE);
     if (!m) continue;
     for (const tok of m[1].match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {

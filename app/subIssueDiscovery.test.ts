@@ -54,6 +54,11 @@ test("task-list refs in the body are adopted (same repo only, PRs ignored), unio
   assertEquals(d.subIssueCount, 3);
 });
 
+test("parseTaskListRefs: checklist lines inside fenced code blocks are ignored", () => {
+  const body = "- [ ] #2\n```md\n- [ ] #7\n```\n~~~\n- [ ] #8\n```\n- [ ] #9\n~~~\n- [ ] #3";
+  assertEquals(parseTaskListRefs(body, "o/r"), [2, 3]);
+});
+
 test("parseTaskListRefs: only checklist lines, same repo, deduped", () => {
   assertEquals(parseTaskListRefs("- [ ] #3 and #4\n- [ ] #3\n#9\n- [ ] x/y#5\n- [ ] https://github.com/o/r/issues/6", "o/r"), [3, 4, 6]);
 });
