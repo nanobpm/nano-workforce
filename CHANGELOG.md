@@ -1,3 +1,13 @@
+## [0.343.0](https://github.com/nanobpm/nano-workforce/compare/v0.342.1...v0.343.0) (2026-12-24)
+
+### Features
+
+* **review:** one per-repo review guide shared by Copilot and every nwf reviewer ([#1961](https://github.com/nanobpm/nano-workforce/issues/1961)) ([0caa839](https://github.com/nanobpm/nano-workforce/commit/0caa839ef0c42265b7775ef7c8a1340a757a6368)), closes [#1948](https://github.com/nanobpm/nano-workforce/issues/1948)
+
+### Documentation
+
+* **agents:** slim AGENTS.md to what agents can't learn from code or gates ([#1955](https://github.com/nanobpm/nano-workforce/issues/1955)) ([7677f49](https://github.com/nanobpm/nano-workforce/commit/7677f49d7b5c4970f27ca91d58a04e2bf03f3837)), closes [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949) [#1949](https://github.com/nanobpm/nano-workforce/issues/1949)
+
 ## [0.342.1](https://github.com/nanobpm/nano-workforce/compare/v0.342.0...v0.342.1) (2026-12-24)
 
 ### Bug Fixes
