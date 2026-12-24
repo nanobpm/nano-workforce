@@ -64,25 +64,21 @@ export interface ReviewMetrics {
   readonly roundsToConverge: number | null;
 }
 
-/** Rounds to converge for the PR's CURRENT convergence run: the round number of that run's latest
- * `converged` round, null while the current run has not converged. A resubmission starts a fresh run
- * (new `process_instance_key`, `current_round` reset to 1), so rounds of an EARLIER run never count.
- * `rounds` must be in insertion (id) order; the current run is the trailing segment sharing the last
- * row's `run` key and never resetting its round number (the reset also separates legacy NULL-key
- * runs). Pure. */
+/** Rounds to converge for the PR's CURRENT convergence run, derived from the AUTHORITATIVE convergence
+ * state (the `pull_requests` row), never from history insertion order: null unless the PR is converged
+ * now (`converged_at` set — a resubmission clears it), else the highest `converged` round recorded BY
+ * the current run (`process_key`). Rows from any other run — earlier runs, or a delayed late write
+ * from an old instance — never count. A legacy row with no run key matches only a legacy (NULL-key)
+ * current run. Pure. */
 export function roundsToConverge(
   rounds: readonly { roundNo: number; status: string | null; run?: string | null }[],
+  current: { readonly run: string | null; readonly converged: boolean },
 ): number | null {
-  const last = rounds.at(-1);
-  if (last === undefined) return null;
-  const run = last.run ?? null;
+  if (!current.converged) return null;
   let out: number | null = null;
-  for (let i = rounds.length - 1; i >= 0; i--) {
-    const r = rounds[i];
-    if ((r.run ?? null) !== run) break;
-    if (r.status === "converged" && (out === null || r.roundNo > out)) out = r.roundNo;
-    const prev = rounds[i - 1];
-    if (prev !== undefined && prev.roundNo > r.roundNo) break;
+  for (const r of rounds) {
+    if ((r.run ?? null) !== current.run || r.status !== "converged") continue;
+    if (out === null || r.roundNo > out) out = r.roundNo;
   }
   return out;
 }

@@ -113,22 +113,31 @@ test("review metrics: findings per reviewed head split nit vs. fix, plus rounds 
   assert.equal(m.roundsToConverge, 3);
   assert.equal(reviewMetrics(null).findings, 0);
   assert.equal(reviewMetrics(null).nitShare, 0);
-  assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }, { roundNo: 4, status: "converged" }]), 4);
-  assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }]), null);
-  assert.equal(roundsToConverge([]), null);
+  const legacy = { run: null, converged: true };
+  assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }, { roundNo: 4, status: "converged" }], legacy), 4);
+  assert.equal(roundsToConverge([{ roundNo: 1, status: "addressed" }], legacy), null);
+  assert.equal(roundsToConverge([], legacy), null);
 });
 
-test("roundsToConverge counts only the current convergence run (resubmission resets the round)", () => {
+test("roundsToConverge derives from the authoritative current run, not history order", () => {
   const prior = [
     { roundNo: 1, status: "addressed", run: "p1" },
     { roundNo: 8, status: "converged", run: "p1" },
   ];
   // Current run converged at round 2: the prior run's 8 must not win.
-  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }, { roundNo: 2, status: "converged", run: "p2" }]), 2);
-  // Current run still unconverged: null, not the prior run's 8.
-  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }]), null);
-  // Legacy rows with no run key: a round-number reset still separates the runs.
-  assert.equal(roundsToConverge([{ roundNo: 8, status: "converged" }, { roundNo: 1, status: "addressed" }]), null);
+  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }, { roundNo: 2, status: "converged", run: "p2" }], { run: "p2", converged: true }), 2);
+  // Just resubmitted (converged_at cleared, no new round yet): null, not the prior run's 8.
+  assert.equal(roundsToConverge(prior, { run: "p2", converged: false }), null);
+  // Current run still unconverged: null.
+  assert.equal(roundsToConverge([...prior, { roundNo: 1, status: "addressed", run: "p2" }], { run: "p2", converged: false }), null);
+  // A delayed old-run round 8 inserted AFTER the current run's rows must not replace its round 2.
+  assert.equal(
+    roundsToConverge(
+      [{ roundNo: 1, status: "addressed", run: "p2" }, { roundNo: 2, status: "converged", run: "p2" }, { roundNo: 8, status: "converged", run: "p1" }],
+      { run: "p2", converged: true },
+    ),
+    2,
+  );
 });
 
 test("the sync script refreshes a drifted guide block in a reviewer prompt only", async () => {

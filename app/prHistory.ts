@@ -46,6 +46,7 @@ interface EscalationRow {
 interface PrKeyRow {
   pr_key: string;
   process_key: string | null;
+  converged_at?: string | null;
 }
 
 /** One round in a PR's timeline: its status transition/outcome, owning worker, and timestamps. */
@@ -98,6 +99,7 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
   const roundRows = (await rounds(data).find({ pr_key: prKey })).sort(
     (a, b) => a.round_no - b.round_no || a.id - b.id,
   );
+  const prRow = (await prs(data).find({ pr_key: prKey }))[0];
   const escRows = (await escs(data).find({ pr_key: prKey })).sort((a, b) => a.id - b.id);
   const projected = roundRows.map((r) => ({
       roundNo: r.round_no,
@@ -110,11 +112,10 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
   return {
     prKey,
     rounds: projected,
-    // Insertion (id) order with run identity, so only the CURRENT convergence run counts.
+    // Authoritative current-run state (the PR row), never history insertion order (issue #1948).
     roundsToConverge: roundsToConverge(
-      [...roundRows]
-        .sort((a, b) => a.id - b.id)
-        .map((r) => ({ roundNo: r.round_no, status: r.status ?? null, run: r.process_instance_key ?? null })),
+      roundRows.map((r) => ({ roundNo: r.round_no, status: r.status ?? null, run: r.process_instance_key ?? null })),
+      { run: prRow?.process_key ?? null, converged: prRow?.converged_at != null },
     ),
     escalations: escRows.map((e) => ({
       roundNo: e.round_no,
