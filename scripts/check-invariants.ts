@@ -13,10 +13,11 @@
 //
 // The hygiene denylist is CONFIGURABLE and never committed with real values: generic built-in
 // pattern (tailnet `*.ts.net` domains) plus operator-supplied regexes from
-// `NWF_HYGIENE_DENYLIST` (newline/comma-separated) or the file named by `NWF_HYGIENE_DENYLIST_FILE`.
+// `NWF_HYGIENE_DENYLIST` (one regex per line) or the file named by `NWF_HYGIENE_DENYLIST_FILE`.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 export interface Finding {
@@ -117,7 +118,12 @@ export function checkNoCancelActivityTrue(file: string, text: string): Finding[]
 const MESSAGE_SUBSCRIBERS = /<bpmn:(intermediateCatchEvent|boundaryEvent|receiveTask)\b[^>]*>([\s\S]*?)<\/bpmn:\1>/g;
 export function checkMessageEnvelopeScalar(file: string, text: string): Finding[] {
   const shapes = new Map<string, string>();
-  for (const m of text.matchAll(/<nano:shape\s+id="([^"]+)"[^>]*>([\s\S]*?)<\/nano:shape>/g)) shapes.set(m[1], m[2]);
+  // A self-closing `<nano:shape … />` has no fields; match it as its own alternative so it never
+  // swallows the NEXT paired shape's body under its own id.
+  for (const m of text.matchAll(/<nano:shape\b([^>]*?)(?:\/>|>([\s\S]*?)<\/nano:shape>)/g)) {
+    const id = /\bid="([^"]+)"/.exec(m[1]);
+    if (id) shapes.set(id[1], m[2] ?? "");
+  }
   // A message's envelope may sit on the referenced <bpmn:message> (resolved via messageRef) rather
   // than inside the subscribing element, so check both.
   const messages = new Map<string, string>();
@@ -180,19 +186,24 @@ export function badgeColumns(page: unknown): Array<{ table: string; field: strin
   return out;
 }
 
-/** Does any migration declare `<table>.<field>` as `INTEGER … DEFAULT 0`? */
+/** Which `<table>.<field>` columns are `INTEGER … DEFAULT 0` in the FINAL migrated schema? Derived by
+ *  applying the migrations (in order) to an in-memory SQLite DB and reading the resulting schema, so a
+ *  later migration that rebuilds a column as nullable (merged migrations are immutable) clears it. */
 export function intDefaultZeroColumns(migrationsSql: string): Set<string> {
   const out = new Set<string>();
-  const sql = migrationsSql.replace(/--[^\n]*/g, "");
-  const colRe = /^\s*"?(\w+)"?\s+INTEGER\b[^,]*?\bDEFAULT\s+\(?0\)?/i;
-  for (const m of sql.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?\s*\(([\s\S]*?)\);/gi)) {
-    for (const col of m[2].split(",")) {
-      const c = colRe.exec(col);
-      if (c) out.add(`${m[1]}.${c[1]}`);
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(migrationsSql);
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all();
+    for (const t of tables) {
+      const table = String(t.name);
+      for (const c of db.prepare("SELECT name, type, dflt_value FROM pragma_table_info(?)").all(table)) {
+        const dflt = c.dflt_value === null ? "" : String(c.dflt_value).replace(/[()\s]/g, "");
+        if (/^INTEGER\b/i.test(String(c.type)) && dflt === "0") out.add(`${table}.${String(c.name)}`);
+      }
     }
-  }
-  for (const m of sql.matchAll(/ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+(?:COLUMN\s+)?"?(\w+)"?\s+INTEGER\b[^;]*?\bDEFAULT\s+\(?0\)?/gi)) {
-    out.add(`${m[1]}.${m[2]}`);
+  } finally {
+    db.close();
   }
   return out;
 }
@@ -214,11 +225,12 @@ export function checkBadgeColumns(file: string, page: unknown, intZero: Set<stri
  *  from the operator's uncommitted denylist (`NWF_HYGIENE_DENYLIST` / `NWF_HYGIENE_DENYLIST_FILE`). */
 export const BUILTIN_HYGIENE_PATTERNS: readonly RegExp[] = [/\b(?![a-z0-9.-]*example)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b/i];
 
-/** Parse the operator denylist (newline/comma-separated regexes; `#` comments). */
+/** Parse the operator denylist: ONE regex per line (`#` comments). Lines only — a comma is a legal
+ *  regex character (`host[0-9]{1,3}`), so it is never a separator. */
 export function parseDenylist(raw: string | undefined): RegExp[] {
   if (!raw) return [];
   return raw
-    .split(/[\n,]/)
+    .split(/\r?\n/)
     .map((s) => s.trim())
     .filter((s) => s !== "" && !s.startsWith("#"))
     .map((s) => new RegExp(s, "i"));
@@ -238,7 +250,12 @@ export function checkHygiene(file: string, text: string, patterns: readonly RegE
   return out;
 }
 
-// ── driver ────────────────────────────────────────────────────────────────────────────────────────
+// ── driver ──────────────────────────────────────────────────────────────────────────────────────
+/** Every test file the repo runs under node --test: unit (`.test.ts`), e2e (`.e2e.ts`) and the
+ *  released-gateway suite (`e2e/gateway/*.gateway.ts`, run by `npm run e2e:gateway`). */
+export function isTestFile(f: string): boolean {
+  return /\.(test|e2e|gateway)\.ts$/.test(f);
+}
 // Files exempt from the hygiene scan: this gate (its own patterns) and binary/lock artefacts.
 const HYGIENE_EXEMPT = [/^scripts\/check-invariants(\.test)?\.ts$/, /package-lock\.json$/, /\.(png|jpe?g|gif|webp|ico|woff2?|wasm|sqlite)$/i];
 
@@ -249,7 +266,7 @@ export function runAll(root: string, env: NodeJS.ProcessEnv = process.env): Find
   const findings: Finding[] = [];
 
   for (const f of tracked.filter(exists)) {
-    if (/\.(test|e2e)\.ts$/.test(f) || /^\.github\/workflows\/.*\.ya?ml$/.test(f) || f === "package.json") {
+    if (isTestFile(f) || /^\.github\/workflows\/.*\.ya?ml$/.test(f) || f === "package.json") {
       if (f !== "scripts/check-invariants.test.ts") findings.push(...checkNoTestRetries(f, read(f)));
     }
     if (/^resources\/processes\/.*\.bpmn$/.test(f)) {

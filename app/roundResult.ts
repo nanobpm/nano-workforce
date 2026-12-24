@@ -36,7 +36,10 @@ export function validateRoundResult(vars: { status?: unknown; question?: unknown
   // must be valid.
   if (status === undefined || status === null || (typeof status === "string" && status.trim() === "")) return "addressed";
   if (typeof status !== "string") throw new InvalidRoundResultError("`status` is not a string");
-  const s = status.trim();
+  // Exact tokens only: the gw-status gateway and app/roundProgress.ts compare `status` without
+  // trimming, so a padded token (" waiting ") would be recorded here but routed as something else.
+  if (status !== status.trim()) throw new InvalidRoundResultError(`padded status \`${JSON.stringify(status)}\``);
+  const s = status;
   if (s === "needs_input" || s === "blocked") {
     if (typeof question !== "string" || question.trim() === "") {
       throw new InvalidRoundResultError(`status \`${s}\` without a \`question\``);

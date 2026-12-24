@@ -217,6 +217,7 @@
           <nano:extend name="escalationId" type="integer" optional="true" />
           <nano:extend name="escalated" type="boolean" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
+          <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="workspaceFaultEscalate" type="boolean" optional="true" />
           <nano:extend name="workspaceFaultCount" type="integer" optional="true" />
           <nano:extend name="workspaceFaultHosts" type="string" optional="true" />

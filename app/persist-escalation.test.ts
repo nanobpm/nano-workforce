@@ -1,3 +1,4 @@
+import { validateRoundResult } from "./roundResult.ts";
 // Red/green regression for pr.persist-escalation's round-recording (PR #32 review).
 //
 // The "review stalled" timer arm runs *after* `persist-round` has already inserted an
@@ -294,6 +295,9 @@ test("an auth-fault escalation on a round the supervisor pushed is auto-resolved
   const out = await handler(job as any, app as any);
   assertEquals((out as any).escalated, false, "re-enters the review loop instead of paging");
   assertEquals(inserts.escalations.length, 0, "no escalation row opened");
+  // Issue #1951: the suppressed outcome is normalized so re-entry into pr.persist-round records it.
+  assertEquals((out as any).status, "addressed");
+  assertEquals(validateRoundResult({ status: (out as any).status, question }), "addressed");
   // Without a successful supervisor push the same question is a real escalation (fail closed).
   const second = fakeApp();
   const out2 = await handler({ variables: { prKey: "o/r#1", round: 3, status: "needs_input", question } } as any, second.app as any);

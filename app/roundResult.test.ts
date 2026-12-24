@@ -4,7 +4,12 @@ import { InvalidRoundResultError, validateRoundResult } from "./roundResult.ts";
 
 test("accepts addressed and waiting", () => {
   assert.equal(validateRoundResult({ status: "addressed" }), "addressed");
-  assert.equal(validateRoundResult({ status: " waiting " }), "waiting");
+  assert.equal(validateRoundResult({ status: "waiting" }), "waiting");
+});
+
+test("fails closed on a padded status token (gateways compare exactly)", () => {
+  assert.throws(() => validateRoundResult({ status: " waiting " }), /padded status/);
+  assert.throws(() => validateRoundResult({ status: "addressed\n" }), /padded status/);
 });
 
 test("an absent status is a husk, recorded as addressed for progress-check's bounded retry", () => {

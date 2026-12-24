@@ -12,6 +12,7 @@ import {
   checkNoTestRetries,
   formatFinding,
   intDefaultZeroColumns,
+  isTestFile,
   parseDenylist,
 } from "./check-invariants.ts";
 
@@ -61,14 +62,14 @@ test("badge-not-int-default-0: red on INTEGER DEFAULT 0, green on nullable", () 
   assert.deepEqual(badgeColumns(grid), [{ table: "t", field: "flag" }]);
   const red = intDefaultZeroColumns("CREATE TABLE t (id TEXT, flag INTEGER NOT NULL DEFAULT 0);");
   assert.equal(checkBadgeColumns("p.page.json", page, red).length, 1);
-  assert.equal(checkBadgeColumns("p.page.json", page, intDefaultZeroColumns("ALTER TABLE t ADD COLUMN flag INTEGER DEFAULT 0;")).length, 1);
-  assert.equal(checkBadgeColumns("p.page.json", page, intDefaultZeroColumns("ALTER TABLE t ADD COLUMN flag INTEGER;")).length, 0);
+  assert.equal(checkBadgeColumns("p.page.json", page, intDefaultZeroColumns("CREATE TABLE t (id TEXT); ALTER TABLE t ADD COLUMN flag INTEGER DEFAULT 0;")).length, 1);
+  assert.equal(checkBadgeColumns("p.page.json", page, intDefaultZeroColumns("CREATE TABLE t (id TEXT); ALTER TABLE t ADD COLUMN flag INTEGER;")).length, 0);
 });
 
 test("public-artefact-hygiene: built-in tailnet pattern plus an uncommitted operator denylist", () => {
   assert.equal(checkHygiene("a.md", "see https://box.corp.ts.net/x", BUILTIN_HYGIENE_PATTERNS).length, 1);
   assert.equal(checkHygiene("a.md", "see https://agents.example.ts.net/x", BUILTIN_HYGIENE_PATTERNS).length, 0);
-  const deny = parseDenylist("# comment\nsecret-host, 203\\.0\\.113\\.7");
+  const deny = parseDenylist("# comment\nsecret-host\n203\\.0\\.113\\.7");
   assert.equal(checkHygiene("a.md", "ssh secret-host", deny).length, 1);
   assert.equal(checkHygiene("a.md", "addr 203.0.113.7", deny).length, 1);
   assert.equal(checkHygiene("a.md", "the engine host at localhost", deny).length, 0);
@@ -84,4 +85,30 @@ test("every finding states the rule, why, and the fix", () => {
 test("no-dotted-agenttask-io: the compiler refuses a dotted target at emission", () => {
   assert.throws(() => assertNotDottedAgentTaskTarget("io.nanobpm.agentTask.branch.create"), /dotted ioMapping target/);
   assert.doesNotThrow(() => assertNotDottedAgentTaskTarget("boundFacts"));
+});
+
+test("hygiene denylist: one regex per line, commas inside a regex are preserved", () => {
+  const deny = parseDenylist("host[0-9]{1,3}\r\nother");
+  assert.equal(deny.length, 2);
+  assert.equal(checkHygiene("a.md", "ssh host42", deny).length, 1);
+});
+
+test("message-envelope-scalar: a self-closing shape never swallows the next paired shape", () => {
+  const bpmn =
+    '<nano:shape id="Empty" name="e" /><nano:shape id="Msg" name="m"><nano:extend name="a" type="string" list="true" /></nano:shape>' + catchEvent;
+  assert.equal(checkMessageEnvelopeScalar("p.bpmn", bpmn).length, 1);
+});
+
+test("badge-not-int-default-0: derived from the FINAL schema — a later nullable rebuild clears it", () => {
+  const first = "CREATE TABLE t (id TEXT, flag INTEGER NOT NULL DEFAULT 0);";
+  assert.ok(intDefaultZeroColumns(first).has("t.flag"));
+  const rebuilt = `${first}\nALTER TABLE t DROP COLUMN flag;\nALTER TABLE t ADD COLUMN flag INTEGER;`;
+  assert.ok(!intDefaultZeroColumns(rebuilt).has("t.flag"));
+  assert.ok(intDefaultZeroColumns("CREATE TABLE u (n INTEGER DEFAULT (0));").has("u.n"));
+});
+
+test("no-test-retries driver: the released-gateway suite is scanned too", () => {
+  assert.ok(isTestFile("e2e/gateway/boot.gateway.ts"));
+  assert.ok(isTestFile("app/x.test.ts") && isTestFile("e2e/y.e2e.ts"));
+  assert.ok(!isTestFile("app/x.ts"));
 });

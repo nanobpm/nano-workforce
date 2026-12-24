@@ -227,6 +227,11 @@ const handler: AppJobHandler<In> = async (job, app) => {
   };
   const pre = escalationRejection(await app.data.table<PrFenceRow>("pull_requests", "pr_key").get(prKey), pik);
   if (pre !== null) return reject(pre);
+  // Issue #1193 / #1951: a SUPPRESSED auth-fault escalation (the supervisor already pushed the round)
+  // re-enters the loop via `f_escReenter` and reaches pr.persist-round, which fails closed on a
+  // needs_input/blocked status. Normalize the explicitly suppressed outcome here — the round's commit
+  // IS on the remote, so it is an `addressed` round — while a malformed result still fails closed there.
+  if (disposition === "transient" && (rawStatus === "needs_input" || rawStatus === "blocked")) return { ...NOT_ESCALATED, status: "addressed" };
   if (disposition !== "decision-required" || question === undefined) return NOT_ESCALATED;
   // Issue #1548: `pr.workspace-fault` routed a streak of no-workspace rounds here — a distinct
   // infrastructure escalation, and those rounds are NOT review rounds (no round row).

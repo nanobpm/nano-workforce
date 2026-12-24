@@ -89,6 +89,8 @@ jobs:
       # operator denylist supplied via NWF_HYGIENE_DENYLIST, never committed with real values).
       - name: Check repo invariants
         run: npm run check:invariants
+        env:
+          NWF_HYGIENE_DENYLIST: ${{ secrets.NWF_HYGIENE_DENYLIST }}
 
       # MCP tool-schema gate (epic #605, S0): every projected (non-`x-mcp`) request-body operation
       # must carry a self-contained, `$ref`-free inline `body` schema — the runtime projector copies
