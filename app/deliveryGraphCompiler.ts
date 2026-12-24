@@ -3166,9 +3166,14 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
  * it parks on the SAME human-only `lock-drain-escalation` task feature.bpmn raises (issue #1318). */
 export const LOCK_DRAIN_GATE_PROCESS_ID = "lock-drain-gate";
 
-/** FEEL: the drain timeout bounding an agent step's repo-lock wait — the run's `lockDrainTimeout` when
- * seeded, else {@link LOCK_DRAIN_TIMEOUT} (the same bound and fallback feature.bpmn's `be_lock_drain` uses). */
-export const AGENT_LOCK_DRAIN_TIMEOUT_FEEL = `=if (is defined(lockDrainTimeout) and lockDrainTimeout != null) then lockDrainTimeout else "${LOCK_DRAIN_TIMEOUT}"`;
+/** FEEL: the drain timeout bounding agent step `el`'s repo-lock wait — the runner-seeded (and
+ * `isoDuration`-normalised) `nodeInputs.<el>.lock.drainTimeout`, else {@link LOCK_DRAIN_TIMEOUT} (the same
+ * bound and fallback feature.bpmn's `be_lock_drain` uses). Read from the node's own lock config, never a
+ * bare variable, so an agent emit named `lockDrainTimeout` cannot shadow it. */
+export function agentLockDrainTimeoutFeel(el: string): string {
+  const t = `nodeInputs.${el}.lock.drainTimeout`;
+  return `=if (is defined(${t}) and ${t} != null) then ${t} else "${LOCK_DRAIN_TIMEOUT}"`;
+}
 
 /** Issue #1362: the drainTimeout escalation of an agent step's repo-lock wait. An interrupting timer
  * boundary on `<el>_lock` calls {@link LOCK_DRAIN_GATE_PROCESS_ID}; the step keeps its queue row while the
@@ -3181,7 +3186,7 @@ function agentLockDrainLines(el: string, reservedTargets: readonly string[]): st
   return [
     `      <bpmn:boundaryEvent id="${el}_ldBe" name="Lock drain timeout" attachedToRef="${el}_lock">`,
     `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
-    `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(AGENT_LOCK_DRAIN_TIMEOUT_FEEL)}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockDrainTimeoutFeel(el))}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
     "      </bpmn:boundaryEvent>",
     `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
     "        <bpmn:extensionElements>",
@@ -3207,6 +3212,9 @@ function agentLockDrainLines(el: string, reservedTargets: readonly string[]): st
     `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
     "          <zeebe:ioMapping>",
     ...agentLockInputLines(el, "            "),
+    // A fenced PARK, not a final release: a stale pre-abandon acquire cannot requeue the row, but a later
+    // contract Retry (a newer acquire job) can, so a skipped step's Retry re-takes the lock.
+    `            <zeebe:input source="=true" target="park" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_ldAb</bpmn:incoming>`,

@@ -179,6 +179,22 @@ test("an expired wait's `__esc__wait` twin is classified as a timeout escalation
   assert.equal(landed?.state, "escalated");
 });
 
+test("issue #1362 review: a lock-drain gate task re-keyed onto `<el>_lockDrain` is a timeout escalation", () => {
+  const nodes = [{ id: "step", kind: "agent" as const, element: "n0", emits: [], dependsOn: [] }];
+  const out = deriveNodeProgress({
+    nodes,
+    processInstanceKey: PIK,
+    elements: [{ elementId: "n0", elementInstanceKey: "3", state: "ACTIVE" }],
+    variables: [],
+    userTasks: [{ userTaskKey: "u9", elementId: "n0_lockDrain" }],
+    incidents: [],
+  });
+  const step = out.find((n) => n.id === "step");
+  assert.equal(step?.escalation?.reason, "timeout");
+  assert.equal(step?.escalation?.elementId, "n0_lockDrain");
+  assert.equal(step?.state, "escalated");
+});
+
 test("a queue-wait `__esc__queue` twin is classified as a capacity escalation", () => {
   const out = deriveNodeProgress({
     nodes: NODES,

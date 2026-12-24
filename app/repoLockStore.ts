@@ -1089,6 +1089,17 @@ export async function releaseRepoLock(
       `UPDATE "repo_locks" SET "state" = '${target}'${fence}${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
       [...(input.park ? [input.jobKey ?? null] : []), ...(owner ? [owner] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],
     );
+    // A park of a run with no LIVE row (issue #1362 review: a drain abandon that interrupted the first
+    // acquire before it queued) still records the fenced PARKED row, so that stale acquire cannot later
+    // queue or take the lock, while a newer (post-park) acquire can.
+    if (input.park && res.changed === 0) {
+      await data.open().exec(
+        `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key","park_fence") VALUES (?,?,'shared','${PARKED}',?,NULL,?,?)
+         ON CONFLICT("repo","run_key") DO UPDATE SET "state" = '${PARKED}', "park_fence" = excluded."park_fence", "process_key" = COALESCE("repo_locks"."process_key", excluded."process_key")
+         WHERE "repo_locks"."state" = '${ADMITTED}'`,
+        [input.repo, input.runKey, ts, pk, input.jobKey ?? null],
+      );
+    }
     // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a
     // released tombstone for it — a row marks the run lock-aware, so it stops counting as a holder —
     // but only when it really is an implicit holder of this repo right now.

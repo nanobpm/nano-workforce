@@ -19,6 +19,7 @@ import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const GRAPH: DeliveryGraph = {
@@ -84,7 +85,7 @@ test("nodeInputs seeds the exact per-kind fields each node's subProcess ioMappin
   // Every agent node's appendPrompt is prefixed with the idempotency preflight (#551), then the
   // authored prompt, then the (emit-less) producer completion contract (#760) — this node declares no
   // emits, so the emit contract adds nothing but the status block still applies.
-  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT1350S", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false } });
+  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT1350S", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT } });
 
   const wait = byField((v) => "gateKey" in v);
   assertEquals(wait?.gateKey, "run-7:n3");

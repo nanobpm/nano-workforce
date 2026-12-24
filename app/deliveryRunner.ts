@@ -184,6 +184,9 @@ export interface AgentStepLock {
    * enrollment is durable (issue #1372 hand-off); the graph's terminal reconciliation
    * (`pollDeliveryGraphPhase`) or the cancel door is the backstop. */
   holdToEnd: boolean;
+  /** The `isoDuration`-normalised drain bound on this step's lock wait (issue #1362), read by the compiled
+   *  `<el>_ldBe` timer from here rather than a bare variable an agent emit could shadow. */
+  drainTimeout: string;
 }
 
 /** One issue an `agent` step claims (issue #1668): the repository, the number, and `owner/repo#N`. */
@@ -465,6 +468,8 @@ export async function prepareDeliveryGraph(
     probeTimeout: isoDuration(options.probeTimeout, DEFAULTS.probeTimeout),
     probePollEvery: isoDuration(options.probePollEvery, DEFAULTS.probePollEvery),
     escalationSlaTimeout: isoDuration(options.escalationSlaTimeout, DEFAULTS.escalationSlaTimeout),
+    // Issue #1362: the agent steps' repo-lock drain bound, seeded per step in `nodeInputs.<el>.lock`.
+    lockDrainTimeout: isoDuration(options.lockDrainTimeout, LOCK_DRAIN_TIMEOUT),
     escalationAssignee: options.escalationAssignee ?? null,
   };
   // Whether the run-level cadence is the built-in default (no valid dispatch override), so progress can
@@ -604,8 +609,6 @@ async function deployAndStart(
     // bounds a node's whole retry budget; this seeds the shared `agentSlaTimeout` knob so any
     // agent cell modelled with the fleet-wide SLA boundary resolves it too.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
-    // Bound on every agent step's repo-lock wait (issue #1362): the compiled `<el>_ldBe` drain boundary.
-    lockDrainTimeout: options.lockDrainTimeout?.trim() || LOCK_DRAIN_TIMEOUT,
     // Opt-in escalation steward (issue #889): seeded as a run-root variable so every node's
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
@@ -1031,7 +1034,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[], s
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; targetRepo?: string | null; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; lockDrainTimeout?: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; targetRepo?: string | null; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -1065,7 +1068,7 @@ function buildNodeInput(
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
       const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment`, runKey: ctx.runKey } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true }, ...agentStepClaim(basePrompt, ctx.claimRepo ?? ctx.lockRepo, ctx.runKey, ctx.element), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true, drainTimeout: isoDuration(ctx.lockDrainTimeout, LOCK_DRAIN_TIMEOUT) }, ...agentStepClaim(basePrompt, ctx.claimRepo ?? ctx.lockRepo, ctx.runKey, ctx.element), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });

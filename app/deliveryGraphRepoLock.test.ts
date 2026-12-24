@@ -218,10 +218,21 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");
-  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock", holdToEnd: false });
+  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT });
   const repoless = await prepareDeliveryGraph(oneStep(), { repoless: true, runKey: "rk" });
   assert(repoless.ok, "prepare repoless");
-  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock", holdToEnd: false });
+  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT });
+});
+
+test("issue #1362 review: a lockDrainTimeout override is normalised into the step's lock config; a malformed one falls back", async () => {
+  const drainOf = async (lockDrainTimeout: string) => {
+    const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk", lockDrainTimeout });
+    assert(prep.ok, "prepare");
+    return ((prep.prepared.nodeInputs.n0 as { lock?: { drainTimeout?: string } }).lock ?? {}).drainTimeout;
+  };
+  assertEquals(await drainOf("pt2m"), "PT2M");
+  assertEquals(await drainOf("2h"), LOCK_DRAIN_TIMEOUT);
+  assertEquals(await drainOf("  "), LOCK_DRAIN_TIMEOUT);
 });
 
 // ── PR #1363 review ────────────────────────────────────────────────────────────────────────────────
@@ -730,6 +741,8 @@ test("issue #1362: abandoning a graph step's drain escalation leaves the lock qu
     const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
     await app.engine.completeUserTask(task.userTaskKey, { resolution: "abandon" });
     await app.engine.drain();
+    // The abandon PARKS the row (fenced; see repoLockStore.test.ts); with its skip contract met the step then
+    // ends through its normal release, which finalises the park.
     assertEquals(rowOf(app, stepKey)?.state, "released", "the abandoned step left the lock queue");
     const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
     assert(flows.some((f) => f.from === "n0_ldMark" && f.to === "n0_clSkipCt"), "the abandon skips the step through the skip contract");
@@ -749,4 +762,9 @@ test("issue #1362: every compiled agent step's lock wait carries the drain bound
   assert(!/<bpmn:boundaryEvent id="n0_ldBe"[^>]*cancelActivity/.test(xml), "interrupting (the default)");
   assert(xml.includes(`processId="${LOCK_DRAIN_GATE_PROCESS_ID}"`), "calls the shared lock-drain gate");
   assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
+  // Issue #1362 review: read from the node's collision-safe lock config, never a bare (emit-shadowable) variable.
+  assert(xml.includes("nodeInputs.n0.lock.drainTimeout"), "timer reads nodeInputs.<el>.lock.drainTimeout");
+  assert(!/is defined\(lockDrainTimeout\)/.test(xml), "no bare lockDrainTimeout read");
+  // The abandon leaves the queue with a fenced park, so a contract Retry can re-acquire.
+  assert(/<bpmn:serviceTask id="n0_ldUnlock"[\s\S]*?target="park"[\s\S]*?<\/bpmn:serviceTask>/.test(xml), "abandon parks the lock row");
 });

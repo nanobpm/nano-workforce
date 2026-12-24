@@ -799,3 +799,16 @@ test("PR #1788 review: the hand-off never revives a PR lock explicitly released 
   assertEquals(stateOf("o/r#7"), "released", "the operator's release stays final for this incarnation");
   assertEquals(stateOf("rk:a"), "released", "the feeding hold is released instead of moved");
 });
+
+test("issue #1362 review: a park with NO live row records a fenced parked row; a stale acquire cannot take it, a newer one can", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" });
+  const stateOf = () => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string } | undefined)?.state;
+  assertEquals(stateOf(), "parked");
+  // The interrupted first acquire (older job key) lands late: it must neither queue nor hold.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "100" })).granted, false);
+  assertEquals(stateOf(), "parked");
+  // A later Retry (a job minted after the park) re-queues and is granted.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "300" })).granted, true);
+});

@@ -515,6 +515,7 @@ export async function dispatchDeliveryGraphRun(
       probeTimeout: options.probeTimeout,
       escalationSlaTimeout: options.escalationSlaTimeout,
       probePollEvery: options.probePollEvery,
+      lockDrainTimeout: options.lockDrainTimeout,
       escalationAssignee: ownership.escalationAssignee,
       escalationCandidateGroup: ownership.escalationCandidateGroup,
       // Host-git provisioning (#684/#686/#729): forward the run-level repo/base so the runner seeds the

@@ -167,8 +167,8 @@ export function deriveNodeProgress(input: {
     let escalation: DeliveryNodeEscalation | null = null;
     if (escTask?.elementId) {
       // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts;
-      // `…__esc__queue` is the non-cancelling queue-wait capacity alert (issue #1020).
-      const reason = escTask.elementId.endsWith("__esc__queue") ? "capacity" : escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
+      // `<el>_lockDrain` (a repo-lock drain timeout, issue #1362) is one too; `…__esc__queue` is the non-cancelling queue-wait capacity alert (issue #1020).
+      const reason = escTask.elementId.endsWith("__esc__queue") ? "capacity" : escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") || escTask.elementId.endsWith("_lockDrain") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
       escalation = { userTaskKey: escTask.userTaskKey, elementId: escTask.elementId, reason };
     }
     const inc = input.incidents.find((i) => i.elementId !== undefined && owningNodeElement(i.elementId, nodeElements) === node.element);
@@ -682,20 +682,16 @@ export async function readEngineFacts(
 
   // Issue #1362: an agent step whose repo-lock wait outlived its drain timeout parks in a CHILD
   // `${LOCK_DRAIN_GATE_PROCESS_ID}` instance (called from `<el>_lockDrain`). Attribute its task/incident
-  // to the calling node through the gate's `nodeElement` input, re-keyed onto `<el>_lockDrain`.
-  const draining = new Set(
-    page(activeElements)
-      .filter((e) => e.elementId.endsWith("_lockDrain"))
-      .map((e) => e.elementId.slice(0, -"_lockDrain".length))
-      .filter((el) => agentEls.has(el)),
-  );
-  if (draining.size > 0) {
+  // to the calling node through the gate's `nodeElement` input, re-keyed onto `<el>_lockDrain`. Discovered
+  // against the COMPLETE agent set (as the `_slaCell` children below), never the single-page active
+  // elements, so a busy graph cannot page a live `_lockDrain` out and drop its task.
+  if (agentEls.size > 0) {
     const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: LOCK_DRAIN_GATE_PROCESS_ID, state: "ACTIVE" }));
     await Promise.all(
       page(children).map(async (child) => {
         const ck = String(child.processInstanceKey);
         const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
-        const el = waitProbeNodeElement(ne?.value, draining);
+        const el = waitProbeNodeElement(ne?.value, agentEls);
         if (el === null) return;
         const [tasks, incs] = await Promise.all([
           limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
