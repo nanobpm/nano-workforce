@@ -27,6 +27,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const MIGRATIONS_DIR = join(REPO_ROOT, "db", "migrations");
@@ -138,6 +139,36 @@ export function immutabilityErrorsFromDiff(statusOutput: string): string[] {
   return errors;
 }
 
+/** Recovery guidance when no baseline resolves. The two causes need different fixes: an invalid
+ *  `MIGRATION_BASELINE_REF` override suppresses the `origin/main` fallback, so fetching cannot help;
+ *  without one, a shallow or single-branch clone lacks `origin/main` and must fetch it explicitly.
+ *  Exported for unit coverage. */
+export function missingBaselineHint(override: string | undefined): string {
+  if (override) {
+    return (
+      `MIGRATION_BASELINE_REF=${JSON.stringify(override)} does not resolve to a commit, so origin/main is ` +
+      "not tried — unset it, or set it to the commit holding the already-merged migrations (e.g. the " +
+      "merge-base with main), not an arbitrary ref such as HEAD"
+    );
+  }
+  return (
+    "no origin/main baseline resolvable (a shallow or single-branch clone?) — fetch it explicitly " +
+    "(`git fetch --unshallow origin +refs/heads/main:refs/remotes/origin/main`, or `git fetch origin " +
+    "+refs/heads/main:refs/remotes/origin/main` on a full clone; in CI use actions/checkout `fetch-depth: 0`)"
+  );
+}
+
+/** The single policy for every way the immutability check can be skipped (no baseline, or a baseline
+ *  git cannot diff): in CI a skipped check is a silent hole, so it is an error; locally a warning.
+ *  Exported for unit coverage. */
+export function skipImmutability(errors: string[], reason: string, ci: boolean): void {
+  if (ci) {
+    errors.push(`  ${reason}; the migration immutability check cannot run without it.`);
+    return;
+  }
+  console.warn(`check-migrations: WARN — ${reason}; skipping the immutability check.`);
+}
+
 /** Fail on any rename, delete, or content change to a migration already present at the baseline — a
  *  merged migration is immutable (issue #357). Additions are fine. Returns whether the immutability
  *  gate actually ran (false when it was skipped because no baseline/diff was available), so the
@@ -145,10 +176,7 @@ export function immutabilityErrorsFromDiff(statusOutput: string): string[] {
 function checkImmutability(errors: string[]): boolean {
   const baseline = resolveBaseline();
   if (baseline === null) {
-    console.warn(
-      "check-migrations: WARN — no origin/main baseline resolvable; skipping the immutability check " +
-        "(CI runs it with full history via fetch-depth: 0).",
-    );
+    skipImmutability(errors, missingBaselineHint(process.env.MIGRATION_BASELINE_REF), Boolean(process.env.CI));
     return false;
   }
 
@@ -165,9 +193,7 @@ function checkImmutability(errors: string[]): boolean {
       "db/migrations",
     ]);
   } catch {
-    console.warn(
-      `check-migrations: WARN — could not diff migrations against ${baseline}; skipping the immutability check.`,
-    );
+    skipImmutability(errors, `could not diff migrations against ${baseline}`, Boolean(process.env.CI));
     return false;
   }
 
@@ -244,5 +270,5 @@ function main(): void {
   );
 }
 
-if (import.meta.main) main();
+if (isEntryPoint(import.meta)) main();
 

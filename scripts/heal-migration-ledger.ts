@@ -9,9 +9,11 @@
 // records the new filename as applied. This is a pure ledger-alias — it makes NO schema change — and
 // is safe to run repeatedly and on a healthy DB (it only acts on the broken state). After running it,
 // restart the node; the renamed migration is skipped and boot completes.
+
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { healMigrationLedger } from "../app/migrationHeal.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 function main(): void {
   const dbPath = process.argv[2];
@@ -46,4 +48,4 @@ function main(): void {
   }
 }
 
-if (import.meta.main) main();
+if (isEntryPoint(import.meta)) main();

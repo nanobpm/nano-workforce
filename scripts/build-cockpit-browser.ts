@@ -14,8 +14,9 @@
 // `… --check` to fail if the committed output is stale.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -136,6 +137,6 @@ function main(): void {
   if (check) console.log("✓ cockpit browser bundle is up to date");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   main();
 }

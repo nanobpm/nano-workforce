@@ -9,12 +9,12 @@
 //   node --experimental-strip-types scripts/sync-prompt-fragments.ts --check  # verify (CI)
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
 import { withFrictionNotes } from "../app/frictionNotes.ts";
 import { withPublicArtefactHygiene } from "../app/publicArtefactHygiene.ts";
 import { applyPushContract } from "../app/pushContract.ts";
 import { applyReviewGuideBlock } from "../app/reviewGuide.ts";
 import { applyWorkspaceContract } from "../app/workspaceContract.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = decodeURIComponent(new URL("../", import.meta.url).pathname);
 export const PROMPTS_DIR = `${ROOT}resources/prompts`;
@@ -31,7 +31,7 @@ export function staleFragmentFiles(): { file: string; next: string }[] {
   return out;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   const stale = staleFragmentFiles();
   if (process.argv.includes("--check")) {
     if (stale.length > 0) {

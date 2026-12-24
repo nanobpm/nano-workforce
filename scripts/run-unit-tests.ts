@@ -22,6 +22,7 @@ import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isEntryPoint } from "./entryPoint.ts";
 
 /** Parse a positive-integer env knob; an unset value takes the default, an invalid one THROWS (fail closed). */
 export function positiveIntEnv(name: string, raw: string | undefined, fallback: number): number {
@@ -451,7 +452,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isEntryPoint(import.meta)) {
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
       killActiveChildren();

@@ -39,6 +39,7 @@ import type { DeclarativeFlow } from "@nanobpm/workflow";
 import { declarativeToBpmn, defineFlow, toDeployableBpmn } from "@nanobpm/workflow";
 import { assertDerivationParity } from "@nanobpm/workflow/test-support";
 import { PORTS } from "../test/derivation-parity/flows.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PROCESSES_DIR = join(REPO_ROOT, "resources", "processes");
@@ -211,4 +212,4 @@ async function main(): Promise<void> {
   );
 }
 
-if (import.meta.main) main();
+if (isEntryPoint(import.meta)) main();
