@@ -438,6 +438,20 @@ Notes:
   poller does not solicit a spurious review against the still-running round. The
   round cap and the review-wait timeout remain the outer safety nets.
 
+- **Convergence: no-result rounds (issue #824, permanent policy).** A round that
+  ends with no result (no commit pushed) and whose completing `review-round`
+  AgentInstance read is TERMINAL or ABSENT/UNKNOWN escalates to the human
+  `wait-answer` task IMMEDIATELY, at any `huskRetries` count. It is never
+  auto-retried; only a positively-corroborated NON-terminal completing instance (a
+  husk) consumes the husk retry budget. Rationale: a terminal instance means the
+  agent ran to completion and chose not to push, so a re-run would repeat identical
+  work on identical code; an absent or unreadable instance cannot be told apart from
+  genuinely-completed work, so retrying it risks duplicating agent work (the
+  #786/#789 fail-safe). A misconfigured worker that exits 0 with no result is a
+  configuration fault a retry cannot fix, so a human sees it at once. This
+  supersedes the "retry up to a small cap" criterion of issue #822 for this failure
+  mode. Pinned by `app/roundProgress.test.ts`.
+
 - **Non-converging same-surface churn guard (issues #870, #1869).** The no-progress
   guard above catches a round that pushed NOTHING. Churn is the opposite failure
   mode: a loop where EVERY round pushes a commit (so the head advances and the round
