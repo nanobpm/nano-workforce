@@ -1,3 +1,9 @@
+## [0.345.0](https://github.com/nanobpm/nano-workforce/compare/v0.344.1...v0.345.0) (2026-12-24)
+
+### Features
+
+* **harness:** deterministic stop gate before an implementing agent may finish ([#1956](https://github.com/nanobpm/nano-workforce/issues/1956)) ([90ca0d5](https://github.com/nanobpm/nano-workforce/commit/90ca0d5fca3bc882f1be1e076f9e09e730ba2cf0)), closes [#1947](https://github.com/nanobpm/nano-workforce/issues/1947)
+
 ## [0.344.1](https://github.com/nanobpm/nano-workforce/compare/v0.344.0...v0.344.1) (2026-12-24)
 
 ### Bug Fixes
