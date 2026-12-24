@@ -335,7 +335,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
           `proceed routed to select-wave (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          !flows.includes("gw-plan-answer->plan"),
+          !flows.includes("gw-plan-answer->discover-sub-issues"),
           "the revise (default) flow was NOT taken",
         );
       },
@@ -356,7 +356,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-plan-answer->plan"),
+          flows.includes("gw-plan-answer->discover-sub-issues"),
           `revise routed back to plan (flows: ${flows.join(", ")})`,
         );
 
@@ -440,7 +440,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
           `accept routed to the taskless-done end (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          !flows.includes("gw-empty-plan-answer->plan"),
+          !flows.includes("gw-empty-plan-answer->discover-sub-issues"),
           "the revise (default) flow was NOT taken",
         );
       },
@@ -469,7 +469,7 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-empty-plan-answer->plan"),
+          flows.includes("gw-empty-plan-answer->discover-sub-issues"),
           `revise routed back to the planner (flows: ${flows.join(", ")})`,
         );
         // The operator's revision guidance must actually reach the re-plan: `empty-plan-escalation`
