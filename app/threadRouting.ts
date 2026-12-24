@@ -12,7 +12,7 @@
 // resolved — this only decides who is asked to dispose of it. The merge gates are untouched.
 // Distinct from #1661 (retrying the resolution of already-dispositioned threads).
 
-import { hasClosedDispositionLine, isDisputeReply } from "./convergedThreads.ts";
+import { hasClosedDispositionLine, isContestingReply, isDisputeReply } from "./convergedThreads.ts";
 import type { ReviewThread } from "./github.ts";
 import { hasAgentAttributionLine, markdownProseLinesAt, startsMarkdownBlock } from "./operatorFeedback.ts";
 
@@ -141,7 +141,7 @@ export function classifyThread(thread: ReviewThread): ThreadRoute {
   if (replies.some((b) => !hasAgentAttributionLine(b))) {
     return { route: "escalate", reason: "disputed: a reviewer or human replied in the thread" };
   }
-  if (agentReplies.some(isDisputeReply)) {
+  if (agentReplies.some(isContestingReply)) {
     return { route: "escalate", reason: "disputed: the run contests the finding" };
   }
   const attempts = agentReplies.filter(isRemediationAttempt).length;

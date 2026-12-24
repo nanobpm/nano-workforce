@@ -13,6 +13,7 @@
 // those exact tables with the exact same orderings, so the tool and the page cannot drift onto
 // different data.
 import type { DataLayer } from "@nanobpm/urban";
+import { type ReviewMetrics, roundsToConverge } from "./reviewGuide.ts";
 
 /** A `rounds` row — the per-round convergence record the Convergence page's "Rounds" grid reads. */
 interface RoundRow {
@@ -73,6 +74,10 @@ export interface PrHistory {
   prKey: string;
   rounds: PrHistoryRound[];
   escalations: PrHistoryEscalation[];
+  /** The round the PR converged on (its latest `converged` round), null while unconverged (issue #1948). */
+  roundsToConverge: number | null;
+  /** Findings per reviewed head, split nit vs. fix — present only when requested (`reviewMetrics=true`). */
+  reviewMetrics?: ReviewMetrics;
 }
 
 const rounds = (data: DataLayer) => data.table<RoundRow>("rounds", "id");
@@ -93,16 +98,18 @@ export async function prHistory(data: DataLayer, prKey: string): Promise<PrHisto
     (a, b) => a.round_no - b.round_no || a.id - b.id,
   );
   const escRows = (await escs(data).find({ pr_key: prKey })).sort((a, b) => a.id - b.id);
-  return {
-    prKey,
-    rounds: roundRows.map((r) => ({
+  const projected = roundRows.map((r) => ({
       roundNo: r.round_no,
       status: r.status ?? null,
       worker: r.worker ?? null,
       summary: r.summary ?? null,
       startedAt: r.started_at,
       endedAt: r.ended_at ?? null,
-    })),
+    }));
+  return {
+    prKey,
+    rounds: projected,
+    roundsToConverge: roundsToConverge(projected),
     escalations: escRows.map((e) => ({
       roundNo: e.round_no,
       kind: e.kind,

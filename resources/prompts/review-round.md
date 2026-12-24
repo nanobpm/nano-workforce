@@ -34,6 +34,20 @@ host did not provision your workspace. That is an **infrastructure fault, not a 
   with a non-zero status**. The job then fails and is retried, possibly on another worker.
 <!-- workspace-contract:end -->
 
+<!-- review-guide:begin -->
+## The repo's review guide is the review policy
+
+Before you judge any finding, read the repo's review guide, `.github/copilot-instructions.md`, in your
+workspace (or `gh api repos/<repo>/contents/.github/copilot-instructions.md --jq .content | base64 -d`).
+Copilot reviews with the same file, so it is the ONE policy for every reviewer: what counts as a
+failure in this repo (always Important), the evidence a finding needs (`file:line` plus a concrete
+failing input or scenario, and the pattern when it is one), what to skip (the CI gates and linters it
+lists, generated files, lockfiles), the nit cap (at most 5 per review, first review only) and
+delta-only re-review (never re-raise a point already resolved or declined with a rationale). Apply it
+as written. When the repo has no guide, use those defaults. The rest of this prompt is only the
+nano-workforce protocol around that policy.
+<!-- review-guide:end -->
+
 ## Job input (`job.variables`)
 
 | var        | meaning                                                        |
@@ -125,6 +139,17 @@ Because several agents may run on the same host at once:
    *nitpick*); otherwise **decline it explicitly with a one-line rationale in your
    `summary`** (e.g. "declined suppressed advisory X — input already validated
    upstream at Y"). Never silently drop one.
+   **Enforce the guide's caps — a *guide decline*.** Two kinds of finding are
+   declined under the review guide rather than fixed or escalated: a style/naming nit
+   beyond the guide's nit cap (or any nit on a re-review), and a point re-raised after
+   it was already resolved or declined with a rationale. Reply in-thread with a line
+   that STARTS with `nano-review-guide: <one-line rationale>` (e.g.
+   `nano-review-guide: nit over the 5-per-review cap — see .github/copilot-instructions.md`),
+   end that reply with the closing marker `<!-- nano-disposition: closed -->` on its own
+   line, and **resolve the thread** (step 5) as you would a fix. A guide decline is the
+   repo's own policy, not a dispute: it does not go to a human and does not count as
+   unaddressed for convergence. Use it ONLY for these two cases — a substantive
+   disagreement stays a *push back*.
    Treat a **"Previously missed"** advisory as evidence that a whole *category* of issue
    (e.g. unvalidated input, terminal-width overflow, an unhandled error path) went
    unchecked in that area. Sweep **every file you touch** for that category this round,
@@ -192,7 +217,8 @@ Because several agents may run on the same host at once:
    reply recording the decision (e.g. "accepted, tracked in #N") and nothing new has
    been said since, do **not** post it again — a re-dispatched round re-reads the same
    frozen review, and a duplicate reply only adds noise.
-5. **Resolve the thread** for every comment you **fixed** — every *fix* and *nitpick*.
+5. **Resolve the thread** for every comment you **fixed** — every *fix* and *nitpick* —
+   and every *guide decline* (step 2).
    Resolving keeps the PR's "unresolved" count honest, so the next round (and any human)
    sees only what is genuinely open. Do **not** resolve a *push back* (a finding you
    dispute / decline) or a *needs human input* thread — leave it open: a disputed finding
