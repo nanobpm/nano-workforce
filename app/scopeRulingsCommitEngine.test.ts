@@ -283,6 +283,7 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
   let roundsAfterFailure = -1;
   let statusAfterFailure: string | undefined;
   let bAfterFailure: string | undefined;
+  let aAfterFailure: string | undefined;
   let releasesAfterFailure = -1;
   let probe: { rounds: (k: string) => number; row: (k: string) => { status: string }; lock: (k: string) => { state?: string } | undefined; called: (t: string, k: string) => number } | undefined;
   let failedUpdate = false;
@@ -294,6 +295,7 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
       roundsAfterFailure = probe.rounds(k);
       statusAfterFailure = probe.row(k).status;
       bAfterFailure = probe.lock(B)?.state;
+      aAfterFailure = probe.lock(k)?.state;
       releasesAfterFailure = probe.called("lock.release", k);
     },
     finalizeApp: (app, k, n) => {
@@ -333,6 +335,7 @@ test("#1926: finalize failing AFTER a partial write is retried to exactly one co
   assertEquals(roundsAfterFailure, 1, "the failed attempt left its provisional converged round behind (a partial write)");
   assertEquals(statusAfterFailure, "converging", "the terminal bookkeeping never landed on the failed attempt");
   assertEquals(releasesAfterFailure, 0, "the failed attempt did not release the hold");
+  assertEquals(aAfterFailure, "held", "A still held its lock between the failed attempt and its retry (no direct early release)");
   assertEquals(bAfterFailure, "queued", "B stayed queued between the failed attempt and its retry");
   assertEquals(await t.engine.searchIncidents({ processInstanceKey: a }), []);
   assertEquals(t.called("pr.finalize", A), 2, "the engine retried the partially-written finalize once");
