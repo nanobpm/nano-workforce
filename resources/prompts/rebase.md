@@ -270,3 +270,7 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- stop-gate:begin -->
+**Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
+<!-- stop-gate:end -->

@@ -75,7 +75,9 @@ all required checks pass); better, push your fix and let the convergence loop ow
    retry-and-hope). A flaky failure is still a defect: diagnose it.
 3. Apply the **minimal, correct** fix. Keep it scoped to what the failing checks
    demand — do not refactor unrelated code.
-4. Run the relevant check locally to confirm it now passes.
+4. Re-run **each failing CI check** locally (e.g. its npm script) to confirm it now passes — the
+   fast stop-gate check command does not cover every CI check — and run the repo's check command
+   too (the stop gate enforces it).
    **Build module-scoped, not cold.** Before iterating, read the target repo's
    `AGENTS.md` / `CONTRIBUTING.md` build section and run its prescribed
    **dependency warm-up once** (for a Maven monorepo that ships it, e.g. camunda,
@@ -244,3 +246,7 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- stop-gate:begin -->
+**Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
+<!-- stop-gate:end -->

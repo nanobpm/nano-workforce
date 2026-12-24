@@ -13,6 +13,7 @@ import { withFrictionNotes } from "../app/frictionNotes.ts";
 import { withPublicArtefactHygiene } from "../app/publicArtefactHygiene.ts";
 import { applyPushContract } from "../app/pushContract.ts";
 import { applyReviewGuideBlock } from "../app/reviewGuide.ts";
+import { applyStopGatePrompt } from "../app/stopGate.ts";
 import { applyWorkspaceContract } from "../app/workspaceContract.ts";
 import { isEntryPoint } from "./entryPoint.ts";
 
@@ -25,7 +26,7 @@ export function staleFragmentFiles(): { file: string; next: string }[] {
   for (const name of readdirSync(PROMPTS_DIR).filter((f) => f.endsWith(".md")).sort()) {
     const file = `${PROMPTS_DIR}/${name}`;
     const cur = readFileSync(file, "utf8");
-    const next = withPublicArtefactHygiene(withFrictionNotes(applyPushContract(name, applyReviewGuideBlock(name, applyWorkspaceContract(name, cur)))));
+    const next = withPublicArtefactHygiene(withFrictionNotes(applyStopGatePrompt(name, applyPushContract(name, applyReviewGuideBlock(name, applyWorkspaceContract(name, cur))))));
     if (next !== cur) out.push({ file, next });
   }
   return out;

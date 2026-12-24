@@ -175,7 +175,7 @@ Because several agents may run on the same host at once:
    mergeable, do it with the repo's **conflict strategy** (the appended "## Conflict
    strategy (authoritative)" section: `merge` the base in and push normally, or `rebase`
    in place and force-push with lease; with no such section, rebase) **now, before validating** — never after the self-review
-   pass below. Then run the repo's build/test/lint locally.
+   pass below. Then run the repo's check command (see the stop gate below).
 
    **Before you push, do one adversarial self-review pass over your own diff.**
    Diff against the PR's **current base**, not `origin/<head-branch>`: after a
@@ -195,12 +195,7 @@ Because several agents may run on the same host at once:
 
    Read it as the reviewer will: what input,
    edge case, error path, or bypass would a hostile reviewer cite next? Fix what you
-   find in the same commit. **If this pass edits the diff, re-run the repo's
-   build/test/lint before pushing** — otherwise the self-review fix ships unvalidated,
-   since the checks above ran against the pre-self-review code. **The same rule covers
-   any change after the pass:** if you rebase, resolve a conflict, or otherwise alter
-   the diff after this point, re-run build/test/lint *and* redo this self-review before
-   pushing — a late rebase must never ship unvalidated. Do only **one** self-review
+   find in the same commit. Re-run the check command after any later change to the diff (the stop gate enforces it). Do only **one** self-review
    pass per state of the diff: it exists to catch the obvious next finding, not to
    block the round.
 
@@ -552,3 +547,7 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- stop-gate:begin -->
+**Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
+<!-- stop-gate:end -->
