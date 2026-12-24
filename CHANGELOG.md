@@ -1,3 +1,9 @@
+## [0.345.1](https://github.com/nanobpm/nano-workforce/compare/v0.345.0...v0.345.1) (2026-12-24)
+
+### Code Refactoring
+
+* **prompts:** single source for shared prompt blocks, fix push/auth contradictions ([#1975](https://github.com/nanobpm/nano-workforce/issues/1975)) ([77b9e39](https://github.com/nanobpm/nano-workforce/commit/77b9e39c08db84f320d33a5691565bce29980b8c)), closes [#1950](https://github.com/nanobpm/nano-workforce/issues/1950)
+
 ## [0.345.0](https://github.com/nanobpm/nano-workforce/compare/v0.344.1...v0.345.0) (2026-12-24)
 
 ### Features
