@@ -209,6 +209,12 @@ test("text inside any link label never yields a ref: nested labels and reference
   assertEquals(parseTaskListRefs("- [ ] #2\n- [ ] https://github.com/o/r/issues/4", "o/r"), [2, 4]);
 });
 
+test("URL schemes match case-insensitively, in link destinations and plain text", () => {
+  assertEquals(parseTaskListRefs("- [ ] [x](HTTPS://example.com/page/#2)", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] HTTPS://example.com/page/#2", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] HTTPS://github.com/o/r/issues/4", "o/r"), [4]);
+});
+
 test("link destinations count only as full URLs, and unmatched brackets stay linear", () => {
   assertEquals(parseTaskListRefs("- [ ] [section](#2)", "o/r"), []);
   assertEquals(parseTaskListRefs("- [ ] [section][s]\n\n[s]: #3", "o/r"), []);

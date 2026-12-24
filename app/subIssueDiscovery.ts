@@ -127,7 +127,7 @@ export function parseTaskListRefs(body: string | null | undefined, repo: string)
   }
   for (const item of items) {
     const text = stripLabels(item, defs);
-    for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/g) ?? []) {
+    for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/gi) ?? []) {
       const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
       if (!ref || ref.repo.toLowerCase() !== self) continue;
       if (!out.includes(ref.number)) out.push(ref.number);
