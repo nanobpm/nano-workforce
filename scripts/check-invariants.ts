@@ -6,7 +6,8 @@
 //   no-test-retries        — no test-runner retry / rerun-on-failure in tests, package scripts or workflows.
 //   no-cancel-activity-true — resources/processes/*.bpmn never spells out cancelActivity="true".
 //   message-envelope-scalar — a message-subscription nano:dataEnvelope shape declares no list="true".
-//   no-dotted-agenttask-io  — no zeebe:input/output target="io.nanobpm.agentTask.*" (BPMN + compiler).
+//   no-dotted-agenttask-io  — no zeebe:input/output target="io.nanobpm.agentTask.*" in BPMN (the compiler
+//                            refuses one at emission: assertNotDottedAgentTaskTarget).
 //   badge-not-int-default-0 — a `badge` grid column's backing column is not `INTEGER … DEFAULT 0`.
 //   public-artefact-hygiene — no internal hostnames/IPs/tailnet domains in tracked files.
 //
@@ -111,15 +112,26 @@ export function checkNoCancelActivityTrue(file: string, text: string): Finding[]
 }
 
 // ── 8. message-subscription envelopes are scalar-only ─────────────────────────────────────────────
-const MESSAGE_SUBSCRIBERS = /<bpmn:(intermediateCatchEvent|startEvent|boundaryEvent|receiveTask)\b[^>]*>([\s\S]*?)<\/bpmn:\1>/g;
+// Correlating subscribers only: a message START event (e.g. an MCP tool input) creates an instance
+// rather than correlating, and its worker-style input shape may carry lists.
+const MESSAGE_SUBSCRIBERS = /<bpmn:(intermediateCatchEvent|boundaryEvent|receiveTask)\b[^>]*>([\s\S]*?)<\/bpmn:\1>/g;
 export function checkMessageEnvelopeScalar(file: string, text: string): Finding[] {
   const shapes = new Map<string, string>();
   for (const m of text.matchAll(/<nano:shape\s+id="([^"]+)"[^>]*>([\s\S]*?)<\/nano:shape>/g)) shapes.set(m[1], m[2]);
+  // A message's envelope may sit on the referenced <bpmn:message> (resolved via messageRef) rather
+  // than inside the subscribing element, so check both.
+  const messages = new Map<string, string>();
+  for (const m of text.matchAll(/<bpmn:message\s+([^>]*?)(?:\/>|>([\s\S]*?)<\/bpmn:message>)/g)) {
+    const id = /\bid="([^"]+)"/.exec(m[1]);
+    if (id) messages.set(id[1], m[2] ?? "");
+  }
   const out: Finding[] = [];
   for (const m of text.matchAll(MESSAGE_SUBSCRIBERS)) {
     const body = m[2];
     if (m[1] !== "receiveTask" && !body.includes("messageEventDefinition")) continue;
-    for (const p of body.matchAll(/name="io\.nanobpm\.dataEnvelope\.(?:in|out)"\s+value="([^"]+)"/g)) {
+    const ref = /\bmessageRef="([^"]+)"/.exec(m[0]);
+    const scope = `${body}\n${ref ? (messages.get(ref[1]) ?? "") : ""}`;
+    for (const p of scope.matchAll(/name="io\.nanobpm\.dataEnvelope\.(?:in|out)"\s+value="([^"]+)"/g)) {
       const shape = shapes.get(p[1]);
       if (shape && /list="true"/.test(shape)) {
         out.push({
@@ -156,7 +168,11 @@ export function badgeColumns(page: unknown): Array<{ table: string; field: strin
     }
     if (!n || typeof n !== "object") return;
     const rec = new Map<string, unknown>(Object.entries(n));
-    const t = typeof rec.get("table") === "string" ? String(rec.get("table")) : table;
+    // A dataGrid declares its table under `data.table` with `columns` as a SIBLING of `data`, so
+    // read it before descending into the node's children.
+    const data = rec.get("data");
+    const dataTable = data && typeof data === "object" && !Array.isArray(data) ? new Map<string, unknown>(Object.entries(data)).get("table") : undefined;
+    const t = typeof rec.get("table") === "string" ? String(rec.get("table")) : typeof dataTable === "string" ? dataTable : table;
     if (rec.get("badge") === true && typeof rec.get("field") === "string" && t) out.push({ table: t, field: String(rec.get("field")) });
     for (const v of rec.values()) walk(v, t);
   };
@@ -240,7 +256,6 @@ export function runAll(root: string, env: NodeJS.ProcessEnv = process.env): Find
       const t = read(f);
       findings.push(...checkNoCancelActivityTrue(f, t), ...checkMessageEnvelopeScalar(f, t), ...checkNoDottedAgentTaskIo(f, t));
     }
-    if (f === "app/deliveryGraphCompiler.ts") findings.push(...checkNoDottedAgentTaskIo(f, read(f)));
   }
 
   const migDir = join(root, "db", "migrations");

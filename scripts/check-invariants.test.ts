@@ -1,3 +1,4 @@
+import { assertNotDottedAgentTaskTarget } from "../app/deliveryGraphCompiler.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -40,15 +41,24 @@ test("message-envelope-scalar: red on a list in a message envelope, green elsewh
   assert.equal(checkMessageEnvelopeScalar("p.bpmn", shapes(true) + serviceTask).length, 0, "worker I/O shapes may carry lists");
 });
 
-test("no-dotted-agenttask-io: red in BPMN and compiler source, green for a property header", () => {
+test("message-envelope-scalar: resolves an envelope declared on the referenced <bpmn:message>", () => {
+  const msg = '<bpmn:message id="Message_m" name="m"><bpmn:extensionElements><zeebe:property name="io.nanobpm.dataEnvelope.in" value="Msg" /></bpmn:extensionElements></bpmn:message>';
+  const ev = '<bpmn:intermediateCatchEvent id="c"><bpmn:messageEventDefinition id="d" messageRef="Message_m" /></bpmn:intermediateCatchEvent>';
+  assert.equal(checkMessageEnvelopeScalar("p.bpmn", shapes(true) + msg + ev).length, 1);
+  assert.equal(checkMessageEnvelopeScalar("p.bpmn", shapes(false) + msg + ev).length, 0);
+});
+
+test("no-dotted-agenttask-io: red in BPMN, green for a property header", () => {
   assert.equal(checkNoDottedAgentTaskIo("p.bpmn", '<zeebe:output source="=x" target="io.nanobpm.agentTask.branch.create" />').length, 1);
-  assert.equal(checkNoDottedAgentTaskIo("c.ts", 'x = "<zeebe:input source=\\"=x\\" target=\\"io.nanobpm.agentTask.task\\" />";').length, 1);
   assert.equal(checkNoDottedAgentTaskIo("p.bpmn", '<zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />').length, 0);
 });
 
 test("badge-not-int-default-0: red on INTEGER DEFAULT 0, green on nullable", () => {
   const page = { nodes: [{ props: { table: "t", columns: [{ field: "flag", badge: true }, { field: "n" }] } }] };
   assert.deepEqual(badgeColumns(page), [{ table: "t", field: "flag" }]);
+  // Real dataGrid layout: table under props.data.table, columns a sibling of data.
+  const grid = { nodes: [{ kind: "dataGrid", props: { data: { table: "t" }, columns: [{ field: "flag", badge: true }] } }] };
+  assert.deepEqual(badgeColumns(grid), [{ table: "t", field: "flag" }]);
   const red = intDefaultZeroColumns("CREATE TABLE t (id TEXT, flag INTEGER NOT NULL DEFAULT 0);");
   assert.equal(checkBadgeColumns("p.page.json", page, red).length, 1);
   assert.equal(checkBadgeColumns("p.page.json", page, intDefaultZeroColumns("ALTER TABLE t ADD COLUMN flag INTEGER DEFAULT 0;")).length, 1);
@@ -69,4 +79,9 @@ test("every finding states the rule, why, and the fix", () => {
   assert.match(msg, /p\.bpmn:3: \[no-cancel-activity-true\]/);
   assert.match(msg, /why: /);
   assert.match(msg, /fix: /);
+});
+
+test("no-dotted-agenttask-io: the compiler refuses a dotted target at emission", () => {
+  assert.throws(() => assertNotDottedAgentTaskTarget("io.nanobpm.agentTask.branch.create"), /dotted ioMapping target/);
+  assert.doesNotThrow(() => assertNotDottedAgentTaskTarget("boundFacts"));
 });

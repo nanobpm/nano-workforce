@@ -24,3 +24,7 @@ test("fails closed on a partial escalation (needs_input without question)", () =
   assert.throws(() => validateRoundResult({ status: "needs_input" }), /without a `question`/);
   assert.throws(() => validateRoundResult({ status: "blocked", question: "  " }), /without a `question`/);
 });
+
+test("accepts the process-generated review-stale status", () => {
+  assert.equal(validateRoundResult({ status: "review-stale" }), "review-stale");
+});

@@ -7,7 +7,9 @@
 // it FAILS CLOSED (throws → job failure → incident naming the rule) instead of guessing.
 
 /** The statuses `pr.persist-round` legitimately records (gw-status routes the rest elsewhere). */
-export const PERSISTABLE_ROUND_STATUSES = ["addressed", "waiting"] as const;
+// `review-stale` is process-generated, not agent-reported: convergence-loop.bpmn maps it when the
+// converge gate rejects an obsolete review, routing the PR back to a fresh-review wait.
+export const PERSISTABLE_ROUND_STATUSES = ["addressed", "waiting", "review-stale"] as const;
 export type PersistableRoundStatus = (typeof PERSISTABLE_ROUND_STATUSES)[number];
 
 /** The full review-round agent status vocabulary (resources/prompts review-round contract). */
