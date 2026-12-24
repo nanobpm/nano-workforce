@@ -67,7 +67,8 @@ https://github.com/OWNER/REPO.git`), because the brokered `git fetch` rejects ba
    (`<!-- ccr-overview-v2 -->`) each `(<severity>, N vote[s])` clause in the file table.
    `adversarialFindings` are findings without threads: triage and fix them like review findings,
    decline a wrong one in your `summary`, and return `addressed` (even before any Copilot review),
-   unless you declined every one and pushed nothing, then `waiting`.
+   unless you declined every one and pushed nothing on a first round with no review of the current
+   head and no open thread, then `waiting`; otherwise pick the status from the full backlog.
 2. **Triage each item:** *fix*, *nitpick* (apply silently), *needs human input*, or *push back*
    (reply with evidence, no change). Advisories too: apply a cheap correct one, otherwise decline it
    with a one-line rationale in your `summary`. A nit over the guide's cap (or any nit on a
@@ -88,8 +89,11 @@ https://github.com/OWNER/REPO.git`), because the brokered `git fetch` rejects ba
 5. **Resolve the thread** for every *fix*, *nitpick* and *guide decline*. Do **not** resolve a *push back* or a
    *needs human input* thread: a dispute is a human decision.
 5a. **Ack every advisory**, applied or declined: post a review comment thread on any diff line whose
-   body contains `nano-ack: <path> :: <verbatim advisory text>` (for a table finding, the file column
-   and the clause without its severity tag), then resolve it. The ack is keyed on the text, not the
+   body contains `nano-ack: <path> :: <verbatim advisory text>`, then resolve it. For a suppressed
+   advisory, `<path>` is from its bold `**<path>:<line>**` header and the text is the first non-empty
+   line of its prose. For a table finding, `<path>` is the file column with backticks and zero-width
+   characters removed, and the text is the clause without its `(<severity>, N vote[s])` tag; for a
+   row's first finding include the leading row summary (`nano-ack: a.json :: Adds X; A is wrong`). The ack is keyed on the text, not the
    line, so an earlier ack survives line drift. Fixing in code is not enough; the gate only sees ack
    threads.
 6. **Never touch reviewer membership** (no `requested_reviewers` calls, no
