@@ -7740,7 +7740,7 @@ paths:
       operationId: getPrHistory
       x-cli:
         command: [prs, history]
-      summary: "A PR's escalation + round history (issue #668): per-round status transitions and outcome, plus each escalation's kind, question/answer, and timestamps — the read that retires the DB-over-ssh fallback. Identify the PR by prKey, or by processInstanceKey. Reads the same rounds/escalations tables the Convergence page surfaces."
+      summary: "A PR's escalation + round history (issue #668): per-round status transitions and outcome, plus each escalation's kind, question/answer, and timestamps. Identify the PR by prKey, or by processInstanceKey. Reads the same rounds/escalations tables the Convergence page surfaces."
       security:
         - hookSecret: []
         - {}
