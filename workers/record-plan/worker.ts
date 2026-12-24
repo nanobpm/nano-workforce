@@ -24,6 +24,7 @@
 // in that case (the edges were invalid).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { type CapabilityNeed, parseCapabilityNeeds } from "../../app/capabilityNeed.ts";
+import { PARTIAL_SCOPE_CLOSE_MESSAGE, promptClosesPartialScope } from "../../app/deliveryGraph.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { plans, planTaskDeps, planTaskNeeds, planTasks } from "../../app/plan.ts";
@@ -82,6 +83,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       needs: parseCapabilityNeeds(t?.needs),
     };
   });
+
+  // Issue #1951: plan.md's closing-keyword rule is ENFORCED here, through the canonical delivery-graph
+  // predicate (one implementation): a task brief that closes an issue without a full-scope
+  // acknowledgement tied to it fails the job closed (incident) instead of dispatching a slice that
+  // would silently close a broader parent on merge.
+  const partial = tasks.filter((t) => promptClosesPartialScope(t.prompt)).map((t) => t.id);
+  if (partial.length > 0) {
+    throw new Error(`pr.record-plan: invalid plan — task(s) ${partial.join(", ")}: ${PARTIAL_SCOPE_CLOSE_MESSAGE}`);
+  }
 
   // Levelize the DAG. A malformed graph degrades to a single all-parallel wave (see header).
   const forLevel: WaveTask[] = tasks.map((t) => ({ id: t.id, dependsOn: t.dependsOn }));

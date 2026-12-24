@@ -83,6 +83,13 @@ jobs:
       - name: Check contract registry (no synonyms / undeclared keys)
         run: npm run check:contracts
 
+      # Repo invariants (issue #1951): hard rules that used to live only in AGENTS.md prose — no test
+      # retries, no cancelActivity="true", scalar-only message envelopes, no dotted agentTask ioMapping
+      # targets, no INTEGER DEFAULT 0 badge columns, public-artefact hygiene (tailnet domains + an
+      # operator denylist supplied via NWF_HYGIENE_DENYLIST, never committed with real values).
+      - name: Check repo invariants
+        run: npm run check:invariants
+
       # MCP tool-schema gate (epic #605, S0): every projected (non-`x-mcp`) request-body operation
       # must carry a self-contained, `$ref`-free inline `body` schema — the runtime projector copies
       # it VERBATIM into the tool `inputSchema`, so a leaked `$ref` is unresolvable in a standard MCP

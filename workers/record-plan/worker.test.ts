@@ -132,3 +132,37 @@ test("record-plan persists per-task capability needs into plan_task_needs (issue
   assertEquals(planTaskNeeds[0].package, "@nanobpm/urban");
   assertEquals(planTaskNeeds[0].verify_command, "v.sh");
 });
+
+// Issue #1951: plan.md's closing-keyword rule is enforced at record time via the canonical
+// delivery-graph predicate — a partial brief told to close its issue fails the job closed.
+test("record-plan rejects a task that closes an issue without a full-scope acknowledgement", async () => {
+  const { app, planTasks } = fakeApp();
+  let err = "";
+  try {
+    await handler(
+      { variables: { planKey: "owner/repo#137", tasks: [{ id: "a", prompt: "Implement the parser half and open a PR that Closes #12." }] } } as any,
+      app,
+    );
+  } catch (e) {
+    err = String(e);
+  }
+  assertEquals(/task\(s\) a: .*closes an issue/.test(err), true);
+  assertEquals(planTasks.length, 0);
+});
+
+test("record-plan accepts a full-scope close and a non-closing partial slice", async () => {
+  const { app, plans } = fakeApp();
+  await handler(
+    {
+      variables: {
+        planKey: "owner/repo#137",
+        tasks: [
+          { id: "a", prompt: "Deliver #12's full stated scope and open a PR that Closes #12." },
+          { id: "b", prompt: "Implement the parser half. Part of #13." },
+        ],
+      },
+    } as any,
+    app,
+  );
+  assertEquals(plans[0].status, "dispatched");
+});
