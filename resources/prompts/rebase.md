@@ -60,7 +60,8 @@ not a human decision**:
    - `merge` (the default): `git merge FETCH_HEAD`. **Never force-push**, rebase or rewrite existing
      commits, so review threads and head-bound markers stay valid. A conflict-free lag with a clean
      checkout may instead use `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`
-     (asynchronous: poll `gh pr view <prNumber> --repo <repo> --json headRefOid`, then fast-forward).
+     (asynchronous: poll `gh pr view <prNumber> --repo <repo> --json headRefOid` for at most 5 minutes, then fast-forward;
+     if the head has not changed by then, merge the base locally instead).
    - `rebase` (repos that forbid merge commits): `git rebase FETCH_HEAD` in place on the work branch,
      never on a scratch branch or detached HEAD, and never merge the base in.
 3. Resolve **mechanical** conflicts only: independent edits, import/ordering churn, lockfile
