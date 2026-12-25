@@ -1168,7 +1168,10 @@ export async function releaseRepoLock(
         )[0]
       : undefined;
     const predecessorRow = prior?.process_key != null && String(prior.process_key) !== pk;
-    if (input.park && pk) {
+    // A NON-owner park never touches another incarnation's live row. The VERIFIED owner parks and rebinds
+    // a predecessor's still-held/queued row in the same write (PR #1981 review: a relaunch before the lock
+    // sweep), so the skipped step's delayed acquire meets the owner's fence.
+    if (input.park && pk && !verifiedOwner) {
       const live = (
         await data
           .open()
@@ -1186,10 +1189,17 @@ export async function releaseRepoLock(
     // run's current owning incarnation, so a NULL- or predecessor-bound row becomes a final tombstone for
     // that owner — its next (or redelivered) acquire cannot requeue it and undo the override.
     const owner = input.releaseImplicit && !pk ? await ownerIncarnation(data, input.runKey) : null;
-    const bind = owner ? `, "process_key" = ?` : "";
+    const bind = owner || verifiedOwner ? `, "process_key" = ?` : "";
+    const rowGuard = verifiedOwner ? "" : guard;
     const res = await data.open().exec(
-      `UPDATE "repo_locks" SET "state" = '${target}'${fence}${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${guard}`,
-      [...(input.park ? [input.jobKey ?? null] : []), ...(owner ? [owner] : []), input.repo, input.runKey, ...(pk ? [pk] : [])],
+      `UPDATE "repo_locks" SET "state" = '${target}'${fence}${bind} WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND ${from}${rowGuard}`,
+      [
+        ...(input.park ? [input.jobKey ?? null] : []),
+        ...(owner ? [owner] : verifiedOwner ? [pk] : []),
+        input.repo,
+        input.runKey,
+        ...(pk && !verifiedOwner ? [pk] : []),
+      ],
     );
     // A park of a run with no LIVE row (issue #1362 review: a drain abandon that interrupted the first
     // acquire before it queued) still records the fenced PARKED row, so that stale acquire cannot later

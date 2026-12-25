@@ -1004,3 +1004,17 @@ test("PR #1981 review: an unpublished owner fails the park retry-later (no retry
   assertEquals(threw instanceof LockOwnerUnpublishedError, true, `threw ${threw}`);
   assertEquals(isRetryLaterError(threw), true);
 });
+
+for (const state of ["held", "queued"] as const) {
+  test(`PR #1981 review: the current graph owner's park rebinds a predecessor's ${state} step row and fences a delayed acquire`, async () => {
+    const { data, raw, engine } = graphWorld();
+    graphRun(raw, "g", "running", "p-2");
+    // The relaunch happened before the lock sweep freed the old instance's row.
+    raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'g:n0:lock', 'shared', ?, 't', NULL, 'p-1')`).run(REPO, state);
+    await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+    const row = raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string>;
+    assertEquals({ ...row }, { state: "parked", park_fence: "200", process_key: "p-2" });
+    // The skipped step's delayed acquire (minted before the Abandon) cannot take the lock.
+    assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+  });
+}
