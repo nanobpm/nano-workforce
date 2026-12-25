@@ -505,8 +505,8 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       assert.equal(auditsAfterFirst.length, 1, "one audit row after the first attempt");
       assert.equal(
         auditsAfterFirst[0].summary,
-        "stale prior-attempt summary",
-        "the normal path records the agent's real summary (not the SLA literal)",
+        'stale prior-attempt summary Failing: ["stale-spec"]',
+        "the normal path records the agent's real summary plus its failing checks (not the SLA literal)",
       );
       const first = await openTaskById(app, processKey, "trial-merge-decision");
       assert.ok(first?.userTaskKey, "the first attempt parked a trial-merge decision task");
