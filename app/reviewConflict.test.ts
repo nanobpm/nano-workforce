@@ -206,3 +206,18 @@ test("#2014 a failed publish undoes the release so the next pass delivers the ou
     assertEquals(String(e.published[0].variables.detail).includes("conflict round 1"), true);
   });
 });
+
+test("#2014 a failed escalation publish after a completed round restores that round, so the next pass escalates", async () => {
+  await withData(async (data) => {
+    const e = engine();
+    const o = ops({ conflicted: true, head: H1 });
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, o), "round");
+    await park(data);
+    const failing = { publishMessage: () => Promise.reject(new Error("engine down")) } as any;
+    let threw = false;
+    await maybeStartConflictRound(data, failing, await row(data), KEY, o).catch(() => (threw = true));
+    assert(threw);
+    assertEquals((await row(data)).status, "waiting_review");
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, o), "escalated");
+  });
+});

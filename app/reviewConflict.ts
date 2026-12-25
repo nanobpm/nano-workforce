@@ -130,7 +130,8 @@ export async function maybeStartConflictRound(
   // between the reads (or a lagging PR projection) must never record or escalate the new head.
   if (!head || head !== verdict.headSha) return "none";
   const prior = readRounds(data, prKey);
-  const decision = decideConflictAction(readDisposition(data, prKey, head), prior, opts.cap ?? CONFLICT_ROUNDS_CAP);
+  const priorDisposition = readDisposition(data, prKey, head);
+  const decision = decideConflictAction(priorDisposition, prior, opts.cap ?? CONFLICT_ROUNDS_CAP);
   if (decision === "none") return "none";
   const files = h?.baseRef ? await ops.files(repo, number, h.baseRef, head).catch(() => null) : null;
   // A positively clean merge (no conflicted file) contradicts the DIRTY verdict: act on nothing.
@@ -165,7 +166,10 @@ export async function maybeStartConflictRound(
         [now(), prKey, ts, owner, owner, waitKey, waitKey],
       );
       if (r.changed > 0) {
-        await q.exec("DELETE FROM review_conflict_heads WHERE pr_key = ? AND head_sha = ? AND updated_at = ?", [prKey, head, ts]);
+        // Restore the head's earlier disposition (e.g. a completed `round` the escalation overwrote);
+        // only a record this pass newly inserted is deleted.
+        if (priorDisposition === null) await q.exec("DELETE FROM review_conflict_heads WHERE pr_key = ? AND head_sha = ? AND updated_at = ?", [prKey, head, ts]);
+        else await q.exec("UPDATE review_conflict_heads SET disposition = ? WHERE pr_key = ? AND head_sha = ? AND updated_at = ?", [priorDisposition, prKey, head, ts]);
         await q.exec("UPDATE review_conflict_rounds SET rounds = ? WHERE pr_key = ? AND updated_at = ?", [prior, prKey, ts]);
       }
     });
