@@ -1,3 +1,10 @@
+## [0.352.1](https://github.com/nanobpm/nano-workforce/compare/v0.352.0...v0.352.1) (2026-12-25)
+
+### Bug Fixes
+
+* **build:** publish npm-shrinkwrap.json in the pack and gate fresh dependency resolution ([#2011](https://github.com/nanobpm/nano-workforce/issues/2011)) ([3bdbfab](https://github.com/nanobpm/nano-workforce/commit/3bdbfab9f92bbd8b4c9d18a9bb4d5579ff7d5d6b))
+* **merge-loop:** observe Mergify queue evictions ([#2007](https://github.com/nanobpm/nano-workforce/issues/2007)) ([bb57546](https://github.com/nanobpm/nano-workforce/commit/bb5754626faf9f29db35c896b88caaba0e7f4786)), closes [#2006](https://github.com/nanobpm/nano-workforce/issues/2006) [#1139](https://github.com/nanobpm/nano-workforce/issues/1139)
+
 ## [0.352.0](https://github.com/nanobpm/nano-workforce/compare/v0.351.0...v0.352.0) (2026-12-25)
 
 ### Features
