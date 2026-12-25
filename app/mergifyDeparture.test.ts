@@ -274,6 +274,10 @@ test("loopOwnsDequeue credits only the loop's own, unrefused, landed command", (
   const confirmedRows = [row, { ...row, detail: "posted comment id 1" }];
   assertEquals(loopOwnsDequeue([own], confirmedRows, ENQUEUED, LEFT), true, "confirmed id matches");
   assertEquals(loopOwnsDequeue([cmd("2026-12-25T08:00:30Z", 7)], confirmedRows, ENQUEUED, LEFT), false, "other comment than the confirmed one");
+  // A confirmed id is ours even when the post landed past the proximity window (delayed serialSection).
+  const late = cmd("2026-12-25T08:02:01Z", 4242);
+  assertEquals(loopOwnsDequeue([late], [row, { ...row, detail: "posted comment id 4242" }], ENQUEUED, LEFT), true, "confirmed id beyond window");
+  assertEquals(loopOwnsDequeue([late], [row], ENQUEUED, LEFT), false, "unconfirmed post beyond window");
   // A refusal posted after the observed departure cannot revoke it.
   const lateRefusal = comment("> dequeue\n\n## Command not allowed\n\nYou are not allowed to run this command", { id: 60, createdAt: "2026-12-25T08:30:00Z", updatedAt: undefined });
   assertEquals(loopOwnsDequeue([own, lateRefusal], [row], ENQUEUED, LEFT), true, "refusal after leftAt");

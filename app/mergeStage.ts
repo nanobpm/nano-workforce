@@ -31,7 +31,7 @@ import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, creat
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
-import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, type MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
@@ -1737,7 +1737,11 @@ export async function classifyMergeGroupEviction(
   });
   if (unpublishedDependencyWithdrawal(fresh)) return WITHDRAWAL_REPLAY;
   if (events === null) throw new RemovalReasonUnreadableError(prKey);
+  // A re-enqueue landed while the departure was read: the departure belongs to the previous attempt.
+  // Defer (never classify or re-arm it); the next pass re-observes against the new enqueue.
+  if (departure !== null && (outstandingQueueEntry(fresh)?.since ?? null) !== since) return MERGE_GROUP_PENDING;
   const removal = latestRemovalSince(events, since);
+  if (departure !== null && removal === null) return MERGE_GROUP_PENDING;
   const kind = removal === null ? null : classifyQueueRemoval(removal);
   if (removal !== null && kind === "manual") {
     // A confirmed manual removal whose decision cannot be persisted fails closed too (issue #1465
@@ -1773,7 +1777,9 @@ export async function classifyMergeGroupEviction(
       fetchFailures: async (s) =>
         departure === null
           ? await fetchMergeGroupFailures(repo, number, s, token)
-          : { failures: await fetchLinkedCheckFailures(repo, departure.checks, token), group: `removal:${departure.event.createdAt}` },
+          : s !== null && Date.parse(departure.event.createdAt) < Date.parse(s)
+            ? null // a departure older than the enqueue generation being classified is not its failure
+            : { failures: await fetchLinkedCheckFailures(repo, departure.checks, token), group: `removal:${departure.event.createdAt}` },
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
       headFailingChecks: (sha) => fetchCommitFailingChecks(repo, sha, token),
       // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.

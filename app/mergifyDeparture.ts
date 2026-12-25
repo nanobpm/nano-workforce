@@ -136,21 +136,32 @@ export function loopOwnsDequeue(comments: readonly IssueComment[], rows: AuditRo
   if (command === undefined) return false;
   const postedAt = Date.parse(command.createdAt);
   // GitHub comment timestamps are second-granular while the audit row has milliseconds: floor the row.
-  const attempts = rows.filter((r) => {
+  const floorFrom = Math.floor(from / 1000) * 1000;
+  const sinceEnqueue = rows.filter((r) => {
     if (r.outcome !== DEQUEUE_POSTED_OUTCOME || typeof r.at !== "string") return false;
     const at = Math.floor(Date.parse(r.at) / 1000) * 1000;
-    return at >= Math.floor(from / 1000) * 1000 && at <= postedAt && postedAt - at <= OWN_POST_WINDOW_MS;
+    return at >= floorFrom && at <= postedAt;
   });
-  // Identity first: an accepted post records its comment id, so only that exact comment is ours. Time
-  // proximity alone credits a command only for an attempt whose post never confirmed an id.
+  // Identity first: an accepted post records its comment id, so that exact comment is ours however long
+  // the post waited behind serialSection — the proximity window never applies to a confirmed id.
   const confirmed = new Map<string, number>();
-  for (const r of attempts) {
+  for (const r of sinceEnqueue) {
     const id = postedCommentId(r.detail);
     if (id !== null) confirmed.set(String(r.at), id);
   }
-  const ours = [...confirmed.values()].includes(command.id) || attempts.some((r) => postedCommentId(r.detail) === null && !confirmed.has(String(r.at)));
+  if ([...confirmed.values()].includes(command.id)) return !refusedSince(comments, postedAt, to);
+  // Time proximity credits a command only for an attempt whose post never confirmed an id.
+  const ours = sinceEnqueue.some((r) => {
+    if (postedCommentId(r.detail) !== null || confirmed.has(String(r.at))) return false;
+    const at = Math.floor(Date.parse(String(r.at)) / 1000) * 1000;
+    return postedAt - at <= OWN_POST_WINDOW_MS;
+  });
   if (!ours) return false;
-  const refused = comments.some(
+  return !refusedSince(comments, postedAt, to);
+}
+
+function refusedSince(comments: readonly IssueComment[], postedAt: number, to: number): boolean {
+  return comments.some(
     (c) =>
       isMergifyBot(c.login) &&
       isCommandRefusal(c.body) &&
@@ -159,7 +170,6 @@ export function loopOwnsDequeue(comments: readonly IssueComment[], rows: AuditRo
       touched(c) <= to &&
       (echoedCommand(c.body) === "" || /\bdequeue\b/i.test(echoedCommand(c.body))),
   );
-  return !refused;
 }
 
 /** Observe whether Mergify dropped an open PR this loop queued. Null when the repo does not land through
