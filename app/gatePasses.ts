@@ -461,10 +461,12 @@ export async function pollWaitGate(data: DataLayer) {
  *
  *  A candidate counts only while its CURRENT run still targets the epic's integration branch: a restart
  *  re-seeds the run's base and PR (app/feature.ts), so a follow-up restarted on `main` no longer lands
- *  on `epic/*`, and its later PR must not reset the epic's promotion. */
+ *  on `epic/*`, and its later PR must not reset the epic's promotion. The run must also be in the epic's
+ *  repository, since an unrelated repo may use the same `epic/*` branch name. */
 export async function epicLinkedRunKeys(data: DataLayer, epicKey: string): Promise<string[]> {
-  const base = (await plans(data).get(epicKey))?.base_branch;
-  if (!base) return [];
+  const plan = await plans(data).get(epicKey);
+  const base = plan?.base_branch;
+  if (!plan || !base) return [];
   const candidates = new Set<string>();
   for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) candidates.add(m.feature_key);
   for (const f of await data.table<{ issue_ref: string; epic_key: string; status: string }>("followups", "issue_ref").find({ epic_key: epicKey })) {
@@ -477,7 +479,8 @@ export async function epicLinkedRunKeys(data: DataLayer, epicKey: string): Promi
   const keys: string[] = [];
   for (const key of candidates) {
     const run = await featureRunsTracking(data).get(key);
-    if (run?.base_branch === base) keys.push(key);
+    // Same repository too: `epic/*` names are per-repo, so another repo's same-named branch is not this epic's.
+    if (run?.base_branch === base && run.repo === plan.repo) keys.push(key);
   }
   return keys;
 }

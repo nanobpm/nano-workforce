@@ -1534,8 +1534,8 @@ test("#1298 review: an epic with a still-running joined follow-up is not finishe
 });
 
 function seedLinkRun(data: DataLayer, key: string, base: string): void {
-  const n = Number(key.split("#")[1]);
-  data.source().db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'running', ?, 't', 't')", [key, n, base]);
+  const [repo, num] = key.split("#");
+  data.source().db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES (?, ?, ?, 'u', 'running', ?, 't', 't')", [key, repo, Number(num), base]);
 }
 
 function seedLinkedEpic(data: DataLayer): void {
@@ -1570,6 +1570,20 @@ test("#1298 review: an auto-accept follow-up started onto the epic's branch is p
     db.run(ins, ["o/r#3", "b", "o/r#22", "t", "not started: already dispatched"]);
     db.run(ins, ["o/r#3", "c", "o/r#23", null, null]);
     assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#21"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up on a same-named branch in another repo is not promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    seedLinkRun(data, "other/repo#21", "epic/x");
+    seedLinkRun(data, "o/r#22", "epic/x");
+    const ins =
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES (?, ?, 'accept', 'r', 'epic/x', ?, 1, 't', NULL, 't')";
+    db.run(ins, ["other/repo#3", "a", "other/repo#21"]);
+    db.run(ins, ["o/r#3", "b", "o/r#22"]);
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#22"]);
   });
 });
 
