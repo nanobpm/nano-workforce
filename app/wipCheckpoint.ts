@@ -3,6 +3,7 @@
 // the ref as `resumeFromCheckpoint`.
 import type { EngineClient } from "@nanobpm/urban";
 import { fetchRefSha, readGithubJson } from "./github.ts";
+import { AGENT_TASK_NS, isResolvableRepo, resolveCheckoutRepo, taskHeadersFromXml } from "./repoEnvelope.ts";
 
 export interface WipCheckpoint {
   readonly ref: string;
@@ -33,40 +34,53 @@ export async function readProcessVariable(
 }
 
 /** Thrown when the repository the task checked out, or the task occurrence that names the ref, is not
- * certain, so its checkpoint is UNKNOWN (never "absent"): a delivery node names its repository in task
- * headers, a merge agent on a fork checks out the fork while `repo` names the base, and a job row can lack
- * its `elementInstanceKey`. Callers treat it like an unreadable checkpoint. */
+ * certain, so its checkpoint is UNKNOWN (never "absent"): its deployed task headers are unreadable, the
+ * run names no repository at all, or a job row lacks its `elementInstanceKey`. Callers treat it like an
+ * unreadable checkpoint. */
 export class CheckpointRepoUncertainError extends Error {}
 
-const repoFromUrl = (url: unknown): string | null =>
-  typeof url === "string" ? (/^https:\/\/github\.com\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(url)?.[1] ?? null) : null;
+type CheckpointEngine = Pick<EngineClient, "searchVariables" | "searchProcessInstances" | "getProcessDefinitionXml">;
 
-async function jobRepo(engine: Pick<EngineClient, "searchVariables">, processInstanceKey: string): Promise<string> {
-  const raw = await readProcessVariable(engine, processInstanceKey, "repo");
-  const repo = typeof raw === "string" && /^[^/\s]+\/[^/\s]+$/.test(raw) ? raw : null;
-  const envelope = await readProcessVariable(engine, processInstanceKey, "io.nanobpm.agentTask");
-  const repository = isRecord(envelope) ? envelope.repository : undefined;
-  const cloned = repoFromUrl(isRecord(repository) ? repository.url : undefined);
-  if (repo !== null && cloned !== null && repo.toLowerCase() !== cloned.toLowerCase()) {
-    throw new CheckpointRepoUncertainError(`the checkout (${cloned}) differs from the run's repository (${repo})`);
+/** The deployed `<zeebe:taskHeaders>` of `elementId` in the instance's process definition (a delivery
+ * node names its repository there). Throws when they cannot be read. */
+async function deployedTaskHeaders(engine: CheckpointEngine, processInstanceKey: string, elementId: string): Promise<Record<string, string>> {
+  const [instance] = await engine.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
+  const definitionKey = instance?.processDefinitionKey;
+  const xml = definitionKey ? await engine.getProcessDefinitionXml(definitionKey) : null;
+  const headers = xml ? taskHeadersFromXml(xml, elementId) : null;
+  if (headers === null) throw new CheckpointRepoUncertainError(`the task headers of ${elementId} in ${processInstanceKey} are unreadable`);
+  return headers;
+}
+
+/** The repository the task checked out, through the ONE resolver provisioning shares
+ * (`resolveCheckoutRepo`): the deployed task headers under the envelope variables, the clone (a fork for a
+ * cross-repo merge agent) over the run's base `repo`, which is only the fallback of a run with no envelope. */
+async function jobRepo(engine: CheckpointEngine, processInstanceKey: string, elementId: string | null): Promise<string> {
+  const headers = elementId ? await deployedTaskHeaders(engine, processInstanceKey, elementId) : {};
+  const variables: Record<string, unknown> = {};
+  for (const name of [AGENT_TASK_NS, `${AGENT_TASK_NS}.repository.url`]) {
+    const value = await readProcessVariable(engine, processInstanceKey, name);
+    if (value !== undefined) variables[name] = value;
   }
-  const found = cloned ?? repo;
-  if (found === null) throw new CheckpointRepoUncertainError("the run names no checked-out repository");
-  return found;
+  const cloned = resolveCheckoutRepo(headers, variables);
+  if (cloned !== null) return cloned;
+  const raw = await readProcessVariable(engine, processInstanceKey, "repo");
+  if (isResolvableRepo(raw)) return raw.trim();
+  throw new CheckpointRepoUncertainError("the run names no checked-out repository");
 }
 
 /** The verified checkpoint of one task occurrence, or `null` when it has none. THROWS when that cannot be
  * determined (an unreadable GitHub, an uncertain checkout repository, or a missing `elementInstanceKey`),
  * so none of these is read as "no checkpoint". */
 export async function readWipCheckpoint(
-  engine: Pick<EngineClient, "searchVariables">,
-  job: { processInstanceKey: string; elementInstanceKey: string | null; deliveryNode?: boolean },
+  engine: CheckpointEngine,
+  /** `elementId` names the agent task whose deployed headers may carry its repository. */
+  job: { processInstanceKey: string; elementInstanceKey: string | null; elementId?: string | null },
   token: string,
   github: { fetchRefSha: typeof fetchRefSha; readGithubJson: typeof readGithubJson } = { fetchRefSha, readGithubJson },
 ): Promise<WipCheckpoint | null> {
   if (!job.elementInstanceKey) throw new CheckpointRepoUncertainError("the job names no task occurrence (elementInstanceKey)");
-  if (job.deliveryNode) throw new CheckpointRepoUncertainError("a delivery node names its repository in task headers");
-  const repo = await jobRepo(engine, job.processInstanceKey);
+  const repo = await jobRepo(engine, job.processInstanceKey, job.elementId ?? null);
   const ref = wipCheckpointRef(job.elementInstanceKey);
   const sha = await github.fetchRefSha(repo, ref.slice("refs/".length), token, 15_000);
   if (sha === null) return null;

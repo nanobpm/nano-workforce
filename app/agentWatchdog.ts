@@ -50,7 +50,7 @@ export const hasOwnBudgetCheck = (job: JobSearchItem): boolean =>
 
 export interface AgentWatchdogDeps {
   readonly data: DataLayer;
-  readonly engine: Pick<EngineClient, "createInstance" | "cancelInstance" | "searchVariables" | "searchJobs">;
+  readonly engine: Pick<EngineClient, "createInstance" | "cancelInstance" | "searchVariables" | "searchJobs" | "searchProcessInstances" | "getProcessDefinitionXml">;
   readonly tracker: Pick<AgentProgressTracker, "get" | "retain">;
   /** Whether a worker instance is connected, so its transcript would be seen. */
   readonly isInstanceLive: (instance: string) => boolean;
@@ -258,7 +258,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     try {
       checkpoint = await readCheckpoint(
         engine,
-        { processInstanceKey: j.job.processInstanceKey ?? "", elementInstanceKey: j.progress.element_instance_key },
+        { processInstanceKey: j.job.processInstanceKey ?? "", elementInstanceKey: j.progress.element_instance_key, elementId: j.job.elementId ?? null },
         deps.token,
       );
     } catch (err) {

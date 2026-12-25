@@ -17,13 +17,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EngineClient } from "@nanobpm/urban";
 import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generated/api-io.d.ts";
+import { agentQueueLimit } from "./agentBudgets.ts";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
 import { analyzeExclusiveTopology, closingIssuesOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
-import { AGENT_QUEUE_WAIT_DEFAULT, AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
@@ -1230,18 +1231,17 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
   });
 }
 
-/** Issue #1020: the agent node's separate, LONGER queue-wait threshold — twice its work SLA (the same
- * 2× ratio as implement-cell's queue-starvation limit), offset by HALF a work-SLA check tick. Once a
- * never-activated job has waited this long, the node raises a non-cancelling capacity alert.
- * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick: 2× the SLA is itself a
- * tick, so the queue check would otherwise fire in the same instant as the SLA check whose verdict
- * interrupts `<el>_work`, cancelling the queue check's job mid-flight. Non-positive/invalid ⇒
- * {@link AGENT_QUEUE_WAIT_DEFAULT}. */
-export function agentQueueWait(timeout: string): string {
-  const ms = isoDurationToMs(timeout, "PT0S");
-  if (!(ms > 0)) return AGENT_QUEUE_WAIT_DEFAULT;
+/** Issue #1020/#2003: the agent node's queue-wait threshold — the ONE agent queue limit
+ * (`NANO_PR_AGENT_QUEUE_LIMIT`, `agentQueueLimit`), offset by HALF a work-SLA check tick. Once a
+ * never-activated job has waited this long, the node raises a non-cancelling capacity alert; the node is
+ * the only escalation owner (the watchdog skips delivery nodes' queue budget).
+ * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick, where the SLA check
+ * whose verdict interrupts `<el>_work` would otherwise cancel the queue check's job mid-flight. An
+ * invalid `timeout` ticks at {@link AGENT_SLA_CHECK_MAX_INTERVAL}. */
+export function agentQueueWait(timeout: string, limit: string = agentQueueLimit()): string {
+  const queue = isoDurationToMs(limit, "PT0S");
   const every = isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL);
-  return `PT${Math.ceil((2 * ms + every / 2) / 1000)}S`;
+  return `PT${Math.ceil((queue + every / 2) / 1000)}S`;
 }
 
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at

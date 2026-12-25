@@ -66,11 +66,22 @@ test("capacity: serving = distinct workers ever seen on the type (incl. node-qua
   assertEquals(await observeAgentTypeCapacity(data, broken, "senior:feature"), { serving: 2, busy: null });
 });
 
-test("the queue-wait threshold is twice the work SLA, offset by half a check tick, with a safe default", () => {
-  assertEquals(agentQueueWait("PT1H"), "PT7350S");
-  assertEquals(agentQueueWait("PT2S"), "PT5S");
-  assertEquals(agentQueueWait("PT0S"), "PT2H");
-  assertEquals(agentQueueWait("garbage"), "PT2H");
+test("#2003 the queue-wait threshold is the agent queue limit, offset by half a check tick", () => {
+  assertEquals(agentQueueWait("PT1H", "PT1H"), "PT3750S");
+  assertEquals(agentQueueWait("PT2S", "PT1H"), "PT3601S");
+  assertEquals(agentQueueWait("garbage", "PT1H"), "PT3750S");
+});
+
+test("#2003 a queued PT2H node escalates at NANO_PR_AGENT_QUEUE_LIMIT, not after four hours", () => {
+  const prev = process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+  process.env.NANO_PR_AGENT_QUEUE_LIMIT = "PT45M";
+  try {
+    assertEquals(agentQueueWait("PT2H"), "PT2850S");
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+    else process.env.NANO_PR_AGENT_QUEUE_LIMIT = prev;
+  }
+  assertEquals(isoDurationToMs(agentQueueWait("PT2H"), "PT0S") < isoDurationToMs("PT2H", "PT0S"), true);
 });
 
 test("the queue-wait timer never coincides with a work-SLA check tick (the SLA boundary cannot cancel an in-flight queue check)", () => {
