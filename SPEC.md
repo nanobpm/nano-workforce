@@ -158,8 +158,8 @@ returns `adversarialFindings`. Non-blank findings **re-dispatch `[Review round]`
 same round** (round unchanged) with `adversarialFindings` seeded, so the agent fixes them
 before this app's poller solicits the Copilot review (the only `waiting_review` trigger); a
 clean result records the round and proceeds to `[Check progress]`. The pass budget is
-`MAX_ADVERSARIAL_PASSES` (default 1,
-`NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage).
+`MAX_ADVERSARIAL_PASSES` (default 0, so the stage is off (#883);
+`NANO_PR_MAX_ADVERSARIAL_PASSES=1` opts in).
 
 **Adversarial severity gate, budget and metrics (issue #1361).** The agent reports
 `adversarialFindings` (blocking) and `adversarialMinor`, each line tagged `(blocking)` or

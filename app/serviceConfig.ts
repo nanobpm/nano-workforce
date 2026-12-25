@@ -88,7 +88,7 @@ export const MAX_ACK_RETRIES = clampCiFixBudget(process.env.NANO_PR_MAX_ACK_RETR
 /** Local adversarial-review passes per convergence round (issue #844). An `addressed` round runs the
  * `senior:adversarial-review` agent over its diff BEFORE the round parks on `waiting_review` (the only
  * status the poller solicits a Copilot review for); non-blank findings re-dispatch `review-round`, up
- * to this many passes per round. Default 1; `NANO_PR_MAX_ADVERSARIAL_PASSES=0` disables the stage.
+ * to this many passes per round. Default 0 (off, #883); `NANO_PR_MAX_ADVERSARIAL_PASSES=1` opts in.
  * Reuses the CI-fix budget clamp (allows 0 = disable, ceiling-capped). The clamp fallback is
  * derived from the registered `default` so the schema stays the single source of truth (a
  * registry edit can't drift from a second literal here). */
