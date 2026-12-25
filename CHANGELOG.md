@@ -1,3 +1,14 @@
+## [0.347.0](https://github.com/nanobpm/nano-workforce/compare/v0.346.1...v0.347.0) (2026-12-25)
+
+### Features
+
+* **activations:** job activation/timeout/reactivation ledger and page ([#1984](https://github.com/nanobpm/nano-workforce/issues/1984)) ([28e7644](https://github.com/nanobpm/nano-workforce/commit/28e76445d902782aa1efb55071472e4fbc0089b4))
+
+### Code Refactoring
+
+* **prompts:** slim escalation-steward.md and scope-classify.md ([#1990](https://github.com/nanobpm/nano-workforce/issues/1990)) ([5214206](https://github.com/nanobpm/nano-workforce/commit/5214206406d84d001760f17455f6cb09e81e50ba)), closes [#1704](https://github.com/nanobpm/nano-workforce/issues/1704) [#1358](https://github.com/nanobpm/nano-workforce/issues/1358) [#1636](https://github.com/nanobpm/nano-workforce/issues/1636) [#1702](https://github.com/nanobpm/nano-workforce/issues/1702)
+* **prompts:** slim feature.md and plan.md ([#1950](https://github.com/nanobpm/nano-workforce/issues/1950) step 2) ([#1991](https://github.com/nanobpm/nano-workforce/issues/1991)) ([0d8940b](https://github.com/nanobpm/nano-workforce/commit/0d8940baa5e55e3e49ea79d117497431dc03a9b4))
+
 ## [0.346.1](https://github.com/nanobpm/nano-workforce/compare/v0.346.0...v0.346.1) (2026-12-25)
 
 ### Documentation
