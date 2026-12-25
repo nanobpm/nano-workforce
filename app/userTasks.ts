@@ -94,6 +94,7 @@ export const PR_ESCALATION_PRODUCER_ELEMENTS: readonly string[] = [
   "persist-escalation-scope",
   "persist-review-stalled",
   "persist-escalation-capturehead",
+  "persist-escalation-conflict",
   // merge-loop.bpmn
   "merge-esc-conflict",
   "merge-esc-attempt",

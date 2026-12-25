@@ -196,8 +196,8 @@ test("convergence-loop golden has arbitrary-graph features the structured builde
   assertEquals(between("review-round", "serviceTask", "incoming"), 2, "review-round takes f_capture + the f_advFindings back-edge");
   // (b) a single exclusive gateway forks FIVE heterogeneous-condition out-edges.
   assertEquals(between("gw-status", "exclusiveGateway", "outgoing"), 5, "gw-status should be a 5-way exclusive gateway (incl. the #1548 no-workspace arm)");
-  // (c) a single exclusive gateway is at once a 7-way merge and a 2-way split.
-  assertEquals(between("gw-escalated", "exclusiveGateway", "incoming"), 7, "gw-escalated should merge 7 flows");
+  // (c) a single exclusive gateway is at once an 8-way merge (incl. the #2014 f_conflictEscGate) and a 2-way split.
+  assertEquals(between("gw-escalated", "exclusiveGateway", "incoming"), 8, "gw-escalated should merge 8 flows");
   assertEquals(between("gw-escalated", "exclusiveGateway", "outgoing"), 2, "gw-escalated should also split 2 ways");
 });
 
