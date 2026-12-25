@@ -37,6 +37,7 @@ import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { featureEscalations } from "../app/feature.ts";
 import { DEFAULT_ESCALATION_SLA_TIMEOUT } from "../app/escalationSla.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
+import { showJobLeased } from "./support/lease.ts";
 import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -81,15 +82,29 @@ async function stepTime(app: TestApp, ms: number): Promise<void> {
 
 const slaFired = (app: TestApp): boolean => takenFlows(app).includes("be_implement_sla->record-escalation-sla");
 
-/** Play the poller: record the parked `jobType` job (queued, or leased by `worker`) on the ledger. */
-async function observeAgentJob(app: TestApp, jobType: string, worker: string | null): Promise<void> {
+/** The one parked `jobType` job. */
+async function parkedAgentJob(app: TestApp, jobType: string) {
   const jobs = (await app.engine.searchJobs({})).filter((j) => j.type === jobType && (j.state === "CREATED" || j.state === "ACTIVATED"));
   assert.equal(jobs.length, 1, `expected one parked ${jobType} job: ${JSON.stringify(jobs)}`);
+  return jobs[0];
+}
+
+/** Play the worker only: the engine shows the parked `jobType` job leased, but the poller never recorded it,
+ * so when the work started is unprovable and only the starvation limit (2× the SLA) bounds it. */
+async function leaseUnobserved(app: TestApp, jobType: string): Promise<void> {
+  showJobLeased(app, (await parkedAgentJob(app, jobType)).jobKey, "e2e-worker");
+}
+
+/** Play the worker and the poller: lease the parked `jobType` job to `worker` (`null` ⇒ it stays queued)
+ * and record that observation on the ledger. */
+async function observeAgentJob(app: TestApp, jobType: string, worker: string | null): Promise<void> {
+  const job = await parkedAgentJob(app, jobType);
+  if (worker !== null) showJobLeased(app, job.jobKey, worker);
   await recordAgentJobObservation(app.db, {
-    processInstanceKey: String(jobs[0].processInstanceKey),
+    processInstanceKey: String(job.processInstanceKey),
     jobType,
     worker,
-    jobKey: jobs[0].jobKey,
+    jobKey: job.jobKey,
     now: new Date(app.now()).toISOString(),
   });
 }
@@ -236,8 +251,10 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
   });
 
   test("#1159: an unavailable activation ledger fails closed — escalates at the starvation limit", async () => {
-    await withApp(async ({ app, processKey }) => {
-      // No ledger row at all (the poller never observed the job): activation is unprovable.
+    await withApp(async ({ app }) => {
+      // Leased on the engine, but no ledger row at all (the poller never observed it): when the work
+      // started is unprovable. A job the engine reports as queued is never cancelled (issue #891).
+      await leaseUnobserved(app, "senior:feature");
       await stepTime(app, PINNED_FEATURE_AGENT_SLA_MS * 1.75);
       assert.equal(slaFired(app), false, "an unprovable activation never expires on the work budget");
       await stepTime(app, PINNED_FEATURE_AGENT_SLA_MS * 0.5);
@@ -299,7 +316,8 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
   test("implement-cell (via a plan-fanout wave): the parent-mapped agentSlaTimeout arms the child boundary", async () => {
     await withApp(
       async ({ app, processKey }) => {
-        // Never activated (no poller in the testkit) → the queue-starvation limit (2× the mapped SLA) fires.
+        // Leased, activation never recorded (no poller in the testkit) → the starvation limit (2× the mapped SLA) fires.
+        await leaseUnobserved(app, "senior:feature");
         await stepTime(app, PINNED_FEATURE_AGENT_SLA_MS * 2.25);
         const flows = takenFlows(app);
         // The slice's implement-task is in the implement-cell child spawned by plan-fanout's MI body;
@@ -407,9 +425,11 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       });
       const processKey = String(processInstanceKey);
 
-      // Issue #1161: the SLA is activation-anchored. No activation is ever recorded for this attempt,
-      // so the check fails closed only at the queue-starvation limit (2× the SLA). Before it the agent
-      // is still parked: boundary not fired, no decision task yet.
+      // Issue #1161: the SLA is activation-anchored. A worker holds the job but no activation is ever
+      // recorded for this attempt, so the check fails closed only at the starvation limit (2× the SLA).
+      // Before it the agent is still parked: boundary not fired, no decision task yet.
+      await settleFully(app);
+      await leaseUnobserved(app, "senior:trial-merge");
       await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
       let flows = takenFlows(app);
       assert.ok(
@@ -641,7 +661,8 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
       // Let gather + conformance + record-conformance run and the synthesize agent park before arming.
       await settleFully(app);
 
-      // Issue #1161: no activation is recorded, so the synthesize SLA fails closed at 2× the SLA.
+      // Issue #1161: the job is leased but no activation is recorded, so the synthesize SLA fails closed at 2× the SLA.
+      await leaseUnobserved(app, "senior:retro");
       await stepTime(app, PINNED_AGENT_SLA_MS * 1.75);
       let flows = takenFlows(app);
       assert.ok(
