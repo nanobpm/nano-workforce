@@ -41,8 +41,29 @@ export interface TrialMergeAuditRow {
 
 export const TRIAL_MERGE_TASK_PREFIX = "trial-merge-wave-";
 
-export function trialMergeDecision(result: TrialMergeResult): TrialMergeDecision {
-  return result === "suite-failed" ? "escalate" : "proceed";
+/** Issue #129 (tier 2): the trial-merge agent's per-check baseline for a `suite-failed` result.
+ *  `regressed` lists checks green on every head alone but red combined (emergent: D3's real
+ *  subject); `inherited` lists checks already red on at least one head alone (a per-PR defect the
+ *  owning head's convergence loop fixes). Either is null/absent when the agent reported no baseline. */
+export interface TrialBaseline {
+  regressed?: readonly unknown[] | null;
+  inherited?: readonly unknown[] | null;
+}
+
+/** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported a
+ *  baseline with NO regressed check and at least one inherited one. A missing baseline is never
+ *  inherited-only, so an agent that skips the baseline still escalates (fail safe). */
+export function trialInheritedOnly(result: TrialMergeResult, baseline?: TrialBaseline | null): boolean {
+  if (result !== "suite-failed" || !baseline) return false;
+  const { regressed, inherited } = baseline;
+  return Array.isArray(regressed) && regressed.length === 0 && Array.isArray(inherited) && inherited.length > 0;
+}
+
+/** Only a `suite-failed` trial with a check that regresses under combination escalates; a failure
+ *  inherited from an individually-red head proceeds (issue #129). */
+export function trialMergeDecision(result: TrialMergeResult, baseline?: TrialBaseline | null): TrialMergeDecision {
+  if (result !== "suite-failed") return "proceed";
+  return trialInheritedOnly(result, baseline) ? "proceed" : "escalate";
 }
 
 export function shouldRunTrialMerge(headCount: number, protocol: Pick<MergeProtocol, "land">): boolean {
@@ -91,6 +112,8 @@ export async function recordTrialMergeAudit(
     failing?: unknown;
     summary?: string | null;
     jobKey?: string | null;
+    /** Record the row already resolved (an inherited-only red that needs no attention, issue #129). */
+    resolved?: boolean;
   },
 ): Promise<number> {
   const ts = now();
@@ -107,6 +130,7 @@ export async function recordTrialMergeAudit(
         conflicts: jsonOrNull(row.conflicts),
         failing: jsonOrNull(row.failing),
         summary: row.summary ?? null,
+        ...(row.resolved ? { resolved: 1 } : {}),
         updated_at: ts,
       });
       return existing.id;
@@ -134,7 +158,7 @@ export async function recordTrialMergeAudit(
       failing: jsonOrNull(row.failing),
       summary: row.summary ?? null,
       job_key: jobKey,
-      resolved: 0,
+      resolved: row.resolved ? 1 : 0,
       created_at: ts,
       updated_at: ts,
     }),

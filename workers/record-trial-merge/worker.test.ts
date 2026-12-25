@@ -92,3 +92,59 @@ test("record-trial-merge treats textual conflicts as pass-through", async () => 
 
   assertEquals(out.trialMergeRed, false);
 });
+
+test("record-trial-merge proceeds on an inherited-only suite failure and records it resolved (issue #129)", async () => {
+  const { app, inserts } = fakeApp();
+  const out = await handler(
+    {
+      key: 21,
+      variables: {
+        planKey: "o/r#69",
+        currentWave: 1,
+        result: "suite-failed",
+        summary: "build red on both heads alone",
+        failing: ["build"],
+        regressed: [],
+        inherited: ["build: red on o/r#199 and o/r#200 alone"],
+      },
+    } as any,
+    app as any,
+  ) as Record<string, unknown>;
+  assertEquals(out.trialMergeRed, false);
+  assertEquals(out.question, undefined);
+  const row = inserts.plan_trial_merges[0] as any;
+  assertEquals(row.result, "suite-failed");
+  assertEquals(row.resolved, 1);
+});
+
+test("record-trial-merge escalates a regression and names it ahead of inherited failures (issue #129)", async () => {
+  const { app, inserts } = fakeApp();
+  const out = await handler(
+    {
+      key: 22,
+      variables: {
+        planKey: "o/r#69",
+        currentWave: 1,
+        result: "suite-failed",
+        summary: "combined test red",
+        failing: ["build", "test"],
+        regressed: ["test"],
+        inherited: ["build"],
+      },
+    } as any,
+    app as any,
+  ) as Record<string, unknown>;
+  assertEquals(out.trialMergeRed, true);
+  assertStringIncludes(String(out.question), 'Failing: ["test"]');
+  assertStringIncludes(String(out.question), "Inherited");
+  assertEquals((inserts.plan_trial_merges[0] as any).resolved, 0);
+});
+
+test("record-trial-merge escalates a suite failure without a baseline (fail safe, issue #129)", async () => {
+  const { app } = fakeApp();
+  const out = await handler(
+    { key: 23, variables: { planKey: "o/r#69", currentWave: 1, result: "suite-failed", inherited: ["build"] } } as any,
+    app as any,
+  ) as Record<string, unknown>;
+  assertEquals(out.trialMergeRed, true);
+});

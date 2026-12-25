@@ -21,7 +21,15 @@ The job payload (stdin JSON) carries:
 5. Otherwise infer the repo's combined test command (CI workflows, manifests, Makefile, docs; the
    app provides none) and run it on the merged tree.
 6. Report `clean` when green, or `suite-failed` with the failing tests and a short diagnostic.
-7. Clean up any scratch clone, worktree or ref you created.
+7. On `suite-failed`, establish a **per-head baseline** for every failing check: was it already red
+   on each head **alone** (its own CI on the PR, e.g. `gh pr checks <n>`, or by running the same
+   command on that head by itself)? Classify each failing check into exactly one of:
+   - `regressed` — green on every head alone, red only in combination (an emergent integration
+     conflict: the only thing D3 escalates to a human);
+   - `inherited` — already red on at least one head alone (a per-PR defect; the owning head's own
+     convergence loop fixes it, so it is never escalated). Name the head(s) it is red on.
+   If you cannot determine a check's baseline, put it in `regressed` (fail safe).
+8. Clean up any scratch clone, worktree or ref you created.
 
 ## Output contract
 
@@ -34,9 +42,26 @@ Result variables (returned as described in "How to return your result"):
 }
 ```
 
+A `suite-failed` example whose only failure was already red on both heads alone:
+
+```json
+{
+  "result": "suite-failed",
+  "failing": ["build"],
+  "regressed": [],
+  "inherited": ["build: red on owner/repo#1 and owner/repo#2 alone"],
+  "summary": "Combined build red, but it is red on each head alone; no combination regression"
+}
+```
+
 - `result` — exactly one of `clean`, `merge-conflict` (set `conflicts`) or `suite-failed` (set `failing`).
 - `conflicts` — array of objects naming the PRs/refs and files involved.
 - `failing` — array of failing test/check names or concise failure objects.
+- `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
+  array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
+- `inherited` — with `suite-failed`: array of failing checks already red on a head alone, each
+  naming that head. When `regressed` is `[]` and `inherited` is non-empty the wave proceeds without
+  a human.
 - `summary` — short human-readable result.
 
 <!-- friction-notes:begin -->

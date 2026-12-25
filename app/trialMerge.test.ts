@@ -19,6 +19,15 @@ test("trialMergeDecision only escalates clean-merge suite failures", () => {
   assertEquals(trialMergeDecision("suite-failed"), "escalate");
 });
 
+test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129)", () => {
+  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: ["build"] }), "proceed");
+  assertEquals(trialMergeDecision("suite-failed", { regressed: ["test"], inherited: ["build"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { regressed: null, inherited: ["build"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: [] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", null), "escalate");
+  assertEquals(trialMergeDecision("clean", { regressed: ["x"] }), "proceed");
+});
+
 test("shouldRunTrialMerge skips lone heads and mergify queues", () => {
   assertEquals(shouldRunTrialMerge(0, { land: { method: "gh-merge" } }), false);
   assertEquals(shouldRunTrialMerge(1, { land: { method: "gh-merge" } }), false);

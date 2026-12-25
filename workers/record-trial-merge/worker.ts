@@ -1,6 +1,8 @@
 // pr.record-trial-merge — persist the D3 trial-merge gate result and shape the BPMN gateway vars.
 // Only `suite-failed` escalates. `clean` and textual `merge-conflict` proceed; D2/D6 own textual
-// conflict ordering, while D3 owns clean-merge/combined-suite-red semantic conflicts.
+// conflict ordering, while D3 owns clean-merge/combined-suite-red semantic conflicts. A `suite-failed`
+// whose baseline shows every failing check was already red on a head alone (`inherited`, no
+// `regressed`) proceeds too: the owning head's convergence loop fixes it (issue #129).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -8,6 +10,7 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   recordTrialMergeAudit,
   type TrialMergeResult,
+  trialInheritedOnly,
   trialMergeDecision,
   trialMergeTaskId,
 } from "../../app/trialMerge.ts";
@@ -67,6 +70,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     : undefined;
   const summary = slaSummary ?? str(job.variables.summary) ??
     (result === "suite-failed" ? "Trial merge suite failed or returned no machine-readable result" : result);
+  const baseline = { regressed: job.variables.regressed, inherited: job.variables.inherited };
+  const inheritedOnly = !slaJobType && trialInheritedOnly(result, baseline);
   const legacyJobKey = Reflect.get(job, "key");
   const jobKey = job.jobKey ?? (legacyJobKey == null ? null : String(legacyJobKey));
 
@@ -80,22 +85,30 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       failing: job.variables.failing,
       summary,
       jobKey,
+      resolved: inheritedOnly,
     });
   } catch (err) {
     app.log.error(`record-trial-merge: audit persist failed for ${planKey} wave ${wave}`, { err: String(err) });
   }
 
-  const trialMergeRed = trialMergeDecision(result) === "escalate";
+  const trialMergeRed = trialMergeDecision(result, slaJobType ? null : baseline) === "escalate";
   if (!trialMergeRed) return { trialMergeRed, summary };
 
-  const failing = Array.isArray(job.variables.failing) && job.variables.failing.length > 0
-    ? ` Failing: ${safeJson(job.variables.failing).slice(0, 1000)}`
+  // Name the regressions first: they are what the human decides on. Inherited failures are context.
+  const regressed = Array.isArray(job.variables.regressed) && job.variables.regressed.length > 0
+    ? job.variables.regressed
+    : job.variables.failing;
+  const failing = Array.isArray(regressed) && regressed.length > 0
+    ? ` Failing: ${safeJson(regressed).slice(0, 1000)}`
+    : "";
+  const inherited = Array.isArray(job.variables.inherited) && job.variables.inherited.length > 0
+    ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited).slice(0, 500)}`
     : "";
   return {
     trialMergeRed,
     summary,
     task: { id: trialMergeTaskId(wave), title: `Trial merge gate for wave ${wave}` },
-    question: `${summary}${failing}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`,
+    question: `${summary}${failing}${inherited}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`,
   };
 };
 
