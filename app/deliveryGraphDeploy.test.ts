@@ -298,6 +298,18 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
   }
 });
 
+/** Issue #2003: runs `fn` (a graph launch, which seeds each node's queue-wait) under a queue limit. */
+async function withQueueLimit<T>(limit: string, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+  process.env.NANO_PR_AGENT_QUEUE_LIMIT = limit;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+    else process.env.NANO_PR_AGENT_QUEUE_LIMIT = prev;
+  }
+}
+
 test("issue #1020: a never-activated agent job past its queue-wait threshold raises a NON-cancelling capacity alert; the job stays queued and completion withdraws the alert", async () => {
   const engine = await engineWithFrictionCapture();
   try {
@@ -314,17 +326,18 @@ test("issue #1020: a never-activated agent job past its queue-wait threshold rai
       }
       return { agentSlaExpired: false, agentSlaReason: "not yet activated" };
     });
-    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    // Issue #2003: the node's queue-wait threshold is the agent queue limit (PT2M here).
+    const run = await withQueueLimit("PT2M", () => runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true }));
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
     await engine.drain();
 
-    // One work SLA elapses: below the (2×) queue-wait threshold — no alert yet.
+    // One work SLA elapses: below the queue-wait threshold — no alert yet.
     await engine.advanceTime(60_000);
     await engine.drain();
     assertEquals((await openGraphTasks(engine, key)).length, 0, "no alert before the queue-wait threshold");
 
-    // The queue-wait threshold (2× the SLA + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
+    // The queue-wait threshold (the PT2M queue limit + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
     await engine.advanceTime(90_000);
     await engine.drain();
     assertEquals(queueChecks, 1, "the queue-wait check runs once per attempt");
@@ -358,7 +371,7 @@ test("issue #1020: acknowledging the capacity alert leaves the queued agent job 
       typeof job.variables.queueCheck === "string" && job.variables.queueCheck.length > 0
         ? { agentQueueStarved: true, agentQueueReason: "starved" }
         : { agentSlaExpired: false, agentSlaReason: "" });
-    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    const run = await withQueueLimit("PT2M", () => runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true }));
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
     await engine.drain();
