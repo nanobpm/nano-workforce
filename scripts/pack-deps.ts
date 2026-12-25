@@ -12,6 +12,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isEntryPoint } from "./entryPoint.ts";
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LOCK = "package-lock.json";
@@ -75,7 +76,7 @@ export function packShrinkwrapProblem(root = REPO_ROOT): string | null {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta)) {
   const mode = process.argv[2];
   if (mode === "--write-shrinkwrap") writeShrinkwrap();
   else if (mode === "--clean-shrinkwrap") cleanShrinkwrap();

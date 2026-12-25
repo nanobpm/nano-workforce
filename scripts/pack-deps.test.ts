@@ -1,6 +1,6 @@
 // Tests for scripts/pack-deps.ts (issue #2009): the published pack must ship the lock as
 // npm-shrinkwrap.json, generated at pack time and never left behind in the checkout.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,9 +21,20 @@ test("writeShrinkwrap copies the lock verbatim and cleanShrinkwrap removes it", 
   }
 });
 
-test("npm pack of the repo ships npm-shrinkwrap.json identical to package-lock.json", () => {
-  assertEquals(packShrinkwrapProblem(), null);
-  assert(!existsSync(join(REPO_ROOT, "npm-shrinkwrap.json")), "postpack must remove the generated shrinkwrap");
+// Packs an isolated copy (never the shared checkout, which other pack tests use concurrently), under a
+// path with a space so the entry-point guard is exercised against URL-encoded `import.meta.url`.
+test("npm pack ships npm-shrinkwrap.json identical to package-lock.json and cleans it up", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf pack src "));
+  try {
+    mkdirSync(join(dir, "scripts"));
+    for (const f of ["package.json", "package-lock.json", "scripts/pack-deps.ts", "scripts/entryPoint.ts"]) {
+      copyFileSync(join(REPO_ROOT, f), join(dir, f));
+    }
+    assertEquals(packShrinkwrapProblem(dir), null);
+    assert(!existsSync(join(dir, "npm-shrinkwrap.json")), "postpack must remove the generated shrinkwrap");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("package.json wires the shrinkwrap into prepack/postpack", () => {
