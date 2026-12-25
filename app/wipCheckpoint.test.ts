@@ -111,3 +111,28 @@ test("#2003 a checkout URL is matched case-insensitively on the host; an unresol
   const odd = vars({ repo: "o/r", "io.nanobpm.agentTask": { repository: { url: "git@github.com:f/r.git" } } });
   await assertRejects(() => readWipCheckpoint(odd, job, "t", neverAsked), CheckpointRepoUncertainError);
 });
+
+const scoped = (rows: { name: string; value: unknown; scopeKey: string }[], xml: string | null = nodeXml) =>
+  ({
+    searchVariables: async ({ name }: { name: string }) =>
+      rows.filter((r) => r.name === name).map((r) => ({ name: r.name, value: JSON.stringify(r.value), scopeKey: r.scopeKey, isTruncated: false })),
+    searchProcessInstances: async () => [{ processInstanceKey: "P1", processDefinitionKey: "D1", state: "ACTIVE" }],
+    getProcessDefinitionXml: async () => xml,
+  }) as unknown as Parameters<typeof readWipCheckpoint>[0];
+const env = (r: string) => ({ repository: { url: `https://github.com/${r}.git` } });
+
+test("#2003 the watched task's own envelope wins over the root's; an unplaceable disagreeing scope is unknown", async () => {
+  const { seen, github } = asking();
+  const own = scoped([{ name: "io.nanobpm.agentTask", value: env("o/base"), scopeKey: "P1" }, { name: "io.nanobpm.agentTask", value: env("f/fork"), scopeKey: "E1" }]);
+  assertEquals(await readWipCheckpoint(own, job, "t", github), null);
+  assertEquals(seen, ["f/fork"]);
+  const sibling = scoped([{ name: "io.nanobpm.agentTask", value: env("o/base"), scopeKey: "P1" }, { name: "io.nanobpm.agentTask", value: env("f/fork"), scopeKey: "S9" }]);
+  await assertRejects(() => readWipCheckpoint(sibling, job, "t", neverAsked), CheckpointRepoUncertainError);
+});
+
+test("#2003 a repository-object override is read like provisioning reads it, over the header repo", async () => {
+  const { seen, github } = asking();
+  const obj = scoped([{ name: "io.nanobpm.agentTask.repository", value: { url: "https://github.com/f/fork.git" }, scopeKey: "P1" }]);
+  assertEquals(await readWipCheckpoint(obj, { ...job, elementId: "n1_task" }, "t", github), null);
+  assertEquals(seen, ["f/fork"]);
+});

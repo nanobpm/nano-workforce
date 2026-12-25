@@ -85,7 +85,7 @@ test("#2003 a queued PT2H node escalates at NANO_PR_AGENT_QUEUE_LIMIT, not after
 });
 
 test("the queue-wait timer never coincides with a work-SLA check tick (the SLA boundary cannot cancel an in-flight queue check)", () => {
-  for (const timeout of ["PT2S", "PT10S", "PT1M", "PT5M", "PT1H", "PT2H"]) {
+  for (const timeout of ["PT1S", "PT2S", "PT10S", "PT1M", "PT5M", "PT1H", "PT2H"]) {
     const every = isoDurationToMs(agentSlaCheckEvery(timeout), "PT0S");
     const wait = isoDurationToMs(agentQueueWait(timeout), "PT0S");
     assertEquals(wait % every !== 0, true, `${timeout}: queueWait ${wait}ms lands on an SLA tick (every ${every}ms)`);
@@ -94,7 +94,7 @@ test("the queue-wait timer never coincides with a work-SLA check tick (the SLA b
 
 test("#2003 a limit not aligned to the cadence still never lands on an SLA tick, and never fires before the limit", () => {
   for (const limit of ["PT1H", "PT45M", "PT7M", "PT1001S", "PT0S"]) {
-    for (const timeout of ["PT2M40S", "PT7S", "PT3S", "PT1M", "PT1H", "PT2H"]) {
+    for (const timeout of ["PT1S", "PT2M40S", "PT7S", "PT3S", "PT1M", "PT1H", "PT2H"]) {
       const every = isoDurationToMs(agentSlaCheckEvery(timeout), "PT0S");
       const wait = isoDurationToMs(agentQueueWait(timeout, limit), "PT0S");
       assertEquals(wait % every !== 0, true, `${limit}/${timeout}: ${wait}ms lands on a tick (every ${every}ms)`);
@@ -102,6 +102,11 @@ test("#2003 a limit not aligned to the cadence still never lands on an SLA tick,
     }
   }
   assertEquals(agentQueueWait("PT2M40S", "PT1H"), "PT3600S");
+});
+
+test("#2003 a one-second timeout checks on a two-second floor, so its queue wait stays off the tick grid", () => {
+  assertEquals(agentSlaCheckEvery("PT1S"), "PT2S");
+  assertEquals(agentQueueWait("PT1S", "PT1H"), "PT3601S");
 });
 
 test("the compiled agent node carries a non-cancelling queue-wait branch inside its work scope", async () => {

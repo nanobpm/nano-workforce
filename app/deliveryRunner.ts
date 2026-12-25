@@ -1254,6 +1254,9 @@ export function agentQueueWait(timeout: string, limit: string = agentQueueLimit(
  * when the job activated relative to a check tick. */
 export function agentSlaCheckEvery(timeout: string): string {
   const ms = isoDurationToMs(timeout, AGENT_SLA_CHECK_MAX_INTERVAL);
+  // Below two seconds the whole-second half-tick of `agentQueueWait` would coincide with a tick, so the
+  // cadence has a two-second floor (an overrun is then seen at most one second later).
+  if (ms > 0 && ms < 2000) return "PT2S";
   // A zero (or non-positive) cadence would re-fire immediately — fall back to the positive cap.
   return ms > 0 && ms <= isoDurationToMs(AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_SLA_CHECK_MAX_INTERVAL)
     ? timeout

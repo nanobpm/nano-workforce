@@ -33,22 +33,34 @@ export async function readProcessVariable(
   }
 }
 
-/** {@link readProcessVariable} for a value whose absence is meaningful: `undefined` ONLY when the variable
- * does not exist; a truncated or malformed value THROWS {@link CheckpointRepoUncertainError}. */
-async function readProcessVariableOrUnknown(
+/** {@link readProcessVariable} for a value whose absence is meaningful, resolved through the WATCHED task's
+ * scope chain: its own element-instance row wins, then the process-level row. A row in any other scope
+ * (an enclosing sub-process or a sibling) cannot be placed on that chain from here, so a disagreeing one
+ * makes the value UNKNOWN rather than picking the root or an arbitrary row. `undefined` ONLY when the
+ * variable does not exist; a truncated, malformed or undetermined value THROWS
+ * {@link CheckpointRepoUncertainError}. */
+async function readScopedVariableOrUnknown(
   engine: Pick<EngineClient, "searchVariables">,
   processInstanceKey: string,
+  elementInstanceKey: string,
   name: string,
 ): Promise<unknown> {
   const rows = (await engine.searchVariables({ processInstanceKey, name })).filter((v) => v.name === name);
-  const row = rows.find((v) => v.scopeKey === processInstanceKey) ?? rows[0];
-  if (!row) return undefined;
-  if (row.isTruncated) throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is truncated`);
-  try {
-    return JSON.parse(row.value);
-  } catch {
-    throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is unreadable`);
-  }
+  if (rows.length === 0) return undefined;
+  const decode = (row: (typeof rows)[number]): unknown => {
+    if (row.isTruncated) throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is truncated`);
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is unreadable`);
+    }
+  };
+  const own = rows.find((v) => v.scopeKey === elementInstanceKey);
+  if (own) return decode(own);
+  const values = rows.map(decode);
+  const first = JSON.stringify(values[0]);
+  if (values.every((v) => JSON.stringify(v) === first)) return values[0];
+  throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} differs across scopes the task's chain cannot be resolved through`);
 }
 
 /** Thrown when the repository the task checked out, or the task occurrence that names the ref, is not
@@ -73,17 +85,19 @@ async function deployedTaskHeaders(engine: CheckpointEngine, processInstanceKey:
 /** The repository the task checked out, through the ONE resolver provisioning shares
  * (`resolveCheckoutRepo`): the deployed task headers under the envelope variables, the clone (a fork for a
  * cross-repo merge agent) over the run's base `repo`, which is only the fallback of a run with no envelope. */
-async function jobRepo(engine: CheckpointEngine, processInstanceKey: string, elementId: string | null): Promise<string> {
+async function jobRepo(engine: CheckpointEngine, processInstanceKey: string, elementInstanceKey: string, elementId: string | null): Promise<string> {
   const headers = elementId ? await deployedTaskHeaders(engine, processInstanceKey, elementId) : {};
   const variables: Record<string, unknown> = {};
-  for (const name of [AGENT_TASK_NS, `${AGENT_TASK_NS}.repository.url`]) {
-    const value = await readProcessVariableOrUnknown(engine, processInstanceKey, name);
+  // Every variable name the shared resolver reads the clone URL from (whole envelope, the repository
+  // object, and its dotted url), so this lookup can never see less than provisioning does.
+  for (const name of [AGENT_TASK_NS, `${AGENT_TASK_NS}.repository`, `${AGENT_TASK_NS}.repository.url`]) {
+    const value = await readScopedVariableOrUnknown(engine, processInstanceKey, elementInstanceKey, name);
     if (value !== undefined) variables[name] = value;
   }
   const cloned = checkoutRepoOf(headers, variables);
   if (cloned.kind === "repo") return cloned.repo;
   if (cloned.kind === "unresolvable") throw new CheckpointRepoUncertainError("the checkout repository URL is not a resolvable GitHub clone URL");
-  const raw = await readProcessVariableOrUnknown(engine, processInstanceKey, "repo");
+  const raw = await readScopedVariableOrUnknown(engine, processInstanceKey, elementInstanceKey, "repo");
   if (isResolvableRepo(raw)) return raw.trim();
   throw new CheckpointRepoUncertainError("the run names no checked-out repository");
 }
@@ -99,7 +113,7 @@ export async function readWipCheckpoint(
   github: { fetchRefSha: typeof fetchRefSha; readGithubJson: typeof readGithubJson } = { fetchRefSha, readGithubJson },
 ): Promise<WipCheckpoint | null> {
   if (!job.elementInstanceKey) throw new CheckpointRepoUncertainError("the job names no task occurrence (elementInstanceKey)");
-  const repo = await jobRepo(engine, job.processInstanceKey, job.elementId ?? null);
+  const repo = await jobRepo(engine, job.processInstanceKey, job.elementInstanceKey, job.elementId ?? null);
   const ref = wipCheckpointRef(job.elementInstanceKey);
   const sha = await github.fetchRefSha(repo, ref.slice("refs/".length), token, 15_000);
   if (sha === null) return null;
