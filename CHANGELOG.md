@@ -1,3 +1,23 @@
+## [0.352.1](https://github.com/nanobpm/nano-workforce/compare/v0.352.0...v0.352.1) (2026-12-25)
+
+### Bug Fixes
+
+* **build:** publish npm-shrinkwrap.json in the pack and gate fresh dependency resolution ([#2011](https://github.com/nanobpm/nano-workforce/issues/2011)) ([3bdbfab](https://github.com/nanobpm/nano-workforce/commit/3bdbfab9f92bbd8b4c9d18a9bb4d5579ff7d5d6b))
+* **merge-loop:** observe Mergify queue evictions ([#2007](https://github.com/nanobpm/nano-workforce/issues/2007)) ([bb57546](https://github.com/nanobpm/nano-workforce/commit/bb5754626faf9f29db35c896b88caaba0e7f4786)), closes [#2006](https://github.com/nanobpm/nano-workforce/issues/2006) [#1139](https://github.com/nanobpm/nano-workforce/issues/1139)
+
+## [0.352.0](https://github.com/nanobpm/nano-workforce/compare/v0.351.0...v0.352.0) (2026-12-25)
+
+### Features
+
+* **convergence:** disable the adversarial-review stage by default ([#2008](https://github.com/nanobpm/nano-workforce/issues/2008)) ([701a624](https://github.com/nanobpm/nano-workforce/commit/701a624bc03e524e1bcd95630d459d8d1a8e5986))
+* **sla:** judge agent jobs by queue, progress and ceiling budgets ([#2002](https://github.com/nanobpm/nano-workforce/issues/2002)) ([001477c](https://github.com/nanobpm/nano-workforce/commit/001477c09296d3f8d6ae2452a6452c4dc56ce4b1)), closes [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891)
+
+## [0.351.0](https://github.com/nanobpm/nano-workforce/compare/v0.350.0...v0.351.0) (2026-12-25)
+
+### Features
+
+* **fanout:** keep red-required-check heads out of the D3 trial merge ([#2005](https://github.com/nanobpm/nano-workforce/issues/2005)) ([c8cf2b5](https://github.com/nanobpm/nano-workforce/commit/c8cf2b592b11009e5bdaf16d8fae81731d266fc7))
+
 ## [0.350.0](https://github.com/nanobpm/nano-workforce/compare/v0.349.1...v0.350.0) (2026-12-25)
 
 ### Features

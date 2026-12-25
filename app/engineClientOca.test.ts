@@ -98,15 +98,17 @@ async function falconStub(): Promise<{ rest: string; upgrades: (string | undefin
 
 test("BASIC: the Falcon WebSocket upgrade carries the Authorization header", async () => {
   const stub = await falconStub();
-  const { client } = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: STRATEGY_ENVS.BASIC });
+  let client: ReturnType<typeof createAuthenticatedEngineClient>["client"] | undefined;
   try {
+    // Created inside the try: a throwing constructor must still close the stub, or the file hangs.
+    client = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: STRATEGY_ENVS.BASIC }).client;
     client.createJobWorker({ jobType: "falcon-auth-probe", jobHandler: (job) => job.complete() });
     const deadline = Date.now() + 10_000;
     while (stub.upgrades.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     assert(stub.upgrades.length > 0, "the worker attempted a Falcon upgrade");
     assertEquals(stub.upgrades[0], `Basic ${Buffer.from("demo:pw").toString("base64")}`);
   } finally {
-    client.stopAllWorkers();
+    client?.stopAllWorkers();
     stub.close();
   }
 });

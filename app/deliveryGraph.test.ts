@@ -566,7 +566,7 @@ test("invalid-fact-name: an agent emit named `slaCheckEvery` is rejected — it 
   assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", "an agent emitting 'slaCheckEvery' is rejected");
 });
 
-for (const name of ["agentSlaExpired", "agentSlaReason"]) {
+for (const name of ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint", "resumeFromCheckpoint"]) {
   test(`invalid-fact-name: an agent emit named \`${name}\` is rejected — the SLA check's result would satisfy it (issue #1016)`, () => {
     const errs = validateDeliveryGraph({
       nodes: [{ id: "a", kind: "agent", agent: { jobType: "j" }, emits: [{ name, type: "string" }] }],

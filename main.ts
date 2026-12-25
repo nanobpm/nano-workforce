@@ -24,7 +24,10 @@ import { pollAgentActivations, sampleGithubUsage } from "./app/activationPasses.
 import { agentJobAttempts } from "./app/agentActivationLedger.ts";
 import { type AgenticChannelHandle, mountAgenticChannel } from "./app/agentic/channel.ts";
 import { firstProcessInstanceOf, jobProcessInstanceFromEngine, makeElementInstanceResolver } from "./app/agentic/element-instance.ts";
+import { currentPresenceRegistry } from "./app/agentic/families/presence.family.ts";
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
+import { agentProgressTracker } from "./app/agentProgress.ts";
+import { createAgentWatchdog } from "./app/agentWatchdog.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
@@ -35,6 +38,7 @@ import { checkGhTransportAtStartup, fetchRateLimit, sampleGhQuota } from "./app/
 import { admitFullPass, beginGithubQuotaPass, beginGithubReviewQuotaPass, endGithubQuotaPass, endGithubReviewQuotaPass, fullPassDelayForQuotas, githubPassDue, githubQuotaPools, markReviewSweep, reviewPassAllowed, reviewSweepDue, scheduleNextGithubPass } from "./app/githubTransient.ts";
 import { withGithubStage } from "./app/githubUsage.ts";
 import { withCompleteFailureClassifier } from "./app/jobLock.ts";
+import { ESCALATION_SLA_TIMEOUT } from "./app/plan.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { pollReviews } from "./app/reviewStage.ts";
@@ -286,13 +290,25 @@ if (app.data) void pollLoop();
 // independent owner with an immediate first scan and a fixed 60s start-to-start cadence, so a slow
 // reconciliation pass can no longer stretch the sample cadence past the Board's two-minute staleness
 // threshold. `pollOnce` no longer runs it. Single-flight, bounded, and stopped on shutdown.
+// Issue #891: the same scan drives the agent queue / progress / ceiling budgets.
+const agentWatchdog = app.data
+  ? createAgentWatchdog({
+    data: app.data,
+    engine,
+    tracker: agentProgressTracker,
+    isInstanceLive: (instance) => currentPresenceRegistry()?.isInstanceLive(instance) ?? false,
+    token: GITHUB_TOKEN,
+    escalationSlaTimeout: ESCALATION_SLA_TIMEOUT,
+    log: (m) => app.log.warn(`agent budgets: ${m}`),
+  })
+  : undefined;
 const activationCollector = startActivationCollector(
   app.data
     ? {
       scan: (signal) => {
         const data = app.data;
         if (!data) return Promise.resolve("incomplete");
-        return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal);
+        return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal, agentWatchdog);
       },
       log: (m) => app.log.warn(m),
     }

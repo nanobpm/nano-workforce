@@ -324,3 +324,20 @@ export function listingIncomplete(body: Record<string, unknown>, key: string): b
   const total = body.total_count;
   return typeof total !== "number" || total > items.length;
 }
+
+/** Split a wave's open heads into the trial set and the red-required-check heads it excludes.
+ *  `isRed` resolves one head; a head whose state cannot be read (`null`) stays in the trial — the
+ *  trial is the conservative gate, and dropping an unreadable head would skip D3 for it entirely. */
+export async function partitionTrialHeads<H extends TrialMergeHead>(
+  heads: readonly H[],
+  isRed: (head: H) => Promise<boolean | null>,
+): Promise<{ trial: H[]; red: H[] }> {
+  const verdicts = await Promise.all(heads.map((h) => isRed(h).catch(() => null)));
+  const trial: H[] = [];
+  const red: H[] = [];
+  for (const [i, h] of heads.entries()) {
+    if (verdicts[i] === true) red.push(h);
+    else trial.push(h);
+  }
+  return { trial, red };
+}
