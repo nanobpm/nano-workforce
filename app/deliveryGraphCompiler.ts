@@ -2730,6 +2730,7 @@ function serviceBodyLines(
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_ldGo2</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_rtSla</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -3183,6 +3184,7 @@ export function agentLockDrainTimeoutFeel(el: string): string {
 function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
+  const grantedInWait = nodeControlVar(el, "lockDrainGranted", reservedTargets);
   return [
     `      <bpmn:boundaryEvent id="${el}_ldBe" name="Lock drain timeout" attachedToRef="${el}_lock">`,
     `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
@@ -3191,13 +3193,18 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     // A grant landing while the human decides must not leave a paused step HOLDING the repo (PR #1981
     // review): the gate races the step's `lock-granted` inside a wrapper scoped to its lock key
     // (`featureKey`; a boundary would correlate in the parent scope, where it is unset). A grant
-    // terminates the gate and re-enters `<el>_lock` (keep waiting), whose acquire sees the held row.
+    // terminates the gate and proceeds STRAIGHT to the work SLA arm: the grant message is published only
+    // after the store marked the row held, so re-entering the timed acquire (whose drain timer could fire
+    // before the acquire job completes) would reopen an escalation for a step already holding the repo.
     `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
     ...agentLockInputLines(el, "            ").filter((l) => l.includes('target="featureKey"')),
     // Wrapper-LOCAL, so the grant message's payload never lands in an agent emit of the same name.
     '            <zeebe:input source="=null" target="lockGranted" />',
+    // The grant's payload (`lockGranted: true`) is lifted out as the node-unique flag the gateway reads;
+    // the gate's answer path leaves it null, so a stale flag from an earlier escalation is overwritten.
+    `            <zeebe:output ${attr("source", "=if (lockGranted = true) then true else false")} target="${grantedInWait}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
@@ -3271,6 +3278,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     flow(`${el}_ldDone`, `${el}_ldWrap`, `${el}_ldGw`),
     `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
     `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
     flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];

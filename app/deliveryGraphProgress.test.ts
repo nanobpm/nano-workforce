@@ -1319,3 +1319,23 @@ test("PR #1981 review: a burst of drain gates cannot spend the budget a human no
   assert.ok(read.userTasks.some((t) => t.elementId.endsWith("_lockDrain")), "drain gates are still attributed");
   assert.equal(read.truncated, true, "the dropped drain gates mark the read truncated");
 });
+
+test("PR #1981 review: a type's children past its fixed share still read with the remaining request budget", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 31; i++) nodes.push({ id: `h${i}`, kind: "human", element: `h${i}`, emits: [], dependsOn: [] } as unknown as ResolvedNodeRef);
+  const base = pagedEngine({ elements: [], variables: [] });
+  const cells = Array.from({ length: 31 }, (_, i) => ({ processInstanceKey: String(6000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID ? cells : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      Number(f.processInstanceKey) >= 6000
+        ? [{ name: "nodeElement", value: JSON.stringify(`h${Number(f.processInstanceKey) - 6000}`), scopeKey: String(f.processInstanceKey) }]
+        : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      Number(f.processInstanceKey) >= 6000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "task" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  for (let i = 0; i < 31; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${6000 + i}`), `human h${i}'s open task was read`);
+});

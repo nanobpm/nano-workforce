@@ -543,7 +543,7 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
   let inFlight = 0;
   const queue: (() => void)[] = [];
   /** `ceiling` caps this read below the shared budget, so a bulk read class cannot starve later ones. */
-  return async <T>(read: () => Promise<T[]>, ceiling: number = maxCalls): Promise<T[]> => {
+  const limited = async <T>(read: () => Promise<T[]>, ceiling: number = maxCalls): Promise<T[]> => {
     if (calls >= Math.min(ceiling, maxCalls)) {
       onCap();
       return [];
@@ -559,6 +559,8 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
       else inFlight--;
     }
   };
+  /** Calls issued so far (a refused read is not counted), for budget-aware callers. */
+  return Object.assign(limited, { used: (): number => calls });
 }
 
 /**
@@ -665,11 +667,32 @@ export async function readEngineFacts(
   // PR #1981 review: each task-bearing child type (claim / lock-drain / human) reads its children's
   // COMPLETE lookups (attribution + task + incident) in small batches under its own share of the budget,
   // so a burst of one type (e.g. 47 drain gates) cannot spend the calls every other type's open tasks need.
+  // Children past a type's share are deferred to {@link readChildOverflow}, which reads them with whatever
+  // request budget is left once every type had its share, so a share is a floor, never a cap.
+  const overflow: { keys: string[]; read: (ck: string) => Promise<void> }[] = [];
   const readChildren = async <C extends { processInstanceKey: string | number }>(children: readonly C[], read: (ck: string) => Promise<void>) => {
     const affordable = Math.floor(CHILD_TYPE_BUDGET / CHILD_READS);
-    if (children.length > affordable) truncated = true;
     const kept = children.slice(0, affordable);
+    if (children.length > affordable) overflow.push({ keys: children.slice(affordable).map((c) => String(c.processInstanceKey)), read });
     for (let i = 0; i < kept.length; i += CHILD_BATCH) await Promise.all(kept.slice(i, i + CHILD_BATCH).map((c) => read(String(c.processInstanceKey))));
+  };
+  // Complete lookups only (all CHILD_READS calls fit), under a ceiling that still leaves every CORE root read
+  // its call below ENGINE_ROOT_VARS_CEILING (and the per-node reserve above it); a child that cannot be
+  // read completely is dropped and flags the view truncated.
+  const readChildOverflow = async () => {
+    const ceiling = ENGINE_ROOT_VARS_CEILING - coreNames.size;
+    for (const { keys, read } of overflow) {
+      for (let i = 0; i < keys.length; ) {
+        const room = Math.floor((ceiling - limited.used()) / CHILD_READS);
+        if (room <= 0) {
+          truncated = true;
+          return;
+        }
+        const batch = keys.slice(i, i + Math.min(CHILD_BATCH, room));
+        await Promise.all(batch.map((ck) => read(ck)));
+        i += batch.length;
+      }
+    }
   };
   const agentEls = new Set(nodes.filter((n) => n.kind === "agent").map((n) => n.element));
   const claiming = new Set(
@@ -733,6 +756,8 @@ export async function readEngineFacts(
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_humanCell` });
     });
   }
+
+  await readChildOverflow();
 
   // The root facts, after every child task read and core-first (PR #1981 review): the limiter counts calls
   // in issue order, so the seed, statuses and PR facts are spent before any optional published fact.
