@@ -872,3 +872,25 @@ test("PR #1981 closer look: a predecessor incarnation's late park never parks th
   assertEquals({ ...row }, { state: "held", process_key: "p-2" });
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "500" })).granted, false);
 });
+
+test("PR #1981 review: a superseded graph instance's delayed park writes nothing; the owner's park then fences a skipped step", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  const rowOf = () => raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string> | undefined;
+  // The OLD instance's Abandon lands late with a high job key: it must not plant a parked row.
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-1", park: true, jobKey: "900" })).released, false);
+  assertEquals(rowOf(), undefined);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  assertEquals({ ...rowOf() }, { state: "parked", park_fence: "200", process_key: "p-2" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+});
+
+test("PR #1981 review: the current owner's park replaces a predecessor's PARKED row regardless of its job-key fence", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key, park_fence) VALUES (?, 'g:n0:lock', 'shared', 'parked', 't', NULL, 'p-1', '900')`).run(REPO);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  const row = raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string>;
+  assertEquals({ ...row }, { state: "parked", park_fence: "200", process_key: "p-2" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+});

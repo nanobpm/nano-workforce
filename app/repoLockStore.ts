@@ -1092,6 +1092,25 @@ export async function releaseRepoLock(
     // re-park the hold its own post-wait resume re-acquired, or regrant would admit conflicting work.
     // A park never touches a LIVE row another incarnation owns (PR #1981 closer look): a relaunched run's
     // queued or granted row must not be parked by its predecessor's late park.
+    // Ownership fence for every fenced park, UNDER the mutex (PR #1981 review): only the run's CURRENT
+    // owning incarnation may write a parked row. A superseded instance's delayed park writes nothing (no
+    // update, no insert), so it can never plant a fence the replacement cannot overwrite; the verified
+    // owner in turn replaces any predecessor-bound parked/released row without comparing job keys across
+    // instances (engine keys are not comparable between incarnations).
+    const parkOwner = input.park && pk ? await lockOwnerIncarnation(data, input.runKey) : null;
+    if (input.park && pk && parkOwner != null && parkOwner !== pk) return { released: false, granted: [] };
+    const verifiedOwner = input.park && pk != null && parkOwner === pk;
+    const prior = verifiedOwner
+      ? (
+          await data
+            .open()
+            .query<{ process_key: string | null }>(`SELECT "process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ?`, [
+              input.repo,
+              input.runKey,
+            ])
+        )[0]
+      : undefined;
+    const predecessorRow = prior?.process_key != null && String(prior.process_key) !== pk;
     if (input.park && pk) {
       const live = (
         await data
@@ -1103,7 +1122,7 @@ export async function releaseRepoLock(
       )[0];
       if (live && live.process_key != null && String(live.process_key) !== pk) return { released: false, granted: [] };
     }
-    if (input.park && !(await parkReplayAllows(data, input.repo, input.runKey, input.jobKey ?? null))) {
+    if (input.park && !predecessorRow && !(await parkReplayAllows(data, input.repo, input.runKey, input.jobKey ?? null))) {
       return { released: false, granted: [] };
     }
     // Operator override (issue #1320 review): an unfenced operator release also BINDS the row to the
@@ -1126,8 +1145,8 @@ export async function releaseRepoLock(
             -- A PREDECESSOR incarnation's final release (a relaunched graph reuses the lock key, PR #1981
             -- review) is replaced by the CURRENT owner's fenced park, so a delayed pre-park acquire cannot
             -- requeue it as a new incarnation. A same-incarnation release stays final.
-            OR ("repo_locks"."state" = '${RELEASED}' AND ? AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
-        [input.repo, input.runKey, ts, pk, input.jobKey ?? null, pk != null && (await lockOwnerIncarnation(data, input.runKey)) === pk ? 1 : 0],
+            OR ("repo_locks"."state" IN ('${RELEASED}','${PARKED}') AND ? AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
+        [input.repo, input.runKey, ts, pk, input.jobKey ?? null, verifiedOwner ? 1 : 0],
       );
     }
     // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a
