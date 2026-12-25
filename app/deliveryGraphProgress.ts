@@ -730,7 +730,12 @@ export async function readEngineFacts(
     await readChildren(page(children), async (ck) => {
         const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
         const el = waitProbeNodeElement(ne?.value, agentEls);
-        if (el === null) return;
+        // An active drain-gate child we cannot attribute may hold an open escalation: never drop it
+        // silently from a complete-looking view (PR #1981 review) — mark the view truncated instead.
+        if (el === null) {
+          truncated = true;
+          return;
+        }
         const [tasks, incs] = await Promise.all([
           limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
           limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),

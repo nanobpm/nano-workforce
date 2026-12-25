@@ -35,7 +35,18 @@ export function isValidIsoDuration(raw: string): boolean {
  * SLA) derive their env-driven value from it rather than re-implementing the grammar. */
 export function isoDuration(raw: string | undefined, def: string): string {
   const s = (raw ?? "").trim().toUpperCase();
-  return s !== "" && ISO_DURATION.test(s) ? s : def;
+  return s !== "" && ISO_DURATION.test(s) ? foldCalendar(s) : def;
+}
+
+/** Fold calendar/week components (Y=365D, M=30D, W=7D, as {@link isoDurationToMs}) into one day count
+ * (PR #1981 review): the engine's timer parser rejects calendar months and years, so a value that passed
+ * validation must never reach a `<bpmn:timeDuration>` as `P1M`. `P1M` → `P30D`, `P1Y2DT1H` → `P367DT1H`. */
+function foldCalendar(s: string): string {
+  const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T.*)?$/.exec(s);
+  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return s;
+  const days = Number(m[1] ?? 0) * 365 + Number(m[2] ?? 0) * 30 + Number(m[3] ?? 0) * 7 + Number(m[4] ?? 0);
+  const time = m[5] ?? "";
+  return days > 0 || time === "" ? `P${days}D${time}` : `P${time}`;
 }
 
 /** Convert an ISO-8601 duration to whole milliseconds, sharing {@link isoDuration}'s validation and

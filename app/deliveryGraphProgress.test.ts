@@ -319,7 +319,7 @@ test("an unconfigured wait node never reads an inherited cadence (falls back to 
 function pagedEngine(all: { elements: ElementInstanceFact[]; variables: VariableFact[] }) {
   const one = <T>(rows: T[]): T[] => rows.slice(0, ENGINE_SEARCH_PAGE);
   return {
-    searchProcessInstances: async () => [{ state: "ACTIVE" }],
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string } = {}) => (f.parentProcessInstanceKey === undefined ? [{ state: "ACTIVE" }] : []),
     searchElementInstances: async (f: { elementId?: string; state?: string } = {}) =>
       one(all.elements.filter((e) => (f.elementId === undefined || e.elementId === f.elementId) && (f.state === undefined || e.state === f.state)).map((e) => ({ ...e, processInstanceKey: PIK }))),
     getElementInstance: async (k: string) => {
@@ -1359,4 +1359,23 @@ test("PR #1981 review: 50 agents' speculative PR reads never starve an 11th open
   };
   const read = await readEngineFacts(engine, PIK, nodes);
   for (let i = 0; i < 11; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${7000 + i}`), `human h${i}'s open task was read`);
+});
+
+test("PR #1981 review: an active lock-drain child with no attributable nodeElement marks the view truncated", async () => {
+  const nodes: ResolvedNodeRef[] = [{ id: "n0", kind: "agent", element: "e0", emits: [], dependsOn: [] }];
+  const base = pagedEngine({ elements: [], variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? [{ processInstanceKey: "778", state: "ACTIVE" }]
+          : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "778" ? [] : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === "778" ? [{ userTaskKey: "u1", elementId: "lock-drain-escalation" }] : []),
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.equal(read.truncated, true);
 });
