@@ -397,13 +397,8 @@ export function nodeInputsPreflightFeel(el: string): string {
   const present = `is defined(nodeInputs) and nodeInputs != null and is defined(nodeInputs.${el}) and nodeInputs.${el} != null`;
   const cause =
     `delivery-graph node ${el}: its runner-seeded config nodeInputs.${el} is missing from the process ` +
-    "instance (lost root variables?). Restore the instance's root variables (nodeInputs), then RE-ENTER " +
-    "the node's sub-process from OUTSIDE (relaunch/re-enter the node) so its subProcess input mappings " +
-    "re-evaluate against the restored config. Do NOT only resolve this incident, and do NOT use this " +
-    "node's in-subprocess \"Retry this step\" loop: resolving re-evaluates just this leaf's inputs, and " +
-    "the retry loop goes straight back to the inner service task — neither re-runs the subProcess entry " +
-    "mappings, so the subProcess-seeded config (prompt/appendPrompt/nodeTimeout, connector " +
-    "target/payload/dedupeKey) stays null and the job would run unconfigured.";
+    "instance (lost root variables?). Restore the instance's root variables (nodeInputs), then resolve " +
+    "this incident: the node's sub-process re-evaluates all of its input mappings and enters its body.";
   return `=assert(true, ${present}, ${feelStr(cause)})`;
 }
 
@@ -1986,6 +1981,17 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     return `=if (is defined(${perNode}) and ${perNode} != null) then ${perNode} else (if (is defined(runNodeTimeout) and runNodeTimeout != null) then runNodeTimeout else ${feelStr(DELIVERY_NODE_DEFAULT_TIMEOUT)})`;
   };
 
+  // Preflight guard (issue #866): the node body is configured from the runner-seeded root
+  // `nodeInputs.<el>`. If that seed is missing (lost root variables), every `cfg(...)` below would
+  // silently evaluate to null and the job would run BLIND. A FEEL `assert` as the FIRST subProcess input
+  // fails the sub-process ACTIVATION instead: Camunda parity — the element parks `activating` on an
+  // io-mapping incident with no job, and resolving it (after restoring the variables) re-evaluates ALL
+  // of the subProcess's input mappings and then enters the body, so one resolve restores the whole node
+  // config. Agent and connector nodes (the job-backed kinds) carry it.
+  if (node.kind === "agent" || node.kind === "connector") {
+    inputs.push({ source: nodeInputsPreflightFeel(el), target: NODE_INPUTS_PREFLIGHT_VAR });
+  }
+
   switch (node.kind) {
     case "agent":
       inputs.push({ source: cfg("jobType"), target: "jobType" });
@@ -2604,26 +2610,6 @@ function serviceBodyLines(
     ...(taskProps.length > 0 ? ["          <zeebe:properties>", ...taskProps, "          </zeebe:properties>"] : []),
     ...taskHeaders,
     "          <zeebe:ioMapping>",
-    // Preflight guard: the node body is configured from the runner-seeded root `nodeInputs.<el>`. If that
-    // seed is missing (lost root variables — nano-bpm#1331 wiped them on 171774/171309), every `cfg(...)`
-    // on the subProcess silently evaluated to null and the agent ran BLIND (no prompt/timeout), reporting
-    // `blocked` into an unexplained producer-contract escalation. Fail LOUD instead: a FEEL `assert` makes
-    // this input raise an incident naming the cause, BEFORE a job exists; once the root variables are
-    // restored, resolving the incident re-applies the inputs and the job is created. It sits on the inner
-    // LEAF task, not the subProcess: a leaf input incident parks the token on every engine (#946), whereas
-    // a subProcess input incident was completed past its body by the drain sweep (nano-bpm#1334).
-    // KNOWN LIMITATION (fail-loud-only, nano-workforce#866): resolving this incident re-evaluates ONLY
-    // this leaf's inputs — the subProcess-level config mappings (prompt/appendPrompt/nodeTimeout,
-    // connector target/payload/dedupeKey) ran ONCE at subProcess entry and are NOT re-mapped on resolve.
-    // The in-subprocess "Retry this step" loop does NOT help either: it loops directly back to the inner
-    // service task (to reset the node-local scratch), bypassing the subProcess entry mappings, so it too
-    // leaves the config null. Recovery therefore requires re-entering the sub-process from OUTSIDE —
-    // relaunch/re-enter the node so its subProcess input mappings re-evaluate against the restored
-    // `nodeInputs` — not merely resolving the incident or using "Retry this step". The incident message
-    // says so. The correct fix is to run this check at sub-process ENTRY — Camunda parity, where a failed
-    // sub-process input mapping parks in `activating` and resolving re-evaluates ALL inputs — which
-    // nano-bpm#1336 restores; until then we fail loud here rather than risk the #1334 drain-past.
-    `            <zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     // Issue #1029: an agent task's job RESULT must reach the node scope EXPLICITLY. Under Zeebe-parity
     // semantics a task that declares ANY output mapping (the contract gate below) keeps its job
     // variables TASK-LOCAL and propagates only the mapped outputs — so on the production engine the
@@ -2715,7 +2701,7 @@ function serviceBodyLines(
       reservedTargets: reservedFlagTargets,
     },
   );
-  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => kind === "connector" ? connectorCellCallLines(el, taskName, taskExt, nodeEmits, incoming, outgoing, indent) : [
+  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => kind === "connector" ? connectorCellCallLines(el, taskName, nodeEmits, incoming, outgoing, indent) : [
     `${indent}<bpmn:serviceTask id="${el}_task" name="${escapeXml(taskName)}">`,
     ...taskExt.map((l) => indent.slice(6) + l),
     ...incoming.map((id) => `${indent}  <bpmn:incoming>${id}</bpmn:incoming>`),
@@ -3467,28 +3453,23 @@ function connectorCellInputLines(el: string, mode: "dispatch" | "handoff", inden
  * {@link DELIVERY_CONNECTOR_PROCESS_ID} cell's dispatch, in place of the formerly-inlined
  * `pr.delivery-connector` service task. The element id is unchanged, so the node's timeout boundary,
  * escalation identity and progress reads (`<el>_task` scope carries `target`/`payload`/`boundFacts`)
- * hold exactly as before. The `taskExt` preflight input is kept (fail loud before the cell starts when
- * `nodeInputs` is lost). Only the dispatch's fixed result metadata and each declared emit's source
+ * hold exactly as before. The `nodeInputs` preflight runs at the node subProcess's entry (#866). Only the dispatch's fixed result metadata and each declared emit's source
  * (a connector emit is the fact's own name) come back — guarded, so an omitted one threads null into
  * the node-local seed rather than a FEEL error. */
 function connectorCellCallLines(
   el: string,
   taskName: string,
-  taskExt: readonly string[],
   nodeEmits: readonly DeliveryFact[],
   incoming: readonly string[],
   outgoing: string,
   indent: string,
 ): string[] {
-  const pad = indent.slice(6);
-  const preflight = taskExt.filter((l) => l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`));
   const outVars = [...new Set<string>([...CONNECTOR_RESULT_LOCAL_VARS, ...nodeEmits.map((f) => factSourceVar("connector", f))])];
   return [
     `${indent}<bpmn:callActivity id="${el}_task" name="${escapeXml(taskName)}">`,
     `${indent}  <bpmn:extensionElements>`,
     `${indent}    <zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}" propagateAllChildVariables="false" />`,
     `${indent}    <zeebe:ioMapping>`,
-    ...preflight.map((l) => pad + l),
     ...connectorCellInputLines(el, "dispatch", `${indent}      `),
     ...outVars.map((v) => `${indent}      <zeebe:output ${attr("source", `=if (is defined(${v})) then ${v} else null`)} target="${v}" />`),
     `${indent}    </zeebe:ioMapping>`,

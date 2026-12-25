@@ -4134,15 +4134,17 @@ test("node scope: an agent node never declares the connector-only result metadat
   }
 });
 
-test("preflight: the inner service task asserts its runner-seeded nodeInputs before any job exists (leaf, not the subProcess)", async () => {
+test("preflight (#866): the node subProcess asserts its runner-seeded nodeInputs FIRST at entry; the leaf carries no assert", async () => {
   const r = await compileOk(PRODUCER_GATE);
   const el = elementForNode(r.bpmn, "open");
-  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
-  const taskIo = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
-  assert(taskIo.includes(`target="nodeInputsPresent"`), "the leaf task carries the preflight input");
-  assert(taskIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  assert(!sub.slice(0, sub.indexOf("<bpmn:startEvent")).includes("nodeInputsPresent"), "never on the subProcess (nano-bpm#1334 skip)");
+  const subIo = sub.slice(0, sub.indexOf("</zeebe:ioMapping>"));
+  const inputs = subIo.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the preflight is the subProcess's FIRST input, ahead of the config mappings");
+  assert(subIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
+  assert(subIo.includes(`target="appendPrompt"`) && subIo.includes(`target="nodeTimeout"`), "appendPrompt/nodeTimeout stay subProcess-scoped");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
+  assert(!task.slice(0, task.indexOf("</bpmn:serviceTask>")).includes("nodeInputsPresent"), "the leaf-level assert is gone");
 });
 
 test("retry-node: both escalations route decision=retry through a reset back to the task; the reset is not a scriptTask", async () => {
