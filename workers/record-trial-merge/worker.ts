@@ -118,8 +118,9 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.error(`record-trial-merge: audit persist failed for ${planKey} wave ${wave}`, { err: String(err) });
   }
 
-  // Clear the baseline in process scope so a later attempt that omits it never reuses this one.
-  const reset = { regressed: null, inherited: null, inheritedHeads: null };
+  // Clear every per-attempt agent output (verdict, coverage and baseline) in process scope so a
+  // later attempt that omits one never reuses this attempt's value and skips escalation.
+  const reset = { result: null, failing: null, regressed: null, inherited: null, inheritedHeads: null };
   if (!trialMergeRed) return { trialMergeRed, summary, ...reset };
   return {
     trialMergeRed,
