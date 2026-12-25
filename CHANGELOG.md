@@ -1,3 +1,9 @@
+## [0.353.1](https://github.com/nanobpm/nano-workforce/compare/v0.353.0...v0.353.1) (2026-12-25)
+
+### Bug Fixes
+
+* **convergence:** resolve merge conflicts that appear while waiting for review ([#2016](https://github.com/nanobpm/nano-workforce/issues/2016)) ([14a634a](https://github.com/nanobpm/nano-workforce/commit/14a634a1061e68c1b5c6eed480e02328133ee04e)), closes [#2014](https://github.com/nanobpm/nano-workforce/issues/2014)
+
 ## [0.353.0](https://github.com/nanobpm/nano-workforce/compare/v0.352.1...v0.353.0) (2026-12-25)
 
 ### Features
