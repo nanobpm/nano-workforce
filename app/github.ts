@@ -1977,6 +1977,16 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
   // Latest completion per (workflow, run): a sibling that ended before the cancellation began is older.
   const runEnd = new Map<string, number>();
   const endKey = (k: string, run: string | null) => `${k}\u0000${run ?? ""}`;
+  // Earliest job start per known run: the WORKFLOW run's start, since a delayed dependent/matrix
+  // job starts long after its run began and would otherwise reject an overlapping sibling.
+  const runStart = new Map<string, number>();
+  // Gate names each run reported: an expanded cancelled gate is only replaced by the same gate.
+  const runNames = new Map<string, Set<string>>();
+  const startOf = (c: RollupEntry): number => {
+    const t = c.startedAt || c.createdAt;
+    const ms = t ? Date.parse(t) : Number.NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
   for (const c of rollup) {
     const k = workflowKey(c);
     if (k === null) continue;
@@ -1985,6 +1995,11 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
     groups.set(k, byRun);
     const ek = endKey(k, workflowRunId(c));
     runEnd.set(ek, Math.max(runEnd.get(ek) ?? 0, runOrder(c)));
+    const st = startOf(c);
+    if (st > 0) runStart.set(ek, Math.min(runStart.get(ek) ?? st, st));
+    const names = runNames.get(ek) ?? new Set<string>();
+    names.add(checkKey(c));
+    runNames.set(ek, names);
   }
   // A group is green iff it has at least one counted job and all counted jobs passed.
   for (const [k, byRun] of groups) {
@@ -1993,25 +2008,23 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
       byRun.set(run, counted.length > 0 && counted.every(passed));
     }
   }
-  const startOf = (c: RollupEntry): number => {
-    const t = c.startedAt || c.createdAt;
-    const ms = t ? Date.parse(t) : Number.NaN;
-    return Number.isNaN(ms) ? 0 : ms;
-  };
   return rollup.filter((c) => {
     if (!isCancelled(c)) return true;
     const k = workflowKey(c);
     const groupRuns = k === null ? undefined : groups.get(k);
     if (!groupRuns || k === null) return true;
-    const start = startOf(c);
+    const run = workflowRunId(c);
+    const start = run === null ? startOf(c) : (runStart.get(endKey(k, run)) ?? startOf(c));
     // Only a sibling that was still running (or finished) at/after c started can be its duplicate.
     const byRun = new Map([...groupRuns].filter(([g]) => {
       const end = runEnd.get(endKey(k, g)) ?? 0;
       return start === 0 || end === 0 || end >= start;
     }));
-    const run = workflowRunId(c);
-    // A different KNOWN run of the workflow fully succeeded: c is the cancelled duplicate.
-    if (run !== null && [...byRun].some(([g, green]) => green && g !== null && g !== run)) return false;
+    // A different KNOWN run of the workflow fully succeeded: c is the cancelled duplicate. An expanded
+    // gate needs that run to report the SAME gate; only an unexpanded name has no possible replacement.
+    const name = checkKey(c);
+    const replaces = (g: string | null) => isUnexpandedName(c) || (runNames.get(endKey(k, g))?.has(name) ?? false);
+    if (run !== null && [...byRun].some(([g, green]) => green && g !== null && g !== run && replaces(g))) return false;
     // Unexpanded-name fallback, only when a compared run id is unknown (known equal ids are one run).
     if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
     return true;
