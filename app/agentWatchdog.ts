@@ -116,6 +116,13 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     else if (!connectedSince.has(jobKey)) connectedSince.set(jobKey, now);
     // The first sweep that sees a connected worker starts the count, never an earlier silence. A worker
     // already connected when watching began counts from its transcript.
+    // The open call: the tracker's view, else (after a restart) the stored one of the same worker
+    // instance; never one from before this attempt's activation.
+    const call = seen ? seen.openCall
+      : stored?.open_call && stored.open_call_at && stored.worker_instance === instance
+        ? { name: stored.open_call, startedAt: stored.open_call_at }
+        : null;
+    const openCall = activatedAt !== null && call !== null && Date.parse(call.startedAt) >= Date.parse(activatedAt) ? call : null;
     const progress: AgentJobProgress = {
       job_key: jobKey,
       process_instance_key: job.processInstanceKey ?? "",
@@ -128,6 +135,8 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
         : (stored?.progress_at ?? null),
       repeat_count: seen?.repeatCount ?? 0,
       repeated_call: seen?.repeatedCall ?? null,
+      open_call: openCall?.name ?? null,
+      open_call_at: openCall?.startedAt ?? null,
       updated_at: now,
     };
     await db(async () => {
@@ -237,7 +246,8 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     const ceiling = await ceilingOf(j);
     const budgets = { queue: agentQueueLimit(), progress: agentProgressLimit(), ceiling: ceiling.timeout };
     let progressAt = j.progress.observable === 1 ? j.progress.progress_at : null;
-    const judge = () => judgeAgentJob({ firstSeenAt: j.queuedSince, activatedAt, progressAt }, budgets, now);
+    const openCall = j.progress.open_call && j.progress.open_call_at ? { name: j.progress.open_call, startedAt: j.progress.open_call_at } : null;
+    const judge = () => judgeAgentJob({ firstSeenAt: j.queuedSince, activatedAt, progressAt, openCall }, budgets, now);
     let limit = judge();
     if (limit === null || limit === "queue") return null;
     const id = `${j.jobKey}:${limit}`;
@@ -278,6 +288,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
         progressAt,
         repeatedCall: j.progress.repeated_call,
         repeatCount: j.progress.repeat_count,
+        openCall,
         checkpoint,
         checkpointUnchecked,
         now,

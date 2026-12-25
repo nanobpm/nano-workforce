@@ -22,8 +22,8 @@
 import type { DataLayer } from "@nanobpm/urban";
 import { type AgentJobActivation, agentActivations, getAgentJobActivation } from "./agentActivationLedger.ts";
 import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
-import { type AgentLimit, agentProgressLimit, judgeAgentJob } from "./agentBudgets.ts";
-import { type AgentJobProgress, agentJobProgress, observedProgressAt } from "./agentProgress.ts";
+import { type AgentLimit, agentProgressLimit, judgeAgentJob, OPEN_CALL_PROGRESS_LIMIT, type OpenToolCall } from "./agentBudgets.ts";
+import { type AgentJobProgress, agentJobProgress, observedOpenCall, observedProgressAt } from "./agentProgress.ts";
 import { describeAgentSlaSource } from "./agentSla.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import type { WipCheckpoint } from "./wipCheckpoint.ts";
@@ -152,6 +152,8 @@ export function buildAgentBudgetReason(input: {
   progressAt: string | null;
   repeatedCall: string | null;
   repeatCount: number;
+  /** The latest tool call, still running without a result. */
+  openCall?: OpenToolCall | null;
   checkpoint: WipCheckpoint | null;
   /** The checkpoint could not be checked (unreadable, or the checkout repository is uncertain). */
   checkpointUnchecked?: boolean;
@@ -170,12 +172,15 @@ export function buildAgentBudgetReason(input: {
     : `Ceiling reached: ${who.charAt(0).toLowerCase()}${who.slice(1)} ran for ~${span(input.activatedAt)}, the longest this job may run ` +
       `(ceiling ${budget}${input.source ? `, ${describeAgentSlaSource(input.source)}` : ""}). It started at ${input.activatedAt}. ` +
       (input.progressAt ? `Last progress: ${input.progressAt}, ~${span(input.progressAt)} ago.` : "Its progress could not be observed.");
+  const running = input.openCall
+    ? ` Its latest tool call \`${input.openCall.name}\` has been running for ~${span(input.openCall.startedAt)} without a result (since ${input.openCall.startedAt}; a call may run ${OPEN_CALL_PROGRESS_LIMIT} ≈ ${humanizeIsoDuration(OPEN_CALL_PROGRESS_LIMIT)}).`
+    : "";
   const checkpoint = input.checkpoint
     ? ` Latest WIP checkpoint: \`${input.checkpoint.ref}\` (${input.checkpoint.sha.slice(0, 10)}${input.checkpoint.committedAt ? `, ${input.checkpoint.committedAt}` : ""}); resume from it.`
     : input.checkpointUnchecked
       ? " The WIP checkpoint could not be checked."
       : " No WIP checkpoint was found.";
-  return `${lead}${loop}${checkpoint} ${input.recovery}`;
+  return `${lead}${loop}${running}${checkpoint} ${input.recovery}`;
 }
 
 /** Read the activation ledger for this job and build the escalation reason — the thin async wrapper the
@@ -337,7 +342,8 @@ async function judgeClaimedJob(
   }
   const budgets = { queue: "PT0S", progress: agentProgressLimit(), ceiling: input.sla };
   let progressAt = observedProgressAt(progress, now);
-  const judge = () => judgeAgentJob({ firstSeenAt: row.first_seen_at, activatedAt, progressAt }, budgets, now);
+  const openCall = observedOpenCall(progress, now);
+  const judge = () => judgeAgentJob({ firstSeenAt: row.first_seen_at, activatedAt, progressAt, openCall }, budgets, now);
   let limit = judge();
   if (limit === null || limit === "queue") return null;
   let checkpoint: WipCheckpoint | null = null;
@@ -372,6 +378,7 @@ async function judgeClaimedJob(
     progressAt,
     repeatedCall: progress?.repeated_call ?? null,
     repeatCount: progress?.repeat_count ?? 0,
+    openCall,
     checkpoint,
     checkpointUnchecked,
     now,

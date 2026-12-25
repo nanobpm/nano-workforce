@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { parseTranscriptEvent } from "@nanobpm/agentic/transcript";
 import type { DataLayer } from "@nanobpm/urban";
-import { LOOP_REPEAT_THRESHOLD } from "./agentBudgets.ts";
+import { LOOP_REPEAT_THRESHOLD, type OpenToolCall } from "./agentBudgets.ts";
 
 /** How many recent distinct call+result pairs a new pair is compared with, so an agent alternating
  * between a few identical calls still counts as looping. */
@@ -27,6 +27,8 @@ interface TrackedJob {
   repeatedCall: string | null;
   recent: string[];
   openCalls: { id: string | undefined; name: string; hash: string }[];
+  /** The latest tool call while it has no result and nothing else happened since. */
+  latestCall: { id: string | undefined; name: string; startedAt: string } | null;
 }
 
 export interface ObservedProgress {
@@ -35,6 +37,8 @@ export interface ObservedProgress {
   readonly repeatCount: number;
   /** The repeated tool, while the agent is looping. */
   readonly repeatedCall: string | null;
+  /** The latest tool call, while it has no result yet. */
+  readonly openCall: OpenToolCall | null;
 }
 
 /** In-memory progress of the jobs whose transcripts are being relayed to this process. */
@@ -46,17 +50,19 @@ export class AgentProgressTracker {
     if (event.kind === "lifecycle" || (event.kind === "stream-chunk" && chunk.trim() === "")) return;
     let job = this.#jobs.get(jobKey);
     if (!job || job.instance !== instance) {
-      job = { instance, activityAt: at, novelAt: at, repeatCount: 0, repeatedCall: null, recent: [], openCalls: [] };
+      job = { instance, activityAt: at, novelAt: at, repeatCount: 0, repeatedCall: null, recent: [], openCalls: [], latestCall: null };
       this.#jobs.set(jobKey, job);
     }
     job.activityAt = at;
     if (event.kind === "tool-call") {
+      job.latestCall = { id: event.callId, name: event.name, startedAt: at };
       job.openCalls.push({ id: event.callId, name: event.name, hash: digest([event.name, event.args ?? null]) });
       if (job.openCalls.length > MAX_OPEN_CALLS) job.openCalls.shift();
     } else if (event.kind === "tool-result") {
       const index = event.callId === undefined
         ? job.openCalls.length - 1
         : job.openCalls.findIndex((c) => c.id === event.callId);
+      if (event.callId === undefined || job.latestCall?.id === event.callId) job.latestCall = null;
       const call = index < 0 ? undefined : job.openCalls.splice(index, 1)[0];
       if (!call) return;
       const pair = digest([call.hash, event.ok, event.content ?? ""]);
@@ -71,7 +77,9 @@ export class AgentProgressTracker {
         job.novelAt = at;
       }
     } else {
-      // Fresh non-tool output (a report, reasoning, …) is novel: it ends a detected loop.
+      // Fresh non-tool output (a report, reasoning, …) is novel: it ends a detected loop, and the
+      // agent has moved on from any call still lacking a result.
+      job.latestCall = null;
       job.repeatCount = 0;
       job.repeatedCall = null;
       job.novelAt = at;
@@ -87,6 +95,7 @@ export class AgentProgressTracker {
       progressAt: looping ? job.novelAt : job.activityAt,
       repeatCount: job.repeatCount,
       repeatedCall: looping ? job.repeatedCall : null,
+      openCall: job.latestCall ? { name: job.latestCall.name, startedAt: job.latestCall.startedAt } : null,
     };
   }
 
@@ -110,6 +119,8 @@ export interface AgentJobProgress {
   progress_at: string | null;
   repeat_count: number;
   repeated_call: string | null;
+  open_call: string | null;
+  open_call_at: string | null;
   updated_at: string;
 }
 
@@ -123,4 +134,10 @@ export function observedProgressAt(row: AgentJobProgress | undefined, now: strin
   if (row?.observable !== 1) return null;
   const age = Date.parse(now) - Date.parse(row.updated_at);
   return Number.isFinite(age) && age <= PROGRESS_ROW_FRESH_MS ? row.progress_at : null;
+}
+
+/** The job's open tool call from its row, under the same freshness rule as its progress. */
+export function observedOpenCall(row: AgentJobProgress | undefined, now: string): OpenToolCall | null {
+  if (!row?.open_call || !row.open_call_at || observedProgressAt(row, now) === null) return null;
+  return { name: row.open_call, startedAt: row.open_call_at };
 }

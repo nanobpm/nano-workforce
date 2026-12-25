@@ -39,3 +39,13 @@ test("#891 malformed and zero limits fall back to the defaults", () => {
   }
   assertEquals(agentProgressLimit("PT45M"), "PT45M");
 });
+
+test("#891 an open tool call extends the progress limit to PT2H from its start, bounded by the ceiling", () => {
+  const facts = { firstSeenAt: at("00:00"), activatedAt: at("00:00"), progressAt: at("01:00"), openCall: { name: "bash", startedAt: at("01:00") } };
+  assertEquals(judgeAgentJob(facts, budgets, at("01:45")), null);
+  assertEquals(judgeAgentJob(facts, budgets, at("03:00")), "progress");
+  assertEquals(judgeAgentJob({ ...facts, openCall: null }, budgets, at("01:30")), "progress");
+  assertEquals(judgeAgentJob(facts, { ...budgets, ceiling: "PT1H30M" }, at("01:45")), "ceiling");
+  // A call from an earlier attempt grants nothing.
+  assertEquals(judgeAgentJob({ ...facts, activatedAt: at("01:10"), progressAt: at("01:10") }, budgets, at("01:40")), "progress");
+});

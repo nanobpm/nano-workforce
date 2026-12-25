@@ -14,6 +14,10 @@ import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 export const DEFAULT_AGENT_QUEUE_LIMIT = "PT1H";
 export const DEFAULT_AGENT_PROGRESS_LIMIT = "PT30M";
 
+/** How long the job's latest tool call may run without a result before it counts as no progress: a long,
+ * silent call (a full test suite, a cold build) is not a stall. Still bounded by the ceiling. */
+export const OPEN_CALL_PROGRESS_LIMIT = "PT2H";
+
 /** Consecutive tool calls that only repeat recent call+result pairs before the agent counts as looping. */
 export const LOOP_REPEAT_THRESHOLD = 20;
 
@@ -42,6 +46,14 @@ export interface AgentJobFacts {
   /** ISO ts of the last observed progress. `null` ⇒ progress is not observable for this job (no relay,
    * or its worker is not connected), so only the ceiling bounds it. */
   readonly progressAt: string | null;
+  /** The job's latest tool call while it has no result yet. */
+  readonly openCall?: OpenToolCall | null;
+}
+
+export interface OpenToolCall {
+  readonly name: string;
+  /** ISO ts the call started. */
+  readonly startedAt: string;
 }
 
 /** Which budget the job has exhausted at `now`, or `null`. The ceiling outranks progress. */
@@ -55,8 +67,12 @@ export function judgeAgentJob(facts: AgentJobFacts, budgets: AgentBudgets, now: 
   if (facts.activatedAt === null) return elapsed(facts.firstSeenAt, budgets.queue) ? "queue" : null;
   if (elapsed(facts.activatedAt, budgets.ceiling)) return "ceiling";
   // Activation is itself progress: an earlier attempt's silence never counts against this one.
-  if (facts.progressAt === null || Date.parse(facts.progressAt) < Date.parse(facts.activatedAt)) {
-    return facts.progressAt === null ? null : elapsed(facts.activatedAt, budgets.progress) ? "progress" : null;
-  }
-  return elapsed(facts.progressAt, budgets.progress) ? "progress" : null;
+  if (facts.progressAt === null) return null;
+  const since = Date.parse(facts.progressAt) < Date.parse(facts.activatedAt) ? facts.activatedAt : facts.progressAt;
+  if (!elapsed(since, budgets.progress)) return null;
+  // A call of this attempt still awaiting its result is running, not stalled, until its own limit.
+  const call = facts.openCall;
+  const callOpen = call != null && Date.parse(call.startedAt) >= Date.parse(facts.activatedAt) &&
+    !elapsed(call.startedAt, OPEN_CALL_PROGRESS_LIMIT);
+  return callOpen ? null : "progress";
 }

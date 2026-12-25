@@ -30,6 +30,9 @@ function world(vars: Record<string, unknown> = {}) {
     data, created, cancelled, minute: 0, live: true,
     progressAt: null as string | null,
     repeatedCall: null as string | null,
+    openCall: null as { name: string; startedAt: string } | null,
+    /** Simulates an app restart: the in-memory tracker has forgotten the job. */
+    trackerForgot: false,
     checkpoint: async (): Promise<WipCheckpoint | null> => null,
     failCreate: false,
     jobs: [REVIEW] as JobSearchItem[],
@@ -65,7 +68,7 @@ function world(vars: Record<string, unknown> = {}) {
         w.engineJobs.filter((j) => (!f?.type || j.type === f.type) && (!f?.processInstanceKey || j.processInstanceKey === f.processInstanceKey) && (!f?.state || j.state === f.state)),
     },
     tracker: {
-      get: () => (w.progressAt === null ? undefined : { instance: "i1", progressAt: w.progressAt, repeatCount: w.repeatedCall ? 40 : 0, repeatedCall: w.repeatedCall }),
+      get: () => (w.progressAt === null || w.trackerForgot ? undefined : { instance: "i1", progressAt: w.progressAt, repeatCount: w.repeatedCall ? 40 : 0, repeatedCall: w.repeatedCall, openCall: w.openCall }),
       retain: () => {},
     },
     isInstanceLive: () => w.live,
@@ -343,4 +346,49 @@ test("#891 every agent task is covered: the self-checked list matches the models
   assertEquals([...checked].sort(), [...BUDGET_CHECKED_TASKS].sort());
   assertEquals(hasOwnBudgetCheck({ processDefinitionId: "delivery-graph-abc", elementId: "n0_task" }), true);
   assertEquals(hasOwnBudgetCheck({ processDefinitionId: "plan-fanout", elementId: "plan" }), false);
+});
+
+test("#891 a long silent tool call is not a stall until PT2H from its start, and the escalation names it", async () => {
+  const w = world({ agentSlaSource: "explicit", agentSlaTimeout: "PT6H" });
+  w.progressAt = iso(0);
+  w.openCall = { name: "npm test", startedAt: iso(0) };
+  await w.run(0, 45);
+  assertEquals(w.created.length, 0); // open for 45 minutes: not expired
+  await w.run(46, 119);
+  assertEquals(w.created.length, 0);
+  await w.run(120, 121);
+  assertEquals(w.created.length, 1); // open past PT2H: expired
+  const q = String(w.created[0].question);
+  assertStringIncludes(q, "No progress");
+  assertStringIncludes(q, "`npm test`");
+  assertStringIncludes(q, "running for ~2h");
+});
+
+test("#891 a job silent for PT30M with no open call is still a stall", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 30);
+  assertEquals(w.created.length, 1);
+});
+
+test("#891 the open call survives a tracker restart, in both enforcers", async () => {
+  const w = world();
+  w.jobs = [{ ...REVIEW, type: "senior:feature", processDefinitionId: "implement-cell", elementId: "implement-task" }];
+  w.progressAt = iso(0);
+  w.openCall = { name: "cargo build", startedAt: iso(0) };
+  await w.run(0, 5);
+  w.trackerForgot = true;
+  await w.run(6, 45);
+  assertEquals(w.created.length, 0);
+  const check = (minute: number) =>
+    deliveryNodeSlaCheck(w.data, {
+      processInstanceKey: "P1", currentJobKey: "J1", activationJobType: "senior:feature", jobType: "senior:feature",
+      sla: "PT6H", currentWorker: "w1", now: iso(minute),
+      checkpoint: async () => null,
+    });
+  assertEquals((await check(45)).expired, false);
+  await w.run(46, 120);
+  const late = await check(120);
+  assertEquals([late.expired, late.limit], [true, "progress"]);
+  assertStringIncludes(late.reason, "`cargo build`");
 });

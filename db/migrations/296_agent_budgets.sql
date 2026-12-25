@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS agent_job_progress (
   progress_at          TEXT,              -- ISO ts the job is known to have progressed; NULL = never observed
   repeat_count         INTEGER NOT NULL DEFAULT 0, -- consecutive repeated tool calls
   repeated_call        TEXT,              -- the repeated tool, while the agent is looping
+  open_call            TEXT,              -- the job's latest tool call while it has no result yet
+  open_call_at         TEXT,              -- ISO ts that open call started
   updated_at           TEXT NOT NULL
 );
 
