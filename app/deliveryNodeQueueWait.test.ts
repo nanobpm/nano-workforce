@@ -11,7 +11,7 @@ import { agentQueueWait, agentSlaCheckEvery } from "./deliveryRunner.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import { escalationFormId } from "./agentCompletion.ts";
 import { GENERIC_HUMAN_FORM, isDeliveryEscalationTwin, isDeliveryQueueEscalationTwin, needsLiveDeliveryPrompt, stripDeliveryEscalationTwinSuffix } from "./deliveryHuman.ts";
-import { watchedJobAttempt, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
+import { leaseOf, watchedJobAttempt, watchedTaskElement } from "../workers/agent-sla-check/worker.ts";
 import { memDataFor } from "../test/worldDb.ts";
 
 const MIG = ["119_agent_job_activations.sql", "173_capacity_samples.sql"];
@@ -120,13 +120,22 @@ test("capacity: a ledger read failure leaves serving unknown even when busy is o
 
 test("watchedJobAttempt distinguishes found (with lease), confirmed absent, and inconclusive lookups", async () => {
   const one = { searchJobs: async (f: { state?: string }) => (f.state === "CREATED" ? [{ jobKey: "J1", elementId: "n0_task", worker: "w1" }] : []) };
-  assertEquals(await watchedJobAttempt(one as never, "PI", "n0_task"), { status: "found", jobKey: "J1", worker: "w1" });
+  assertEquals(await watchedJobAttempt(one as never, "PI", "n0_task"), { status: "found", jobKey: "J1", worker: "w1", state: "CREATED" });
   const none = { searchJobs: async () => [] };
   assertEquals(await watchedJobAttempt(none as never, "PI", "n0_task"), { status: "absent" });
   const two = { searchJobs: async (f: { state?: string }) => (f.state === "CREATED" ? [{ jobKey: "J1" }, { jobKey: "J2" }] : []) };
   assertEquals(await watchedJobAttempt(two as never, "PI", "n0_task"), { status: "inconclusive" });
   const broken = { searchJobs: async () => { throw new Error("down"); } };
   assertEquals(await watchedJobAttempt(broken as never, "PI", "n0_task"), { status: "inconclusive" });
+});
+
+test("#891 only an unleased CREATED attempt is exempt as queued; a FAILED one keeps its expiry", async () => {
+  const failed = { searchJobs: async (f: { state?: string }) => (f.state === "FAILED" ? [{ jobKey: "J1", elementId: "n0_task" }] : []) };
+  const attempt = await watchedJobAttempt(failed as never, "PI", "n0_task");
+  assertEquals(attempt, { status: "found", jobKey: "J1", worker: null, state: "FAILED" });
+  assertEquals(leaseOf(attempt), {});
+  const queued = { searchJobs: async (f: { state?: string }) => (f.state === "CREATED" ? [{ jobKey: "J1", elementId: "n0_task" }] : []) };
+  assertEquals(leaseOf(await watchedJobAttempt(queued as never, "PI", "n0_task")), { currentWorker: null });
 });
 
 test("the live delivery prompt is fetched for a queue-alert twin", () => {

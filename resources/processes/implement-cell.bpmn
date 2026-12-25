@@ -152,6 +152,7 @@
           </zeebe:linkedResources>
           <zeebe:ioMapping>
             <zeebe:input source="=null" target="friction" />
+            <zeebe:input source="=if is defined(implementCheckpoint) then implementCheckpoint else null" target="resumeFromCheckpoint" />
             <zeebe:input source="=&#34;&#10;&#10;---&#10;&#10;&#34; + task.prompt + (if (is defined(baseBranchBrief) and baseBranchBrief != null) then baseBranchBrief else &#34;&#34;) + (if (is defined(blackboardBrief) and blackboardBrief != null) then blackboardBrief else &#34;&#34;) + (if (is defined(resolvedDepsBrief) and resolvedDepsBrief != null) then resolvedDepsBrief else &#34;&#34;) + (if (is defined(resolvedArtifacts) = false or resolvedArtifacts = null or count(resolvedArtifacts[item != null]) = 0) then &#34;&#34; else (&#34;&#10;&#10;---&#10;&#10;**Bound upstream readiness.** Build/install/clone against EXACTLY these resolved published versions (the ones first carrying the awaited capability), and bump the consumer dependency to them — never merely the newest:&#10;&#10;&#34; + string join(resolvedArtifacts[item != null], &#34;&#10;&#34;))) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions) + (if (is defined(retryNudge) and retryNudge != null) then retryNudge else &#34;&#34;)" target="appendPrompt" />
             <zeebe:input source="=if (is defined(transcriptUrlBase)) then transcriptUrlBase else null" target="transcriptUrlBase" />
             <zeebe:input source="=if (is defined(claimIssue)) then claimIssue else null" target="claimIssue" />
@@ -163,6 +164,7 @@
             <zeebe:output source="=if (is defined(branch)) then branch else null" target="reportedBranch" />
             <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
             <zeebe:output source="=if (is defined(blockedOnPr)) then blockedOnPr else null" target="blockedOnPr" />
+            <zeebe:output source="=null" target="implementCheckpoint" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>iw_toTask</bpmn:incoming>
@@ -188,6 +190,7 @@
             <zeebe:input source="=agentSlaTimeout" target="nodeTimeout" />
             <zeebe:input source="=&#34;implement-task&#34;" target="watchedElement" />
             <zeebe:input source="=implementSlaStarved = true" target="starved" />
+            <zeebe:output source="=if is defined(agentSlaCheckpoint) then agentSlaCheckpoint else null" target="implementCheckpoint" />
             <zeebe:output source="=agentSlaExpired = true" target="implementSlaExpired" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>

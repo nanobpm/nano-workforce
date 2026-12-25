@@ -1608,3 +1608,36 @@ test("issue #1201: blocked enrollment + existing remote PR + Continue adopts the
     await engine.close();
   }
 });
+
+test("#891: a Retry after an expired budget hands the resumed agent the cancelled run's WIP checkpoint, and only that run", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "checkpoint graph",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" } }],
+      edges: [],
+    };
+    const ref = "refs/nano/wip/42";
+    let expired = true;
+    await engine.registerWorker("pr.agent-sla-check", async () => ({ agentSlaExpired: expired, agentSlaReason: "", agentSlaCheckpoint: expired ? ref : null }));
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    await engine.advanceTime(60_000);
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc?.elementId?.endsWith("__esc"), "the expired budget escalates");
+    expired = false;
+    const seen: unknown[] = [];
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.registerWorker("senior:feature", async (job) => {
+      seen.push((job as { variables: Record<string, unknown> }).variables.resumeFromCheckpoint);
+      return { status: "completed", summary: "done" };
+    });
+    await engine.drain();
+    assertEquals(seen[0], ref);
+  } finally {
+    await engine.close();
+  }
+});

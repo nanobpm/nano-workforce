@@ -30,6 +30,7 @@ import { prepareDeliveryGraph, runDeliveryGraph } from "../app/deliveryRunner.ts
 import { DELIVERY_HUMAN_ELEMENT, isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
 import { deliveryNodeActivationJobType, recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
+import { showJobLeased } from "./support/lease.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -74,7 +75,8 @@ async function waitForEsc(app: TestApp): Promise<{ userTaskKey: string; elementI
  * poller to read), so nothing populates that ledger here — a test that parks an agent job and advances
  * the clock past its SLA would otherwise park FOREVER (every check correctly reports "activation
  * unknown → not expired"). This helper plays the poller's role for a timeout-escalation scenario: it
- * records the watched task's single live job as ACTIVATED, so the next SLA check sees the budget
+ * shows the watched task's single live job as leased on the engine (issue #891: a job the engine reports as
+ * queued is never cancelled) and records it as ACTIVATED on the ledger, so the next SLA check sees the budget
  * elapsed since activation and fires the escalation. Call it AFTER `settle()` (the job exists) and
  * BEFORE the `advanceTime` that should fire the escalation. */
 async function activateParkedAgentJob(app: TestApp, processInstanceKey: string, jobType: string): Promise<void> {
@@ -86,6 +88,7 @@ async function activateParkedAgentJob(app: TestApp, processInstanceKey: string, 
   // `activated_at` against the engine's virtual now, so a wall-clock stamp here would be decades
   // "in the future" and the budget would never elapse.
   const now = new Date(app.engine.now).toISOString();
+  showJobLeased(app, jobs[0].jobKey, "e2e-activation-seed");
   await recordAgentJobObservation(app.db, {
     processInstanceKey,
     jobType: deliveryNodeActivationJobType(jobType, el),

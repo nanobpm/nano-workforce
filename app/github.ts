@@ -4699,14 +4699,20 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
+function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
+  return fetchRefSha(repo, `heads/${branch}`, token, timeoutMs, signal);
+}
+
+/** The SHA a git ref (without its `refs/` prefix) points at, or `null` on a confirmed 404. Throws on a
+ * missing transport, a transport failure or a malformed body. */
+export async function fetchRefSha(repo: string, ref: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
   // path is truncated, the wrong ref (or a 404) is read, and the no-progress guard fails open. gh
   // api receives the same already-encoded path.
-  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
-  const apiPath = `repos/${repo}/git/ref/heads/${encodedBranch}`;
+  const encodedRef = ref.split("/").map(encodeURIComponent).join("/");
+  const apiPath = `repos/${repo}/git/ref/${encodedRef}`;
   if (await useGh()) {
     try {
       // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.

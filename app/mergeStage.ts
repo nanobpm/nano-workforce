@@ -1963,6 +1963,8 @@ export interface JobSearchItem {
   jobKey?: string;
   /** The job's BPMN element — keys a delivery-graph node's ledger row (issue #1016). */
   elementId?: string;
+  /** The task occurrence — names the job's WIP checkpoint ref (issue #891). */
+  elementInstanceKey?: string;
   /** The owning process definition — identifies a compiled delivery-graph job (issue #1016). */
   processDefinitionId?: string;
 }

@@ -39,6 +39,7 @@ import { CONVERGE_MERGE_TARGET, CONVERGE_TARGET, isConvergeTarget, MERGE_MAIN_TA
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
   AGENT_RESULT_LOCAL_VARS,
+  AGENT_RESUME_CHECKPOINT_VAR,
   analyzeExclusiveTopology,
   CONNECTOR_CELL_INPUT_VARS,
   CONNECTOR_RESULT_LOCAL_VARS,
@@ -2574,6 +2575,7 @@ function serviceBodyLines(
   // gateway reads, so the producer could never pass (issue #863 review, thread r4199435326).
   const reservedFlagTargets = nodeEmits.map((f) => factSourceVar(kind, f));
   const contractMetVar = nodeControlVar(el, "contractMet", reservedFlagTargets);
+  const slaCheckpointVar = nodeControlVar(el, "slaCheckpoint", reservedFlagTargets);
   const taskExt = [
     "        <bpmn:extensionElements>",
     `          <zeebe:taskDefinition ${taskDefAttr} />`,
@@ -2629,6 +2631,14 @@ function serviceBodyLines(
     // node-local result var + declared emit source out of the task (guarded → null when omitted),
     // so the result reaches the node scope regardless of the engine's propagation default. `pr` is
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
+    // Issue #891: a Retry after an expired budget resumes from the cancelled run's WIP checkpoint; a run
+    // that reports a result clears it.
+    ...(kind === "agent"
+      ? [
+        `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="${AGENT_RESUME_CHECKPOINT_VAR}" />`,
+        `            <zeebe:output source="=null" target="${slaCheckpointVar}" />`,
+      ]
+      : []),
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
       ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null))} target="${contractMetVar}" />`]
@@ -3308,6 +3318,7 @@ function connectorCellCallLines(
 function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): string[] {
   const expiredVar = nodeControlVar(el, "slaExpired", reservedTargets);
   const reasonVar = nodeControlVar(el, "slaReason", reservedTargets);
+  const checkpointVar = nodeControlVar(el, "slaCheckpoint", reservedTargets);
   return [
     `        <bpmn:callActivity id="${el}_slaCell" name="Work SLA elapsed since activation?">`,
     "          <bpmn:extensionElements>",
@@ -3318,6 +3329,7 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     '              <zeebe:input source="=nodeTimeout" target="nodeTimeout" />',
     '              <zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />',
     `              <zeebe:output source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="${reasonVar}" />`,
+    `              <zeebe:output source="=if (is defined(agentSlaCheckpoint)) then agentSlaCheckpoint else null" target="${checkpointVar}" />`,
     `              <zeebe:output source="=agentSlaExpired = true" target="${expiredVar}" />`,
     "            </zeebe:ioMapping>",
     "          </bpmn:extensionElements>",

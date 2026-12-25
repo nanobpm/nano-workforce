@@ -818,6 +818,7 @@
             </zeebe:properties>
             <zeebe:ioMapping>
               <zeebe:input source="=null" target="friction" />
+              <zeebe:input source="=if is defined(fixCiCheckpoint) then fixCiCheckpoint else null" target="resumeFromCheckpoint" />
               <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeFixInstructions) = false or mergeFixInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator fix instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions — act on them even if no check is reported failing (a required check may be hung/pending):&#10;&#10;&#34; + mergeFixInstructions) + (if (failingChecksList = null or failingChecksList = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;Failing checks to make green:&#10;&#34; + failingChecksList) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
               <zeebe:input source="=if (is defined(mergeFixInstructions) and mergeFixInstructions != null) then 0 else ciFixRound" target="guardCiFixRound" />
               <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
@@ -885,6 +886,7 @@
               <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
               <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
               <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
+              <zeebe:output source="=null" target="fixCiCheckpoint" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>fixci_w_toTask</bpmn:incoming>
@@ -910,6 +912,7 @@
               <zeebe:input source="=agentSlaTimeout" target="nodeTimeout" />
               <zeebe:input source="=&#34;fix-ci&#34;" target="watchedElement" />
               <zeebe:input source="=fixCiSlaStarved = true" target="starved" />
+              <zeebe:output source="=if is defined(agentSlaCheckpoint) then agentSlaCheckpoint else null" target="fixCiCheckpoint" />
               <zeebe:output source="=agentSlaExpired = true" target="fixCiSlaExpired" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
@@ -1137,6 +1140,7 @@
             </zeebe:properties>
             <zeebe:ioMapping>
               <zeebe:input source="=null" target="friction" />
+              <zeebe:input source="=if is defined(rebaseCheckpoint) then rebaseCheckpoint else null" target="resumeFromCheckpoint" />
               <zeebe:input source="=(if (is defined(conflictStrategyBrief) = false or conflictStrategyBrief = null) then &#34;&#34; else conflictStrategyBrief) + (if (is defined(mergeRebaseInstructions) = false or mergeRebaseInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator resolution instructions (merge escalation answer)&#10;&#10;The operator answered the merge escalation with these instructions for resolving the conflict — they take priority over your own conflict-resolution heuristics:&#10;&#10;&#34; + mergeRebaseInstructions) + (if (is defined(deadEndRebaseBrief) = false or deadEndRebaseBrief = null) then &#34;&#34; else deadEndRebaseBrief) + (if (abandonBrief = null) then &#34;&#34; else abandonBrief) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions)" target="appendPrompt" />
               <zeebe:input source="=ciFixRound" target="guardCiFixRound" />
               <zeebe:input source="=customInstructions" target="guardCustomInstructions" />
@@ -1211,6 +1215,7 @@
               <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
               <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
               <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
+              <zeebe:output source="=null" target="rebaseCheckpoint" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>
           <bpmn:incoming>rebase_w_toTask</bpmn:incoming>
@@ -1236,6 +1241,7 @@
               <zeebe:input source="=agentSlaTimeout" target="nodeTimeout" />
               <zeebe:input source="=&#34;rebase&#34;" target="watchedElement" />
               <zeebe:input source="=rebaseSlaStarved = true" target="starved" />
+              <zeebe:output source="=if is defined(agentSlaCheckpoint) then agentSlaCheckpoint else null" target="rebaseCheckpoint" />
               <zeebe:output source="=agentSlaExpired = true" target="rebaseSlaExpired" />
             </zeebe:ioMapping>
           </bpmn:extensionElements>

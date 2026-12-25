@@ -39,7 +39,7 @@ Statuses (`triage_runs.status`): `triaging` → `awaiting_author` → `recording
 | Key | Default | Meaning |
 |---|---|---|
 | `NANO_TRIAGE_REPLY_TIMEOUT` | `P7D` | How long to wait for the author's reply before the run ends `stale` (ISO-8601 duration; declared in `app/contracts.ts`). |
-| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | The SLA of each agent/decision step (shared with the other processes). |
+| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | The ceiling (absolute time limit, from the claim) of each agent/decision step (shared with the other processes). |
 
 The poller (`pollTriageReplies` in `app/triage.ts`, run on every poll pass) watches each
 `awaiting_author` run's comments. It correlates the author's first reply posted after the request
