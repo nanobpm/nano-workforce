@@ -136,14 +136,17 @@ export function escalationOwnership(caller: Caller | undefined, repo: string | n
  *  enrollment fails closed. Ownerless or machine-client runs (auth disabled) are unchanged. Returns the
  *  refusal message, or `null` to admit. */
 export function enrollmentRepoRefusal(ownership: EscalationOwnership | null | undefined, prKey: string, prRepo: string): string | null {
-  if (!ownership || ownership.escalationAssignee === null) return null;
+  if (!ownership) return null;
   const scope = ownership.authorizedRepos ?? null;
+  // A recorded scope binds whoever owns the escalations: a verified user's staged dispatch records the
+  // scope even when the staged revision carried no escalation assignee.
   if (scope === null || scope.length === 0) {
+    if (ownership.escalationAssignee === null) return null;
     return `PR enrollment refused: ${prKey} belongs to a run submitted by ${ownership.escalationAssignee}, but the repositories that user was authorized for cannot be established (issue #1940)`;
   }
   const want = prRepo.toLowerCase();
   if (scope.some((r) => r.toLowerCase() === want)) return null;
-  return `PR enrollment refused: ${prKey} is outside the repositories ${ownership.escalationAssignee} was authorized for (${scope.join(", ")}) (issue #1940)`;
+  return `PR enrollment refused: ${prKey} is outside the repositories ${ownership.escalationAssignee ?? ownership.submittedBy ?? "the dispatching user"} was authorized for (${scope.join(", ")}) (issue #1940)`;
 }
 
 /** Raised by `submitPr` when {@link enrollmentRepoRefusal} refuses an enrollment. */

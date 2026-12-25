@@ -13,9 +13,9 @@ import { deliveryHumanCellParks } from "./deliveryHuman.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { gatherHierarchyElementInstances } from "./escalationPasses.ts";
-import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, FEATURE_TERMINAL_STATUSES, type FeatureRunStatus, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
+import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, FEATURE_TERMINAL_STATUSES, type FeatureRunStatus, failUnauthorizedFeatureEnrollment, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { MISSING_PR_STATUS } from "./gatePasses.ts";
-import { recordedOwnership } from "./identity.ts";
+import { EnrollmentUnauthorizedError, recordedOwnership } from "./identity.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
 import { type Plan, plans, plansTracking, planTasks } from "./plan.ts";
@@ -283,6 +283,11 @@ export async function pollFeatureDelivery(
         await writeFeatureDeliveryGuarded(data, run, status, label, trackedPr);
       }
     } catch (err) {
+      // Issue #1940: a repository-authorization refusal is permanent; fold the run instead of retrying.
+      if (err instanceof EnrollmentUnauthorizedError && run.pr_key) {
+        await failUnauthorizedFeatureEnrollment(data, run.feature_key, run.pr_key, err.message);
+        continue;
+      }
       console.error(`[poller] feature delivery ${run.feature_key}: ${err}`);
     }
   }

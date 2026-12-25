@@ -1219,9 +1219,10 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     ...requireRepoEnvelopeVars(parsed.repo, base),
   };
   // Issue #1940: attribution is persisted (or cleared) BEFORE the instance exists, then bound to it.
-  await persistSubmitterBeforeLaunch(data, { kind: "epic", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
   let processInstanceKey: unknown;
   try {
+    // Inside the recovery try: a failed attribution write must also fold the keyless plan to `failed`.
+    await persistSubmitterBeforeLaunch(data, { kind: "epic", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
     ({ processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded }));
   } catch (err) {
     // Dispatch-failure recovery (PR #1504 review): a failed create must not leave the row `planning`

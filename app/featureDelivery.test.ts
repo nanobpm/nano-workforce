@@ -88,6 +88,15 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
         }
         return { changed };
       }
+      // The unauthorized-enrollment fold (issue #1940): failUnauthorizedFeatureEnrollment.
+      if (sql.startsWith(`UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?`)) {
+        const [label, updated_at, feature_key, pr_key] = params;
+        let changed = 0;
+        for (const r of stores.feature_runs ?? []) {
+          if (r.feature_key === feature_key && r.pr_key === pr_key && r.status === "converging") Object.assign(r, { status: "failed", delivery_label: label, updated_at }), changed++;
+        }
+        return { changed };
+      }
       // The delivery-reconcile CAS (issue #1222 review): write only while the run is still the read
       // status AND, for a terminal `merged`, while the PR is still recorded landed (row or audit).
       if (/UPDATE "feature_runs" SET "status" = \?, "delivery_label" = \?, "updated_at" = \? WHERE "feature_key" = \? AND "status" = \?/.test(sql)) {
@@ -931,4 +940,7 @@ test("issue #1940: a user-submitted feature never enrolls a PR outside the repos
   await pollFeatureDelivery(owned, engine);
 
   assertEquals(created, false, "no convergence loop is started for a PR in an unauthorized repository");
+  // The refusal is permanent: the run is failed, not left `converging` for the poller to retry forever.
+  assertEquals(stores.feature_runs[0].status, "failed");
+  assertEquals(/outside the repositories/.test(stores.feature_runs[0].delivery_label), true);
 });

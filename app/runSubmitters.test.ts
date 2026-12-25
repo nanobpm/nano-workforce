@@ -121,4 +121,8 @@ test("issue #1940: enrollment authorization — scope enforced for users, fail c
   assertEquals(enrollmentRepoRefusal(ownerlessOwnership("acme/api"), "evil/x#3", "evil/x"), null);
   assertEquals(enrollmentRepoRefusal({ submittedBy: "nwf-worker", escalationAssignee: null, escalationCandidateGroup: "operators" }, "evil/x#3", "evil/x"), null);
   assertEquals(enrollmentRepoRefusal(null, "evil/x#3", "evil/x"), null);
+  // A recorded dispatch scope binds even when the staged revision carried no escalation assignee.
+  const unassigned = { ...ownerlessOwnership("acme/api"), authorizedRepos: ["acme/api"] };
+  assertEquals(typeof enrollmentRepoRefusal(unassigned, "evil/x#3", "evil/x"), "string");
+  assertEquals(enrollmentRepoRefusal(unassigned, "acme/api#3", "acme/api"), null);
 });

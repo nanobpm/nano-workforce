@@ -562,6 +562,22 @@ export async function foldCompletedFeatureRun(
   return res.changed > 0;
 }
 
+/** Issue #1940: the ONE terminal fold for a feature whose PR hand-off was refused by repository
+ *  authorization ({@link EnrollmentUnauthorizedError}). The refusal is permanent, so a `converging` row
+ *  left without a PR loop would be re-enrolled (and refused) by the poller forever; fold it to `failed`
+ *  with the refusal as its label. Guarded on the same `pr_key` + `converging` the hand-off wrote. */
+export async function failUnauthorizedFeatureEnrollment(data: DataLayer, featureKey: string, prKey: string, reason: string): Promise<boolean> {
+  const res = await data
+    .open()
+    .exec(`UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "pr_key" = ? AND "status" = 'converging'`, [
+      reason,
+      new Date().toISOString(),
+      featureKey,
+      prKey,
+    ]);
+  return res.changed > 0;
+}
+
 /** Atomic, incarnation-guarded adoption of the steward opt-in onto a LIVE run (issue #1357, PR #1371
  * review). Every precondition of the shared adoption rule ({@link adoptsAutoResolveEscalations}) is
  * re-checked INSIDE the single write, never decided from an earlier read, so concurrent HTTP/MCP

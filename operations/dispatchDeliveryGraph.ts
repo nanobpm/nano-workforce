@@ -466,8 +466,10 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
     beforeLaunch: async (runKey) => {
       const staged = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
-      // Issue #1940: the run's PR enrollments are bounded by the repositories authorized at THIS dispatch.
-      launchedOwner = { ...staged, authorizedRepos: [...effectiveRepos] };
+      // Issue #1940: a verified user's dispatch bounds the run's PR enrollments by the repositories
+      // authorized at THIS dispatch, independently of the staged revision's escalation ownership (a stage
+      // through compile-and-dispatch records none). Anonymous and machine dispatches stay unscoped.
+      launchedOwner = requiresRepoAuthorization(caller) ? { ...staged, authorizedRepos: [...effectiveRepos] } : staged;
       await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
       return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
     },
