@@ -433,7 +433,7 @@ export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "sla
  * node's `<el>_work` scope) returns. The engine propagates worker results verbatim, so they land in the
  * SAME node-local scope as an agent emit's source var — an agent emit with one of these names would be
  * satisfied (and published) by the SLA check's facts instead of the agent's output. Reserved for `agent`. */
-export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason"] as const;
+export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint"] as const;
 
 /** Issue #1020: the result variables the same check returns in QUEUE-WAIT mode (`<el>_qChk`), reserved
  * for `agent` emits for the same reason as {@link AGENT_SLA_CHECK_RESULT_VARS}. */

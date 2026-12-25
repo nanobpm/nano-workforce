@@ -1,0 +1,58 @@
+// Issue #891: what counts as progress of a relayed agent job.
+import { test } from "node:test";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
+import { assertEquals } from "#test-assert";
+import { LOOP_REPEAT_THRESHOLD } from "./agentBudgets.ts";
+import { type AgentJobProgress, AgentProgressTracker, observedProgressAt } from "./agentProgress.ts";
+
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+const call = (id: string, args: unknown) => JSON.stringify({ [TRANSCRIPT_EVENT_MARKER]: TRANSCRIPT_EVENT_VERSION, kind: "tool-call", callId: id, name: "bash", args });
+const result = (id: string, content: string) => JSON.stringify({ [TRANSCRIPT_EVENT_MARKER]: TRANSCRIPT_EVENT_VERSION, kind: "tool-result", callId: id, ok: true, content });
+
+test("#891 any transcript output is progress; lifecycle frames and blank chunks are not", () => {
+  const t = new AgentProgressTracker();
+  t.observe("w", "1", "thinking", at(1));
+  t.observe("w", "1", JSON.stringify({ [TRANSCRIPT_EVENT_MARKER]: TRANSCRIPT_EVENT_VERSION, kind: "lifecycle", phase: "open" }), at(5));
+  t.observe("w", "1", "\n", at(6));
+  assertEquals(t.get("1")?.progressAt, at(1));
+  t.observe("w", "1", "more", at(7));
+  assertEquals(t.get("1")?.progressAt, at(7));
+});
+
+test("#891 repeating the same calls with the same results stops counting as progress", () => {
+  const t = new AgentProgressTracker();
+  // Two alternating calls: a period-2 loop, not only an immediate repeat.
+  const step = (i: number) => {
+    t.observe("w", "1", call(`c${i}`, { cmd: i % 2 ? "ls" : "pwd" }), at(i));
+    t.observe("w", "1", result(`c${i}`, "same"), at(i));
+  };
+  for (let i = 0; i < 2 + LOOP_REPEAT_THRESHOLD - 1; i++) step(i);
+  assertEquals(t.get("1")?.repeatedCall, null, "below the threshold the agent is not looping");
+  step(LOOP_REPEAT_THRESHOLD + 1);
+  assertEquals(t.get("1"), { instance: "w", progressAt: at(1), repeatCount: LOOP_REPEAT_THRESHOLD, repeatedCall: "bash" });
+  // A new result ends the loop.
+  t.observe("w", "1", call("n", { cmd: "ls" }), at(50));
+  t.observe("w", "1", result("n", "different"), at(50));
+  assertEquals(t.get("1")?.progressAt, at(50));
+  assertEquals(t.get("1")?.repeatedCall, null);
+});
+
+test("#891 a new worker instance starts a fresh history; closed jobs are forgotten", () => {
+  const t = new AgentProgressTracker();
+  t.observe("a", "1", "x", at(1));
+  t.observe("b", "1", "x", at(2));
+  assertEquals(t.get("1")?.instance, "b");
+  t.retain(new Set());
+  assertEquals(t.get("1"), undefined);
+});
+
+test("#891 only a fresh, observable row is judged", () => {
+  const row: AgentJobProgress = {
+    job_key: "1", process_instance_key: "p", job_type: "t", element_instance_key: null, worker_instance: "w",
+    observable: 1, progress_at: at(1), repeat_count: 0, repeated_call: null, updated_at: at(10),
+  };
+  assertEquals(observedProgressAt(row, at(11)), at(1));
+  assertEquals(observedProgressAt(row, at(16)), null, "stale row");
+  assertEquals(observedProgressAt({ ...row, observable: 0 }, at(11)), null);
+  assertEquals(observedProgressAt(undefined, at(11)), null);
+});

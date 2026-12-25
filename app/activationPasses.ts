@@ -26,6 +26,9 @@ import { serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
 
+/** Runs after a COMPLETE sweep with every open agent job it saw (issue #891: the budget watchdog). */
+export type AgentSweepHook = (jobs: readonly JobSearchItem[]) => Promise<void>;
+
 /** One agent-activation ledger poll pass (issue #879). Unlike {@link pollJobActivationImpl} (which
  * tracks only the review-round for the pages grid), this records — for EVERY bounded agent job type —
  * whether a worker ever picked the job up, into the durable `agent_job_activations` ledger. When an
@@ -43,10 +46,11 @@ export async function pollAgentActivations(
   data: DataLayer,
   engineRest: EngineRest,
   signal?: AbortSignal,
+  onSweep?: AgentSweepHook,
 ): Promise<ScanOutcome> {
   const base = engineRest.restAddress.replace(/\/+$/, "");
   const headers = engineHeaderSource({ "content-type": "application/json" }, engineRest.auth);
-  return await pollAgentActivationsImpl(data, base, headers, signal);
+  return await pollAgentActivationsImpl(data, base, headers, signal, onSweep);
 }
 
 /** Testable core of {@link pollAgentActivations}: query the engine for every CREATED bounded-agent job
@@ -56,6 +60,7 @@ export async function pollAgentActivationsImpl(
   base: string,
   headers: EngineHeaderSource,
   signal?: AbortSignal,
+  onSweep?: AgentSweepHook,
 ): Promise<ScanOutcome> {
   // Page through EVERY matching open job: a single first-page read would, under fleet saturation, let
   // long-lived jobs occupy the page on every pass while later jobs time out with their activation never
@@ -66,6 +71,7 @@ export async function pollAgentActivationsImpl(
   // Issue #1262: the open agent jobs this sweep sees also feed the capacity sampler (no extra call).
   const seen: CapacityJob[] = [];
   const liveJobKeys: string[] = [];
+  const openJobs: JobSearchItem[] = [];
   let complete = false;
   let observationFailed = false;
   const db = typeof data.source === "function" ? data.source()?.db : undefined;
@@ -103,7 +109,10 @@ export async function pollAgentActivationsImpl(
       if (pik.length === 0 || (key == null && !isAgentJobType(j.type ?? ""))) continue;
       const worker = typeof j.worker === "string" && j.worker.length > 0 ? j.worker : null;
       const jobKey = typeof j.jobKey === "string" && j.jobKey.length > 0 ? j.jobKey : null;
-      if (jobKey) liveJobKeys.push(jobKey);
+      if (jobKey) {
+        liveJobKeys.push(jobKey);
+        openJobs.push(j);
+      }
       try {
         const stamp = now(); // per-observation, never a pass-start stamp
         if (key != null) {
@@ -165,6 +174,12 @@ export async function pollAgentActivationsImpl(
     }
   }
   // A collector timeout can land during the confirmations above: an aborted scan never samples.
+  if (signal?.aborted) return "incomplete";
+  try {
+    await onSweep?.(openJobs);
+  } catch (err) {
+    console.error(`[poller] agent budgets: ${err instanceof Error ? err.message : String(err)}`);
+  }
   if (signal?.aborted) return "incomplete";
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.

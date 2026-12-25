@@ -1,0 +1,249 @@
+// Issue #891: the app-side watchdog that applies the agent budgets to every open agent job.
+import { readdirSync, readFileSync } from "node:fs";
+import { test } from "node:test";
+import { assert, assertEquals, assertStringIncludes } from "#test-assert";
+import { memDataFor } from "../test/worldDb.ts";
+import { recordAgentJobObservation } from "./agentActivationLedger.ts";
+import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
+import { agentJobProgress } from "./agentProgress.ts";
+import { deliveryNodeSlaCheck } from "./agentSlaEscalation.ts";
+import { BUDGET_CHECKED_TASKS, createAgentWatchdog, hasOwnBudgetCheck, OBSERVATION_GAP_MS } from "./agentWatchdog.ts";
+import type { JobSearchItem } from "./mergeStage.ts";
+import type { WipCheckpoint } from "./wipCheckpoint.ts";
+
+const MIGRATIONS = readdirSync("db/migrations").filter((f) => f.endsWith(".sql")).sort();
+const MIN = 60_000;
+const T0 = Date.UTC(2026, 0, 1);
+const iso = (minute: number) => new Date(T0 + minute * MIN).toISOString();
+
+const REVIEW: JobSearchItem = {
+  type: "senior:pr-review", jobKey: "J1", processInstanceKey: "P1", processDefinitionId: "convergence-loop",
+  elementId: "review-round", elementInstanceKey: "E1", worker: "w1", state: "CREATED",
+};
+
+function world(vars: Record<string, unknown> = {}) {
+  const { data } = memDataFor(MIGRATIONS);
+  const created: Record<string, unknown>[] = [];
+  const cancelled: string[] = [];
+  const w = {
+    data, created, cancelled, minute: 0, live: true,
+    progressAt: null as string | null,
+    repeatedCall: null as string | null,
+    checkpoint: async (): Promise<WipCheckpoint | null> => null,
+    failCreate: false,
+    jobs: [REVIEW] as JobSearchItem[],
+    async sweep(minute: number) {
+      w.minute = minute;
+      for (const j of w.jobs) {
+        await recordAgentJobObservation(data, {
+          processInstanceKey: j.processInstanceKey ?? "", jobType: j.type ?? "", worker: j.worker ?? null, jobKey: j.jobKey ?? null, now: iso(minute),
+        });
+      }
+      await watchdog(w.jobs);
+    },
+    async run(from: number, to: number) {
+      for (let m = from; m <= to; m++) await w.sweep(m);
+    },
+  };
+  const watchdog = createAgentWatchdog({
+    data,
+    engine: {
+      createInstance: async (req) => {
+        if (w.failCreate) throw new Error("engine down");
+        created.push(req.variables ?? {});
+        return { processInstanceKey: `ESC${created.length}` };
+      },
+      cancelInstance: async ({ processInstanceKey }) => void cancelled.push(String(processInstanceKey)),
+      searchVariables: async (f) =>
+        f?.name !== undefined && f.name in vars
+          ? [{ name: f.name, value: JSON.stringify(vars[f.name]), scopeKey: "P1", processInstanceKey: "P1", isTruncated: false }]
+          : [],
+      searchJobs: async () => [],
+    },
+    tracker: {
+      get: () => (w.progressAt === null ? undefined : { instance: "i1", progressAt: w.progressAt, repeatCount: w.repeatedCall ? 40 : 0, repeatedCall: w.repeatedCall }),
+      retain: () => {},
+    },
+    isInstanceLive: () => w.live,
+    token: "",
+    escalationSlaTimeout: "PT24H",
+    log: () => {},
+    now: () => T0 + w.minute * MIN,
+    readCheckpoint: () => w.checkpoint(),
+  });
+  return w;
+}
+
+test("#891 a claimed job without progress escalates once as no progress, although its lease is held", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 29);
+  assertEquals(w.created.length, 0);
+  await w.run(30, 40);
+  assertEquals(w.created.length, 1);
+  const q = String(w.created[0].question);
+  assertStringIncludes(q, "No progress");
+  assertStringIncludes(q, "w1");
+  assertStringIncludes(q, iso(0));
+  assertStringIncludes(q, "has NOT been cancelled");
+});
+
+test("#891 a looping agent escalates with the repeated call", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  w.repeatedCall = "bash";
+  await w.run(0, 30);
+  assertStringIncludes(String(w.created[0]?.question), "looping");
+  assertStringIncludes(String(w.created[0]?.question), "`bash`");
+});
+
+test("#891 a steadily progressing job is untouched until its ceiling (PT2H by default)", async () => {
+  const w = world();
+  for (let m = 0; m <= 120; m++) {
+    w.progressAt = iso(m);
+    if (m === 120) assertEquals(w.created.length, 0);
+    await w.sweep(m);
+  }
+  assertEquals(w.created.length, 1);
+  assertStringIncludes(String(w.created[0].question), "Ceiling reached");
+});
+
+test("#891 an explicit run limit is the ceiling", async () => {
+  const w = world({ agentSlaSource: "explicit", agentSlaTimeout: "PT4H" });
+  for (let m = 0; m <= 239; m++) {
+    w.progressAt = iso(m);
+    await w.sweep(m);
+  }
+  assertEquals(w.created.length, 0);
+  await w.sweep(240);
+  assertStringIncludes(String(w.created[0]?.question), "PT4H");
+});
+
+test("#891 a WIP checkpoint is progress, and an unreadable one defers the verdict", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  w.checkpoint = async () => ({ ref: "refs/nano/wip/E1", sha: "a".repeat(40), committedAt: iso(20) });
+  await w.run(0, 49);
+  assertEquals(w.created.length, 0);
+  w.checkpoint = async () => { throw new Error("rate limited"); };
+  await w.run(50, 52);
+  assertEquals(w.created.length, 0);
+  w.checkpoint = async () => ({ ref: "refs/nano/wip/E1", sha: "a".repeat(40), committedAt: iso(20) });
+  await w.sweep(53);
+  assertStringIncludes(String(w.created[0]?.question), "refs/nano/wip/E1");
+  assertEquals((await agentBudgetAlerts(w.data).get("J1:progress"))?.checkpoint_ref, "refs/nano/wip/E1");
+});
+
+test("#891 the escalation is withdrawn when the job progresses again", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 31);
+  w.progressAt = iso(32);
+  await w.sweep(32);
+  assertEquals(w.cancelled, ["ESC1"]);
+  assert((await agentBudgetAlerts(w.data).get("J1:progress"))?.resolved_at);
+});
+
+test("#891 a disconnected worker or an unwatched gap is not a stall", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 10);
+  w.live = false;
+  await w.run(11, 60);
+  assertEquals(w.created.length, 0);
+  w.live = true;
+  await w.run(61, 89);
+  assertEquals(w.created.length, 0, "the count restarts at the reconnect");
+  const gap = 89 + OBSERVATION_GAP_MS / MIN + 1;
+  await w.run(gap, gap + 24); // still under the 2h ceiling
+  assertEquals(w.created.length, 0, "the count restarts after the gap");
+});
+
+test("#891 unclaimed jobs raise ONE capacity escalation per type, cancel nothing, and it is withdrawn on claim", async () => {
+  const w = world();
+  w.jobs = [{ ...REVIEW, worker: "" }, { ...REVIEW, jobKey: "J2", processInstanceKey: "P2", worker: "" }];
+  await w.run(0, 59);
+  assertEquals(w.created.length, 0);
+  await w.run(60, 70);
+  assertEquals(w.created.length, 1);
+  const q = String(w.created[0].question);
+  assertStringIncludes(q, "2 jobs of type senior:pr-review");
+  assertStringIncludes(q, "capacity problem");
+  assertEquals(w.cancelled, []);
+  w.jobs = w.jobs.map((j) => ({ ...j, worker: "w9" }));
+  await w.sweep(71);
+  assertEquals(w.cancelled, ["ESC1"]);
+});
+
+test("#891 an escalation that could not be created is retried by the next sweep", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 29);
+  w.failCreate = true;
+  await w.sweep(30);
+  assertEquals(w.created.length, 0);
+  w.failCreate = false;
+  await w.sweep(31);
+  assertEquals(w.created.length, 1);
+});
+
+test("#891 a task with its own check is not escalated twice, and its check reads the watchdog's progress", async () => {
+  const w = world();
+  w.jobs = [{ ...REVIEW, type: "senior:feature", processDefinitionId: "implement-cell", elementId: "implement-task" }];
+  w.progressAt = iso(0);
+  await w.run(0, 31);
+  assertEquals(w.created.length, 0);
+  const check = (minute: number) =>
+    deliveryNodeSlaCheck(w.data, {
+      processInstanceKey: "P1", currentJobKey: "J1", activationJobType: "senior:feature", jobType: "senior:feature",
+      sla: "PT6H", currentWorker: "w1", now: iso(minute),
+      checkpoint: async (key) => ({ ref: `refs/nano/wip/${key}`, sha: "b".repeat(40), committedAt: null }),
+    });
+  const stalled = await check(31);
+  assertEquals([stalled.expired, stalled.limit, stalled.checkpointRef], [true, "progress", "refs/nano/wip/E1"]);
+  assertStringIncludes(stalled.reason, "No progress");
+  w.progressAt = iso(32);
+  await w.sweep(32);
+  assertEquals((await check(33)).expired, false);
+  // A dead watchdog proves nothing: only the ceiling is left.
+  assertEquals((await check(300)).expired, false);
+  assertEquals((await check(360)).limit, "ceiling");
+});
+
+test("#891 the in-process check never expires a provably queued job, even in starved mode", async () => {
+  const w = world();
+  w.jobs = [{ ...REVIEW, worker: "" }];
+  await w.sweep(0);
+  const check = (currentWorker?: null) =>
+    deliveryNodeSlaCheck(w.data, {
+      processInstanceKey: "P1", currentJobKey: "J1", activationJobType: "senior:pr-review", jobType: "senior:pr-review",
+      sla: "PT2H", starved: true, now: iso(600), ...(currentWorker === null ? { currentWorker } : {}),
+    });
+  assertEquals((await check(null)).expired, false);
+  assertEquals((await check()).expired, true, "an unprovable activation still fails closed");
+});
+
+test("#891 rows of closed jobs are removed after a day", async () => {
+  const w = world();
+  await w.sweep(0);
+  w.jobs = [];
+  await w.sweep(1);
+  assert(await agentJobProgress(w.data).get("J1"));
+  await w.sweep(24 * 60 + 2);
+  assertEquals(await agentJobProgress(w.data).get("J1"), undefined);
+});
+
+test("#891 every agent task is covered: the self-checked list matches the models", () => {
+  const checked = new Set<string>();
+  for (const file of readdirSync("resources/processes").filter((f) => f.endsWith(".bpmn"))) {
+    const xml = readFileSync(`resources/processes/${file}`, "utf8");
+    const id = /<bpmn:process id="([^"]+)"/.exec(xml)?.[1];
+    for (const m of xml.matchAll(/target="watchedElement"/g)) {
+      const line = xml.slice(xml.lastIndexOf("<", m.index), m.index);
+      checked.add(`${id}:${/&#34;([^&]+)&#34;/.exec(line)?.[1]}`);
+    }
+  }
+  assertEquals([...checked].sort(), [...BUDGET_CHECKED_TASKS].sort());
+  assertEquals(hasOwnBudgetCheck({ processDefinitionId: "delivery-graph-abc", elementId: "n0_task" }), true);
+  assertEquals(hasOwnBudgetCheck({ processDefinitionId: "plan-fanout", elementId: "plan" }), false);
+});

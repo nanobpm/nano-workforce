@@ -9,11 +9,17 @@
 //     into the timeout escalation, with `agentSlaReason` stating the worker + activation time;
 //   • `agentSlaExpired: false` — still queued, activation not yet observed, or within budget: the
 //     loop arms the next timer fire and the job keeps running.
+// Issue #891: a claimed job also expires once it made no progress for its progress limit; the reason
+// names the limit that fired, and `agentSlaCheckpoint` is the WIP checkpoint the resumed job starts from.
 import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { deliveryNodeActivationJobType } from "../../app/agentActivationLedger.ts";
+import { recordAgentBudgetVerdict } from "../../app/agentBudgetAlerts.ts";
+import { currentCeiling } from "../../app/agentSla.ts";
 import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapacity } from "../../app/agentSlaEscalation.ts";
 import type { AGENT_QUEUE_WAIT_RESULT_VARS, AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
 import { callerInstanceKey } from "../../app/engineCaller.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { readWipCheckpoint } from "../../app/wipCheckpoint.ts";
 
 interface In extends Record<string, unknown> {
   jobType?: string | null;
@@ -26,6 +32,8 @@ interface In extends Record<string, unknown> {
    * node's element `<el>`. The check then runs in a CHILD instance: the watched job is `<el>_task` in
    * the PARENT (caller) instance, with the node-qualified ledger key. */
   nodeElement?: string | null;
+  /** Where the run's ceiling came from (issue #1160); a frozen default is re-resolved (issue #891). */
+  agentSlaSource?: string | null;
   /** Issue #1159: the cell's queue-starvation limit has elapsed (see `deliveryNodeSlaCheck`). */
   starved?: boolean | null;
   /** Issue #1020: QUEUE-WAIT mode. Set (to the elapsed queue-wait threshold) only on a delivery-graph
@@ -35,7 +43,7 @@ interface In extends Record<string, unknown> {
   queueCheck?: string | null;
 }
 // Keys derive from AGENT_SLA_CHECK_RESULT_VARS (reserved agent emit names) so they cannot drift.
-type SlaOut = Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[1], string>;
+type SlaOut = Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[1], string> & Record<(typeof AGENT_SLA_CHECK_RESULT_VARS)[2], string | null>;
 type QueueOut = Record<(typeof AGENT_QUEUE_WAIT_RESULT_VARS)[0], boolean> & Record<(typeof AGENT_QUEUE_WAIT_RESULT_VARS)[1], string>;
 type Out = SlaOut | QueueOut;
 
@@ -133,19 +141,35 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.info("agent-queue-wait-check", { pik, el, watched, jobType, starved, ...capacity });
     return { agentQueueStarved: starved, agentQueueReason: reason };
   }
-  const { expired, reason } = await deliveryNodeSlaCheck(app.data, {
+  const source = typeof job.variables.agentSlaSource === "string" ? job.variables.agentSlaSource : null;
+  const verdict = await deliveryNodeSlaCheck(app.data, {
     processInstanceKey: pik,
     currentJobKey,
     activationJobType,
     jobType,
-    sla,
+    sla: nodeElement === null && explicit === null ? sla : currentCeiling(sla, source, jobType),
+    source,
+    ...(attempt.status === "found" ? { currentWorker: attempt.worker } : {}),
+    checkpoint: (elementInstanceKey) => readWipCheckpoint(app.engine, { processInstanceKey: pik, elementInstanceKey }, process.env.GITHUB_TOKEN ?? ""),
     starved: job.variables.starved === true,
     // The injected app clock (virtual under the testkit, live in production) — never wall-clock, so
     // `now` shares the time base of the ledger's `activated_at` and the engine's timers.
     now,
   });
-  app.log.info("agent-sla-check", { pik, el, watched, jobType, expired });
-  return { agentSlaExpired: expired, agentSlaReason: reason };
+  const { expired, reason, limit, evidence } = verdict;
+  const checkpointRef = verdict.checkpointRef ?? null;
+  if (limit && evidence && currentJobKey !== null) {
+    try {
+      await recordAgentBudgetVerdict(app.data, {
+        limit, jobType, jobKey: currentJobKey, processInstanceKey: pik, question: evidence, checkpointRef, now,
+      });
+    } catch (err) {
+      // The escalation still opens, with the generic text.
+      app.log.warn("agent-sla-check: verdict not recorded", { pik, jobType, err: String(err) });
+    }
+  }
+  app.log.info("agent-sla-check", { pik, el, watched, jobType, expired, limit: limit ?? null });
+  return { agentSlaExpired: expired, agentSlaReason: reason, agentSlaCheckpoint: checkpointRef };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

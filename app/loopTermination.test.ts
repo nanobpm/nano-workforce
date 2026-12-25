@@ -34,6 +34,9 @@ const SANCTIONED_CANCEL_SITES: Record<string, { count: number; outcome: string }
   "app/prSubmit.ts": { count: 2, outcome: "submitPr/startMerge rollbacks (prior owner kept)" },
   // Delivery-graph reconcile-before-relaunch: not a PR loop; cancels a duplicate original under the
   // stale-claim CAS lease so the run is relaunched (the successor) at-most-once.
+  // Issue #891: withdraws the watchdog's OWN human-escalation instance once its cause is gone; the
+  // watched job and its process are never cancelled.
+  "app/agentWatchdog.ts": { count: 1, outcome: "stale budget escalation withdrawn; the watched run continues" },
   "app/deliveryGraphRun.ts": { count: 1, outcome: "duplicate original retired; relaunch is the successor" },
 };
 

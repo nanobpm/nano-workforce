@@ -1172,7 +1172,10 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | PT30M | ISO-8601 wait before a stalled review escalates (timer arm of the `wait-review` event-based gateway); malformed → default |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | 5 | cooldown between poller Copilot re-request nudges per PR (clamped 1–1440) |
 | `NANO_PR_AGENT_SLA_TIMEOUT` | PT2H | ISO-8601 liveness bound on an external **agent** service task (see §12.1); seeded as `agentSlaTimeout` at every process start that hosts one. Malformed → default |
-| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT3H | Per-job-type agent SLA for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. Explicit per-run value / size label still win; capped at PT8H. Malformed → default |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT6H | Per-job-type agent ceiling for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. An explicit per-run value wins; a size label only ever extends it; capped at PT8H. Malformed → default |
+| `NANO_PR_AGENT_CEILINGS` | — | Per-job-type agent ceilings, `<job type>=<duration>` separated by commas or spaces (e.g. `senior:plan=PT3H`), each capped at PT8H. A malformed entry is ignored (issue #891, §12.1) |
+| `NANO_PR_AGENT_QUEUE_LIMIT` | PT1H | How long an agent job may wait for a worker before the capacity escalation (§12.1). Malformed or zero → default |
+| `NANO_PR_AGENT_PROGRESS_LIMIT` | PT30M | How long a claimed agent job may make no progress before it escalates (§12.1). Malformed or zero → default |
 
 ### 12.1 Agent-task liveness SLA (issue #849)
 
@@ -1181,7 +1184,33 @@ wait on an external actor with **no human in the loop**: the worker renews the j
 long as the agent process is alive, so an unstaffed capability or a hung/looping agent that never
 fails its job would otherwise park the token forever (no incident, no escalation — the
 `classify-scope` 7h27m incident, nanobpm/nano-bpm#1308). The agent-task SLA closes that gap with a
-durable, in-process backstop — no external watchdog.
+durable, in-process backstop, and the app's budget watchdog (issue #891) covers every agent job.
+
+**Three budgets (issue #891, one design with issue #683).** `app/agentBudgets.ts` is the one policy;
+each escalation names the limit that fired:
+
+| budget | clock | default | when it runs out |
+|---|---|---|---|
+| queue | first seen until a worker claims the job | `PT1H` | one capacity escalation per job type; **nothing is cancelled** |
+| progress | since the last progress of a claimed job | `PT30M` | "no progress" (or "looping") escalation |
+| ceiling | since the claim, whatever the progress | `PT2H`, `senior:feature` `PT6H` | "ceiling" escalation |
+
+- **Progress** is new transcript output seen on the relay (`app/agentProgress.ts`) or a new WIP
+  checkpoint. A lease renewal is not progress, and neither is repeating the same tool calls with the
+  same results. The claim itself counts as progress. Progress that cannot be observed (no relayed
+  transcript, a disconnected worker, a gap in the app's own sweeps, unreadable checkpoints) is never
+  judged as a stall; only the ceiling then applies.
+- **Watchdog** (`app/agentWatchdog.ts`). After each complete activation sweep it stores every open
+  agent job's progress (`agent_job_progress`). Agent tasks with a `pr.agent-sla-check` of their own are
+  judged by that check, which cancels the job through the boundary below. All other agent tasks (review
+  rounds, planning, …) are judged by the watchdog, which starts a `human-escalation` instance and leaves
+  the job running. Escalations are recorded in `agent_budget_alerts`, once per job and limit, and are
+  withdrawn when their cause is gone.
+- **Limits in flight.** The queue and progress limits are read when judging, and a raised default
+  ceiling also applies to running jobs; explicit and label limits stand.
+- **WIP checkpoint.** A harness may push unfinished work to `refs/nano/wip/<elementInstanceKey>`
+  (`app/wipCheckpoint.ts`). When a budget cancels a job, the verified ref is named in the escalation, and
+  the next run of the same task receives it as the job variable `resumeFromCheckpoint` (`null` otherwise).
 
 - **Mechanism.** Every process start that hosts an external agent task seeds the validated
   `agentSlaTimeout` process variable (`app/agentSla.ts` `AGENT_SLA_TIMEOUT`, env
@@ -1203,9 +1232,9 @@ durable, in-process backstop — no external watchdog.
   `agentSlaTimeout` has elapsed SINCE ACTIVATION, firing the interrupting conditional boundary
   `be_implement_sla` into the same `record-escalation-sla` path (same `buildAgentSlaEscalationReason`
   text). A parallel two-timer chain (`=agentSlaTimeout` ×2) is the separate, longer **queue-starvation
-  limit**: once it elapses (`implementSlaStarved`), a job whose activation is not provable — never
-  activated, or the ledger unavailable — is expired (fail closed), so a never-activated job still
-  escalates.
+  limit**: once it elapses (`implementSlaStarved`), a job whose claim state cannot be read is
+  expired (fail closed). A job the engine reports as unclaimed is never cancelled (issue #891): the
+  queue budget above escalates it.
 - **Every bounded agent task is activation-anchored (issue #1161).** The same pattern wraps each
   other bounded agent task in a `<x>-work` subProcess entered through a `<x>-sla-arm` throw event
   (which resets `<x>SlaExpired`/`<x>SlaStarved` to `false`, so a rerun gets a fresh budget) and
@@ -1223,7 +1252,7 @@ durable, in-process backstop — no external watchdog.
   `start_feature` MCP tool, the feature page form, `nwf start feature|pr --agentSlaTimeout=…`) may
   carry an explicit `agentSlaTimeout`, validated by the same ISO-8601 parser and capped at
   `MAX_AGENT_SLA_OVERRIDE` (`PT8H`; above it is a `400`). Absent, an issue/PR size label
-  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies; else the job type's per-type default (`senior:feature` → `PT3H`, `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336 — the implement-cell only; the source reads `type:senior:feature`); else the global default. One resolver
+  (`SIZE_LABEL_AGENT_SLA`: `size:large` → `PT4H`) applies unless the job type's own default is longer; else the job type's per-type default (`senior:feature` → `PT6H`, `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336 — the implement-cell only; the source reads `type:senior:feature`); else the global default. One resolver
   (`resolveAgentSla`) owns the precedence explicit > label > default; the effective value and its
   source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
   `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
