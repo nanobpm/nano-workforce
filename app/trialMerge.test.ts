@@ -24,6 +24,11 @@ test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129
   assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: ["test"], inherited: ["build: red on o/r#1 alone"] }), "escalate");
   // Incomplete coverage: `test` has no baseline.
   assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
+  // Check names containing colons are matched whole, never truncated at the first colon.
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["test:conformance"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "proceed");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["test"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["test", "test:conformance"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["test:conformance"], regressed: [], inherited: ["test:conformance"] }), "escalate");
   // Malformed inherited entries: blank, no head attribution, not a string.
   assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: [""] }), "escalate");
   assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build"] }), "escalate");

@@ -51,15 +51,20 @@ export interface TrialBaseline {
   inherited?: readonly unknown[] | null;
 }
 
-/** The check named by an `inherited` entry `<check>: <owning head(s)>`, or null when the entry is
- *  malformed (not a string, no separator, blank check or blank head attribution). */
-export function inheritedCheckName(entry: unknown): string | null {
+/** The failing check an `inherited` entry `<check>: <owning head(s)>` names, matched against the
+ *  COMPLETE failing-check names (check names may contain colons, e.g. `test:conformance`), or null
+ *  when the entry is malformed (not a string, no failing check followed by `: ` and a non-blank head
+ *  attribution). The longest matching name wins, so `test:conformance: …` never covers `test`. */
+export function inheritedCheckName(entry: unknown, failing: readonly string[]): string | null {
   if (typeof entry !== "string") return null;
-  const i = entry.indexOf(":");
-  if (i < 0) return null;
-  const check = entry.slice(0, i).trim();
-  const heads = entry.slice(i + 1).trim();
-  return check && heads ? check : null;
+  const text = entry.trim();
+  let best: string | null = null;
+  for (const check of failing) {
+    if (!text.startsWith(`${check}: `)) continue;
+    if (text.slice(check.length + 2).trim() === "") continue;
+    if (best === null || check.length > best.length) best = check;
+  }
+  return best;
 }
 
 /** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported
@@ -72,13 +77,18 @@ export function trialInheritedOnly(result: TrialMergeResult, baseline?: TrialBas
   if (!Array.isArray(regressed) || regressed.length !== 0) return false;
   if (!Array.isArray(failing) || failing.length === 0) return false;
   if (!Array.isArray(inherited) || inherited.length === 0) return false;
+  const names: string[] = [];
+  for (const f of failing) {
+    if (typeof f !== "string" || f.trim() === "") return false;
+    names.push(f.trim());
+  }
   const covered = new Set<string>();
   for (const entry of inherited) {
-    const check = inheritedCheckName(entry);
+    const check = inheritedCheckName(entry, names);
     if (check === null) return false;
     covered.add(check);
   }
-  return failing.every((f) => typeof f === "string" && f.trim() !== "" && covered.has(f.trim()));
+  return names.every((f) => covered.has(f));
 }
 
 /** Only a `suite-failed` trial with a check that regresses under combination escalates; a failure
