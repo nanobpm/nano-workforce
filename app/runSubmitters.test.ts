@@ -5,11 +5,12 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { ownerlessOwnership, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
+import { bindSubmitterProcess, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../db/migrations/293_run_submitters_authorized_repos.sql", import.meta.url), "utf8"));
   const layer = {
     source: () => ({
       db: {
@@ -84,4 +85,56 @@ test("issue #1189 review: staged ownership is bound to the stage revision — a 
   assertEquals(restaged.submittedBy, null);
   assertEquals(restaged.escalationAssignee, null);
   assertEquals(recordedOwnership(data, stagedRun("abc123", 4), null).submittedBy, "alice");
+});
+
+test("issue #1940: attribution persisted before launch survives a crash before the instance key is bound", async () => {
+  const data = fakeData();
+  await persistSubmitterBeforeLaunch(data, { kind: "feature", subjectKey: "acme/api#9" }, { ...owner("alice"), authorizedRepos: ["acme/api"] }, "acme/api");
+  // No key bound yet (crash after launch): an already-active retry against the live instance still reads it.
+  assertEquals(submitterOf(data, { kind: "feature", subjectKey: "acme/api#9", processKey: "42" }), "alice");
+  await bindSubmitterProcess(data, { kind: "feature", subjectKey: "acme/api#9" }, "42");
+  assertEquals(submitterOf(data, { kind: "feature", subjectKey: "acme/api#9", processKey: "42" }), "alice");
+  assertEquals(recordedOwnership(data, { kind: "feature", subjectKey: "acme/api#9" }, "acme/api").authorizedRepos, ["acme/api"]);
+});
+
+test("issue #1940: an internal launch without ownership clears a previous submitter before launch", async () => {
+  const data = fakeData();
+  await recordSubmitter(data, { kind: "epic", subjectKey: "acme/api#9", processKey: "1" }, owner("alice"));
+  await persistSubmitterBeforeLaunch(data, { kind: "epic", subjectKey: "acme/api#9" }, undefined, "acme/api");
+  assertEquals(submitterOf(data, { kind: "epic", subjectKey: "acme/api#9" }), null);
+  assertEquals(recordedOwnership(data, { kind: "epic", subjectKey: "acme/api#9" }, "acme/api").escalationAssignee, null);
+});
+
+test("issue #1940: binding never claims a newer launch's already-bound row", async () => {
+  const data = fakeData();
+  await persistSubmitterBeforeLaunch(data, { kind: "feature", subjectKey: "acme/api#9" }, owner("alice"), "acme/api");
+  await bindSubmitterProcess(data, { kind: "feature", subjectKey: "acme/api#9" }, "new");
+  await bindSubmitterProcess(data, { kind: "feature", subjectKey: "acme/api#9" }, "stale");
+  assertEquals(submitterOf(data, { kind: "feature", subjectKey: "acme/api#9", processKey: "new" }), "alice");
+});
+
+test("issue #1940: enrollment authorization — scope enforced for users, fail closed without scope, unchanged with auth off", () => {
+  const scoped = { ...owner("alice"), authorizedRepos: ["Acme/Api"] };
+  assertEquals(enrollmentRepoRefusal(scoped, "acme/api#3", "acme/api"), null);
+  assertEquals(typeof enrollmentRepoRefusal(scoped, "evil/x#3", "evil/x"), "string");
+  assertEquals(typeof enrollmentRepoRefusal(owner("alice"), "acme/api#3", "acme/api"), "string");
+  assertEquals(enrollmentRepoRefusal(ownerlessOwnership("acme/api"), "evil/x#3", "evil/x"), null);
+  assertEquals(enrollmentRepoRefusal({ submittedBy: "nwf-worker", escalationAssignee: null, escalationCandidateGroup: "operators" }, "evil/x#3", "evil/x"), null);
+  assertEquals(enrollmentRepoRefusal(null, "evil/x#3", "evil/x"), null);
+  // A recorded dispatch scope binds even when the staged revision carried no escalation assignee.
+  const unassigned = { ...ownerlessOwnership("acme/api"), authorizedRepos: ["acme/api"] };
+  assertEquals(typeof enrollmentRepoRefusal(unassigned, "evil/x#3", "evil/x"), "string");
+  assertEquals(enrollmentRepoRefusal(unassigned, "acme/api#3", "acme/api"), null);
+});
+
+test("issue #1940 review: a machine dispatch of a user-staged revision keeps the assignee AND the exemption", async () => {
+  const data = fakeData();
+  const ownership = { ...owner("alice"), authorizedRepos: null, repoScopeExempt: true };
+  await persistSubmitterBeforeLaunch(data, { kind: "delivery", subjectKey: "run-1" }, ownership, "acme/api");
+  const read = recordedOwnership(data, { kind: "delivery", subjectKey: "run-1" }, "acme/api");
+  assertEquals(read.escalationAssignee, "alice");
+  assertEquals(read.repoScopeExempt, true);
+  assertEquals(enrollmentRepoRefusal(read, "acme/api#3", "acme/api"), null);
+  // Without the exemption the same assignee with no scope fails closed.
+  assertEquals(typeof enrollmentRepoRefusal({ ...read, repoScopeExempt: false }, "acme/api#3", "acme/api"), "string");
 });

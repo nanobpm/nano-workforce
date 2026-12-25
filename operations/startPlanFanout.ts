@@ -13,7 +13,7 @@
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { admitSubmitter, recordSubmitter } from "../app/identity.ts";
+import { admitSubmitter } from "../app/identity.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -74,7 +74,6 @@ export default defineOperation("startPlanFanout", async ({ body, caller }, app) 
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
   const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: admitted.ownership });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
-  if (!alreadyRunning) await recordSubmitter(app.data, { kind: "epic", subjectKey: parsed.planKey, processKey: "processKey" in result ? result.processKey : null }, admitted.ownership);
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,
     // The base the caller requested. When `alreadyRunning`, `startPlan` short-circuits before this

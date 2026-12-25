@@ -26,7 +26,7 @@ import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags 
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
-import { admitSubmitter, callerFingerprint, recordSubmitter } from "../app/identity.ts";
+import { admitSubmitter, callerFingerprint } from "../app/identity.ts";
 import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
@@ -387,7 +387,6 @@ async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartF
   // re-seed froze the previous run's policy onto its unharvested PR (issue #1259 review).
   if (followUps !== undefined) setFollowUpPolicy(app.data, parsed.planKey, followUps);
   if (followUps === undefined && r.outcome === "started") await clearFollowUpPolicy(app.data, parsed.planKey);
-  if (r.outcome === "started") await recordSubmitter(app.data, { kind: "feature", subjectKey: parsed.planKey, processKey: "processKey" in r ? r.processKey : null }, admitted.ownership);
   return r;
   });
   } catch (err) {

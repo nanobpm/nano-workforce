@@ -51,6 +51,7 @@ test("escalation ownership: the user submitter is the assignee; a client or anon
     submittedBy: "alice",
     escalationAssignee: "alice",
     escalationCandidateGroup: "acme:api-team",
+    authorizedRepos: ["acme/api"],
   });
   assertEquals(escalationOwnership(worker, "acme/api", env).escalationAssignee, null);
   assertEquals(escalationOwnership(worker, "acme/api", env).submittedBy, "nwf-worker");
