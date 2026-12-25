@@ -140,6 +140,10 @@
       {
         "label": "Triage",
         "page": "triage"
+      },
+      {
+        "label": "Activations",
+        "page": "activations"
       }
     ],
     "sticky": true
