@@ -1,3 +1,9 @@
+## [0.349.1](https://github.com/nanobpm/nano-workforce/compare/v0.349.0...v0.349.1) (2026-12-25)
+
+### Bug Fixes
+
+* ignore code spans and HTML comments in task-list sub-issue discovery ([#1980](https://github.com/nanobpm/nano-workforce/issues/1980)) ([c3c0f73](https://github.com/nanobpm/nano-workforce/commit/c3c0f7395c545b0f1453c806666583fea8dda9c9)), closes [#N](https://github.com/nanobpm/nano-workforce/issues/N)
+
 ## [0.349.0](https://github.com/nanobpm/nano-workforce/compare/v0.348.0...v0.349.0) (2026-12-25)
 
 ### Features
