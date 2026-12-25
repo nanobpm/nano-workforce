@@ -12,7 +12,8 @@ The job payload (stdin JSON) carries:
 
 ## What to do
 
-1. Check out `variables.repo` at its default branch in scratch local state.
+1. Clone (if your directory has no checkout of it) or check out `variables.repo` (falling back to
+   `waveOpenHeads[0].repo`) at its default branch in scratch local state.
 2. Fetch each PR's **current** head (re-resolve it on every run; `headSha` is only a hint).
 3. Trial-merge the heads into a throwaway local branch. **Never push. Never open a PR.**
 4. On a textual conflict, stop and report `merge-conflict` with the PR pairs and files (do not

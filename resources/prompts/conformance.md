@@ -26,8 +26,9 @@ The job payload (stdin JSON) carries:
 2. **Examine the actual implementation** of every delivered PR (`gh pr diff <n> --repo <repo>`,
    plus the touched source and tests). Do not trust PR descriptions.
 3. **Tell real delivery from its appearance.** Is the code **wired in / reachable** (not a stub,
-   flag-gated dead path or synthetic entrypoint)? Do the **tests exercise real behaviour**, not
-   mocks? Was the item delivered **in full**, not narrowed?
+   flag-gated dead path or synthetic entrypoint)? Do the **tests exercise the real behaviour**
+   under audit, or do they bypass it (asserting on a mock or gated path in its place)? Stubbing an
+   unrelated dependency such as a network call is fine. Was the item delivered **in full**, not narrowed?
 4. **Give each spec item a verdict** with a one-line evidence pointer (file / PR / test):
    - **met** — delivered as specified, wired in, genuinely tested.
    - **met-in-unit-only** — implemented and unit-tested, not proven wired into the live system.

@@ -36,8 +36,9 @@ nano-workforce protocol around that policy.
 | `advMax`         | maximum passes per round; on the last pass, report only what matters most |
 | `prompt`         | this document                                                    |
 
-Your working directory is a clone on the PR head branch; you may run the project's tests and
-linters to confirm a suspicion.
+Your working directory is the harness's isolated clone on the PR head branch; you may run the
+project's tests and linters to confirm a suspicion. Work only inside it: do not re-clone, create
+worktrees, or touch global or host state.
 
 ## What to do
 

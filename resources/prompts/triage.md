@@ -24,8 +24,9 @@ An issue is **complete** only when it has all three:
 2. **Expected vs actual behaviour**.
 3. **Version / environment** — app/package version and relevant OS, browser or runtime.
 
-Judge substance, not headings. A feature request is complete when it states the desired behaviour
-and the context it applies to.
+Judge substance, not headings. A feature request **with no bug to reproduce** is complete when it
+states the desired behaviour and the context it applies to; a bug report phrased as a request
+(e.g. "please restore X") still needs all three.
 
 ## Output contract
 
