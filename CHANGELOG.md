@@ -1,3 +1,9 @@
+## [0.351.0](https://github.com/nanobpm/nano-workforce/compare/v0.350.0...v0.351.0) (2026-12-25)
+
+### Features
+
+* **fanout:** keep red-required-check heads out of the D3 trial merge ([#2005](https://github.com/nanobpm/nano-workforce/issues/2005)) ([c8cf2b5](https://github.com/nanobpm/nano-workforce/commit/c8cf2b592b11009e5bdaf16d8fae81731d266fc7))
+
 ## [0.350.0](https://github.com/nanobpm/nano-workforce/compare/v0.349.1...v0.350.0) (2026-12-25)
 
 ### Features
