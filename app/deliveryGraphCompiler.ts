@@ -3264,13 +3264,16 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     `        <bpmn:sequenceFlow id="${el}_ldPq" name="queued" sourceRef="${el}_ldPollGw" targetRef="${el}_ldPoll" />`,
     `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
     "        <bpmn:extensionElements>",
-    `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
+    `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"')),
     `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
     // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="nodeId" />`,
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    // The gate copies no parent scope (propagateAllParentVariables="false", PR #1981 review), so the
+    // task's candidate group is mapped explicitly rather than inherited with the graph-wide `nodeInputs`.
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationCandidateGroup)) then escalationCandidateGroup else null")} target="escalationCandidateGroup" />`,
     // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
     `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
     "          </zeebe:ioMapping>",

@@ -7,6 +7,10 @@
         <nano:shape id="LockDrainGateIn" name="Lock drain gate — start input">
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
+          <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="repo" type="string" optional="true" />
+          <nano:extend name="nodeElement" type="string" optional="true" />
+          <nano:extend name="nodeId" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

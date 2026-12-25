@@ -4,7 +4,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, transferRepoLockToPr, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, LockOwnerUnpublishedError, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, transferRepoLockToPr, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { serialTx } from "./serialTx.ts";
 
 const REPO = "o/r";
 
@@ -893,4 +894,45 @@ test("PR #1981 review: the current owner's park replaces a predecessor's PARKED 
   const row = raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string>;
   assertEquals({ ...row }, { state: "parked", park_fence: "200", process_key: "p-2" });
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+});
+
+test("PR #1981 review: a park before the relaunched graph's instance key is published fails (retried), then fences once it is", async () => {
+  const { data, raw, engine } = graphWorld();
+  // The relaunch claimed the run (running, no key yet); the predecessor's released step row survives.
+  graphRun(raw, "g", "running", null);
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'g:n0:lock', 'shared', 'released', 't', NULL, 'p-1')`).run(REPO);
+  let threw: unknown = null;
+  try {
+    await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  } catch (err) {
+    threw = err;
+  }
+  assertEquals(threw instanceof LockOwnerUnpublishedError, true);
+  // The dispatch publishes the key; the retried park now records the owner's fence.
+  raw.prepare(`UPDATE delivery_graph_runs SET process_key = 'p-2' WHERE run_key = 'g'`).run();
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  const row = raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string>;
+  assertEquals({ ...row }, { state: "parked", park_fence: "200", process_key: "p-2" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+});
+
+test("PR #1981 review: a park waits for an open transaction on the shared connection, so its rollback cannot erase the fence", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  let rollback: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    rollback = r;
+  });
+  const tx = serialTx(data.open(), async (q) => {
+    await q.exec(`UPDATE delivery_graph_runs SET updated_at = 'x' WHERE run_key = 'g'`);
+    await gate;
+    throw new Error("rolled back");
+  }).catch(() => undefined);
+  const park = releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  await new Promise((r) => setTimeout(r, 20));
+  rollback();
+  await tx;
+  await park;
+  const row = raw.prepare(`SELECT state, park_fence FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string> | undefined;
+  assertEquals({ ...row }, { state: "parked", park_fence: "200" });
 });

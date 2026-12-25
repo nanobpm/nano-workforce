@@ -14,7 +14,7 @@ import { parsePr } from "./prParse.ts";
 import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 import { featureRunLiveness, prLockLiveness, queuedPrKeys } from "./runLockLiveness.ts";
-import { serialTx } from "./serialTx.ts";
+import { serialSection, serialTx } from "./serialTx.ts";
 
 /** The engine seam the lock store needs: only the `lock-granted` publish. */
 export type LockEngine = Pick<EngineClient, "publishMessage">;
@@ -1026,8 +1026,27 @@ async function ownerIncarnation(data: DataLayer, runKey: string): Promise<string
 async function lockOwnerIncarnation(data: DataLayer, lockRunKey: string): Promise<string | null> {
   const graph = graphRunKeyOfLock(lockRunKey);
   if (graph === null) return ownerIncarnation(data, lockRunKey);
-  const row = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [graph]))[0];
+  const row = (
+    await data.open().query<{ process_key: string | null; status: string | null }>(`SELECT "process_key","status" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [
+      graph,
+    ])
+  )[0];
+  // A RUNNING graph run whose new instance key is not yet published (a relaunch between engine start and
+  // the dispatch's process_key write, PR #1981 review): the owner is UNKNOWN, not absent. A park cannot
+  // record a fence the owner's later acquire respects, so it must be retried once the key is published.
+  if (row && row.process_key == null && row.status === "running") throw new LockOwnerUnpublishedError(lockRunKey);
   return row?.process_key == null ? null : String(row.process_key);
+}
+
+/** A park on a graph step lock whose run's new instance key is not yet published (PR #1981 review). The
+ *  `lock.release` job fails and is retried, so Abandon completes only after it has written the owner's
+ *  fence; a launch that never publishes is flipped to `failed` by the stale-claim reconcile, which ends it. */
+export class LockOwnerUnpublishedError extends Error {
+  readonly lockRunKey: string;
+  constructor(lockRunKey: string) {
+    super(`lock.release: the owning instance of ${lockRunKey} is not yet published; retrying the park`);
+    this.lockRunKey = lockRunKey;
+  }
 }
 
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
@@ -1058,6 +1077,23 @@ export async function releaseRepoLock(
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
+  // A fenced PARK runs on the process-wide DB queue (PR #1981 review): its checks and its parked-row write
+  // must never join another handler's open transaction on the shared connection, whose later rollback
+  // would erase the fence after Abandon completed. Queue FIRST, then the repo mutex — the order the
+  // stale-claim cleanup uses (serialTx → releaseGraphLocks → withRepoLock) — so the two cannot deadlock.
+  if (input.park && input.processKey) {
+    const parkInput = input;
+    return serialSection(() => releaseRepoLockBody(data, engine, parkInput, ts));
+  }
+  return releaseRepoLockBody(data, engine, input, ts);
+}
+
+async function releaseRepoLockBody(
+  data: DataLayer,
+  engine: LockEngine | null,
+  input: Parameters<typeof releaseRepoLock>[2],
+  ts: string,
+): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const tracked = await snapshotTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
   return withRepoLock(input.repo, async () => {
     // PR-owner fence, UNDER the mutex (issue #1316 review): a PR run's lock follows the RUN, so once a
