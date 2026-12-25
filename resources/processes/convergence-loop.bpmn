@@ -1252,8 +1252,8 @@
       <bpmn:extensionElements>
         <zeebe:ioMapping>
           <zeebe:output source="=if round &#62;= maxRounds then round else round + 1" target="round" />
-          <zeebe:output source="=round &#62;= maxRounds" target="capReviewPending" />
-          <zeebe:output source="=if round &#62;= maxRounds then true else (is defined(capReviewDone) and capReviewDone = true)" target="capReviewDone" />
+          <zeebe:output source="=round &#62;= maxRounds and not(((is defined(baseConflictBrief) and baseConflictBrief != null) or (is defined(conflictEscalation) and conflictEscalation != null)))" target="capReviewPending" />
+          <zeebe:output source="=if ((is defined(baseConflictBrief) and baseConflictBrief != null) or (is defined(conflictEscalation) and conflictEscalation != null)) then false else if round &#62;= maxRounds then true else (is defined(capReviewDone) and capReviewDone = true)" target="capReviewDone" />
           <zeebe:output source="=false" target="reviewStale" />
           <zeebe:output source="=0" target="reviewWaitExtensions" />
           <zeebe:output source="=&#34;&#34;" target="readinessWaitKey" />

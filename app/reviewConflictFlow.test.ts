@@ -144,3 +144,12 @@ test("#2014: a conflict escalation release escalates with the poller's question,
   assertEquals(seen["pr.persist-escalation"].at(-1)?.question, question);
   assertEquals((await engine.openUserTasks()).length, 1, "parks on the human escalation");
 });
+
+test("#2014: a conflict release at the round cap waits for a review of the resolved head, not escalate", async () => {
+  const { engine, seen } = await boot({ "senior:pr-review": [waiting, { status: "addressed", summary: "resolved" }] }, { round: 20, maxRounds: 20 });
+  await ready(engine, { detail: "merge conflict", baseConflictBrief: "\n## This PR conflicts with its base branch\n" });
+  assertThatInstance(engine, byProcessId("convergence-loop")).isActive().hasNoIncident();
+  assertEquals(seen["senior:pr-review"].length, 2, "the conflict round runs");
+  assertEquals(seen["pr.persist-escalation"].length, 0, "no cap escalation before the resolved head is reviewed");
+  assertEquals((await engine.openUserTasks()).length, 0);
+});

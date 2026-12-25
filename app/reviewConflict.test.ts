@@ -53,10 +53,10 @@ function engine() {
   return { published, engine: { publishMessage: (m: Published) => (published.push(m), Promise.resolve()) } as any };
 }
 
-function ops(state: { conflicted: boolean | null; head: string; files?: string[] | null }): ReviewConflictOps & { fileReads: number } {
+function ops(state: { conflicted: boolean | null; head: string; verdictHead?: string; files?: string[] | null }): ReviewConflictOps & { fileReads: number } {
   const o = {
     fileReads: 0,
-    conflicted: () => Promise.resolve(state.conflicted),
+    conflicted: () => Promise.resolve(state.conflicted === null ? null : { conflicted: state.conflicted, headSha: state.verdictHead ?? state.head }),
     head: () => Promise.resolve({ headSha: state.head, baseRef: "main" }),
     files: () => {
       o.fileReads++;
@@ -73,12 +73,11 @@ test("#2014 only a DIRTY merge state is a confirmed conflict", () => {
 });
 
 test("#2014 decide: one round per head, capped, a stuck head escalates once", () => {
-  assertEquals(decideConflictAction(null, H1), "round");
-  assertEquals(decideConflictAction({ round_head: H1, rounds: 1, escalated_head: null }, H1), "escalate");
-  assertEquals(decideConflictAction({ round_head: H1, rounds: 1, escalated_head: null }, H2), "round");
-  assertEquals(decideConflictAction({ round_head: H1, rounds: CONFLICT_ROUNDS_CAP, escalated_head: null }, H2), "escalate");
-  assertEquals(decideConflictAction({ round_head: null, rounds: 0, escalated_head: H1 }, H1), "none");
-  assertEquals(decideConflictAction({ round_head: null, rounds: 0, escalated_head: H1 }, H2), "round");
+  assertEquals(decideConflictAction(null, 0), "round");
+  assertEquals(decideConflictAction("round", 1), "escalate");
+  assertEquals(decideConflictAction(null, 1), "round");
+  assertEquals(decideConflictAction(null, CONFLICT_ROUNDS_CAP), "escalate");
+  assertEquals(decideConflictAction("escalated", 0), "none");
 });
 
 test("#2014 a conflict during the wait starts one round at once, with a brief naming the files", async () => {
@@ -164,5 +163,46 @@ test("#2014 a review racing the conflict round: one release, and the review is n
     assertEquals((await row(data)).last_review_id ?? 0, 0);
     await park(data);
     assert(await consumeReview(data, KEY, { lastReviewId: 0, processKey: "A", waitKey: KEY }, 42));
+  });
+});
+
+test("#2014 a DIRTY verdict for a head other than the canonical one is not acted on", async () => {
+  await withData(async (data) => {
+    const e = engine();
+    // H1 was conflicted, a push replaced it with H2 between the reads: nothing is recorded for H2.
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, verdictHead: H1, head: H2 })), "none");
+    // A positively clean merge check contradicts the verdict: nothing either.
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H1, files: [] })), "none");
+    assertEquals(e.published.length, 0);
+    assertEquals((await row(data)).status, "waiting_review");
+  });
+});
+
+test("#2014 returning to an earlier head (A -> B -> A) repeats neither its round nor its escalation", async () => {
+  await withData(async (data) => {
+    const e = engine();
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H1 })), "round");
+    await park(data);
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H2 })), "round");
+    await park(data);
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H1 })), "escalated");
+    await park(data);
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H2 })), "escalated");
+    await park(data);
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H1 })), "none");
+    assertEquals(e.published.length, 4);
+  });
+});
+
+test("#2014 a failed publish undoes the release so the next pass delivers the outcome", async () => {
+  await withData(async (data) => {
+    const failing = { publishMessage: () => Promise.reject(new Error("engine down")) } as any;
+    let threw = false;
+    await maybeStartConflictRound(data, failing, await row(data), KEY, ops({ conflicted: true, head: H1 })).catch(() => (threw = true));
+    assert(threw);
+    assertEquals((await row(data)).status, "waiting_review");
+    const e = engine();
+    assertEquals(await maybeStartConflictRound(data, e.engine, await row(data), KEY, ops({ conflicted: true, head: H1 })), "round");
+    assertEquals(String(e.published[0].variables.detail).includes("conflict round 1"), true);
   });
 });
