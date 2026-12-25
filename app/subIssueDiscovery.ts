@@ -142,7 +142,14 @@ function ownText(t: MdToken, links: Links): string {
   // drops the HTML and code tokens. Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
   const lexer = new marked.Lexer({ gfm: true });
   Object.assign(lexer.tokens.links, links);
-  return inlineText(lexer.inlineTokens(t.raw));
+  const tokens = lexer.inlineTokens(t.raw);
+  // An unclosed `<!--` (lexed as plain text, not HTML or code) comments out the rest of the block:
+  // drop everything from it to the end, keeping only its newlines.
+  const cut = tokens.findIndex((c: MdToken) => c.type === "text" && c.raw.includes("<!--"));
+  if (cut < 0) return inlineText(tokens);
+  const head = tokens[cut].raw.slice(0, tokens[cut].raw.indexOf("<!--"));
+  const rest = tokens.slice(cut).map((c: MdToken) => c.raw).join("").slice(head.length);
+  return inlineText([...tokens.slice(0, cut), { type: "text", raw: head, text: head }]) + nl(rest);
 }
 
 /** Every task-list item's own text (nested lists excluded), walking lists at any depth. */
@@ -152,7 +159,10 @@ function taskItems(tokens: MdToken[] | undefined, links: Links, out: string[]): 
       for (const item of t.items ?? []) {
         const own = (item.tokens ?? []).filter((c: MdToken) => c.type === "text" || c.type === "paragraph" || c.type === "html");
         // Only the checklist line itself counts: a lazy continuation line is prose, not a child ref.
-        if (item.task && own[0]) out.push(ownText(own[0], links).split("\n")[0]);
+        // The item's FIRST token is that line; when it is not own text (e.g. a heading), the item
+        // adopts nothing and no later paragraph stands in for it.
+        const first = item.tokens?.[0];
+        if (item.task && first && own.includes(first)) out.push(ownText(first, links).split("\n")[0]);
         taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), links, out);
       }
     } else if (t.type === "blockquote") taskItems(kids(t), links, out);

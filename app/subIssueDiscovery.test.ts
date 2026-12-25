@@ -260,3 +260,11 @@ test("a link whose label spans two lines keeps its line boundary: a continuation
 test("an image whose alt text spans two lines keeps its line boundary: a continuation-line ref never adopts", () => {
   assertEquals(parseTaskListRefs("- [ ] ![a\nb](https://example.com/i.png) #8", "o/r"), []);
 });
+
+test("an unclosed comment drops the rest of its block: nothing after `<!--` adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] <!-- open #7", "o/r"), []);
+});
+
+test("a checklist item that opens with a heading adopts nothing, and a later line never stands in for it", () => {
+  assertEquals(parseTaskListRefs("- [ ] ## #4\n  #6", "o/r"), []);
+});
