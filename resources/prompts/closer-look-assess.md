@@ -15,12 +15,14 @@ The job payload (stdin JSON) carries, in `variables`:
 Read, read-only, before you decide:
 
 1. The **latest Copilot review on `assessorHead`** (not simply the last review; someone else may
-   have reviewed since):
-   `gh pr view <prNumber> -R <repo> --json reviews --jq '[.reviews[] | select((.author.login | test("^(copilot-pull-request-reviewer|Copilot)")) and .commit.oid == "<assessorHead>")] | last | .body'`.
-   If that returns nothing (or `null`) or fails, return `escalate` saying you cannot read the
-   verdict. If the body is not **exactly equal** to `assessorVerdict` (byte for byte; containing it
-   is not enough, because a newer review on the same commit can repeat the original text and add a
-   different conclusion), return `escalate` saying so. Never assess a different review.
+   have reviewed since). Walk every page and match the login exactly, as the app's gate does:
+   `gh api --paginate "repos/<repo>/pulls/<prNumber>/reviews?per_page=100" --jq '.[] | select((.user.login == "copilot-pull-request-reviewer[bot]" or .user.login == "Copilot") and .commit_id == "<assessorHead>") | .body | tojson'`.
+   Take the **last** output line and JSON-decode it (each line is one JSON-encoded body; `--jq`
+   appends a newline that is not part of the body). If there is no line, it decodes to `null`, or
+   the command fails, return `escalate` saying you cannot read the verdict. If the decoded body is
+   not **exactly equal** to `assessorVerdict` (byte for byte; containing it is not enough, because
+   a newer review on the same commit can repeat the original text and add a different conclusion),
+   return `escalate` saying so. Never assess a different review.
 2. The diff: `gh pr diff <prNumber> -R <repo>`.
 3. The PR body: `gh pr view <prNumber> -R <repo> --json title,body`.
 4. The linked issue(s), with comments: `gh issue view <n> -R <repo> --json title,body,state,labels,comments`.
