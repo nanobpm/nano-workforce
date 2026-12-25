@@ -215,6 +215,8 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   assert(/<bpmn:sequenceFlow id="(\w+)_rtCl" name="re-claim" sourceRef="\1_rtGw" targetRef="\1_clNeed"><bpmn:conditionExpression[^>]*>=if \(is defined\(\1_claimCancelled\) and \1_claimCancelled = true\)/.test(bpmn), "a retry after a claim cancel re-claims");
   assert(/<bpmn:sequenceFlow id="(\w+)_rtSla" sourceRef="\1_rtGw" targetRef="\1_slaArm"/.test(bpmn), "any other retry re-arms the SLA under the held lock");
   assert(!/sourceRef="n0_retry" targetRef="n0_slaArm"/.test(bpmn), "no retry bypasses the claim-cancel check");
+  // PR #1981 review: every path into work clears the cancel flag, so a later Retry never re-waits a held lock.
+  assert(/<bpmn:intermediateThrowEvent id="n0_slaArm"[\s\S]*?<zeebe:output source="=false" target="n0_claimCancelled" \/>[\s\S]*?<\/bpmn:intermediateThrowEvent>/.test(bpmn), "arming work clears the claim-cancel flag");
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");

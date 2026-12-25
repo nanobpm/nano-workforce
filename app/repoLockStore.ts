@@ -14,7 +14,7 @@ import { parsePr } from "./prParse.ts";
 import { OWNER_TERMINATED_COLUMN } from "./prTrackingReadModel.ts";
 import { type LockEntry, type LockMode, planGrants } from "./repoLock.ts";
 import { featureRunLiveness, prLockLiveness, queuedPrKeys } from "./runLockLiveness.ts";
-import { serialSection, serialTx } from "./serialTx.ts";
+import { holdsSerialQueue, readWasCommitted, serialSection, serialTx, type TxStamp, txStamp } from "./serialTx.ts";
 
 /** The engine seam the lock store needs: only the `lock-granted` publish. */
 export type LockEngine = Pick<EngineClient, "publishMessage">;
@@ -379,6 +379,9 @@ export interface TrackedSnapshot {
   busy: boolean;
   /** Taken while THIS context held the mutex: current by construction. */
   fresh: boolean;
+  /** No `serialTx` transaction was open on the shared connection during the scan, so it read only
+   *  committed state (PR #1981 review). */
+  committed: boolean;
 }
 
 /** Take the repository-history scan OUTSIDE the mutex (issue #1338), stamped with the repo's epoch. */
@@ -397,7 +400,7 @@ export async function snapshotTrackedRuns(data: DataLayer, repo: string): Promis
   // an inherited context can finish its scan after that section ended (issue #1366 review).
   const fresh =
     heldAtStart && stamped.epoch === epoch && !stamped.busy && !reentrantAtStart && holds(key) && competingReentrant(key) === 0 && (repoEpochs.get(key) ?? 0) === epoch;
-  return { tracked, repo: key, epoch: stamped.epoch, busy: busy || stamped.busy || (heldAtStart && !fresh), fresh };
+  return { tracked, repo: key, epoch: stamped.epoch, busy: busy || stamped.busy || (heldAtStart && !fresh), fresh, committed: readWasCommitted(stamped.tx) };
 }
 
 /** {@link snapshotTrackedRuns} bypassing (and refreshing) the pass memo (issue #1540 review): every
@@ -415,6 +418,10 @@ async function currentTracked(data: DataLayer, snap: TrackedSnapshot): Promise<T
   // Our own entry bumped the epoch once; anything more is an intervening critical section.
   // A `fresh` snapshot is trusted only inside the SAME critical section it was taken in (re-entrant
   // calls do not bump the epoch): a snapshot that outlived its section is never permanent.
+  // A snapshot that may have read another handler's UNCOMMITTED writes (a `serialTx` was open during its
+  // scan, e.g. a lockless PR marked abandoned then rolled back) is never trusted (PR #1981 review): the
+  // decision rescans — under the DB queue in a committed section, so the rescan reads committed state.
+  if (!snap.committed) return scanTrackedRunsFresh(data, snap.repo);
   if (snap.fresh && holds(snap.repo) && competingReentrant(snap.repo) === 0 && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch)
     return snap.tracked;
   if (!snap.fresh && (!snap.busy && (repoEpochs.get(snap.repo) ?? 0) === snap.epoch + 1)) return snap.tracked;
@@ -483,6 +490,8 @@ interface MemoScan {
   busy: boolean;
   /** The admission generation when the scan started. */
   gen: number;
+  /** The shared connection's transaction window when the scan started (PR #1981 review). */
+  tx: TxStamp;
 }
 
 /** Run `fn` with a fresh pass-scoped tracked-runs memo (see {@link scanMemo}). Nested calls reuse the outer memo. */
@@ -498,7 +507,7 @@ export function scanTrackedRuns(data: DataLayer, repo: string): Promise<TrackedR
 /** The (possibly memoised) scan with its epoch/busy/generation stamp. */
 function scanTrackedRunsStamped(data: DataLayer, repo: string): MemoScan {
   const key = normaliseRepo(repo);
-  const stamp = () => ({ epoch: repoEpochs.get(key) ?? 0, busy: (!holds(key) && repoChains.has(key)) || competingReentrant(key) > 0, gen: admissionGens.get(key) ?? 0 });
+  const stamp = () => ({ tx: txStamp(), epoch: repoEpochs.get(key) ?? 0, busy: (!holds(key) && repoChains.has(key)) || competingReentrant(key) > 0, gen: admissionGens.get(key) ?? 0 });
   const memo = scanMemo.getStore();
   if (!memo) return { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
   let perData = memo.get(data);
@@ -511,7 +520,8 @@ function scanTrackedRunsStamped(data: DataLayer, repo: string): MemoScan {
   // then): only lock bookkeeping intervened, so the scan is as current as one taken now and is restamped.
   // Otherwise the stale entry is replaced by a fresh scan.
   if (hit && !hit.busy && hit.gen === (admissionGens.get(key) ?? 0)) {
-    return { ...stamp(), scan: hit.scan };
+    // The hit keeps the transaction window its scan STARTED in: only that proves it read committed state.
+    return { ...stamp(), tx: hit.tx, scan: hit.scan };
   }
   const entry: MemoScan = { ...stamp(), scan: scanTrackedRunsUncached(data, repo) };
   // A failed scan is not cached: the next consumer retries.
@@ -681,7 +691,12 @@ async function regrant(
   // which the waiters' re-check timers re-plan.
   for (let attempt = 0; attempt < MAX_DECISION_ATTEMPTS; attempt++) {
     // Competing same-repo admissions settle BEFORE the decision (issue #1366 review), never our own body.
-    await settleCompetingAdmissions(repo);
+    // A decision HOLDING the DB queue never waits for them (PR #1981 review): a competing body may need
+    // the queue to finish, so waiting would wedge it — the grant is deferred instead and the request
+    // stays queued for the waiters' re-check (or the competing body's own regrant).
+    if (holdsSerialQueue()) {
+      if (competingReentrant(key) > 0) break;
+    } else await settleCompetingAdmissions(repo);
     const gen = admissionGens.get(key) ?? 0;
     const quiet = () => competingReentrant(key) === 0 && (admissionGens.get(key) ?? 0) === gen;
     let rows = await rowsFor(data, repo);

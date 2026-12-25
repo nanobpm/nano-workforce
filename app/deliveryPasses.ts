@@ -769,11 +769,11 @@ export async function pollDeliveryGraphPhase(
         }
       };
       try {
-        // The locks are released AFTER the retire commits, never inside its transaction (PR #1981
-        // review): one lock order — the repo mutex before the DB queue — so a release that waited for a
-        // repo mutex while holding the queue cannot deadlock an acquire/park/handoff holding that mutex.
-        // A failed release here is reclaimed by `sweepStrandedGraphLocks` (the run is no longer active).
-        if (await reconcileStaleLaunchClaim(data, run, cancelOriginal)) await releaseGraphLocks(run.run_key);
+        // The retired claim's step locks are NOT released here (PR #1981 review): once it commits as
+        // `failed`, a concurrent dispatch may reuse the run key and its replacement take a step lock,
+        // which an owner-blind release would free. The owner-aware `sweepStrandedGraphLocks` at the end
+        // of this pass reclaims them instead.
+        await reconcileStaleLaunchClaim(data, run, cancelOriginal);
       } catch (err) {
         console.error(`[poller] delivery graph ${run.run_key}: reconcile-before-retire failed, leaving the claim for next pass: ${err}`);
       }

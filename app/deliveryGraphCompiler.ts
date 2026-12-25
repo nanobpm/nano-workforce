@@ -2727,6 +2727,9 @@ function serviceBodyLines(
         "        <bpmn:extensionElements>",
         "          <zeebe:ioMapping>",
         `            <zeebe:output source="=false" target="${slaExpiredVar}" />`,
+        // Every path into work holds the lock, so a prior claim/lock-drain cancel is cleared HERE (PR #1981
+        // review): a later Retry must not re-enter the lock wait for a step that already holds the repo.
+        `            <zeebe:output source="=false" target="${nodeControlVar(el, "claimCancelled", reservedFlagTargets)}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,

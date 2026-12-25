@@ -91,3 +91,18 @@ test("no app/worker code opens a transaction except through serialTx (#1210 clas
   walk(".");
   assertEquals([...new Set(offenders)], []);
 });
+
+test("PR #1981 review: holdsSerialQueue marks a serialSection body, and readWasCommitted sees an open serialTx", async () => {
+  const { holdsSerialQueue, readWasCommitted, serialSection, txStamp } = await import("./serialTx.ts");
+  assertEquals(holdsSerialQueue(), false);
+  assertEquals(await serialSection(async () => holdsSerialQueue()), true);
+  const g = gateway(new DatabaseSync(":memory:"));
+  const before = txStamp();
+  let inside = true;
+  await serialTx(g, async () => {
+    inside = readWasCommitted(txStamp());
+  });
+  assertEquals(inside, false);
+  assertEquals(readWasCommitted(before), false);
+  assertEquals(readWasCommitted(txStamp()), true);
+});

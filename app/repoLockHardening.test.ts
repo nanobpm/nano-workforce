@@ -613,3 +613,34 @@ test("PR #1613 review: assertRepoLocksHeldIn fails closed on a lock row in a rep
   }));
   assertEquals(ok, 1);
 });
+
+test("PR #1981 review: a snapshot scanned while a serialTx was open is uncommitted and rescanned for the grant", async () => {
+  const { data, raw } = world();
+  const clean = await snapshotTrackedRuns(data, REPO);
+  assertEquals(clean.committed, true);
+  let snap: Awaited<ReturnType<typeof snapshotTrackedRuns>> | undefined;
+  await serialTx(data.open(), async () => {
+    snap = await snapshotTrackedRuns(data, REPO);
+  });
+  assertEquals(snap?.committed, false);
+  // The (possibly rolled-back) state it read is never reused: the decision sees the committed PR.
+  pr(raw, "o/r#9", "converging", "p9");
+  const seen = await withRepoLock(REPO, async () => (snap ? currentTrackedForTest(data, snap) : undefined));
+  assertEquals(seen?.prs.map((p) => p.pr_key), ["o/r#9"]);
+});
+
+test("PR #1981 review: a grant decision holding the DB queue never waits for a re-entrant body that needs the queue", async () => {
+  const { data } = world();
+  const { serialSection } = await import("./serialTx.ts");
+  const outcome = await withRepoLock(REPO, async () => {
+    const acquiring = acquireRepoLock(data, null, { repo: REPO, runKey: "o/r#2", mode: "exclusive" });
+    // A sibling re-entrant body that reaches the queue only after the acquire holds it.
+    const sibling = withRepoLock(REPO, async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      await serialSection(async () => undefined);
+    });
+    const done = Promise.all([acquiring, sibling]).then(() => "done");
+    return Promise.race([done, new Promise((r) => setTimeout(() => r("wedged"), 3000))]);
+  });
+  assertEquals(outcome, "done");
+});
