@@ -1,3 +1,10 @@
+## [0.349.0](https://github.com/nanobpm/nano-workforce/compare/v0.348.0...v0.349.0) (2026-12-25)
+
+### Features
+
+* **identity:** two-user escalation e2e test and Camunda-compatibility note ([#2000](https://github.com/nanobpm/nano-workforce/issues/2000)) ([0b16d83](https://github.com/nanobpm/nano-workforce/commit/0b16d8332e1f2f5cbd237e05942fd939f213c164))
+* **prompts:** state each planned task's acceptance kind ([#2001](https://github.com/nanobpm/nano-workforce/issues/2001)) ([a681e5b](https://github.com/nanobpm/nano-workforce/commit/a681e5b1e6dd4a97330c3e78366a097c699bdc9c)), closes [#214](https://github.com/nanobpm/nano-workforce/issues/214)
+
 ## [0.348.0](https://github.com/nanobpm/nano-workforce/compare/v0.347.0...v0.348.0) (2026-12-25)
 
 ### Features
