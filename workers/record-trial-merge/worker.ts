@@ -77,7 +77,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Only an explicit, non-SLA `suite-failed` result may carry a baseline; a malformed result or a
   // timeout keeps escalating whatever stale or partial baseline fields are in scope.
   const baseline = !slaJobType && explicitSuiteFailed(job.variables.result)
-    ? { failing: job.variables.failing, regressed: job.variables.regressed, inherited: job.variables.inherited }
+    ? { failing: job.variables.failing, regressed: job.variables.regressed, inherited: job.variables.inherited, inheritedHeads: job.variables.inheritedHeads }
     : null;
   const inheritedOnly = trialInheritedOnly(result, baseline);
   const trialMergeRed = trialMergeDecision(result, baseline) === "escalate";
@@ -96,7 +96,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       ? ` Failing: ${safeJson(regressed).slice(0, 1000)}`
       : "";
     const inherited = Array.isArray(job.variables.inherited) && job.variables.inherited.length > 0
-      ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited).slice(0, 500)}`
+      ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited.map((c: unknown, i: number) => ({ check: c, heads: Array.isArray(job.variables.inheritedHeads) ? job.variables.inheritedHeads[i] ?? null : null }))).slice(0, 500)}`
       : "";
     auditSummary = `${summary}${failing}${inherited}`;
     question = `${auditSummary}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`;
@@ -119,7 +119,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   }
 
   // Clear the baseline in process scope so a later attempt that omits it never reuses this one.
-  const reset = { regressed: null, inherited: null };
+  const reset = { regressed: null, inherited: null, inheritedHeads: null };
   if (!trialMergeRed) return { trialMergeRed, summary, ...reset };
   return {
     trialMergeRed,

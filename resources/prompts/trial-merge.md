@@ -49,7 +49,8 @@ A `suite-failed` example whose only failure was already red on both heads alone:
   "result": "suite-failed",
   "failing": ["build"],
   "regressed": [],
-  "inherited": ["build: red on owner/repo#1 and owner/repo#2 alone"],
+  "inherited": ["build"],
+  "inheritedHeads": ["owner/repo#1 and owner/repo#2"],
   "summary": "Combined build red, but it is red on each head alone; no combination regression"
 }
 ```
@@ -60,9 +61,11 @@ A `suite-failed` example whose only failure was already red on both heads alone:
 - `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
   array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
 - `inherited` — with `suite-failed`: array of failing checks already red on a head alone, each
-  exactly `"<check>: <head(s) it is red on>"` with `<check>` spelled as in `failing`. The wave
-  proceeds without a human only when `regressed` is `[]` and every `failing` check has such an
-  entry; anything else escalates.
+  spelled exactly as in `failing` (the bare check name, nothing appended).
+- `inheritedHeads` — parallel to `inherited`, same length: `inheritedHeads[i]` names the head(s)
+  `inherited[i]` is red on alone (e.g. `"owner/repo#1"`). The wave proceeds without a human only
+  when `regressed` is `[]` and every `failing` check is in `inherited` with a non-blank
+  `inheritedHeads` entry; anything else escalates.
 - `summary` — short human-readable result.
 
 <!-- friction-notes:begin -->

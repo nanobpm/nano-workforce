@@ -141,6 +141,7 @@
           <nano:extend name="failing" type="string" list="true" optional="true" />
           <nano:extend name="regressed" type="string" list="true" optional="true" />
           <nano:extend name="inherited" type="string" list="true" optional="true" />
+          <nano:extend name="inheritedHeads" type="string" list="true" optional="true" />
           <nano:extend name="summary" type="string" optional="true" />
           <nano:extend name="agentSlaJobType" type="string" optional="true" />
           <nano:extend name="agentSlaTimeout" type="string" optional="true" />
@@ -931,6 +932,7 @@
           <zeebe:input source="=null" target="failing" />
           <zeebe:input source="=null" target="regressed" />
           <zeebe:input source="=null" target="inherited" />
+          <zeebe:input source="=null" target="inheritedHeads" />
           <zeebe:input source="=null" target="summary" />
           <zeebe:input source="=null" target="answer" />
         </zeebe:ioMapping>

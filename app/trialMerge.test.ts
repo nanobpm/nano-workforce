@@ -20,25 +20,33 @@ test("trialMergeDecision only escalates clean-merge suite failures", () => {
 });
 
 test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129)", () => {
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "proceed");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: ["test"], inherited: ["build: red on o/r#1 alone"] }), "escalate");
+  const d = (failing: unknown[] | undefined, regressed: unknown[] | null, inherited: unknown[], inheritedHeads?: unknown[]) =>
+    trialMergeDecision("suite-failed", { failing, regressed, inherited, inheritedHeads });
+  assertEquals(d(["build"], [], ["build"], ["o/r#1"]), "proceed");
+  assertEquals(d(["build", "test"], ["test"], ["build"], ["o/r#1"]), "escalate");
   // Incomplete coverage: `test` has no baseline.
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
-  // Check names containing colons are matched whole, never truncated at the first colon.
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["test:conformance"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "proceed");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["test"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["test", "test:conformance"], regressed: [], inherited: ["test:conformance: red on o/r#1 alone"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["test:conformance"], regressed: [], inherited: ["test:conformance"] }), "escalate");
-  // Malformed inherited entries: blank, no head attribution, not a string.
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: [""] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build: "] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: [42] }), "escalate");
-  // No failing list to cover.
-  assertEquals(trialMergeDecision("suite-failed", { failing: [], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { regressed: null, inherited: ["build"] }), "escalate");
-  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: [] }), "escalate");
+  assertEquals(d(["build", "test"], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build", "test"], [], ["build", "test"], ["o/r#1", "o/r#2"]), "proceed");
+  // Check names containing colons (and the old `: ` separator) are matched whole and exactly.
+  assertEquals(d(["test:conformance"], [], ["test:conformance"], ["o/r#1"]), "proceed");
+  assertEquals(d(["test"], [], ["test:conformance"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test", "test: integration"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test: integration"], [], ["test: integration"], ["o/r#1"]), "proceed");
+  // The legacy `<check>: <heads>` string is not an exact check name, so it never covers.
+  assertEquals(d(["test"], [], ["test: integration: red on o/r#1 alone"], ["o/r#1"]), "escalate");
+  // Malformed or misaligned attribution: missing, blank, wrong length, not a string.
+  assertEquals(d(["build"], [], ["build"]), "escalate");
+  assertEquals(d(["build"], [], ["build"], [""]), "escalate");
+  assertEquals(d(["build"], [], ["build"], []), "escalate");
+  assertEquals(d(["build"], [], ["build"], [7]), "escalate");
+  assertEquals(d(["build"], [], [""], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [42], ["o/r#1"]), "escalate");
+  // Missing or empty failing list, or absent regressed.
+  assertEquals(d([], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(undefined, [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], null, ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [], []), "escalate");
   assertEquals(trialMergeDecision("suite-failed", null), "escalate");
   assertEquals(trialMergeDecision("clean", { regressed: ["x"] }), "proceed");
 });

@@ -44,51 +44,39 @@ export const TRIAL_MERGE_TASK_PREFIX = "trial-merge-wave-";
 /** Issue #129 (tier 2): the trial-merge agent's per-check baseline for a `suite-failed` result.
  *  `failing` lists every failing check; `regressed` lists checks green on every head alone but red
  *  combined (emergent: D3's real subject); `inherited` lists checks already red on at least one head
- *  alone, each as `<check>: <owning head(s)>` (a per-PR defect the owning head's loop fixes). */
+ *  alone (a per-PR defect the owning head's loop fixes), each spelled exactly as in `failing`, and
+ *  `inheritedHeads[i]` names the owning head(s) of `inherited[i]`. Check and attribution travel in
+ *  separate fields, so no check name (whatever separators it contains) can collide with them. */
 export interface TrialBaseline {
   failing?: readonly unknown[] | null;
   regressed?: readonly unknown[] | null;
   inherited?: readonly unknown[] | null;
+  inheritedHeads?: readonly unknown[] | null;
 }
 
-/** The failing check an `inherited` entry `<check>: <owning head(s)>` names, matched against the
- *  COMPLETE failing-check names (check names may contain colons, e.g. `test:conformance`), or null
- *  when the entry is malformed (not a string, no failing check followed by `: ` and a non-blank head
- *  attribution). The longest matching name wins, so `test:conformance: …` never covers `test`. */
-export function inheritedCheckName(entry: unknown, failing: readonly string[]): string | null {
-  if (typeof entry !== "string") return null;
-  const text = entry.trim();
-  let best: string | null = null;
-  for (const check of failing) {
-    if (!text.startsWith(`${check}: `)) continue;
-    if (text.slice(check.length + 2).trim() === "") continue;
-    if (best === null || check.length > best.length) best = check;
-  }
-  return best;
-}
+const nonBlank = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 
 /** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported
- *  `regressed: []`, a non-empty `failing` list of check names, and a well-formed inherited entry
- *  (check plus owning head) for EVERY failing check. Anything missing, malformed or uncovered is
+ *  `regressed: []`, a non-empty `failing` list of check names, and for EVERY failing check an
+ *  `inherited` entry equal to it (exact match, no parsing) with a non-blank owning-head attribution
+ *  at the same index of `inheritedHeads`. Anything missing, malformed, misaligned or uncovered is
  *  not inherited-only, so the trial escalates (fail safe). */
 export function trialInheritedOnly(result: TrialMergeResult, baseline?: TrialBaseline | null): boolean {
   if (result !== "suite-failed" || !baseline) return false;
-  const { failing, regressed, inherited } = baseline;
+  const { failing, regressed, inherited, inheritedHeads } = baseline;
   if (!Array.isArray(regressed) || regressed.length !== 0) return false;
   if (!Array.isArray(failing) || failing.length === 0) return false;
   if (!Array.isArray(inherited) || inherited.length === 0) return false;
-  const names: string[] = [];
-  for (const f of failing) {
-    if (typeof f !== "string" || f.trim() === "") return false;
-    names.push(f.trim());
-  }
+  if (!Array.isArray(inheritedHeads) || inheritedHeads.length !== inherited.length) return false;
+  if (!failing.every(nonBlank) || !inherited.every(nonBlank) || !inheritedHeads.every(nonBlank)) return false;
+  const names = new Set(failing.map((f) => f.trim()));
   const covered = new Set<string>();
   for (const entry of inherited) {
-    const check = inheritedCheckName(entry, names);
-    if (check === null) return false;
+    const check = entry.trim();
+    if (!names.has(check)) return false;
     covered.add(check);
   }
-  return names.every((f) => covered.has(f));
+  return [...names].every((f) => covered.has(f));
 }
 
 /** Only a `suite-failed` trial with a check that regresses under combination escalates; a failure

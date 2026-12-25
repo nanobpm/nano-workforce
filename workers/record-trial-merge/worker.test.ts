@@ -105,7 +105,8 @@ test("record-trial-merge proceeds on an inherited-only suite failure and records
         summary: "build red on both heads alone",
         failing: ["build"],
         regressed: [],
-        inherited: ["build: red on o/r#199 and o/r#200 alone"],
+        inherited: ["build"],
+        inheritedHeads: ["o/r#199 and o/r#200"],
       },
     } as any,
     app as any,
@@ -159,7 +160,8 @@ test("record-trial-merge escalates a malformed result even with an inherited-onl
         currentWave: 1,
         failing: ["build"],
         regressed: [],
-        inherited: ["build: red on o/r#199 alone"],
+        inherited: ["build"],
+        inheritedHeads: ["o/r#199"],
       },
     } as any,
     app as any,
@@ -179,7 +181,8 @@ test("record-trial-merge escalates when a failing check has no baseline (issue #
         result: "suite-failed",
         failing: ["build", "test"],
         regressed: [],
-        inherited: ["build: red on o/r#199 alone"],
+        inherited: ["build"],
+        inheritedHeads: ["o/r#199"],
       },
     } as any,
     app as any,
@@ -199,7 +202,8 @@ test("record-trial-merge persists the enriched escalation text as the audit summ
         summary: "combined test red",
         failing: ["build", "test"],
         regressed: ["test"],
-        inherited: ["build: red on o/r#199 alone"],
+        inherited: ["build"],
+        inheritedHeads: ["o/r#199"],
       },
     } as any,
     app as any,
@@ -221,12 +225,14 @@ test("record-trial-merge clears the baseline in process scope after every attemp
           result: "suite-failed",
           failing: ["build"],
           regressed,
-          inherited: ["build: red on o/r#199 alone"],
+          inherited: ["build"],
+          inheritedHeads: ["o/r#199"],
         },
       } as any,
       app as any,
     ) as Record<string, unknown>;
     assertEquals(out.regressed, null);
     assertEquals(out.inherited, null);
+    assertEquals(out.inheritedHeads, null);
   }
 });

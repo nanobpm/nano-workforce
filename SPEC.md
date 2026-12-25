@@ -1400,9 +1400,10 @@ to **rerun** the trial after pushing a fix (or give up).
 
 **Inherited vs emergent failures (issue #129).** A `suite-failed` trial carries a per-head
 baseline from the `senior:trial-merge` agent: `regressed` (failing checks green on every head
-alone, red combined) and `inherited` (failing checks already red on a head alone). D3 escalates
+alone, red combined) and `inherited` (failing checks already red on a head alone, each named exactly as in `failing`,
+with the owning head(s) in the parallel `inheritedHeads` list). D3 escalates
 only when a check regresses under combination: `trialMergeDecision` proceeds when `regressed` is an
-explicit empty list and `inherited` is non-empty, recording the audit row already resolved, and the
+explicit empty list and every failing check is inherited with a non-blank owner, recording the audit row already resolved, and the
 owning head's convergence loop fixes the inherited failure. A missing baseline still escalates (fail
 safe). Still deferred from the autonomy ladder: **shift-left** (a head with red required checks never
 enters the trial) and **auto-remediation** (a `senior:integration-fix` agent fixes and reruns before
