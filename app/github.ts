@@ -3710,6 +3710,17 @@ export function isMergifyQueueCheck(name: string): boolean {
 
 const SETTLED_OK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED"]);
 
+/** Issue #1997 (tier 1 of #129, shift-left): does this head carry a red REQUIRED check? Derived from
+ *  the same verdicts `classifyMergeability` gates a merge on — a red declared/GitHub-required check
+ *  (`requiredChecksVerdict` → `blocked`) or a GitHub `BLOCKED` whose cause is a failing check — but
+ *  evaluated ahead of the draft verdict, because a wave's slice PRs are still first-push drafts when
+ *  the trial runs. Such a head is a per-PR defect its own convergence loop fixes (`senior:fix-ci`),
+ *  so it stays out of the D3 trial merge, which then only sees individually-green heads. */
+export function headHasRedRequiredChecks(state: PrState, protocol?: MergeProtocol): boolean {
+  if (requiredChecksVerdict(state, protocol) === "blocked") return true;
+  return state.mergeStateStatus === "BLOCKED" && classifyBlockedCause(state) === "checks";
+}
+
 /** Issue #951: is this BLOCKED PR merely waiting for the repo's declared `mergify-queue` land step?
  * True only when the protocol lands via `mergify-queue`, checks are enumerable and settled (none
  * failing, none pending), and every non-SUCCESS/SKIPPED check is a Mergify queue check at NEUTRAL —
