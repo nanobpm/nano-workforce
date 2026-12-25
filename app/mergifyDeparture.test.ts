@@ -9,6 +9,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { runLandedProbe } from "../workers/landed-probe/worker.ts";
 import { fetchLinkedCheckFailures } from "./github.ts";
 import type { IssueComment } from "./issuePrLink.ts";
+import { serialTx } from "./serialTx.ts";
 import { MERGE_GROUP_FAILED_OUTCOME } from "./mergeGroupSkew.ts";
 import { _clearMergeProtocolCache } from "./mergeProtocol.ts";
 import { pollMerges } from "./mergeStage.ts";
@@ -231,6 +232,26 @@ test("a person's dequeue is recorded as manual; the loop's own dequeue is not", 
 test("a dequeue post that reported failure keeps its audit row", async () => {
   assertEquals(await postLoopDequeue(data(), KEY, async () => ({ ok: false })), false);
   assertEquals((await data().table("merges", "id").find({ pr_key: KEY })).filter((r) => r.outcome === DEQUEUE_POSTED_OUTCOME).length, 1);
+});
+
+test("dequeue audit rows survive another handler's rolled-back serialTx (#1139)", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const other = serialTx(data().open(), async () => {
+    await gate;
+    throw new Error("rollback");
+  }).catch(() => null);
+  await new Promise((r) => setTimeout(r, 5));
+  const posting = postLoopDequeue(data(), KEY, async () => ({ ok: true, id: 4242 }));
+  await new Promise((r) => setTimeout(r, 5));
+  release();
+  await other;
+  assertEquals(await posting, true);
+  const rows = (await data().table("merges", "id").find({ pr_key: KEY })).filter((r) => r.outcome === DEQUEUE_POSTED_OUTCOME);
+  assertEquals(rows.length, 2, "write-ahead and confirmed-id rows both committed");
+  const own = comment("@mergifyio dequeue", { id: 4242, login: "operator", createdAt: new Date().toISOString(), updatedAt: undefined });
+  const ledger = rows.map((r) => ({ outcome: String(r.outcome), at: String(r.at), detail: r.detail as string | undefined }));
+  assertEquals(loopOwnsDequeue([own], ledger, ENQUEUED, new Date(Date.now() + 60_000).toISOString()), true);
 });
 
 test("loopOwnsDequeue credits only the loop's own, unrefused, landed command", () => {

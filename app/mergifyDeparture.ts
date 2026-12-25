@@ -13,6 +13,7 @@ import type { MergeProtocol } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, type QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { activeMergifyReports, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot } from "./mergifyEnqueue.ts";
 import { MERGIFY_DEQUEUE_COMMAND } from "./queueEviction.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** Audit outcome: the loop posted Mergify's dequeue command. Mergify reports that departure as a manual
  *  dequeue by the operator account, so only this row tells it from a person's. */
@@ -200,11 +201,13 @@ export async function observeMergifyDeparture(
 export async function postLoopDequeue(data: DataLayer, prKey: string, post: () => Promise<{ ok: boolean; id?: number | null }>): Promise<boolean> {
   const merges = data.table("merges", "id");
   const at = new Date().toISOString();
-  await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at });
+  // Each audit write runs in serialSection so it never joins (and rolls back with) another handler's open
+  // serialTx after Mergify accepted the dequeue (issue #1139); the network post stays outside it.
+  await serialSection(() => merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at }));
   const res = await post();
   // Record the accepted comment's id (same `at` as its write-ahead row) so ownership is by identity.
   if (res.ok && typeof res.id === "number" && res.id > 0) {
-    await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: `${POSTED_ID_PREFIX}${res.id}`, at });
+    await serialSection(() => merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: `${POSTED_ID_PREFIX}${res.id}`, at }));
   }
   return res.ok;
 }
