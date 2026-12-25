@@ -8,6 +8,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { epicLinkedRunKeys } from "./gatePasses.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, followUpJoinsEpic, withKeyLock } from "./autoAccept.ts";
 import {
   applyReviewDecisions,
@@ -1584,6 +1585,36 @@ test("#1298 review: an auto-accept follow-up on a same-named branch in another r
     db.run(ins, ["other/repo#3", "a", "other/repo#21"]);
     db.run(ins, ["o/r#3", "b", "o/r#22"]);
     assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#22"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up in a case variant of the epic's repository is promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    seedLinkRun(data, "O/R#23", "epic/x");
+    data.source().db.run(
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES ('O/R#3', 'c', 'accept', 'r', 'epic/x', 'O/R#23', 1, 't', NULL, 't')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["O/R#23"]);
+  });
+});
+
+test("#1298 review: an epic restart holding the launch lock wins over a follow-up's join verdict", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null);
+    const { engine } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    // A restart holds the epic's launch lock and resets it to planning, as startPlan does.
+    const restart = withFeatureLaunchLock("o/r#50", async () => {
+      await held;
+      data.source().db.run("UPDATE plans SET status = 'planning' WHERE plan_key = 'o/r#50'");
+    });
+    const started = starter.start("o/r#12", "epic/x", false, true, "O/R#50");
+    release();
+    await Promise.all([restart, started]);
+    assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
   });
 });
 

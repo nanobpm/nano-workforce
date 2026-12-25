@@ -479,8 +479,9 @@ export async function epicLinkedRunKeys(data: DataLayer, epicKey: string): Promi
   const keys: string[] = [];
   for (const key of candidates) {
     const run = await featureRunsTracking(data).get(key);
-    // Same repository too: `epic/*` names are per-repo, so another repo's same-named branch is not this epic's.
-    if (run?.base_branch === base && run.repo === plan.repo) keys.push(key);
+    // Same repository too (case-insensitively, as GitHub names are; the branch stays case-sensitive):
+    // `epic/*` names are per-repo, so another repo's same-named branch is not this epic's.
+    if (run?.base_branch === base && run.repo.toLowerCase() === plan.repo.toLowerCase()) keys.push(key);
   }
   return keys;
 }

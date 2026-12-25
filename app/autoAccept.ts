@@ -21,6 +21,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { startFeature } from "./feature.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
 import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
@@ -869,10 +870,14 @@ export function defaultFollowUpStarter(
       // Issue #1298 (operator ruling): a follow-up JOINS its epic only once the epic is finished, as a
       // new wave after the last one; it never joins a running epic's current wave. While the epic runs,
       // the follow-up runs standalone, linked to it through its ledger row (`followups.epic_key`).
+      const base = await admit(parsed.repo, baseBranch);
+      // The final join verdict and the membership write run under the epic's launch lock — the lock an
+      // epic restart (`startPlan`) holds while it resets the epic to `planning` — so a restart can never
+      // interleave between the verdict and the join and leave the follow-up in a running epic.
+      const launch = async (): Promise<void> => {
       const joinEpic = await followUpJoinsEpic(data, epicKey);
       // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
       const readiness = joinEpic ? withEpicGate(own, joinEpic, await inboundPlanDeps(data, joinEpic)) : own;
-      const base = await admit(parsed.repo, baseBranch);
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
       // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
       // (issue #1139), so it never inherits a stale per-run threshold left on its issue key.
@@ -896,6 +901,9 @@ export function defaultFollowUpStarter(
         await clearFollowUpPolicy(data, parsed.planKey);
       }
       });
+      };
+      if (epicKey) await withFeatureLaunchLock(epicKey.toLowerCase(), launch);
+      else await launch();
     },
     async launchedSince(issueRef, sinceIso) {
       const parsed = parseIssue(issueRef);
