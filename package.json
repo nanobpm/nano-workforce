@@ -81,7 +81,7 @@
     "@nanobpm/agentic": "^0.16.1",
     "@nanobpm/urban": "^0.113.2",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz",
-    "marked": "^15.0.12"
+    "marked": "^18.4.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",

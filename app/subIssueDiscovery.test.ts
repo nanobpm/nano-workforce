@@ -268,3 +268,9 @@ test("an unclosed comment drops the rest of its block: nothing after `<!--` adop
 test("a checklist item that opens with a heading adopts nothing, and a later line never stands in for it", () => {
   assertEquals(parseTaskListRefs("- [ ] ## #4\n  #6", "o/r"), []);
 });
+
+test("malformed-link floods lex in bounded time (no event-loop stall)", () => {
+  const start = Date.now();
+  assertEquals(parseTaskListRefs(`- [ ] #4 ${"[a](b".repeat(3200)}`, "o/r"), [4]);
+  assert(Date.now() - start < 2000, `lexing took ${Date.now() - start}ms`);
+});

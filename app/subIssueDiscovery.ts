@@ -122,7 +122,8 @@ function inlineText(tokens: MdToken[] | undefined): string {
   let out = "";
   for (const t of tokens ?? []) {
     // Dropped tokens keep their source newlines, so the first-line cutoff in `taskItems` still sees them.
-    if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
+    if (t.type === "checkbox") out += " ";
+    else if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
     else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
     else if (t.type === "link") out += (/^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ") + nl(t.raw);
     else if (t.type === "image") out += ` ${nl(t.raw)}`;
@@ -133,16 +134,19 @@ function inlineText(tokens: MdToken[] | undefined): string {
   return out;
 }
 
+function relexInline(raw: string, links: Links): MdToken[] {
+  const lexer = new marked.Lexer({ gfm: true });
+  Object.assign(lexer.tokens.links, links);
+  return lexer.inlineTokens(raw);
+}
+
 /** An item's own block: inline text, or for an HTML block (an item that opens with `<!-- … -->`)
  * the Markdown left after dropping its comments and tags. */
 function ownText(t: MdToken, links: Links): string {
-  if (t.type !== "html") return inlineText(kids(t));
-  // Re-lex the original source as inline Markdown: the lexer, not a regex, decides what is HTML
+  // Re-lex an HTML block's source as inline Markdown: the lexer, not a regex, decides what is HTML
   // (quoted `>` in attributes), code (a `<!--` in a code span) or an autolink, and `inlineText`
   // drops the HTML and code tokens. Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
-  const lexer = new marked.Lexer({ gfm: true });
-  Object.assign(lexer.tokens.links, links);
-  const tokens = lexer.inlineTokens(t.raw);
+  const tokens = t.type === "html" ? relexInline(t.raw, links) : (kids(t) ?? []);
   // An unclosed `<!--` (lexed as plain text, not HTML or code) comments out the rest of the block:
   // drop everything from it to the end, keeping only its newlines.
   const cut = tokens.findIndex((c: MdToken) => c.type === "text" && c.raw.includes("<!--"));
@@ -161,8 +165,11 @@ function taskItems(tokens: MdToken[] | undefined, links: Links, out: string[]): 
         // Only the checklist line itself counts: a lazy continuation line is prose, not a child ref.
         // The item's FIRST token is that line; when it is not own text (e.g. a heading), the item
         // adopts nothing and no later paragraph stands in for it.
-        const first = item.tokens?.[0];
-        if (item.task && first && own.includes(first)) out.push(ownText(first, links).split("\n")[0]);
+        // marked >= 16 lexes the `[ ]` marker as a leading `checkbox` token; it is not the line's text.
+        const first = item.tokens?.find((c: MdToken) => c.type !== "checkbox");
+        // marked >= 16 lexes a heading after the checkbox as plain text, so recognise its ATX marker here.
+        const heading = first?.type === "text" && /^ {0,3}#{1,6}(?:[ \t]|$)/.test(first.raw);
+        if (item.task && first && !heading && own.includes(first)) out.push(ownText(first, links).split("\n")[0]);
         taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), links, out);
       }
     } else if (t.type === "blockquote") taskItems(kids(t), links, out);
