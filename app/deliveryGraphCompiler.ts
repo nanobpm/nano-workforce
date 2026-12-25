@@ -39,6 +39,7 @@ import { CONVERGE_MERGE_TARGET, CONVERGE_TARGET, isConvergeTarget, MERGE_MAIN_TA
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
   AGENT_RESULT_LOCAL_VARS,
+  AGENT_RESUME_CHECKPOINT_VAR,
   analyzeExclusiveTopology,
   CONNECTOR_CELL_INPUT_VARS,
   CONNECTOR_RESULT_LOCAL_VARS,
@@ -2634,7 +2635,7 @@ function serviceBodyLines(
     // that reports a result clears it.
     ...(kind === "agent"
       ? [
-        `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="resumeFromCheckpoint" />`,
+        `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="${AGENT_RESUME_CHECKPOINT_VAR}" />`,
         `            <zeebe:output source="=null" target="${slaCheckpointVar}" />`,
       ]
       : []),

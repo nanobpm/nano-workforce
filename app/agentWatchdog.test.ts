@@ -223,6 +223,35 @@ test("#891 the in-process check never expires a provably queued job, even in sta
   assertEquals((await check()).expired, true, "an unprovable activation still fails closed");
 });
 
+test("#891 an engine-unleased job is queued even when the ledger still holds an earlier activation", async () => {
+  const w = world();
+  // Activated by w1, then its lease timed out: the ledger keeps the old activation.
+  await w.sweep(0);
+  w.jobs = [{ ...REVIEW, worker: "" }];
+  const check = (currentWorker?: null, currentJobKey: string | null = "J1") =>
+    deliveryNodeSlaCheck(w.data, {
+      processInstanceKey: "P1", currentJobKey, activationJobType: "senior:pr-review", jobType: "senior:pr-review",
+      sla: "PT2H", starved: true, now: iso(600), ...(currentWorker === null ? { currentWorker } : {}),
+    });
+  assertEquals((await check(null)).expired, false, "a stale activation never expires unclaimed work");
+  assertEquals((await check(null, "J-other")).expired, false, "nor does a missing ledger row");
+});
+
+test("#891 an alert saved but never delivered (a crash before the create) is delivered by the next sweep", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  await w.run(0, 29);
+  await agentBudgetAlerts(w.data).insert({
+    id: "J1:progress", limit_kind: "progress", job_type: "senior:pr-review", job_key: "J1", process_instance_key: "P1",
+    question: "q", escalation_instance_key: null, raised_at: iso(29), resolved_at: null, checkpoint_ref: null,
+  });
+  await w.sweep(30);
+  assertEquals(w.created.length, 1);
+  assertEquals((await agentBudgetAlerts(w.data).get("J1:progress"))?.escalation_instance_key, "ESC1");
+  await w.sweep(31);
+  assertEquals(w.created.length, 1, "a delivered alert is not raised again");
+});
+
 test("#891 rows of closed jobs are removed after a day", async () => {
   const w = world();
   await w.sweep(0);

@@ -291,13 +291,15 @@ export async function deliveryNodeSlaCheck(
   const row = ledgerRow && input.currentJobKey !== null && ledgerRow.job_key === input.currentJobKey
     ? ledgerRow
     : undefined;
-  if (row?.activated_at) {
+  // Issue #891: the engine's live "unleased" answer outranks ledger history: a row kept from an earlier,
+  // lease-timed-out activation (or no row at all) never makes queued work look claimed or starved.
+  const engineQueued = input.currentWorker === null;
+  if (row?.activated_at && !engineQueued) {
     const verdict = await judgeClaimedJob(data, row, row.activated_at, input, now);
     if (verdict) return verdict;
   }
   // Issue #891: queued work is never cancelled; the watchdog raises the capacity escalation.
-  const queued = row !== undefined && !row.activated_at && input.currentWorker === null;
-  const expired = !row?.activated_at && !queued && input.starved === true;
+  const expired = !engineQueued && !row?.activated_at && input.starved === true;
   const activation: AgentSlaActivation | null = row
     ? { activatedAt: row.activated_at, firstSeenAt: row.first_seen_at, worker: row.worker }
     : null;

@@ -160,6 +160,9 @@ export async function pollAgentActivationsImpl(
   if (!complete || observationFailed || signal?.aborted) return "incomplete";
   // Issue #683: a job gone from a complete sweep has ended — but offset paging can skip a live job that
   // shifted pages mid-sweep, so confirm each absence with a targeted read before closing its lease.
+  // Issue #891: an absence that is NOT confirmed gone means `openJobs` may miss a live job, so the
+  // watchdog (which withdraws the alerts of every job it does not see) gets no partial picture.
+  let openJobsComplete = true;
   if (db) {
     try {
       const unseen = await serialSync(() => unseenActivationJobKeys(db, liveJobKeys));
@@ -168,22 +171,27 @@ export async function pollAgentActivationsImpl(
         if (signal?.aborted) break;
         if ((await engineJobOpen(base, headers, jobKey, signal)) === false) gone.push(jobKey);
       }
+      if (gone.length !== unseen.length) openJobsComplete = false;
       if (gone.length > 0) await serialSync(() => markActivationJobsGone(db, gone, now()));
     } catch (err) {
+      openJobsComplete = false;
       console.error(`[poller] activation history close: ${err}`);
     }
   }
   // A collector timeout can land during the confirmations above: an aborted scan never samples.
   if (signal?.aborted) return "incomplete";
-  try {
-    await onSweep?.(openJobs);
-  } catch (err) {
-    console.error(`[poller] agent budgets: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (signal?.aborted) return "incomplete";
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
-  return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
+  // Sampled BEFORE the watchdog, so its engine/GitHub I/O never delays or aborts the capacity sample.
+  const sampled = sampleCapacity(data, seen, Date.now(), liveJobKeys);
+  if (openJobsComplete) {
+    try {
+      await onSweep?.(openJobs);
+    } catch (err) {
+      console.error(`[poller] agent budgets: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return sampled ? "complete" : "incomplete";
 }
 
 /** Whether the engine still holds `jobKey` open (CREATED). `undefined` when the read failed: an

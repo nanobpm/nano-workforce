@@ -47,15 +47,21 @@ export async function readWipCheckpoint(
   engine: Pick<EngineClient, "searchVariables">,
   job: { processInstanceKey: string; elementInstanceKey: string | null },
   token: string,
+  github: { fetchRefSha: typeof fetchRefSha; readGithubJson: typeof readGithubJson } = { fetchRefSha, readGithubJson },
 ): Promise<WipCheckpoint | null> {
   if (!job.elementInstanceKey) return null;
   const repo = await jobRepo(engine, job.processInstanceKey);
   if (repo === null) return null;
   const ref = wipCheckpointRef(job.elementInstanceKey);
-  const sha = await fetchRefSha(repo, ref.slice("refs/".length), token, 15_000);
+  const sha = await github.fetchRefSha(repo, ref.slice("refs/".length), token, 15_000);
   if (sha === null) return null;
-  const commit = await readGithubJson(`repos/${repo}/git/commits/${sha}`, token);
+  const commit = await github.readGithubJson(`repos/${repo}/git/commits/${sha}`, token);
   const committer = isRecord(commit) ? commit.committer : undefined;
   const date = isRecord(committer) ? committer.date : undefined;
-  return { ref, sha, committedAt: typeof date === "string" && Number.isFinite(Date.parse(date)) ? new Date(date).toISOString() : null };
+  // `readGithubJson` answers null on a transport error, non-2xx or malformed body: that is UNREADABLE,
+  // never "no new progress", so it throws like the ref lookup does.
+  if (typeof date !== "string" || !Number.isFinite(Date.parse(date))) {
+    throw new Error(`checkpoint commit ${sha} of ${repo} is unreadable`);
+  }
+  return { ref, sha, committedAt: new Date(date).toISOString() };
 }

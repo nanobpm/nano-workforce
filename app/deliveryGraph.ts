@@ -435,6 +435,10 @@ export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "sla
  * satisfied (and published) by the SLA check's facts instead of the agent's output. Reserved for `agent`. */
 export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint"] as const;
 
+/** Issue #891: the compiler-owned task input that hands a retried agent its WIP checkpoint ref. It lives
+ * in the same node-local scope, so an agent emit of that name would be satisfied by checkpoint plumbing. */
+export const AGENT_RESUME_CHECKPOINT_VAR = "resumeFromCheckpoint";
+
 /** Issue #1020: the result variables the same check returns in QUEUE-WAIT mode (`<el>_qChk`), reserved
  * for `agent` emits for the same reason as {@link AGENT_SLA_CHECK_RESULT_VARS}. */
 export const AGENT_QUEUE_WAIT_RESULT_VARS = ["agentQueueStarved", "agentQueueReason"] as const;
@@ -544,7 +548,7 @@ export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly stri
   // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
   // would be satisfied by the compiler-seeded input while the published fact stays null.
   const completionControl =
-    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS] : [];
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 

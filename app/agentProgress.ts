@@ -70,6 +70,11 @@ export class AgentProgressTracker {
         job.repeatedCall = null;
         job.novelAt = at;
       }
+    } else {
+      // Fresh non-tool output (a report, reasoning, …) is novel: it ends a detected loop.
+      job.repeatCount = 0;
+      job.repeatedCall = null;
+      job.novelAt = at;
     }
   }
 

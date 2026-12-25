@@ -131,7 +131,19 @@ test("#891 a raised default reaches runs in flight; explicit and longer limits s
   const { currentCeiling, featureAgentSlaTimeout } = await import("./agentSla.ts");
   const live = featureAgentSlaTimeout(process.env.NANO_PR_AGENT_SLA_TIMEOUT_FEATURE);
   assert.equal(currentCeiling("PT1H", "type:senior:feature", "senior:feature"), live);
-  assert.equal(currentCeiling("PT8H", "default", "senior:feature"), "PT8H");
+  assert.equal(currentCeiling("PT9H", "type:senior:feature", "senior:feature", { "senior:feature": "PT6H" }), "PT9H");
   assert.equal(currentCeiling("PT1H", "explicit", "senior:feature"), "PT1H");
-  assert.equal(currentCeiling("PT1H", null, "senior:feature"), "PT1H");
+  assert.equal(currentCeiling("PT1H", "label:size:large", "senior:feature"), "PT1H");
+});
+
+test("#891 a typed job on a frozen generic default gets its configured ceiling, shorter or longer", async () => {
+  const { AGENT_SLA_TIMEOUT, currentCeiling } = await import("./agentSla.ts");
+  // merge-loop maps the generic run value onto fix-ci: a shorter per-type ceiling still applies.
+  assert.equal(currentCeiling("PT2H", "default", "senior:fix-ci", { "senior:fix-ci": "PT90M" }), "PT90M");
+  assert.equal(currentCeiling("PT2H", "default", "senior:retro", { "senior:retro": "PT4H" }), "PT4H");
+  // No per-type ceiling: the frozen default is never lowered under a running job.
+  assert.equal(currentCeiling("PT9H", "default", "senior:retro", {}), "PT9H");
+  // No provenance (a delivery node's own nodeTimeout) stands.
+  assert.equal(currentCeiling("PT1H", null, "senior:feature", { "senior:feature": "PT6H" }), "PT1H");
+  assert.equal(currentCeiling("PT0S", "default", "senior:retro", {}), AGENT_SLA_TIMEOUT);
 });

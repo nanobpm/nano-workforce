@@ -216,13 +216,23 @@ export function agentSlaForJobType(
   return resolveAgentSla({ jobType, typeDefaults, fallback: run.timeout });
 }
 
-/** Issue #891: the ceiling in force NOW for a job whose limit was frozen at process start. A frozen
- * default is re-resolved, so a raised default also reaches runs already in flight; it is never lowered
- * under a running job. An explicit or label budget stands. */
-export function currentCeiling(frozen: string, source: string | null, jobType: string): string {
+/** Issue #891: the ceiling in force NOW for a job whose limit was frozen at process start. A run on a
+ * default (`default` or `type:…`) gets the job type's configured ceiling when it has one, since the frozen generic run value is no
+ * entitlement of that job type. A frozen per-type (`type:…`) or untyped default is re-resolved, so a
+ * raised default also reaches runs already in flight, and is never lowered under a running job. An explicit or label
+ * budget stands. */
+export function currentCeiling(
+  frozen: string,
+  source: string | null,
+  jobType: string,
+  typeDefaults: Readonly<Record<string, string>> = agentSlaTypeDefaults(),
+): string {
   if (source !== "default" && !source?.startsWith("type:")) return frozen;
-  const live = agentSlaForJobType({ timeout: AGENT_SLA_TIMEOUT, source: "default" }, jobType).timeout;
-  return isoDurationToMs(live, "PT0S") > isoDurationToMs(frozen, "PT0S") ? live : frozen;
+  const live = typeCeiling(jobType, typeDefaults)?.timeout;
+  // A frozen generic default is no entitlement of a typed job: its configured ceiling applies as is.
+  if (live !== undefined && !source?.startsWith("type:")) return live;
+  const now = live ?? AGENT_SLA_TIMEOUT;
+  return isoDurationToMs(now, "PT0S") > isoDurationToMs(frozen, "PT0S") ? now : frozen;
 }
 
 /** Human phrase for a source, used in the SLA escalation text and on the run. */

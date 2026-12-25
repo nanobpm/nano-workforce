@@ -141,7 +141,12 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.info("agent-queue-wait-check", { pik, el, watched, jobType, starved, ...capacity });
     return { agentQueueStarved: starved, agentQueueReason: reason };
   }
-  const source = typeof job.variables.agentSlaSource === "string" ? job.variables.agentSlaSource : null;
+  // Issue #891: a fixed-type process that records no provenance (retro, escalation-steward,
+  // friction-sweep) seeds only the global default, so its limit IS the default and the job type's
+  // configured ceiling applies. A delivery node's own `nodeTimeout` has no provenance and stands.
+  const source = typeof job.variables.agentSlaSource === "string"
+    ? job.variables.agentSlaSource
+    : nodeElement === null ? "default" : null;
   const verdict = await deliveryNodeSlaCheck(app.data, {
     processInstanceKey: pik,
     currentJobKey,

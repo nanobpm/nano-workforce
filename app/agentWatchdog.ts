@@ -19,6 +19,7 @@ import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { recordFeatureEscalation } from "./feature.ts";
 import type { JobActivationEvent } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
+import { serialSection } from "./serialTx.ts";
 import { readProcessVariable, readWipCheckpoint, type WipCheckpoint } from "./wipCheckpoint.ts";
 
 const ESCALATION_PROCESS_ID = "human-escalation";
@@ -57,6 +58,8 @@ export interface AgentWatchdogDeps {
   readonly log?: (message: string) => void;
   readonly now?: () => number;
   readonly readCheckpoint?: typeof readWipCheckpoint;
+  /** Test seam for the database queue (default: `serialSection`). */
+  readonly serialize?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 interface JudgedJob {
@@ -73,6 +76,10 @@ interface JudgedJob {
 const latest = (...times: (string | null | undefined)[]): string | null =>
   times.reduce<string | null>((best, t) => (t && (best === null || Date.parse(t) > Date.parse(best)) ? t : best), null);
 
+/** An alert whose escalation exists and is still open. */
+const isDelivered = (alert: AgentBudgetAlert | undefined): boolean =>
+  alert !== undefined && alert.resolved_at === null && alert.escalation_instance_key !== null;
+
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /** Build the watchdog; the returned function handles one complete sweep. */
@@ -81,6 +88,9 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
   const clock = deps.now ?? Date.now;
   const log = deps.log ?? ((m: string) => console.error(`[agent-watchdog] ${m}`));
   const readCheckpoint = deps.readCheckpoint ?? readWipCheckpoint;
+  /** Database-only work, serialised through the process-wide queue so an autocommitted write never joins
+   * (and rolls back with) another handler's open `serialTx`. Engine and GitHub I/O stay outside it. */
+  const db = deps.serialize ?? serialSection;
   let lastSweepMs: number | null = null;
   let watchedSince = new Date(clock()).toISOString();
   /** Job key → since when its worker has been connected without interruption. */
@@ -91,12 +101,14 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
   async function observe(job: JobSearchItem, jobKey: string, now: string): Promise<JudgedJob> {
     const jobType = job.type ?? "";
     const worker = job.worker ? job.worker : null;
-    const attempt = await agentJobAttempts(data).get(jobKey);
-    const leases = await data.table<JobActivationEvent>("job_activation_events", "id").find({ job_key: jobKey });
+    const [attempt, leases, stored] = await db(async () => [
+      await agentJobAttempts(data).get(jobKey),
+      await data.table<JobActivationEvent>("job_activation_events", "id").find({ job_key: jobKey }),
+      await agentJobProgress(data).get(jobKey),
+    ] as const);
     const lease = leases.sort((a, b) => b.attempt - a.attempt)[0];
     const activatedAt = worker === null ? null : (lease?.activated_at ?? attempt?.activated_at ?? now);
     const seen = tracker.get(jobKey);
-    const stored = await agentJobProgress(data).get(jobKey);
     const instance = seen?.instance ?? stored?.worker_instance ?? null;
     const live = worker !== null && instance !== null && deps.isInstanceLive(instance);
     if (!live) connectedSince.delete(jobKey);
@@ -117,12 +129,14 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       repeated_call: seen?.repeatedCall ?? null,
       updated_at: now,
     };
-    if (stored) {
-      const { job_key, ...patch } = progress;
-      await agentJobProgress(data).update(job_key, patch);
-    } else {
-      await agentJobProgress(data).insert(progress);
-    }
+    await db(async () => {
+      if (stored) {
+        const { job_key, ...patch } = progress;
+        await agentJobProgress(data).update(job_key, patch);
+      } else {
+        await agentJobProgress(data).insert(progress);
+      }
+    });
     return {
       job,
       jobKey,
@@ -154,13 +168,18 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     return agentSlaForJobType(own ?? { timeout: AGENT_SLA_TIMEOUT, source: "default" }, j.jobType);
   }
 
-  /** Raise one escalation, unless this alert is already open. */
+  /** Raise one escalation, unless this alert is already delivered. A row saved without its escalation
+   * key (a crash between the save and the create) is PENDING, not raised: the next sweep delivers it, so
+   * a crash can at worst duplicate one alert, never lose it. */
   async function raise(alert: Omit<AgentBudgetAlert, "escalation_instance_key" | "raised_at" | "resolved_at">, now: string): Promise<void> {
     const table = agentBudgetAlerts(data);
-    const existing = await table.get(alert.id);
-    if (existing && existing.resolved_at === null) return;
-    // Recorded first: a crash in between loses one alert rather than raising it on every sweep.
-    await saveAgentBudgetAlert(data, { ...alert, escalation_instance_key: null, raised_at: now, resolved_at: null });
+    const pending = await db(async () => {
+      const existing = await table.get(alert.id);
+      if (isDelivered(existing)) return false;
+      await saveAgentBudgetAlert(data, { ...alert, escalation_instance_key: null, raised_at: now, resolved_at: null });
+      return true;
+    });
+    if (!pending) return;
     let key: string;
     try {
       const created = await engine.createInstance({
@@ -175,12 +194,14 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       });
       key = String(created.processInstanceKey);
     } catch (err) {
-      await table.update(alert.id, { resolved_at: now }); // retried by the next sweep
+      await db(() => table.update(alert.id, { resolved_at: now })); // retried by the next sweep
       throw err;
     }
-    await table.update(alert.id, { escalation_instance_key: key });
-    // The question row the task inbox reads for this instance.
-    await recordFeatureEscalation(data, { featureKey: key, question: alert.question, jobKey: alert.id });
+    await db(async () => {
+      await table.update(alert.id, { escalation_instance_key: key });
+      // The question row the task inbox reads for this instance.
+      await recordFeatureEscalation(data, { featureKey: key, question: alert.question, jobKey: alert.id });
+    });
   }
 
   async function withdraw(alert: AgentBudgetAlert, now: string): Promise<void> {
@@ -192,7 +213,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
         if (!/not.?found|\b404\b/i.test(errorText(err))) throw err;
       }
     }
-    await agentBudgetAlerts(data).update(alert.id, { resolved_at: now });
+    await db(() => agentBudgetAlerts(data).update(alert.id, { resolved_at: now }));
   }
 
   async function checkClaimed(j: JudgedJob, activatedAt: string, now: string): Promise<AgentLimit | null> {
@@ -203,8 +224,8 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     let limit = judge();
     if (limit === null || limit === "queue") return null;
     const id = `${j.jobKey}:${limit}`;
-    const existing = await agentBudgetAlerts(data).get(id);
-    if (limit === "ceiling" && existing?.resolved_at === null) return limit;
+    const existing = await db(() => agentBudgetAlerts(data).get(id));
+    if (limit === "ceiling" && isDelivered(existing)) return limit;
     let checkpoint: WipCheckpoint | null = null;
     try {
       checkpoint = await readCheckpoint(
@@ -214,11 +235,11 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       );
     } catch (err) {
       log(`checkpoint of job ${j.jobKey} unreadable: ${errorText(err)}`);
-      if (limit === "progress") return existing?.resolved_at === null ? limit : null;
+      if (limit === "progress") return isDelivered(existing) ? limit : null;
     }
     if (checkpoint?.committedAt && progressAt !== null && Date.parse(checkpoint.committedAt) > Date.parse(progressAt)) {
       progressAt = checkpoint.committedAt;
-      await agentJobProgress(data).update(j.jobKey, { progress_at: progressAt });
+      await db(() => agentJobProgress(data).update(j.jobKey, { progress_at: progressAt }));
       limit = judge();
       if (limit === null || limit === "queue") return null;
     }
@@ -259,7 +280,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     for (const [jobType, jobs] of byType) {
       const id = `queue:${jobType}`;
       keep.add(id);
-      if ((await agentBudgetAlerts(data).get(id))?.resolved_at === null) continue;
+      if (isDelivered(await db(() => agentBudgetAlerts(data).get(id)))) continue;
       const oldest = Math.min(...jobs.map((j) => Date.parse(j.queuedSince ?? now)));
       await raise({
         id,
@@ -322,7 +343,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     }
     // Without a full picture an alert may still have its cause.
     if (!complete) return;
-    for (const alert of await openAgentBudgetAlerts(data)) {
+    for (const alert of await db(() => openAgentBudgetAlerts(data))) {
       if (keep.has(alert.id)) continue;
       try {
         await withdraw(alert, now);
@@ -331,7 +352,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       }
     }
     // An open job's row was just refreshed, so an old one belongs to a closed job.
-    await data.open().exec("DELETE FROM agent_job_progress WHERE updated_at < ?", [new Date(nowMs - PROGRESS_RETENTION_MS).toISOString()]);
+    await db(() => data.open().exec("DELETE FROM agent_job_progress WHERE updated_at < ?", [new Date(nowMs - PROGRESS_RETENTION_MS).toISOString()]));
   };
 }
 

@@ -37,6 +37,18 @@ test("#891 repeating the same calls with the same results stops counting as prog
   assertEquals(t.get("1")?.repeatedCall, null);
 });
 
+test("#891 fresh non-tool output ends a detected loop and is progress", () => {
+  const t = new AgentProgressTracker();
+  for (let i = 0; i <= LOOP_REPEAT_THRESHOLD; i++) {
+    t.observe("w", "1", call(`c${i}`, { cmd: "ls" }), at(i));
+    t.observe("w", "1", result(`c${i}`, "same"), at(i));
+  }
+  assertEquals(t.get("1")?.repeatedCall, "bash");
+  assertEquals(t.get("1")?.progressAt, at(0));
+  t.observe("w", "1", "implementation report: tests pass", at(25));
+  assertEquals(t.get("1"), { instance: "w", progressAt: at(25), repeatCount: 0, repeatedCall: null });
+});
+
 test("#891 a new worker instance starts a fresh history; closed jobs are forgotten", () => {
   const t = new AgentProgressTracker();
   t.observe("a", "1", "x", at(1));
