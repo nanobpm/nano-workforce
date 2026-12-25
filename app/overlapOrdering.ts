@@ -1327,6 +1327,10 @@ let overlapOptOutSeq = 0;
 /** Opt-out acknowledgements (cleaned body, or terminal PR reported CLOSED): prKey → run state at that
  * time. A later state change (a resubmission) re-arms the cleanup (issue #1936). */
 const overlapOptOutAckStatus = new Map<string, string>();
+/** The run identity an acknowledgement is keyed on: status AND engine instance, so a same-status
+ * replacement run (a new `process_key`) re-arms the cleanup too (issue #1936 review). */
+const optOutAckIdentity = (p: { derived_status: string; process_key?: unknown }): string =>
+  `${p.derived_status}\u0000${p.process_key == null ? "" : String(p.process_key)}`;
 
 /** Drop the opt-out cleanup acknowledgements of every PR in `repo` (it reads as opted in again). */
 export function forgetOverlapOptOutCleanup(repo: string): void {
@@ -1374,7 +1378,7 @@ export async function sweepOptedOutOverlaps(
     // the new run renders is cleaned instead of staying acknowledged for the whole opted-out period.
     for (const p of tracked) {
       const at = overlapOptOutAckStatus.get(p.pr_key);
-      if (at !== undefined && at !== p.derived_status) {
+      if (at !== undefined && at !== optOutAckIdentity(p)) {
         overlapOptOutAckStatus.delete(p.pr_key);
         overlapOptOutCleaned.delete(p.pr_key);
       }
@@ -1457,7 +1461,7 @@ export async function sweepOptedOutOverlaps(
       else if (open === false) {
         overlapOptOutFailed.delete(p.pr_key);
         overlapOptOutCleaned.add(p.pr_key);
-        overlapOptOutAckStatus.set(p.pr_key, p.derived_status);
+        overlapOptOutAckStatus.set(p.pr_key, optOutAckIdentity(p));
       } else overlapOptOutFailed.set(p.pr_key, ++overlapOptOutSeq);
     }
     // Fair order under the cap: never-failed keys first, then earlier failures first.
@@ -1467,8 +1471,8 @@ export async function sweepOptedOutOverlaps(
       if (await (io.stripBody ?? ((key: string) => stripOverlapBody(key, token)))(k)) {
         overlapOptOutFailed.delete(k);
         overlapOptOutCleaned.add(k);
-        const st = tracked.find((p) => p.pr_key === k)?.derived_status;
-        if (st !== undefined) overlapOptOutAckStatus.set(k, st);
+        const row = tracked.find((p) => p.pr_key === k);
+        if (row) overlapOptOutAckStatus.set(k, optOutAckIdentity(row));
         out.cleaned.push(k);
       } else {
         overlapOptOutFailed.set(k, ++overlapOptOutSeq);

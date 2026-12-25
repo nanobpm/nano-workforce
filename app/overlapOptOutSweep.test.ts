@@ -238,3 +238,19 @@ test("issue #1936: a PR resubmitted after its opt-out acknowledgement is re-arme
   assertEquals(stripped.filter((k) => k === "o/r#4").length, 1);
   assertEquals(stripped.filter((k) => k === "o/r#1").length, 2);
 });
+
+test("issue #1936 review: a same-status replacement run (new process_key) re-arms the acknowledgement", async () => {
+  resetOverlapOptOutSweep();
+  const { data, db } = seed();
+  db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at, process_key) VALUES ('o/r#4', 'o/r', 4, 'abandoned', 'https://example.com', 't', 't', 't', 'p1')").run();
+  const stripped: string[] = [];
+  let open = false;
+  const io = { policy: async () => DEFAULT_OVERLAP_POLICY, isOpen: async () => open, stripBody: async (k: string) => (stripped.push(k), true) };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.includes("o/r#4"), false);
+  // Reopened and resubmitted; the replacement run also ended abandoned before the next sweep.
+  open = true;
+  db.prepare("UPDATE pull_requests SET process_key = 'p2' WHERE pr_key = 'o/r#4'").run();
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.filter((k) => k === "o/r#4").length, 1);
+});
