@@ -13,6 +13,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
@@ -1787,7 +1788,8 @@ export interface PrState {
    *     eviction: CI failed on the speculative `merge_group` commit, the base moved, or a manual
    *     dequeue). `queuedVerdict` turns this into `evicted` → `arm-merge` re-drives the mergeable gate.
    *   • `null`  — indeterminate: not probed, no usable transport, a transport error, OR the base
-   *     branch has no native merge queue at all (a Mergify/plain-merge repo — see #556). A
+   *     branch has no native merge queue at all (a Mergify/plain-merge repo — see #556; on a Mergify
+   *     repo `app/mergifyDeparture.ts` turns an observed eviction into `false`, #2006). A
    *     perpetually-null entry on such a repo must NOT read as an eviction, so the classifier stays
    *     conservative and leaves the `landedWaitTimeout` human backstop to cover a never-lands wedge. */
   mergeQueueEntry: boolean | null;
@@ -6159,6 +6161,104 @@ export function isMergeGroupFailureConclusion(conclusion: string | null | undefi
   return conclusion === "failure" || conclusion === "timed_out";
 }
 
+type QueueFailureReader = (path: string, raw?: boolean) => Promise<string | null>;
+
+/** The ONE transport for merge-queue failure evidence (native merge groups and Mergify batches). */
+function queueFailureReader(token: string): QueueFailureReader {
+  return async (path, raw = false) => {
+    if (await useGh()) {
+      const opts = { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 };
+      try {
+        return await runGh(["api", path], opts);
+      } catch (err) {
+        // Newer `gh` refuses to print a response holding ANSI escapes (every Actions job log) without
+        // this flag, which older versions reject as unknown — so opt in only when gh asks for it.
+        if (!(err instanceof Error) || !err.message.includes("--allow-escape-sequences")) throw err;
+        return await runGh(["api", "--allow-escape-sequences", path], opts);
+      }
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.fetch-merge-group-failures",
+      headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.text();
+  };
+}
+
+/** One failed job's evidence: its failure annotations plus the error-bearing part of its log ("" when
+ *  neither is readable). */
+async function jobFailureEvidence(get: QueueFailureReader, repo: string, jobId: number | string | undefined): Promise<string> {
+  // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+  // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+  // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+  const parts: string[] = [];
+  // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+  // the evidence already read from earlier pages.
+  const all: unknown[] = [];
+  for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+    let batch: unknown;
+    try {
+      const text = await get(`repos/${repo}/check-runs/${jobId}/annotations?per_page=100&page=${page}`);
+      if (text === null) break;
+      batch = JSON.parse(text);
+    } catch {
+      break;
+    }
+    if (!Array.isArray(batch)) break;
+    all.push(...batch);
+    if (batch.length < 100) break;
+  }
+  // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+  // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+  const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
+  if (ann !== "") parts.push(ann);
+  try {
+    const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${jobId}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
+    if (log !== "") parts.push(log);
+  } catch {
+    // best-effort: the check name alone still drives the decision
+  }
+  return parts.join("\n");
+}
+
+/** Issue #2006: the evidence behind a MERGIFY eviction. The failing checks ran on Mergify's draft batch
+ * PR, so they are read by the job links Mergify reports — never from this PR's head. A check without a
+ * readable Actions job of THIS repo keeps its name with an empty excerpt: it still counts. */
+export async function fetchLinkedCheckFailures(
+  repo: string,
+  checks: readonly { name: string; url?: string }[],
+  token: string,
+): Promise<{ name: string; excerpt: string; url?: string; workflowId?: string }[]> {
+  const get = queueFailureReader(token);
+  const workflows = new Map<string, string | null>();
+  const workflowOf = async (runId: string): Promise<string | null> => {
+    const known = workflows.get(runId);
+    if (known !== undefined) return known;
+    let id: string | null = null;
+    try {
+      const run: unknown = JSON.parse((await get(`repos/${repo}/actions/runs/${runId}`)) ?? "null");
+      const wf = typeof run === "object" && run !== null ? Reflect.get(run, "workflow_id") : null;
+      if (typeof wf === "number") id = String(wf);
+    } catch {
+      // best-effort: without it only the trial-merge refinement is unavailable
+    }
+    workflows.set(runId, id);
+    return id;
+  };
+  const out: { name: string; excerpt: string; url?: string; workflowId?: string }[] = [];
+  for (const { name, url } of checks) {
+    const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)(?:[?#].*)?$/.exec(url ?? "");
+    const own = m !== null && m[1].toLowerCase() === repo.toLowerCase() ? m : null;
+    const excerpt = own === null ? "" : await jobFailureEvidence(get, repo, own[3]);
+    const workflowId = own === null ? null : await workflowOf(own[2]);
+    if (excerpt === "") console.warn(`[merge-group] ${repo} Mergify check ${name}: failure evidence unavailable`);
+    out.push({ name, excerpt, ...(url !== undefined ? { url } : {}), ...(workflowId !== null ? { workflowId } : {}) });
+  }
+  return out;
+}
+
 /** The failing checks of the newest failed merge group run since `since` that is THIS PR's own
  * group (`gh-readonly-queue/<base>/pr-<N>-…`, issue #1391). A failure that cannot be associated with
  * this PR's enqueue answers `null` (unknown) — never a repository-wide fallback: an unrelated group's
@@ -6170,16 +6270,7 @@ export async function fetchMergeGroupFailures(
   since: string | null,
   token: string,
 ): Promise<{ failures: { name: string; excerpt: string; url?: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
-  const get = async (path: string, raw = false): Promise<string | null> => {
-    if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
-    if (!token) return null;
-    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.fetch-merge-group-failures",
-      headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!r.ok) throw await githubHttpErrorFrom(r);
-    return await r.text();
-  };
+  const get = queueFailureReader(token);
   // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
   // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
   // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
@@ -6225,37 +6316,7 @@ export async function fetchMergeGroupFailures(
     for (const job of jobs) {
       if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
-      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
-      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
-      const parts: string[] = [];
-      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
-      // the evidence already read from earlier pages.
-      const all: unknown[] = [];
-      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
-        let batch: unknown;
-        try {
-          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
-          if (text === null) break;
-          batch = JSON.parse(text);
-        } catch {
-          break;
-        }
-        if (!Array.isArray(batch)) break;
-        all.push(...batch);
-        if (batch.length < 100) break;
-      }
-      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
-      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
-      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
-      if (ann !== "") parts.push(ann);
-      try {
-        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
-        if (log !== "") parts.push(log);
-      } catch {
-        // best-effort: the check name alone still drives the decision
-      }
-      const excerpt = parts.join("\n");
+      const excerpt = await jobFailureEvidence(get, repo, job.id);
       if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
       failures.push({
         name: job.name,
@@ -6495,7 +6556,8 @@ function dropPassingSubtestHeadings(lines: string[]): string[] {
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const raw = log
+  // ANSI colours would split the file names attribution matches on.
+  const raw = stripVTControlCharacters(log)
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));

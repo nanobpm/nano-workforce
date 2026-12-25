@@ -1114,6 +1114,16 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   `squash`). GitHub auto-enqueues on merge-queue-required branches → the process
   waits for `merge-landed` (poller detects the landed PR). Every attempt is
   recorded in the `merges` audit table.
+- **Mergify queue evictions (#2006)** — a repo whose land method is `mergify-queue`
+  has no native queue membership to read, so the poller (and the landing-timeout
+  probe) reads the JSON payload in Mergify's own status comment
+  (`app/mergifyDeparture.ts`). A `dequeued` state newer than the loop's own enqueue,
+  written by the Mergify app on a still-open PR, takes the native eviction path:
+  failure attribution, then a retry or a fix round, under the same cycle cap. The
+  failing checks ran on Mergify's draft batch PR, so their logs are read through the
+  job links in Mergify's report; when Mergify saw the PR fail alone on the base, the
+  failure is the PR's own. A dequeue command from a person escalates; anything
+  missing or malformed is indeterminate and keeps waiting.
 - **Escalation** — a conflict or a failing gate raises the same
   `pr.persist-escalation` worker as the review stage (status `escalated`), answered
   via the native `wait-merge-answer` `userTask` (the same `completeUserTask` door as

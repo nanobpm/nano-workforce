@@ -27,7 +27,7 @@ import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
-import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -36,6 +36,7 @@ import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headR
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
+import { type MergifyDeparture, observeMergifyDeparture, postLoopDequeue } from "./mergifyDeparture.ts";
 import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, reconcileStrandedDepsWaiters, reevaluateOverlapOrdering, withDependencyLock } from "./overlapOrdering.ts";
 import { planTaskDeps, planTasks } from "./plan.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";
@@ -1387,7 +1388,7 @@ export async function pollMerges(
             cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
             nativeMembership: () => nativeMergeArmed(repo, number, token),
             readComments: () => listIssueComments(repo, Number(number), token),
-            postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+            postComment: (body) => postLoopDequeue(data, prKey, async () => (await enqueueViaComment(repo, number, token, body)).ok),
             since: outstanding.since,
           }),
         (ev) => recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${ev.detail})`, now(), outstanding.generation),
@@ -1411,7 +1412,7 @@ export async function pollMerges(
       // landing/mergeability timer re-arming meanwhile) is never cleared by this stale withdrawal.
       // No outstanding entry → an explicit empty-generation sentinel, never legacy unscoped semantics.
       const observedGeneration = queueObservationGeneration(await data.table("merges", "id").find({ pr_key: prKey }));
-      const st = await fetchPrState(repo, number, token, { withMergeQueue: true });
+      let st = await fetchPrState(repo, number, token, { withMergeQueue: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal FIRST (reusing `st`): a queued PR merged out-of-band lands
       // (`merge-landed` → mark-merged); one CLOSED out-of-band without merging can never land, so the
@@ -1451,7 +1452,7 @@ export async function pollMerges(
               cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
               nativeMembership: () => nativeMergeArmed(repo, number, token),
               readComments: () => listIssueComments(repo, Number(number), token),
-              postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+              postComment: (body) => postLoopDequeue(data, prKey, async () => (await enqueueViaComment(repo, number, token, body)).ok),
               since: heldOutstanding?.since,
             }),
           (ev) => recordDequeued(data, prKey, `withdrawn: merge intent withdrawn (autoMerge=false) (${ev.detail})`, now(), heldGeneration),
@@ -1478,6 +1479,18 @@ export async function pollMerges(
       // lock; if one is pending, pull it from the merge queue and re-arm (`merge-evicted` →
       // arm-merge), where `pr.merge`'s land-time dependency check parks it at `wait-deps`.
       const pendingDep = await withDependencyLock(prKey, () => firstPendingDependency(data, prKey, token));
+      // Issue #2006: a Mergify repo has no native membership to probe — read the departure from
+      // Mergify's own status comment. The app's own dequeue for a still-pending dependency is left to
+      // the withdrawal below, which records it as such.
+      const departure = await observeMergifyDeparture(
+        {
+          loadProtocol: () => loadMergeProtocolChecked(repo, token),
+          readComments: () => listIssueComments(repo, Number(number), token),
+          readRows: () => data.table("merges", "id").find({ pr_key: prKey }),
+        },
+        st,
+      );
+      if (departure !== null && !(pendingDep !== null && departure.ownDequeue)) st = { ...st, mergeQueueEntry: false };
       // An already-observed queue departure is classified FIRST (issue #1465 review): a person's
       // removal during a pending dependency must reach the removal classification below, not be
       // recorded as a dependency withdrawal and re-queued once the dependency clears. The same
@@ -1537,7 +1550,7 @@ export async function pollMerges(
               cancelAutoMerge: () => cancelPendingAutoMerge(repo, number, token),
               nativeMembership: () => nativeMergeArmed(repo, number, token),
               readComments: () => listIssueComments(repo, Number(number), token),
-              postComment: async (body) => (await enqueueViaComment(repo, number, token, body)).ok,
+              postComment: (body) => postLoopDequeue(data, prKey, async () => (await enqueueViaComment(repo, number, token, body)).ok),
               since: depSince,
             }),
           (ev) => recordDequeued(data, prKey, `${DEPENDENCY_WITHDRAWAL_PREFIX}${pendingDep} open (${ev.detail})`, now(), observedGeneration),
@@ -1591,7 +1604,7 @@ export async function pollMerges(
         // effects the landed probe also applies.
         let skew: ClassifiedEviction | null | typeof MERGE_GROUP_PENDING;
         try {
-          const c = await classifyMergeGroupEviction(data, pr, st, token);
+          const c = await classifyMergeGroupEviction(data, pr, st, token, undefined, departure);
           // Our own withdrawal recorded since the pre-check above: the next pass replays it (issue #1886).
           if (isWithdrawalReplay(c)) continue;
           skew = c;
@@ -1695,6 +1708,9 @@ export async function classifyMergeGroupEviction(
   st: PrState,
   token: string,
   readRemovals: (repo: string, number: number | string, token: string) => Promise<QueueRemovalEvent[] | null> = fetchMergeQueueRemovals,
+  /** Issue #2006: a departure read from Mergify's status comment. It carries its own removal event and
+   *  failing checks, so neither GitHub's removal timeline nor `merge_group` runs are consulted. */
+  departure: MergifyDeparture | null = null,
 ): Promise<ClassifiedEviction | typeof MERGE_GROUP_PENDING | typeof WITHDRAWAL_REPLAY | null> {
   const { repo, number, pr_key: prKey } = pr;
   const merges = data.table("merges", "id");
@@ -1712,7 +1728,7 @@ export async function classifyMergeGroupEviction(
   // Issue #1465: read WHY the queue dropped it. A person's removal is never re-queued behind them —
   // record a `manual` decision so the waiting_merge pass escalates. Unreadable (null / thrown) is NOT
   // "no removal": fail closed — callers defer (poller) or escalate (landed probe).
-  const events = await readRemovals(repo, number, token).catch(() => null);
+  const events = departure !== null ? [departure.event] : await readRemovals(repo, number, token).catch(() => null);
   // PR #1925 review: a withdrawal recorded WHILE the timeline was read must still win — re-check
   // before ANY classification AND before failing closed on an unreadable timeline (the app's own
   // withdrawal needs no removal reason). The manual path re-checks once more inside the writer's lock.
@@ -1754,11 +1770,15 @@ export async function classifyMergeGroupEviction(
       lockKey: prKey,
       // Re-read inside the per-PR lock: the pre-lock snapshot may predate a concurrent insert.
       readRows: () => merges.find({ pr_key: prKey }),
-      fetchFailures: (s) => fetchMergeGroupFailures(repo, number, s, token),
+      fetchFailures: async (s) =>
+        departure === null
+          ? await fetchMergeGroupFailures(repo, number, s, token)
+          : { failures: await fetchLinkedCheckFailures(repo, departure.checks, token), group: `removal:${departure.event.createdAt}` },
       prFiles: () => fetchPrFiles(repo, number, token, 30_000),
       headFailingChecks: (sha) => fetchCommitFailingChecks(repo, sha, token),
       // Issue #1474: the live trial-merge runner — this PR's head merged with the current base alone.
       trialMergeAlone: (checks, head) => fetchTrialMergeAlone(repo, number, checks, head, token),
+      failedAlone: departure?.failedAlone === true,
       otherPrFiles: async () => {
         const out: string[][] = [];
         for (const status of ["queued", "merging", "waiting_merge"]) {
@@ -1871,7 +1891,7 @@ export const QUEUED_WITHOUT_ENTRY_WINDOW_MS = 20 * 60_000;
 /** Pure (issue #1474): a `queued` PR that is still "waiting" by {@link queuedVerdict} but has had no
  *  confirmed merge-queue entry for longer than {@link QUEUED_WITHOUT_ENTRY_WINDOW_MS} since its last
  *  enqueue attempt (`since`). A Mergify-landed repo has no native queue (its entry is never probed),
- *  so it is exempt — its own `landedWaitTimeout` backstop applies. */
+ *  so it is exempt — `observeMergifyDeparture` (issue #2006) sees its evictions instead. */
 export function queuedWithoutEntryOverdue(
   st: Pick<PrState, "merged" | "mergeQueueEntry">,
   since: string | null | undefined,
