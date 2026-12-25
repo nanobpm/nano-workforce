@@ -1071,7 +1071,10 @@ export async function releaseRepoLock(
     const guard = pk ? ` AND ("process_key" IS NULL OR "process_key" = ?)` : "";
     // A park only parks a LIVE row (never revives a final release); a final release also finalises a parked one.
     const target = input.park ? PARKED : RELEASED;
-    const from = input.park ? `"state" IN ('held','queued')` : `"state" != '${RELEASED}'`;
+    // A newer park also re-fences an already PARKED row (issue #1362 review: park 200, Retry acquire 300
+    // in flight, second Abandon park 400 — the delayed 300 must not pass the stale fence 200). The replay
+    // check below has already proved this park strictly newer than the recorded fence.
+    const from = input.park ? `"state" IN ('held','queued','${PARKED}')` : `"state" != '${RELEASED}'`;
     // A park stamps the parking job's key as the fence only its later resume acquire can pass.
     const fence = input.park ? `, "park_fence" = ?` : "";
     // Replay fence for the park itself: once a park has been applied, only a STRICTLY newer parking job

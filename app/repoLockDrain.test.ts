@@ -80,4 +80,9 @@ test("the lock-drain escalation is a registered, human-only decision with a depl
 test("lockDrainEscalationQuestion names the repo, with a fallback", () => {
   assert.match(lockDrainEscalationQuestion("owner/repo"), /owner\/repo/);
   assert.match(lockDrainEscalationQuestion(null), /its repository/);
+  // Issue #1362 review: a graph step names itself and says Abandon skips only it.
+  const q = lockDrainEscalationQuestion("owner/repo", "n3");
+  assert.match(q, /step n3/);
+  assert.match(q, /skip this step/);
+  assert.doesNotMatch(q, /abandon the run/);
 });

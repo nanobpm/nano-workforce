@@ -480,6 +480,8 @@ export const ENGINE_MAX_IN_FLIGHT = 8;
  * every further read answers empty and the result is flagged `truncated: true`.
  */
 export const ENGINE_MAX_CALLS = 200;
+/** Budget ceiling for the per-node root variable reads: the rest stays reserved for child-instance reads. */
+export const ENGINE_ROOT_VARS_CEILING = ENGINE_MAX_CALLS - 50;
 
 /** Inner elements of an agent/connector node whose scopes hold its node-local PR result / converge inputs. */
 const PR_SCOPE_SUFFIXES = ["_work", "_task"] as const;
@@ -535,8 +537,9 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
   let calls = 0;
   let inFlight = 0;
   const queue: (() => void)[] = [];
-  return async <T>(read: () => Promise<T[]>): Promise<T[]> => {
-    if (calls >= maxCalls) {
+  /** `ceiling` caps this read below the shared budget, so a bulk read class cannot starve later ones. */
+  return async <T>(read: () => Promise<T[]>, ceiling: number = maxCalls): Promise<T[]> => {
+    if (calls >= Math.min(ceiling, maxCalls)) {
       onCap();
       return [];
     }
@@ -631,7 +634,11 @@ export async function readEngineFacts(
   const [instances, activeElements, rootPages, userTasks, incidents] = await Promise.all([
     limited(() => engine.searchProcessInstances({ processInstanceKeys: [pik] })),
     limited(() => engine.searchElementInstances({ processInstanceKey: pik, state: "ACTIVE" })),
-    Promise.all([...rootNames].map((name) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name })))),
+    // Issue #1362 review: per-node root reads stop at ENGINE_ROOT_VARS_CEILING, keeping a reserve for the
+    // child-instance (claim / lock-drain / human / SLA) task and incident reads below on a wide graph.
+    Promise.all(
+      [...rootNames].map((name) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name }), ENGINE_ROOT_VARS_CEILING)),
+    ),
     limited(() => engine.searchUserTasks({ processInstanceKey: pik, state: "CREATED" })),
     limited(() => engine.searchIncidents({ processInstanceKey: pik, state: "ACTIVE" })),
   ]);

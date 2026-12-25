@@ -19,7 +19,7 @@ import {
   renderProgressMermaid,
   type VariableFact,
 } from "./deliveryGraphProgress.ts";
-import { DELIVERY_CONNECTOR_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_CONNECTOR_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 const PIK = "100";
@@ -1256,4 +1256,24 @@ test("a converge-cell enrollment child's incident surfaces on the calling agent 
   assert.equal(build?.incident?.incidentKey, "inc-enroll");
   assert.equal(build?.incident?.elementId, "n1_enroll");
   assert.equal(build?.state, "failed");
+});
+
+test("issue #1362 review: a wide graph's per-node root reads cannot exhaust the budget before an open lock-drain task is read", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 66; i++) nodes.push({ id: `n${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  const base = pagedEngine({ elements: [], variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? [{ processInstanceKey: "777", state: "ACTIVE" }]
+          : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "777" ? [{ name: "nodeElement", value: JSON.stringify("e3"), scopeKey: "777" }] : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === "777" ? [{ userTaskKey: "u1", elementId: "lock-drain-escalation" }] : []),
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.userTasks.some((t) => t.elementId === "e3_lockDrain"), JSON.stringify(read.userTasks));
 });

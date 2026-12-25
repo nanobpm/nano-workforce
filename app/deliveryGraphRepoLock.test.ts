@@ -719,6 +719,18 @@ test("issue #1362: a graph step's lock wait past lockDrainTimeout escalates; kee
     await app.engine.completeUserTask(task.userTaskKey, { resolution: "wait" });
     await app.engine.drain();
     assertEquals(rowOf(app, stepKey)?.state, "queued", "keep waiting re-enters the wait");
+    // Issue #1362 review: the re-entered wait re-arms the drain timer, so a still-blocked repo escalates AGAIN.
+    type Task = { userTaskKey: string; elementId: string; state?: string };
+    let again: Task | undefined;
+    for (let i = 0; i < 10 && again === undefined; i++) {
+      await app.engine.advanceTime(61_000);
+      await app.engine.drain();
+      again = ((await app.engine.searchUserTasks({})) as Task[]).find((t) => t.elementId === "lock-drain-escalation" && t.state !== "COMPLETED" && t.userTaskKey !== task.userTaskKey);
+    }
+    assert(again, "keep waiting re-armed the drain timeout: a second escalation opened");
+    assertEquals(ran, 0, "still no agent job while blocked");
+    await app.engine.completeUserTask(again.userTaskKey, { resolution: "wait" });
+    await app.engine.drain();
     await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
     await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
     for (let i = 0; i < 20 && ran === 0; i++) {

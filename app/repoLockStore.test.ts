@@ -812,3 +812,20 @@ test("issue #1362 review: a park with NO live row records a fenced parked row; a
   // A later Retry (a job minted after the park) re-queues and is granted.
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "300" })).granted, true);
 });
+
+test("issue #1362 review: a second park advances the fence on an already parked row, so a delayed Retry acquire between them cannot hold", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-1");
+  const rowOf = () => raw.prepare(`SELECT state, park_fence FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string; park_fence: string | null };
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" });
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "400" });
+  assertEquals(rowOf().state, "parked");
+  assertEquals(rowOf().park_fence, "400");
+  // The Retry acquire minted between the two parks lands late: it must not take the lock.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "300" })).granted, false);
+  assertEquals(rowOf().state, "parked");
+  // An older park replayed afterwards cannot rewind the fence.
+  assertEquals((await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "200" })).released, false);
+  assertEquals(rowOf().park_fence, "400");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "500" })).granted, true);
+});
