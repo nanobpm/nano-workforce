@@ -219,6 +219,18 @@ test("#891 an alert is not withdrawn while a job the sweep skipped still backs i
   assertEquals(c.cancelled, ["ESC1"]);
 });
 
+test("#891 a full page of engine jobs is inconclusive: the alert is not withdrawn", async () => {
+  const w = world();
+  w.jobs = [{ ...REVIEW, worker: "" }];
+  await w.run(0, 61);
+  assertEquals(w.created.length, 1);
+  // The sweep skipped the queued job and the one-page confirmation is filled by leased jobs.
+  w.jobs = [];
+  w.engineJobs = Array.from({ length: 100 }, (_, i) => ({ jobKey: `L${i}`, type: REVIEW.type ?? "", state: "CREATED", processInstanceKey: `PL${i}`, worker: "w1" }));
+  await w.sweep(62);
+  assertEquals(w.cancelled, [], "a full page may hide the queued job");
+});
+
 test("#891 an escalation that could not be created is retried by the next sweep", async () => {
   const w = world();
   w.progressAt = iso(0);

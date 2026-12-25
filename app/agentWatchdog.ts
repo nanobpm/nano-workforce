@@ -17,6 +17,7 @@ import { AGENT_SLA_TIMEOUT, agentSlaForJobType, parseAgentSlaOverride, type Reso
 import { type AgentTypeCapacity, buildAgentBudgetReason, humanizeIsoDuration, humanizeMs, observeAgentTypeCapacity } from "./agentSlaEscalation.ts";
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { recordFeatureEscalation } from "./feature.ts";
+import { ENGINE_DEFAULT_PAGE_SIZE } from "./friction.ts";
 import type { JobActivationEvent } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { serialSection } from "./serialTx.ts";
@@ -222,10 +223,11 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       if (alert.job_key) {
         if (seen.has(alert.job_key) || !alert.process_instance_key) return false;
         const jobs = await engine.searchJobs({ processInstanceKey: alert.process_instance_key, state: "CREATED" });
-        return jobs.some((j) => j.jobKey === alert.job_key);
+        return jobs.length >= ENGINE_DEFAULT_PAGE_SIZE || jobs.some((j) => j.jobKey === alert.job_key);
       }
       const queued = await engine.searchJobs({ type: alert.job_type, state: "CREATED" });
-      return queued.some((j) => !j.worker && j.jobKey.length > 0 && !seen.has(j.jobKey));
+      // searchJobs reads one server page: a full page may hide the job, so it proves nothing absent.
+      return queued.length >= ENGINE_DEFAULT_PAGE_SIZE || queued.some((j) => !j.worker && j.jobKey.length > 0 && !seen.has(j.jobKey));
     } catch {
       return true;
     }
