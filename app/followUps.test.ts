@@ -1602,8 +1602,20 @@ test("#1298 review: an auto-accept follow-up in a case variant of the epic's rep
 test("#1298 review: an epic restart holding the launch lock wins over a follow-up's join verdict", async () => {
   await withData(async (data) => {
     seedEpic(data, "o/r#50", null);
+    assertEquals(await followUpJoinsEpic(data, "o/r#50"), "o/r#50");
     const { engine } = capturingEngine();
-    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    let reached!: () => void;
+    const atAdmit = new Promise<void>((r) => (reached = r));
+    const starter = defaultFollowUpStarter(
+      data,
+      engine,
+      async (_repo, base) => {
+        reached();
+        return base;
+      },
+      undefined,
+      async () => ({ probes: [], probeTimeout: null, probePollEvery: null }),
+    );
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
     // A restart holds the epic's launch lock and resets it to planning, as startPlan does.
@@ -1611,10 +1623,36 @@ test("#1298 review: an epic restart holding the launch lock wins over a follow-u
       await held;
       data.source().db.run("UPDATE plans SET status = 'planning' WHERE plan_key = 'o/r#50'");
     });
-    const started = starter.start("o/r#12", "epic/x", false, true, "O/R#50");
+    const started = starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+    // Let the starter run past admission to the contested launch: without the lock it would reach the
+    // join verdict now, while the epic is still finished, and join it.
+    await atAdmit;
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
     release();
     await Promise.all([restart, started]);
     assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+  });
+});
+
+test("#1298 review: a follow-up nominating its own epic is rejected without deadlocking", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null);
+    const { engine } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    let err: unknown = null;
+    await starter.start("O/R#50", "epic/x", false, true, "o/r#50").catch((e) => (err = e));
+    assertStringIncludes(String(err), "is its own epic");
+  });
+});
+
+test("#1298 review: a descendant follow-up dispatched onto the epic's branch without a link is promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    seedLinkRun(data, "o/r#13", "epic/x");
+    data.source().db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r#13','u','linked','o/r#12',NULL,2,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#13"]);
   });
 });
 

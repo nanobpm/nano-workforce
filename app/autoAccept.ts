@@ -866,6 +866,12 @@ export function defaultFollowUpStarter(
     async start(issueRef, baseBranch, autoMerge, converge = true, epicKey = null) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
+      // Issue #1298 review: a member run may nominate its own epic's issue as a follow-up. The epic
+      // cannot join itself, and holding its launch lock around `startFeature` (which takes the same
+      // non-reentrant lock for that key) would deadlock, so a self-epic target is rejected outright.
+      if (epicKey && parsed.planKey.toLowerCase() === epicKey.toLowerCase()) {
+        throw new Error(`auto-accept follow-up ${issueRef}: is its own epic ${epicKey}`);
+      }
       const own = await readinessFor(parsed);
       // Issue #1298 (operator ruling): a follow-up JOINS its epic only once the epic is finished, as a
       // new wave after the last one; it never joins a running epic's current wave. While the epic runs,
