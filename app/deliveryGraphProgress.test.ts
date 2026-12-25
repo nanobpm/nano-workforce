@@ -1339,3 +1339,24 @@ test("PR #1981 review: a type's children past its fixed share still read with th
   const read = await readEngineFacts(engine, PIK, nodes);
   for (let i = 0; i < 31; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${6000 + i}`), `human h${i}'s open task was read`);
 });
+
+test("PR #1981 review: 50 agents' speculative PR reads never starve an 11th open human task", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 50; i++) nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  for (let i = 0; i < 11; i++) nodes.push({ id: `h${i}`, kind: "human", element: `h${i}`, emits: [], dependsOn: [] } as unknown as ResolvedNodeRef);
+  const base = pagedEngine({ elements: [], variables: [] });
+  const cells = Array.from({ length: 11 }, (_, i) => ({ processInstanceKey: String(7000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID ? cells : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      Number(f.processInstanceKey) >= 7000
+        ? [{ name: "nodeElement", value: JSON.stringify(`h${Number(f.processInstanceKey) - 7000}`), scopeKey: String(f.processInstanceKey) }]
+        : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      Number(f.processInstanceKey) >= 7000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "task" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  for (let i = 0; i < 11; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${7000 + i}`), `human h${i}'s open task was read`);
+});

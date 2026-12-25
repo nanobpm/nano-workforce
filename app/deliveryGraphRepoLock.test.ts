@@ -784,7 +784,8 @@ test("PR #1981 review: a grant landing while the drain escalation is open interr
     }
     assertEquals(ran, 1, "the granted step ran without waiting on the human");
     const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
-    assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_slaArm"), "the grant skipped the timed re-acquire");
+    assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_ldReAcq"), "the grant confirms ownership with an untimed acquire");
+    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_slaArm"), "the confirmed grant skipped the timed re-acquire");
     // The testkit keeps listing a cancelled user task, so assert on the gate instance itself.
     type Inst = { processInstanceKey: string; state: string };
     const searchInstances = (app.engine as unknown as { searchProcessInstances: (q: object) => Promise<Inst[]> }).searchProcessInstances;
@@ -799,6 +800,29 @@ test("PR #1981 review: a grant landing while the drain escalation is open interr
   });
 });
 
+test("PR #1981 review: a STALE lock-granted during the drain escalation does not start the step while another run holds the lock", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    // A delayed grant for the step key, while the holder and the exclusive still own the repo.
+    await app.engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: stepKey, variables: { lockGranted: true } });
+    for (let i = 0; i < 10; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 0, "a stale grant never starts the work");
+    assert(rowOf(app, stepKey)?.state !== "held", "the step does not hold the repo");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_lock"), "the stale grant re-entered the lock wait");
+  });
+});
+
 test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {
   const compiled = await compileDeliveryGraphSemantic(oneStep());
   assert(compiled.ok, "compile");
@@ -809,8 +833,12 @@ test("issue #1362: every compiled agent step's lock wait carries the drain bound
   // PR #1981 review: the step keeps listening for its grant while the human decides.
   assert(/<bpmn:subProcess id="n0_ldWrap"[\s\S]*?<bpmn:intermediateCatchEvent id="n0_ldGrant"[\s\S]*?messageRef="Message_lockGranted"[\s\S]*?<\/bpmn:subProcess>/.test(xml), "the gate races the step's grant");
   assert(xml.includes('id="n0_ldWait" name="keep waiting" sourceRef="n0_ldGw" targetRef="n0_lock"'), "keep waiting re-enters the lock wait");
-  // PR #1981 review: a grant during the escalation goes straight to the work (never back into the timed acquire).
-  assert(/<bpmn:sequenceFlow id="n0_ldGo2" name="granted" sourceRef="n0_ldGw" targetRef="n0_slaArm">/.test(xml), "a grant proceeds to the work SLA arm");
+  // PR #1981 review: a grant during the escalation is confirmed by an UNTIMED acquire before the work.
+  assert(/<bpmn:sequenceFlow id="n0_ldGo2" name="granted" sourceRef="n0_ldGw" targetRef="n0_ldReAcq">/.test(xml), "a grant re-checks ownership");
+  assert(/<bpmn:serviceTask id="n0_ldReAcq"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="[^"]+" \/>/.test(xml), "the re-check is a plain acquire (no drain boundary)");
+  assert(!/<bpmn:boundaryEvent[^>]*attachedToRef="n0_ldReAcq"/.test(xml), "outside the drain timer");
+  assert(/<bpmn:sequenceFlow id="n0_ldReGo" name="held" sourceRef="n0_ldReGw" targetRef="n0_slaArm">/.test(xml), "only a confirmed hold proceeds to the work SLA arm");
+  assert(xml.includes('id="n0_ldReWait" name="stale grant" sourceRef="n0_ldReGw" targetRef="n0_lock"'), "a stale grant re-enters the lock wait");
   assert(/<bpmn:callActivity id="n0_lockDrain"[^>]*>(?:(?!<\/bpmn:callActivity>)[\s\S])*<zeebe:input source='="impl"' target="nodeId" \/>/.test(xml), "the gate gets the authored step id");
   assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
   // Issue #1362 review: read from the node's collision-safe lock config, never a bare (emit-shadowable) variable.

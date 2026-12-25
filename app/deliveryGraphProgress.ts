@@ -676,11 +676,13 @@ export async function readEngineFacts(
     if (children.length > affordable) overflow.push({ keys: children.slice(affordable).map((c) => String(c.processInstanceKey)), read });
     for (let i = 0; i < kept.length; i += CHILD_BATCH) await Promise.all(kept.slice(i, i + CHILD_BATCH).map((c) => read(String(c.processInstanceKey))));
   };
-  // Complete lookups only (all CHILD_READS calls fit), under a ceiling that still leaves every CORE root read
-  // its call below ENGINE_ROOT_VARS_CEILING (and the per-node reserve above it); a child that cannot be
-  // read completely is dropped and flags the view truncated.
+  // Complete lookups only (all CHILD_READS calls fit), under a ceiling that still leaves every ESSENTIAL root
+  // read (the seed and each agent's status) its call below ENGINE_ROOT_VARS_CEILING; the speculative PR / PR
+  // URL fallbacks are spent AFTER the open tasks (PR #1981 review: reserving them starved an 11th human
+  // task). A child that cannot be read completely is dropped and flags the view truncated.
+  const essentialNames = 1 + nodes.filter((n) => n.kind === "agent").length;
   const readChildOverflow = async () => {
-    const ceiling = ENGINE_ROOT_VARS_CEILING - coreNames.size;
+    const ceiling = ENGINE_ROOT_VARS_CEILING - essentialNames;
     for (const { keys, read } of overflow) {
       for (let i = 0; i < keys.length; ) {
         const room = Math.floor((ceiling - limited.used()) / CHILD_READS);

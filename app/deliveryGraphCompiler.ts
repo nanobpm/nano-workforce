@@ -3100,6 +3100,7 @@ function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: read
     `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldReWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3193,9 +3194,9 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     // A grant landing while the human decides must not leave a paused step HOLDING the repo (PR #1981
     // review): the gate races the step's `lock-granted` inside a wrapper scoped to its lock key
     // (`featureKey`; a boundary would correlate in the parent scope, where it is unset). A grant
-    // terminates the gate and proceeds STRAIGHT to the work SLA arm: the grant message is published only
-    // after the store marked the row held, so re-entering the timed acquire (whose drain timer could fire
-    // before the acquire job completes) would reopen an escalation for a step already holding the repo.
+    // terminates the gate and confirms ownership with an UNTIMED acquire (`<el>_ldReAcq`) before work:
+    // re-entering the timed acquire could reopen an escalation for a step already holding the repo, and
+    // trusting the message alone would start work on a stale grant.
     `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3278,7 +3279,31 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     flow(`${el}_ldDone`, `${el}_ldWrap`, `${el}_ldGw`),
     `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
     `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
-    `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // PR #1981 review: a `lock-granted` can be STALE (published after the mutex is released, keyed by a
+    // step key a Retry/relaunch reuses), so the grant only triggers a fresh, UNTIMED acquire (outside the
+    // drain timer); the step starts work only when that acquire confirms it holds the lock, else it
+    // re-enters the timed wait.
+    `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_ldReAcq"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:serviceTask id="${el}_ldReAcq" name="Confirm the repo lock">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    `            <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="${grantedInWait}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldGo2</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRa</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:exclusiveGateway id="${el}_ldReGw" name="lock held?" default="${el}_ldReWait">`,
+    `        <bpmn:incoming>${el}_ldRa</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldReGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldReWait</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    flow(`${el}_ldRa`, `${el}_ldReAcq`, `${el}_ldReGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldReGo" name="held" sourceRef="${el}_ldReGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_lock" />`,
     flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
     flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];
