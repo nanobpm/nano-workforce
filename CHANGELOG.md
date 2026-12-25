@@ -1,3 +1,10 @@
+## [0.352.0](https://github.com/nanobpm/nano-workforce/compare/v0.351.0...v0.352.0) (2026-12-25)
+
+### Features
+
+* **convergence:** disable the adversarial-review stage by default ([#2008](https://github.com/nanobpm/nano-workforce/issues/2008)) ([701a624](https://github.com/nanobpm/nano-workforce/commit/701a624bc03e524e1bcd95630d459d8d1a8e5986))
+* **sla:** judge agent jobs by queue, progress and ceiling budgets ([#2002](https://github.com/nanobpm/nano-workforce/issues/2002)) ([001477c](https://github.com/nanobpm/nano-workforce/commit/001477c09296d3f8d6ae2452a6452c4dc56ce4b1)), closes [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891) [#891](https://github.com/nanobpm/nano-workforce/issues/891)
+
 ## [0.351.0](https://github.com/nanobpm/nano-workforce/compare/v0.350.0...v0.351.0) (2026-12-25)
 
 ### Features
