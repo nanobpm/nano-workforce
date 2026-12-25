@@ -291,15 +291,19 @@ async function compiledConvergeCellInputs(calls: Map<string, Set<string>>): Prom
     edges: [],
   });
   assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
-  let found = 0;
+  // PR #1981 review: every process the compiled graph calls is held to its caller's exact inputs — the
+  // converge enrollment AND each agent step's repo-lock drain gate (issue #1362).
+  const found = new Map<string, number>();
   for (const ca of r.bpmn.matchAll(/<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/g)) {
-    if (!/<zeebe:calledElement\b[^>]*\bprocessId="converge-cell"/.test(ca[0])) continue;
-    found++;
-    const set = calls.get("converge-cell") ?? new Set<string>();
+    const called = /<zeebe:calledElement\b[^>]*\bprocessId="([^"]+)"/.exec(ca[0])?.[1];
+    if (called !== "converge-cell" && called !== "lock-drain-gate") continue;
+    found.set(called, (found.get(called) ?? 0) + 1);
+    const set = calls.get(called) ?? new Set<string>();
     for (const i of ca[0].matchAll(/<zeebe:input\b[^>]*\btarget="([^"]+)"/g)) set.add(i[1] ?? "");
-    calls.set("converge-cell", set);
+    calls.set(called, set);
   }
-  assert(found === 1, `expected the compiled enrollment to call converge-cell once, got ${found}`);
+  assert(found.get("converge-cell") === 1, `expected the compiled enrollment to call converge-cell once, got ${found.get("converge-cell") ?? 0}`);
+  assert((found.get("lock-drain-gate") ?? 0) >= 1, "expected the compiled agent step to call lock-drain-gate");
 }
 
 const ENVELOPES = startEnvelopes();

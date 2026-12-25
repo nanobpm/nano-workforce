@@ -8,11 +8,12 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
-import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
+import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
 import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -214,13 +215,26 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   assert(/<bpmn:sequenceFlow id="(\w+)_rtCl" name="re-claim" sourceRef="\1_rtGw" targetRef="\1_clNeed"><bpmn:conditionExpression[^>]*>=if \(is defined\(\1_claimCancelled\) and \1_claimCancelled = true\)/.test(bpmn), "a retry after a claim cancel re-claims");
   assert(/<bpmn:sequenceFlow id="(\w+)_rtSla" sourceRef="\1_rtGw" targetRef="\1_slaArm"/.test(bpmn), "any other retry re-arms the SLA under the held lock");
   assert(!/sourceRef="n0_retry" targetRef="n0_slaArm"/.test(bpmn), "no retry bypasses the claim-cancel check");
+  // PR #1981 review: every path into work clears the cancel flag, so a later Retry never re-waits a held lock.
+  assert(/<bpmn:intermediateThrowEvent id="n0_slaArm"[\s\S]*?<zeebe:output source="=false" target="n0_claimCancelled" \/>[\s\S]*?<\/bpmn:intermediateThrowEvent>/.test(bpmn), "arming work clears the claim-cancel flag");
 
   const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk" });
   assert(prep.ok, "prepare");
-  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock", holdToEnd: false });
+  assertEquals((prep.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: "O/R", runKey: "rk:n0:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT });
   const repoless = await prepareDeliveryGraph(oneStep(), { repoless: true, runKey: "rk" });
   assert(repoless.ok, "prepare repoless");
-  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock", holdToEnd: false });
+  assertEquals((repoless.prepared.nodeInputs.n0 as { lock?: unknown }).lock, { repo: null, runKey: "rk:n0:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT });
+});
+
+test("issue #1362 review: a lockDrainTimeout override is normalised into the step's lock config; a malformed one falls back", async () => {
+  const drainOf = async (lockDrainTimeout: string) => {
+    const prep = await prepareDeliveryGraph(oneStep(), { repository: "O/R", baseBranch: "main", runKey: "rk", lockDrainTimeout });
+    assert(prep.ok, "prepare");
+    return ((prep.prepared.nodeInputs.n0 as { lock?: { drainTimeout?: string } }).lock ?? {}).drainTimeout;
+  };
+  assertEquals(await drainOf("pt2m"), "PT2M");
+  assertEquals(await drainOf("2h"), LOCK_DRAIN_TIMEOUT);
+  assertEquals(await drainOf("  "), LOCK_DRAIN_TIMEOUT);
 });
 
 // ── PR #1363 review ────────────────────────────────────────────────────────────────────────────────
@@ -673,4 +687,195 @@ test("issue #1798: a converge connector that times out hands its hold off on Con
     // The repo is free: an exclusive is granted immediately (no leaked holder).
     assert((await acquireRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl", mode: "exclusive" })).granted, "no leaked hold blocks an exclusive");
   });
+});
+
+// Issue #1362: the step's lock wait is bounded by `lockDrainTimeout`, raising the SAME human-only
+// `lock-drain-escalation` task feature runs raise (#1318), parked in the callable lock-drain-gate.
+async function drainEscalation(app: App, timeout: string): Promise<{ run: Awaited<ReturnType<typeof runDeliveryGraph>>; task: { userTaskKey: string; elementId: string; processInstanceKey?: unknown } }> {
+  await queueExclusive(app);
+  const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main", lockDrainTimeout: timeout });
+  assert(run.ok, JSON.stringify(run));
+  type Task = { userTaskKey: string; elementId: string; state?: string; processInstanceKey?: unknown };
+  let task: Task | undefined;
+  for (let i = 0; i < 10 && task === undefined; i++) {
+    await app.engine.drain();
+    task = ((await app.engine.searchUserTasks({})) as Task[]).find((t) => t.elementId === "lock-drain-escalation" && t.state !== "COMPLETED");
+    if (task === undefined) await app.engine.advanceTime(61_000);
+  }
+  assert(task, "the drain timeout escalated to the human lock-drain task");
+  return { run, task };
+}
+
+test("issue #1362: a graph step's lock wait past lockDrainTimeout escalates; keep waiting re-arms it and a grant resumes", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT2M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    assertEquals(ran, 0, "a timed-out wait dispatches no agent job");
+    assertEquals(rowOf(app, stepKey)?.state, "queued", "the step keeps its queue position while a human decides");
+    await app.engine.completeUserTask(task.userTaskKey, { resolution: "wait" });
+    await app.engine.drain();
+    assertEquals(rowOf(app, stepKey)?.state, "queued", "keep waiting re-enters the wait");
+    // Issue #1362 review: the re-entered wait re-arms the drain timer, so a still-blocked repo escalates AGAIN.
+    type Task = { userTaskKey: string; elementId: string; state?: string };
+    let again: Task | undefined;
+    for (let i = 0; i < 10 && again === undefined; i++) {
+      await app.engine.advanceTime(61_000);
+      await app.engine.drain();
+      again = ((await app.engine.searchUserTasks({})) as Task[]).find((t) => t.elementId === "lock-drain-escalation" && t.state !== "COMPLETED" && t.userTaskKey !== task.userTaskKey);
+    }
+    assert(again, "keep waiting re-armed the drain timeout: a second escalation opened");
+    assertEquals(ran, 0, "still no agent job while blocked");
+    await app.engine.completeUserTask(again.userTaskKey, { resolution: "wait" });
+    await app.engine.drain();
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the re-armed wait resumes on grant");
+  });
+});
+
+test("issue #1362: abandoning a graph step's drain escalation leaves the lock queue and skips the step", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    await app.engine.completeUserTask(task.userTaskKey, { resolution: "abandon" });
+    await app.engine.drain();
+    // The abandon PARKS the row (fenced; see repoLockStore.test.ts); with its skip contract met the step then
+    // ends through its normal release, which finalises the park.
+    assertEquals(rowOf(app, stepKey)?.state, "released", "the abandoned step left the lock queue");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldMark" && f.to === "n0_clSkipCt"), "the abandon skips the step through the skip contract");
+    // Free the repo: the abandoned step must never start its agent job.
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    await app.engine.drain();
+    assertEquals(ran, 0, "an abandoned step dispatches no agent job");
+  });
+});
+
+test("PR #1981 review: a grant landing while the drain escalation is open interrupts it and the step runs (no paused holder)", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the granted step ran without waiting on the human");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_ldReAcq"), "the grant confirms ownership with an untimed acquire");
+    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_slaArm"), "the confirmed grant skipped the timed re-acquire");
+    // The testkit keeps listing a cancelled user task, so assert on the gate instance itself.
+    type Inst = { processInstanceKey: string; state: string };
+    const searchInstances = (app.engine as unknown as { searchProcessInstances: (q: object) => Promise<Inst[]> }).searchProcessInstances;
+    const gate = (await searchInstances.call(app.engine, {})).find((p) => String(p.processInstanceKey) === String(task.processInstanceKey));
+    assertEquals(gate?.state, "TERMINATED", "the grant withdrew the drain escalation");
+    // The worker counted its run on activation; let the job's completion reach the step's release.
+    for (let i = 0; i < 20 && rowOf(app, stepKey)?.state === "held"; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert(rowOf(app, stepKey)?.state !== "held", "the finished step does not keep holding the repo");
+  });
+});
+
+test("PR #1981 review: a STALE lock-granted during the drain escalation does not start the step while another run holds the lock", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    // A delayed grant for the step key, while the holder and the exclusive still own the repo.
+    await app.engine.publishMessage({ name: LOCK_GRANTED_MESSAGE, correlationKey: stepKey, variables: { lockGranted: true } });
+    for (let i = 0; i < 10; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 0, "a stale grant never starts the work");
+    assert(rowOf(app, stepKey)?.state !== "held", "the step does not hold the repo");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_ldWrap"), "the stale grant re-opened the escalation");
+    assert(!flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_lock"), "the stale grant never hides Abandon behind a fresh drain timer");
+  });
+});
+
+test("PR #1981 closer look: a grant whose lock-granted message is lost still ends the drain escalation on the re-check timer", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    // Grant the row directly: no `lock-granted` is ever published.
+    await app.db.open().exec(`DELETE FROM repo_locks WHERE run_key IN ('holder', 'excl')`);
+    await app.db.open().exec(`UPDATE repo_locks SET state = 'held', granted_at = 't' WHERE run_key = ?`, [stepKey]);
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.advanceTime(61_000);
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the re-check picked up the grant and the step ran once");
+    type Inst = { processInstanceKey: string; state: string };
+    const searchInstances = (app.engine as unknown as { searchProcessInstances: (q: object) => Promise<Inst[]> }).searchProcessInstances;
+    const gate = (await searchInstances.call(app.engine, {})).find((p) => String(p.processInstanceKey) === String(task.processInstanceKey));
+    assertEquals(gate?.state, "TERMINATED", "the re-check closed the drain escalation");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldPollGw" && f.to === "n0_ldPe"), "the re-check branch left the wrapper");
+    assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_ldReAcq"), "it confirms ownership like a message grant");
+  });
+});
+
+test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {
+  const compiled = await compileDeliveryGraphSemantic(oneStep());
+  assert(compiled.ok, "compile");
+  const xml = compiled.semanticBpmn;
+  assert(/<bpmn:boundaryEvent id="n0_ldBe"[^>]*attachedToRef="n0_lock">/.test(xml), "drain boundary on the lock subprocess");
+  assert(!/<bpmn:boundaryEvent id="n0_ldBe"[^>]*cancelActivity/.test(xml), "interrupting (the default)");
+  assert(xml.includes(`processId="${LOCK_DRAIN_GATE_PROCESS_ID}"`), "calls the shared lock-drain gate");
+  // PR #1981 review: the step keeps listening for its grant while the human decides.
+  assert(/<bpmn:subProcess id="n0_ldWrap"[\s\S]*?<bpmn:intermediateCatchEvent id="n0_ldGrant"[\s\S]*?messageRef="Message_lockGranted"[\s\S]*?<\/bpmn:subProcess>/.test(xml), "the gate races the step's grant");
+  assert(xml.includes('id="n0_ldWait" name="keep waiting" sourceRef="n0_ldGw" targetRef="n0_lock"'), "keep waiting re-enters the lock wait");
+  // PR #1981 review: a grant during the escalation is confirmed by an UNTIMED acquire before the work.
+  assert(/<bpmn:sequenceFlow id="n0_ldGo2" name="granted" sourceRef="n0_ldGw" targetRef="n0_ldReAcq">/.test(xml), "a grant re-checks ownership");
+  assert(/<bpmn:serviceTask id="n0_ldReAcq"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="[^"]+" \/>/.test(xml), "the re-check is a plain acquire (no drain boundary)");
+  assert(!/<bpmn:boundaryEvent[^>]*attachedToRef="n0_ldReAcq"/.test(xml), "outside the drain timer");
+  assert(/<bpmn:sequenceFlow id="n0_ldReGo" name="held" sourceRef="n0_ldReGw" targetRef="n0_slaArm">/.test(xml), "only a confirmed hold proceeds to the work SLA arm");
+  assert(xml.includes('id="n0_ldReWait" name="stale grant" sourceRef="n0_ldReGw" targetRef="n0_ldWrap"'), "a stale grant re-opens the escalation");
+  assert(/<bpmn:callActivity id="n0_lockDrain"[^>]*>(?:(?!<\/bpmn:callActivity>)[\s\S])*<zeebe:input source='="impl"' target="nodeId" \/>/.test(xml), "the gate gets the authored step id");
+  assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
+  // Issue #1362 review: read from the node's collision-safe lock config, never a bare (emit-shadowable) variable.
+  assert(xml.includes("nodeInputs.n0.lock.drainTimeout"), "timer reads nodeInputs.<el>.lock.drainTimeout");
+  assert(!/is defined\(lockDrainTimeout\)/.test(xml), "no bare lockDrainTimeout read");
+  // The abandon leaves the queue with a fenced park, so a contract Retry can re-acquire.
+  assert(/<bpmn:serviceTask id="n0_ldUnlock"[\s\S]*?target="park"[\s\S]*?<\/bpmn:serviceTask>/.test(xml), "abandon parks the lock row");
 });

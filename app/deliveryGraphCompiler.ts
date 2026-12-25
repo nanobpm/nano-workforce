@@ -68,6 +68,7 @@ import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
 import { redactFreeText } from "./redactText.ts";
 import { AGENT_TASK_NS } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
 
@@ -2736,9 +2737,13 @@ function serviceBodyLines(
         "        <bpmn:extensionElements>",
         "          <zeebe:ioMapping>",
         `            <zeebe:output source="=false" target="${slaExpiredVar}" />`,
+        // Every path into work holds the lock, so a prior claim/lock-drain cancel is cleared HERE (PR #1981
+        // review): a later Retry must not re-enter the lock wait for a step that already holds the repo.
+        `            <zeebe:output source="=false" target="${nodeControlVar(el, "claimCancelled", reservedFlagTargets)}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_ldReGo</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_rtSla</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -2900,7 +2905,7 @@ function serviceBodyLines(
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
     ...agentClaimLines(el, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
-    ...agentLockAcquireLines(el, reservedFlagTargets),
+    ...agentLockAcquireLines(el, nodeId, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
@@ -3031,6 +3036,8 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    // Issue #1362: a lock-drain abandon skips the step through the SAME skip-contract evaluation.
+    `        <bpmn:incoming>${el}_ldSkip</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clCt</bpmn:outgoing>`,
     "      </bpmn:intermediateThrowEvent>",
     flow(`${el}_clCt`, `${el}_clSkipCt`, `${el}_gate`),
@@ -3098,13 +3105,14 @@ function agentLockReleaseEntry(el: string): string {
  * inside a `<el>_lock` subProcess that scopes the lock inputs. A step with no resolved repository
  * (`repoless`) skips straight through. Entered by `<el>_i0`, left by `<el>_lk` (to the work SLA arm),
  * so a Retry (which re-enters at `<el>_slaArm`) keeps the lock it already holds. */
-function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): string[] {
+function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const granted = nodeControlVar(el, "lockGranted", reservedTargets);
   const id = (s: string): string => `${el}_lock${s}`;
   return [
     `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
     `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3164,6 +3172,197 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
     `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
     "      </bpmn:subProcess>",
+    ...agentLockDrainLines(el, nodeId, reservedTargets),
+  ];
+}
+
+/** The shared callable repo-lock drain escalation (`resources/processes/lock-drain-gate.bpmn`, issue #1362):
+ * it parks on the SAME human-only `lock-drain-escalation` task feature.bpmn raises (issue #1318). */
+export const LOCK_DRAIN_GATE_PROCESS_ID = "lock-drain-gate";
+
+/** FEEL: the drain timeout bounding agent step `el`'s repo-lock wait — the runner-seeded (and
+ * `isoDuration`-normalised) `nodeInputs.<el>.lock.drainTimeout`, else {@link LOCK_DRAIN_TIMEOUT} (the same
+ * bound and fallback feature.bpmn's `be_lock_drain` uses). Read from the node's own lock config, never a
+ * bare variable, so an agent emit named `lockDrainTimeout` cannot shadow it. */
+export function agentLockDrainTimeoutFeel(el: string): string {
+  const t = `nodeInputs.${el}.lock.drainTimeout`;
+  return `=if (is defined(${t}) and ${t} != null) then ${t} else "${LOCK_DRAIN_TIMEOUT}"`;
+}
+
+/** Issue #1362: the drainTimeout escalation of an agent step's repo-lock wait. An interrupting timer
+ * boundary on `<el>_lock` calls {@link LOCK_DRAIN_GATE_PROCESS_ID}; the step keeps its queue row while the
+ * human decides. Keep waiting re-enters `<el>_lock` (re-arming the timer); abandon leaves the lock queue
+ * and skips the step through the claim-cancel skip contract (`<el>_clSkipCt`), so a Retry re-enters the
+ * claim + lock acquisition exactly like a Retry after a claim cancel. */
+function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
+  const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
+  const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
+  const grantedInWait = nodeControlVar(el, "lockDrainGranted", reservedTargets);
+  return [
+    `      <bpmn:boundaryEvent id="${el}_ldBe" name="Lock drain timeout" attachedToRef="${el}_lock">`,
+    `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
+    `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockDrainTimeoutFeel(el))}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "      </bpmn:boundaryEvent>",
+    // A grant landing while the human decides must not leave a paused step HOLDING the repo (PR #1981
+    // review): the gate races the step's `lock-granted` inside a wrapper scoped to its lock key
+    // (`featureKey`; a boundary would correlate in the parent scope, where it is unset). A grant
+    // terminates the gate and confirms ownership with an UNTIMED acquire (`<el>_ldReAcq`) before work:
+    // re-entering the timed acquire could reopen an escalation for a step already holding the repo, and
+    // trusting the message alone would start work on a stale grant.
+    `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            ").filter((l) => l.includes('target="featureKey"')),
+    // Wrapper-LOCAL, so the grant message's payload never lands in an agent emit of the same name.
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    // The grant's payload (`lockGranted: true`) is lifted out as the node-unique flag the gateway reads;
+    // the gate's answer path leaves it null, so a stale flag from an earlier escalation is overwritten.
+    `            <zeebe:output ${attr("source", "=if (lockGranted = true) then true else false")} target="${grantedInWait}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldReWait</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
+    `        <bpmn:startEvent id="${el}_ldWs"><bpmn:outgoing>${el}_ldWf</bpmn:outgoing></bpmn:startEvent>`,
+    `        <bpmn:parallelGateway id="${el}_ldFork"><bpmn:incoming>${el}_ldWf</bpmn:incoming><bpmn:outgoing>${el}_ldWi</bpmn:outgoing><bpmn:outgoing>${el}_ldWg</bpmn:outgoing><bpmn:outgoing>${el}_ldWp</bpmn:outgoing></bpmn:parallelGateway>`,
+    `        <bpmn:intermediateCatchEvent id="${el}_ldGrant" name="Lock granted">`,
+    "          <bpmn:extensionElements>",
+    "            <zeebe:ioMapping>",
+    // A grant is never an abandon: clear any stale flag from an earlier escalation of this step.
+    `              <zeebe:output source="=false" target="${abandoned}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldWg</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldGo</bpmn:outgoing>`,
+    `          <bpmn:messageEventDefinition id="${el}_ldGrantDef" messageRef="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" />`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:endEvent id="${el}_ldGe" name="Granted"><bpmn:incoming>${el}_ldGo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldGeT" /></bpmn:endEvent>`,
+    // A grant recorded in repo_locks whose `lock-granted` message is lost must still end the wait (PR #1981
+    // closer look): re-check ownership every LOCK_RECHECK_EVERY with the untimed acquire, as `<el>_lock` does.
+    `        <bpmn:intermediateCatchEvent id="${el}_ldPoll" name="Re-check the lock">`,
+    `          <bpmn:incoming>${el}_ldWp</bpmn:incoming>`,
+    `          <bpmn:incoming>${el}_ldPq</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPa</bpmn:outgoing>`,
+    `          <bpmn:timerEventDefinition id="${el}_ldPollT"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${LOCK_RECHECK_EVERY}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:serviceTask id="${el}_ldPollAcq" name="Check the repo lock">`,
+    "          <bpmn:extensionElements>",
+    `            <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "            <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "              "),
+    '              <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="lockGranted" />',
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldPa</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPr</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `        <bpmn:exclusiveGateway id="${el}_ldPollGw" name="lock granted?" default="${el}_ldPq">`,
+    `          <bpmn:incoming>${el}_ldPr</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPg</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_ldPq</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:endEvent id="${el}_ldPe" name="Granted">`,
+    "          <bpmn:extensionElements>",
+    "            <zeebe:ioMapping>",
+    `              <zeebe:output source="=false" target="${abandoned}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldPg</bpmn:incoming>`,
+    `          <bpmn:terminateEventDefinition id="${el}_ldPeT" />`,
+    "        </bpmn:endEvent>",
+    `  ${flow(`${el}_ldWp`, `${el}_ldFork`, `${el}_ldPoll`)}`,
+    `  ${flow(`${el}_ldPa`, `${el}_ldPoll`, `${el}_ldPollAcq`)}`,
+    `  ${flow(`${el}_ldPr`, `${el}_ldPollAcq`, `${el}_ldPollGw`)}`,
+    `        <bpmn:sequenceFlow id="${el}_ldPg" name="granted" sourceRef="${el}_ldPollGw" targetRef="${el}_ldPe"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockGranted = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `        <bpmn:sequenceFlow id="${el}_ldPq" name="queued" sourceRef="${el}_ldPollGw" targetRef="${el}_ldPoll" />`,
+    `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"')),
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="nodeId" />`,
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    // The gate copies no parent scope (propagateAllParentVariables="false", PR #1981 review), so the
+    // task's candidate group is mapped explicitly rather than inherited with the graph-wide `nodeInputs`.
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationCandidateGroup)) then escalationCandidateGroup else null")} target="escalationCandidateGroup" />`,
+    // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
+    `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldWi</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWo</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `        <bpmn:endEvent id="${el}_ldWe" name="Answered"><bpmn:incoming>${el}_ldWo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldWeT" /></bpmn:endEvent>`,
+    `  ${flow(`${el}_ldWf`, `${el}_ldWs`, `${el}_ldFork`)}`,
+    `  ${flow(`${el}_ldWi`, `${el}_ldFork`, `${el}_lockDrain`)}`,
+    `  ${flow(`${el}_ldWg`, `${el}_ldFork`, `${el}_ldGrant`)}`,
+    `  ${flow(`${el}_ldGo`, `${el}_ldGrant`, `${el}_ldGe`)}`,
+    `  ${flow(`${el}_ldWo`, `${el}_lockDrain`, `${el}_ldWe`)}`,
+    "      </bpmn:subProcess>",
+    `      <bpmn:exclusiveGateway id="${el}_ldGw" name="keep waiting?" default="${el}_ldWait">`,
+    `        <bpmn:incoming>${el}_ldDone</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWait</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldAb</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldGo2</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:serviceTask id="${el}_ldUnlock" name="Leave the repo lock queue">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    // A fenced PARK, not a final release: a stale pre-abandon acquire cannot requeue the row, but a later
+    // contract Retry (a newer acquire job) can, so a skipped step's Retry re-takes the lock.
+    `            <zeebe:input source="=true" target="park" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldAb</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRel</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:intermediateThrowEvent id="${el}_ldMark" name="Mark the step skipped">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output source="=true" target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=${feelStr(AGENT_SKIPPED_STATUS)}`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldRel</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldSkip</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_ldTo`, `${el}_ldBe`, `${el}_ldWrap`),
+    flow(`${el}_ldDone`, `${el}_ldWrap`, `${el}_ldGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
+    `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // PR #1981 review: a `lock-granted` can be STALE (published after the mutex is released, keyed by a
+    // step key a Retry/relaunch reuses), so the grant only triggers a fresh, UNTIMED acquire (outside the
+    // drain timer); the step starts work only when that acquire confirms it holds the lock, else it
+    // re-opens the escalation.
+    `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_ldReAcq"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:serviceTask id="${el}_ldReAcq" name="Confirm the repo lock">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    `            <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="${grantedInWait}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldGo2</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRa</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:exclusiveGateway id="${el}_ldReGw" name="lock held?" default="${el}_ldReWait">`,
+    `        <bpmn:incoming>${el}_ldRa</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldReGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldReWait</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    flow(`${el}_ldRa`, `${el}_ldReAcq`, `${el}_ldReGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldReGo" name="held" sourceRef="${el}_ldReGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // A stale grant re-opens the escalation at once (PR #1981 review): re-entering the timed `<el>_lock`
+    // would hide Abandon behind a fresh drain timeout while another run still holds the repo.
+    `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_ldWrap" />`,
+    flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
+    flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];
 }
 

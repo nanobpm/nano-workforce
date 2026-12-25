@@ -149,8 +149,12 @@ export const READINESS_ESCALATION_ELEMENT = "readiness-escalation";
 export const LOCK_DRAIN_ESCALATION_ELEMENT = "lock-drain-escalation";
 
 /** Pure: the question line for a {@link LOCK_DRAIN_ESCALATION_ELEMENT} task. */
-export function lockDrainEscalationQuestion(repo?: string | null): string {
+export function lockDrainEscalationQuestion(repo?: string | null, step?: string | null): string {
   const r = typeof repo === "string" && repo.trim() ? repo.trim() : "its repository";
+  // Issue #1362 review: a delivery-graph step's Abandon skips only THAT step, so name it (parallel steps
+  // waiting on one repo otherwise raise identical questions).
+  const s = typeof step === "string" && step.trim() ? step.trim() : "";
+  if (s) return `Delivery-graph step ${s} timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon to skip this step (the rest of the graph continues).`;
   return `This run timed out waiting for the repo lock on ${r}: another run still holds it or is ahead in the queue. Keep waiting, or abandon the run.`;
 }
 

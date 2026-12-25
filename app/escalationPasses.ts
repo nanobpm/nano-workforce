@@ -883,7 +883,9 @@ async function reconcileEscalationInboxPass(
         question = await withGateTargetNotes(question, await taskScopedTargets(userTaskKey, "probe", gateTargetsFromProbeVar));
         break;
       case LOCK_DRAIN_ESCALATION_ELEMENT:
-        question = lockDrainEscalationQuestion(subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null);
+        // A delivery-graph step's drain escalation parks in the callable lock-drain-gate (issue #1362),
+        // whose subject resolves to the graph's RUN key: prefer the gate's own `repo` input.
+        question = lockDrainEscalationQuestion((await readInstanceString(engine, processInstanceKey, "repo")) ?? subj?.key?.match(/^([^/#\s]+\/[^/#\s]+)#/)?.[1] ?? null, (await readInstanceString(engine, processInstanceKey, "nodeId")) ?? (await readInstanceString(engine, processInstanceKey, "nodeElement")));
         break;
       case ISSUE_CLAIM_ESCALATION_ELEMENT:
         // A plan-fanout / delivery-graph claim parks in the callable issue-claim-gate instance (issue #1668),
