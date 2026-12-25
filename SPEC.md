@@ -1174,7 +1174,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `NANO_PR_AGENT_SLA_TIMEOUT` | PT2H | ISO-8601 liveness bound on an external **agent** service task (see §12.1); seeded as `agentSlaTimeout` at every process start that hosts one. Malformed → default |
 | `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | PT6H | Per-job-type agent ceiling for `senior:feature` (implement) jobs only (issue #1336); seeded as `implementAgentSlaTimeout` and mapped into the implement-cell's `agentSlaTimeout`. An explicit per-run value wins; a size label only ever extends it; capped at PT8H. Malformed → default |
 | `NANO_PR_AGENT_CEILINGS` | — | Per-job-type agent ceilings, `<job type>=<duration>` separated by commas or spaces (e.g. `senior:plan=PT3H`), each capped at PT8H. A malformed entry is ignored (issue #891, §12.1) |
-| `NANO_PR_AGENT_QUEUE_LIMIT` | PT1H | How long an agent job may wait for a worker before the capacity escalation (§12.1). Malformed or zero → default |
+| `NANO_PR_AGENT_QUEUE_LIMIT` | PT1H | How long an agent job may wait for a worker before the capacity escalation (§12.1). Malformed or zero → default. Delivery-graph nodes are not covered yet: they keep their own queue-wait timer (https://github.com/nanobpm/nano-workforce/issues/2003). |
 | `NANO_PR_AGENT_PROGRESS_LIMIT` | PT30M | How long a claimed agent job may make no progress before it escalates (§12.1). Malformed or zero → default |
 
 ### 12.1 Agent-task liveness SLA (issue #849)

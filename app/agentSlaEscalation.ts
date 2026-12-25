@@ -153,6 +153,8 @@ export function buildAgentBudgetReason(input: {
   repeatedCall: string | null;
   repeatCount: number;
   checkpoint: WipCheckpoint | null;
+  /** The checkpoint could not be checked (unreadable, or the checkout repository is uncertain). */
+  checkpointUnchecked?: boolean;
   now: string;
   recovery: string;
 }): string {
@@ -170,7 +172,9 @@ export function buildAgentBudgetReason(input: {
       (input.progressAt ? `Last progress: ${input.progressAt}, ~${span(input.progressAt)} ago.` : "Its progress could not be observed.");
   const checkpoint = input.checkpoint
     ? ` Latest WIP checkpoint: \`${input.checkpoint.ref}\` (${input.checkpoint.sha.slice(0, 10)}${input.checkpoint.committedAt ? `, ${input.checkpoint.committedAt}` : ""}); resume from it.`
-    : " No WIP checkpoint was found.";
+    : input.checkpointUnchecked
+      ? " The WIP checkpoint could not be checked."
+      : " No WIP checkpoint was found.";
   return `${lead}${loop}${checkpoint} ${input.recovery}`;
 }
 
@@ -337,11 +341,14 @@ async function judgeClaimedJob(
   let limit = judge();
   if (limit === null || limit === "queue") return null;
   let checkpoint: WipCheckpoint | null = null;
+  let checkpointUnchecked = false;
   if (progress?.element_instance_key && input.checkpoint) {
     try {
       checkpoint = await input.checkpoint(progress.element_instance_key);
     } catch {
+      // Unknown is never "absent": no no-progress verdict on that basis.
       if (limit === "progress") return null;
+      checkpointUnchecked = true;
     }
     const at = checkpoint?.committedAt ?? null;
     if (at !== null && progressAt !== null && Date.parse(at) > Date.parse(progressAt)) {
@@ -361,6 +368,7 @@ async function judgeClaimedJob(
     repeatedCall: progress?.repeated_call ?? null,
     repeatCount: progress?.repeat_count ?? 0,
     checkpoint,
+    checkpointUnchecked,
     now,
     recovery: "",
   }).trimEnd();

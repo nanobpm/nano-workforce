@@ -155,7 +155,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     sla: nodeElement === null && explicit === null ? sla : currentCeiling(sla, source, jobType),
     source,
     ...(attempt.status === "found" ? { currentWorker: attempt.worker } : {}),
-    checkpoint: (elementInstanceKey) => readWipCheckpoint(app.engine, { processInstanceKey: pik, elementInstanceKey }, process.env.GITHUB_TOKEN ?? ""),
+    checkpoint: (elementInstanceKey) => readWipCheckpoint(app.engine, { processInstanceKey: pik, elementInstanceKey, deliveryNode: nodeElement !== null }, process.env.GITHUB_TOKEN ?? ""),
     starved: job.variables.starved === true,
     // The injected app clock (virtual under the testkit, live in production) — never wall-clock, so
     // `now` shares the time base of the ledger's `activated_at` and the engine's timers.

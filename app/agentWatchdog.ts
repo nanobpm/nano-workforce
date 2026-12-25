@@ -227,6 +227,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     const existing = await db(() => agentBudgetAlerts(data).get(id));
     if (limit === "ceiling" && isDelivered(existing)) return limit;
     let checkpoint: WipCheckpoint | null = null;
+    let checkpointUnchecked = false;
     try {
       checkpoint = await readCheckpoint(
         engine,
@@ -236,6 +237,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     } catch (err) {
       log(`checkpoint of job ${j.jobKey} unreadable: ${errorText(err)}`);
       if (limit === "progress") return isDelivered(existing) ? limit : null;
+      checkpointUnchecked = true;
     }
     if (checkpoint?.committedAt && progressAt !== null && Date.parse(checkpoint.committedAt) > Date.parse(progressAt)) {
       progressAt = checkpoint.committedAt;
@@ -260,6 +262,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
         repeatedCall: j.progress.repeated_call,
         repeatCount: j.progress.repeat_count,
         checkpoint,
+        checkpointUnchecked,
         now,
         recovery:
           `Process instance ${j.job.processInstanceKey ?? "unknown"}, task ${j.job.elementId ?? "unknown"}. The job has NOT been cancelled. ` +

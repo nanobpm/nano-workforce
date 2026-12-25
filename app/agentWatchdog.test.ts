@@ -7,6 +7,7 @@ import { recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
 import { agentJobProgress } from "./agentProgress.ts";
 import { deliveryNodeSlaCheck } from "./agentSlaEscalation.ts";
+import { CheckpointRepoUncertainError } from "./wipCheckpoint.ts";
 import { BUDGET_CHECKED_TASKS, createAgentWatchdog, hasOwnBudgetCheck, OBSERVATION_GAP_MS } from "./agentWatchdog.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import type { WipCheckpoint } from "./wipCheckpoint.ts";
@@ -132,6 +133,18 @@ test("#891 a WIP checkpoint is progress, and an unreadable one defers the verdic
   await w.sweep(53);
   assertStringIncludes(String(w.created[0]?.question), "refs/nano/wip/E1");
   assertEquals((await agentBudgetAlerts(w.data).get("J1:progress"))?.checkpoint_ref, "refs/nano/wip/E1");
+});
+
+test("#891 an uncertain checkout repository is an unknown checkpoint: no no-progress verdict, and the ceiling says so", async () => {
+  const w = world();
+  w.progressAt = iso(0);
+  w.checkpoint = async () => { throw new CheckpointRepoUncertainError("the checkout (f/r) differs from the run's repository (o/r)"); };
+  await w.run(0, 119);
+  assertEquals(w.created.length, 0);
+  await w.sweep(121);
+  assertEquals(w.created.length, 1);
+  assertStringIncludes(String(w.created[0].question), "Ceiling reached");
+  assertStringIncludes(String(w.created[0].question), "could not be checked");
 });
 
 test("#891 the escalation is withdrawn when the job progresses again", async () => {
