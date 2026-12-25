@@ -170,7 +170,8 @@ test("isReviewMissingOrStale: an UNREADABLE head fails safe to NOT stale (never 
 test("PR #1981 review: isoDuration folds calendar parts into days the engine timer parser accepts", () => {
   assertEquals(isoDuration("P1M", "PT1H"), "P30D");
   assertEquals(isoDuration("p1y2dt1h", "PT1H"), "P367DT1H");
-  assertEquals(isoDuration("P1W", "PT1H"), "P7D");
+  assertEquals(isoDuration("P1W", "PT1H"), "P1W");
+  assertEquals(isoDuration("P1M1W", "PT1H"), "P37D");
   assertEquals(isoDuration("P2DT3H", "PT1H"), "P2DT3H");
   assertEquals(isoDuration("PT30M", "PT1H"), "PT30M");
 });

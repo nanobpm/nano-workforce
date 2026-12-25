@@ -39,7 +39,7 @@ import {
   startPlan,
 } from "./plan.ts";
 import { type ReadinessProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
-import { isoDurationToMs } from "./reviewWait.ts";
+import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** Derive the `capability` readiness probe for ONE inbound inter-epic edge: it goes green when the
  * producer epic (`depends_on_plan_key`) has published a release of `package` whose provenance carries
@@ -225,8 +225,11 @@ export function withEpicGate(
   env: Record<string, string | undefined> = process.env,
 ): { probes: ReadinessProbe[]; probeTimeout: string | null; probePollEvery: string | null } {
   const gate = deriveEpicSchedule([epicKey], edges, env).dependents[0];
-  if (!gate) return { probes: [...readiness.probes], probeTimeout: readiness.probeTimeout, probePollEvery: readiness.probePollEvery };
-  const probeTimeout = readiness.probeTimeout && isoLonger(readiness.probeTimeout, gate.probeTimeout) ? readiness.probeTimeout : gate.probeTimeout;
+  // Normalise the follow-up's own bound through the canonical validator so a year/month part is folded
+  // into days and never reaches the engine as a timer (PR #1981: `P1Y` would fire at once).
+  const own = readiness.probeTimeout ? isoDuration(readiness.probeTimeout, readiness.probeTimeout) : null;
+  if (!gate) return { probes: [...readiness.probes], probeTimeout: own, probePollEvery: readiness.probePollEvery };
+  const probeTimeout = own && isoLonger(own, gate.probeTimeout) ? own : gate.probeTimeout;
   const probePollEvery = readiness.probePollEvery && !isoLonger(readiness.probePollEvery, gate.probePollEvery) ? readiness.probePollEvery : gate.probePollEvery;
   return { probes: [...readiness.probes, ...gate.probes], probeTimeout, probePollEvery };
 }
