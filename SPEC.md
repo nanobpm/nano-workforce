@@ -1408,8 +1408,16 @@ with the owning head(s) in the parallel `inheritedHeads` list). D3 escalates
 only when a check regresses under combination: `trialMergeDecision` proceeds when `regressed` is an
 explicit empty list and every failing check is inherited with a non-blank owner, recording the audit row already resolved, and the
 owning head's convergence loop fixes the inherited failure. A missing baseline still escalates (fail
-safe). Still deferred from the autonomy ladder: **shift-left** (a head with red required checks never
-enters the trial) and **auto-remediation** (a `senior:integration-fix` agent fixes and reruns before
+safe).
+
+**Shift-left (issue #1997).** A head with a red required check never enters the trial: `record-wave`
+reads each open head and drops it from `waveOpenHeads` when `headHasRedRequiredChecks` (the same
+`requiredChecksVerdict` / `BLOCKED`-by-checks verdicts `classifyMergeability` gates a merge on,
+evaluated ahead of the draft verdict) holds, listing it in `trialMergeRedHeads`. The head still
+converges through `openedPrs`, where its own loop's `senior:fix-ci` round fixes it; an unreadable head
+stays in the trial. With fewer than two green heads left, the trial is skipped
+(`trialMergeSkipReason: "red-required-checks"`). Still deferred from the autonomy ladder:
+**auto-remediation** (a `senior:integration-fix` agent fixes and reruns before
 a human is parked).
 
 A human escalation is then reserved for its one true case: **two slices that each pass

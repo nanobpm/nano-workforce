@@ -227,3 +227,54 @@ test("trial-merge prompt: the per-head baseline is pinned to the trial's exact b
   assertEquals(prompt.includes("PR CI from an older base is **stale** and is never a baseline"), true);
   assertEquals(prompt.includes("on the trial's exact base SHA (stale or missing\n   evidence and no isolated run), put it in `regressed`"), true);
 });
+
+// Issue #1997: heads with a red required check stay out of the D3 trial merge.
+import type { PrState as RedPrState } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL as RED_DEFAULT_PROTOCOL } from "./mergeProtocol.ts";
+import { headHasRedRequiredChecks } from "./github.ts";
+import { partitionTrialHeads } from "./trialMerge.ts";
+
+function redHeadState(over: Partial<RedPrState> = {}): RedPrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: "CLEAN",
+    failingChecks: 0,
+    failingCheckNames: [],
+    totalChecks: 1,
+    presentCheckNames: ["build"],
+    pendingCheckNames: [],
+    checkGateConclusions: { build: ["SUCCESS"] },
+    isDraft: false,
+    headRefOid: "h1",
+    ...over,
+  };
+}
+
+const buildRequired = { ...RED_DEFAULT_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
+
+test("headHasRedRequiredChecks: a red declared-required check is red, even on a draft", () => {
+  const red = redHeadState({ isDraft: true, mergeStateStatus: "UNSTABLE", failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  assertEquals(headHasRedRequiredChecks(red, buildRequired), true);
+});
+
+test("headHasRedRequiredChecks: a GitHub BLOCKED caused by a failing check is red", () => {
+  assertEquals(headHasRedRequiredChecks(redHeadState({ mergeStateStatus: "BLOCKED", failingChecks: 1, failingCheckNames: ["lint"] })), true);
+});
+
+test("headHasRedRequiredChecks: green, pending and non-required red heads are not red", () => {
+  assertEquals(headHasRedRequiredChecks(redHeadState(), buildRequired), false);
+  assertEquals(headHasRedRequiredChecks(redHeadState({ pendingCheckNames: ["build"], checkGateConclusions: { build: [""] } }), buildRequired), false);
+  assertEquals(headHasRedRequiredChecks(redHeadState({ mergeStateStatus: "UNSTABLE", failingChecks: 1, failingCheckNames: ["optional"] }), buildRequired), false);
+});
+
+test("partitionTrialHeads: red heads are excluded; unreadable heads stay in the trial", async () => {
+  const heads = [1, 2, 3, 4].map((n) => ({ repo: "o/r", prNumber: n }));
+  const verdict: Record<number, boolean | null | "throw"> = { 1: false, 2: true, 3: null, 4: "throw" };
+  const { trial, red } = await partitionTrialHeads(heads, (h) => {
+    const v = verdict[Number(h.prNumber)];
+    return v === "throw" ? Promise.reject(new Error("boom")) : Promise.resolve(v ?? null);
+  });
+  assertEquals(trial.map((h) => h.prNumber), [1, 3, 4]);
+  assertEquals(red.map((h) => h.prNumber), [2]);
+});

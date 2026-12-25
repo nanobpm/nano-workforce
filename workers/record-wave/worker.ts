@@ -15,10 +15,10 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { appendEntry } from "../../app/blackboard.ts";
 import { REPLAN_STATUS, serializeAfter } from "../../app/featurePrerequisite.ts";
-import { fetchPrFiles, fetchPrHead } from "../../app/github.ts";
+import { fetchPrFiles, fetchPrHead, fetchPrState, headHasRedRequiredChecks, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
-import { loadMergeProtocol } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
 import {
   type PlanTask,
@@ -30,7 +30,7 @@ import {
 import { significantFiles } from "../../app/prOverlap.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { parseTaskDelta, readTaskDeltas, recordTaskDelta } from "../../app/taskDelta.ts";
-import { shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
+import { partitionTrialHeads, shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordWaveIn` in plan-fanout.bpmn) — ADR 0040. The
@@ -54,6 +54,9 @@ interface Out extends Record<string, unknown> {
   runTrialMerge: boolean;
   trialMergeWave: number;
   trialMergeSkipReason?: string;
+  /** Heads kept out of the D3 trial because a required check is red (issue #1997): each is fixed by
+   *  its own convergence loop's `senior:fix-ci` round, so the trial only sees individually-green heads. */
+  trialMergeRedHeads: TrialMergeHead[];
   openedPrs: OpenedPr[];
 }
 
@@ -74,7 +77,12 @@ const toWave = (v: unknown): number => {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 };
 
-const handler: AppJobHandler<In, Out> = async (job, app) => {
+/** Injectable GitHub read for the red-required-check gate (tests stub it). */
+export interface RecordWaveDeps {
+  fetchHeadState: (repo: string, prNumber: number | string, token: string) => Promise<PrState | null>;
+}
+
+export const makeHandler = (deps: RecordWaveDeps): AppJobHandler<In, Out> => async (job, app) => {
   const planKey = job.variables.planKey;
   const currentWave = toWave(job.variables.currentWave);
   let waveCount = toWave(job.variables.waveCount);
@@ -249,6 +257,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const stillPendingCurrentWave = (await taskTable.find({ plan_key: planKey }))
     .some((t) => (t.wave ?? 0) === currentWave && t.status === "pending");
   let runTrialMerge = false;
+  let trialMergeRedHeads: TrialMergeHead[] = [];
   let trialMergeSkipReason: string | undefined;
   if (stillPendingCurrentWave) {
     trialMergeSkipReason = "wave-still-pending";
@@ -266,9 +275,30 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       return head;
     }));
     const repo = waveOpenHeads[0]?.repo ?? planKey.split("#")[0];
-    const protocol = await loadMergeProtocol(repo, process.env.GITHUB_TOKEN ?? "");
-    runTrialMerge = shouldRunTrialMerge(waveOpenHeads.length, protocol);
-    if (!runTrialMerge) trialMergeSkipReason = "mergify-queue";
+    const token = process.env.GITHUB_TOKEN ?? "";
+    const protocol = await loadMergeProtocol(repo, token);
+    if (!shouldRunTrialMerge(waveOpenHeads.length, protocol)) {
+      trialMergeSkipReason = "mergify-queue";
+    } else {
+      // Issue #1997 (shift-left): a head with a red required check never enters the trial — the
+      // trial would only re-discover that per-PR defect. It still converges below (`openedPrs`),
+      // where its own loop routes it to `senior:fix-ci`, exactly as `classifyMergeability` gates it.
+      const gated = (await withGithubRequiredChecks(protocol, repo, token)) ?? protocol;
+      const { trial, red } = await partitionTrialHeads(waveOpenHeads, async (head) => {
+        const state = await deps.fetchHeadState(head.repo, head.prNumber, token);
+        return state ? headHasRedRequiredChecks(state, gated) : null;
+      });
+      if (red.length > 0) {
+        app.log.info(`record-wave: kept ${red.length} red-required-check head(s) out of the trial merge`, {
+          planKey,
+          red: red.map((h) => `${h.repo}#${h.prNumber}`),
+        });
+      }
+      trialMergeRedHeads = red;
+      waveOpenHeads = trial;
+      runTrialMerge = shouldRunTrialMerge(trial.length, protocol);
+      if (!runTrialMerge) trialMergeSkipReason = "red-required-checks";
+    }
   }
 
   // D2 conflict-scan (issue #58): derive the merge-exclusion graph (D1/#57) for this wave's
@@ -361,6 +391,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     runTrialMerge,
     trialMergeWave: currentWave,
     trialMergeSkipReason,
+    trialMergeRedHeads,
     openedPrs,
   };
 };
@@ -411,5 +442,7 @@ async function serializeReplans(
   }
   return done;
 }
+
+const handler = makeHandler({ fetchHeadState: (repo, n, token) => fetchPrState(repo, n, token) });
 
 export default retryingGithubWorker(handler);
