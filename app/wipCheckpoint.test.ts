@@ -36,6 +36,10 @@ test("#891 a delivery node's checkpoint is unknown, never absent (its repository
   await assertRejects(() => readWipCheckpoint(engine, { ...job, deliveryNode: true }, "t", neverAsked), CheckpointRepoUncertainError);
 });
 
+test("#891 a job without a task occurrence key has an unknown checkpoint, never absent", async () => {
+  await assertRejects(() => readWipCheckpoint(engine, { ...job, elementInstanceKey: null }, "t", neverAsked), CheckpointRepoUncertainError);
+});
+
 test("#891 a merge agent on a fork has an unknown checkpoint, never absent", async () => {
   const fork = vars({ repo: "o/r", "io.nanobpm.agentTask": { repository: { url: "https://github.com/f/r.git" } } });
   await assertRejects(() => readWipCheckpoint(fork, job, "t", neverAsked), CheckpointRepoUncertainError);

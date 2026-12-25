@@ -7,10 +7,9 @@ import { recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
 import { agentJobProgress } from "./agentProgress.ts";
 import { deliveryNodeSlaCheck } from "./agentSlaEscalation.ts";
-import { CheckpointRepoUncertainError } from "./wipCheckpoint.ts";
+import { CheckpointRepoUncertainError, readWipCheckpoint } from "./wipCheckpoint.ts";
 import { BUDGET_CHECKED_TASKS, createAgentWatchdog, hasOwnBudgetCheck, OBSERVATION_GAP_MS } from "./agentWatchdog.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
-import type { WipCheckpoint } from "./wipCheckpoint.ts";
 
 const MIGRATIONS = readdirSync("db/migrations").filter((f) => f.endsWith(".sql")).sort();
 const MIN = 60_000;
@@ -21,6 +20,8 @@ const REVIEW: JobSearchItem = {
   type: "senior:pr-review", jobKey: "J1", processInstanceKey: "P1", processDefinitionId: "convergence-loop",
   elementId: "review-round", elementInstanceKey: "E1", worker: "w1", state: "CREATED",
 };
+
+const noCheckpoint: typeof readWipCheckpoint = async () => null;
 
 function world(vars: Record<string, unknown> = {}) {
   const { data } = memDataFor(MIGRATIONS);
@@ -33,7 +34,7 @@ function world(vars: Record<string, unknown> = {}) {
     openCall: null as { name: string; startedAt: string } | null,
     /** Simulates an app restart: the in-memory tracker has forgotten the job. */
     trackerForgot: false,
-    checkpoint: async (): Promise<WipCheckpoint | null> => null,
+    checkpoint: noCheckpoint,
     failCreate: false,
     jobs: [REVIEW] as JobSearchItem[],
     /** What a targeted engine read reports (the sweep may have skipped some of these). */
@@ -76,7 +77,7 @@ function world(vars: Record<string, unknown> = {}) {
     escalationSlaTimeout: "PT24H",
     log: () => {},
     now: () => T0 + w.minute * MIN,
-    readCheckpoint: () => w.checkpoint(),
+    readCheckpoint: (...args) => w.checkpoint(...args),
   });
   return w;
 }
@@ -148,6 +149,19 @@ test("#891 an uncertain checkout repository is an unknown checkpoint: no no-prog
   await w.run(0, 119);
   assertEquals(w.created.length, 0);
   await w.sweep(121);
+  assertEquals(w.created.length, 1);
+  assertStringIncludes(String(w.created[0].question), "Ceiling reached");
+  assertStringIncludes(String(w.created[0].question), "could not be checked");
+});
+
+test("#891 a job row without elementInstanceKey is an unknown checkpoint: no no-progress verdict, and the ceiling says so", async () => {
+  const w = world({ repo: "o/r" });
+  w.jobs = [{ ...REVIEW, elementInstanceKey: undefined }];
+  w.progressAt = iso(0);
+  w.checkpoint = readWipCheckpoint;
+  await w.run(0, 119);
+  assertEquals(w.created.length, 0);
+  await w.sweep(120);
   assertEquals(w.created.length, 1);
   assertStringIncludes(String(w.created[0].question), "Ceiling reached");
   assertStringIncludes(String(w.created[0].question), "could not be checked");

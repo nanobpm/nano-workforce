@@ -32,9 +32,10 @@ export async function readProcessVariable(
   }
 }
 
-/** Thrown when the repository the task checked out is not certain, so its checkpoint is UNKNOWN (never
- * "absent"): a delivery node names its repository in task headers, and a merge agent on a fork checks out
- * the fork while `repo` names the base. Callers treat it like an unreadable checkpoint. */
+/** Thrown when the repository the task checked out, or the task occurrence that names the ref, is not
+ * certain, so its checkpoint is UNKNOWN (never "absent"): a delivery node names its repository in task
+ * headers, a merge agent on a fork checks out the fork while `repo` names the base, and a job row can lack
+ * its `elementInstanceKey`. Callers treat it like an unreadable checkpoint. */
 export class CheckpointRepoUncertainError extends Error {}
 
 const repoFromUrl = (url: unknown): string | null =>
@@ -55,15 +56,15 @@ async function jobRepo(engine: Pick<EngineClient, "searchVariables">, processIns
 }
 
 /** The verified checkpoint of one task occurrence, or `null` when it has none. THROWS when that cannot be
- * determined (an unreadable GitHub, or an uncertain checkout repository), so neither is read as "no
- * checkpoint". */
+ * determined (an unreadable GitHub, an uncertain checkout repository, or a missing `elementInstanceKey`),
+ * so none of these is read as "no checkpoint". */
 export async function readWipCheckpoint(
   engine: Pick<EngineClient, "searchVariables">,
   job: { processInstanceKey: string; elementInstanceKey: string | null; deliveryNode?: boolean },
   token: string,
   github: { fetchRefSha: typeof fetchRefSha; readGithubJson: typeof readGithubJson } = { fetchRefSha, readGithubJson },
 ): Promise<WipCheckpoint | null> {
-  if (!job.elementInstanceKey) return null;
+  if (!job.elementInstanceKey) throw new CheckpointRepoUncertainError("the job names no task occurrence (elementInstanceKey)");
   if (job.deliveryNode) throw new CheckpointRepoUncertainError("a delivery node names its repository in task headers");
   const repo = await jobRepo(engine, job.processInstanceKey);
   const ref = wipCheckpointRef(job.elementInstanceKey);
