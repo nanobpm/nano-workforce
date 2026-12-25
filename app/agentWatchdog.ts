@@ -216,6 +216,21 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     await db(() => agentBudgetAlerts(data).update(alert.id, { resolved_at: now }));
   }
 
+  /** Whether a job the sweep did not see still backs `alert` (unknown counts as still open). */
+  async function causeStillOpen(alert: AgentBudgetAlert, seen: ReadonlySet<string>): Promise<boolean> {
+    try {
+      if (alert.job_key) {
+        if (seen.has(alert.job_key) || !alert.process_instance_key) return false;
+        const jobs = await engine.searchJobs({ processInstanceKey: alert.process_instance_key, state: "CREATED" });
+        return jobs.some((j) => j.jobKey === alert.job_key);
+      }
+      const queued = await engine.searchJobs({ type: alert.job_type, state: "CREATED" });
+      return queued.some((j) => !j.worker && j.jobKey.length > 0 && !seen.has(j.jobKey));
+    } catch {
+      return true;
+    }
+  }
+
   async function checkClaimed(j: JudgedJob, activatedAt: string, now: string): Promise<AgentLimit | null> {
     const ceiling = await ceilingOf(j);
     const budgets = { queue: agentQueueLimit(), progress: agentProgressLimit(), ceiling: ceiling.timeout };
@@ -349,6 +364,8 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     for (const alert of await db(() => openAgentBudgetAlerts(data))) {
       if (keep.has(alert.id)) continue;
       try {
+        // Issue #891: offset paging can skip a live job; confirm its cause is gone before withdrawing.
+        if (await causeStillOpen(alert, open)) continue;
         await withdraw(alert, now);
       } catch (err) {
         log(`withdrawing ${alert.id}: ${errorText(err)}`);

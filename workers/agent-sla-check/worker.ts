@@ -11,6 +11,7 @@
 //     loop arms the next timer fire and the job keeps running.
 // Issue #891: a claimed job also expires once it made no progress for its progress limit; the reason
 // names the limit that fired, and `agentSlaCheckpoint` is the WIP checkpoint the resumed job starts from.
+
 import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { deliveryNodeActivationJobType } from "../../app/agentActivationLedger.ts";
 import { recordAgentBudgetVerdict } from "../../app/agentBudgetAlerts.ts";
@@ -19,6 +20,7 @@ import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapac
 import type { AGENT_QUEUE_WAIT_RESULT_VARS, AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
 import { callerInstanceKey } from "../../app/engineCaller.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { serialSection } from "../../app/serialTx.ts";
 import { readWipCheckpoint } from "../../app/wipCheckpoint.ts";
 
 interface In extends Record<string, unknown> {
@@ -65,7 +67,7 @@ export const WATCHED_JOB_STATES = WATCHED_JOB_STATE_TIERS.flat();
  * `absent` (every tier searched and empty — the job is confirmed gone), or `inconclusive` (the search
  * failed, ids were blank, or several jobs share the winning tier). */
 export type WatchedJobAttempt =
-  | { status: "found"; jobKey: string; worker: string | null }
+  | { status: "found"; jobKey: string; worker: string | null; state: string }
   | { status: "absent" }
   | { status: "inconclusive" };
 
@@ -77,13 +79,14 @@ export async function watchedJobAttempt(
   if (processInstanceKey.length === 0 || elementId.length === 0) return { status: "inconclusive" };
   try {
     for (const tier of WATCHED_JOB_STATE_TIERS) {
-      const jobs = (await Promise.all(tier.map((state) => engine.searchJobs({ processInstanceKey, elementId, state })))).flat();
+      const jobs = (await Promise.all(tier.map(async (state) =>
+        (await engine.searchJobs({ processInstanceKey, elementId, state })).map((j) => ({ ...j, state }))))).flat();
       const byKey = new Map(jobs.map((j) => [j.jobKey, j]));
       const live = [...byKey.values()].filter((j) => j.elementId === undefined || j.elementId === elementId);
       if (live.length === 0) continue;
       if (live.length !== 1 || live[0].jobKey.length === 0) return { status: "inconclusive" };
       const worker = typeof live[0].worker === "string" && live[0].worker.length > 0 ? live[0].worker : null;
-      return { status: "found", jobKey: live[0].jobKey, worker };
+      return { status: "found", jobKey: live[0].jobKey, worker, state: live[0].state };
     }
     return { status: "absent" };
   } catch {
@@ -104,6 +107,12 @@ export async function currentWatchedJobKey(
 
 /** Issue #1814: the caller instance of a called `agent-work-sla` child — the shared lookup (issue #1815). */
 export { callerInstanceKey } from "../../app/engineCaller.ts";
+
+/** Issue #891: the engine's lease answer for the SLA check. Only a `CREATED` job's missing worker means
+ * "queued"; a FAILED / ERROR_THROWN attempt has no lease by nature and is never exempt as queued. */
+export function leaseOf(attempt: WatchedJobAttempt): { currentWorker?: string | null } {
+  return attempt.status === "found" && attempt.state === "CREATED" ? { currentWorker: attempt.worker } : {};
+}
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {
   const jobType = typeof job.variables.jobType === "string" ? job.variables.jobType : "";
@@ -154,7 +163,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     jobType,
     sla: nodeElement === null && explicit === null ? sla : currentCeiling(sla, source, jobType),
     source,
-    ...(attempt.status === "found" ? { currentWorker: attempt.worker } : {}),
+    ...leaseOf(attempt),
     checkpoint: (elementInstanceKey) => readWipCheckpoint(app.engine, { processInstanceKey: pik, elementInstanceKey, deliveryNode: nodeElement !== null }, process.env.GITHUB_TOKEN ?? ""),
     starved: job.variables.starved === true,
     // The injected app clock (virtual under the testkit, live in production) — never wall-clock, so
@@ -165,9 +174,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const checkpointRef = verdict.checkpointRef ?? null;
   if (limit && evidence && currentJobKey !== null) {
     try {
-      await recordAgentBudgetVerdict(app.data, {
+      // The shared SQLite queue: never join (and roll back with) another handler's open transaction.
+      await serialSection(() => recordAgentBudgetVerdict(app.data, {
         limit, jobType, jobKey: currentJobKey, processInstanceKey: pik, question: evidence, checkpointRef, now,
-      });
+      }));
     } catch (err) {
       // The escalation still opens, with the generic text.
       app.log.warn("agent-sla-check: verdict not recorded", { pik, jobType, err: String(err) });

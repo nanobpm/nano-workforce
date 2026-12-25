@@ -342,7 +342,12 @@ async function judgeClaimedJob(
   if (limit === null || limit === "queue") return null;
   let checkpoint: WipCheckpoint | null = null;
   let checkpointUnchecked = false;
-  if (progress?.element_instance_key && input.checkpoint) {
+  if (input.checkpoint && !progress?.element_instance_key) {
+    // Issue #891: no progress row yet (e.g. before the first complete watchdog sweep) means the
+    // checkpoint's identity is unknown — never reported as "no checkpoint".
+    if (limit === "progress") return null;
+    checkpointUnchecked = true;
+  } else if (progress?.element_instance_key && input.checkpoint) {
     try {
       checkpoint = await input.checkpoint(progress.element_instance_key);
     } catch {

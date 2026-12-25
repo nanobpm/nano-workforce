@@ -33,6 +33,8 @@ function world(vars: Record<string, unknown> = {}) {
     checkpoint: async (): Promise<WipCheckpoint | null> => null,
     failCreate: false,
     jobs: [REVIEW] as JobSearchItem[],
+    /** What a targeted engine read reports (the sweep may have skipped some of these). */
+    engineJobs: [] as { jobKey: string; type: string; state: string; processInstanceKey: string; worker?: string }[],
     async sweep(minute: number) {
       w.minute = minute;
       for (const j of w.jobs) {
@@ -59,7 +61,8 @@ function world(vars: Record<string, unknown> = {}) {
         f?.name !== undefined && f.name in vars
           ? [{ name: f.name, value: JSON.stringify(vars[f.name]), scopeKey: "P1", processInstanceKey: "P1", isTruncated: false }]
           : [],
-      searchJobs: async () => [],
+      searchJobs: async (f) =>
+        w.engineJobs.filter((j) => (!f?.type || j.type === f.type) && (!f?.processInstanceKey || j.processInstanceKey === f.processInstanceKey) && (!f?.state || j.state === f.state)),
     },
     tracker: {
       get: () => (w.progressAt === null ? undefined : { instance: "i1", progressAt: w.progressAt, repeatCount: w.repeatedCall ? 40 : 0, repeatedCall: w.repeatedCall }),
@@ -188,6 +191,34 @@ test("#891 unclaimed jobs raise ONE capacity escalation per type, cancel nothing
   assertEquals(w.cancelled, ["ESC1"]);
 });
 
+test("#891 an alert is not withdrawn while a job the sweep skipped still backs it", async () => {
+  const w = world();
+  const queued = { ...REVIEW, worker: "" };
+  w.jobs = [queued];
+  await w.run(0, 61);
+  assertEquals(w.created.length, 1);
+  // Offset paging skipped the still-queued job: the capacity alert stays.
+  w.jobs = [];
+  w.engineJobs = [{ jobKey: "J1", type: queued.type ?? "", state: "CREATED", processInstanceKey: "P1" }];
+  await w.sweep(62);
+  assertEquals(w.cancelled, []);
+  w.engineJobs = [];
+  await w.sweep(63);
+  assertEquals(w.cancelled, ["ESC1"]);
+
+  const c = world();
+  c.progressAt = iso(0);
+  await c.run(0, 31);
+  assertEquals(c.created.length, 1);
+  c.jobs = [];
+  c.engineJobs = [{ jobKey: "J1", type: REVIEW.type ?? "", state: "CREATED", processInstanceKey: "P1", worker: "w1" }];
+  await c.sweep(32);
+  assertEquals(c.cancelled, [], "a skipped claimed job keeps its alert");
+  c.engineJobs = [];
+  await c.sweep(33);
+  assertEquals(c.cancelled, ["ESC1"]);
+});
+
 test("#891 an escalation that could not be created is retried by the next sweep", async () => {
   const w = world();
   w.progressAt = iso(0);
@@ -221,6 +252,18 @@ test("#891 a task with its own check is not escalated twice, and its check reads
   // A dead watchdog proves nothing: only the ceiling is left.
   assertEquals((await check(300)).expired, false);
   assertEquals((await check(360)).limit, "ceiling");
+});
+
+test("#891 a ceiling verdict without a progress row reports the checkpoint as unknown, not absent", async () => {
+  const { data } = memDataFor(MIGRATIONS);
+  await recordAgentJobObservation(data, { processInstanceKey: "P1", jobType: "senior:feature", worker: "w1", jobKey: "J1", now: iso(0) });
+  const v = await deliveryNodeSlaCheck(data, {
+    processInstanceKey: "P1", currentJobKey: "J1", activationJobType: "senior:feature", jobType: "senior:feature",
+    sla: "PT6H", currentWorker: "w1", now: iso(361),
+    checkpoint: async (key) => ({ ref: `refs/nano/wip/${key}`, sha: "b".repeat(40), committedAt: null }),
+  });
+  assertEquals([v.expired, v.limit], [true, "ceiling"]);
+  assertStringIncludes(v.reason, "could not be checked");
 });
 
 test("#891 the in-process check never expires a provably queued job, even in starved mode", async () => {
