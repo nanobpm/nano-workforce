@@ -1090,6 +1090,19 @@ export async function releaseRepoLock(
     // Replay fence for the park itself: once a park has been applied, only a STRICTLY newer parking job
     // may park the row again. A delayed duplicate (or an older/keyless/garbled) park release must never
     // re-park the hold its own post-wait resume re-acquired, or regrant would admit conflicting work.
+    // A park never touches a LIVE row another incarnation owns (PR #1981 closer look): a relaunched run's
+    // queued or granted row must not be parked by its predecessor's late park.
+    if (input.park && pk) {
+      const live = (
+        await data
+          .open()
+          .query<{ process_key: string | null }>(
+            `SELECT "process_key" FROM "repo_locks" WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" IN ('held','queued')`,
+            [input.repo, input.runKey],
+          )
+      )[0];
+      if (live && live.process_key != null && String(live.process_key) !== pk) return { released: false, granted: [] };
+    }
     if (input.park && !(await parkReplayAllows(data, input.repo, input.runKey, input.jobKey ?? null))) {
       return { released: false, granted: [] };
     }

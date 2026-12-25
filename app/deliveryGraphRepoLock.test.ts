@@ -824,6 +824,35 @@ test("PR #1981 review: a STALE lock-granted during the drain escalation does not
   });
 });
 
+test("PR #1981 closer look: a grant whose lock-granted message is lost still ends the drain escalation on the re-check timer", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    // Grant the row directly: no `lock-granted` is ever published.
+    await app.db.open().exec(`DELETE FROM repo_locks WHERE run_key IN ('holder', 'excl')`);
+    await app.db.open().exec(`UPDATE repo_locks SET state = 'held', granted_at = 't' WHERE run_key = ?`, [stepKey]);
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.advanceTime(61_000);
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the re-check picked up the grant and the step ran once");
+    type Inst = { processInstanceKey: string; state: string };
+    const searchInstances = (app.engine as unknown as { searchProcessInstances: (q: object) => Promise<Inst[]> }).searchProcessInstances;
+    const gate = (await searchInstances.call(app.engine, {})).find((p) => String(p.processInstanceKey) === String(task.processInstanceKey));
+    assertEquals(gate?.state, "TERMINATED", "the re-check closed the drain escalation");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldPollGw" && f.to === "n0_ldPe"), "the re-check branch left the wrapper");
+    assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_ldReAcq"), "it confirms ownership like a message grant");
+  });
+});
+
 test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {
   const compiled = await compileDeliveryGraphSemantic(oneStep());
   assert(compiled.ok, "compile");

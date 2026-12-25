@@ -861,3 +861,14 @@ test("PR #1981 review: a relaunched graph step's park replaces the PREVIOUS inst
   // The skipped step's delayed first acquire cannot hold the repo for it.
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
 });
+
+test("PR #1981 closer look: a predecessor incarnation's late park never parks the live row its relaunch holds", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-2");
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-2", jobKey: "300" })).granted, true);
+  const res = await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-1", park: true, jobKey: "400" });
+  assertEquals(res.released, false);
+  const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get() as Record<string, string>;
+  assertEquals({ ...row }, { state: "held", process_key: "p-2" });
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "exclusive", processKey: "p-1", jobKey: "500" })).granted, false);
+});
