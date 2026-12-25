@@ -712,6 +712,13 @@ export const ENV_CONTRACTS = {
     semantics:
       "Audience claim requested for the minted access token; the SDK default applies when unset.",
   },
+  CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS: {
+    category: "env",
+    name: "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "oca-js HTTP retry budget, read by the SDK itself (nwf never sets it). Named only by app/engineAuth.test.ts as an ambient key that must NOT reach a client built with an explicit env.",
+  },
   CAMUNDA_TRANSPORT: {
     category: "env",
     name: "CAMUNDA_TRANSPORT",
