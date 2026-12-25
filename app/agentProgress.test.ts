@@ -84,3 +84,17 @@ test("#891 the latest call is open until its result; new activity after a missin
   t.observe("w2", "1", "new instance", at(55));
   assertEquals(t.get("1")?.openCall, null);
 });
+
+test("#891 a repeated call inside a detected loop does not renew the open-call exemption", () => {
+  const t = new AgentProgressTracker();
+  const step = (i: number) => {
+    t.observe("w", "1", call(`c${i}`, { cmd: "ls" }), at(i));
+    t.observe("w", "1", result(`c${i}`, "same"), at(i));
+  };
+  for (let i = 0; i <= LOOP_REPEAT_THRESHOLD; i++) step(i);
+  assertEquals(t.get("1")?.repeatedCall, "bash");
+  t.observe("w", "1", call("again", { cmd: "ls" }), at(40));
+  assertEquals(t.get("1")?.openCall, null, "a known call in a loop is not a new long-running call");
+  t.observe("w", "1", call("new", { cmd: "make" }), at(41));
+  assertEquals(t.get("1")?.openCall, { name: "bash", startedAt: at(41) }, "a genuinely new call keeps its grace");
+});

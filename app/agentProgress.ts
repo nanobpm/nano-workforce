@@ -26,9 +26,11 @@ interface TrackedJob {
   repeatCount: number;
   repeatedCall: string | null;
   recent: string[];
+  /** Call hashes (name+args) of `recent`, so a repeat of a known call is recognised before its result. */
+  recentCalls: string[];
   openCalls: { id: string | undefined; name: string; hash: string }[];
   /** The latest tool call while it has no result and nothing else happened since. */
-  latestCall: { id: string | undefined; name: string; startedAt: string } | null;
+  latestCall: { id: string | undefined; name: string; hash: string; startedAt: string } | null;
 }
 
 export interface ObservedProgress {
@@ -50,13 +52,14 @@ export class AgentProgressTracker {
     if (event.kind === "lifecycle" || (event.kind === "stream-chunk" && chunk.trim() === "")) return;
     let job = this.#jobs.get(jobKey);
     if (!job || job.instance !== instance) {
-      job = { instance, activityAt: at, novelAt: at, repeatCount: 0, repeatedCall: null, recent: [], openCalls: [], latestCall: null };
+      job = { instance, activityAt: at, novelAt: at, repeatCount: 0, repeatedCall: null, recent: [], recentCalls: [], openCalls: [], latestCall: null };
       this.#jobs.set(jobKey, job);
     }
     job.activityAt = at;
     if (event.kind === "tool-call") {
-      job.latestCall = { id: event.callId, name: event.name, startedAt: at };
-      job.openCalls.push({ id: event.callId, name: event.name, hash: digest([event.name, event.args ?? null]) });
+      const hash = digest([event.name, event.args ?? null]);
+      job.latestCall = { id: event.callId, name: event.name, hash, startedAt: at };
+      job.openCalls.push({ id: event.callId, name: event.name, hash });
       if (job.openCalls.length > MAX_OPEN_CALLS) job.openCalls.shift();
     } else if (event.kind === "tool-result") {
       const index = event.callId === undefined
@@ -71,7 +74,11 @@ export class AgentProgressTracker {
         job.repeatedCall = call.name;
       } else {
         job.recent.push(pair);
-        if (job.recent.length > RECENT_PAIRS) job.recent.shift();
+        job.recentCalls.push(call.hash);
+        if (job.recent.length > RECENT_PAIRS) {
+          job.recent.shift();
+          job.recentCalls.shift();
+        }
         job.repeatCount = 0;
         job.repeatedCall = null;
         job.novelAt = at;
@@ -90,12 +97,16 @@ export class AgentProgressTracker {
     const job = this.#jobs.get(jobKey);
     if (!job) return undefined;
     const looping = job.repeatCount >= LOOP_REPEAT_THRESHOLD;
+    // While looping, a repeat of a known call is part of the loop, not a new long-running call: it
+    // must not renew the open-call exemption (`judgeAgentJob`). A genuinely new call keeps it.
+    const call = job.latestCall;
+    const exempt = call !== null && !(looping && job.recentCalls.includes(call.hash));
     return {
       instance: job.instance,
       progressAt: looping ? job.novelAt : job.activityAt,
       repeatCount: job.repeatCount,
       repeatedCall: looping ? job.repeatedCall : null,
-      openCall: job.latestCall ? { name: job.latestCall.name, startedAt: job.latestCall.startedAt } : null,
+      openCall: exempt ? { name: call.name, startedAt: call.startedAt } : null,
     };
   }
 
