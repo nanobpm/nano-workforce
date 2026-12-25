@@ -18,11 +18,15 @@ export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const LOCK = "package-lock.json";
 const SHRINKWRAP = "npm-shrinkwrap.json";
 
+// An extracted pack carries npm-shrinkwrap.json but no package-lock.json: there the shrinkwrap IS the
+// authoritative lock, so prepack reuses it and postpack must keep it.
 export function writeShrinkwrap(root = REPO_ROOT): void {
+  if (!existsSync(join(root, LOCK))) return;
   copyFileSync(join(root, LOCK), join(root, SHRINKWRAP));
 }
 
 export function cleanShrinkwrap(root = REPO_ROOT): void {
+  if (!existsSync(join(root, LOCK))) return;
   rmSync(join(root, SHRINKWRAP), { force: true });
 }
 

@@ -21,6 +21,18 @@ test("writeShrinkwrap copies the lock verbatim and cleanShrinkwrap removes it", 
   }
 });
 
+test("an extracted pack (shrinkwrap, no package-lock.json) keeps its shrinkwrap across prepack/postpack", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nwf-shrinkwrap-extracted-"));
+  try {
+    writeFileSync(join(dir, "npm-shrinkwrap.json"), '{"lockfileVersion":3}\n');
+    writeShrinkwrap(dir);
+    cleanShrinkwrap(dir);
+    assertEquals(readFileSync(join(dir, "npm-shrinkwrap.json"), "utf8"), '{"lockfileVersion":3}\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Packs an isolated copy (never the shared checkout, which other pack tests use concurrently), under a
 // path with a space so the entry-point guard is exercised against URL-encoded `import.meta.url`.
 test("npm pack ships npm-shrinkwrap.json identical to package-lock.json and cleans it up", () => {
