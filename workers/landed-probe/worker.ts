@@ -190,21 +190,44 @@ async function verdict(
   return { landedVerdict: "waiting", landedDetail: NO_DETAIL };
 }
 
-const handler: AppJobHandler<In, Out> = async (job, app) => {
-  const { repo, prNumber, prKey, landedExtensions } = job.variables;
-  const token = process.env.GITHUB_TOKEN ?? "";
+/** The GitHub reads/effects the composed probe performs — injectable so an integration test can race
+ *  the real composition against the poller's withdrawal on a booted app's ledger (issue #1932). */
+export interface LandedProbePorts {
+  fetch: typeof fetchPrState;
+  readComments: CommentsReader;
+  readRemovals?: Parameters<typeof classifyMergeGroupEviction>[4];
+  applyEffects: typeof applyEvictionEffects;
+}
+
+const GITHUB_PORTS: LandedProbePorts = { fetch: fetchPrState, readComments: listIssueComments, applyEffects: applyEvictionEffects };
+
+/** The worker's full composition over a `merges` ledger: classifier, recovery budget and own-withdrawal
+ *  check, exactly as the job handler wires them (the handler only adds the GitHub ports). */
+export async function runLandedProbe(
+  data: Parameters<typeof classifyMergeGroupEviction>[0],
+  job: { repo: string; prNumber: number | string; prKey: string; landedExtensions?: unknown; jobKey: string },
+  token: string,
+  ports: LandedProbePorts = GITHUB_PORTS,
+): Promise<Out> {
+  const { repo, prNumber, prKey } = job;
   const record: EvictionRecorder = async (st) => {
-    const skew = await classifyMergeGroupEviction(app.data, { repo, number: prNumber, pr_key: prKey }, st, token).catch((err) => {
+    const skew = await classifyMergeGroupEviction(data, { repo, number: prNumber, pr_key: prKey }, st, token, ports.readRemovals).catch((err) => {
       if (err instanceof RemovalReasonUnreadableError) throw err;
       return null;
     });
     if (isMergeGroupPending(skew) || isWithdrawalReplay(skew)) return skew;
-    return { classification: skew, mergeStatus: dequeuedMergeStatus((await applyEvictionEffects(repo, prNumber, token, st, skew)).dequeuedAs) };
+    return { classification: skew, mergeStatus: dequeuedMergeStatus((await ports.applyEffects(repo, prNumber, token, st, skew)).dequeuedAs) };
   };
-  const budget = recoveryBudget(app.data.table("merges", "id"), prKey, String(job.jobKey));
-  const merges = app.data.table("merges", "id");
+  const merges = data.table("merges", "id");
+  const budget = recoveryBudget(merges, prKey, job.jobKey);
   const ownWithdrawal: OwnWithdrawalCheck = async () => unpublishedDependencyWithdrawal(await merges.find({ pr_key: prKey }));
-  const out = await probeLanded(repo, prNumber, token, fetchPrState, listIssueComments, Number(landedExtensions ?? 0), record, budget, ownWithdrawal);
+  return probeLanded(repo, prNumber, token, ports.fetch, ports.readComments, Number(job.landedExtensions ?? 0), record, budget, ownWithdrawal);
+}
+
+const handler: AppJobHandler<In, Out> = async (job, app) => {
+  const { repo, prNumber, prKey, landedExtensions } = job.variables;
+  const token = process.env.GITHUB_TOKEN ?? "";
+  const out = await runLandedProbe(app.data, { repo, prNumber, prKey, landedExtensions, jobKey: String(job.jobKey) }, token);
   app.log.info("landed-probe: landing timeout fired — re-read PR state", { prKey, ...out });
   return out;
 };
