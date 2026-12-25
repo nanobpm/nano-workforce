@@ -42,6 +42,10 @@ const safeJson = (v: unknown): string => {
   }
 };
 
+/** True only when the agent itself reported `suite-failed`; a missing/invalid result that
+ *  {@link parseResult} maps to `suite-failed` never earns the inherited-only exception. */
+const explicitSuiteFailed = (v: unknown): boolean => typeof v === "string" && v.trim() === "suite-failed";
+
 function parseResult(v: unknown): TrialMergeResult {
   const s = typeof v === "string" ? v.trim() : "";
   if (s === "clean" || s === "merge-conflict" || s === "suite-failed") return s;
@@ -70,10 +74,33 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     : undefined;
   const summary = slaSummary ?? str(job.variables.summary) ??
     (result === "suite-failed" ? "Trial merge suite failed or returned no machine-readable result" : result);
-  const baseline = { regressed: job.variables.regressed, inherited: job.variables.inherited };
-  const inheritedOnly = !slaJobType && trialInheritedOnly(result, baseline);
+  // Only an explicit, non-SLA `suite-failed` result may carry a baseline; a malformed result or a
+  // timeout keeps escalating whatever stale or partial baseline fields are in scope.
+  const baseline = !slaJobType && explicitSuiteFailed(job.variables.result)
+    ? { failing: job.variables.failing, regressed: job.variables.regressed, inherited: job.variables.inherited }
+    : null;
+  const inheritedOnly = trialInheritedOnly(result, baseline);
+  const trialMergeRed = trialMergeDecision(result, baseline) === "escalate";
   const legacyJobKey = Reflect.get(job, "key");
   const jobKey = job.jobKey ?? (legacyJobKey == null ? null : String(legacyJobKey));
+
+  // Name the regressions first: they are what the human decides on. Inherited failures are context.
+  // Built BEFORE the audit so the operator-facing summary the Tasks inbox reads carries them.
+  let auditSummary = summary;
+  let question: string | undefined;
+  if (trialMergeRed) {
+    const regressed = Array.isArray(job.variables.regressed) && job.variables.regressed.length > 0
+      ? job.variables.regressed
+      : job.variables.failing;
+    const failing = Array.isArray(regressed) && regressed.length > 0
+      ? ` Failing: ${safeJson(regressed).slice(0, 1000)}`
+      : "";
+    const inherited = Array.isArray(job.variables.inherited) && job.variables.inherited.length > 0
+      ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited).slice(0, 500)}`
+      : "";
+    auditSummary = `${summary}${failing}${inherited}`;
+    question = `${auditSummary}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`;
+  }
 
   try {
     await recordTrialMergeAudit(app.data, {
@@ -83,7 +110,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       heads: job.variables.waveOpenHeads,
       conflicts: job.variables.conflicts,
       failing: job.variables.failing,
-      summary,
+      summary: auditSummary,
       jobKey,
       resolved: inheritedOnly,
     });
@@ -91,24 +118,15 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     app.log.error(`record-trial-merge: audit persist failed for ${planKey} wave ${wave}`, { err: String(err) });
   }
 
-  const trialMergeRed = trialMergeDecision(result, slaJobType ? null : baseline) === "escalate";
-  if (!trialMergeRed) return { trialMergeRed, summary };
-
-  // Name the regressions first: they are what the human decides on. Inherited failures are context.
-  const regressed = Array.isArray(job.variables.regressed) && job.variables.regressed.length > 0
-    ? job.variables.regressed
-    : job.variables.failing;
-  const failing = Array.isArray(regressed) && regressed.length > 0
-    ? ` Failing: ${safeJson(regressed).slice(0, 1000)}`
-    : "";
-  const inherited = Array.isArray(job.variables.inherited) && job.variables.inherited.length > 0
-    ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited).slice(0, 500)}`
-    : "";
+  // Clear the baseline in process scope so a later attempt that omits it never reuses this one.
+  const reset = { regressed: null, inherited: null };
+  if (!trialMergeRed) return { trialMergeRed, summary, ...reset };
   return {
     trialMergeRed,
     summary,
+    ...reset,
     task: { id: trialMergeTaskId(wave), title: `Trial merge gate for wave ${wave}` },
-    question: `${summary}${failing}${inherited}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`,
+    question,
   };
 };
 

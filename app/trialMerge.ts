@@ -42,21 +42,43 @@ export interface TrialMergeAuditRow {
 export const TRIAL_MERGE_TASK_PREFIX = "trial-merge-wave-";
 
 /** Issue #129 (tier 2): the trial-merge agent's per-check baseline for a `suite-failed` result.
- *  `regressed` lists checks green on every head alone but red combined (emergent: D3's real
- *  subject); `inherited` lists checks already red on at least one head alone (a per-PR defect the
- *  owning head's convergence loop fixes). Either is null/absent when the agent reported no baseline. */
+ *  `failing` lists every failing check; `regressed` lists checks green on every head alone but red
+ *  combined (emergent: D3's real subject); `inherited` lists checks already red on at least one head
+ *  alone, each as `<check>: <owning head(s)>` (a per-PR defect the owning head's loop fixes). */
 export interface TrialBaseline {
+  failing?: readonly unknown[] | null;
   regressed?: readonly unknown[] | null;
   inherited?: readonly unknown[] | null;
 }
 
-/** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported a
- *  baseline with NO regressed check and at least one inherited one. A missing baseline is never
- *  inherited-only, so an agent that skips the baseline still escalates (fail safe). */
+/** The check named by an `inherited` entry `<check>: <owning head(s)>`, or null when the entry is
+ *  malformed (not a string, no separator, blank check or blank head attribution). */
+export function inheritedCheckName(entry: unknown): string | null {
+  if (typeof entry !== "string") return null;
+  const i = entry.indexOf(":");
+  if (i < 0) return null;
+  const check = entry.slice(0, i).trim();
+  const heads = entry.slice(i + 1).trim();
+  return check && heads ? check : null;
+}
+
+/** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported
+ *  `regressed: []`, a non-empty `failing` list of check names, and a well-formed inherited entry
+ *  (check plus owning head) for EVERY failing check. Anything missing, malformed or uncovered is
+ *  not inherited-only, so the trial escalates (fail safe). */
 export function trialInheritedOnly(result: TrialMergeResult, baseline?: TrialBaseline | null): boolean {
   if (result !== "suite-failed" || !baseline) return false;
-  const { regressed, inherited } = baseline;
-  return Array.isArray(regressed) && regressed.length === 0 && Array.isArray(inherited) && inherited.length > 0;
+  const { failing, regressed, inherited } = baseline;
+  if (!Array.isArray(regressed) || regressed.length !== 0) return false;
+  if (!Array.isArray(failing) || failing.length === 0) return false;
+  if (!Array.isArray(inherited) || inherited.length === 0) return false;
+  const covered = new Set<string>();
+  for (const entry of inherited) {
+    const check = inheritedCheckName(entry);
+    if (check === null) return false;
+    covered.add(check);
+  }
+  return failing.every((f) => typeof f === "string" && f.trim() !== "" && covered.has(f.trim()));
 }
 
 /** Only a `suite-failed` trial with a check that regresses under combination escalates; a failure

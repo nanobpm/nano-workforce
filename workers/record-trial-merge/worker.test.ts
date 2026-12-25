@@ -148,3 +148,85 @@ test("record-trial-merge escalates a suite failure without a baseline (fail safe
   ) as Record<string, unknown>;
   assertEquals(out.trialMergeRed, true);
 });
+
+test("record-trial-merge escalates a malformed result even with an inherited-only baseline (issue #129)", async () => {
+  const { app, inserts } = fakeApp();
+  const out = await handler(
+    {
+      key: 24,
+      variables: {
+        planKey: "o/r#69",
+        currentWave: 1,
+        failing: ["build"],
+        regressed: [],
+        inherited: ["build: red on o/r#199 alone"],
+      },
+    } as any,
+    app as any,
+  ) as Record<string, unknown>;
+  assertEquals(out.trialMergeRed, true);
+  assertEquals((inserts.plan_trial_merges[0] as any).resolved, 0);
+});
+
+test("record-trial-merge escalates when a failing check has no baseline (issue #129)", async () => {
+  const { app } = fakeApp();
+  const out = await handler(
+    {
+      key: 25,
+      variables: {
+        planKey: "o/r#69",
+        currentWave: 1,
+        result: "suite-failed",
+        failing: ["build", "test"],
+        regressed: [],
+        inherited: ["build: red on o/r#199 alone"],
+      },
+    } as any,
+    app as any,
+  ) as Record<string, unknown>;
+  assertEquals(out.trialMergeRed, true);
+});
+
+test("record-trial-merge persists the enriched escalation text as the audit summary (issue #129)", async () => {
+  const { app, inserts } = fakeApp();
+  await handler(
+    {
+      key: 26,
+      variables: {
+        planKey: "o/r#69",
+        currentWave: 1,
+        result: "suite-failed",
+        summary: "combined test red",
+        failing: ["build", "test"],
+        regressed: ["test"],
+        inherited: ["build: red on o/r#199 alone"],
+      },
+    } as any,
+    app as any,
+  );
+  const summary = String((inserts.plan_trial_merges[0] as any).summary);
+  assertStringIncludes(summary, 'Failing: ["test"]');
+  assertStringIncludes(summary, "Inherited");
+});
+
+test("record-trial-merge clears the baseline in process scope after every attempt (issue #129)", async () => {
+  for (const regressed of [[], ["test"]]) {
+    const { app } = fakeApp();
+    const out = await handler(
+      {
+        key: 27,
+        variables: {
+          planKey: "o/r#69",
+          currentWave: 1,
+          result: "suite-failed",
+          failing: ["build"],
+          regressed,
+          inherited: ["build: red on o/r#199 alone"],
+        },
+      } as any,
+      app as any,
+    ) as Record<string, unknown>;
+    assertEquals(out.regressed, null);
+    assertEquals(out.inherited, null);
+  }
+});

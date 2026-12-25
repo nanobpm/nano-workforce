@@ -20,8 +20,18 @@ test("trialMergeDecision only escalates clean-merge suite failures", () => {
 });
 
 test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129)", () => {
-  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: ["build"] }), "proceed");
-  assertEquals(trialMergeDecision("suite-failed", { regressed: ["test"], inherited: ["build"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "proceed");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: ["test"], inherited: ["build: red on o/r#1 alone"] }), "escalate");
+  // Incomplete coverage: `test` has no baseline.
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build", "test"], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
+  // Malformed inherited entries: blank, no head attribution, not a string.
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: [""] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: ["build: "] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { failing: ["build"], regressed: [], inherited: [42] }), "escalate");
+  // No failing list to cover.
+  assertEquals(trialMergeDecision("suite-failed", { failing: [], regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: ["build: red on o/r#1 alone"] }), "escalate");
   assertEquals(trialMergeDecision("suite-failed", { regressed: null, inherited: ["build"] }), "escalate");
   assertEquals(trialMergeDecision("suite-failed", { regressed: [], inherited: [] }), "escalate");
   assertEquals(trialMergeDecision("suite-failed", null), "escalate");

@@ -60,8 +60,9 @@ A `suite-failed` example whose only failure was already red on both heads alone:
 - `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
   array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
 - `inherited` — with `suite-failed`: array of failing checks already red on a head alone, each
-  naming that head. When `regressed` is `[]` and `inherited` is non-empty the wave proceeds without
-  a human.
+  exactly `"<check>: <head(s) it is red on>"` with `<check>` spelled as in `failing`. The wave
+  proceeds without a human only when `regressed` is `[]` and every `failing` check has such an
+  entry; anything else escalates.
 - `summary` — short human-readable result.
 
 <!-- friction-notes:begin -->
