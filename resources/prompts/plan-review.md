@@ -40,6 +40,10 @@ own expectation of the decomposition **from the issues**, then test the plan aga
   siblings be **coarsened into one package** (with a **wave-0 scaffold task** pre-declaring the
   exports map and one subdirectory per slice if the manifest would collide), and name the packages.
 - **Non-self-contained prompt.** A task's `prompt` relies on reasoning the planner kept to itself.
+- **Missing or wrong acceptance kind.** A task's `prompt` has no `Acceptance kind: unit` or
+  `Acceptance kind: integration` line; is marked `unit` although a criterion describes live or
+  integration behaviour; or is marked `integration` without naming the real entrypoint, the test that
+  drives it and the observable outcome. A test through a synthetic or injected client does not count.
 - **Sequencing intent violated.** An ordering the issues state ("X before Y") that the DAG does not
   encode.
 

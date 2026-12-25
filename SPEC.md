@@ -1261,7 +1261,10 @@ Start(issue) → plan → record-plan → implement (parallel MI) → record-res
   via the `plan.md` linked resource (`bindingType: latest`); when a prior review
   rejected the plan, the rejection findings ride `appendPrompt` (an ioMapping over
   `planFindings`) rather than being concatenated in FEEL. The agent reads the issue
-  via `gh` and emits `tasks: [{ id, title, prompt }]`.
+  via `gh` and emits `tasks: [{ id, title, prompt }]`. Each `prompt` states its acceptance kind in
+  its acceptance text: `unit`, or `integration` with the real entrypoint and the test that drives it
+  (live acceptance = live test; synthetic clients don't count). This is prompt guidance, not a
+  `plan_tasks` field; `plan-review.md`, `feature.md` and `conformance.md` carry the matching rules.
 - **`record-plan`** — app worker `pr.record-plan`. Normalizes the tasks (assigns a
   stable `id`/index), writes one `plan_tasks` row each, sets `plans.task_count` and
   status `dispatched`, and **re-emits** the normalized `tasks` so the fan-out

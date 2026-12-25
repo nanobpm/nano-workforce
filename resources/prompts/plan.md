@@ -26,7 +26,9 @@ sub-issue, each prompt carrying the sub-issue's full scope and `Closes #N`) and
 
 - **`subIssueCount` > 0:** follow the "Sub-issue discovery" section appended to this prompt. Emit
   `adoptedTasks` as your tasks (same ids and edges; never add, merge, re-split or remove one), or
-  `{ "tasks": [] }` with a `note` when every sub-issue is closed. On a rejected review keep the set
+  `{ "tasks": [] }` with a `note` when every sub-issue is closed. On the first pass, append each
+  adopted task's acceptance-kind text (see "Acceptance kind" below) to its `prompt`, keeping ids
+  and edges unchanged. On a rejected review keep the set
   1:1 and revise only `prompt`s and `dependsOn` edges (you may add a seam deliverable to one
   task's prompt and point siblings at it). If a finding needs a different sub-issue boundary, say
   it requires a human decomposition change and re-emit the best in-boundary plan. Never edit the
@@ -52,6 +54,21 @@ an independent release cadence, or a different runtime tier. Otherwise use **one
 subpath exports / subdirectories**, landed by a wave-0 scaffold task that pre-declares the full
 exports map so each sibling only adds files in its own subdirectory. Name the justifying consumer
 in any task that does split a package out.
+
+**Acceptance kind.** End every task's `prompt` (adopted sub-issues included) with acceptance text
+that states its kind on its own line:
+
+- `Acceptance kind: unit`: the default. Unit tests can prove every criterion.
+- `Acceptance kind: integration`: any criterion describes **live or integration** behaviour ("`work`
+  connects", "appears in the page", "the command steers the running agent"). Name the **real
+  entrypoint** (the command, server boot or process a user runs), the test that must drive it, and
+  the observable outcome it asserts, e.g. "a real `work` run with a stub credential reaches
+  `supply.count >= 1`". Say that the task is not done until that test is present and passing.
+
+**Live acceptance = live test; synthetic clients don't count.** Stubbing an external dependency or a
+credential is fine; replacing the entrypoint with an injected client is not. If the behaviour is
+opt-in (a flag or credential gate), the test must drive the enabled path. When only the combined
+result of several tasks is live, give the integration test to the task that completes the path.
 
 **Closing keywords in briefs.** Instruct `Closes/Fixes/Resolves #N` only in a slice whose brief
 delivers #N's full stated scope, anchored to that issue ("delivers #N's full stated scope", "every
@@ -87,7 +104,7 @@ Result variables (returned as described in "How to return your result"):
     {
       "id": "short-stable-slug",
       "title": "One-line summary of the slice",
-      "prompt": "Full, self-contained instructions for the implementing agent: what to build, where, acceptance criteria.",
+      "prompt": "Full, self-contained instructions for the implementing agent: what to build, where, acceptance criteria, acceptance kind (unit, or integration with its real entrypoint and test).",
       "dependsOn": ["id-of-a-task-this-one-builds-on"],
       "needs": [
         {
