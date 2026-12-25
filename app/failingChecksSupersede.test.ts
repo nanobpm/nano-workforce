@@ -464,3 +464,12 @@ test("#1985: an unexpanded-name cancellation in the SAME known run as a green jo
   ];
   assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})"]);
 });
+
+test("#1985: a newer cancellation is kept when the other run's same-name job failed before the collapse", () => {
+  const rollup = [
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, completedAt: "2026-01-01T00:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "FAILURE", detailsUrl: RUN_A, completedAt: "2026-01-01T00:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, completedAt: "2026-01-01T00:05:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test"], "run 111 did not succeed, so run 222's cancellation still fails");
+});

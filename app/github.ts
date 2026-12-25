@@ -1935,7 +1935,7 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
       newest.set(key, c);
     }
   }
-  return dropCancelledDuplicateRuns([...newest.values()]);
+  return dropCancelledDuplicateRuns([...newest.values()], rollup);
 }
 
 /** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
@@ -1960,8 +1960,9 @@ function isUnexpandedName(c: RollupEntry): boolean {
  * provable: a DIFFERENT known run of the workflow (run id parsed from `detailsUrl`) succeeded as a
  * whole (every job passed), or, when a compared run id is unknown, its name is an unexpanded
  * expression. A cancelled run with no fully successful sibling run is kept, so it still reads as
- * failing. */
-function dropCancelledDuplicateRuns(runs: RollupEntry[]): RollupEntry[] {
+ * failing. Whole-run success is judged on the ORIGINAL rollup, not the collapsed gates, so a failed
+ * job superseded in the collapse by a newer run's job of the same name still marks its run red. */
+function dropCancelledDuplicateRuns(runs: RollupEntry[], rollup: RollupEntry[]): RollupEntry[] {
   const workflowKey = (c: RollupEntry): string | null =>
     c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
   const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
@@ -1969,7 +1970,7 @@ function dropCancelledDuplicateRuns(runs: RollupEntry[]): RollupEntry[] {
   // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
   // which an unexpanded-name cancellation is the duplicate under test and so not counted against it.
   const groups = new Map<string, Map<string | null, boolean>>();
-  for (const c of runs) {
+  for (const c of rollup) {
     const k = workflowKey(c);
     if (k === null) continue;
     const byRun = groups.get(k) ?? new Map<string | null, boolean>();
@@ -1979,7 +1980,7 @@ function dropCancelledDuplicateRuns(runs: RollupEntry[]): RollupEntry[] {
   // A group is green iff it has at least one counted job and all counted jobs passed.
   for (const [k, byRun] of groups) {
     for (const run of byRun.keys()) {
-      const counted = runs.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      const counted = rollup.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
       byRun.set(run, counted.length > 0 && counted.every(passed));
     }
   }
