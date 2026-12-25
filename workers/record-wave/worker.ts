@@ -443,6 +443,6 @@ async function serializeReplans(
   return done;
 }
 
-const handler = makeHandler({ fetchHeadState: (repo, n, token) => fetchPrState(repo, n, token) });
+const handler = makeHandler({ fetchHeadState: (repo, n, token) => fetchPrState(repo, n, token, { fresh: true }) });
 
 export default retryingGithubWorker(handler);
