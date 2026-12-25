@@ -829,3 +829,35 @@ test("issue #1362 review: a second park advances the fence on an already parked 
   assertEquals(rowOf().park_fence, "400");
   assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-1", jobKey: "500" })).granted, true);
 });
+
+test("PR #1981 review: a park by the CURRENT owner replaces a predecessor's released row; a same-incarnation release stays final", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-2");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'o/r#1', 'shared', 'released', 't', NULL, 'p-1')`).run(REPO);
+  const rowOf = () => raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get() as { state: string; park_fence: string | null; process_key: string };
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-2", park: true, jobKey: "200" });
+  assertEquals({ ...rowOf() }, { state: "parked", park_fence: "200", process_key: "p-2" });
+  // The relaunched step's delayed first acquire (minted before the park) cannot take the repo.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+  assertEquals(rowOf().state, "parked");
+});
+
+test("PR #1981 review: a park from a NON-owner incarnation leaves a predecessor's released row alone", async () => {
+  const { data, raw, engine } = world();
+  feature(raw, "o/r#1", "running", "p-3");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'o/r#1', 'shared', 'released', 't', NULL, 'p-1')`).run(REPO);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "o/r#1", processKey: "p-2", park: true, jobKey: "200" });
+  const row = raw.prepare(`SELECT state, process_key FROM repo_locks WHERE run_key = 'o/r#1'`).get();
+  assertEquals({ ...(row as object) }, { state: "released", process_key: "p-1" });
+});
+
+test("PR #1981 review: a relaunched graph step's park replaces the PREVIOUS instance's released step lock", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  raw.prepare(`INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, granted_at, process_key) VALUES (?, 'g:n0:lock', 'shared', 'released', 't', NULL, 'p-1')`).run(REPO);
+  await releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  const rowOf = () => ({ ...(raw.prepare(`SELECT state, park_fence, process_key FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as object) });
+  assertEquals(rowOf(), { state: "parked", park_fence: "200", process_key: "p-2" });
+  // The skipped step's delayed first acquire cannot hold the repo for it.
+  assertEquals((await acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" })).granted, false);
+});

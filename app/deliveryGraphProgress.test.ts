@@ -21,6 +21,7 @@ import {
 } from "./deliveryGraphProgress.ts";
 import { DELIVERY_CONNECTOR_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
+import { DELIVERY_HUMAN_PROCESS_ID } from "./deliveryHuman.ts";
 
 const PIK = "100";
 const NODES: ResolvedNodeRef[] = [
@@ -1276,4 +1277,45 @@ test("issue #1362 review: a wide graph's per-node root reads cannot exhaust the 
   };
   const read = await readEngineFacts(engine, PIK, nodes);
   assert.ok(read.userTasks.some((t) => t.elementId === "e3_lockDrain"), JSON.stringify(read.userTasks));
+});
+
+test("PR #1981 review: a wide graph's optional facts never crowd out an agent's published status", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 5; i++) {
+    const emits = Array.from({ length: 29 }, (_, k) => ({ name: `out${k}`, required: false }));
+    nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits, dependsOn: [] } as ResolvedNodeRef);
+  }
+  const engine = pagedEngine({ elements: [], variables: [{ name: "e4_status", value: JSON.stringify("skipped"), scopeKey: PIK }] });
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.variables.some((v) => v.name === "e4_status"), "the fifth agent's status was read");
+});
+
+test("PR #1981 review: a burst of drain gates cannot spend the budget a human node's open task needs", async () => {
+  const nodes: ResolvedNodeRef[] = [{ id: "h", kind: "human", element: "h0", emits: [], dependsOn: [] } as unknown as ResolvedNodeRef];
+  for (let i = 0; i < 47; i++) nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  const base = pagedEngine({ elements: [], variables: [] });
+  const gates = Array.from({ length: 47 }, (_, i) => ({ processInstanceKey: String(5000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? gates
+          : f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID
+            ? [{ processInstanceKey: "900", state: "ACTIVE" }]
+            : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "900"
+        ? [{ name: "nodeElement", value: JSON.stringify("h0"), scopeKey: "900" }]
+        : Number(f.processInstanceKey) >= 5000
+          ? [{ name: "nodeElement", value: JSON.stringify(`e${Number(f.processInstanceKey) - 5000}`), scopeKey: String(f.processInstanceKey) }]
+          : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === "900" ? [{ userTaskKey: "uh", elementId: "task" }] : Number(f.processInstanceKey) >= 5000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "lock-drain-escalation" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.userTasks.some((t) => t.userTaskKey === "uh"), "the human node's open task was read");
+  assert.ok(read.userTasks.some((t) => t.elementId.endsWith("_lockDrain")), "drain gates are still attributed");
+  assert.equal(read.truncated, true, "the dropped drain gates mark the read truncated");
 });

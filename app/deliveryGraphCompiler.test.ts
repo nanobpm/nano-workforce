@@ -159,7 +159,8 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
   assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
-  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
+  // (PR #1981 review: plus the agent's lock-drain wrapper racing the gate against the step's grant)
+  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
   // worker (agent → its `senior:*` job; wait → `pr.readiness-probe`; connector → `pr.delivery-connector`)
@@ -2036,8 +2037,8 @@ test("duplicate fact-qualified edges between the same node pair collapse to ONE 
   const srcToB = flows.filter(([, s, t]) => s === "n1" && t === "n0");
   assertEquals(srcToB.length, 1, `expected exactly one src→b flow, got ${JSON.stringify(srcToB.map((m) => m[0]))}`);
   // No parallel gateway is introduced for this de-duplicated pair.
-  // (The agent node's own internal SLA-loop fork `<el>_wfork` is node-local, not a graph gateway.)
-  assert(!/<bpmn:parallelGateway id="(?!n\d+_wfork")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
+  // (The agent node's own internal SLA-loop fork `<el>_wfork` and lock-drain race fork `<el>_ldFork` are node-local, not graph gateways.)
+  assert(!/<bpmn:parallelGateway id="(?!n\d+_(?:wfork|ldFork)")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
 });
 
 test("a non-object / empty body is a clean ok:false, never a throw", async () => {

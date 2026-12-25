@@ -480,8 +480,13 @@ export const ENGINE_MAX_IN_FLIGHT = 8;
  * every further read answers empty and the result is flagged `truncated: true`.
  */
 export const ENGINE_MAX_CALLS = 200;
-/** Budget ceiling for the per-node root variable reads: the rest stays reserved for child-instance reads. */
+/** Budget ceiling for the OPTIONAL per-node root fact reads: the rest stays reserved for the per-node reads after them. */
 export const ENGINE_ROOT_VARS_CEILING = ENGINE_MAX_CALLS - 50;
+/** Per-type budget for task-bearing child instances (claim / lock-drain / human), each costing
+ * {@link CHILD_READS} calls (attribution, task, incident), read {@link CHILD_BATCH} at a time (PR #1981 review). */
+export const CHILD_TYPE_BUDGET = 30;
+const CHILD_READS = 3;
+const CHILD_BATCH = 4;
 
 /** Inner elements of an agent/connector node whose scopes hold its node-local PR result / converge inputs. */
 const PR_SCOPE_SUFFIXES = ["_work", "_task"] as const;
@@ -611,13 +616,16 @@ export async function readEngineFacts(
     return rows;
   };
   // Root facts: one exact-name read per compiled `<element>_<fact>` (plus the PR fallbacks and the seed).
-  const rootNames = new Set<string>(["nodeInputs"]);
-  for (const n of nodes) {
-    for (const f of n.emits) rootNames.add(`${n.element}_${f.name}`);
-    if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) rootNames.add(`${n.element}_${f}`);
-    // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
-    if (n.kind === "agent") rootNames.add(agentStatusVar(n.element));
-  }
+  // PR #1981 review: CORE reads (the seed, every agent's published status, the PR facts) are issued ahead
+  // of the optional published facts, so a wide graph drops optional facts before it reports a completed
+  // skipped agent as `satisfied`.
+  const coreNames = new Set<string>(["nodeInputs"]);
+  const optionalNames = new Set<string>();
+  // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
+  for (const n of nodes) if (n.kind === "agent") coreNames.add(agentStatusVar(n.element));
+  for (const n of nodes) if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) coreNames.add(`${n.element}_${f}`);
+  for (const n of nodes) for (const f of n.emits) if (!coreNames.has(`${n.element}_${f.name}`)) optionalNames.add(`${n.element}_${f.name}`);
+  const rootRead = (name: string, ceiling?: number) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name }), ceiling);
   // The engine may return keys as numbers despite the typed shape; normalise every key to a string so root
   // (`scopeKey === pik`) and node-local (`varsByScope.get(elementInstanceKey)`) lookups share one representation.
   const normEl = (e: ElementInstanceFact): ElementInstanceFact => ({ ...e, elementInstanceKey: String(e.elementInstanceKey) });
@@ -631,14 +639,9 @@ export async function readEngineFacts(
   const scopeVars = async (scopeKey: string) =>
     page(await limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey }))).map(normVar);
 
-  const [instances, activeElements, rootPages, userTasks, incidents] = await Promise.all([
+  const [instances, activeElements, userTasks, incidents] = await Promise.all([
     limited(() => engine.searchProcessInstances({ processInstanceKeys: [pik] })),
     limited(() => engine.searchElementInstances({ processInstanceKey: pik, state: "ACTIVE" })),
-    // Issue #1362 review: per-node root reads stop at ENGINE_ROOT_VARS_CEILING, keeping a reserve for the
-    // child-instance (claim / lock-drain / human / SLA) task and incident reads below on a wide graph.
-    Promise.all(
-      [...rootNames].map((name) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name }), ENGINE_ROOT_VARS_CEILING)),
-    ),
     limited(() => engine.searchUserTasks({ processInstanceKey: pik, state: "CREATED" })),
     limited(() => engine.searchIncidents({ processInstanceKey: pik, state: "ACTIVE" })),
   ]);
@@ -652,7 +655,6 @@ export async function readEngineFacts(
       variables.set(`${v.scopeKey}\u0000${v.name}`, v);
     }
   };
-  for (const rows of rootPages) addVars(page(rows));
 
   // Issue #1668 / PR #1792 review: an agent step's issue claim runs in a CHILD instance
   // (`${ISSUE_CLAIM_GATE_PROCESS_ID}`, called from `<el>_claim`), so its lock-warning escalation and any
@@ -660,6 +662,15 @@ export async function readEngineFacts(
   // attribute their tasks/incidents to the calling node (re-keyed onto `<el>_claim`).
   const childUserTasks: UserTaskFact[] = [];
   const childIncidents: IncidentFact[] = [];
+  // PR #1981 review: each task-bearing child type (claim / lock-drain / human) reads its children's
+  // COMPLETE lookups (attribution + task + incident) in small batches under its own share of the budget,
+  // so a burst of one type (e.g. 47 drain gates) cannot spend the calls every other type's open tasks need.
+  const readChildren = async <C extends { processInstanceKey: string | number }>(children: readonly C[], read: (ck: string) => Promise<void>) => {
+    const affordable = Math.floor(CHILD_TYPE_BUDGET / CHILD_READS);
+    if (children.length > affordable) truncated = true;
+    const kept = children.slice(0, affordable);
+    for (let i = 0; i < kept.length; i += CHILD_BATCH) await Promise.all(kept.slice(i, i + CHILD_BATCH).map((c) => read(String(c.processInstanceKey))));
+  };
   const agentEls = new Set(nodes.filter((n) => n.kind === "agent").map((n) => n.element));
   const claiming = new Set(
     page(activeElements)
@@ -671,9 +682,7 @@ export async function readEngineFacts(
     const children = await limited(() =>
       engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: ISSUE_CLAIM_GATE_PROCESS_ID, state: "ACTIVE" }),
     );
-    await Promise.all(
-      page(children).map(async (child) => {
-        const ck = String(child.processInstanceKey);
+    await readChildren(page(children), async (ck) => {
         const fk = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "featureKey" })))[0];
         const el = claimGateNodeElement(fk?.value, claiming);
         if (el === null) return;
@@ -683,8 +692,7 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
-      }),
-    );
+    });
   }
 
   // Issue #1362: an agent step whose repo-lock wait outlived its drain timeout parks in a CHILD
@@ -694,9 +702,7 @@ export async function readEngineFacts(
   // elements, so a busy graph cannot page a live `_lockDrain` out and drop its task.
   if (agentEls.size > 0) {
     const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: LOCK_DRAIN_GATE_PROCESS_ID, state: "ACTIVE" }));
-    await Promise.all(
-      page(children).map(async (child) => {
-        const ck = String(child.processInstanceKey);
+    await readChildren(page(children), async (ck) => {
         const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
         const el = waitProbeNodeElement(ne?.value, agentEls);
         if (el === null) return;
@@ -706,8 +712,7 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_lockDrain` });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_lockDrain` });
-      }),
-    );
+    });
   }
 
   // Issue #1916: a `human` node's task parks in a CHILD shared `delivery-human` cell (called from
@@ -716,9 +721,7 @@ export async function readEngineFacts(
   const humanEls = new Set(nodes.filter((n) => n.kind === "human").map((n) => n.element));
   if (humanEls.size > 0) {
     const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: DELIVERY_HUMAN_PROCESS_ID, state: "ACTIVE" }));
-    await Promise.all(
-      page(children).map(async (child) => {
-        const ck = String(child.processInstanceKey);
+    await readChildren(page(children), async (ck) => {
         const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
         const el = waitProbeNodeElement(ne?.value, humanEls);
         if (el === null) return;
@@ -728,9 +731,12 @@ export async function readEngineFacts(
         ]);
         for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: deliveryHumanNodeTaskId(el) });
         for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_humanCell` });
-      }),
-    );
+    });
   }
+
+  // The root facts, after every child task read and core-first (PR #1981 review): the limiter counts calls
+  // in issue order, so the seed, statuses and PR facts are spent before any optional published fact.
+  for (const rows of await Promise.all([...coreNames, ...optionalNames].map((name) => rootRead(name, ENGINE_ROOT_VARS_CEILING)))) addVars(page(rows));
 
   // PR #1849 review (issue #1814): an agent node's work-SLA check runs in a CHILD `agent-work-sla`
   // instance called from `<el>_slaCell`, so an incident on its `sla-check` is invisible to the reads

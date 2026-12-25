@@ -2891,7 +2891,7 @@ function serviceBodyLines(
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
     ...agentClaimLines(el, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
-    ...agentLockAcquireLines(el, reservedFlagTargets),
+    ...agentLockAcquireLines(el, nodeId, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
@@ -3091,7 +3091,7 @@ function agentLockReleaseEntry(el: string): string {
  * inside a `<el>_lock` subProcess that scopes the lock inputs. A step with no resolved repository
  * (`repoless`) skips straight through. Entered by `<el>_i0`, left by `<el>_lk` (to the work SLA arm),
  * so a Retry (which re-enters at `<el>_slaArm`) keeps the lock it already holds. */
-function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): string[] {
+function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const granted = nodeControlVar(el, "lockGranted", reservedTargets);
   const id = (s: string): string => `${el}_lock${s}`;
   return [
@@ -3158,7 +3158,7 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
     `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
     "      </bpmn:subProcess>",
-    ...agentLockDrainLines(el, reservedTargets),
+    ...agentLockDrainLines(el, nodeId, reservedTargets),
   ];
 }
 
@@ -3180,7 +3180,7 @@ export function agentLockDrainTimeoutFeel(el: string): string {
  * human decides. Keep waiting re-enters `<el>_lock` (re-arming the timer); abandon leaves the lock queue
  * and skips the step through the claim-cancel skip contract (`<el>_clSkipCt`), so a Retry re-enters the
  * claim + lock acquisition exactly like a Retry after a claim cancel. */
-function agentLockDrainLines(el: string, reservedTargets: readonly string[]): string[] {
+function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
   return [
@@ -3188,20 +3188,57 @@ function agentLockDrainLines(el: string, reservedTargets: readonly string[]): st
     `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
     `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockDrainTimeoutFeel(el))}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
     "      </bpmn:boundaryEvent>",
+    // A grant landing while the human decides must not leave a paused step HOLDING the repo (PR #1981
+    // review): the gate races the step's `lock-granted` inside a wrapper scoped to its lock key
+    // (`featureKey`; a boundary would correlate in the parent scope, where it is unset). A grant
+    // terminates the gate and re-enters `<el>_lock` (keep waiting), whose acquire sees the held row.
+    `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            ").filter((l) => l.includes('target="featureKey"')),
+    // Wrapper-LOCAL, so the grant message's payload never lands in an agent emit of the same name.
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
+    `        <bpmn:startEvent id="${el}_ldWs"><bpmn:outgoing>${el}_ldWf</bpmn:outgoing></bpmn:startEvent>`,
+    `        <bpmn:parallelGateway id="${el}_ldFork"><bpmn:incoming>${el}_ldWf</bpmn:incoming><bpmn:outgoing>${el}_ldWi</bpmn:outgoing><bpmn:outgoing>${el}_ldWg</bpmn:outgoing></bpmn:parallelGateway>`,
+    `        <bpmn:intermediateCatchEvent id="${el}_ldGrant" name="Lock granted">`,
+    "          <bpmn:extensionElements>",
+    "            <zeebe:ioMapping>",
+    // A grant is never an abandon: clear any stale flag from an earlier escalation of this step.
+    `              <zeebe:output source="=false" target="${abandoned}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldWg</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldGo</bpmn:outgoing>`,
+    `          <bpmn:messageEventDefinition id="${el}_ldGrantDef" messageRef="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" />`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:endEvent id="${el}_ldGe" name="Granted"><bpmn:incoming>${el}_ldGo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldGeT" /></bpmn:endEvent>`,
     `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
     "        <bpmn:extensionElements>",
     `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
     ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"')),
     `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="nodeId" />`,
     `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
     // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
     `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
-    `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
-    `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
+    `        <bpmn:incoming>${el}_ldWi</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWo</bpmn:outgoing>`,
     "      </bpmn:callActivity>",
+    `        <bpmn:endEvent id="${el}_ldWe" name="Answered"><bpmn:incoming>${el}_ldWo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldWeT" /></bpmn:endEvent>`,
+    `  ${flow(`${el}_ldWf`, `${el}_ldWs`, `${el}_ldFork`)}`,
+    `  ${flow(`${el}_ldWi`, `${el}_ldFork`, `${el}_lockDrain`)}`,
+    `  ${flow(`${el}_ldWg`, `${el}_ldFork`, `${el}_ldGrant`)}`,
+    `  ${flow(`${el}_ldGo`, `${el}_ldGrant`, `${el}_ldGe`)}`,
+    `  ${flow(`${el}_ldWo`, `${el}_lockDrain`, `${el}_ldWe`)}`,
+    "      </bpmn:subProcess>",
     `      <bpmn:exclusiveGateway id="${el}_ldGw" name="keep waiting?" default="${el}_ldWait">`,
     `        <bpmn:incoming>${el}_ldDone</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ldWait</bpmn:outgoing>`,
@@ -3230,8 +3267,8 @@ function agentLockDrainLines(el: string, reservedTargets: readonly string[]): st
     `        <bpmn:incoming>${el}_ldRel</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ldSkip</bpmn:outgoing>`,
     "      </bpmn:intermediateThrowEvent>",
-    flow(`${el}_ldTo`, `${el}_ldBe`, `${el}_lockDrain`),
-    flow(`${el}_ldDone`, `${el}_lockDrain`, `${el}_ldGw`),
+    flow(`${el}_ldTo`, `${el}_ldBe`, `${el}_ldWrap`),
+    flow(`${el}_ldDone`, `${el}_ldWrap`, `${el}_ldGw`),
     `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
     `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),

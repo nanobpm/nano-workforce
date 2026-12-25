@@ -1020,6 +1020,16 @@ async function ownerIncarnation(data: DataLayer, runKey: string): Promise<string
   return f?.process_key == null ? null : String(f.process_key);
 }
 
+/** The owning incarnation of a lock row's run, UNDER the repo mutex (PR #1981 review): a delivery-graph
+ *  step lock (`<graphRunKey>:<el>:lock`) is owned by its graph run's current instance; any other key by
+ *  {@link ownerIncarnation}. */
+async function lockOwnerIncarnation(data: DataLayer, lockRunKey: string): Promise<string | null> {
+  const graph = graphRunKeyOfLock(lockRunKey);
+  if (graph === null) return ownerIncarnation(data, lockRunKey);
+  const row = (await data.open().query<{ process_key: string | null }>(`SELECT "process_key" FROM "delivery_graph_runs" WHERE "run_key" = ?`, [graph]))[0];
+  return row?.process_key == null ? null : String(row.process_key);
+}
+
 /** Release (idempotently) `runKey`'s lock on `repo` and grant whoever is next. Returns the run keys granted.
  *
  *  `retainWhileChildPrLive` (the feature run's own `lock-release`, issue #1316 review): a feature run
@@ -1098,9 +1108,13 @@ export async function releaseRepoLock(
     if (input.park && res.changed === 0) {
       await data.open().exec(
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key","park_fence") VALUES (?,?,'shared','${PARKED}',?,NULL,?,?)
-         ON CONFLICT("repo","run_key") DO UPDATE SET "state" = '${PARKED}', "park_fence" = excluded."park_fence", "process_key" = COALESCE("repo_locks"."process_key", excluded."process_key")
-         WHERE "repo_locks"."state" = '${ADMITTED}'`,
-        [input.repo, input.runKey, ts, pk, input.jobKey ?? null],
+         ON CONFLICT("repo","run_key") DO UPDATE SET "state" = '${PARKED}', "park_fence" = excluded."park_fence", "process_key" = COALESCE(excluded."process_key", "repo_locks"."process_key")
+         WHERE "repo_locks"."state" = '${ADMITTED}'
+            -- A PREDECESSOR incarnation's final release (a relaunched graph reuses the lock key, PR #1981
+            -- review) is replaced by the CURRENT owner's fenced park, so a delayed pre-park acquire cannot
+            -- requeue it as a new incarnation. A same-incarnation release stays final.
+            OR ("repo_locks"."state" = '${RELEASED}' AND ? AND "repo_locks"."process_key" IS NOT NULL AND "repo_locks"."process_key" != excluded."process_key")`,
+        [input.repo, input.runKey, ts, pk, input.jobKey ?? null, pk != null && (await lockOwnerIncarnation(data, input.runKey)) === pk ? 1 : 0],
       );
     }
     // Operator override (issue #1320): an implicit (legacy) holder has no row to release. Record a

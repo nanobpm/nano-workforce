@@ -766,6 +766,32 @@ test("issue #1362: abandoning a graph step's drain escalation leaves the lock qu
   });
 });
 
+test("PR #1981 review: a grant landing while the drain escalation is open interrupts it and the step runs (no paused holder)", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const { run, task } = await drainEscalation(app, "PT1M");
+    assert(run.ok);
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the granted step ran without waiting on the human");
+    // The testkit keeps listing a cancelled user task, so assert on the gate instance itself.
+    type Inst = { processInstanceKey: string; state: string };
+    const searchInstances = (app.engine as unknown as { searchProcessInstances: (q: object) => Promise<Inst[]> }).searchProcessInstances;
+    const gate = (await searchInstances.call(app.engine, {})).find((p) => String(p.processInstanceKey) === String(task.processInstanceKey));
+    assertEquals(gate?.state, "TERMINATED", "the grant withdrew the drain escalation");
+    assert(rowOf(app, stepKey)?.state !== "held", "the finished step does not keep holding the repo");
+  });
+});
+
 test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {
   const compiled = await compileDeliveryGraphSemantic(oneStep());
   assert(compiled.ok, "compile");
@@ -773,6 +799,10 @@ test("issue #1362: every compiled agent step's lock wait carries the drain bound
   assert(/<bpmn:boundaryEvent id="n0_ldBe"[^>]*attachedToRef="n0_lock">/.test(xml), "drain boundary on the lock subprocess");
   assert(!/<bpmn:boundaryEvent id="n0_ldBe"[^>]*cancelActivity/.test(xml), "interrupting (the default)");
   assert(xml.includes(`processId="${LOCK_DRAIN_GATE_PROCESS_ID}"`), "calls the shared lock-drain gate");
+  // PR #1981 review: the step keeps listening for its grant while the human decides.
+  assert(/<bpmn:subProcess id="n0_ldWrap"[\s\S]*?<bpmn:intermediateCatchEvent id="n0_ldGrant"[\s\S]*?messageRef="Message_lockGranted"[\s\S]*?<\/bpmn:subProcess>/.test(xml), "the gate races the step's grant");
+  assert(xml.includes('sourceRef="n0_ldGw" targetRef="n0_lock"'), "a grant re-enters the lock wait");
+  assert(/<bpmn:callActivity id="n0_lockDrain"[^>]*>(?:(?!<\/bpmn:callActivity>)[\s\S])*<zeebe:input source='="impl"' target="nodeId" \/>/.test(xml), "the gate gets the authored step id");
   assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
   // Issue #1362 review: read from the node's collision-safe lock config, never a bare (emit-shadowable) variable.
   assert(xml.includes("nodeInputs.n0.lock.drainTimeout"), "timer reads nodeInputs.<el>.lock.drainTimeout");
