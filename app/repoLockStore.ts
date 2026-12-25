@@ -224,6 +224,18 @@ const repoHolders = new Map<string, string>();
  *  only while it is unchanged, so a scan predating an admission is never trusted. */
 const admissionGens = new Map<string, number>();
 const bookkeeping = new AsyncLocalStorage<boolean>();
+/** {@link withRepoLock} whose body also holds the process-wide DB queue (PR #1981 review), for a section
+ *  whose result another actor relies on (a reported grant, a park fence). Holding the queue means no other
+ *  handler's `serialTx` transaction is open on the shared connection while the body runs, so its
+ *  autocommitted writes can never join (and be rolled back with) one: the grant or fence it reports is
+ *  committed. ONE lock order for every lock-store section that touches both: the repo mutex FIRST, then
+ *  the queue — as the graph→PR handoff (`transferOnce`) and every `serialTx` under the mutex take them —
+ *  so no lock-store section holds the queue while it waits for a repo mutex. The body must not call
+ *  `serialTx` (engine publishes are already deferred until the mutex is left). */
+function withRepoLockCommitted<T>(repo: string, fn: () => Promise<T>, label = "committed"): Promise<T> {
+  return withRepoLock(repo, () => serialSection(fn), label);
+}
+
 /** {@link withRepoLock} for a section that only re-plans lock rows and never admits a tracked run. */
 function withRepoLockBookkeeping<T>(repo: string, fn: () => Promise<T>, label = "bookkeeping"): Promise<T> {
   return bookkeeping.run(true, () => withRepoLock(repo, fn, label));
@@ -931,7 +943,8 @@ export async function acquireRepoLock(
   // this snapshot and the grant is no worse off than one that starts just after it: PR runs never
   // take the repo mutex to start, so the snapshot was never a fence against them.
   const tracked = await snapshotTrackedRuns(data, input.repo);
-  return withRepoLock(input.repo, async () => {
+  // The grant it reports is COMMITTED (PR #1981 review): see {@link withRepoLockCommitted}.
+  return withRepoLockCommitted(input.repo, async () => {
     const db = data.open();
     const pk = input.processKey ?? null;
     // Cancellation/supersession fence, UNDER the repo mutex: a cancel records the terminal state
@@ -1038,14 +1051,22 @@ async function lockOwnerIncarnation(data: DataLayer, lockRunKey: string): Promis
   return row?.process_key == null ? null : String(row.process_key);
 }
 
+/** Back-off before a park waiting on an unpublished owner is retried. */
+export const LOCK_OWNER_UNPUBLISHED_BACKOFF_MS = 5_000;
+
 /** A park on a graph step lock whose run's new instance key is not yet published (PR #1981 review). The
- *  `lock.release` job fails and is retried, so Abandon completes only after it has written the owner's
+ *  `lock.release` job is failed retry-later (no retry spent), so Abandon completes only after it has written the owner's
  *  fence; a launch that never publishes is flipped to `failed` by the stale-claim reconcile, which ends it. */
 export class LockOwnerUnpublishedError extends Error {
   readonly lockRunKey: string;
-  constructor(lockRunKey: string) {
+  /** Urban's retry-later shape (as `EngineBackpressureError`): the job is failed with this back-off
+   *  WITHOUT spending a retry, so a slow publication can never exhaust Abandon's retries. */
+  readonly backoffMs: number;
+  constructor(lockRunKey: string, backoffMs = LOCK_OWNER_UNPUBLISHED_BACKOFF_MS) {
     super(`lock.release: the owning instance of ${lockRunKey} is not yet published; retrying the park`);
+    this.name = "LockOwnerUnpublishedError";
     this.lockRunKey = lockRunKey;
+    this.backoffMs = backoffMs;
   }
 }
 
@@ -1077,25 +1098,10 @@ export async function releaseRepoLock(
 ): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const ts = input.now ?? new Date().toISOString();
   input = { ...input, repo: normaliseRepo(input.repo) };
-  // A fenced PARK runs on the process-wide DB queue (PR #1981 review): its checks and its parked-row write
-  // must never join another handler's open transaction on the shared connection, whose later rollback
-  // would erase the fence after Abandon completed. Queue FIRST, then the repo mutex — the order the
-  // stale-claim cleanup uses (serialTx → releaseGraphLocks → withRepoLock) — so the two cannot deadlock.
-  if (input.park && input.processKey) {
-    const parkInput = input;
-    return serialSection(() => releaseRepoLockBody(data, engine, parkInput, ts));
-  }
-  return releaseRepoLockBody(data, engine, input, ts);
-}
-
-async function releaseRepoLockBody(
-  data: DataLayer,
-  engine: LockEngine | null,
-  input: Parameters<typeof releaseRepoLock>[2],
-  ts: string,
-): Promise<{ released: boolean; granted: string[]; retained?: boolean; prLive?: boolean }> {
   const tracked = await snapshotTrackedRunsFresh(data, input.repo); // outside the mutex (issue #1338)
-  return withRepoLock(input.repo, async () => {
+  // A fenced PARK commits through the DB queue (PR #1981 review): see {@link withRepoLockCommitted}.
+  const section = input.park && input.processKey ? withRepoLockCommitted : withRepoLock;
+  return section(input.repo, async () => {
     // PR-owner fence, UNDER the mutex (issue #1316 review): a PR run's lock follows the RUN, so once a
     // successor instance owns the PR its (possibly not yet adopted) hold must survive the predecessor's
     // cancel — a check made before the mutex can be overtaken by the successor's publish.

@@ -4,7 +4,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { freshData } from "../test/reconcileDb.ts";
-import { acquireRepoLock, admitRepoLock, LockOwnerUnpublishedError, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, transferRepoLockToPr, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, LockOwnerUnpublishedError, invalidateTrackedRunsScan, parkPrRunSharedHold, graphRunKeyOfLock, implicitHolders, isGraphNodeLockKey, releaseGraphRunLocksConfirmed, sweepStrandedGraphLocks, LOCK_GRANTED_MESSAGE, lockModeOf, lockRunKeyOf, liveRepoLocksForProcess, releaseRepoLock, releaseRepoLocksConfirmed, releaseRepoLocksForProcess, reacquireParkedPrRunLock, regrantRepoLocks, scanTrackedRuns, transferRepoLockToPr, withRepoLock, withTrackedRunsScanMemo } from "./repoLockStore.ts";
+import { isRetryLaterError } from "@nanobpm/urban/runtime";
+import lockReleaseWorker from "../workers/lock-release/worker.ts";
 import { serialTx } from "./serialTx.ts";
 
 const REPO = "o/r";
@@ -935,4 +937,70 @@ test("PR #1981 review: a park waits for an open transaction on the shared connec
   await park;
   const row = raw.prepare(`SELECT state, park_fence FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string> | undefined;
   assertEquals({ ...row }, { state: "parked", park_fence: "200" });
+});
+
+test("PR #1981 review: a park overlapping a section that holds the repo mutex and then queues a transaction completes (one lock order: mutex, then queue)", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  lockRow(raw, "g:n0:lock", "p-2");
+  let enterTx: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    enterTx = r;
+  });
+  let holding: () => void = () => {};
+  const held = new Promise<void>((r) => {
+    holding = r;
+  });
+  // The graph→PR handoff's shape: the repo mutex first, then a serialTx under it.
+  const handoff = withRepoLock(REPO, async () => {
+    holding();
+    await gate;
+    await serialTx(data.open(), async (q) => q.exec(`UPDATE delivery_graph_runs SET updated_at = 'h' WHERE run_key = 'g'`));
+  });
+  await held;
+  const park = releaseRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", processKey: "p-2", park: true, jobKey: "200" });
+  await new Promise((r) => setTimeout(r, 20));
+  enterTx();
+  const timeout = new Promise<string>((r) => setTimeout(() => r("deadlock"), 2000));
+  assertEquals(await Promise.race([Promise.all([handoff, park]).then(() => "done"), timeout]), "done");
+  const row = raw.prepare(`SELECT state, park_fence FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string>;
+  assertEquals({ ...row }, { state: "parked", park_fence: "200" });
+});
+
+test("PR #1981 review: an acquire waits for an open transaction on the shared connection, so the grant it reports is committed", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", "p-2");
+  let rollback: () => void = () => {};
+  const gate = new Promise<void>((r) => {
+    rollback = r;
+  });
+  const tx = serialTx(data.open(), async (q) => {
+    await q.exec(`UPDATE delivery_graph_runs SET updated_at = 'x' WHERE run_key = 'g'`);
+    await gate;
+    throw new Error("rolled back");
+  }).catch(() => undefined);
+  const acquire = acquireRepoLock(data, engine, { repo: REPO, runKey: "g:n0:lock", mode: "shared", processKey: "p-2", jobKey: "100" });
+  await new Promise((r) => setTimeout(r, 20));
+  rollback();
+  await tx;
+  assertEquals((await acquire).granted, true);
+  const row = raw.prepare(`SELECT state FROM repo_locks WHERE run_key = 'g:n0:lock'`).get() as Record<string, string> | undefined;
+  assertEquals(row?.state, "held");
+});
+
+test("PR #1981 review: an unpublished owner fails the park retry-later (no retry spent), so a slow publication cannot exhaust Abandon", async () => {
+  const { data, raw, engine } = graphWorld();
+  graphRun(raw, "g", "running", null);
+  // Through the actual lock.release worker, as the engine runs it.
+  const app = { data, engine, log: { info() {}, warn() {}, error() {} } };
+  const job = { jobType: "lock.release", jobKey: "200", processInstanceKey: "p-2", variables: { repo: REPO, park: true, featureKey: "g:n0:lock" } };
+  let threw: unknown = null;
+  try {
+    // biome-ignore lint/suspicious/noExplicitAny: worker double — only the fields the handler reads.
+    await (lockReleaseWorker as any)(job, app);
+  } catch (err) {
+    threw = err;
+  }
+  assertEquals(threw instanceof LockOwnerUnpublishedError, true, `threw ${threw}`);
+  assertEquals(isRetryLaterError(threw), true);
 });
