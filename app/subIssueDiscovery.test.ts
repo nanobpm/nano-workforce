@@ -230,3 +230,62 @@ test("a quoted link title is consumed atomically, so a `)` inside it can't expos
   assertEquals(parseTaskListRefs('- [ ] [x](https://github.com/o/r/issues/5 "a ) b") and #6', "o/r"), [5, 6]);
   assertEquals(parseTaskListRefs('- [ ] [x](https://example.com/ "unterminated ) #2', "o/r"), []);
 });
+
+test("parseTaskListRefs: code spans, HTML comments and escapes never adopt (issue #1968)", () => {
+  assertEquals(parseTaskListRefs("- [ ] `#5` and #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] ``a `#5` b`` #7", "o/r"), [7]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- #5 --> #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] #2\n<!--\n- [ ] #3\n- [ ] #4\n-->\n\n- [ ] #5", "o/r"), [2, 5]);
+  assertEquals(parseTaskListRefs("- [ ] \\#2 and #3", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] **#2**\n  - [x] #3\n  - plain #4", "o/r"), [2, 3]);
+  assertEquals(parseTaskListRefs("    - [ ] #2\n\n- [ ] #3", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] #2\nsee #3 in prose", "o/r"), [2]);
+  // Dropped hard breaks / comments keep their line boundaries; HTML-block items keep reference defs.
+  assertEquals(parseTaskListRefs("- [ ] #2  \nsee #3 in prose", "o/r"), [2]);
+  assertEquals(parseTaskListRefs("- [ ] #2 `x\ny` #3", "o/r"), [2]);
+  assertEquals(parseTaskListRefs("- [ ] <!--\n  --> #6", "o/r"), []);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> [child][ref]\n\n[ref]: https://github.com/o/r/issues/6", "o/r"), [6]);
+  // The comment-prefixed item is lexed as Markdown, not regex-stripped: a quoted `>` in an attribute
+  // keeps `#5` hidden, an autolink still counts, and a `<!--` in a code span is code, not a comment.
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> <span title=\"a > #5\">label</span> #6", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> <https://github.com/o/r/issues/6>", "o/r"), [6]);
+  assertEquals(parseTaskListRefs("- [ ] <!-- note --> `<!--` #6", "o/r"), [6]);
+});
+
+test("a link whose label spans two lines keeps its line boundary: a continuation-line ref never adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] [a\nb](https://github.com/o/r/issues/3) #7", "o/r"), [3]);
+  assertEquals(parseTaskListRefs("- [ ] [a\nb](https://example.com/x) see #7", "o/r"), []);
+});
+
+test("an image whose alt text spans two lines keeps its line boundary: a continuation-line ref never adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] ![a\nb](https://example.com/i.png) #8", "o/r"), []);
+});
+
+test("an unclosed comment drops the rest of its block: nothing after `<!--` adopts", () => {
+  assertEquals(parseTaskListRefs("- [ ] <!-- open #7", "o/r"), []);
+});
+
+test("a checklist item that opens with a heading adopts nothing, and a later line never stands in for it", () => {
+  assertEquals(parseTaskListRefs("- [ ] ## #4\n  #6", "o/r"), []);
+  // A loose list lexes the item as a paragraph whose raw keeps the `[ ] ` prefix.
+  assertEquals(parseTaskListRefs("- [ ] ## #4\n\n- [ ] #7", "o/r"), [7]);
+  assertEquals(parseTaskListRefs("- [x] ### #4\n\n- [ ] #7", "o/r"), [7]);
+});
+
+test("malformed-link floods lex in bounded time (no event-loop stall)", () => {
+  const start = Date.now();
+  assertEquals(parseTaskListRefs(`- [ ] #4 ${"[a](b".repeat(3200)}`, "o/r"), [4]);
+  assert(Date.now() - start < 2000, `lexing took ${Date.now() - start}ms`);
+});
+
+test("parseTaskListRefs: a lexed link is one unit, adopted only when its destination is an issue URL", () => {
+  for (const body of [
+    "- [ ] [x](https://example.com/[a]#5)",
+    "- [ ] [x][r]\n\n[r]: https://example.com/[a]#5",
+    "- [ ] [x](<https://example.com/a b#5>)",
+    "- [ ] [x](https://example.com/[a](b)#5)",
+    "- [ ] https://example.com/[a]#5",
+    "- [ ] <https://example.com/[a]#5>",
+  ]) assertEquals(parseTaskListRefs(body, "o/r"), [], body);
+  assertEquals(parseTaskListRefs("- [ ] [x](<https://github.com/o/r/issues/3>)", "o/r"), [3]);
+});

@@ -19,6 +19,38 @@ test("trialMergeDecision only escalates clean-merge suite failures", () => {
   assertEquals(trialMergeDecision("suite-failed"), "escalate");
 });
 
+test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129)", () => {
+  const d = (failing: unknown[] | undefined, regressed: unknown[] | null, inherited: unknown[], inheritedHeads?: unknown[]) =>
+    trialMergeDecision("suite-failed", { failing, regressed, inherited, inheritedHeads });
+  assertEquals(d(["build"], [], ["build"], ["o/r#1"]), "proceed");
+  assertEquals(d(["build", "test"], ["test"], ["build"], ["o/r#1"]), "escalate");
+  // Incomplete coverage: `test` has no baseline.
+  assertEquals(d(["build", "test"], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build", "test"], [], ["build", "test"], ["o/r#1", "o/r#2"]), "proceed");
+  // Check names containing colons (and the old `: ` separator) are matched whole and exactly.
+  assertEquals(d(["test:conformance"], [], ["test:conformance"], ["o/r#1"]), "proceed");
+  assertEquals(d(["test"], [], ["test:conformance"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test", "test: integration"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test: integration"], [], ["test: integration"], ["o/r#1"]), "proceed");
+  // The legacy `<check>: <heads>` string is not an exact check name, so it never covers.
+  assertEquals(d(["test"], [], ["test: integration: red on o/r#1 alone"], ["o/r#1"]), "escalate");
+  // Malformed or misaligned attribution: missing, blank, wrong length, not a string.
+  assertEquals(d(["build"], [], ["build"]), "escalate");
+  assertEquals(d(["build"], [], ["build"], [""]), "escalate");
+  assertEquals(d(["build"], [], ["build"], []), "escalate");
+  assertEquals(d(["build"], [], ["build"], [7]), "escalate");
+  assertEquals(d(["build"], [], [""], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [42], ["o/r#1"]), "escalate");
+  // Missing or empty failing list, or absent regressed.
+  assertEquals(d([], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(undefined, [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], null, ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [], []), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", null), "escalate");
+  assertEquals(trialMergeDecision("clean", { regressed: ["x"] }), "proceed");
+});
+
 test("shouldRunTrialMerge skips lone heads and mergify queues", () => {
   assertEquals(shouldRunTrialMerge(0, { land: { method: "gh-merge" } }), false);
   assertEquals(shouldRunTrialMerge(1, { land: { method: "gh-merge" } }), false);
@@ -186,4 +218,12 @@ test("runsForChecks: an unrelated unfinished workflow never withholds the verdic
   const kept = runsForChecks([r("1", "ci", "completed"), r("2", "other", "queued")], [{ name: "test", workflowId: "ci" }]);
   assertEquals(kept.map((x) => x.id), ["1"]);
   assertEquals(runsForChecks([r("1", "ci", "queued")], [{ name: "test", workflowId: null }]), []);
+});
+
+test("trial-merge prompt: the per-head baseline is pinned to the trial's exact base SHA, never stale CI", async () => {
+  const { readFileSync } = await import("node:fs");
+  const prompt = readFileSync(new URL("../resources/prompts/trial-merge.md", import.meta.url), "utf8");
+  assertEquals(prompt.includes("**exact base SHA of this trial**"), true);
+  assertEquals(prompt.includes("PR CI from an older base is **stale** and is never a baseline"), true);
+  assertEquals(prompt.includes("on the trial's exact base SHA (stale or missing\n   evidence and no isolated run), put it in `regressed`"), true);
 });

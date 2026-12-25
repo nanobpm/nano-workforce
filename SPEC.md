@@ -1261,7 +1261,10 @@ Start(issue) → plan → record-plan → implement (parallel MI) → record-res
   via the `plan.md` linked resource (`bindingType: latest`); when a prior review
   rejected the plan, the rejection findings ride `appendPrompt` (an ioMapping over
   `planFindings`) rather than being concatenated in FEEL. The agent reads the issue
-  via `gh` and emits `tasks: [{ id, title, prompt }]`.
+  via `gh` and emits `tasks: [{ id, title, prompt }]`. Each `prompt` states its acceptance kind in
+  its acceptance text: `unit`, or `integration` with the real entrypoint and the test that drives it
+  (live acceptance = live test; synthetic clients don't count). This is prompt guidance, not a
+  `plan_tasks` field; `plan-review.md`, `feature.md` and `conformance.md` carry the matching rules.
 - **`record-plan`** — app worker `pr.record-plan`. Normalizes the tasks (assigns a
   stable `id`/index), writes one `plan_tasks` row each, sets `plans.task_count` and
   status `dispatched`, and **re-emits** the normalized `tasks` so the fan-out
@@ -1398,23 +1401,16 @@ Flow (`resources/processes/plan-fanout.bpmn`): `gw-trial-needed` → `trial-merg
 answers with `action: "proceed"` to override and continue, or `"rebase"`/`"abandon"`
 to **rerun** the trial after pushing a fix (or give up).
 
-**Known gap — inherited vs emergent failures (issue #129, PLANNED).** As shipped, D3
-escalates on *any* red combined suite, including a failure that was **already red on
-each head individually** (e.g. a per-PR build defect, or a repo-wide workspace
-build-ordering bug). That parks a human on something that is not an integration
-decision. The target behaviour is an **autonomy ladder**:
-
-1. **Shift-left** — a head whose *required* checks are red never enters the trial merge;
-  the convergence loop's `senior:fix-ci` path owns per-PR failures. D3 only sees
-  individually-green heads.
-2. **Baseline-diff** — the `senior:trial-merge` agent reports, per failing check,
-  whether it was green on each head alone; D3 escalates **only** on checks that
-  *regress under combination* (green-per-head → red-combined) and attributes inherited
-  failures back to the owning head's loop.
-3. **Auto-remediation** — for deterministic, agent-diagnosable classes (build ordering,
-  lockfile drift, renamed scripts) a `senior:integration-fix` agent pushes the fix and
-  reruns the trial before any human is parked (reusing the escalate→wait→rerun/proceed
-  branch from the plan-review escalation, PR #128).
+**Inherited vs emergent failures (issue #129).** A `suite-failed` trial carries a per-head
+baseline from the `senior:trial-merge` agent: `regressed` (failing checks green on every head
+alone, red combined) and `inherited` (failing checks already red on a head alone, each named exactly as in `failing`,
+with the owning head(s) in the parallel `inheritedHeads` list). D3 escalates
+only when a check regresses under combination: `trialMergeDecision` proceeds when `regressed` is an
+explicit empty list and every failing check is inherited with a non-blank owner, recording the audit row already resolved, and the
+owning head's convergence loop fixes the inherited failure. A missing baseline still escalates (fail
+safe). Still deferred from the autonomy ladder: **shift-left** (a head with red required checks never
+enters the trial) and **auto-remediation** (a `senior:integration-fix` agent fixes and reruns before
+a human is parked).
 
 A human escalation is then reserved for its one true case: **two slices that each pass
 but encode incompatible decisions about a shared contract** — a genuine design call.
@@ -1804,7 +1800,7 @@ with that evidence; only an unverifiable claim takes the #1243 operator escalati
 - **Supervised vs external worker** — the agent runs as an external
   `c8ctl nano work` daemon by default; a supervised in-server mode is possible
   later (ADR 0041 decision).
-- **Autonomous D3** — shift-left + baseline-diff + auto-remediation so the trial-merge
+- **Autonomous D3** — shift-left + auto-remediation (baseline-diff shipped) so the trial-merge
   gate only escalates genuine cross-slice design conflicts (§13.2, issue #129).
 - **Prompt versioning/hash** per PR for auditability.
 - **Auth on the web UI** — the manifest `security` block (ADR 0028) if this is

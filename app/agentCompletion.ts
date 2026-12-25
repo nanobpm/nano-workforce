@@ -22,7 +22,7 @@
 
 import { readFileSync } from "node:fs";
 import type { DataLayer, EngineClient, GatewayDataSource } from "@nanobpm/urban";
-import type { Caller } from "@nanobpm/urban/runtime";
+import { type Caller, callerHasRole } from "@nanobpm/urban/runtime";
 import { invalidateAdjudication, invalidateAdjudicationByCompletion } from "./adjudications.ts";
 import { CONFORMANCE_ESCALATION_ELEMENT } from "./conformance.ts";
 import { ISSUE_OPEN_AFTER_DELIVERY_ELEMENT } from "./deliveredIssue.ts";
@@ -30,7 +30,7 @@ import { DELIVERY_HUMAN_ELEMENT, ESCALATION_FORM, GENERIC_HUMAN_FORM, isDelivery
 import { FOLLOWUP_REVIEW_ELEMENT, FOLLOWUP_REVIEW_FORM, normalizeFollowUpReviewCompletion } from "./followUps.ts";
 import { FRICTION_SUMMARY_ELEMENT, FRICTION_SUMMARY_FORM } from "./friction.ts";
 import { assessmentHeadFromQuestion, isEscalationContextUnavailable, isStewardAgentId } from "./humanAssessment.ts";
-import { attributionOf, completionActorKind, isAuthenticated, mayCompleteTask, principalOf, taskOwnership } from "./identity.ts";
+import { attributionOf, completionActorKind, type Gate, isAuthenticated, mayCompleteTask, operatorRoles, principalOf, problemBody, taskOwnership } from "./identity.ts";
 import { ISSUE_LABELLING_REVIEW_ELEMENT } from "./issueLabelling.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { RELEASE_APPROVAL_ELEMENT, releaseApprovalRejection } from "./releaseGate.ts";
@@ -814,6 +814,46 @@ async function resolveEscalationTask(
   return { ok: true, elementId: match.elementId, processInstanceKey: match.processInstanceKey ?? null, variables: match.variables ?? {} };
 }
 
+/** The task-ownership variables the completion gate reads (issue #1189). */
+const OWNERSHIP_VARIABLES = ["escalationAssignee", "escalationCandidateGroup"] as const;
+
+/** Issue #1944: the ONE completion gate the three answer doors share. An engine's user-task search need
+ *  not carry the task's variables (`variables` is optional on `UserTaskSummary`, and the WASM engine
+ *  omits it), so the ownership the gate checks would read as absent and refuse the task's own assignee.
+ *  For an authenticated caller, fill any missing ownership variable from the owning instance's root
+ *  scope, where the escalation process receives it.
+ *  - An operator passes BEFORE any lookup: `mayCompleteTask` grants operators regardless of ownership,
+ *    so a failing variable read must not block them.
+ *  - Absent (pre-#1189) ownership falls back to `operators`, but UNREADABLE ownership (a truncated
+ *    value) is refused: defaulting it would admit an `operators`-group member the real value refuses. */
+async function taskCompletionGate(
+  engine: EngineClient,
+  caller: Caller | undefined,
+  resolved: { variables: Record<string, unknown>; processInstanceKey: string | null },
+  env: Record<string, string | undefined> = process.env,
+): Promise<Gate> {
+  // Anonymous callers pass regardless (auth disabled); operators pass regardless of ownership.
+  if (!isAuthenticated(caller) || callerHasRole(caller, operatorRoles(env))) return mayCompleteTask(caller, {}, env);
+  const { variables, processInstanceKey } = resolved;
+  const missing = OWNERSHIP_VARIABLES.filter((n) => !(n in variables));
+  const filled: Record<string, unknown> = { ...variables };
+  if (processInstanceKey) {
+    for (const name of missing) {
+      const row = (await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name }))[0];
+      if (!row) continue;
+      if (row.isTruncated) {
+        return { ok: false, status: 403, body: problemBody(403, `Insufficient permissions to perform operation 'UPDATE_USER_TASK' on resource 'PROCESS_DEFINITION': task ownership (${name}) is unreadable`) };
+      }
+      try {
+        filled[name] = JSON.parse(row.value);
+      } catch {
+        filled[name] = row.value;
+      }
+    }
+  }
+  return mayCompleteTask(caller, taskOwnership(filled), env);
+}
+
 /** The owning process instance the poller projected for a user task (`user_tasks.process_key`), or
  *  undefined when the task is not projected (or the read model is unavailable — fail open to the scan). */
 async function projectedTaskInstance(data: DataLayer, userTaskKey: string): Promise<string | null | undefined> {
@@ -902,7 +942,7 @@ export async function completeEscalationAsAgent(
   // falling back to the engine-wide scan only when the task is not projected (#1194).
   const resolved = await resolveEscalationTask(data, engine, userTaskKey, ESCALATION_TASK_ELEMENTS, input.processInstanceKey ?? undefined);
   if (!resolved.ok) return resolved;
-  const gate = mayCompleteTask(input.caller, taskOwnership(resolved.variables));
+  const gate = await taskCompletionGate(engine, input.caller, resolved);
   if (!gate.ok) return { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
   const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId, undefined, stewardAssessment);
   if (humanOnly) return { ok: false, reason: humanOnly };
@@ -951,7 +991,7 @@ export async function completeEscalationAsHuman(
 
   // Issue #1189: an escalation is owned by people — the assignee (the submitter), a member of the
   // repo's candidate group, or an operator may answer it. Anonymous (auth disabled) is unchanged.
-  const gate = mayCompleteTask(input.caller, taskOwnership(resolved.variables));
+  const gate = await taskCompletionGate(engine, input.caller, resolved);
   if (!gate.ok) return { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
   if (actorKind === "agent") {
     const humanOnly = await refuseAutomatedAssessment(data, userTaskKey, resolved.elementId);
@@ -993,7 +1033,7 @@ export async function escalationTaskGate(
   // `failClosed`: a door whose side effect the later completion refusal cannot undo (e.g. a GitHub
   // acceptance marker) must not proceed when ownership cannot be verified on the engine task.
   if (!resolved.ok) return opts.failClosed ? { ok: false, reason: resolved.reason } : null;
-  const gate = mayCompleteTask(caller, taskOwnership(resolved.variables));
+  const gate = await taskCompletionGate(engine, caller, resolved);
   return gate.ok ? null : { ok: false, reason: "forbidden", forbidden: { status: 403, body: gate.body } };
 }
 

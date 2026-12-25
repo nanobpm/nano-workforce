@@ -1,94 +1,104 @@
 import { test } from "node:test";
-import { assertEquals, assertStringIncludes } from "#test-assert";
+import { assertEquals } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
-import handler, { parseResult } from "./worker.ts";
+import handler from "./worker.ts";
 
+// In-memory DataLayer.table shim backing `plan_trial_merges` for the audit helper.
 function fakeApp() {
-  const inserts: Record<string, unknown[]> = { plan_trial_merges: [] };
-  const app = {
-    data: {
-      table(name: string, _key: string) {
-        return {
-          async find(_q: unknown) {
-            return [];
-          },
-          async insert(row: unknown) {
-            (inserts[name] ??= []).push(row);
-            return 7;
-          },
-          async update(_key: unknown, _patch: unknown) {},
-        };
-      },
+  const rows: any[] = [];
+  let nextId = 1;
+  const table = {
+    async find(q: Record<string, unknown>) {
+      return rows.filter((r) => Object.entries(q).every(([k, v]) => r[k] === v));
     },
-    log: noopLog(),
+    async insert(row: Record<string, unknown>) {
+      const id = nextId++;
+      rows.push({ id, ...row });
+      return id;
+    },
+    async update(id: number, patch: Record<string, unknown>) {
+      const r = rows.find((x) => x.id === id);
+      if (r) Object.assign(r, patch);
+    },
   };
-  return { app, inserts };
+  return { data: { table: (_n: string, _k: string) => table }, log: noopLog() };
 }
 
-test("record-trial-merge shapes clean results as proceed", async () => {
-  const { app, inserts } = fakeApp();
-  const out = await handler(
-    { key: 11, variables: { planKey: "o/r#69", currentWave: 2, result: "clean", summary: "green" } } as any,
-    app as any,
-  ) as Record<string, unknown>;
-
-  assertEquals(out.trialMergeRed, false);
-  assertEquals(inserts.plan_trial_merges.length, 1);
-  assertEquals((inserts.plan_trial_merges[0] as any).result, "clean");
-});
-
-test("parseResult trims valid agent result strings", () => {
-  assertEquals(parseResult("clean\n"), "clean");
-  assertEquals(parseResult(" merge-conflict "), "merge-conflict");
-  assertEquals(parseResult("unknown"), "suite-failed");
-});
-
-test("record-trial-merge escalates only suite-failed results", async () => {
-  const { app } = fakeApp();
-  const out = await handler(
-    {
-      key: 12,
+// Red/green: task-local nulls do not clear process scope, so every per-attempt agent output the
+// gate reads (verdict, coverage and baseline) must be cleared on the way out. Otherwise a rerun
+// that omits `result` or `failing` reuses the previous attempt's and can skip escalation.
+for (const result of ["suite-failed", "clean"]) {
+  test(`record-trial-merge clears every per-attempt agent output (${result})`, async () => {
+    const out: any = await handler({
+      jobKey: "1",
+      processInstanceKey: "2",
       variables: {
-        planKey: "o/r#69",
-        currentWave: 3,
-        result: "suite-failed",
-        summary: "combined test failed",
-        failing: ["integration suite"],
+        planKey: "o/r#1",
+        trialMergeWave: 1,
+        result,
+        failing: ["build"],
+        regressed: [],
+        inherited: ["build"],
+        inheritedHeads: ["o/r#1"],
       },
-    } as any,
-    app as any,
-  ) as Record<string, unknown>;
+    } as any, fakeApp() as any);
+    for (const k of ["result", "failing", "regressed", "inherited", "inheritedHeads"]) {
+      assertEquals(k in out && out[k] === null, true, `${k} must be cleared`);
+    }
+  });
+}
 
-  assertEquals(out.trialMergeRed, true);
-  assertEquals(out.task, { id: "trial-merge-wave-3", title: "Trial merge gate for wave 3" });
-  assertStringIncludes(String(out.question ?? ""), "combined test failed");
-  assertStringIncludes(String(out.question ?? ""), "proceed");
-});
+async function run(vars: Record<string, unknown>) {
+  const app = fakeApp();
+  const out: any = await handler({
+    jobKey: "1",
+    processInstanceKey: "2",
+    variables: { planKey: "o/r#1", trialMergeWave: 1, result: "suite-failed", ...vars },
+  } as any, app as any);
+  const rows = await app.data.table("plan_trial_merges", "id").find({ plan_key: "o/r#1" });
+  return { out, row: rows[0] };
+}
 
-test("record-trial-merge renders odd failing payloads without throwing", async () => {
-  const { app } = fakeApp();
-  const out = await handler(
-    {
-      variables: {
-        planKey: "o/r#69",
-        result: "suite-failed",
-        summary: "combined test failed",
-        failing: [1n],
-      },
-    } as any,
-    app as any,
-  ) as Record<string, unknown>;
-
-  assertEquals(out.trialMergeRed, true);
-  assertStringIncludes(String(out.question ?? ""), "Failing:");
-});
-
-test("record-trial-merge treats textual conflicts as pass-through", async () => {
-  const { app } = fakeApp();
-  const out = await handler(
-    { variables: { planKey: "o/r#69", result: "merge-conflict", conflicts: [{ prs: [1, 2] }] } } as any,
-    app as any,
-  ) as Record<string, unknown>;
-
+test("record-trial-merge proceeds on an inherited-only failure and stores the audit resolved", async () => {
+  const { out, row } = await run({ failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] });
   assertEquals(out.trialMergeRed, false);
+  assertEquals(row.resolved, 1);
+});
+
+for (const [name, vars] of [
+  ["a regression", { failing: ["build", "e2e"], regressed: ["e2e"], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["an absent regressed list", { failing: ["build"], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["a missing verdict", { result: undefined, failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["an invalid verdict", { result: "green-ish", failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["a non-string failing entry", { failing: [{ name: "build" }], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+] as const) {
+  test(`record-trial-merge escalates on ${name}`, async () => {
+    const { out, row } = await run(vars as Record<string, unknown>);
+    assertEquals(out.trialMergeRed, true);
+    assertEquals(row.resolved === 1, false);
+  });
+}
+
+test("record-trial-merge audit summary names regressions and inherited failures", async () => {
+  const { out, row } = await run({ failing: ["build", "e2e"], regressed: ["e2e"], inherited: ["build"], inheritedHeads: ["o/r#1"] });
+  assertEquals(out.trialMergeRed, true);
+  for (const s of ['Failing: ["e2e"]', '"check":"build"', '"heads":"o/r#1"']) {
+    assertEquals(String(row.summary).includes(s), true, `summary must include ${s}`);
+  }
+});
+
+test("record-trial-merge escalation names regressed, unclassified and inherited checks", async () => {
+  const { out, row } = await run({
+    failing: ["e2e", "lint", "build"],
+    regressed: ["e2e"],
+    inherited: ["build"],
+    inheritedHeads: ["o/r#1"],
+  });
+  assertEquals(out.trialMergeRed, true);
+  for (const text of [String(out.question), String(row.summary)]) {
+    for (const s of ['Failing: ["e2e"]', 'Unclassified (treat as regressions): ["lint"]', '"check":"build"']) {
+      assertEquals(text.includes(s), true, `must include ${s}`);
+    }
+    assertEquals(text.indexOf("e2e") < text.indexOf("lint") && text.indexOf("lint") < text.indexOf('"check":"build"'), true);
+  }
 });

@@ -9,6 +9,7 @@
 //
 // Dependency lines reuse the ONE issue-body dependency grammar (`parseIssueDependencies`,
 // app/featureReadiness.ts) and refs reuse the canonical issue grammar (`parseIssue`).
+import { marked, type Token } from "marked";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { parseIssueDependencies } from "./featureReadiness.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
@@ -37,17 +38,8 @@ const rec = (v: unknown): Record<string, unknown> | null => (typeof v === "objec
 const unreadable = (what: string): Error => new Error(`sub-issue discovery: ${UNREADABLE_GITHUB_RESPONSE} (${what})`);
 const strOf = (v: unknown): string => (typeof v === "string" ? v : "");
 
-/** A checklist line: `- [ ] …` / `* [x] …` (optionally indented). */
-const CHECKLIST_LINE = /^\s*[-*+]\s+\[[ xX]\]\s+(.*)$/;
-
-/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
- * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
- * (compared case-insensitively). Order of first appearance, de-duplicated. Pure. */
 /** Normalise a link reference label for matching (case-insensitive, whitespace-collapsed). */
 const refKey = (label: string): string => label.trim().replace(/\s+/g, " ").toLowerCase();
-
-/** A reference definition line: `[ref]: url` (up to three spaces of indent). */
-const REF_DEF = /^\s{0,3}\[((?:\\.|[^\]\\])+)\]:\s*<?([^\s>]+)>?/;
 
 /** Index of the bracket closing the one at `open` (balanced, `\`-escapes skipped), or -1. */
 function closeOf(s: string, open: number, o: string, c: string): number {
@@ -116,37 +108,92 @@ function stripLabels(text: string, defs: Map<string, string>): string {
   return out;
 }
 
-/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body. A bare
- * `#N` is this repo; a full `owner/repo#N` or issue URL counts only when it names this same repo
- * (compared case-insensitively). Text inside a `[...]` link label never counts: only the link's
- * destination (inline, or a resolved reference definition) does. Order of first appearance,
- * de-duplicated. Pure. */
+type MdToken = Token;
+type Links = ReturnType<typeof marked.lexer>["links"];
+/** Only the newlines of `s` (dropped source keeps its line boundaries). */
+const nl = (s: string): string => s.replace(/[^\n]/g, "");
+/** A token's child tokens, when its kind has any. */
+const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
+
+/** The scannable text of a run of inline tokens: code spans, inline HTML (comments included) and
+ * escaped `\#` contribute nothing; a resolved link contributes only its issue ref (if any); everything else
+ * its raw source (recursing into emphasis), so an unresolved `[label]` is left for `stripLabels`. */
+function inlineText(tokens: MdToken[] | undefined): string {
+  let out = "";
+  for (const t of tokens ?? []) {
+    // Dropped tokens keep their source newlines, so the first-line cutoff in `taskItems` still sees them.
+    if (t.type === "checkbox") out += " ";
+    else if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
+    else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
+    // A lexed link is one unit: it contributes its destination's issue ref only when that
+    // destination is an issue URL, otherwise nothing (no part of an external URL can be scanned).
+    else if (t.type === "link") out += ` ${/^https?:\/\//i.test(t.href ?? "") ? (parseIssue(t.href ?? "")?.planKey ?? "") : ""} ${nl(t.raw)}`;
+    else if (t.type === "image") out += ` ${nl(t.raw)}`;
+    else if (kids(t) && t.type !== "text") out += ` ${inlineText(kids(t))} `;
+    else if (kids(t)) out += inlineText(kids(t));
+    else out += t.raw;
+  }
+  return out;
+}
+
+function relexInline(raw: string, links: Links): MdToken[] {
+  const lexer = new marked.Lexer({ gfm: true });
+  Object.assign(lexer.tokens.links, links);
+  return lexer.inlineTokens(raw);
+}
+
+/** An item's own block: inline text, or for an HTML block (an item that opens with `<!-- … -->`)
+ * the Markdown left after dropping its comments and tags. */
+function ownText(t: MdToken, links: Links): string {
+  // Re-lex an HTML block's source as inline Markdown: the lexer, not a regex, decides what is HTML
+  // (quoted `>` in attributes), code (a `<!--` in a code span) or an autolink, and `inlineText`
+  // drops the HTML and code tokens. Re-lex with the document's reference definitions, so `[child][ref]` still resolves.
+  const tokens = t.type === "html" ? relexInline(t.raw, links) : (kids(t) ?? []);
+  // An unclosed `<!--` (lexed as plain text, not HTML or code) comments out the rest of the block:
+  // drop everything from it to the end, keeping only its newlines.
+  const cut = tokens.findIndex((c: MdToken) => c.type === "text" && c.raw.includes("<!--"));
+  if (cut < 0) return inlineText(tokens);
+  const head = tokens[cut].raw.slice(0, tokens[cut].raw.indexOf("<!--"));
+  const rest = tokens.slice(cut).map((c: MdToken) => c.raw).join("").slice(head.length);
+  return inlineText([...tokens.slice(0, cut), { type: "text", raw: head, text: head }]) + nl(rest);
+}
+
+/** Every task-list item's own text (nested lists excluded), walking lists at any depth. */
+function taskItems(tokens: MdToken[] | undefined, links: Links, out: string[]): string[] {
+  for (const t of tokens ?? []) {
+    if (t.type === "list") {
+      for (const item of t.items ?? []) {
+        const own = (item.tokens ?? []).filter((c: MdToken) => c.type === "text" || c.type === "paragraph" || c.type === "html");
+        // Only the checklist line itself counts: a lazy continuation line is prose, not a child ref.
+        // The item's FIRST token is that line; when it is not own text (e.g. a heading), the item
+        // adopts nothing and no later paragraph stands in for it.
+        // marked >= 16 lexes the `[ ]` marker as a leading `checkbox` token; it is not the line's text.
+        const first = item.tokens?.find((c: MdToken) => c.type !== "checkbox");
+        // marked >= 16 lexes a heading after the checkbox as plain text (a paragraph in a loose list,
+        // whose raw keeps the `[ ] ` prefix), so strip that prefix and recognise the ATX marker here.
+        const heading =
+          (first?.type === "text" || first?.type === "paragraph") && /^ {0,3}(?:\[[ xX]\][ \t]+)?#{1,6}(?:[ \t]|$)/.test(first.raw);
+        if (item.task && first && !heading && own.includes(first)) out.push(ownText(first, links).split("\n")[0]);
+        taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), links, out);
+      }
+    } else if (t.type === "blockquote") taskItems(kids(t), links, out);
+  }
+  return out;
+}
+
+/** The same-repo issue numbers referenced by task-list (checklist) items in an issue body, parsed
+ * with a real (GFM) Markdown lexer. A bare `#N` is this repo; a full `owner/repo#N` or issue URL
+ * counts only when it names this same repo (compared case-insensitively). Text inside a `[...]` link
+ * label never counts: only the link's destination (inline, or a resolved reference definition)
+ * does. Code (fenced, indented or inline), HTML (block or inline, comments included) and an escaped
+ * `\#N` never count. Order of first appearance, de-duplicated. Pure. */
 export function parseTaskListRefs(body: string | null | undefined, repo: string): number[] {
   const out: number[] = [];
   const self = repo.toLowerCase();
-  const items: string[] = [];
-  const defs = new Map<string, string>();
-  let fence: string | null = null;
-  for (const line of (body ?? "").split(/\r?\n/)) {
-    // Skip fenced code blocks (``` or ~~~): a Markdown example checklist is not a child issue.
-    const f = line.match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (f) {
-      if (fence === null) fence = f[1];
-      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
-      continue;
-    }
-    if (fence !== null) continue;
-    const d = line.match(REF_DEF);
-    if (d) {
-      const k = refKey(d[1]);
-      if (!defs.has(k)) defs.set(k, d[2]); // first definition wins (CommonMark)
-      continue;
-    }
-    const m = line.match(CHECKLIST_LINE);
-    if (m) items.push(m[1]);
-  }
-  for (const item of items) {
-    const text = stripLabels(item, defs);
+  const tokens = marked.lexer(body ?? "", { gfm: true });
+  for (const item of taskItems(tokens, tokens.links, [])) {
+    // Anything still in brackets is an unresolved label: it adopts nothing.
+    const text = stripLabels(item, new Map());
     for (const tok of text.match(/(?:https?:\/\/\S+|[\w.-]+\/[\w.-]+#\d+|#\d+)/gi) ?? []) {
       const ref = parseIssue(tok.startsWith("#") ? `${repo}${tok}` : tok.replace(/[.,;:)]+$/, ""));
       if (!ref || ref.repo.toLowerCase() !== self) continue;
@@ -252,5 +299,5 @@ export function subIssueBrief(adopted: readonly AdoptedTask[], found: number, fo
     return `${head}This issue has ${found} sub-issue(s) and every one is closed: the epic is already delivered. Emit \`{ "tasks": [] }\` with a \`note\` saying all sub-issues are closed.`;
   }
   const list = adopted.map((t) => `- \`${t.id}\` — ${t.title}${t.dependsOn.length ? ` (dependsOn: ${t.dependsOn.join(", ")})` : ""}`).join("\n");
-  return `${head}This issue is already decomposed. \`variables.adoptedTasks\` holds the ${adopted.length} open sub-issue task(s) below, with their ids, full-scope prompts and declared \`dependsOn\` edges. Emit exactly these tasks (same ids and edges); do not add, merge, re-split or remove any. You may refine a prompt or add a \`dependsOn\` edge between them only to address review findings.\n\n${list}`;
+  return `${head}This issue is already decomposed. \`variables.adoptedTasks\` holds the ${adopted.length} open sub-issue task(s) below, with their ids, full-scope prompts and declared \`dependsOn\` edges. Emit exactly these tasks (same ids and edges); do not add, merge, re-split or remove any. Append each task's acceptance-kind text (the \`Acceptance kind:\` line) to its prompt on the first pass. Beyond that, you may refine a prompt or add a \`dependsOn\` edge between them only to address review findings.\n\n${list}`;
 }

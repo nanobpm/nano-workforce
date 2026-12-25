@@ -1,3 +1,22 @@
+## [0.350.0](https://github.com/nanobpm/nano-workforce/compare/v0.349.1...v0.350.0) (2026-12-25)
+
+### Features
+
+* **trial-merge:** escalate only on checks that regress under combination ([#1999](https://github.com/nanobpm/nano-workforce/issues/1999)) ([251f5f0](https://github.com/nanobpm/nano-workforce/commit/251f5f055f9f48cfad57d374b221b2c5f9cd0e87)), closes [#129](https://github.com/nanobpm/nano-workforce/issues/129)
+
+## [0.349.1](https://github.com/nanobpm/nano-workforce/compare/v0.349.0...v0.349.1) (2026-12-25)
+
+### Bug Fixes
+
+* ignore code spans and HTML comments in task-list sub-issue discovery ([#1980](https://github.com/nanobpm/nano-workforce/issues/1980)) ([c3c0f73](https://github.com/nanobpm/nano-workforce/commit/c3c0f7395c545b0f1453c806666583fea8dda9c9)), closes [#N](https://github.com/nanobpm/nano-workforce/issues/N)
+
+## [0.349.0](https://github.com/nanobpm/nano-workforce/compare/v0.348.0...v0.349.0) (2026-12-25)
+
+### Features
+
+* **identity:** two-user escalation e2e test and Camunda-compatibility note ([#2000](https://github.com/nanobpm/nano-workforce/issues/2000)) ([0b16d83](https://github.com/nanobpm/nano-workforce/commit/0b16d8332e1f2f5cbd237e05942fd939f213c164))
+* **prompts:** state each planned task's acceptance kind ([#2001](https://github.com/nanobpm/nano-workforce/issues/2001)) ([a681e5b](https://github.com/nanobpm/nano-workforce/commit/a681e5b1e6dd4a97330c3e78366a097c699bdc9c)), closes [#214](https://github.com/nanobpm/nano-workforce/issues/214)
+
 ## [0.348.0](https://github.com/nanobpm/nano-workforce/compare/v0.347.0...v0.348.0) (2026-12-25)
 
 ### Features

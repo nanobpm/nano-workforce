@@ -64,6 +64,9 @@
             <zeebe:input source="=null" target="result" />
             <zeebe:input source="=null" target="conflicts" />
             <zeebe:input source="=null" target="failing" />
+            <zeebe:input source="=null" target="regressed" />
+            <zeebe:input source="=null" target="inherited" />
+            <zeebe:input source="=null" target="inheritedHeads" />
             <zeebe:input source="=null" target="summary" />
             <zeebe:input source="=null" target="answer" />
           </zeebe:ioMapping>
@@ -164,6 +167,9 @@
           <zeebe:input source="=&#34;senior:trial-merge&#34;" target="agentSlaJobType" />
           <zeebe:input source="=null" target="conflicts" />
           <zeebe:input source="=null" target="failing" />
+          <zeebe:input source="=null" target="regressed" />
+          <zeebe:input source="=null" target="inherited" />
+          <zeebe:input source="=null" target="inheritedHeads" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>mc_agentSla</bpmn:incoming>
