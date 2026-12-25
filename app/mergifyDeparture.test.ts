@@ -12,7 +12,7 @@ import type { IssueComment } from "./issuePrLink.ts";
 import { MERGE_GROUP_FAILED_OUTCOME } from "./mergeGroupSkew.ts";
 import { _clearMergeProtocolCache } from "./mergeProtocol.ts";
 import { pollMerges } from "./mergeStage.ts";
-import { DEQUEUE_POSTED_OUTCOME, parseMergifyDeparture, postLoopDequeue } from "./mergifyDeparture.ts";
+import { DEQUEUE_POSTED_OUTCOME, loopOwnsDequeue, observeMergifyDeparture, parseMergifyDeparture, postLoopDequeue } from "./mergifyDeparture.ts";
 
 const REPO = "o/r";
 const NUMBER = 100;
@@ -223,13 +223,48 @@ test("a person's dequeue is recorded as manual; the loop's own dequeue is not", 
   for (const r of await data().table("merges", "id").find({ pr_key: KEY })) if (r.outcome !== "queued") await data().table("merges", "id").delete(r.id);
   await data().table("pull_requests", "pr_key").update(KEY, { status: "queued" });
   assertEquals(await postLoopDequeue(data(), KEY, async () => true), true);
-  assertEquals((await poll(gh)).length, 1);
+  const own = comment("@mergifyio dequeue", { id: 5, login: "operator", createdAt: new Date().toISOString(), updatedAt: undefined });
+  assertEquals((await poll({ comments: [...gh.comments!, own] })).length, 1);
   assertEquals(await evictions(), []);
 });
 
-test("a dequeue command that was not posted leaves no audit row", async () => {
+test("a dequeue post that reported failure keeps its audit row", async () => {
   assertEquals(await postLoopDequeue(data(), KEY, async () => false), false);
-  assertEquals((await data().table("merges", "id").find({ pr_key: KEY })).filter((r) => r.outcome === DEQUEUE_POSTED_OUTCOME).length, 0);
+  assertEquals((await data().table("merges", "id").find({ pr_key: KEY })).filter((r) => r.outcome === DEQUEUE_POSTED_OUTCOME).length, 1);
+});
+
+test("loopOwnsDequeue credits only the loop's own, unrefused, landed command", () => {
+  const row = { outcome: DEQUEUE_POSTED_OUTCOME, at: "2026-12-25T08:00:00Z" };
+  const cmd = (at: string, id = 1) => comment("@mergifyio dequeue", { id, login: "operator", createdAt: at, updatedAt: undefined });
+  const refusal = comment("> dequeue\n\n## Command not allowed\n\nYou are not allowed to run this command", { id: 50, createdAt: "2026-12-25T08:00:20Z", updatedAt: undefined });
+  const own = cmd("2026-12-25T08:00:01Z");
+  const cases: [string, IssueComment[], boolean][] = [
+    ["own command (even when its post reported a transport error)", [own], true],
+    ["uncertain post that never landed, person dequeues later", [cmd("2026-12-25T08:05:00Z")], false],
+    ["own command refused, person dequeues later", [own, refusal, cmd("2026-12-25T08:05:00Z", 2)], false],
+    ["own command refused", [own, refusal], false],
+    ["no command at all", [], false],
+  ];
+  for (const [name, comments, want] of cases) assertEquals(loopOwnsDequeue(comments, [row], ENQUEUED, LEFT), want, name);
+  assertEquals(loopOwnsDequeue([own], [], ENQUEUED, LEFT), false, "no audit row");
+});
+
+test("a dequeue audited while comments are read is in the ledger snapshot", async () => {
+  const rows: { outcome: string; at: string }[] = [{ outcome: "queued", at: ENQUEUED }];
+  const body = status(dequeued({ dequeue_reason: { code: "PR_DEQUEUED", message: "dequeue command" } }));
+  const comments = [comment(body), comment("@mergifyio dequeue", { id: 5, login: "operator", createdAt: "2026-12-25T08:00:01Z", updatedAt: undefined })];
+  const out = await observeMergifyDeparture(
+    {
+      loadProtocol: async () => ({ land: { method: "mergify-queue" } }) as never,
+      readComments: async () => {
+        rows.push({ outcome: DEQUEUE_POSTED_OUTCOME, at: "2026-12-25T08:00:00Z" });
+        return comments;
+      },
+      readRows: async () => [...rows],
+    },
+    { merged: false, state: "open", mergeQueueEntry: null } as never,
+  );
+  assertEquals([out?.ownDequeue, out?.event.reason], [true, "withdrawn"]);
 });
 
 test("the landed probe classifies a Mergify eviction the timer observed first", async () => {

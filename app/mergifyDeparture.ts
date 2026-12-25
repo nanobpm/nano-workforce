@@ -11,7 +11,8 @@ import type { IssueComment } from "./issuePrLink.ts";
 import { outstandingQueueEntry } from "./mergeAudit.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, type QueueRemovalEvent } from "./mergeQueueRemoval.ts";
-import { activeMergifyReports } from "./mergifyEnqueue.ts";
+import { activeMergifyReports, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot } from "./mergifyEnqueue.ts";
+import { MERGIFY_DEQUEUE_COMMAND } from "./queueEviction.ts";
 
 /** Audit outcome: the loop posted Mergify's dequeue command. Mergify reports that departure as a manual
  *  dequeue by the operator account, so only this row tells it from a person's. */
@@ -110,6 +111,46 @@ function lastEnqueuedAt(rows: AuditRows): string | null {
   return best;
 }
 
+/** How long after its write-ahead audit row the loop's own dequeue comment can appear. */
+const OWN_POST_WINDOW_MS = 120_000;
+
+function touched(c: IssueComment): number {
+  const created = Date.parse(c.createdAt);
+  const updated = Date.parse(c.updatedAt ?? "");
+  return Number.isFinite(updated) && (!Number.isFinite(created) || updated > created) ? updated : created;
+}
+
+/** Pure: the dequeue command that caused a departure at `leftAt` is the loop's own. That is the NEWEST
+ *  dequeue command posted since `enqueuedAt` and before `leftAt`; it is the loop's when it appeared within
+ *  {@link OWN_POST_WINDOW_MS} after a `dequeue-posted` audit row (an uncertain post that never landed has no
+ *  comment, a person's later command is outside the window), and Mergify did not refuse it. */
+export function loopOwnsDequeue(comments: readonly IssueComment[], rows: AuditRows, enqueuedAt: string, leftAt: string): boolean {
+  const from = Date.parse(enqueuedAt);
+  const to = Date.parse(leftAt);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return false;
+  const command = comments
+    .filter((c) => !isMergifyBot(c.login) && c.body.trim() === MERGIFY_DEQUEUE_COMMAND)
+    .filter((c) => Date.parse(c.createdAt) >= from && Date.parse(c.createdAt) <= to)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0];
+  if (command === undefined) return false;
+  const postedAt = Date.parse(command.createdAt);
+  const audited = rows.some((r) => {
+    if (r.outcome !== DEQUEUE_POSTED_OUTCOME || typeof r.at !== "string") return false;
+    const at = Date.parse(r.at);
+    return at >= from && at <= postedAt && postedAt - at <= OWN_POST_WINDOW_MS;
+  });
+  if (!audited) return false;
+  const refused = comments.some(
+    (c) =>
+      isMergifyBot(c.login) &&
+      isCommandRefusal(c.body) &&
+      classifyMergifyReply(c.body) === "rejected" &&
+      touched(c) >= postedAt &&
+      (echoedCommand(c.body) === "" || /\bdequeue\b/i.test(echoedCommand(c.body))),
+  );
+  return !refused;
+}
+
 /** Observe whether Mergify dropped an open PR this loop queued. Null when the repo does not land through
  *  Mergify, native membership is already known, or anything needed is unreadable. */
 export async function observeMergifyDeparture(
@@ -123,16 +164,16 @@ export async function observeMergifyDeparture(
   if (st.merged || st.state !== "open" || st.mergeQueueEntry !== null) return null;
   try {
     if ((await ports.loadProtocol())?.land.method !== "mergify-queue") return null;
-    // Ledger BEFORE comments: a re-enqueue in between can only make the comment newer than the row.
+    // Comments BEFORE the ledger: a `dequeue-posted` row written in between is then in `rows`, and a
+    // re-enqueue in between only makes the row newer than the departure (indeterminate, never a misread).
+    const comments = await ports.readComments();
+    if (comments === null) return null;
     const rows = await ports.readRows();
     const enqueuedAt = lastEnqueuedAt(rows);
     if (enqueuedAt === null) return null;
-    const comments = await ports.readComments();
-    const departure = comments === null ? null : parseMergifyDeparture(comments, enqueuedAt);
+    const departure = parseMergifyDeparture(comments, enqueuedAt);
     if (departure === null) return null;
-    const ownDequeue =
-      classifyQueueRemoval(departure.event) === "manual" &&
-      rows.some((r) => r.outcome === DEQUEUE_POSTED_OUTCOME && typeof r.at === "string" && Date.parse(r.at) >= Date.parse(enqueuedAt));
+    const ownDequeue = classifyQueueRemoval(departure.event) === "manual" && loopOwnsDequeue(comments, rows, enqueuedAt, departure.event.createdAt);
     if (!ownDequeue) return { ...departure, ownDequeue };
     // Not a person's removal: re-arm it as an unexplained departure, never escalate our own command.
     return { ...departure, event: { ...departure.event, reason: "withdrawn", actorLogin: MERGIFY_APP_LOGIN, actorType: "Bot" }, ownDequeue };
@@ -142,16 +183,12 @@ export async function observeMergifyDeparture(
   }
 }
 
-/** Post the loop's Mergify dequeue command, audited WRITE-AHEAD (and withdrawn when the post fails), so
- *  {@link observeMergifyDeparture} never mistakes the resulting departure for a person's. */
+/** Post the loop's Mergify dequeue command, audited WRITE-AHEAD, so {@link observeMergifyDeparture} never
+ *  mistakes the resulting departure for a person's. The row is KEPT even when the post reports failure: a
+ *  transport error can hide an accepted comment, and {@link loopOwnsDequeue} only credits a row whose
+ *  command actually appeared. */
 export async function postLoopDequeue(data: DataLayer, prKey: string, post: () => Promise<boolean>): Promise<boolean> {
   const merges = data.table("merges", "id");
-  const id = await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at: new Date().toISOString() });
-  let ok = false;
-  try {
-    ok = await post();
-    return ok;
-  } finally {
-    if (!ok) await merges.delete(id);
-  }
+  await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at: new Date().toISOString() });
+  return await post();
 }
