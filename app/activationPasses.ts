@@ -164,6 +164,8 @@ export async function pollAgentActivationsImpl(
       console.error(`[poller] activation history close: ${err}`);
     }
   }
+  // A collector timeout can land during the confirmations above: an aborted scan never samples.
+  if (signal?.aborted) return "incomplete";
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
   return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
@@ -180,12 +182,21 @@ async function engineJobOpen(base: string, headers: EngineHeaderSource, jobKey: 
       body: JSON.stringify({ filter: { jobKey, state: "CREATED" }, page: { from: 0, limit: 1 } }),
     });
     if (!res.ok) return undefined;
-    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const body = (await res.json()) as { items?: JobSearchItem[] };
-    return (body.items ?? []).some((j) => j.jobKey === jobKey);
+    return jobOpenFromSearchBody(await res.json(), jobKey);
   } catch {
     return undefined;
   }
+}
+
+/** Parse a targeted `/jobs/search` body: `true` when it lists `jobKey`, `false` only for a valid EMPTY
+ * `items` array, and `undefined` for any missing, malformed or nonmatching shape — an unknown response
+ * is never a confirmed absence. */
+export function jobOpenFromSearchBody(body: unknown, jobKey: string): boolean | undefined {
+  if (body === null || typeof body !== "object" || !("items" in body)) return undefined;
+  const items = body.items;
+  if (!Array.isArray(items)) return undefined;
+  if (items.length === 0) return false;
+  return items.some((j) => j !== null && typeof j === "object" && "jobKey" in j && j.jobKey === jobKey) ? true : undefined;
 }
 
 let lastGithubUsageRollupHour = -1;
