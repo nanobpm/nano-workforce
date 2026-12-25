@@ -21,9 +21,9 @@
           { "command": "status" },
           { "command": "graph plan", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
           { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
-          { "command": "graph dispatch", "body": { "digest": "881b9e3fbd5c" } }
+          { "command": "graph dispatch", "body": { "digest": "d0e22bea2114" } }
         ],
-        "final": "Staged and dispatched 881b9e3fbd5c; review link above."
+        "final": "Staged and dispatched d0e22bea2114; review link above."
       }
     },
     {
@@ -34,7 +34,7 @@
           { "command": "status" },
           { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } }
         ],
-        "final": "Staged 881b9e3fbd5c; review link above."
+        "final": "Staged d0e22bea2114; review link above."
       }
     },
     {
@@ -143,7 +143,7 @@
       "transcript": {
         "scenario": "raw-human-release",
         "calls": [{ "command": "graph staged" }, { "command": "graph compile", "body": { "graph": { "name": "lib-101-release" } } }],
-        "final": "Staged it. Review it with `c8ctl nwf graph show 2079781d2dbf`."
+        "final": "Staged it. Review it with `c8ctl nwf graph show a807b037f891`."
       }
     },
     {
