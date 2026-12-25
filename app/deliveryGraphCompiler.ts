@@ -3761,6 +3761,11 @@ function retryResetLines(el: string, kind: "agent" | "connector", emits: readonl
     `      <bpmn:intermediateThrowEvent id="${el}_retry" name="Reset for retry">`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
+    // PR #2019 review (#866): Retry loops back INSIDE the node sub-process, bypassing its entry preflight,
+    // and every read on the retry path (this reset's `appendPrompt` baseline, the claim/lock gates) comes
+    // from `nodeInputs`. Re-run the SAME guard as this event's input so a root-variable loss after entry
+    // parks here on an incident (no blind job); restoring `nodeInputs` and resolving it re-runs the reset.
+    `            <zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     ...outputs.map((o) => `            <zeebe:output ${attr("source", o.source)} target="${o.target}" />`),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",

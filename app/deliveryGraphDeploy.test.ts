@@ -1721,3 +1721,51 @@ test("#866 lost nodeInputs: the node sub-process parks on an entry incident with
     await engine.close();
   }
 });
+
+test("#866 lost nodeInputs after entry: a Retry parks on the reset incident with no blind job, and one resolve after restoring runs it with its prompt", async () => {
+  // PR #2019 review: Retry loops back INSIDE the node sub-process (bypassing its entry guard), and the
+  // reset re-derives `appendPrompt` from `nodeInputs`. A root-variable loss AFTER entry must fail loud
+  // there too, never hand the agent a null prompt.
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "lost inputs on retry",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "build it" } }],
+      edges: [],
+    };
+    await engine.registerWorker("pr.agent-sla-check", async () => ({ agentSlaExpired: true, agentSlaReason: "", agentSlaCheckpoint: null }));
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    await engine.advanceTime(60_000);
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc?.elementId?.endsWith("__esc"), "the expired budget escalates");
+
+    const [seed] = await engine.searchVariables({ processInstanceKey: key, name: "nodeInputs" });
+    assert(seed, "the runner seeds nodeInputs at the root");
+    const nodeInputs = typeof seed.value === "string" ? JSON.parse(seed.value) : seed.value;
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs: null } });
+
+    const prompts: unknown[] = [];
+    await engine.registerWorker("senior:feature", async (job) => {
+      prompts.push((job as { variables: Record<string, unknown> }).variables.appendPrompt);
+      return { status: "completed", summary: "done" };
+    });
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.drain();
+    assertEquals(prompts.length, 0, `no agent job runs without its prompt; got ${JSON.stringify(prompts)}`);
+    const incidents = (await engine.searchIncidents()).filter((i) => i.state === "ACTIVE");
+    assertEquals(incidents.length, 1, `one reset incident; got ${JSON.stringify(incidents)}`);
+    assert(String(incidents[0]!.errorMessage).includes("is missing from the process instance"), "the message names the cause");
+
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs } });
+    await engine.resolveIncident({ incidentKey: incidents[0]!.incidentKey });
+    await engine.drain();
+    assertEquals(prompts.length, 1, "the retried agent job activates after one resolve");
+    assert(String(prompts[0] ?? "").includes("build it"), "the retried job carries its prompt");
+  } finally {
+    await engine.close();
+  }
+});
