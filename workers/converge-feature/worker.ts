@@ -73,7 +73,9 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   } catch (err) {
     // Issue #1940: a repository-authorization refusal is permanent — fail the run, never retry it.
     if (!(err instanceof EnrollmentUnauthorizedError)) throw err;
-    await failUnauthorizedFeatureEnrollment(app.data, featureKey, parsed.prKey, err.message);
+    // Guarded on THIS feature instance, so a delayed refusal never fails a replacement run.
+    const originKey = job.processInstanceKey != null ? String(job.processInstanceKey) : (featureRow?.process_key ?? null);
+    await failUnauthorizedFeatureEnrollment(app.data, featureKey, originKey, parsed.prKey, err.message);
     app.log.warn("converge-feature: PR enrollment refused by repository authorization", { featureKey, prKey: parsed.prKey });
     return {};
   }

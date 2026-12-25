@@ -208,7 +208,7 @@ export interface StageOutcome {
  * retire. */
 /** A write committed in the SAME transaction as a stage, given the revision's assigned `stage_seq` (issue
  *  #1189: the revision's submitter attribution, so dispatch can never consume it unattributed). */
-export type StageAttribution = (digest: string, stageSeq: number) => { sql: string; params: (string | null)[] };
+export type StageAttribution = (digest: string, stageSeq: number) => { sql: string; params: (string | number | null)[] };
 
 export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal, attribute?: StageAttribution): Promise<StageOutcome> {
   const table = deliveryGraphProposals(data);

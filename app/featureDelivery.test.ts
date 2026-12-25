@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { deriveFeatureCompletion, deriveFeatureDelivery, foldCompletedFeatureRun } from "./feature.ts";
+import { deriveFeatureCompletion, deriveFeatureDelivery, failUnauthorizedFeatureEnrollment, foldCompletedFeatureRun } from "./feature.ts";
 import { pollFeatureDelivery } from "./deliveryPasses.ts";
 
 // Pin the GitHub transport to `token` with an EMPTY token so the edge (1) re-enroll tests — which now
@@ -90,10 +90,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       }
       // The unauthorized-enrollment fold (issue #1940): failUnauthorizedFeatureEnrollment.
       if (sql.startsWith(`UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?`)) {
-        const [label, updated_at, feature_key, pr_key] = params;
+        const [label, updated_at, feature_key, process_key, pr_key] = params;
         let changed = 0;
         for (const r of stores.feature_runs ?? []) {
-          if (r.feature_key === feature_key && r.pr_key === pr_key && r.status === "converging") Object.assign(r, { status: "failed", delivery_label: label, updated_at }), changed++;
+          if (r.feature_key === feature_key && (r.process_key ?? null) === process_key && r.pr_key === pr_key && r.status === "converging") Object.assign(r, { status: "failed", delivery_label: label, updated_at }), changed++;
         }
         return { changed };
       }
@@ -943,4 +943,44 @@ test("issue #1940: a user-submitted feature never enrolls a PR outside the repos
   // The refusal is permanent: the run is failed, not left `converging` for the poller to retry forever.
   assertEquals(stores.feature_runs[0].status, "failed");
   assertEquals(/outside the repositories/.test(stores.feature_runs[0].delivery_label), true);
+});
+
+test("issue #1940 review: a partial-PR repair is bounded by the originating feature's repository scope", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#13", status: "converging", pr_key: "evil/x#413", auto_merge: 0, delivery_label: null }];
+  // An ownerless, keyless PR row already exists: the repair path passes no feature ownership to submitPr.
+  stores.pull_requests = [{ pr_key: "evil/x#413", status: "open", derived_status: "open", process_key: null }];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) =>
+          sql.includes("FROM run_submitters") && params[0] === "feature" && params[1] === "o/r#13"
+            ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }]
+            : [],
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let created = false;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async () => {
+      created = true;
+      return { processInstanceKey: "pi-413" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(created, false, "the repair never starts a loop for a PR outside the feature's scope");
+  assertEquals(stores.feature_runs[0].status, "failed");
+});
+
+test("issue #1940 review: a delayed refusal for run A never fails replacement run B on the same PR", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#14", process_key: "B", status: "converging", pr_key: "o/r#414", auto_merge: 0, delivery_label: null }];
+  assertEquals(await failUnauthorizedFeatureEnrollment(data, "o/r#14", "A", "o/r#414", "refused"), false);
+  assertEquals(stores.feature_runs[0].status, "converging");
+  assertEquals(await failUnauthorizedFeatureEnrollment(data, "o/r#14", "B", "o/r#414", "refused"), true);
+  assertEquals(stores.feature_runs[0].status, "failed");
 });

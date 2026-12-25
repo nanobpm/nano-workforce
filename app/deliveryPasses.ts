@@ -15,7 +15,7 @@ import { deriveEpicPhaseLive, deriveTerminalEpicPhase } from "./epicPhase.ts";
 import { gatherHierarchyElementInstances } from "./escalationPasses.ts";
 import { deriveFeatureCompletion, deriveFeatureDelivery, FEATURE_RUN_STATUSES, FEATURE_TERMINAL_STATUSES, type FeatureRunStatus, failUnauthorizedFeatureEnrollment, featureRuns, featureRunsTracking, foldCompletedFeatureRun, stampFeatureEngineCompleted, withFeatureLaunchLock } from "./feature.ts";
 import { MISSING_PR_STATUS } from "./gatePasses.ts";
-import { EnrollmentUnauthorizedError, recordedOwnership } from "./identity.ts";
+import { EnrollmentUnauthorizedError, enrollmentRepoRefusal, recordedOwnership } from "./identity.ts";
 import { activeStatusesFor } from "./instanceTracking.ts";
 import { missingPrNotFound, missingPrUnverified } from "./missingPr.ts";
 import { type Plan, plans, plansTracking, planTasks } from "./plan.ts";
@@ -238,6 +238,11 @@ export async function pollFeatureDelivery(
       if (githubAllowed && ((prStatus === null && !verifiedAbsent) || partiallyEnrolled)) {
         const parsed = parsePr(run.pr_key);
         if (parsed) {
+          // Issue #1940: the originating feature's repository scope binds EVERY enrollment it drives,
+          // including a partial-PR repair (which keeps the PR row's own ownership below).
+          const featureOwner = recordedOwnership(data, { kind: "feature", subjectKey: run.feature_key, processKey: run.process_key ?? null }, parsed.repo);
+          const refusal = enrollmentRepoRefusal(featureOwner, parsed.prKey, parsed.repo);
+          if (refusal !== null) throw new EnrollmentUnauthorizedError(refusal);
           await submitPr(
             data,
             engine,
@@ -285,7 +290,7 @@ export async function pollFeatureDelivery(
     } catch (err) {
       // Issue #1940: a repository-authorization refusal is permanent; fold the run instead of retrying.
       if (err instanceof EnrollmentUnauthorizedError && run.pr_key) {
-        await failUnauthorizedFeatureEnrollment(data, run.feature_key, run.pr_key, err.message);
+        await failUnauthorizedFeatureEnrollment(data, run.feature_key, run.process_key ?? null, run.pr_key, err.message);
         continue;
       }
       console.error(`[poller] feature delivery ${run.feature_key}: ${err}`);

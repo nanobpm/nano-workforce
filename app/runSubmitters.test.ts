@@ -126,3 +126,15 @@ test("issue #1940: enrollment authorization — scope enforced for users, fail c
   assertEquals(typeof enrollmentRepoRefusal(unassigned, "evil/x#3", "evil/x"), "string");
   assertEquals(enrollmentRepoRefusal(unassigned, "acme/api#3", "acme/api"), null);
 });
+
+test("issue #1940 review: a machine dispatch of a user-staged revision keeps the assignee AND the exemption", async () => {
+  const data = fakeData();
+  const ownership = { ...owner("alice"), authorizedRepos: null, repoScopeExempt: true };
+  await persistSubmitterBeforeLaunch(data, { kind: "delivery", subjectKey: "run-1" }, ownership, "acme/api");
+  const read = recordedOwnership(data, { kind: "delivery", subjectKey: "run-1" }, "acme/api");
+  assertEquals(read.escalationAssignee, "alice");
+  assertEquals(read.repoScopeExempt, true);
+  assertEquals(enrollmentRepoRefusal(read, "acme/api#3", "acme/api"), null);
+  // Without the exemption the same assignee with no scope fails closed.
+  assertEquals(typeof enrollmentRepoRefusal({ ...read, repoScopeExempt: false }, "acme/api#3", "acme/api"), "string");
+});

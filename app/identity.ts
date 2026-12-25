@@ -116,6 +116,9 @@ export interface EscalationOwnership {
    *  every PR enrolled for this run must stay inside ({@link enrollmentRepoRefusal}). Absent/null when
    *  no user repository authorization applies (auth disabled, or a machine client). */
   authorizedRepos?: readonly string[] | null;
+  /** Issue #1940: the run was launched by a caller exempt from repository authorization (a machine
+   *  client), recorded independently of any escalation assignee it inherited (a staged revision). */
+  repoScopeExempt?: boolean;
 }
 
 export function escalationOwnership(caller: Caller | undefined, repo: string | null | undefined, env: Record<string, string | undefined> = process.env): EscalationOwnership {
@@ -136,7 +139,7 @@ export function escalationOwnership(caller: Caller | undefined, repo: string | n
  *  enrollment fails closed. Ownerless or machine-client runs (auth disabled) are unchanged. Returns the
  *  refusal message, or `null` to admit. */
 export function enrollmentRepoRefusal(ownership: EscalationOwnership | null | undefined, prKey: string, prRepo: string): string | null {
-  if (!ownership) return null;
+  if (!ownership || ownership.repoScopeExempt === true) return null;
   const scope = ownership.authorizedRepos ?? null;
   // A recorded scope binds whoever owns the escalations: a verified user's staged dispatch records the
   // scope even when the staged revision carried no escalation assignee.
@@ -293,14 +296,14 @@ function processKeyOf(v: string | null | undefined): string | null {
  *  and process key). Call it only when a NEW run starts, never on an idempotent `alreadyRunning`. */
 /** The one `run_submitters` upsert (issue #1189): shared by {@link recordSubmitter} and by staging, which
  *  runs it INSIDE the proposal's staging transaction so a revision is never dispatchable unattributed. */
-export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { sql: string; params: (string | null)[] } {
+export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { sql: string; params: (string | number | null)[] } {
   const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
   const scope = ownership.authorizedRepos && ownership.authorizedRepos.length > 0 ? JSON.stringify([...ownership.authorizedRepos]) : null;
   return {
     sql:
-      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at, authorized_repos) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at, authorized_repos = excluded.authorized_repos",
-    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString(), scope],
+      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at, authorized_repos, repo_scope_exempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at, authorized_repos = excluded.authorized_repos, repo_scope_exempt = excluded.repo_scope_exempt",
+    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString(), scope, ownership.repoScopeExempt === true ? 1 : null],
   };
 }
 
@@ -384,7 +387,7 @@ export async function rebindSubmitter(data: DataLayer, run: RunRef, processKey: 
   }
 }
 
-type SubmitterRow = { submitted_by: string | null; caller_kind: string | null; process_key: string | null; authorized_repos: string | null };
+type SubmitterRow = { submitted_by: string | null; caller_kind: string | null; process_key: string | null; authorized_repos: string | null; repo_scope_exempt?: number | null };
 
 function parseAuthorizedRepos(raw: string | null | undefined): string[] | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
@@ -402,7 +405,7 @@ function submitterRow(data: DataLayer, run: RunRef): SubmitterRow | undefined {
     row = data
       .source()
       .db.all<SubmitterRow>(
-        "SELECT submitted_by, caller_kind, process_key, authorized_repos FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
+        "SELECT submitted_by, caller_kind, process_key, authorized_repos, repo_scope_exempt FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
         [run.kind, subjectKeyOf(run)],
       )[0];
   } catch {
@@ -421,7 +424,9 @@ export function recordedOwnership(data: DataLayer, run: RunRef, repo: string | n
   const row = submitterRow(data, run);
   const who = row?.submitted_by ?? null;
   const authorizedRepos = parseAuthorizedRepos(row?.authorized_repos);
-  return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo), ...(authorizedRepos ? { authorizedRepos } : {}) };
+  return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo), ...(authorizedRepos ? { authorizedRepos } : {}),
+    ...(row?.repo_scope_exempt === 1 ? { repoScopeExempt: true } : {}),
+  };
 }
 
 /** The ownerless attribution: unknown submitter, unassigned, offered to the repo's group. Recording it

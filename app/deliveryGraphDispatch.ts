@@ -385,13 +385,10 @@ export async function dispatchDeliveryGraphRun(
   // untouched, so a still-live original is never re-attributed to this caller.
   const runBeforeLaunch = async () => {
     if (!options.beforeLaunch) return;
-    // Best-effort: attribution must never strand a won claim (the caller's defaults stand).
-    try {
-      const o = await options.beforeLaunch(runKey);
-      if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
-    } catch (err) {
-      app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
-    }
+    // Mandatory (issue #1940): the hook persists the run's authorization scope, so a failure must not
+    // launch the run without it. The caller routes the throw through claim-failure recovery.
+    const o = await options.beforeLaunch(runKey);
+    if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
   };
   try {
     return await launchClaimed();
@@ -463,7 +460,14 @@ export async function dispatchDeliveryGraphRun(
       throw err;
     }
   }
-  await runBeforeLaunch();
+  try {
+    await runBeforeLaunch();
+  } catch (err) {
+    // Fail the claim (never strand a `running` null-key row); the finally releases the approval fence.
+    await markClaimFailed();
+    app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
+    throw err;
+  }
   // The claim is ours — persist THIS run's lossless identity so a later same-key short-circuit can prove
   // the running run is this exact graph. Upsert: a relaunch off a persisted (e.g. failed) row under an
   // explicit key may carry a different graph, so overwrite the stored fingerprint. This runs AFTER the

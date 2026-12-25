@@ -565,16 +565,16 @@ export async function foldCompletedFeatureRun(
 /** Issue #1940: the ONE terminal fold for a feature whose PR hand-off was refused by repository
  *  authorization ({@link EnrollmentUnauthorizedError}). The refusal is permanent, so a `converging` row
  *  left without a PR loop would be re-enrolled (and refused) by the poller forever; fold it to `failed`
- *  with the refusal as its label. Guarded on the same `pr_key` + `converging` the hand-off wrote. */
-export async function failUnauthorizedFeatureEnrollment(data: DataLayer, featureKey: string, prKey: string, reason: string): Promise<boolean> {
+ *  with the refusal as its label. Guarded on the same incarnation (`process_key`), `pr_key` + `converging`. */
+export async function failUnauthorizedFeatureEnrollment(data: DataLayer, featureKey: string, processKey: string | null, prKey: string, reason: string): Promise<boolean> {
+  // Guarded on the originating incarnation (null-safe `IS`), as {@link foldCompletedFeatureRun} is: a
+  // delayed refusal for run A must never fail a replacement run B that reports the same PR.
   const res = await data
     .open()
-    .exec(`UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "pr_key" = ? AND "status" = 'converging'`, [
-      reason,
-      new Date().toISOString(),
-      featureKey,
-      prKey,
-    ]);
+    .exec(
+      `UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "pr_key" = ? AND "status" = 'converging'`,
+      [reason, new Date().toISOString(), featureKey, processKey, prKey],
+    );
   return res.changed > 0;
 }
 
