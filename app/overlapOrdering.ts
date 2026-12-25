@@ -1324,10 +1324,14 @@ export async function reconcileStrandedDepsWaiters(
  * Never-attempted keys go first, then failures oldest-first, so failing PRs cannot starve the cap. */
 const overlapOptOutFailed = new Map<string, number>();
 let overlapOptOutSeq = 0;
+/** Opt-out acknowledgements (cleaned body, or terminal PR reported CLOSED): prKey → run state at that
+ * time. A later state change (a resubmission) re-arms the cleanup (issue #1936). */
+const overlapOptOutAckStatus = new Map<string, string>();
 
 /** Drop the opt-out cleanup acknowledgements of every PR in `repo` (it reads as opted in again). */
 export function forgetOverlapOptOutCleanup(repo: string): void {
   for (const k of [...overlapOptOutCleaned]) if (parsePr(k)?.repo === repo) overlapOptOutCleaned.delete(k);
+  for (const k of [...overlapOptOutAckStatus.keys()]) if (parsePr(k)?.repo === repo) overlapOptOutAckStatus.delete(k);
 }
 
 /** Seams for {@link sweepOptedOutOverlaps} (tests). */
@@ -1339,7 +1343,7 @@ export interface OverlapOptOutSweepIo {
   /** Whether a PR whose engine run is terminal is still OPEN on GitHub; `null` when unknown (then
    * it is retried on a later pass). */
   isOpen?: (prKey: string) => Promise<boolean | null>;
-  /** Max body cleanups per pass. Default {@link OVERLAP_OPT_OUT_BODY_CAP}. */
+  /** Max terminal-PR open probes, and max body cleanups, per pass across ALL repos. Default {@link OVERLAP_OPT_OUT_BODY_CAP}. */
   cap?: number;
 }
 
@@ -1365,6 +1369,16 @@ export async function sweepOptedOutOverlaps(
     // `converged` review-only run or an `abandoned` run can still have an OPEN PR. A terminal run's
     // PR is confirmed open on GitHub (once per opted-out period) before its body is touched.
     const tracked = (await prsTracking(data).all()).filter((p) => p.status !== "merged" && !isEnrolling(p.pr_key));
+    // Resubmission race (issue #1936): a PR acknowledged (cleaned, or reported CLOSED on GitHub) whose
+    // run state has since changed (resubmitted, reopened, back in flight) is re-armed, so a section
+    // the new run renders is cleaned instead of staying acknowledged for the whole opted-out period.
+    for (const p of tracked) {
+      const at = overlapOptOutAckStatus.get(p.pr_key);
+      if (at !== undefined && at !== p.derived_status) {
+        overlapOptOutAckStatus.delete(p.pr_key);
+        overlapOptOutCleaned.delete(p.pr_key);
+      }
+    }
     const live = tracked.filter((p) => !TERMINAL_STATUSES.includes(p.derived_status));
     const terminal = tracked.filter((p) => TERMINAL_STATUSES.includes(p.derived_status));
     const isOpen =
@@ -1380,6 +1394,28 @@ export async function sweepOptedOutOverlaps(
       io.policy ?? (async (repo: string) => (await (defaultOverlapIo(async () => false).policy ?? (async () => null))(repo, token)) ?? null);
     const budget = io.cap ?? OVERLAP_OPT_OUT_BODY_CAP;
     const bodies: string[] = [];
+    const probeCandidates: typeof terminal = [];
+    // Clear one PR's non-ordering overlap rows and queue its body cleanup.
+    const clearOverlapRows = async (prKey: string): Promise<void> => {
+      try {
+        // On the shared queue (issue #1931 review): never join (and roll back with) another
+        // handler's suspended transaction while the PR is then cached as cleaned.
+        await serialTx(data.open(), (q) =>
+          q.exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
+            prKey,
+            prKey,
+          ]),
+        );
+      } catch (err) {
+        console.warn(`[overlap] ${prKey}: overlap rows not cleared (${err})`);
+        return;
+      }
+      // Drop any queued body re-render (issue #1931 review): with ordering off the section is being
+      // removed, so a durable or in-memory refresh must not recreate it after this cleanup.
+      await dropOverlapBodyRefresh(data, prKey);
+      forgetStaleOverlapBody(prKey);
+      bodies.push(prKey);
+    };
     for (const repo of repos) {
       if (!repo) continue;
       const pending: typeof live = live.filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key));
@@ -1404,44 +1440,25 @@ export async function sweepOptedOutOverlaps(
           console.warn(`[overlap] ${e.pr_key} -> ${e.depends_on_key}: automatic edge not retired (${err})`);
         }
       }
-      // Terminal runs whose PR is still OPEN on GitHub (bounded by the body budget, checked only once
-      // the repo reads as opted out): a closed PR is acknowledged with nothing to clean.
-      // Rotated under the cap (issue #1931 review): never-failed candidates first, then earlier
-      // failures first, and an unknown probe counts as a failure — so a PR that keeps failing (probe
-      // or body cleanup) cannot starve the ones behind it.
-      const failOrder = (k: string) => overlapOptOutFailed.get(k) ?? -1;
-      const probes = terminal
-        .filter((p) => p.repo === repo && !overlapOptOutCleaned.has(p.pr_key))
-        .sort((a, b) => failOrder(a.pr_key) - failOrder(b.pr_key))
-        .slice(0, Math.max(0, budget));
-      for (const p of probes) {
-        const open = await isOpen(p.pr_key).catch(() => null);
-        if (open) pending.push(p);
-        else if (open === false) {
-          overlapOptOutFailed.delete(p.pr_key);
-          overlapOptOutCleaned.add(p.pr_key);
-        } else overlapOptOutFailed.set(p.pr_key, ++overlapOptOutSeq);
-      }
-      for (const p of pending) {
-        try {
-          // On the shared queue (issue #1931 review): never join (and roll back with) another
-          // handler's suspended transaction while the PR is then cached as cleaned.
-          await serialTx(data.open(), (q) =>
-            q.exec(`DELETE FROM "pr_overlaps" WHERE ("pr_key" = ? OR "other_key" = ?) AND "relation" IN ('informational', 'released')`, [
-              p.pr_key,
-              p.pr_key,
-            ]),
-          );
-        } catch (err) {
-          console.warn(`[overlap] ${p.pr_key}: overlap rows not cleared (${err})`);
-          continue;
-        }
-        // Drop any queued body re-render (issue #1931 review): with ordering off the section is being
-        // removed, so a durable or in-memory refresh must not recreate it after this cleanup.
-        await dropOverlapBodyRefresh(data, p.pr_key);
-        forgetStaleOverlapBody(p.pr_key);
-        bodies.push(p.pr_key);
-      }
+      for (const p of pending) await clearOverlapRows(p.pr_key);
+      for (const p of terminal) if (p.repo === repo && !overlapOptOutCleaned.has(p.pr_key)) probeCandidates.push(p);
+    }
+    // Terminal runs whose PR is still OPEN on GitHub, probed under ONE budget shared by every
+    // opted-out repo (issue #1936): a per-repo budget let N repos cost N × cap GitHub probes per poll
+    // pass. Rotated globally (issue #1931 review): never-failed candidates first, then earlier failures
+    // first, and an unknown probe counts as a failure, so a PR that keeps failing (probe or body
+    // cleanup), in any repo, cannot starve the ones behind it. A closed PR is acknowledged with
+    // nothing to clean.
+    const failOrder = (k: string) => overlapOptOutFailed.get(k) ?? -1;
+    probeCandidates.sort((a, b) => failOrder(a.pr_key) - failOrder(b.pr_key));
+    for (const p of probeCandidates.slice(0, Math.max(0, budget))) {
+      const open = await isOpen(p.pr_key).catch(() => null);
+      if (open) await clearOverlapRows(p.pr_key);
+      else if (open === false) {
+        overlapOptOutFailed.delete(p.pr_key);
+        overlapOptOutCleaned.add(p.pr_key);
+        overlapOptOutAckStatus.set(p.pr_key, p.derived_status);
+      } else overlapOptOutFailed.set(p.pr_key, ++overlapOptOutSeq);
     }
     // Fair order under the cap: never-failed keys first, then earlier failures first.
     const order = (k: string) => overlapOptOutFailed.get(k) ?? -1;
@@ -1450,6 +1467,8 @@ export async function sweepOptedOutOverlaps(
       if (await (io.stripBody ?? ((key: string) => stripOverlapBody(key, token)))(k)) {
         overlapOptOutFailed.delete(k);
         overlapOptOutCleaned.add(k);
+        const st = tracked.find((p) => p.pr_key === k)?.derived_status;
+        if (st !== undefined) overlapOptOutAckStatus.set(k, st);
         out.cleaned.push(k);
       } else {
         overlapOptOutFailed.set(k, ++overlapOptOutSeq);
@@ -1465,5 +1484,6 @@ export async function sweepOptedOutOverlaps(
 export function resetOverlapOptOutSweep(): void {
   overlapOptOutCleaned.clear();
   overlapOptOutFailed.clear();
+  overlapOptOutAckStatus.clear();
   overlapOptOutSeq = 0;
 }

@@ -205,3 +205,36 @@ test("issue #1931 review: terminal probes rotate by failure history before the c
     for (const k of ["o/r#5", "o/r#6"]) assertEquals(stripped.includes(k), true, `${failure}: ${k} starved`);
   }
 });
+
+test("issue #1936: the terminal-PR probe budget is shared across opted-out repos, not per repo", async () => {
+  resetOverlapOptOutSweep();
+  const { data, db } = seed();
+  const ins = db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at) VALUES (?, ?, ?, 'converged', 'https://example.com', 't', 't', 't')");
+  for (let r = 0; r < 20; r++) for (const n of [1, 2]) ins.run(`o/r${r}#${n}`, `o/r${r}`, n);
+  const asked: string[] = [];
+  const io = { policy: async () => DEFAULT_OVERLAP_POLICY, cap: 5, isOpen: async (k: string) => (asked.push(k), false), stripBody: async () => true };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(asked.length, 5);
+  // Every terminal PR is still probed eventually (40 candidates, 5 per pass).
+  for (let i = 0; i < 7; i++) await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(new Set(asked).size, 40);
+  assertEquals(asked.length, 40);
+});
+
+test("issue #1936: a PR resubmitted after its opt-out acknowledgement is re-armed and cleaned again", async () => {
+  resetOverlapOptOutSweep();
+  const { data, db } = seed();
+  db.prepare("INSERT INTO pull_requests (pr_key, repo, number, status, url, title, created_at, updated_at) VALUES ('o/r#4', 'o/r', 4, 'abandoned', 'https://example.com', 't', 't', 't')").run();
+  const stripped: string[] = [];
+  let open = false;
+  const io = { policy: async () => DEFAULT_OVERLAP_POLICY, isOpen: async () => open, stripBody: async (k: string) => (stripped.push(k), true) };
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.includes("o/r#4"), false);
+  // Resubmitted mid-period: reopened on GitHub and back in flight.
+  open = true;
+  db.prepare("UPDATE pull_requests SET status = 'waiting_review' WHERE pr_key IN ('o/r#4', 'o/r#1')").run();
+  db.prepare("UPDATE pull_requests SET status = 'waiting_ci' WHERE pr_key = 'o/r#1'").run();
+  await sweepOptedOutOverlaps(data, "", io);
+  assertEquals(stripped.filter((k) => k === "o/r#4").length, 1);
+  assertEquals(stripped.filter((k) => k === "o/r#1").length, 2);
+});
