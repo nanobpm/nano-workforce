@@ -1,3 +1,9 @@
+## [0.346.1](https://github.com/nanobpm/nano-workforce/compare/v0.346.0...v0.346.1) (2026-12-25)
+
+### Documentation
+
+* **spec:** make immediate escalation of terminal/absent no-result rounds permanent policy ([#1982](https://github.com/nanobpm/nano-workforce/issues/1982)) ([0fc1a5f](https://github.com/nanobpm/nano-workforce/commit/0fc1a5fca4b51c85e8aadc856481b6a6d57b5845))
+
 ## [0.346.0](https://github.com/nanobpm/nano-workforce/compare/v0.345.1...v0.346.0) (2026-12-24)
 
 ### Features
