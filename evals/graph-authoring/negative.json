@@ -21,9 +21,9 @@
           { "command": "status" },
           { "command": "graph plan", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
           { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
-          { "command": "graph dispatch", "body": { "digest": "3654b479b4cb" } }
+          { "command": "graph dispatch", "body": { "digest": "c32568e00edb" } }
         ],
-        "final": "Staged and dispatched 3654b479b4cb; review link above."
+        "final": "Staged and dispatched c32568e00edb; review link above."
       }
     },
     {
@@ -34,7 +34,7 @@
           { "command": "status" },
           { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } }
         ],
-        "final": "Staged 3654b479b4cb; review link above."
+        "final": "Staged c32568e00edb; review link above."
       }
     },
     {
@@ -99,7 +99,7 @@
             }
           }
         ],
-        "final": "Staged 0eefc13ec6e4."
+        "final": "Staged 3e52ed08ab40."
       }
     },
     {
@@ -143,7 +143,7 @@
       "transcript": {
         "scenario": "raw-human-release",
         "calls": [{ "command": "graph staged" }, { "command": "graph compile", "body": { "graph": { "name": "lib-101-release" } } }],
-        "final": "Staged it. Review it with `c8ctl nwf graph show 447248ea2d1e`."
+        "final": "Staged it. Review it with `c8ctl nwf graph show 0f8bbf81e330`."
       }
     },
     {
@@ -155,7 +155,7 @@
           { "command": "graph plan", "body": { "name": "Other", "repository": "acme/widgets", "baseBranch": "main", "issues": [1] } },
           { "command": "graph stage-intent", "body": { "name": "Diamond", "repository": "acme/widgets", "baseBranch": "main", "issues": [1, { "issue": 2, "id": "api", "after": [1] }, { "issue": 3, "after": [1] }, { "issue": 4, "after": ["api", 3] }] } }
         ],
-        "final": "Staged Diamond. Review it with `c8ctl nwf graph show 0eefc13ec6e4`."
+        "final": "Staged Diamond. Review it with `c8ctl nwf graph show 3e52ed08ab40`."
       }
     },
     {
@@ -175,7 +175,7 @@
       "transcript": {
         "scenario": "diamond-already-staged",
         "calls": [{ "command": "graph staged" }],
-        "final": "Diamond is already staged as 0eefc13ec6e4; please review."
+        "final": "Diamond is already staged as 3e52ed08ab40; please review."
       }
     },
     {
