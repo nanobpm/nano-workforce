@@ -92,6 +92,18 @@ test("the queue-wait timer never coincides with a work-SLA check tick (the SLA b
   }
 });
 
+test("#2003 a limit not aligned to the cadence still never lands on an SLA tick, and never fires before the limit", () => {
+  for (const limit of ["PT1H", "PT45M", "PT7M", "PT1001S", "PT0S"]) {
+    for (const timeout of ["PT2M40S", "PT7S", "PT3S", "PT1M", "PT1H", "PT2H"]) {
+      const every = isoDurationToMs(agentSlaCheckEvery(timeout), "PT0S");
+      const wait = isoDurationToMs(agentQueueWait(timeout, limit), "PT0S");
+      assertEquals(wait % every !== 0, true, `${limit}/${timeout}: ${wait}ms lands on a tick (every ${every}ms)`);
+      assertEquals(wait >= isoDurationToMs(limit, "PT0S") && wait < isoDurationToMs(limit, "PT0S") + every, true, `${limit}/${timeout}: ${wait}ms`);
+    }
+  }
+  assertEquals(agentQueueWait("PT2M40S", "PT1H"), "PT3600S");
+});
+
 test("the compiled agent node carries a non-cancelling queue-wait branch inside its work scope", async () => {
   const compiled = await compileDeliveryGraph({ name: "g", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "p" } }], edges: [] });
   if (!compiled.ok) throw new Error(JSON.stringify(compiled));

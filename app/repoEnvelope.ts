@@ -495,7 +495,7 @@ export function githubCloneUrl(repo: string): string {
 /** Inverse of {@link githubCloneUrl}: the `owner/repo` a clone URL names, or `null`. */
 export function repoFromCloneUrl(url: unknown): string | null {
   if (typeof url !== "string") return null;
-  const repo = /^https:\/\/github\.com\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/.exec(url.trim())?.[1] ?? null;
+  const repo = /^https:\/\/github\.com\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(url.trim())?.[1] ?? null;
   return repo !== null && isPlainOwnerRepo(repo) ? repo : null;
 }
 
@@ -511,15 +511,30 @@ export function mergedAgentTaskEnvelope(customHeaders: Record<string, unknown>, 
  * agent's head repository (`repoEnvelopeVars`' `cloneRepo`) both resolve to the clone, never to the base.
  * `null` when the envelope names no (plain) GitHub repository. */
 export function resolveCheckoutRepo(customHeaders: Record<string, unknown>, variables: Record<string, unknown>): string | null {
+  const resolved = checkoutRepoOf(customHeaders, variables);
+  return resolved.kind === "repo" ? resolved.repo : null;
+}
+
+/** {@link resolveCheckoutRepo}, telling an envelope that names NO checkout (`absent`, so a caller may fall
+ * back to the run's base repo) from one whose `repository.url` is present but not a plain GitHub clone URL
+ * (`unresolvable`, which must never fall back: the base is not what the harness cloned). */
+export function checkoutRepoOf(
+  customHeaders: Record<string, unknown>,
+  variables: Record<string, unknown>,
+): { kind: "repo"; repo: string } | { kind: "absent" } | { kind: "unresolvable" } {
   const repository = mergedAgentTaskEnvelope(customHeaders, variables).repository;
-  return repoFromCloneUrl(isPlainObject(repository) ? repository.url : undefined);
+  const url = isPlainObject(repository) ? repository.url : undefined;
+  if (url === undefined || url === null || (typeof url === "string" && url.trim() === "")) return { kind: "absent" };
+  const repo = repoFromCloneUrl(url);
+  return repo === null ? { kind: "unresolvable" } : { kind: "repo", repo };
 }
 
 const xmlUnescape = (s: string): string =>
   s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 /** The `<zeebe:taskHeaders>` of one element of a deployed BPMN, as `key → value`; `null` when the element
- * is not in the XML (so a caller can tell "no headers" from "not found"). */
+ * is not in the XML, or a header lacks a readable `key`/`value` (so a caller can tell "no headers" from
+ * "unknown"). Attributes are read in any order and either quote style. */
 export function taskHeadersFromXml(xml: string, elementId: string): Record<string, string> | null {
   const idAttr = ` id="${elementId}"`;
   const at = xml.indexOf(idAttr);
@@ -533,6 +548,13 @@ export function taskHeadersFromXml(xml: string, elementId: string): Record<strin
   const close = xml.indexOf(`</${tag}>`, startEnd);
   const body = xml.slice(startEnd + 1, close < 0 ? undefined : close);
   const out: Record<string, string> = {};
-  for (const m of body.matchAll(/<zeebe:header\s+key="([^"]*)"\s+value="([^"]*)"\s*\/>/g)) out[xmlUnescape(m[1])] = xmlUnescape(m[2]);
+  for (const m of body.matchAll(/<zeebe:header\b([^>]*?)\/?>/g)) {
+    const attrs = new Map<string, string>();
+    for (const a of m[1].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs.set(a[1], a[2] ?? a[3] ?? "");
+    const key = attrs.get("key");
+    const value = attrs.get("value");
+    if (key === undefined || value === undefined) return null;
+    out[xmlUnescape(key)] = xmlUnescape(value);
+  }
   return out;
 }

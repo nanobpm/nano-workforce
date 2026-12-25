@@ -80,3 +80,34 @@ test("#2003 a fork merge agent's checkpoint is looked up on the fork it checks o
   assertEquals(await readWipCheckpoint(fork, { ...job, elementId: "n2_task" }, "t", github), null);
   assertEquals(seen, ["f/r"]);
 });
+
+test("#2003 task headers are read in any attribute order and quote style", async () => {
+  const xml = `<bpmn:serviceTask id="n1_task"><zeebe:taskHeaders><zeebe:header value='https://github.com/h/node.git' key='io.nanobpm.agentTask.repository.url'/></zeebe:taskHeaders></bpmn:serviceTask>`;
+  const { seen, github } = asking();
+  assertEquals(await readWipCheckpoint(vars({ repo: "o/r" }, xml), { ...job, elementId: "n1_task" }, "t", github), null);
+  assertEquals(seen, ["h/node"]);
+  const broken = `<bpmn:serviceTask id="n1_task"><zeebe:taskHeaders><zeebe:header key="io.nanobpm.agentTask.repository.url"/></zeebe:taskHeaders></bpmn:serviceTask>`;
+  await assertRejects(() => readWipCheckpoint(vars({ repo: "o/r" }, broken), { ...job, elementId: "n1_task" }, "t", neverAsked), CheckpointRepoUncertainError);
+});
+
+test("#2003 a truncated or malformed checkout override leaves the checkpoint unknown, never the header repo", async () => {
+  for (const row of [
+    { value: '{"repository":{"url":"https://github.com/f/fo', isTruncated: true },
+    { value: "{not json", isTruncated: false },
+  ]) {
+    const engine = {
+      searchVariables: async ({ name }: { name: string }) => (name === "io.nanobpm.agentTask" ? [{ name, scopeKey: "P1", ...row }] : []),
+      searchProcessInstances: async () => [{ processInstanceKey: "P1", processDefinitionKey: "D1", state: "ACTIVE" }],
+      getProcessDefinitionXml: async () => nodeXml,
+    } as unknown as Parameters<typeof readWipCheckpoint>[0];
+    await assertRejects(() => readWipCheckpoint(engine, { ...job, elementId: "n1_task" }, "t", neverAsked), CheckpointRepoUncertainError);
+  }
+});
+
+test("#2003 a checkout URL is matched case-insensitively on the host; an unresolvable one never falls back to the base", async () => {
+  const { seen, github } = asking();
+  assertEquals(await readWipCheckpoint(vars({ repo: "o/r", "io.nanobpm.agentTask": { repository: { url: "https://GitHub.com/f/r.git" } } }), job, "t", github), null);
+  assertEquals(seen, ["f/r"]);
+  const odd = vars({ repo: "o/r", "io.nanobpm.agentTask": { repository: { url: "git@github.com:f/r.git" } } });
+  await assertRejects(() => readWipCheckpoint(odd, job, "t", neverAsked), CheckpointRepoUncertainError);
+});

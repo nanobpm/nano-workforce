@@ -1232,16 +1232,21 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
 }
 
 /** Issue #1020/#2003: the agent node's queue-wait threshold — the ONE agent queue limit
- * (`NANO_PR_AGENT_QUEUE_LIMIT`, `agentQueueLimit`), offset by HALF a work-SLA check tick. Once a
+ * (`NANO_PR_AGENT_QUEUE_LIMIT`, `agentQueueLimit`), raised to the next HALF-tick of the work-SLA check
+ * cadence (`k·every + every/2`, the first such point at or after the limit). Once a
  * never-activated job has waited this long, the node raises a non-cancelling capacity alert; the node is
  * the only escalation owner (the watchdog skips delivery nodes' queue budget).
  * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick, where the SLA check
  * whose verdict interrupts `<el>_work` would otherwise cancel the queue check's job mid-flight. An
  * invalid `timeout` ticks at {@link AGENT_SLA_CHECK_MAX_INTERVAL}. */
 export function agentQueueWait(timeout: string, limit: string = agentQueueLimit()): string {
-  const queue = isoDurationToMs(limit, "PT0S");
-  const every = isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL);
-  return `PT${Math.ceil((queue + every / 2) / 1000)}S`;
+  // Whole seconds: the durations parse to whole seconds and the timer is rendered in them.
+  const queue = Math.ceil(isoDurationToMs(limit, "PT0S") / 1000);
+  const every = Math.max(1, Math.round(isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL) / 1000));
+  // Anchored on the tick grid, not on the (independently configured) limit, so no limit/cadence pair lands on a tick.
+  const half = Math.ceil(every / 2);
+  const k = Math.max(0, Math.ceil((queue - half) / every));
+  return `PT${k * every + half}S`;
 }
 
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at

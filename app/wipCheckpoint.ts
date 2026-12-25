@@ -3,7 +3,7 @@
 // the ref as `resumeFromCheckpoint`.
 import type { EngineClient } from "@nanobpm/urban";
 import { fetchRefSha, readGithubJson } from "./github.ts";
-import { AGENT_TASK_NS, isResolvableRepo, resolveCheckoutRepo, taskHeadersFromXml } from "./repoEnvelope.ts";
+import { AGENT_TASK_NS, checkoutRepoOf, isResolvableRepo, taskHeadersFromXml } from "./repoEnvelope.ts";
 
 export interface WipCheckpoint {
   readonly ref: string;
@@ -33,6 +33,24 @@ export async function readProcessVariable(
   }
 }
 
+/** {@link readProcessVariable} for a value whose absence is meaningful: `undefined` ONLY when the variable
+ * does not exist; a truncated or malformed value THROWS {@link CheckpointRepoUncertainError}. */
+async function readProcessVariableOrUnknown(
+  engine: Pick<EngineClient, "searchVariables">,
+  processInstanceKey: string,
+  name: string,
+): Promise<unknown> {
+  const rows = (await engine.searchVariables({ processInstanceKey, name })).filter((v) => v.name === name);
+  const row = rows.find((v) => v.scopeKey === processInstanceKey) ?? rows[0];
+  if (!row) return undefined;
+  if (row.isTruncated) throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is truncated`);
+  try {
+    return JSON.parse(row.value);
+  } catch {
+    throw new CheckpointRepoUncertainError(`${name} of ${processInstanceKey} is unreadable`);
+  }
+}
+
 /** Thrown when the repository the task checked out, or the task occurrence that names the ref, is not
  * certain, so its checkpoint is UNKNOWN (never "absent"): its deployed task headers are unreadable, the
  * run names no repository at all, or a job row lacks its `elementInstanceKey`. Callers treat it like an
@@ -59,12 +77,13 @@ async function jobRepo(engine: CheckpointEngine, processInstanceKey: string, ele
   const headers = elementId ? await deployedTaskHeaders(engine, processInstanceKey, elementId) : {};
   const variables: Record<string, unknown> = {};
   for (const name of [AGENT_TASK_NS, `${AGENT_TASK_NS}.repository.url`]) {
-    const value = await readProcessVariable(engine, processInstanceKey, name);
+    const value = await readProcessVariableOrUnknown(engine, processInstanceKey, name);
     if (value !== undefined) variables[name] = value;
   }
-  const cloned = resolveCheckoutRepo(headers, variables);
-  if (cloned !== null) return cloned;
-  const raw = await readProcessVariable(engine, processInstanceKey, "repo");
+  const cloned = checkoutRepoOf(headers, variables);
+  if (cloned.kind === "repo") return cloned.repo;
+  if (cloned.kind === "unresolvable") throw new CheckpointRepoUncertainError("the checkout repository URL is not a resolvable GitHub clone URL");
+  const raw = await readProcessVariableOrUnknown(engine, processInstanceKey, "repo");
   if (isResolvableRepo(raw)) return raw.trim();
   throw new CheckpointRepoUncertainError("the run names no checked-out repository");
 }
