@@ -134,18 +134,28 @@ export function loopOwnsDequeue(comments: readonly IssueComment[], rows: AuditRo
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id)[0];
   if (command === undefined) return false;
   const postedAt = Date.parse(command.createdAt);
-  const audited = rows.some((r) => {
+  // GitHub comment timestamps are second-granular while the audit row has milliseconds: floor the row.
+  const attempts = rows.filter((r) => {
     if (r.outcome !== DEQUEUE_POSTED_OUTCOME || typeof r.at !== "string") return false;
-    const at = Date.parse(r.at);
-    return at >= from && at <= postedAt && postedAt - at <= OWN_POST_WINDOW_MS;
+    const at = Math.floor(Date.parse(r.at) / 1000) * 1000;
+    return at >= Math.floor(from / 1000) * 1000 && at <= postedAt && postedAt - at <= OWN_POST_WINDOW_MS;
   });
-  if (!audited) return false;
+  // Identity first: an accepted post records its comment id, so only that exact comment is ours. Time
+  // proximity alone credits a command only for an attempt whose post never confirmed an id.
+  const confirmed = new Map<string, number>();
+  for (const r of attempts) {
+    const id = postedCommentId(r.detail);
+    if (id !== null) confirmed.set(String(r.at), id);
+  }
+  const ours = [...confirmed.values()].includes(command.id) || attempts.some((r) => postedCommentId(r.detail) === null && !confirmed.has(String(r.at)));
+  if (!ours) return false;
   const refused = comments.some(
     (c) =>
       isMergifyBot(c.login) &&
       isCommandRefusal(c.body) &&
       classifyMergifyReply(c.body) === "rejected" &&
       touched(c) >= postedAt &&
+      touched(c) <= to &&
       (echoedCommand(c.body) === "" || /\bdequeue\b/i.test(echoedCommand(c.body))),
   );
   return !refused;
@@ -187,8 +197,22 @@ export async function observeMergifyDeparture(
  *  mistakes the resulting departure for a person's. The row is KEPT even when the post reports failure: a
  *  transport error can hide an accepted comment, and {@link loopOwnsDequeue} only credits a row whose
  *  command actually appeared. */
-export async function postLoopDequeue(data: DataLayer, prKey: string, post: () => Promise<boolean>): Promise<boolean> {
+export async function postLoopDequeue(data: DataLayer, prKey: string, post: () => Promise<{ ok: boolean; id?: number | null }>): Promise<boolean> {
   const merges = data.table("merges", "id");
-  await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at: new Date().toISOString() });
-  return await post();
+  const at = new Date().toISOString();
+  await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: "posting the Mergify dequeue command", at });
+  const res = await post();
+  // Record the accepted comment's id (same `at` as its write-ahead row) so ownership is by identity.
+  if (res.ok && typeof res.id === "number" && res.id > 0) {
+    await merges.insert({ pr_key: prKey, outcome: DEQUEUE_POSTED_OUTCOME, method: "queue-comment", detail: `${POSTED_ID_PREFIX}${res.id}`, at });
+  }
+  return res.ok;
+}
+
+const POSTED_ID_PREFIX = "posted comment id ";
+
+function postedCommentId(detail: unknown): number | null {
+  if (typeof detail !== "string" || !detail.startsWith(POSTED_ID_PREFIX)) return null;
+  const id = Number(detail.slice(POSTED_ID_PREFIX.length));
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }

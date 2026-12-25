@@ -222,14 +222,14 @@ test("a person's dequeue is recorded as manual; the loop's own dequeue is not", 
 
   for (const r of await data().table("merges", "id").find({ pr_key: KEY })) if (r.outcome !== "queued") await data().table("merges", "id").delete(r.id);
   await data().table("pull_requests", "pr_key").update(KEY, { status: "queued" });
-  assertEquals(await postLoopDequeue(data(), KEY, async () => true), true);
+  assertEquals(await postLoopDequeue(data(), KEY, async () => ({ ok: true })), true);
   const own = comment("@mergifyio dequeue", { id: 5, login: "operator", createdAt: new Date().toISOString(), updatedAt: undefined });
   assertEquals((await poll({ comments: [...gh.comments!, own] })).length, 1);
   assertEquals(await evictions(), []);
 });
 
 test("a dequeue post that reported failure keeps its audit row", async () => {
-  assertEquals(await postLoopDequeue(data(), KEY, async () => false), false);
+  assertEquals(await postLoopDequeue(data(), KEY, async () => ({ ok: false })), false);
   assertEquals((await data().table("merges", "id").find({ pr_key: KEY })).filter((r) => r.outcome === DEQUEUE_POSTED_OUTCOME).length, 1);
 });
 
@@ -247,6 +247,15 @@ test("loopOwnsDequeue credits only the loop's own, unrefused, landed command", (
   ];
   for (const [name, comments, want] of cases) assertEquals(loopOwnsDequeue(comments, [row], ENQUEUED, LEFT), want, name);
   assertEquals(loopOwnsDequeue([own], [], ENQUEUED, LEFT), false, "no audit row");
+  // Same-second: a millisecond audit row before a second-granular comment timestamp.
+  assertEquals(loopOwnsDequeue([cmd("2026-12-25T08:00:00Z")], [{ outcome: DEQUEUE_POSTED_OUTCOME, at: "2026-12-25T08:00:00.500Z" }], ENQUEUED, LEFT), true, "same-second post");
+  // Identity: a confirmed post names its comment; a person's identical command 30s later is not ours.
+  const confirmedRows = [row, { ...row, detail: "posted comment id 1" }];
+  assertEquals(loopOwnsDequeue([own], confirmedRows, ENQUEUED, LEFT), true, "confirmed id matches");
+  assertEquals(loopOwnsDequeue([cmd("2026-12-25T08:00:30Z", 7)], confirmedRows, ENQUEUED, LEFT), false, "other comment than the confirmed one");
+  // A refusal posted after the observed departure cannot revoke it.
+  const lateRefusal = comment("> dequeue\n\n## Command not allowed\n\nYou are not allowed to run this command", { id: 60, createdAt: "2026-12-25T08:30:00Z", updatedAt: undefined });
+  assertEquals(loopOwnsDequeue([own, lateRefusal], [row], ENQUEUED, LEFT), true, "refusal after leftAt");
 });
 
 test("a dequeue audited while comments are read is in the ledger snapshot", async () => {
