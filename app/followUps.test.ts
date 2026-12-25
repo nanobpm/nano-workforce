@@ -1533,9 +1533,21 @@ test("#1298 review: an epic with a still-running joined follow-up is not finishe
   });
 });
 
+function seedLinkRun(data: DataLayer, key: string, base: string): void {
+  const n = Number(key.split("#")[1]);
+  data.source().db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'running', ?, 't', 't')", [key, n, base]);
+}
+
+function seedLinkedEpic(data: DataLayer): void {
+  seedEpic(data, "o/r#50", null);
+  data.source().db.run("UPDATE plans SET base_branch = 'epic/x' WHERE plan_key = 'o/r#50'");
+}
+
 test("#1298 review: a standalone follow-up linked to an epic is a promotion-tracked run of it", async () => {
   await withData(async (data) => {
+    seedLinkedEpic(data);
     const db = data.source().db;
+    for (const k of ["o/r#1", "o/r#12", "o/r#14"]) seedLinkRun(data, k, "epic/x");
     db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
     db.run(
       "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#12','u','linked','o/r#3','o/r#50',1,'task','dispatched','epic/x',1,0,'t','t')",
@@ -1544,6 +1556,32 @@ test("#1298 review: a standalone follow-up linked to an epic is a promotion-trac
       "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#14','u','linked','o/r#3','o/r#50',1,'task','review','epic/x',1,0,'t','t')",
     );
     assertEquals((await epicLinkedRunKeys(data, "o/r#50")).sort(), ["o/r#1", "o/r#12"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up started onto the epic's branch is promotion-tracked; a deduplicated one is not", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    for (const k of ["o/r#21", "o/r#22", "o/r#23"]) seedLinkRun(data, k, "epic/x");
+    const ins =
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES (?, ?, 'accept', 'r', 'epic/x', ?, 1, ?, ?, 't')";
+    db.run(ins, ["o/r#3", "a", "o/r#21", "t", null]);
+    db.run(ins, ["o/r#3", "b", "o/r#22", "t", "not started: already dispatched"]);
+    db.run(ins, ["o/r#3", "c", "o/r#23", null, null]);
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#21"]);
+  });
+});
+
+test("#1298 review: a linked follow-up restarted off the epic's branch no longer counts against its promotion", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    seedLinkRun(data, "o/r#12", "main");
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#12','u','linked','o/r#3','o/r#50',1,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), []);
   });
 });
 

@@ -452,17 +452,34 @@ export async function pollWaitGate(data: DataLayer) {
   }
 }
 
-/** The feature runs whose PRs land on an epic's integration branch: its joined members (issue #1409)
- *  AND the standalone follow-ups LINKED to it (issue #1298 — dispatched while the epic ran, so they
- *  inherit `epic/*` as base without joining). Both must be seen after promotion, or a linked
- *  follow-up's commits strand on `epic/*`. */
+/** The feature runs whose PRs land on an epic's integration branch: its joined members (issue #1409),
+ *  the standalone follow-ups LINKED to it (issue #1298 — dispatched while the epic ran, so they inherit
+ *  `epic/*` as base without joining), and the auto-accept follow-ups started onto it (they keep their
+ *  `auto-accept` ledger status, so only their dispatch stamp proves the launch; a deduplicated launch,
+ *  stamped `not started: …`, started nothing). All must be seen after promotion, or their commits strand
+ *  on `epic/*`.
+ *
+ *  A candidate counts only while its CURRENT run still targets the epic's integration branch: a restart
+ *  re-seeds the run's base and PR (app/feature.ts), so a follow-up restarted on `main` no longer lands
+ *  on `epic/*`, and its later PR must not reset the epic's promotion. */
 export async function epicLinkedRunKeys(data: DataLayer, epicKey: string): Promise<string[]> {
-  const keys = new Set<string>();
-  for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) keys.add(m.feature_key);
+  const base = (await plans(data).get(epicKey))?.base_branch;
+  if (!base) return [];
+  const candidates = new Set<string>();
+  for (const m of await data.table<{ feature_key: string; epic_key: string }>("epic_member_runs", "feature_key").find({ epic_key: epicKey })) candidates.add(m.feature_key);
   for (const f of await data.table<{ issue_ref: string; epic_key: string; status: string }>("followups", "issue_ref").find({ epic_key: epicKey })) {
-    if (f.status === "dispatched") keys.add(f.issue_ref);
+    if (f.status === "dispatched") candidates.add(f.issue_ref);
   }
-  return [...keys];
+  type Decision = { decision: string; followup_issue: string | null; dispatched_at: string | null; dispatch_error: string | null; base_branch: string | null };
+  for (const d of await data.table<Decision>("auto_accept_decisions", "pr_key").find({ decision: "accept", base_branch: base })) {
+    if (d.followup_issue && d.dispatched_at && !d.dispatch_error?.startsWith("not started:")) candidates.add(d.followup_issue);
+  }
+  const keys: string[] = [];
+  for (const key of candidates) {
+    const run = await featureRunsTracking(data).get(key);
+    if (run?.base_branch === base) keys.push(key);
+  }
+  return keys;
 }
 
 /** True when an epic member (or linked follow-up) run's PR (issue #1409) merged strictly after the epic's MERGED promotion PR —
