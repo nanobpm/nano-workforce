@@ -1,3 +1,9 @@
+## [0.354.0](https://github.com/nanobpm/nano-workforce/compare/v0.353.1...v0.354.0) (2026-12-25)
+
+### Features
+
+* **lock:** extend the drainTimeout escalation to delivery-graph step lock waits ([#1981](https://github.com/nanobpm/nano-workforce/issues/1981)) ([7a09cae](https://github.com/nanobpm/nano-workforce/commit/7a09caeaeb57f3b53b7009d47ee17ae6a47d9360))
+
 ## [0.353.1](https://github.com/nanobpm/nano-workforce/compare/v0.353.0...v0.353.1) (2026-12-25)
 
 ### Bug Fixes
