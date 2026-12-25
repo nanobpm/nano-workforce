@@ -86,3 +86,19 @@ test("record-trial-merge audit summary names regressions and inherited failures"
     assertEquals(String(row.summary).includes(s), true, `summary must include ${s}`);
   }
 });
+
+test("record-trial-merge escalation names regressed, unclassified and inherited checks", async () => {
+  const { out, row } = await run({
+    failing: ["e2e", "lint", "build"],
+    regressed: ["e2e"],
+    inherited: ["build"],
+    inheritedHeads: ["o/r#1"],
+  });
+  assertEquals(out.trialMergeRed, true);
+  for (const text of [String(out.question), String(row.summary)]) {
+    for (const s of ['Failing: ["e2e"]', 'Unclassified (treat as regressions): ["lint"]', '"check":"build"']) {
+      assertEquals(text.includes(s), true, `must include ${s}`);
+    }
+    assertEquals(text.indexOf("e2e") < text.indexOf("lint") && text.indexOf("lint") < text.indexOf('"check":"build"'), true);
+  }
+});

@@ -46,6 +46,21 @@ const safeJson = (v: unknown): string => {
  *  {@link parseResult} maps to `suite-failed` never earns the inherited-only exception. */
 const explicitSuiteFailed = (v: unknown): boolean => typeof v === "string" && v.trim() === "suite-failed";
 
+/** JSON-encode a list, cut at an item boundary so the result fits `max` chars, naming how many
+ *  items were left out instead of truncating mid-item. */
+const cappedList = (items: unknown[], max: number): string => {
+  const kept: unknown[] = [];
+  for (const item of items) {
+    const omitted = items.length - kept.length - 1;
+    const next = safeJson([...kept, item]);
+    const note = omitted > 0 ? ` (+${omitted} more)` : "";
+    if (next.length + note.length > max && kept.length > 0) break;
+    kept.push(item);
+  }
+  const left = items.length - kept.length;
+  return `${safeJson(kept)}${left > 0 ? ` (+${left} more not shown)` : ""}`;
+};
+
 function parseResult(v: unknown): TrialMergeResult {
   const s = typeof v === "string" ? v.trim() : "";
   if (s === "clean" || s === "merge-conflict" || s === "suite-failed") return s;
@@ -89,16 +104,21 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   let auditSummary = summary;
   let question: string | undefined;
   if (trialMergeRed) {
-    const regressed = Array.isArray(job.variables.regressed) && job.variables.regressed.length > 0
-      ? job.variables.regressed
-      : job.variables.failing;
-    const failing = Array.isArray(regressed) && regressed.length > 0
-      ? ` Failing: ${safeJson(regressed).slice(0, 1000)}`
+    const failingAll: unknown[] = Array.isArray(job.variables.failing) ? job.variables.failing : [];
+    const regressedIn: unknown[] = Array.isArray(job.variables.regressed) ? job.variables.regressed : [];
+    const inheritedIn: unknown[] = Array.isArray(job.variables.inherited) ? job.variables.inherited : [];
+    const regressed = regressedIn.length > 0 ? regressedIn : failingAll;
+    const key = (c: unknown): string => typeof c === "string" ? c : safeJson(c);
+    const classified = new Set([...regressed, ...inheritedIn].map(key));
+    const unclassifiedList = failingAll.filter((c) => !classified.has(key(c)));
+    const failing = regressed.length > 0 ? ` Failing: ${cappedList(regressed, 1000)}` : "";
+    const unclassified = unclassifiedList.length > 0
+      ? ` Unclassified (treat as regressions): ${cappedList(unclassifiedList, 1000)}`
       : "";
-    const inherited = Array.isArray(job.variables.inherited) && job.variables.inherited.length > 0
-      ? ` Inherited (already red on a head alone; not an integration conflict): ${safeJson(job.variables.inherited.map((c: unknown, i: number) => ({ check: c, heads: Array.isArray(job.variables.inheritedHeads) ? job.variables.inheritedHeads[i] ?? null : null }))).slice(0, 500)}`
+    const inherited = inheritedIn.length > 0
+      ? ` Inherited (already red on a head alone; not an integration conflict): ${cappedList(inheritedIn.map((c: unknown, i: number) => ({ check: c, heads: Array.isArray(job.variables.inheritedHeads) ? job.variables.inheritedHeads[i] ?? null : null })), 500)}`
       : "";
-    auditSummary = `${summary}${failing}${inherited}`;
+    auditSummary = `${summary}${failing}${unclassified}${inherited}`;
     question = `${auditSummary}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`;
   }
 
