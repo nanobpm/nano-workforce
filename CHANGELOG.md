@@ -1,3 +1,22 @@
+## [0.348.0](https://github.com/nanobpm/nano-workforce/compare/v0.347.0...v0.348.0) (2026-12-25)
+
+### Features
+
+* **follow-ups:** join an epic only once it is finished, as a member run after its last wave ([#1983](https://github.com/nanobpm/nano-workforce/issues/1983)) ([64c5b7a](https://github.com/nanobpm/nano-workforce/commit/64c5b7aed6f26f1b12f892e17434586e07b17da2)), closes [#1298](https://github.com/nanobpm/nano-workforce/issues/1298) [#1298](https://github.com/nanobpm/nano-workforce/issues/1298) [#1298](https://github.com/nanobpm/nano-workforce/issues/1298) [#1298](https://github.com/nanobpm/nano-workforce/issues/1298) [#1298](https://github.com/nanobpm/nano-workforce/issues/1298) [#1298](https://github.com/nanobpm/nano-workforce/issues/1298)
+* **identity:** persist ownership before launch and authorize repository at PR enrollment ([#1988](https://github.com/nanobpm/nano-workforce/issues/1988)) ([8eb3635](https://github.com/nanobpm/nano-workforce/commit/8eb3635aa3714d079e610deef057d88da97cce39)), closes [#1940](https://github.com/nanobpm/nano-workforce/issues/1940)
+
+### Bug Fixes
+
+* **merge:** ignore a cancelled duplicate CI run when a sibling run succeeded ([#1989](https://github.com/nanobpm/nano-workforce/issues/1989)) ([cbffc2d](https://github.com/nanobpm/nano-workforce/commit/cbffc2d85f66e8d388a9bd9476812602a16cb17b))
+
+### Performance Improvements
+
+* **overlap:** bound opt-out sweep probes globally and re-arm resubmitted PRs ([#1993](https://github.com/nanobpm/nano-workforce/issues/1993)) ([f244889](https://github.com/nanobpm/nano-workforce/commit/f2448899d34a49fe355eaad92f50b559637a813d)), closes [#1936](https://github.com/nanobpm/nano-workforce/issues/1936)
+
+### Code Refactoring
+
+* **prompts:** slim the small agent prompts ([#1950](https://github.com/nanobpm/nano-workforce/issues/1950) step 2) ([#1987](https://github.com/nanobpm/nano-workforce/issues/1987)) ([95a724d](https://github.com/nanobpm/nano-workforce/commit/95a724dc250f8240c769053cad896bf635508cdd))
+
 ## [0.347.0](https://github.com/nanobpm/nano-workforce/compare/v0.346.1...v0.347.0) (2026-12-25)
 
 ### Features
