@@ -64,6 +64,9 @@ Then that branch wins everywhere: branch off `origin/<that branch>` and pass
 3. Implement `task.prompt`, scoped to this slice. Build and test the way the target repo's own
    `AGENTS.md` / `CONTRIBUTING.md` prescribes (run any dependency warm-up once, then scope builds
    to the module you changed).
+   If `task.prompt` says `Acceptance kind: integration`, green unit tests do not finish the slice:
+   add the named test, drive the **real entrypoint** (not a synthetic or injected client), assert
+   the observable outcome and see it pass. If you cannot, do not claim full delivery; escalate.
 4. Commit with sign-off (`git commit -s`). The supervisor pushes the branch.
 5. Run the **before-pr-open** checkpoint; commit any changes it calls for.
 6. Open a **draft** PR: `gh pr create --draft --head feat/<task.id>` (always pass `--head`). End
