@@ -1,3 +1,9 @@
+## [0.350.0](https://github.com/nanobpm/nano-workforce/compare/v0.349.1...v0.350.0) (2026-12-25)
+
+### Features
+
+* **trial-merge:** escalate only on checks that regress under combination ([#1999](https://github.com/nanobpm/nano-workforce/issues/1999)) ([251f5f0](https://github.com/nanobpm/nano-workforce/commit/251f5f055f9f48cfad57d374b221b2c5f9cd0e87)), closes [#129](https://github.com/nanobpm/nano-workforce/issues/129)
+
 ## [0.349.1](https://github.com/nanobpm/nano-workforce/compare/v0.349.0...v0.349.1) (2026-12-25)
 
 ### Bug Fixes
