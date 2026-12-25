@@ -1957,28 +1957,43 @@ function isUnexpandedName(c: RollupEntry): boolean {
  * same workflow (same workflow name, event and app) on the same head succeeded. Same-name supersession
  * is handled by the gate collapse; this covers the cancelled run whose gate name no later run reuses
  * (a matrix cancelled before expansion). A cancelled gate is dropped only when the duplicate is
- * provable: its run id differs from a successful sibling's (parsed from `detailsUrl`), or, when run
- * ids are unknown, its name is an unexpanded expression. A cancelled run with no successful run of
- * its workflow is kept, so it still reads as failing. */
+ * provable: a DIFFERENT known run of the workflow (run id parsed from `detailsUrl`) succeeded as a
+ * whole (every job passed), or, when a compared run id is unknown, its name is an unexpanded
+ * expression. A cancelled run with no fully successful sibling run is kept, so it still reads as
+ * failing. */
 function dropCancelledDuplicateRuns(runs: RollupEntry[]): RollupEntry[] {
   const workflowKey = (c: RollupEntry): string | null =>
     c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
-  const greenRuns = new Map<string, Set<string | null>>();
+  const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
+  // A workflow run is green only when EVERY one of its jobs passed: one job's SUCCESS proves nothing
+  // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
+  // which an unexpanded-name cancellation is the duplicate under test and so not counted against it.
+  const groups = new Map<string, Map<string | null, boolean>>();
   for (const c of runs) {
     const k = workflowKey(c);
-    if (k === null || (c.conclusion || "").toUpperCase() !== "SUCCESS") continue;
-    const set = greenRuns.get(k) ?? new Set<string | null>();
-    set.add(workflowRunId(c));
-    greenRuns.set(k, set);
+    if (k === null) continue;
+    const byRun = groups.get(k) ?? new Map<string | null, boolean>();
+    byRun.set(workflowRunId(c), false);
+    groups.set(k, byRun);
+  }
+  // A group is green iff it has at least one counted job and all counted jobs passed.
+  for (const [k, byRun] of groups) {
+    for (const run of byRun.keys()) {
+      const counted = runs.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      byRun.set(run, counted.length > 0 && counted.every(passed));
+    }
   }
   return runs.filter((c) => {
     if (!isCancelled(c)) return true;
     const k = workflowKey(c);
-    const green = k === null ? undefined : greenRuns.get(k);
-    if (!green) return true;
+    const byRun = k === null ? undefined : groups.get(k);
+    if (!byRun) return true;
     const run = workflowRunId(c);
-    const otherRunGreen = run !== null && [...green].some((g) => g !== null && g !== run);
-    return !(otherRunGreen || isUnexpandedName(c));
+    // A different KNOWN run of the workflow fully succeeded: c is the cancelled duplicate.
+    if (run !== null && [...byRun].some(([g, green]) => green && g !== null && g !== run)) return false;
+    // Unexpanded-name fallback, only when a compared run id is unknown (known equal ids are one run).
+    if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
+    return true;
   });
 }
 

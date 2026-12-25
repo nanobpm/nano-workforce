@@ -438,11 +438,29 @@ test("#1985: a cancelled job inside the SAME run as a green sibling still fails"
   assertEquals(failingCheckNames(rollup), ["test (ubuntu-latest)"]);
 });
 
-test("#1985: a genuinely failing required check still blocks next to a dropped duplicate", () => {
+test("#1985: a genuinely failing job still blocks, and a run with a failure clears no cancellation", () => {
   const rollup = [
     { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
     { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
     { name: "test (macos-latest)", workflowName: "CI", conclusion: "FAILURE", detailsUrl: RUN_B },
   ];
-  assertEquals(failingCheckNames(rollup), ["test (macos-latest)"]);
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})", "test (macos-latest)"]);
+});
+
+test("#1985: a cancellation is not cleared by another run's single green job when neither run succeeded", () => {
+  const rollup = [
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+    { name: "test (linux)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "build", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (linux)", "test (macos)"]);
+});
+
+test("#1985: an unexpanded-name cancellation in the SAME known run as a green job still fails", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})"]);
 });
