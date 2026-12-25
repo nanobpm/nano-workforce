@@ -1920,7 +1920,9 @@ function isCancelled(c: RollupEntry): boolean {
  * cancelled-rerun collapse is preserved verbatim. */
 export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   const newest = new Map<string, RollupEntry>();
-  for (const c of rollup) {
+  // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
+  // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
+  for (const c of dropCancelledDuplicateRuns(rollup)) {
     const key = gateKey(c);
     const prev = newest.get(key);
     if (prev === undefined) {
@@ -1936,6 +1938,97 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
     }
   }
   return [...newest.values()];
+}
+
+/** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
+ * (`…/actions/runs/<runId>/job/<jobId>`); `null` when unknown. */
+function workflowRunId(c: RollupEntry): string | null {
+  const m = /\/actions\/runs\/(\d+)(?:\/|$|\?)/.exec(c.detailsUrl || "");
+  return m ? m[1] : null;
+}
+
+/** True when a check name still carries an unexpanded GitHub expression (e.g.
+ * `test (${{ matrix.os }})`): the run was cancelled before its matrix expanded, so no later run can
+ * ever report under that name. */
+function isUnexpandedName(c: RollupEntry): boolean {
+  return checkKey(c).includes("${{");
+}
+
+/** Issue #1985: a CANCELLED gate left by a duplicate run of a workflow — CI started twice on one
+ * head and the concurrency group cancelled one — is not a failing check when a DIFFERENT run of the
+ * same workflow (same workflow name, event and app) on the same head succeeded. Same-name supersession
+ * is handled by the gate collapse; this covers the cancelled run whose gate name no later run reuses
+ * (a matrix cancelled before expansion). A cancelled gate is dropped only when the duplicate is
+ * provable: a DIFFERENT known run of the workflow (run id parsed from `detailsUrl`) succeeded as a
+ * whole (every job passed), or, when a compared run id is unknown, its name is an unexpanded
+ * expression. A cancelled run with no fully successful sibling run is kept, so it still reads as
+ * failing. Whole-run success is judged on the ORIGINAL rollup, not the collapsed gates, so a failed
+ * job superseded in the collapse by a newer run's job of the same name still marks its run red.
+ * The green sibling must be newer or overlapping: a run that finished before the cancelled job
+ * started cannot have superseded it, so it clears nothing (timeless shapes stay eligible). */
+function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
+  const workflowKey = (c: RollupEntry): string | null =>
+    c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
+  const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
+  // A workflow run is green only when EVERY one of its jobs passed: one job's SUCCESS proves nothing
+  // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
+  // which an unexpanded-name cancellation is the duplicate under test and so not counted against it.
+  const groups = new Map<string, Map<string | null, boolean>>();
+  // Latest completion per (workflow, run): a sibling that ended before the cancellation began is older.
+  const runEnd = new Map<string, number>();
+  const endKey = (k: string, run: string | null) => `${k}\u0000${run ?? ""}`;
+  // Earliest job start per known run: the WORKFLOW run's start, since a delayed dependent/matrix
+  // job starts long after its run began and would otherwise reject an overlapping sibling.
+  const runStart = new Map<string, number>();
+  // Gate names each run reported: an expanded cancelled gate is only replaced by the same gate.
+  const runNames = new Map<string, Set<string>>();
+  const startOf = (c: RollupEntry): number => {
+    const t = c.startedAt || c.createdAt;
+    const ms = t ? Date.parse(t) : Number.NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  for (const c of rollup) {
+    const k = workflowKey(c);
+    if (k === null) continue;
+    const byRun = groups.get(k) ?? new Map<string | null, boolean>();
+    byRun.set(workflowRunId(c), false);
+    groups.set(k, byRun);
+    const ek = endKey(k, workflowRunId(c));
+    runEnd.set(ek, Math.max(runEnd.get(ek) ?? 0, runOrder(c)));
+    const st = startOf(c);
+    if (st > 0) runStart.set(ek, Math.min(runStart.get(ek) ?? st, st));
+    const names = runNames.get(ek) ?? new Set<string>();
+    names.add(checkKey(c));
+    runNames.set(ek, names);
+  }
+  // A group is green iff it has at least one counted job and all counted jobs passed.
+  for (const [k, byRun] of groups) {
+    for (const run of byRun.keys()) {
+      const counted = rollup.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      byRun.set(run, counted.length > 0 && counted.every(passed));
+    }
+  }
+  return rollup.filter((c) => {
+    if (!isCancelled(c)) return true;
+    const k = workflowKey(c);
+    const groupRuns = k === null ? undefined : groups.get(k);
+    if (!groupRuns || k === null) return true;
+    const run = workflowRunId(c);
+    const start = run === null ? startOf(c) : (runStart.get(endKey(k, run)) ?? startOf(c));
+    // Only a sibling that was still running (or finished) at/after c started can be its duplicate.
+    const byRun = new Map([...groupRuns].filter(([g]) => {
+      const end = runEnd.get(endKey(k, g)) ?? 0;
+      return start === 0 || end === 0 || end >= start;
+    }));
+    // A different KNOWN run of the workflow fully succeeded: c is the cancelled duplicate. An expanded
+    // gate needs that run to report the SAME gate; only an unexpanded name has no possible replacement.
+    const name = checkKey(c);
+    const replaces = (g: string | null) => isUnexpandedName(c) || (runNames.get(endKey(k, g))?.has(name) ?? false);
+    if (run !== null && [...byRun].some(([g, green]) => green && g !== null && g !== run && replaces(g))) return false;
+    // Unexpanded-name fallback, only when a compared run id is unknown (known equal ids are one run).
+    if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
+    return true;
+  });
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the

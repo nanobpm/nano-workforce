@@ -112,11 +112,49 @@ export interface EscalationOwnership {
   submittedBy: string | null;
   escalationAssignee: string | null;
   escalationCandidateGroup: string;
+  /** Issue #1940: the repositories the submitting user was authorized for at admission — the scope
+   *  every PR enrolled for this run must stay inside ({@link enrollmentRepoRefusal}). Absent/null when
+   *  no user repository authorization applies (auth disabled, or a machine client). */
+  authorizedRepos?: readonly string[] | null;
+  /** Issue #1940: the run was launched by a caller exempt from repository authorization (a machine
+   *  client), recorded independently of any escalation assignee it inherited (a staged revision). */
+  repoScopeExempt?: boolean;
 }
 
 export function escalationOwnership(caller: Caller | undefined, repo: string | null | undefined, env: Record<string, string | undefined> = process.env): EscalationOwnership {
   const who = principalOf(caller);
-  return { submittedBy: who, escalationAssignee: caller?.kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo, env) };
+  const scoped = requiresRepoAuthorization(caller) && typeof repo === "string" && repo.trim() !== "";
+  return {
+    submittedBy: who,
+    escalationAssignee: caller?.kind === "user" ? who : null,
+    escalationCandidateGroup: candidateGroupFor(repo, env),
+    ...(scoped ? { authorizedRepos: [repo.trim()] } : {}),
+  };
+}
+
+/** The ONE repository-authorization check at PR enrollment (issue #1940), applied by `submitPr` to every
+ *  enrollment — operator doors, contract-met agent results, escalation resumes, implicit agent
+ *  converge/merge and delivery connectors alike. A run submitted by a verified user may only enroll a
+ *  PR in a repository that user was authorized for; when that scope cannot be established the
+ *  enrollment fails closed. Ownerless or machine-client runs (auth disabled) are unchanged. Returns the
+ *  refusal message, or `null` to admit. */
+export function enrollmentRepoRefusal(ownership: EscalationOwnership | null | undefined, prKey: string, prRepo: string): string | null {
+  if (!ownership || ownership.repoScopeExempt === true) return null;
+  const scope = ownership.authorizedRepos ?? null;
+  // A recorded scope binds whoever owns the escalations: a verified user's staged dispatch records the
+  // scope even when the staged revision carried no escalation assignee.
+  if (scope === null || scope.length === 0) {
+    if (ownership.escalationAssignee === null) return null;
+    return `PR enrollment refused: ${prKey} belongs to a run submitted by ${ownership.escalationAssignee}, but the repositories that user was authorized for cannot be established (issue #1940)`;
+  }
+  const want = prRepo.toLowerCase();
+  if (scope.some((r) => r.toLowerCase() === want)) return null;
+  return `PR enrollment refused: ${prKey} is outside the repositories ${ownership.escalationAssignee ?? ownership.submittedBy ?? "the dispatching user"} was authorized for (${scope.join(", ")}) (issue #1940)`;
+}
+
+/** Raised by `submitPr` when {@link enrollmentRepoRefusal} refuses an enrollment. */
+export class EnrollmentUnauthorizedError extends Error {
+  override name = "EnrollmentUnauthorizedError";
 }
 
 /** The ownership a parked escalation carries in its variables (seeded at submit by
@@ -258,13 +296,14 @@ function processKeyOf(v: string | null | undefined): string | null {
  *  and process key). Call it only when a NEW run starts, never on an idempotent `alreadyRunning`. */
 /** The one `run_submitters` upsert (issue #1189): shared by {@link recordSubmitter} and by staging, which
  *  runs it INSIDE the proposal's staging transaction so a revision is never dispatchable unattributed. */
-export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { sql: string; params: (string | null)[] } {
+export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { sql: string; params: (string | number | null)[] } {
   const callerKind = ownership.submittedBy === null ? null : ownership.escalationAssignee !== null ? "user" : "client";
+  const scope = ownership.authorizedRepos && ownership.authorizedRepos.length > 0 ? JSON.stringify([...ownership.authorizedRepos]) : null;
   return {
     sql:
-      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at) VALUES (?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at",
-    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString()],
+      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at, authorized_repos, repo_scope_exempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at, authorized_repos = excluded.authorized_repos, repo_scope_exempt = excluded.repo_scope_exempt",
+    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString(), scope, ownership.repoScopeExempt === true ? 1 : null],
   };
 }
 
@@ -279,6 +318,36 @@ export async function recordSubmitter(data: DataLayer, run: RunRef, ownership: E
     await serialSync(() => data.source().db.run(sql, params));
   } catch (err) {
     console.error(`[identity] record submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Persist (or, with no ownership, CLEAR) a run's attribution inside canonical admission, BEFORE the
+ *  engine instance exists (issue #1940). Unlike {@link recordSubmitter} it is not best-effort: nothing
+ *  has launched yet, so a failed write fails the start instead of leaving a run unattributed (a crash
+ *  after launch, before a post-launch write, lost the submitter on every `already-active` retry) or
+ *  attributed to a PREVIOUS launch's submitter (an internal launch omitting ownership). The row is
+ *  written keyless; {@link bindSubmitterProcess} binds the instance once its key is known. */
+export async function persistSubmitterBeforeLaunch(data: DataLayer, run: Omit<RunRef, "processKey">, ownership: EscalationOwnership | undefined, repo: string | null): Promise<void> {
+  const { sql, params } = submitterUpsert({ ...run, processKey: null }, ownership ?? ownerlessOwnership(repo));
+  // A data layer with no SQL source has no attribution store (and nothing reads one): nothing to persist.
+  let db: ReturnType<DataLayer["source"]>["db"];
+  try {
+    db = data.source().db;
+  } catch {
+    return;
+  }
+  await serialSync(() => db.run(sql, params));
+}
+
+/** Bind the keyless attribution written by {@link persistSubmitterBeforeLaunch} to the launched
+ *  instance. Only a still-keyless row is bound, so a newer launch's row is never claimed. */
+export async function bindSubmitterProcess(data: DataLayer, run: Omit<RunRef, "processKey">, processKey: string): Promise<void> {
+  try {
+    await serialSync(() =>
+      data.source().db.run("UPDATE run_submitters SET process_key = ? WHERE kind = ? AND subject_key = ? AND process_key IS NULL", [processKey, run.kind, subjectKeyOf(run)]),
+    );
+  } catch (err) {
+    console.error(`[identity] bind submitter of ${run.kind} ${run.subjectKey}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -318,13 +387,25 @@ export async function rebindSubmitter(data: DataLayer, run: RunRef, processKey: 
   }
 }
 
-function submitterRow(data: DataLayer, run: RunRef): { submitted_by: string | null; caller_kind: string | null } | undefined {
-  let row: { submitted_by: string | null; caller_kind: string | null; process_key: string | null } | undefined;
+type SubmitterRow = { submitted_by: string | null; caller_kind: string | null; process_key: string | null; authorized_repos: string | null; repo_scope_exempt?: number | null };
+
+function parseAuthorizedRepos(raw: string | null | undefined): string[] | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? v.filter((r): r is string => typeof r === "string" && r.trim() !== "") : null;
+  } catch {
+    return null;
+  }
+}
+
+function submitterRow(data: DataLayer, run: RunRef): SubmitterRow | undefined {
+  let row: SubmitterRow | undefined;
   try {
     row = data
       .source()
-      .db.all<{ submitted_by: string | null; caller_kind: string | null; process_key: string | null }>(
-        "SELECT submitted_by, caller_kind, process_key FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
+      .db.all<SubmitterRow>(
+        "SELECT submitted_by, caller_kind, process_key, authorized_repos, repo_scope_exempt FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
         [run.kind, subjectKeyOf(run)],
       )[0];
   } catch {
@@ -342,7 +423,10 @@ function submitterRow(data: DataLayer, run: RunRef): { submitted_by: string | nu
 export function recordedOwnership(data: DataLayer, run: RunRef, repo: string | null): EscalationOwnership {
   const row = submitterRow(data, run);
   const who = row?.submitted_by ?? null;
-  return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo) };
+  const authorizedRepos = parseAuthorizedRepos(row?.authorized_repos);
+  return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo), ...(authorizedRepos ? { authorizedRepos } : {}),
+    ...(row?.repo_scope_exempt === 1 ? { repoScopeExempt: true } : {}),
+  };
 }
 
 /** The ownerless attribution: unknown submitter, unassigned, offered to the repo's group. Recording it

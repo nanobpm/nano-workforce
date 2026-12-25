@@ -11,6 +11,10 @@ export function policySqlite(seed: { subject_key: string; after_rounds: number }
   db.exec(migration("159_auto_accept.sql"));
   // Only 208's policy-journal columns: its other DDL targets tables this seam does not model.
   for (const stmt of migration("208_auto_accept_overlap_hardening.sql").split("\n").filter((l) => l.startsWith("ALTER TABLE auto_accept_policies"))) db.exec(stmt);
+  // Issue #1940: admission persists the run's attribution (`run_submitters`) before the engine instance
+  // exists, through this same gateway.
+  db.exec(migration("292_run_submitters.sql"));
+  db.exec(migration("293_run_submitters_authorized_repos.sql"));
   for (const r of seed) db.prepare("INSERT INTO auto_accept_policies (subject_key, after_rounds, updated_at) VALUES (?, ?, 't')").run(r.subject_key, r.after_rounds);
   const gateway = {
     all: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[],

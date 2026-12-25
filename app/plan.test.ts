@@ -278,6 +278,33 @@ test("dispatch-failure recovery preserves a concurrently bound plan", async () =
   assertEquals(stores.plans.rows[0].process_key, "LIVE-PI");
 });
 
+test("issue #1940: a failed pre-launch attribution write folds the keyless plan to failed", async () => {
+  const PLAN_KEY = "owner/repo#15";
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    plans: { rows: [{ plan_key: PLAN_KEY, status: "abandoned", task_count: 0, process_key: "OLD-PI" }], key: "plan_key" },
+    plan_tasks: { rows: [], key: "id" },
+    plan_reviews: { rows: [], key: "plan_key" },
+    plan_task_deps: { rows: [], key: "plan_key" },
+  };
+  let created = 0;
+  const engine = { createInstance: () => ((created += 1), Promise.resolve({ processInstanceKey: "PI" })) } as any;
+  const data = memData(stores);
+  const base = data.source;
+  data.source = () => {
+    const db = base().db;
+    return {
+      db: {
+        ...db,
+        run: (sql: string, params?: unknown[]) => (/run_submitters/.test(sql) ? Promise.reject(new Error("db busy")) : db.run(sql, params)),
+      },
+    };
+  };
+  const issue = { repo: "owner/repo", number: 15, url: "https://github.com/owner/repo/issues/15", planKey: PLAN_KEY };
+  await assertRejects(() => startPlan(data, engine, issue, "epic/x"));
+  assertEquals(created, 0);
+  assertEquals(stores.plans.rows[0].status, "failed", "the keyless row is re-admittable, not wedged in planning");
+});
+
 test("a healthy launch binding after a sibling's failed dispatch restores planning", async () => {
   const PLAN_KEY = "owner/repo#13";
   const stores: Record<string, { rows: any[]; key: string }> = {
@@ -329,11 +356,13 @@ test("restoring planning is a CAS: a retry resetting the row in between is not c
   assertEquals(stores.plans.rows[0].process_key, null);
 });
 
-/** A `source()` stub modelling only the re-plan link purge (issue #1624); any other SQL fails loudly. */
+/** A `source()` stub modelling only the re-plan link purge (issue #1624) and the pre-launch attribution
+ *  write (issue #1940); any other SQL fails loudly. */
 function memSource() {
   return () => ({
     db: {
       run: (sql: string) => {
+        if (/^(INSERT INTO|UPDATE) run_submitters /.test(sql)) return Promise.resolve({ changes: 1 });
         if (!/^DELETE FROM plan_task_processes WHERE plan_key = \?$/.test(sql)) throw new Error(`memSource: unexpected SQL ${sql}`);
         return Promise.resolve({ changes: 0 });
       },

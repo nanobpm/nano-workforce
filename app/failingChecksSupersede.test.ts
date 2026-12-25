@@ -397,3 +397,116 @@ test("#1396: checks sharing one dashboard detailsUrl fall back to (name, started
   assertEquals(rollup[1].appId, 42);
   assertEquals(rollup[1].databaseId, 2);
 });
+
+// ── Issue #1985: a cancelled duplicate run whose matrix never expanded ───────────────────────────
+
+const RUN_A = "https://github.com/o/r/actions/runs/111/job/1";
+const RUN_B = "https://github.com/o/r/actions/runs/222/job/2";
+
+test("#1985: a cancelled duplicate run with an unexpanded matrix name does not fail when a sibling run succeeded", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", status: "COMPLETED", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (ubuntu-latest)", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos-latest)", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), [], "the orphan cancelled duplicate must not read as failing");
+  assertEquals(allCheckNames(rollup), ["test (ubuntu-latest)", "test (macos-latest)"], "the orphan name is not a check");
+  assertEquals(checkConclusions(rollup)["test (${{ matrix.os }})"], undefined);
+});
+
+test("#1985: the same holds without run ids (unexpanded name alone proves the duplicate)", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED" },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS" },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+});
+
+test("#1985: a cancelled run with no successful run of its workflow still fails", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "lint", workflowName: "Lint", conclusion: "SUCCESS", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})"]);
+});
+
+test("#1985: a cancelled job inside the SAME run as a green sibling still fails", () => {
+  const rollup = [
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (macos-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (ubuntu-latest)"]);
+});
+
+test("#1985: a genuinely failing job still blocks, and a run with a failure clears no cancellation", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos-latest)", workflowName: "CI", conclusion: "FAILURE", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})", "test (macos-latest)"]);
+});
+
+test("#1985: a cancellation is not cleared by another run's single green job when neither run succeeded", () => {
+  const rollup = [
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+    { name: "test (linux)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "build", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
+    { name: "test (macos)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (linux)", "test (macos)"]);
+});
+
+test("#1985: an unexpanded-name cancellation in the SAME known run as a green job still fails", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (${{ matrix.os }})"]);
+});
+
+test("#1985: a newer cancellation is kept when the other run's same-name job failed before the collapse", () => {
+  const rollup = [
+    { name: "lint", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, completedAt: "2026-01-01T00:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "FAILURE", detailsUrl: RUN_A, completedAt: "2026-01-01T00:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, completedAt: "2026-01-01T00:05:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test"], "run 111 did not succeed, so run 222's cancellation still fails");
+});
+
+test("#1985: a newer cancelled duplicate of a gate a sibling run passed keeps the gate, green", () => {
+  const rollup = [
+    { name: "test", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, startedAt: "2026-01-01T22:55:00Z", completedAt: "2026-01-01T23:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, startedAt: "2026-01-01T22:56:00Z", completedAt: "2026-01-01T23:01:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+  assertEquals(allCheckNames(rollup), ["test"], "the gate must not vanish after the collapse");
+  assertEquals(checkConclusions(rollup).test, "SUCCESS");
+});
+
+test("#1985: an earlier, non-overlapping success cannot clear a later cancellation", () => {
+  const rollup = [
+    { name: "test", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, startedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:05:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, startedAt: "2026-01-01T01:00:00Z", completedAt: "2026-01-01T01:05:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test"]);
+  assertEquals(allCheckNames(rollup), ["test"]);
+});
+
+test("#1985: an expanded cancelled gate is kept when the green sibling run never reported that gate", () => {
+  const rollup = [
+    { name: "test (macos-latest)", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test (macos-latest)"], "no replacement result for the macOS gate");
+});
+
+test("#1985: overlap is judged from the cancelled WORKFLOW run's start, not a delayed job's start", () => {
+  const rollup = [
+    { name: "plan", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, startedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:01:00Z" },
+    { name: "test (${{ matrix.os }})", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_A, startedAt: "2026-01-01T00:10:00Z", completedAt: "2026-01-01T00:10:00Z" },
+    { name: "plan", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B, startedAt: "2026-01-01T00:01:00Z", completedAt: "2026-01-01T00:02:00Z" },
+    { name: "test (ubuntu-latest)", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_B, startedAt: "2026-01-01T00:02:00Z", completedAt: "2026-01-01T00:05:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), [], "run 222 overlapped run 111, so the delayed matrix cancellation is its duplicate");
+});

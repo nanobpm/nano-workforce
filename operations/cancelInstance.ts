@@ -111,6 +111,11 @@ async function deliveryRunRepos(app: AppApi, processInstanceKey: string): Promis
         const lock: unknown = Reflect.get(input, "lock");
         const lockRepo = lock && typeof lock === "object" ? repoOrNull(Reflect.get(lock, "repo")) : null;
         if (lockRepo) repos.add(lockRepo);
+        // Issue #1940: an implicit `agent.converge`/`agent.merge` enrollment enrolls the PR the agent opens
+        // in its checkout (the step's lock repository). With no checkout repository its target cannot be
+        // established, so the lookup fails closed rather than skipping it.
+        const enrollment: unknown = Reflect.get(input, "enrollment");
+        if (enrollment && typeof enrollment === "object" && !lockRepo) return undefined;
         // The runner seeds the claim as `claim.repo` + `claim.targets[*].repo` (app/deliveryRunner.ts
         // agentStepClaim) — read that nested shape, so every claimed repository is access-checked.
         // A connector-only graph targeting an existing PR carries no lock or claim: its repository is

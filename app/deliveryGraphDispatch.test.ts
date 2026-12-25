@@ -804,3 +804,22 @@ test("#1189 review dispatchDeliveryGraphRun: a stale re-claim whose reconcile FA
   assert(res.ok);
   assertEquals(hooked, ["run-attr"], "the hook runs once the original is reconciled, before the replacement starts");
 });
+
+test("#1940 review dispatchDeliveryGraphRun: a failed beforeLaunch (scope persistence) never launches, fails the claim and releases the fence", async () => {
+  const { app, started, runs } = makeApp();
+  let released = false;
+  await assertRejects(
+    () =>
+      dispatchDeliveryGraphRun(app, SIDE_EFFECTING, {
+        runKey: "run-scope",
+        repoless: true,
+        launchFence: { acquire: () => Promise.resolve(true), release: () => ((released = true), Promise.resolve()) },
+        beforeLaunch: () => Promise.reject(new Error("disk I/O error")),
+      }),
+    Error,
+    "disk I/O error",
+  );
+  assertEquals(started.length, 0, "the run is not launched without its persisted scope");
+  assertEquals(runs()[0].status, "failed");
+  assert(released, "the staged approval is returned");
+});

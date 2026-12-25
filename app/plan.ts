@@ -34,7 +34,7 @@ import {
   fetchDefaultBranch,
   fetchIssueTitle,
 } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
+import { bindSubmitterProcess, DEFAULT_ESCALATION_GROUP, type EscalationOwnership, persistSubmitterBeforeLaunch } from "./identity.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
@@ -1218,8 +1218,11 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     // launch failure rather than a silent `{}` that would degrade every slice to the shared launch dir.
     ...requireRepoEnvelopeVars(parsed.repo, base),
   };
+  // Issue #1940: attribution is persisted (or cleared) BEFORE the instance exists, then bound to it.
   let processInstanceKey: unknown;
   try {
+    // Inside the recovery try: a failed attribution write must also fold the keyless plan to `failed`.
+    await persistSubmitterBeforeLaunch(data, { kind: "epic", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
     ({ processInstanceKey } = await engine.createInstance({ processDefinitionId: PLAN_PROCESS_ID, variables: seeded }));
   } catch (err) {
     // Dispatch-failure recovery (PR #1504 review): a failed create must not leave the row `planning`
@@ -1242,6 +1245,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    await bindSubmitterProcess(data, { kind: "epic", subjectKey: parsed.planKey }, processKey);
     // Heal a sibling's dispatch-failure fold (PR #1504 review): if a concurrent start's create failed
     // while ours was in flight, it folded this shared keyless row to `failed`. That fold requires
     // process_key IS NULL, so once our key is bound it can no longer fire. Restore `planning` so the lock

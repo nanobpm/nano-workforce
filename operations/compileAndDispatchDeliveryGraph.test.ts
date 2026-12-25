@@ -238,6 +238,9 @@ test("issue #1189 ruling: deliveryGraphRepoScope lists every repository per node
     { name: "connector bound to a repoless agent", nodes: [agent("open", "Implement it"), connector("c", "open.pr")], repos: [], unresolved: ["c"] },
     { name: "repoless run: connector bound to a declared-repo agent's PR", nodes: [agent("open", "Implement it", "acme/api"), connector("c", "open.pr")], opts: { repoless: true }, repos: ["acme/api"], unresolved: ["c"] },
     { name: "repoless run: connector literal PR", nodes: [connector("c", "acme/api#3")], opts: { repoless: true }, repos: ["acme/api"], unresolved: [] },
+    { name: "issue #1940: agent converge with a checkout", nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement it", repository: "acme/api", converge: true } }], repos: ["acme/api"], unresolved: [] },
+    { name: "issue #1940: repoless agent merge enrollment is unpinned", nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement it", merge: true } }], opts: { repoless: true }, repos: [], unresolved: ["a"] },
+    { name: "issue #1940: agent converge with no resolvable checkout is unpinned", nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement it", converge: true } }], repos: [], unresolved: ["a"] },
     { name: "non-converge connector", nodes: [{ id: "c", kind: "connector", connector: { target: "slack", payload: {} } }], repos: [], unresolved: [] },
     { name: "wait + human act on no repository", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "acme/x#1" } }, { id: "h", kind: "human" }], repos: [], unresolved: [] },
   ];

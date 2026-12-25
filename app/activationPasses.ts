@@ -16,11 +16,13 @@ import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEn
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
 import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./githubUsage.ts";
+import { markActivationJobsGone, pruneJobActivationEvents, recordJobActivationObservation, unseenActivationJobKeys } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { recordPipeline } from "./pipeline.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
+import { serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
 
@@ -66,6 +68,7 @@ export async function pollAgentActivationsImpl(
   const liveJobKeys: string[] = [];
   let complete = false;
   let observationFailed = false;
+  const db = typeof data.source === "function" ? data.source()?.db : undefined;
   for (let guard = 0; guard < 1000; guard++) {
     let items: JobSearchItem[] = [];
     try {
@@ -108,6 +111,26 @@ export async function pollAgentActivationsImpl(
         } else if (jobKey) {
           await recordAgentJobAttempt(data, { processInstanceKey: pik, jobType: j.type ?? "", worker, jobKey, now: stamp });
         }
+        // Issue #683: per-activation history (timeouts / reactivations), from the same read.
+        if (db && jobKey) {
+          // Advisory: a history write failure never marks the sweep incomplete. Serialised through the
+          // process-wide queue so the autocommitted writes never join (and roll back with) another
+          // handler's suspended `serialTx` transaction.
+          try {
+            const observation = {
+              jobKey,
+              processInstanceKey: pik,
+              jobType: j.type ?? "",
+              elementId: j.elementId ?? null,
+              worker,
+              deadline: typeof j.deadline === "string" && j.deadline.length > 0 ? j.deadline : null,
+              now: stamp,
+            };
+            await serialSync(() => recordJobActivationObservation(db, observation));
+          } catch (err) {
+            console.error(`[poller] activation history ${jobKey}: ${err}`);
+          }
+        }
         const attempt = jobKey ? await agentJobAttempts(data).get(jobKey) : undefined;
         seen.push({ type: j.type ?? "", worker, firstSeenAt: attempt?.first_seen_at ?? null, agent: true });
       } catch (err) {
@@ -126,9 +149,54 @@ export async function pollAgentActivationsImpl(
   // Issue #1717: a scan aborted by the collector's timeout is not fresh — it must never write a sample,
   // and the sample is stamped with the completion time, never an older pass-start time.
   if (!complete || observationFailed || signal?.aborted) return "incomplete";
+  // Issue #683: a job gone from a complete sweep has ended — but offset paging can skip a live job that
+  // shifted pages mid-sweep, so confirm each absence with a targeted read before closing its lease.
+  if (db) {
+    try {
+      const unseen = await serialSync(() => unseenActivationJobKeys(db, liveJobKeys));
+      const gone: string[] = [];
+      for (const jobKey of unseen) {
+        if (signal?.aborted) break;
+        if ((await engineJobOpen(base, headers, jobKey, signal)) === false) gone.push(jobKey);
+      }
+      if (gone.length > 0) await serialSync(() => markActivationJobsGone(db, gone, now()));
+    } catch (err) {
+      console.error(`[poller] activation history close: ${err}`);
+    }
+  }
+  // A collector timeout can land during the confirmations above: an aborted scan never samples.
+  if (signal?.aborted) return "incomplete";
   // Issue #1717: a failed required write (capacity or pipeline sample) is not a fresh sample — report
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
   return sampleCapacity(data, seen, Date.now(), liveJobKeys) ? "complete" : "incomplete";
+}
+
+/** Whether the engine still holds `jobKey` open (CREATED). `undefined` when the read failed: an
+ * unconfirmed absence never closes a lease. */
+async function engineJobOpen(base: string, headers: EngineHeaderSource, jobKey: string, signal?: AbortSignal): Promise<boolean | undefined> {
+  try {
+    const res = await fetch(`${base}/jobs/search`, {
+      method: "POST",
+      ...(signal ? { signal } : {}),
+      headers: await resolveEngineHeaders(headers),
+      body: JSON.stringify({ filter: { jobKey, state: "CREATED" }, page: { from: 0, limit: 1 } }),
+    });
+    if (!res.ok) return undefined;
+    return jobOpenFromSearchBody(await res.json(), jobKey);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse a targeted `/jobs/search` body: `true` when it lists `jobKey`, `false` only for a valid EMPTY
+ * `items` array, and `undefined` for any missing, malformed or nonmatching shape — an unknown response
+ * is never a confirmed absence. */
+export function jobOpenFromSearchBody(body: unknown, jobKey: string): boolean | undefined {
+  if (body === null || typeof body !== "object" || !("items" in body)) return undefined;
+  const items = body.items;
+  if (!Array.isArray(items)) return undefined;
+  if (items.length === 0) return false;
+  return items.some((j) => j !== null && typeof j === "object" && "jobKey" in j && j.jobKey === jobKey) ? true : undefined;
 }
 
 let lastGithubUsageRollupHour = -1;
@@ -194,6 +262,11 @@ export function sampleCapacity(
     // open on the shared connection) or a throw retries on the next pass, not next hour.
     if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
       pruneAgentActivationLedger(db, nowMs, liveJobKeys);
+      try {
+        pruneJobActivationEvents(db, nowMs);
+      } catch (err) {
+        console.error(`[poller] activation history prune: ${err}`);
+      }
       lastCapacityRollupHour = hour;
     }
   } catch (err) {

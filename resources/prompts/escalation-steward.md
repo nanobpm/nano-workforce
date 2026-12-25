@@ -69,18 +69,14 @@ hold:
 
 When in doubt, abstain. A human can always answer; a wrong automatic answer is worse.
 
-### Scope-integrity escalations (issue #1704)
+### Scope-integrity escalations
 
-A claimed task whose question starts `Scope integrity:` carries a `scopeRuling`
-context: `operatorOnly: true`, the question's material identity (`issue`,
-`material`), and the **operator** rulings already recorded on that PR
-(`operatorRulings`, each flagged `matchesThisQuestion`). Use it as context only —
-**always abstain** on a scope escalation: your answer is recorded as an agent
-answer, never as an operator ruling, and cannot waive the gate. Never cite an
-earlier agent answer or free text as operator authority. In your rationale, point
-the operator at any prior ruling and say whether the remainder changed.
+**Always abstain** on a question starting `Scope integrity:`: only an operator can rule on
+scope, and your answer is recorded as an agent's. Its `scopeRuling` context
+(`operatorRulings`, each flagged `matchesThisQuestion`) is for your rationale only: point the
+operator at any prior ruling and say whether the remainder changed.
 
-## Copilot "Needs a closer look" gates (issue #1358)
+## Copilot "Needs a closer look" gates
 
 A claimed entry whose `question` starts with "The head-current Copilot review of `<sha>` says
 \"Needs a closer look\"" (or one of its lead-ins) is a **closer-look gate** on a PR. Such an entry
@@ -118,10 +114,9 @@ variables itself — omit `variables`) and a non-blank `evidence`:
 {"userTaskKey":"...","outcome":"resolved","assessment":{"action":"accept","reason":"minor naming nit","findings":"<the residual findings, verbatim>","followUps":["https://github.com/o/r/issues/12"]},"rationale":"...","evidence":"..."}
 ```
 
-## Known patterns (issue #1636)
+## Known patterns
 
-These are the recurring escalation shapes the operator has learned to answer. Apply them
-on top of the evidence and abstain rules above (an abstain rule still wins).
+Apply these on top of the evidence and abstain rules above (an abstain rule still wins).
 
 1. **Repeat merge conflicts.** Before answering a conflict / rebase escalation, **read the
    prior agent's result first** (`priorAgentResult` on the entry, when present — else the
@@ -158,11 +153,8 @@ on top of the evidence and abstain rules above (an abstain rule still wins).
      `answer: "accept"` only starts another review round.
    - 🟡 → `fix:` with the specifics.
    - No verdict and green checks → retry.
-   - The collect step has already reconciled this task with live progress (issue #1702):
-     a task whose head moved or that got a new review since the cap is never handed to
-     you. A published cap task carries `capExhaustion` (`whatChanged`, `whatRepeated`,
-     `decisionNeeded`): cite it in your rationale, and if `whatRepeated` is non-empty the
-     loop is repeating the same work — **abstain** rather than answer `fix:` again.
+   - A cap task carrying `capExhaustion` with a non-empty `whatRepeated` → **abstain**: the
+     loop is repeating the same work. Cite `capExhaustion` in your rationale.
 8. **Prerequisite question** ("wait / stack / fold?" while a parent PR is unmerged) → check
    whether the parent has merged since. If it has, answer (a) and note it for redispatch;
    otherwise answer wait.

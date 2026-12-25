@@ -30,7 +30,7 @@ import { blockedOnOf, deriveEffectiveSettings, type EffectiveSettings } from "./
 import { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { coalesceTitle, fetchIssueLabels, fetchIssueTitle } from "./github.ts";
-import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership } from "./identity.ts";
+import { bindSubmitterProcess, DEFAULT_ESCALATION_GROUP, type EscalationOwnership, persistSubmitterBeforeLaunch } from "./identity.ts";
 import { activeStatusesFor, derivedTrackingTable } from "./instanceTracking.ts";
 import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
@@ -558,6 +558,22 @@ export async function foldCompletedFeatureRun(
     .exec(
       `UPDATE "feature_runs" SET "status" = ?, "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" = ? AND "status" = ?`,
       [status, label, new Date().toISOString(), featureKey, processKey, expectStatus],
+    );
+  return res.changed > 0;
+}
+
+/** Issue #1940: the ONE terminal fold for a feature whose PR hand-off was refused by repository
+ *  authorization ({@link EnrollmentUnauthorizedError}). The refusal is permanent, so a `converging` row
+ *  left without a PR loop would be re-enrolled (and refused) by the poller forever; fold it to `failed`
+ *  with the refusal as its label. Guarded on the same incarnation (`process_key`), `pr_key` + `converging`. */
+export async function failUnauthorizedFeatureEnrollment(data: DataLayer, featureKey: string, processKey: string | null, prKey: string, reason: string): Promise<boolean> {
+  // Guarded on the originating incarnation (null-safe `IS`), as {@link foldCompletedFeatureRun} is: a
+  // delayed refusal for run A must never fail a replacement run B that reports the same PR.
+  const res = await data
+    .open()
+    .exec(
+      `UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?, "updated_at" = ? WHERE "feature_key" = ? AND "process_key" IS ? AND "pr_key" = ? AND "status" = 'converging'`,
+      [reason, new Date().toISOString(), featureKey, processKey, prKey],
     );
   return res.changed > 0;
 }
@@ -1404,12 +1420,15 @@ async function startFeatureSerialized(
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
   await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
+  // Issue #1940: attribution is persisted (or cleared) BEFORE the instance exists, then bound to it.
+  await persistSubmitterBeforeLaunch(data, { kind: "feature", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
   const { processInstanceKey } = await timePhase(opts.timings, "engineCreate", () =>
     engine.createInstance({ processDefinitionId: FEATURE_PROCESS_ID, variables: seeded }),
   );
   const processKey = processInstanceKey == null ? null : String(processInstanceKey);
   if (processKey != null) {
     await table.update(parsed.planKey, { process_key: processKey, updated_at: now() });
+    await bindSubmitterProcess(data, { kind: "feature", subjectKey: parsed.planKey }, processKey);
     // The instance may already have hit `lock-acquire` before its key was bound and been refused by
     // the incarnation fence; wake it so it re-acquires now rather than after its re-check timer.
     await wakeLockWaiter(engine, parsed.planKey);

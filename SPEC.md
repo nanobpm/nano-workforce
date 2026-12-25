@@ -438,6 +438,27 @@ Notes:
   poller does not solicit a spurious review against the still-running round. The
   round cap and the review-wait timeout remain the outer safety nets.
 
+- **Convergence: no-result rounds (issue #824, permanent policy).** A round that
+  ends with no result (no commit pushed) and whose completing `review-round`
+  AgentInstance read is TERMINAL, or whose agent channel is ABSENT/UNKNOWN (the
+  process instance holds no agent instance at all, or the read failed), is never
+  auto-retried, at any `huskRetries` count: it takes the `no-advance` path. Only a
+  husk consumes the husk retry budget: a positively-corroborated NON-terminal
+  completing instance, or a missing `review-round` instance on a proven-PRESENT
+  channel (another agent instance exists in the process, so the round never
+  registered: a pre-registration husk). The no-retry rule does not override the
+  existing `no-advance` routes, which still run first: push-checkpoint self-heal,
+  the converged-head route to the converge gate (#1018) and the clean-review/red-CI
+  route to `senior:fix-ci` (#988). When none of those applies, the round escalates
+  to the human `wait-answer` task immediately. Rationale: a terminal instance means
+  the agent ran to completion and chose not to push, so a re-run would repeat
+  identical work on identical code; an absent or unreadable channel cannot be told
+  apart from genuinely-completed work, so retrying it risks duplicating agent work
+  (the #786/#789 fail-safe). A misconfigured worker that exits 0 with no result is
+  a configuration fault a retry cannot fix, so a human sees it at once. This
+  supersedes the "retry up to a small cap" criterion of issue #822 for this failure
+  mode. Pinned by `app/roundProgress.test.ts`.
+
 - **Non-converging same-surface churn guard (issues #870, #1869).** The no-progress
   guard above catches a round that pushed NOTHING. Churn is the opposite failure
   mode: a loop where EVERY round pushes a commit (so the head advances and the round
