@@ -473,3 +473,22 @@ test("#1985: a newer cancellation is kept when the other run's same-name job fai
   ];
   assertEquals(failingCheckNames(rollup), ["test"], "run 111 did not succeed, so run 222's cancellation still fails");
 });
+
+test("#1985: a newer cancelled duplicate of a gate a sibling run passed keeps the gate, green", () => {
+  const rollup = [
+    { name: "test", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, startedAt: "2026-01-01T22:55:00Z", completedAt: "2026-01-01T23:00:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, startedAt: "2026-01-01T22:56:00Z", completedAt: "2026-01-01T23:01:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+  assertEquals(allCheckNames(rollup), ["test"], "the gate must not vanish after the collapse");
+  assertEquals(checkConclusions(rollup).test, "SUCCESS");
+});
+
+test("#1985: an earlier, non-overlapping success cannot clear a later cancellation", () => {
+  const rollup = [
+    { name: "test", workflowName: "CI", conclusion: "SUCCESS", detailsUrl: RUN_A, startedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:05:00Z" },
+    { name: "test", workflowName: "CI", conclusion: "CANCELLED", detailsUrl: RUN_B, startedAt: "2026-01-01T01:00:00Z", completedAt: "2026-01-01T01:05:00Z" },
+  ];
+  assertEquals(failingCheckNames(rollup), ["test"]);
+  assertEquals(allCheckNames(rollup), ["test"]);
+});
