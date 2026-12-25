@@ -277,3 +277,15 @@ test("malformed-link floods lex in bounded time (no event-loop stall)", () => {
   assertEquals(parseTaskListRefs(`- [ ] #4 ${"[a](b".repeat(3200)}`, "o/r"), [4]);
   assert(Date.now() - start < 2000, `lexing took ${Date.now() - start}ms`);
 });
+
+test("parseTaskListRefs: a lexed link is one unit, adopted only when its destination is an issue URL", () => {
+  for (const body of [
+    "- [ ] [x](https://example.com/[a]#5)",
+    "- [ ] [x][r]\n\n[r]: https://example.com/[a]#5",
+    "- [ ] [x](<https://example.com/a b#5>)",
+    "- [ ] [x](https://example.com/[a](b)#5)",
+    "- [ ] https://example.com/[a]#5",
+    "- [ ] <https://example.com/[a]#5>",
+  ]) assertEquals(parseTaskListRefs(body, "o/r"), [], body);
+  assertEquals(parseTaskListRefs("- [ ] [x](<https://github.com/o/r/issues/3>)", "o/r"), [3]);
+});

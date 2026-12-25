@@ -116,7 +116,7 @@ const nl = (s: string): string => s.replace(/[^\n]/g, "");
 const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
 
 /** The scannable text of a run of inline tokens: code spans, inline HTML (comments included) and
- * escaped `\#` contribute nothing; a resolved link contributes only its destination; everything else
+ * escaped `\#` contribute nothing; a resolved link contributes only its issue ref (if any); everything else
  * its raw source (recursing into emphasis), so an unresolved `[label]` is left for `stripLabels`. */
 function inlineText(tokens: MdToken[] | undefined): string {
   let out = "";
@@ -125,7 +125,9 @@ function inlineText(tokens: MdToken[] | undefined): string {
     if (t.type === "checkbox") out += " ";
     else if (t.type === "codespan" || t.type === "html" || t.type === "br") out += ` ${nl(t.raw)}`;
     else if (t.type === "escape") out += t.text === "#" ? " " : t.raw;
-    else if (t.type === "link") out += (/^https?:\/\//i.test(t.href ?? "") ? ` ${t.href} ` : " ") + nl(t.raw);
+    // A lexed link is one unit: it contributes its destination's issue ref only when that
+    // destination is an issue URL, otherwise nothing (no part of an external URL can be scanned).
+    else if (t.type === "link") out += ` ${/^https?:\/\//i.test(t.href ?? "") ? (parseIssue(t.href ?? "")?.planKey ?? "") : ""} ${nl(t.raw)}`;
     else if (t.type === "image") out += ` ${nl(t.raw)}`;
     else if (kids(t) && t.type !== "text") out += ` ${inlineText(kids(t))} `;
     else if (kids(t)) out += inlineText(kids(t));
