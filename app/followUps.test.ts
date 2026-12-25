@@ -7,7 +7,9 @@ import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, withKeyLock } from "./autoAccept.ts";
+import { epicLinkedRunKeys } from "./gatePasses.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
+import { autoAcceptPolicyLockKey, defaultFollowUpStarter, followUpBackoffMs, followUpJoinsEpic, withKeyLock } from "./autoAccept.ts";
 import {
   applyReviewDecisions,
   approveFollowUp,
@@ -1427,14 +1429,20 @@ function seedApprovedFollowUp(data: DataLayer, epicKey: string | null): void {
     );
 }
 
-function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null): void {
+function seedEpic(data: DataLayer, planKey: string, dependsOn: string | null, status = "done", slicePr: string | null = "merged"): void {
   const db = data.source().db;
   for (const k of dependsOn ? [planKey, dependsOn] : [planKey]) {
     const n = Number(k.split("#")[1]);
-    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'dispatched', 1, 't', 't')", [k, n]);
+    db.run("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, auto_merge, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', ?, 1, 't', 't')", [k, n, k === planKey ? status : "dispatched"]);
   }
   if (dependsOn) {
     db.run("INSERT INTO plan_deps (plan_key, depends_on_plan_key, package, capability_ref, created_at) VALUES (?, ?, '@o/pkg', ?, 't')", [planKey, dependsOn, dependsOn]);
+  }
+  // One slice PR in the given state (a finished epic's slices are all merged).
+  if (slicePr) {
+    const n = 900 + Number(planKey.split("#")[1]);
+    db.run("INSERT INTO plan_tasks (plan_key, task_index, task_id, status, pr_key, created_at, updated_at) VALUES (?, 0, 't0', 'opened', ?, 't', 't')", [planKey, `o/r#${n}`]);
+    db.run("INSERT INTO pull_requests (pr_key, repo, number, url, status, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', ?, 't', 't')", [`o/r#${n}`, n, slicePr]);
   }
 }
 
@@ -1468,7 +1476,7 @@ function capturingEngine(): { engine: never; variables: Record<string, unknown>[
   return { engine: engine as never, variables };
 }
 
-test("#1409 a follow-up started into an epic joins it and waits behind the epic's dependency gate", async () => {
+test("#1409/#1298 a follow-up started into a finished epic joins it and waits behind the epic's dependency gate", async () => {
   await withData(async (data) => {
     seedEpic(data, "o/r#50", "o/r#40");
     const { engine, variables } = capturingEngine();
@@ -1481,6 +1489,182 @@ test("#1409 a follow-up started into an epic joins it and waits behind the epic'
     assertStringIncludes(probes, "github-releases:o/r");
     assertStringIncludes(probes, "@o/pkg");
     assert(typeof variables[0]?.probeTimeout === "string" && variables[0].probeTimeout !== "");
+  });
+});
+
+for (const status of ["planning", "dispatched", "failed", "abandoned"]) {
+  test(`#1298 a follow-up of a ${status} epic runs standalone: joins no epic, carries no epic gate`, async () => {
+    await withData(async (data) => {
+      seedEpic(data, "o/r#50", "o/r#40", status);
+      const { engine, variables } = capturingEngine();
+      const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+      await starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+      assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+      assert(!JSON.stringify(variables[0]?.readinessProbes ?? null).includes("github-releases"));
+    });
+  });
+}
+
+test("#1298 followUpJoinsEpic admits only a finished epic", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null, "dispatched");
+    seedEpic(data, "o/r#60", null, "done");
+    assertEquals(await followUpJoinsEpic(data, "o/r#50"), null);
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), "o/r#60");
+    assertEquals(await followUpJoinsEpic(data, "o/r#99"), null);
+    assertEquals(await followUpJoinsEpic(data, null), null);
+  });
+});
+
+test("#1298 review: an epic whose slice PR still converges is not finished, so a follow-up does not join it", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#60", null, "done", "waiting_review");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), null);
+  });
+});
+
+test("#1298 review: an epic with a still-running joined follow-up is not finished", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#60", null, "done");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), "o/r#60");
+    const db = data.source().db;
+    db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES ('o/r#13','o/r',13,'u','running','epic/x','t','t')");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#13','o/r#60','t')");
+    assertEquals(await followUpJoinsEpic(data, "o/r#60"), null);
+  });
+});
+
+function seedLinkRun(data: DataLayer, key: string, base: string): void {
+  const [repo, num] = key.split("#");
+  data.source().db.run("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, status, base_branch, created_at, updated_at) VALUES (?, ?, ?, 'u', 'running', ?, 't', 't')", [key, repo, Number(num), base]);
+}
+
+function seedLinkedEpic(data: DataLayer): void {
+  seedEpic(data, "o/r#50", null);
+  data.source().db.run("UPDATE plans SET base_branch = 'epic/x' WHERE plan_key = 'o/r#50'");
+}
+
+test("#1298 review: a standalone follow-up linked to an epic is a promotion-tracked run of it", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    for (const k of ["o/r#1", "o/r#12", "o/r#14"]) seedLinkRun(data, k, "epic/x");
+    db.run("INSERT INTO epic_member_runs (feature_key, epic_key, joined_at) VALUES ('o/r#1','o/r#50','t')");
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#12','u','linked','o/r#3','o/r#50',1,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#14','u','linked','o/r#3','o/r#50',1,'task','review','epic/x',1,0,'t','t')",
+    );
+    assertEquals((await epicLinkedRunKeys(data, "o/r#50")).sort(), ["o/r#1", "o/r#12"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up started onto the epic's branch is promotion-tracked; a deduplicated one is not", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    for (const k of ["o/r#21", "o/r#22", "o/r#23"]) seedLinkRun(data, k, "epic/x");
+    const ins =
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES (?, ?, 'accept', 'r', 'epic/x', ?, 1, ?, ?, 't')";
+    db.run(ins, ["o/r#3", "a", "o/r#21", "t", null]);
+    db.run(ins, ["o/r#3", "b", "o/r#22", "t", "not started: already dispatched"]);
+    db.run(ins, ["o/r#3", "c", "o/r#23", null, null]);
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#21"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up on a same-named branch in another repo is not promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    seedLinkRun(data, "other/repo#21", "epic/x");
+    seedLinkRun(data, "o/r#22", "epic/x");
+    const ins =
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES (?, ?, 'accept', 'r', 'epic/x', ?, 1, 't', NULL, 't')";
+    db.run(ins, ["other/repo#3", "a", "other/repo#21"]);
+    db.run(ins, ["o/r#3", "b", "o/r#22"]);
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#22"]);
+  });
+});
+
+test("#1298 review: an auto-accept follow-up in a case variant of the epic's repository is promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    seedLinkRun(data, "O/R#23", "epic/x");
+    data.source().db.run(
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, decision, reason, base_branch, followup_issue, comment_posted, dispatched_at, dispatch_error, created_at) VALUES ('O/R#3', 'c', 'accept', 'r', 'epic/x', 'O/R#23', 1, 't', NULL, 't')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["O/R#23"]);
+  });
+});
+
+test("#1298 review: an epic restart holding the launch lock wins over a follow-up's join verdict", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null);
+    assertEquals(await followUpJoinsEpic(data, "o/r#50"), "o/r#50");
+    const { engine } = capturingEngine();
+    let reached!: () => void;
+    const atAdmit = new Promise<void>((r) => (reached = r));
+    const starter = defaultFollowUpStarter(
+      data,
+      engine,
+      async (_repo, base) => {
+        reached();
+        return base;
+      },
+      undefined,
+      async () => ({ probes: [], probeTimeout: null, probePollEvery: null }),
+    );
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    // A restart holds the epic's launch lock and resets it to planning, as startPlan does.
+    const restart = withFeatureLaunchLock("o/r#50", async () => {
+      await held;
+      data.source().db.run("UPDATE plans SET status = 'planning' WHERE plan_key = 'o/r#50'");
+    });
+    const started = starter.start("o/r#12", "epic/x", false, true, "o/r#50");
+    // Let the starter run past admission to the contested launch: without the lock it would reach the
+    // join verdict now, while the epic is still finished, and join it.
+    await atAdmit;
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    release();
+    await Promise.all([restart, started]);
+    assertEquals(data.source().db.all("SELECT 1 FROM epic_member_runs").length, 0);
+  });
+});
+
+test("#1298 review: a follow-up nominating its own epic is rejected without deadlocking", async () => {
+  await withData(async (data) => {
+    seedEpic(data, "o/r#50", null);
+    const { engine } = capturingEngine();
+    const starter = defaultFollowUpStarter(data, engine, async (_repo, base) => base, undefined, async () => ({ probes: [], probeTimeout: null, probePollEvery: null }));
+    let err: unknown = null;
+    await starter.start("O/R#50", "epic/x", false, true, "o/r#50").catch((e) => (err = e));
+    assertStringIncludes(String(err), "is its own epic");
+  });
+});
+
+test("#1298 review: a descendant follow-up dispatched onto the epic's branch without a link is promotion-tracked", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    seedLinkRun(data, "o/r#13", "epic/x");
+    data.source().db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#12','o/r#13','u','linked','o/r#12',NULL,2,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), ["o/r#13"]);
+  });
+});
+
+test("#1298 review: a linked follow-up restarted off the epic's branch no longer counts against its promotion", async () => {
+  await withData(async (data) => {
+    seedLinkedEpic(data);
+    const db = data.source().db;
+    seedLinkRun(data, "o/r#12", "main");
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#3','o/r#12','u','linked','o/r#3','o/r#50',1,'task','dispatched','epic/x',1,0,'t','t')",
+    );
+    assertEquals(await epicLinkedRunKeys(data, "o/r#50"), []);
   });
 });
 

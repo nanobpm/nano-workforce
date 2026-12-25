@@ -21,8 +21,10 @@
 //      (`runFollowUpDispatches`) — no second implementation.
 //
 // A follow-up whose parent run belongs to an epic records the epic (`epic_key`) and inherits its base
-// branch; on dispatch the started run JOINS the epic (`feature_runs.epic_key`, issue #1409), so it lists
-// on the epic's pages, and it is gated by the epic's dependency gates on top of its own prerequisites.
+// branch. On dispatch the started run JOINS the epic (`epic_member_runs`, issue #1409) only once the
+// epic is finished, as a new wave (issue #1298): it then lists on the epic's pages and is gated by the
+// epic's dependency gates on top of its own prerequisites. While the epic is still running it never
+// joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, runFollowUpDispatches } from "./followUpDispatch.ts";

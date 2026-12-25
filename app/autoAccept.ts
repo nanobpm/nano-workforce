@@ -19,7 +19,9 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { startFeature } from "./feature.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
 import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
 import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
@@ -28,7 +30,7 @@ import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
-import { inboundPlanDeps } from "./plan.ts";
+import { inboundPlanDeps, plans, plansTracking } from "./plan.ts";
 import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
@@ -837,6 +839,19 @@ export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIs
   return Number.isFinite(since) && Number.isFinite(at) && at >= since;
 }
 
+/** Issue #1298: the epic a dispatched follow-up JOINS — its parent's epic only when that epic is
+ *  finished: dispatched (`done`) AND delivered (`landed` — every slice PR and every previously joined
+ *  follow-up merged; `done` alone is stamped at dispatch, while PRs still converge), so the follow-up lands as a new wave after the epic's last one. A running (or
+ *  failed/abandoned, or unknown) epic is never joined: the follow-up runs standalone and stays linked
+ *  to it through its ledger row. */
+export async function followUpJoinsEpic(data: DataLayer, epicKey: string | null | undefined): Promise<string | null> {
+  if (!epicKey) return null;
+  const epic = await plansTracking(data).get(epicKey);
+  if (epic?.derived_status !== "done") return null;
+  const plan = await plans(data).get(epicKey);
+  return plan && (await derivePlanDelivery(data, plan)) === "landed" ? epicKey : null;
+}
+
 /** The production follow-up starter: the canonical admission + `startFeature` (converge on). */
 export function defaultFollowUpStarter(
   data: DataLayer,
@@ -851,10 +866,24 @@ export function defaultFollowUpStarter(
     async start(issueRef, baseBranch, autoMerge, converge = true, epicKey = null) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
+      // Issue #1298 review: a member run may nominate its own epic's issue as a follow-up. The epic
+      // cannot join itself, and holding its launch lock around `startFeature` (which takes the same
+      // non-reentrant lock for that key) would deadlock, so a self-epic target is rejected outright.
+      if (epicKey && parsed.planKey.toLowerCase() === epicKey.toLowerCase()) {
+        throw new Error(`auto-accept follow-up ${issueRef}: is its own epic ${epicKey}`);
+      }
       const own = await readinessFor(parsed);
-      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
-      const readiness = epicKey ? withEpicGate(own, epicKey, await inboundPlanDeps(data, epicKey)) : own;
+      // Issue #1298 (operator ruling): a follow-up JOINS its epic only once the epic is finished, as a
+      // new wave after the last one; it never joins a running epic's current wave. While the epic runs,
+      // the follow-up runs standalone, linked to it through its ledger row (`followups.epic_key`).
       const base = await admit(parsed.repo, baseBranch);
+      // The final join verdict and the membership write run under the epic's launch lock — the lock an
+      // epic restart (`startPlan`) holds while it resets the epic to `planning` — so a restart can never
+      // interleave between the verdict and the join and leave the follow-up in a running epic.
+      const launch = async (): Promise<void> => {
+      const joinEpic = await followUpJoinsEpic(data, epicKey);
+      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
+      const readiness = joinEpic ? withEpicGate(own, joinEpic, await inboundPlanDeps(data, joinEpic)) : own;
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
       // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
       // (issue #1139), so it never inherits a stale per-run threshold left on its issue key.
@@ -868,7 +897,7 @@ export function defaultFollowUpStarter(
             probes: readiness.probes,
             probeTimeout: readiness.probeTimeout,
             probePollEvery: readiness.probePollEvery,
-          }, false, undefined, null, false, { epicKey }),
+          }, false, undefined, null, false, { epicKey: joinEpic }),
         (r) => r.outcome === "started",
       );
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
@@ -878,6 +907,9 @@ export function defaultFollowUpStarter(
         await clearFollowUpPolicy(data, parsed.planKey);
       }
       });
+      };
+      if (epicKey) await withFeatureLaunchLock(epicKey.toLowerCase(), launch);
+      else await launch();
     },
     async launchedSince(issueRef, sinceIso) {
       const parsed = parseIssue(issueRef);
