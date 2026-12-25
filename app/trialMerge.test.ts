@@ -219,3 +219,11 @@ test("runsForChecks: an unrelated unfinished workflow never withholds the verdic
   assertEquals(kept.map((x) => x.id), ["1"]);
   assertEquals(runsForChecks([r("1", "ci", "queued")], [{ name: "test", workflowId: null }]), []);
 });
+
+test("trial-merge prompt: the per-head baseline is pinned to the trial's exact base SHA, never stale CI", async () => {
+  const { readFileSync } = await import("node:fs");
+  const prompt = readFileSync(new URL("../resources/prompts/trial-merge.md", import.meta.url), "utf8");
+  assertEquals(prompt.includes("**exact base SHA of this trial**"), true);
+  assertEquals(prompt.includes("PR CI from an older base is **stale** and is never a baseline"), true);
+  assertEquals(prompt.includes("on the trial's exact base SHA (stale or missing\n   evidence and no isolated run), put it in `regressed`"), true);
+});

@@ -21,14 +21,21 @@ The job payload (stdin JSON) carries:
 5. Otherwise infer the repo's combined test command (CI workflows, manifests, Makefile, docs; the
    app provides none) and run it on the merged tree.
 6. Report `clean` when green, or `suite-failed` with the failing tests and a short diagnostic.
-7. On `suite-failed`, establish a **per-head baseline** for every failing check: was it already red
-   on each head **alone** (its own CI on the PR, e.g. `gh pr checks <n>`, or by running the same
-   command on that head by itself)? Classify each failing check into exactly one of:
+7. On `suite-failed`, establish a **per-head baseline** for every failing check against the
+   **exact base SHA of this trial** (record it after step 1: `git rev-parse HEAD`). For each head,
+   the baseline is that check on the head's fetched SHA merged **alone** onto that base SHA. Accept
+   evidence only from that exact pair: run the same command on the isolated merge
+   (head + trial base SHA), or use PR CI only when its run tested that head SHA merged onto that
+   same base SHA. PR CI from an older base is **stale** and is never a baseline: an older-base red
+   can hide a combination that is green alone on the current base. Classify each failing check
+   into exactly one of:
    - `regressed` — green on every head alone, red only in combination (an emergent integration
      conflict: the only thing D3 escalates to a human);
-   - `inherited` — already red on at least one head alone (a per-PR defect; the owning head's own
-     convergence loop fixes it, so it is never escalated). Name the head(s) it is red on.
-   If you cannot determine a check's baseline, put it in `regressed` (fail safe).
+   - `inherited` — red on at least one head merged alone onto the trial's base SHA (a per-PR
+     defect; the owning head's own convergence loop fixes it, so it is never escalated). Name the
+     head(s) it is red on.
+   If you cannot determine a check's baseline on the trial's exact base SHA (stale or missing
+   evidence and no isolated run), put it in `regressed` (fail safe).
 8. Clean up any scratch clone, worktree or ref you created.
 
 ## Output contract
@@ -61,7 +68,8 @@ A `suite-failed` example whose only failure was already red on both heads alone:
   non-string entry and escalates). Put diagnostics in `summary`.
 - `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
   array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
-- `inherited` — with `suite-failed`: array of failing checks already red on a head alone, each
+- `inherited` — with `suite-failed`: array of failing checks red on a head merged alone onto the
+  trial's exact base SHA (never stale older-base CI), each
   spelled exactly as in `failing` (the bare check name, nothing appended).
 - `inheritedHeads` — parallel to `inherited`, same length: `inheritedHeads[i]` names the head(s)
   `inherited[i]` is red on alone (e.g. `"owner/repo#1"`). The wave proceeds without a human only
