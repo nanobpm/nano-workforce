@@ -1,3 +1,9 @@
+## [0.353.0](https://github.com/nanobpm/nano-workforce/compare/v0.352.1...v0.353.0) (2026-12-25)
+
+### Features
+
+* **sla:** resolve the exact checkout repo for checkpoints, and apply the queue limit to delivery nodes ([#2012](https://github.com/nanobpm/nano-workforce/issues/2012)) ([8976d09](https://github.com/nanobpm/nano-workforce/commit/8976d0981330f3564cf4d574ef09ecd956523a0b))
+
 ## [0.352.1](https://github.com/nanobpm/nano-workforce/compare/v0.352.0...v0.352.1) (2026-12-25)
 
 ### Bug Fixes
