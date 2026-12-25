@@ -767,10 +767,13 @@ export async function pollDeliveryGraphPhase(
         if (cancelled.length > 0) {
           console.error(`[poller] delivery graph ${run.run_key}: cancelled a still-running original instance before retiring the stale claim: ${cancelled.join(", ")}`);
         }
-        await releaseGraphLocks(run.run_key);
       };
       try {
-        await reconcileStaleLaunchClaim(data, run, cancelOriginal);
+        // The locks are released AFTER the retire commits, never inside its transaction (PR #1981
+        // review): one lock order — the repo mutex before the DB queue — so a release that waited for a
+        // repo mutex while holding the queue cannot deadlock an acquire/park/handoff holding that mutex.
+        // A failed release here is reclaimed by `sweepStrandedGraphLocks` (the run is no longer active).
+        if (await reconcileStaleLaunchClaim(data, run, cancelOriginal)) await releaseGraphLocks(run.run_key);
       } catch (err) {
         console.error(`[poller] delivery graph ${run.run_key}: reconcile-before-retire failed, leaving the claim for next pass: ${err}`);
       }
