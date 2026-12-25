@@ -57,7 +57,8 @@ A `suite-failed` example whose only failure was already red on both heads alone:
 
 - `result` — exactly one of `clean`, `merge-conflict` (set `conflicts`) or `suite-failed` (set `failing`).
 - `conflicts` — array of objects naming the PRs/refs and files involved.
-- `failing` — array of failing test/check names or concise failure objects.
+- `failing` — array of failing check names as bare strings (no objects; the gate rejects any
+  non-string entry and escalates). Put diagnostics in `summary`.
 - `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
   array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
 - `inherited` — with `suite-failed`: array of failing checks already red on a head alone, each

@@ -47,3 +47,42 @@ for (const result of ["suite-failed", "clean"]) {
     }
   });
 }
+
+async function run(vars: Record<string, unknown>) {
+  const app = fakeApp();
+  const out: any = await handler({
+    jobKey: "1",
+    processInstanceKey: "2",
+    variables: { planKey: "o/r#1", trialMergeWave: 1, result: "suite-failed", ...vars },
+  } as any, app as any);
+  const rows = await app.data.table("plan_trial_merges", "id").find({ plan_key: "o/r#1" });
+  return { out, row: rows[0] };
+}
+
+test("record-trial-merge proceeds on an inherited-only failure and stores the audit resolved", async () => {
+  const { out, row } = await run({ failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] });
+  assertEquals(out.trialMergeRed, false);
+  assertEquals(row.resolved, 1);
+});
+
+for (const [name, vars] of [
+  ["a regression", { failing: ["build", "e2e"], regressed: ["e2e"], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["an absent regressed list", { failing: ["build"], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["a missing verdict", { result: undefined, failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["an invalid verdict", { result: "green-ish", failing: ["build"], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+  ["a non-string failing entry", { failing: [{ name: "build" }], regressed: [], inherited: ["build"], inheritedHeads: ["o/r#1"] }],
+] as const) {
+  test(`record-trial-merge escalates on ${name}`, async () => {
+    const { out, row } = await run(vars as Record<string, unknown>);
+    assertEquals(out.trialMergeRed, true);
+    assertEquals(row.resolved === 1, false);
+  });
+}
+
+test("record-trial-merge audit summary names regressions and inherited failures", async () => {
+  const { out, row } = await run({ failing: ["build", "e2e"], regressed: ["e2e"], inherited: ["build"], inheritedHeads: ["o/r#1"] });
+  assertEquals(out.trialMergeRed, true);
+  for (const s of ['Failing: ["e2e"]', '"check":"build"', '"heads":"o/r#1"']) {
+    assertEquals(String(row.summary).includes(s), true, `summary must include ${s}`);
+  }
+});
