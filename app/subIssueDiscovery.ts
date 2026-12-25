@@ -167,8 +167,10 @@ function taskItems(tokens: MdToken[] | undefined, links: Links, out: string[]): 
         // adopts nothing and no later paragraph stands in for it.
         // marked >= 16 lexes the `[ ]` marker as a leading `checkbox` token; it is not the line's text.
         const first = item.tokens?.find((c: MdToken) => c.type !== "checkbox");
-        // marked >= 16 lexes a heading after the checkbox as plain text, so recognise its ATX marker here.
-        const heading = first?.type === "text" && /^ {0,3}#{1,6}(?:[ \t]|$)/.test(first.raw);
+        // marked >= 16 lexes a heading after the checkbox as plain text (a paragraph in a loose list,
+        // whose raw keeps the `[ ] ` prefix), so strip that prefix and recognise the ATX marker here.
+        const heading =
+          (first?.type === "text" || first?.type === "paragraph") && /^ {0,3}(?:\[[ xX]\][ \t]+)?#{1,6}(?:[ \t]|$)/.test(first.raw);
         if (item.task && first && !heading && own.includes(first)) out.push(ownText(first, links).split("\n")[0]);
         taskItems((item.tokens ?? []).filter((c: MdToken) => !own.includes(c)), links, out);
       }

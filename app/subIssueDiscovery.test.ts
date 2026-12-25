@@ -267,6 +267,9 @@ test("an unclosed comment drops the rest of its block: nothing after `<!--` adop
 
 test("a checklist item that opens with a heading adopts nothing, and a later line never stands in for it", () => {
   assertEquals(parseTaskListRefs("- [ ] ## #4\n  #6", "o/r"), []);
+  // A loose list lexes the item as a paragraph whose raw keeps the `[ ] ` prefix.
+  assertEquals(parseTaskListRefs("- [ ] ## #4\n\n- [ ] #7", "o/r"), [7]);
+  assertEquals(parseTaskListRefs("- [x] ### #4\n\n- [ ] #7", "o/r"), [7]);
 });
 
 test("malformed-link floods lex in bounded time (no event-loop stall)", () => {
