@@ -104,3 +104,80 @@ test("issue #1944: A submits, B is refused with 403, A answers, and the audit re
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** Park one escalation owned by alice (repo group `team-r`) on the real processes; returns its key. */
+async function parkAliceEscalation(engine: WasmEngineClient): Promise<string> {
+  await engine.deployResources([model("implement-cell"), model("prerequisite-wait"), model("human-escalation")]);
+  await engine.registerWorker("senior:feature", () => ({ status: "escalated", question: "Which API?" }));
+  for (const t of ["pr.slice-branch", "pr.capture-friction", "pr.record-feature-implementing"]) await engine.registerWorker(t, () => ({}));
+  await engine.registerWorker("pr.detect-prerequisite", () => ({ prerequisitePr: null }));
+  await engine.registerWorker("pr.prerequisite-probe", () => ({ prerequisiteState: "open" }));
+  await engine.registerWorker("pr.reconcile-implement", () => ({ reconciled: false, retry: false }));
+  await engine.registerWorker("pr.record-feature-escalation", (job) => ({ question: vars(job).question }));
+  await engine.createInstance({
+    processDefinitionId: "implement-cell",
+    awaitCompletion: false,
+    variables: {
+      task: { id: "t1", prompt: "Build it." },
+      subjectKey: "o/r#1",
+      agentSlaTimeout: "PT1H",
+      escalationSlaTimeout: "PT1H",
+      status: null,
+      answer: null,
+      question: null,
+      escalationAssignee: "alice",
+      escalationCandidateGroup: "team-r",
+    },
+  });
+  await settle();
+  const open = (await engine.openUserTasks()).filter((t) => t.elementId === "escalation");
+  assertEquals(open.length, 1);
+  return String(open[0].userTaskKey);
+}
+
+test("issue #1944: unreadable (truncated) ownership refuses an operators-group member instead of defaulting", async () => {
+  const dir = testTmpDir("nwf-multiplayer-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const real = await createWasmEngineClient();
+    engines.push(real);
+    const userTaskKey = await parkAliceEscalation(real);
+    const engine = new Proxy(real, {
+      get(t, k, r) {
+        if (k === "searchVariables") return async (q: Parameters<WasmEngineClient["searchVariables"]>[0]) => (await t.searchVariables(q)).map((v) => ({ ...v, value: v.value.slice(0, 3), isTruncated: true }));
+        const v = Reflect.get(t, k, r);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const carol = { kind: "user" as const, username: "carol", roles: [], groups: ["operators"], claims: {} };
+    const refused = await completeEscalationAsHuman(app.db, engine, { userTaskKey, operatorId: "carol", caller: carol, variables: { resolution: "answer", answer: "x" } });
+    assertEquals(refused.forbidden?.status, 403);
+    assertEquals((await real.openUserTasks()).filter((t) => t.elementId === "escalation").length, 1);
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue #1944: an operator completes without any ownership lookup (a failing variable read cannot block it)", async () => {
+  const dir = testTmpDir("nwf-multiplayer-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const real = await createWasmEngineClient();
+    engines.push(real);
+    const userTaskKey = await parkAliceEscalation(real);
+    const engine = new Proxy(real, {
+      get(t, k, r) {
+        if (k === "searchVariables") return async () => { throw new Error("variable search unavailable"); };
+        const v = Reflect.get(t, k, r);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const op = { kind: "user" as const, username: "olga", roles: ["operator"], groups: [], claims: {} };
+    const ok = await completeEscalationAsHuman(app.db, engine, { userTaskKey, operatorId: "olga", caller: op, variables: { resolution: "answer", answer: "x" } });
+    assertEquals(ok.ok, true, JSON.stringify(ok));
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
