@@ -252,5 +252,5 @@ export function subIssueBrief(adopted: readonly AdoptedTask[], found: number, fo
     return `${head}This issue has ${found} sub-issue(s) and every one is closed: the epic is already delivered. Emit \`{ "tasks": [] }\` with a \`note\` saying all sub-issues are closed.`;
   }
   const list = adopted.map((t) => `- \`${t.id}\` — ${t.title}${t.dependsOn.length ? ` (dependsOn: ${t.dependsOn.join(", ")})` : ""}`).join("\n");
-  return `${head}This issue is already decomposed. \`variables.adoptedTasks\` holds the ${adopted.length} open sub-issue task(s) below, with their ids, full-scope prompts and declared \`dependsOn\` edges. Emit exactly these tasks (same ids and edges); do not add, merge, re-split or remove any. You may refine a prompt or add a \`dependsOn\` edge between them only to address review findings.\n\n${list}`;
+  return `${head}This issue is already decomposed. \`variables.adoptedTasks\` holds the ${adopted.length} open sub-issue task(s) below, with their ids, full-scope prompts and declared \`dependsOn\` edges. Emit exactly these tasks (same ids and edges); do not add, merge, re-split or remove any. Append each task's acceptance-kind text (the \`Acceptance kind:\` line) to its prompt on the first pass. Beyond that, you may refine a prompt or add a \`dependsOn\` edge between them only to address review findings.\n\n${list}`;
 }

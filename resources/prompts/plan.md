@@ -26,7 +26,9 @@ sub-issue, each prompt carrying the sub-issue's full scope and `Closes #N`) and
 
 - **`subIssueCount` > 0:** follow the "Sub-issue discovery" section appended to this prompt. Emit
   `adoptedTasks` as your tasks (same ids and edges; never add, merge, re-split or remove one), or
-  `{ "tasks": [] }` with a `note` when every sub-issue is closed. On a rejected review keep the set
+  `{ "tasks": [] }` with a `note` when every sub-issue is closed. On the first pass, append each
+  adopted task's acceptance-kind text (see "Acceptance kind" below) to its `prompt`, keeping ids
+  and edges unchanged. On a rejected review keep the set
   1:1 and revise only `prompt`s and `dependsOn` edges (you may add a seam deliverable to one
   task's prompt and point siblings at it). If a finding needs a different sub-issue boundary, say
   it requires a human decomposition change and re-emit the best in-boundary plan. Never edit the

@@ -27,3 +27,11 @@ for (const name of ["plan-review.md", "feature.md", "conformance.md"]) {
     assert(/synthetic or injected client/.test(prompt), `${name} must rule out synthetic clients`);
   });
 }
+
+test("adopted sub-issues: Step 0 and the discovery brief both allow first-pass acceptance text", async () => {
+  const plan = read("plan.md");
+  assert(plan.includes("On the first pass, append each adopted task's acceptance-kind text"), "Step 0 must allow it");
+  const { subIssueBrief } = await import("../app/subIssueDiscovery.ts");
+  const brief = subIssueBrief([{ id: "issue-1", title: "t", prompt: "p", dependsOn: [] }], 1);
+  assert(brief.includes("acceptance-kind text"), "the discovery brief must not forbid acceptance text on the first pass");
+});
