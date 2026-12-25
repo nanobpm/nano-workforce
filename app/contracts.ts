@@ -185,8 +185,8 @@ export const ENV_CONTRACTS = {
     name: "NANO_PR_MAX_ADVERSARIAL_PASSES",
     owner: "app/serviceConfig.ts",
     semantics:
-      "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
-    default: "1",
+      "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. Off by default (0, #883); set it to 1 or more to opt in.",
+    default: "0",
   },
   NANO_PR_ADVERSARIAL_ROUNDS: {
     category: "env",
