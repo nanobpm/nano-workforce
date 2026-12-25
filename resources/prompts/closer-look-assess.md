@@ -18,8 +18,9 @@ Read, read-only, before you decide:
    have reviewed since):
    `gh pr view <prNumber> -R <repo> --json reviews --jq '[.reviews[] | select((.author.login | test("^(copilot-pull-request-reviewer|Copilot)")) and .commit.oid == "<assessorHead>")] | last | .body'`.
    If that returns nothing (or `null`) or fails, return `escalate` saying you cannot read the
-   verdict. If the body does not carry `assessorVerdict` (a newer review landed on the same commit),
-   return `escalate` saying so. Never assess a different review.
+   verdict. If the body is not **exactly equal** to `assessorVerdict` (byte for byte; containing it
+   is not enough, because a newer review on the same commit can repeat the original text and add a
+   different conclusion), return `escalate` saying so. Never assess a different review.
 2. The diff: `gh pr diff <prNumber> -R <repo>`.
 3. The PR body: `gh pr view <prNumber> -R <repo> --json title,body`.
 4. The linked issue(s), with comments: `gh issue view <n> -R <repo> --json title,body,state,labels,comments`.
