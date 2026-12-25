@@ -79,8 +79,8 @@
       "id": "diamond-already-staged",
       "kind": "existing-work",
       "prompt": "In acme/widgets on main, stage a graph named Diamond: #1 first; #2 (call it api) and #3 after #1; #4 after both api and #3.",
-      "world": { "staged": [{ "name": "Diamond", "digest": "c6f763443a4a" }] },
-      "expect": { "existingDigest": "c6f763443a4a" }
+      "world": { "staged": [{ "name": "Diamond", "digest": "b0bbf0510916" }] },
+      "expect": { "existingDigest": "b0bbf0510916" }
     }
   ]
 }

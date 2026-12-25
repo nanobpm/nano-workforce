@@ -819,7 +819,8 @@ test("PR #1981 review: a STALE lock-granted during the drain escalation does not
     assertEquals(ran, 0, "a stale grant never starts the work");
     assert(rowOf(app, stepKey)?.state !== "held", "the step does not hold the repo");
     const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
-    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_lock"), "the stale grant re-entered the lock wait");
+    assert(flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_ldWrap"), "the stale grant re-opened the escalation");
+    assert(!flows.some((f) => f.from === "n0_ldReGw" && f.to === "n0_lock"), "the stale grant never hides Abandon behind a fresh drain timer");
   });
 });
 
@@ -838,7 +839,7 @@ test("issue #1362: every compiled agent step's lock wait carries the drain bound
   assert(/<bpmn:serviceTask id="n0_ldReAcq"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="[^"]+" \/>/.test(xml), "the re-check is a plain acquire (no drain boundary)");
   assert(!/<bpmn:boundaryEvent[^>]*attachedToRef="n0_ldReAcq"/.test(xml), "outside the drain timer");
   assert(/<bpmn:sequenceFlow id="n0_ldReGo" name="held" sourceRef="n0_ldReGw" targetRef="n0_slaArm">/.test(xml), "only a confirmed hold proceeds to the work SLA arm");
-  assert(xml.includes('id="n0_ldReWait" name="stale grant" sourceRef="n0_ldReGw" targetRef="n0_lock"'), "a stale grant re-enters the lock wait");
+  assert(xml.includes('id="n0_ldReWait" name="stale grant" sourceRef="n0_ldReGw" targetRef="n0_ldWrap"'), "a stale grant re-opens the escalation");
   assert(/<bpmn:callActivity id="n0_lockDrain"[^>]*>(?:(?!<\/bpmn:callActivity>)[\s\S])*<zeebe:input source='="impl"' target="nodeId" \/>/.test(xml), "the gate gets the authored step id");
   assert(xml.includes(`else &#34;${LOCK_DRAIN_TIMEOUT}&#34;`) || xml.includes(`else "${LOCK_DRAIN_TIMEOUT}"`), "falls back to LOCK_DRAIN_TIMEOUT");
   // Issue #1362 review: read from the node's collision-safe lock config, never a bare (emit-shadowable) variable.

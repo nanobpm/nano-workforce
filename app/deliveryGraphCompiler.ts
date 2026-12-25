@@ -2730,7 +2730,7 @@ function serviceBodyLines(
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
-        `        <bpmn:incoming>${el}_ldGo2</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_ldReGo</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_rtSla</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -3100,7 +3100,6 @@ function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: read
     `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
-    `        <bpmn:incoming>${el}_ldReWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3209,6 +3208,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldReWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
     `        <bpmn:startEvent id="${el}_ldWs"><bpmn:outgoing>${el}_ldWf</bpmn:outgoing></bpmn:startEvent>`,
     `        <bpmn:parallelGateway id="${el}_ldFork"><bpmn:incoming>${el}_ldWf</bpmn:incoming><bpmn:outgoing>${el}_ldWi</bpmn:outgoing><bpmn:outgoing>${el}_ldWg</bpmn:outgoing></bpmn:parallelGateway>`,
@@ -3251,6 +3251,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     `        <bpmn:incoming>${el}_ldDone</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_ldWait</bpmn:outgoing>`,
     `        <bpmn:outgoing>${el}_ldAb</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldGo2</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
     `      <bpmn:serviceTask id="${el}_ldUnlock" name="Leave the repo lock queue">`,
     "        <bpmn:extensionElements>",
@@ -3282,7 +3283,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     // PR #1981 review: a `lock-granted` can be STALE (published after the mutex is released, keyed by a
     // step key a Retry/relaunch reuses), so the grant only triggers a fresh, UNTIMED acquire (outside the
     // drain timer); the step starts work only when that acquire confirms it holds the lock, else it
-    // re-enters the timed wait.
+    // re-opens the escalation.
     `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_ldReAcq"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     `      <bpmn:serviceTask id="${el}_ldReAcq" name="Confirm the repo lock">`,
     "        <bpmn:extensionElements>",
@@ -3303,7 +3304,9 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     "      </bpmn:exclusiveGateway>",
     flow(`${el}_ldRa`, `${el}_ldReAcq`, `${el}_ldReGw`),
     `      <bpmn:sequenceFlow id="${el}_ldReGo" name="held" sourceRef="${el}_ldReGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
-    `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_lock" />`,
+    // A stale grant re-opens the escalation at once (PR #1981 review): re-entering the timed `<el>_lock`
+    // would hide Abandon behind a fresh drain timeout while another run still holds the repo.
+    `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_ldWrap" />`,
     flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
     flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];
