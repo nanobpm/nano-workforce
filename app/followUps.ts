@@ -25,7 +25,9 @@
 // epic is finished, as a new wave (issue #1298): it then lists on the epic's pages and is gated by the
 // epic's dependency gates on top of its own prerequisites. While the epic is still running it never
 // joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
+
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { markDeferredClosed } from "./deferredFollowUp.ts";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, runFollowUpDispatches } from "./followUpDispatch.ts";
 import {
@@ -1010,6 +1012,8 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
           continue;
         }
         await github.closeIssue(parsed.repo, parsed.number);
+        // Issue #2025: nwf closed it, so a Deferred row for it (if any) is closed too — no extra call.
+        markDeferredClosed(data.source().db, parsed.repo, parsed.number);
         data
           .source()
           .db.run("UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
