@@ -1620,7 +1620,7 @@ test("convergence-loop BPMN: gw-progress ends on prGone and gw-husk routes ciRed
   assertStringIncludes(xml, 'sourceRef="gw-husk" targetRef="liveness-fixci"');
   assertStringIncludes(xml, 'sourceRef="gw-fixci-live" targetRef="converge-fix-ci"');
   assertStringIncludes(xml, "=ciRed = true");
-  assertStringIncludes(xml, 'sourceRef="converge-fix-ci" targetRef="gw-guard"');
+  assertStringIncludes(xml, 'sourceRef="converge-fix-ci-settle" targetRef="gw-guard"');
   assert(/id="converge-fix-ci"[\s\S]*?type="senior:fix-ci"/.test(xml), "converge-fix-ci is a senior:fix-ci agent task");
 });
 

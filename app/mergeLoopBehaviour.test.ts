@@ -550,7 +550,7 @@ test("a fix-ci agent echoing review-request state cannot clobber the seeded budg
   // head-current review re-request loop (`reviewRequestRound < reviewRequestMax` gates a retry) and
   // `reviewRequestWait` arms its timer. An agent completion echoing `reviewRequestMax: 0` would send
   // the FIRST missing-review verdict straight to a human escalation, and a clobbered
-  // `reviewRequestWait` would reshape the wait. The snapshot/restore guard must pin all four.
+  // `reviewRequestWait` would reshape the wait. No agent output may write any of the four.
   const engine = await boot({
     responses: {
       "pr.merge-stall-probe": { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" },
@@ -1349,7 +1349,7 @@ test("a fix-ci agent echoing ciBlockedReconciled:true cannot skip the one-shot g
   // `ciBlockedReconciled` is an engine-owned lifecycle marker (arm-merge seeds it null; ci-reconcile
   // sets it true). gw-ci-blocked reconciles exactly once per episode while it is != true. If the agent's
   // completion could echo `ciBlockedReconciled:true`, a `{status:"blocked", pushed:false}` verdict would
-  // skip the mandatory first reconcile and page a human immediately. The snapshot/restore guard pins it,
+  // skip the mandatory first reconcile and page a human immediately. The explicit outputs keep it out,
   // so the engine still reconciles once.
   const engine = await boot({
     responses: { "senior:fix-ci": { status: "blocked", pushed: false, ciBlockedReconciled: true } },
@@ -1366,7 +1366,7 @@ test("a fix-ci agent echoing ciBlockedReconciled:true cannot skip the one-shot g
 test("a fix-ci agent echoing seeded timeouts cannot clobber the re-armed merge/SLA timers (#887)", async () => {
   // The seeded timeout/interval config (agentSlaTimeout, landedWaitTimeout, mergeableWaitTimeout,
   // mergeableRepollInterval) drives timers re-armed on every loop pass. A `reattempt` re-arms the
-  // merge wait, so a clobbered timeout would silently reshape the next wait. The guard restores them.
+  // merge wait, so a clobbered timeout would silently reshape the next wait. No agent output writes them.
   const engine = await boot({
     responses: {
       "senior:fix-ci": {
@@ -1392,7 +1392,7 @@ test("a fix-ci agent echoing round/abandonUrl cannot corrupt the converged round
   // `round` (the converged round recorded by ensurePr) and `abandonUrl` (the cooperative-abandon
   // capability URL) are seeded once and consumed directly by `pr.merge` (attempt-merge). A fix-ci
   // completion echoing either would corrupt the recorded round or replace the abandon token. The
-  // snapshot/restore guard pins both.
+  // agent outputs write neither.
   const engine = await boot({
     responses: {
       "senior:fix-ci": { status: "reattempt", round: 99, abandonUrl: "http://evil.test/abandon?token=forged" },
@@ -1522,13 +1522,10 @@ test("a no-verdict rebase result reconciles from ground truth, not escalation (#
 // ---------------------------------------------------------------------------
 // #887 — an external-agent completion must not clobber engine-owned counters
 // ---------------------------------------------------------------------------
-// The engine merges EVERY variable an external agent returns into process scope unfiltered, so a
-// `senior:fix-ci`/`senior:rebase` agent echoing a loop counter (`ciFixRound`, `rebaseRound`, …) with
-// the wrong type/value would corrupt it — and because the counter feeds the task's own `+ 1`
-// increment and the `ciFixRound < ciFixMax` / `rebaseRound < rebaseMax` guards, a string echo wedges
-// the sub-process on a "comparison/arithmetic not defined for string and number" incident. The fix
-// snapshots each engine-owned counter into a task-local input before the agent runs and restores it
-// on the task output (driving the increment from the snapshot), so the agent can never alter it.
+// A `senior:fix-ci`/`senior:rebase` agent that echoes a loop counter (`ciFixRound`, `rebaseRound`, …)
+// with the wrong type or value must not reach it: a string would wedge the `ciFixRound < ciFixMax` /
+// `rebaseRound < rebaseMax` gateways on an incident. The tasks' explicit outputs keep the raw completion
+// task-local (issue #890) and the counter advances in the `<agent>-settle` step after the task.
 
 test("a fix-ci agent echoing ciFixRound:\"9\" cannot clobber the counter or wedge the increment (#887)", async () => {
   const engine = await boot({ responses: { "senior:fix-ci": { status: "fixed", ciFixRound: "9", ciFixMax: "1" } } });
@@ -1555,7 +1552,7 @@ test("a rebase agent echoing rebaseRound:\"9\" cannot clobber the counter or wed
 test("a fix-ci agent echoing PR identity inputs cannot clobber them (#887)", async () => {
   // `repo`/`prNumber`/`prUrl` are the agent's declared *inputs* (FixCiIn), not its outputs — but the
   // engine merges a completion UNFILTERED, so an input-echo would replace the process identity that
-  // `pr.merge` reads for GitHub operations after re-arming. The snapshot/restore guard must pin them.
+  // `pr.merge` reads for GitHub operations after re-arming. No agent output may write them.
   const engine = await boot({
     responses: { "senior:fix-ci": { status: "fixed", repo: "evil/repo", prNumber: 999, prUrl: "https://evil.test/pr/999" } },
   });

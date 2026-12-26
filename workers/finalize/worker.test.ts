@@ -175,12 +175,10 @@ test("finalize prefers autoMerge over the legacy convergeOnly mirror when they d
 });
 
 // Issue #1007 review round 3: an adoption narrowing (`submitPr` stamping `merge_requested = 0`)
-// that lands while a review/fix agent is live is REVERTED in the process variables when that
-// agent's completion restores its guard snapshots (convergence-loop.bpmn's guardAutoMerge /
-// guardConvergeOnly outputs) — but the durable projection's compare-and-set survives. `pr.finalize`
-// must read the projection as the authoritative opt-out so the restored stale `autoMerge: true`
-// can never force a merge the operator explicitly pinned off.
-test("finalize honours the durable merge_requested=0 projection over a restored stale autoMerge=true (#1007 round 3)", async () => {
+// can land while a review/fix agent is live and the process variables still hold the older intent.
+// `pr.finalize` must read the durable projection as the authoritative opt-out, so a stale
+// `autoMerge: true` can never force a merge the operator explicitly pinned off.
+test("finalize honours the durable merge_requested=0 projection over a stale autoMerge=true (#1007 round 3)", async () => {
   await withRetroOff(async () => {
     const { app, stores, createdProcesses } = fakeApp();
     // The PR row already exists (submitPr stamped it), narrowed to review-only by adoption.

@@ -33,6 +33,7 @@ import { terminatePrLoop } from "../../app/prTermination.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import { parseScopeRulingRequest, scopeRulingQuestion, stripScopeRulingMarkers } from "../../app/scopeRuling.ts";
 import { serialTx } from "../../app/serialTx.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import { WORKSPACE_FAULT_KIND } from "../../app/workspaceFault.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -343,4 +344,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   };
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

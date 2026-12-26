@@ -55,16 +55,8 @@
         <zeebe:ioMapping>
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=candidates" target="candidates" />
-          <zeebe:input source="=candidates" target="guardCandidates" />
-          <zeebe:input source="=if is defined(submittedBy) then submittedBy else null" target="guardSubmittedBy" />
-          <zeebe:input source="=if is defined(escalationAssignee) then escalationAssignee else null" target="guardEscalationAssignee" />
-          <zeebe:input source="=if is defined(escalationCandidateGroup) then escalationCandidateGroup else null" target="guardEscalationCandidateGroup" />
-          <zeebe:output source="=guardCandidates" target="candidates" />
           <zeebe:output source="=if (is defined(proposals)) then proposals else null" target="proposals" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
-          <zeebe:output source="=guardSubmittedBy" target="submittedBy" />
-          <zeebe:output source="=guardEscalationAssignee" target="escalationAssignee" />
-          <zeebe:output source="=guardEscalationCandidateGroup" target="escalationCandidateGroup" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>it_dispatch</bpmn:incoming>

@@ -629,6 +629,12 @@
         </zeebe:linkedResources>
         <zeebe:ioMapping>
           <zeebe:input source="=(if (subIssueBrief = null) then &#34;&#34; else subIssueBrief) + (if (planFindings = null or planFindings = &#34;&#34;) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;A prior review REJECTED your last plan. Address every point, then re-emit the full plan:&#10;&#10;&#34; + planFindings)" target="appendPrompt" />
+          <zeebe:input source="=null" target="tasks" />
+          <zeebe:input source="=null" target="note" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=tasks" target="tasks" />
+          <zeebe:output source="=note" target="note" />
+          <zeebe:output source="=friction" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toPlan</bpmn:incoming>
@@ -679,6 +685,14 @@
         <zeebe:linkedResources>
           <zeebe:linkedResource resourceId="prompts/plan-review.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="approved" />
+          <zeebe:input source="=null" target="findings" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=approved" target="approved" />
+          <zeebe:output source="=findings" target="findings" />
+          <zeebe:output source="=friction" target="friction" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toReviewPlan</bpmn:incoming>
       <bpmn:outgoing>f_toRecordPlanReview</bpmn:outgoing>
@@ -935,6 +949,15 @@
           <zeebe:input source="=null" target="inheritedHeads" />
           <zeebe:input source="=null" target="summary" />
           <zeebe:input source="=null" target="answer" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=result" target="result" />
+          <zeebe:output source="=conflicts" target="conflicts" />
+          <zeebe:output source="=failing" target="failing" />
+          <zeebe:output source="=regressed" target="regressed" />
+          <zeebe:output source="=inherited" target="inherited" />
+          <zeebe:output source="=inheritedHeads" target="inheritedHeads" />
+          <zeebe:output source="=summary" target="summary" />
+          <zeebe:output source="=friction" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_runTrialMerge</bpmn:incoming>

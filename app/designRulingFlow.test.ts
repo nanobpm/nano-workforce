@@ -164,19 +164,14 @@ test("a ruling binds every later round and is shown on the next escalation; a fo
   }
 });
 
-// The testkit engine drops a job's UNMAPPED result variables when the task has output mappings, but the
-// production engine propagates them verbatim. So the flow test above only catches a forged brief when the
-// leak is mapped through; this structural check is the guard's other half: every agent task must restore
-// the brief from its pre-job snapshot, or an agent completion could replace it in production.
-test("every agent task restores designRulingsBrief from its pre-job snapshot", () => {
+// Structural half of the flow test above: an agent's completion reaches process scope only through its
+// task's explicit outputs (app/agentResultAllowlist.test.ts), and none of them may name the brief.
+test("no agent task maps designRulingsBrief out of its completion", () => {
   const tasks = [...MODEL.matchAll(/<bpmn:serviceTask id="([^"]+)"[\s\S]*?<\/bpmn:serviceTask>/g)];
   const agentTasks = tasks.filter((m) => /<zeebe:taskDefinition type="senior:/.test(m[0]));
   assert(agentTasks.length >= 4, `found the agent tasks; saw ${agentTasks.length}`);
   for (const [body, id] of agentTasks) {
-    assert(
-      body.includes('<zeebe:input source="=if is defined(designRulingsBrief) then designRulingsBrief else null" target="guardDesignRulingsBrief" />') &&
-        body.includes('<zeebe:output source="=guardDesignRulingsBrief" target="designRulingsBrief" />'),
-      `agent task ${id} must snapshot and restore designRulingsBrief`,
-    );
+    assert(body.includes("<zeebe:output "), `agent task ${id} declares explicit outputs`);
+    assert(!/<zeebe:output [^>]*target="designRulingsBrief"/.test(body), `agent task ${id} must not write designRulingsBrief`);
   }
 });

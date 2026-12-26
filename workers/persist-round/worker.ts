@@ -18,6 +18,7 @@ import { terminatePrLoop } from "../../app/prTermination.ts";
 import { requireVariables } from "../../app/requiredVariables.ts";
 import { validateRoundResult } from "../../app/roundResult.ts";
 import { serialSync } from "../../app/serialTx.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import { type Effect, isCommitSha, isEffectKind, recordWorldCheckpoint, WorldStore } from "../../app/world/index.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -261,4 +262,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

@@ -69,6 +69,15 @@
             <zeebe:input source="=null" target="inheritedHeads" />
             <zeebe:input source="=null" target="summary" />
             <zeebe:input source="=null" target="answer" />
+            <zeebe:input source="=null" target="friction" />
+            <zeebe:output source="=result" target="result" />
+            <zeebe:output source="=conflicts" target="conflicts" />
+            <zeebe:output source="=failing" target="failing" />
+            <zeebe:output source="=regressed" target="regressed" />
+            <zeebe:output source="=inherited" target="inherited" />
+            <zeebe:output source="=inheritedHeads" target="inheritedHeads" />
+            <zeebe:output source="=summary" target="summary" />
+            <zeebe:output source="=friction" target="friction" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>trial_w_toTask</bpmn:incoming>

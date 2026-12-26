@@ -15,6 +15,7 @@ import {
 } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type RetroPromotionResult, reconcileRetroPromotion, reportedRetroBranch } from "../../app/retroPromotion.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 
 interface In extends Record<string, unknown> {
   status?: unknown;
@@ -66,4 +67,4 @@ const handler: AppJobHandler<In, RetroPromotionResult> = async (job, app) => {
   return res;
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

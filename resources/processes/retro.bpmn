@@ -88,6 +88,27 @@
           </zeebe:linkedResources>
           <zeebe:ioMapping>
             <zeebe:input source="=conformanceDigest" target="appendPrompt" />
+            <zeebe:input source="=&#34;conformance#1&#34;" target="pushEvidenceAttempt" />
+            <zeebe:input source="=null" target="status" />
+            <zeebe:input source="=null" target="commentUrl" />
+            <zeebe:input source="=null" target="slicesMet" />
+            <zeebe:input source="=null" target="slicesReduced" />
+            <zeebe:input source="=null" target="slicesNotVerified" />
+            <zeebe:input source="=null" target="deviationsRaised" />
+            <zeebe:input source="=null" target="deviationsUnraised" />
+            <zeebe:input source="=null" target="hasDeviations" />
+            <zeebe:input source="=null" target="summary" />
+            <zeebe:input source="=null" target="friction" />
+            <zeebe:output source="=status" target="status" />
+            <zeebe:output source="=commentUrl" target="commentUrl" />
+            <zeebe:output source="=slicesMet" target="slicesMet" />
+            <zeebe:output source="=slicesReduced" target="slicesReduced" />
+            <zeebe:output source="=slicesNotVerified" target="slicesNotVerified" />
+            <zeebe:output source="=deviationsRaised" target="deviationsRaised" />
+            <zeebe:output source="=deviationsUnraised" target="deviationsUnraised" />
+            <zeebe:output source="=hasDeviations" target="hasDeviations" />
+            <zeebe:output source="=summary" target="summary" />
+            <zeebe:output source="=friction" target="friction" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>conformance_w_toTask</bpmn:incoming>
@@ -172,6 +193,7 @@
           <zeebe:input source="=false" target="agentSlaElapsed" />
           <zeebe:input source="=false" target="preserveConformance" />
           <zeebe:input source="=null" target="agentSlaJobType" />
+          <zeebe:input source="=&#34;conformance#1&#34;" target="agentResultAttempt" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toRecordConformance</bpmn:incoming>
@@ -266,6 +288,19 @@
           </zeebe:linkedResources>
           <zeebe:ioMapping>
             <zeebe:input source="=retroDigest" target="appendPrompt" />
+            <zeebe:input source="=&#34;synthesize#1&#34;" target="pushEvidenceAttempt" />
+            <zeebe:input source="=null" target="status" />
+            <zeebe:input source="=null" target="summary" />
+            <zeebe:input source="=null" target="pr" />
+            <zeebe:input source="=null" target="branch" />
+            <zeebe:input source="=null" target="processObservations" />
+            <zeebe:input source="=null" target="friction" />
+            <zeebe:output source="=status" target="status" />
+            <zeebe:output source="=summary" target="summary" />
+            <zeebe:output source="=pr" target="pr" />
+            <zeebe:output source="=branch" target="branch" />
+            <zeebe:output source="=processObservations" target="processObservations" />
+            <zeebe:output source="=friction" target="friction" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>synthesize_w_toTask</bpmn:incoming>
@@ -343,6 +378,9 @@
     <bpmn:serviceTask id="promote-pr" name="Create/adopt promotion PR">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.retro-promote-pr" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;synthesize#1&#34;" target="agentResultAttempt" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toPromotePr</bpmn:incoming>
       <bpmn:outgoing>f_toRecord</bpmn:outgoing>
@@ -353,6 +391,9 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RetroRecordIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:input source="=&#34;synthesize#1&#34;" target="agentResultAttempt" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>f_toRecord</bpmn:incoming>
       <bpmn:outgoing>f_toEnd</bpmn:outgoing>
