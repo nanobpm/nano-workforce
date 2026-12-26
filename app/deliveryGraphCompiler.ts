@@ -394,12 +394,18 @@ const NODE_INPUTS_PREFLIGHT_VAR = "nodeInputsPresent";
  * present, else a FEEL `assert` failure — an input-mapping incident on the node whose message names the
  * cause and the fix, instead of a node that runs with null config and escalates with no explanation. */
 export function nodeInputsPreflightFeel(el: string): string {
+  return `=${nodeInputsAssertExpr(el)}`;
+}
+
+/** The bare FEEL `assert(…)` behind {@link nodeInputsPreflightFeel}, for embedding in a larger expression
+ * (a gateway condition has no input mapping to carry the preflight). */
+function nodeInputsAssertExpr(el: string): string {
   const present = `is defined(nodeInputs) and nodeInputs != null and is defined(nodeInputs.${el}) and nodeInputs.${el} != null`;
   const cause =
     `delivery-graph node ${el}: its runner-seeded config nodeInputs.${el} is missing from the process ` +
     "instance (lost root variables?). Restore the instance's root variables (nodeInputs), then resolve " +
-    "this incident: the node's sub-process re-evaluates all of its input mappings and enters its body.";
-  return `=assert(true, ${present}, ${feelStr(cause)})`;
+    "this incident: the parked element re-evaluates its inputs from the restored config and continues.";
+  return `assert(true, ${present}, ${feelStr(cause)})`;
 }
 
 /** A distinctive infix stamped into the compiler-generated resume-validity flag variable ({@link
@@ -3062,10 +3068,12 @@ export function agentLockNeededFeel(el: string): string {
 
 /** FEEL: whether agent step `el` releases its repo lock at its OWN end — it holds one and was not
  * seeded `holdToEnd` (a step feeding a downstream converge connector keeps the hold until the graph's
- * terminal reconciliation, so the repo is never holder-less before the connector enrolls the PR). */
+ * terminal reconciliation, so the repo is never holder-less before the connector enrolls the PR). The gate
+ * is reached after the agent's work, so it re-asserts `nodeInputs` (PR #2019 review): a config lost
+ * meanwhile parks here on an incident instead of reading as "no lock held" and leaking the hold. */
 export function agentLockReleaseFeel(el: string): string {
   const lock = `nodeInputs.${el}.lock`;
-  return `=if (is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then (if (is defined(${lock}.holdToEnd) and ${lock}.holdToEnd = true) then false else true) else false`;
+  return `=if (${nodeInputsAssertExpr(el)} and is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then (if (is defined(${lock}.holdToEnd) and ${lock}.holdToEnd = true) then false else true) else false`;
 }
 
 /** The node-local lock inputs (`featureKey`/`repo`/`lockMode`) the lock workers and the `lock-granted`
@@ -3202,7 +3210,9 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
-    ...agentLockInputLines(el, "            ").filter((l) => l.includes('target="featureKey"')),
+    // The preflight comes along (PR #2019 review): `nodeInputs` may have been lost during the lock wait, and
+    // a null key copied here would survive restoring the root variables, so no grant could ever correlate.
+    ...agentLockInputLines(el, "            ").filter((l) => l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`) || l.includes('target="featureKey"')),
     // Wrapper-LOCAL, so the grant message's payload never lands in an agent emit of the same name.
     '            <zeebe:input source="=null" target="lockGranted" />',
     // The grant's payload (`lockGranted: true`) is lifted out as the node-unique flag the gateway reads;
@@ -3269,7 +3279,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     "        <bpmn:extensionElements>",
     `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
-    // The called gate's start envelope is featureKey/repo only: the preflight already ran in this scope.
+    // The called gate's start envelope is featureKey/repo only: the enclosing wrapper already asserted nodeInputs.
     ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"') && !l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`)),
     `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
     // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
@@ -3392,10 +3402,11 @@ function connectorHandoffReleaseEntry(el: string): string {
   return `${el}_hoGw`;
 }
 
-/** FEEL: whether connector `el` was seeded a hold-to-end step lock to hand off (issue #1372). */
+/** FEEL: whether connector `el` was seeded a hold-to-end step lock to hand off (issue #1372). Read after an
+ * escalation wait, so it re-asserts `nodeInputs` like {@link agentLockReleaseFeel}. */
 export function connectorHandoffReleaseFeel(el: string): string {
   const h = `nodeInputs.${el}.handoffLocks`;
-  return `=if (is defined(${h}) and ${h} != null and count(${h}) > 0) then true else false`;
+  return `=if (${nodeInputsAssertExpr(el)} and is defined(${h}) and ${h} != null and count(${h}) > 0) then true else false`;
 }
 
 /** Issue #1372 (PR #1788 review): a converge connector hands its feeding step's hold-to-end lock to the

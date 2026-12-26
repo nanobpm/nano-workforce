@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
-import { compileDeliveryGraphSemantic, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
+import { agentLockReleaseFeel, compileDeliveryGraphSemantic, connectorHandoffReleaseFeel, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
@@ -853,6 +853,99 @@ test("PR #1981 closer look: a grant whose lock-granted message is lost still end
     assert(flows.some((f) => f.from === "n0_ldPollGw" && f.to === "n0_ldPe"), "the re-check branch left the wrapper");
     assert(flows.some((f) => f.from === "n0_ldGw" && f.to === "n0_ldReAcq"), "it confirms ownership like a message grant");
   });
+});
+
+/** Lose the runner-seeded root `nodeInputs` (a root-variable wipe); returns the restore. */
+async function loseNodeInputs(app: App, key: string): Promise<() => Promise<void>> {
+  const [seed] = await app.engine.searchVariables({ processInstanceKey: key, name: "nodeInputs" });
+  assert(seed, "the runner seeds nodeInputs at the root");
+  const nodeInputs = typeof seed.value === "string" ? JSON.parse(seed.value) : seed.value;
+  await app.engine.setVariables({ scopeKey: key, variables: { nodeInputs: null } });
+  return async () => {
+    await app.engine.setVariables({ scopeKey: key, variables: { nodeInputs } });
+  };
+}
+
+const activeIncidents = async (app: App) => (await app.engine.searchIncidents()).filter((i) => i.state === "ACTIVE");
+
+test("PR #2019 review: nodeInputs lost during the lock wait parks the drain wrapper on an incident; restore + ONE resolve keeps the grant subscription correlatable", async () => {
+  await withApp(async (app) => {
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    await queueExclusive(app);
+    const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main", lockDrainTimeout: "PT30S" });
+    assert(run.ok, JSON.stringify(run));
+    await app.engine.drain();
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    assertEquals(rowOf(app, stepKey)?.state, "queued");
+    const restore = await loseNodeInputs(app, String(run.handle.processInstanceKey));
+
+    await app.engine.advanceTime(31_000);
+    await app.engine.drain();
+    const incidents = await activeIncidents(app);
+    assertEquals(incidents.map((i) => i.elementId), ["n0_ldWrap"], `the wrapper itself parks, before it copies a null lock key; got ${JSON.stringify(incidents)}`);
+    assert(String(incidents[0]!.errorMessage).includes("is missing from the process instance"), "the message names the cause");
+
+    await restore();
+    await app.engine.resolveIncident({ incidentKey: incidents[0]!.incidentKey });
+    await app.engine.drain();
+    assertEquals(await activeIncidents(app), [], "one resolve recovers the wait");
+    // The grant MESSAGE (no re-check timer: the clock is not advanced) must reach the restored lock key.
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    for (let i = 0; i < 20 && ran === 0; i++) {
+      await app.engine.drain();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assertEquals(ran, 1, "the grant subscription correlates on the restored lock key");
+    const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
+    assert(flows.some((f) => f.from === "n0_ldGrant" && f.to === "n0_ldGe"), "the message, not the re-check, ended the wait");
+  });
+});
+
+test("PR #2019 review: nodeInputs lost while the agent works parks the release gate on an incident instead of leaking the hold", async () => {
+  await withApp(async (app) => {
+    let key = "";
+    let restore: (() => Promise<void>) | undefined;
+    await app.engine.registerWorker("senior:feature", async () => {
+      restore = await loseNodeInputs(app, key);
+      return { status: "done" };
+    });
+    // Queue the step first, so the instance key is known before its agent job runs.
+    await queueExclusive(app);
+    const run = await runDeliveryGraph(app.engine, oneStep(), { repository: REPO, baseBranch: "main" });
+    assert(run.ok, JSON.stringify(run));
+    key = String(run.handle.processInstanceKey);
+    await app.engine.drain();
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
+    await app.engine.drain();
+    const stepKey = agentStepLockRunKey(run.handle.runKey, "n0");
+    const incidents = await activeIncidents(app);
+    assertEquals(incidents.map((i) => i.elementId), ["n0_unlockGw"], `missing config must not read as "no lock held"; got ${JSON.stringify(incidents)}`);
+    assertEquals(rowOf(app, stepKey)?.state, "held");
+    assert(restore, "the agent ran");
+    await restore();
+    await app.engine.resolveIncident({ incidentKey: incidents[0]!.incidentKey });
+    await app.engine.drain();
+    assertEquals(rowOf(app, stepKey)?.state, "released", "one resolve releases the hold");
+  });
+});
+
+test("PR #2019 review: every scope copying nodeInputs.<el>.lock asserts nodeInputs first (class guard)", async () => {
+  const compiled = await compileDeliveryGraphSemantic(oneStep());
+  assert(compiled.ok, "compile");
+  const scopes = [...compiled.semanticBpmn.matchAll(/<bpmn:\w+ id="(\w+)"[^>]*>\s*(?:<bpmn:(?:incoming|outgoing)>[^<]*<\/bpmn:\w+>\s*)*<bpmn:extensionElements>(?:(?!<\/bpmn:extensionElements>)[\s\S])*?<zeebe:ioMapping>([\s\S]*?)<\/zeebe:ioMapping>/g)]
+    .filter((m) => m[2]!.includes("nodeInputs.n0.lock."));
+  const unguarded = scopes.filter((m) => !/^\s*<zeebe:input [^\n]*target="nodeInputsPresent"/.test(m[2]!)).map((m) => m[1]);
+  assertEquals(scopes.map((m) => m[1]).sort(), ["n0_ldPollAcq", "n0_ldReAcq", "n0_ldUnlock", "n0_ldWrap", "n0_lock", "n0_lockDrain", "n0_unlock"]);
+  // The called gate activates inside `n0_ldWrap` (guarded) and its start envelope is closed, so it carries no assert.
+  assertEquals(unguarded, ["n0_lockDrain"]);
+  // Both release gates are read after a durable wait and have no input mapping, so their condition asserts instead.
+  for (const feel of [agentLockReleaseFeel("n0"), connectorHandoffReleaseFeel("n0")]) assert(feel.startsWith("=if (assert(true, is defined(nodeInputs)"), feel);
 });
 
 test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {

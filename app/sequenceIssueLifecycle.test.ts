@@ -14,14 +14,14 @@ import { buildIssueLifecycle, buildSequenceGraph, MERGE_POLL, sequenceAgentPromp
  * the compiled connector gained its `handoffLocks` input, issue #1372, and again when its Continue exit became the
  * enrollment-aware hand-off, PR #1788 review, once more for the issue-claim input, issue #1668, again for the multi-target claim, issue #1795, for its first-cancel completion, PR #1844 review, and for its collision-free outcome var + un-owned per-target seed, PR #1844 round-4 review, and for the wait-probe callActivity, issue #1812, and for the claim-gate propagateAllChildVariables=false isolation, PR #1844, and for the agent-work-sla callActivity, issue #1814, and for the wait[pr] closingPr lift, issue #1887, and for the inline connector's null deliveryRunKey shadow, PR #1907, and for the delivery-connector callActivity, issue #1815, and for the repo-team escalation candidateGroups + submitter assignee, issue #1189, and for the WIP checkpoint a resumed agent node receives, issue #891, and for the lock-drain escalation and its PR #1981 review follow-ups, issue #1362, and for the node-entry + lock-scope nodeInputs preflight, issue #866 — the graph hashes are unchanged). */
 const GOLDEN: Record<string, { graph: string; digest: string }> = {
-  "serial single": { graph: "ecbaa3ceeddd0f9a6b4af0b57bd2eb281f15f8dd92e8851a253b6904169a8d9c", digest: "e683723d6be7" },
-  "serial four behind epic": { graph: "2dac13ecc17d86211d26b87c7d8580adeb70ffe00c032954c07a57007e7fd9ec", digest: "735f9527db04" },
-  "parallel after gates": { graph: "e222632a4a594c84922c723504959525dfe480b711317a94160789e97c9fe4fc", digest: "ad8dbeff80e0" },
-  "parallel behind": { graph: "b4c8a04a4394fb767f7c03c4f703f2fdcf8191ec897a54c3b4e1960cb2932556", digest: "9f2e454844b6" },
-  "serial after": { graph: "0d6bc5ea0f39d999be715f12c3a41bbd44ace0d42cbf7d6c984abab3cfc361b8", digest: "ef9df086cd2f" },
-  "interleaved gates": { graph: "3f7770d55910f3e4b2ebb251067712f92dafadeecb89c747e6a68eb7b3f50167", digest: "893b4282248d" },
-  "parallel interleaved after": { graph: "aef451da0b18f931fc9ac951cc02f07437deaf88573a20e4ff80a491835acd57", digest: "f655548a7d7f" },
-  "mixed repositories": { graph: "b52da2b3abfd2201f2ce65042730af31d559dd8211382056a7b5e8aaf8eafd5b", digest: "73220508987c" },
+  "serial single": { graph: "ecbaa3ceeddd0f9a6b4af0b57bd2eb281f15f8dd92e8851a253b6904169a8d9c", digest: "1c6ca164e322" },
+  "serial four behind epic": { graph: "2dac13ecc17d86211d26b87c7d8580adeb70ffe00c032954c07a57007e7fd9ec", digest: "a1b9334a1079" },
+  "parallel after gates": { graph: "e222632a4a594c84922c723504959525dfe480b711317a94160789e97c9fe4fc", digest: "95a5f9ff2890" },
+  "parallel behind": { graph: "b4c8a04a4394fb767f7c03c4f703f2fdcf8191ec897a54c3b4e1960cb2932556", digest: "36a6e62accd8" },
+  "serial after": { graph: "0d6bc5ea0f39d999be715f12c3a41bbd44ace0d42cbf7d6c984abab3cfc361b8", digest: "ba5ed98d2d09" },
+  "interleaved gates": { graph: "3f7770d55910f3e4b2ebb251067712f92dafadeecb89c747e6a68eb7b3f50167", digest: "58e680b5c176" },
+  "parallel interleaved after": { graph: "aef451da0b18f931fc9ac951cc02f07437deaf88573a20e4ff80a491835acd57", digest: "a6b33266f939" },
+  "mixed repositories": { graph: "b52da2b3abfd2201f2ce65042730af31d559dd8211382056a7b5e8aaf8eafd5b", digest: "3846783efd13" },
 };
 
 test("lifecycle parity: every legacy sequence shape keeps its exact graph output and compiled digest", async () => {

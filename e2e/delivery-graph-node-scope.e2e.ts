@@ -309,14 +309,6 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
   test("preflight: a node whose nodeInputs were lost raises an incident naming the cause, and proceeds once restored", async () => {
     const app = await boot();
     await observeConnectors(app);
-    // `a` simulates the root-variable loss (nano-bpm#1331) while it runs by nulling the root
-    // `nodeInputs` the runner seeded. (A job result can't do it: `a`'s task has output mappings, so
-    // under Zeebe scope semantics its unmapped result variables stay task-local, #1045.)
-    let seed: unknown;
-    await app.engine.registerWorker("senior:a", async (job) => {
-      await app.engine.setVariables({ scopeKey: String(job.processInstanceKey), variables: { nodeInputs: null } });
-      return { status: "done", pr: PR_A };
-    });
     let bRuns = 0;
     const bJobTypes: unknown[] = [];
     await app.engine.registerWorker(
@@ -338,8 +330,17 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     } as DeliveryGraph;
     const run = await runDeliveryGraph(app.engine, graph, { repoless: true });
     assert.ok(run.ok, JSON.stringify(run));
-    seed = run.handle.nodeInputs;
+    const seed = run.handle.nodeInputs;
     const pik = run.handle.processInstanceKey;
+    // `a` simulates the root-variable loss (nano-bpm#1331) while it runs by nulling b's entry in the root
+    // `nodeInputs` the runner seeded. (Losing a's own entry too would park a's repo-lock release gate
+    // first, PR #2019 review; app/deliveryGraphRepoLock.test.ts covers that.) A job result can't do it:
+    // `a`'s task has output mappings, so under Zeebe scope semantics its unmapped result variables stay
+    // task-local (#1045).
+    await app.engine.registerWorker("senior:a", async () => {
+      await app.engine.setVariables({ scopeKey: pik, variables: { nodeInputs: { ...seed, n1: null } } });
+      return { status: "done", pr: PR_A };
+    });
     await app.settle();
 
     assert.equal(bRuns, 0, "b never ran blind");
