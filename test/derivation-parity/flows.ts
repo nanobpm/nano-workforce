@@ -133,6 +133,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("conformance", {
       jobType: "senior:conformance",
       prompt: { resourceId: "prompts/conformance.md", bindingType: "latest", append: "=conformanceDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
     w.task("record-conformance", {
       jobType: "pr.conformance-record",
@@ -172,6 +174,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("synthesize", {
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
     w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
     w.task("record", { jobType: "pr.retro-record" });

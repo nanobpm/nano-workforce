@@ -1221,6 +1221,12 @@ each escalation names the limit that fired:
 - **WIP checkpoint.** A harness may push unfinished work to `refs/nano/wip/<elementInstanceKey>`
   (`app/wipCheckpoint.ts`). When a budget cancels a job, the verified ref is named in the escalation, and
   the next run of the same task receives it as the job variable `resumeFromCheckpoint` (`null` otherwise).
+  Every agent task declares `resumeFromCheckpoint` as its own input, because the harness records its
+  checkpoint in a process-scoped variable of that name: without the input, a later round would inherit
+  the ref of a run that already finished (issue #2039; `npm run check:agent-definitions` enforces it).
+  Only `implement-task`, the merge-loop's `fix-ci` / `rebase` and delivery-graph agent nodes resume; all
+  others pass `null`. Before a resume, `pr.verify-checkpoint` re-checks the ref and drops it on a
+  confirmed 404; if GitHub or the repository cannot be read, the checkpoint is kept.
 
 - **Mechanism.** Every process start that hosts an external agent task seeds the validated
   `agentSlaTimeout` process variable (`app/agentSla.ts` `AGENT_SLA_TIMEOUT`, env

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { CheckpointRepoUncertainError, readWipCheckpoint } from "./wipCheckpoint.ts";
+import { CheckpointRepoUncertainError, readWipCheckpoint, wipCheckpointExists } from "./wipCheckpoint.ts";
 
 const engine = {
   searchVariables: async () => [{ name: "repo", value: JSON.stringify("o/r"), scopeKey: "P1", isTruncated: false }],
@@ -135,4 +135,15 @@ test("#2003 a repository-object override is read like provisioning reads it, ove
   const obj = scoped([{ name: "io.nanobpm.agentTask.repository", value: { url: "https://github.com/f/fork.git" }, scopeKey: "P1" }]);
   assertEquals(await readWipCheckpoint(obj, { ...job, elementId: "n1_task" }, "t", github), null);
   assertEquals(seen, ["f/fork"]);
+});
+
+test("#2039 a handed-over checkpoint exists unless its ref is a confirmed 404", async () => {
+  const asked: string[] = [];
+  const github = (found: string | null) => ({ fetchRefSha: async (repo: string, ref: string) => { asked.push(`${repo} ${ref}`); return found; } });
+  const checkpoint = { processInstanceKey: "P1", ref: "refs/nano/wip/42", elementId: null };
+  assertEquals(await wipCheckpointExists(engine, checkpoint, "t", github(sha)), true);
+  assertEquals(await wipCheckpointExists(engine, checkpoint, "t", github(null)), false);
+  assertEquals(asked, ["o/r nano/wip/42", "o/r nano/wip/42"]);
+  assertEquals(await wipCheckpointExists(engine, { ...checkpoint, ref: "refs/heads/x" }, "t", neverAsked), false);
+  await assertRejects(() => wipCheckpointExists(vars({}), checkpoint, "t", neverAsked), CheckpointRepoUncertainError);
 });
