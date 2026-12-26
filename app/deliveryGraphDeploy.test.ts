@@ -23,6 +23,8 @@ import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
+import { supervisorPush } from "./authFaultEscalation.ts";
+import { bridgedSupervisorPushed } from "./supervisorPushBridge.ts";
 import { jobStream } from "./agentic/correlation.ts";
 import {
   TRANSCRIPT_URL_BASE_VAR,
@@ -1454,6 +1456,75 @@ test("issue #1201: when nothing is reconcilable the producer gate still escalate
   const r = await runPrHandoff(null);
   assert(r.openTasks > 0, "an unreconciled pr-less completion parks on its producer-contract escalation");
   assertEquals(r.connectorVars.length, 0, "the consumer never runs with a null PR");
+});
+
+// Issue #1323: the compiled agent task maps its outputs explicitly, so the supervisor's dotted
+// `io.nanobpm.agentResult` envelope stays task-local. The reconcile worker bridges it from the engine's
+// read model: an auth-only escalation after a successful supervisor push reconciles the PR and proceeds.
+async function runAuthEscalationHandoff(remoteHead: string): Promise<{ inScope: boolean[]; bridged: boolean[]; connectorVars: Record<string, unknown>[]; openTasks: number }> {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const inScope: boolean[] = [];
+    const bridged: boolean[] = [];
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({
+      status: "escalated",
+      pr: null,
+      question: "git push failed: could not read Username for 'https://github.com'. Please restore GitHub auth.",
+      "io.nanobpm.agentResult": { pushed: true, headSha: "c0ffee", commits: ["c0ffee"] },
+    }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      const v = job.variables;
+      inScope.push(supervisorPush(v).pushed);
+      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), remoteHead: async () => remoteHead });
+      bridged.push(pushed);
+      const res = await reconcileDeliveryPr(
+        { repo: "owner/repo", base: "main", branch: String(v.prReconcileBranch), nodeId: "open", status: v.status, question: v.question, pr: v.pr, supervisorPushed: pushed },
+        {
+          listPrs: async () => [],
+          branch: async () => remoteHead,
+          compare: async () => ({ status: "ahead", aheadBy: 1, behindBy: 0, commitMessages: [] }),
+          createPr: async () => ({ number: 21, url: "u" }) as never,
+        },
+        "t",
+      );
+      return changedReconcileFields({ pr: v.pr, status: v.status, question: v.question }, res);
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    let openTasks = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await engine.drain();
+      const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+      if (pi?.state === "COMPLETED" || pi?.state === "TERMINATED") break;
+      openTasks = (await openGraphTasks(engine, key)).length;
+      if (openTasks > 0) break;
+    }
+    return { inScope, bridged, connectorVars, openTasks };
+  } finally {
+    await engine.close();
+  }
+}
+
+test("issue #1323: the supervisor envelope passes through agent completion to the reconcile step; an auth-only escalation proceeds", async () => {
+  const r = await runAuthEscalationHandoff("c0ffee");
+  assertEquals(r.inScope, [false], "the dotted envelope is task-local (the reason for the bridge)");
+  assertEquals(r.bridged, [true], "the bridge recovers the supervisor's push evidence");
+  assertEquals(r.openTasks, 0, "no human is paged for a false auth escalation");
+  assertEquals(r.connectorVars.length, 1, "the consumer runs");
+  assert(JSON.stringify(r.connectorVars[0]).includes("owner/repo#21"), `the consumer binds the reconciled PR, got ${JSON.stringify(r.connectorVars[0])}`);
+});
+
+test("issue #1323: push evidence for a different head fails closed and the auth escalation still pages", async () => {
+  const r = await runAuthEscalationHandoff("beef00");
+  assertEquals(r.bridged, [false]);
+  assert(r.openTasks > 0, "the escalation parks for a human");
+  assertEquals(r.connectorVars.length, 0);
 });
 
 // Issue #1201 review: an ENROLLING cell (converge, no declared `pr` emit) whose post-push reconcile
