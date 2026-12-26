@@ -44,6 +44,7 @@ import { parseIssue } from "./issueParse.ts";
 import { parseClosingIssueNumbers, parseFollowUpRefs, parseLinkedIssueNumbers } from "./operatorFeedback.ts";
 import { plansTracking, type TrackedPlan } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { serialSync } from "./serialTx.ts";
 
 export { FOLLOW_UP_POLICY_INHERIT, FOLLOWUP_POLICIES, type FollowUpPolicy, freezeFollowUpPolicyOntoPr, parseFollowUpPolicy, parseFollowUpRefs, readFollowUpPolicy };
 
@@ -1013,7 +1014,9 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
         }
         await github.closeIssue(parsed.repo, parsed.number);
         // Issue #2025: nwf closed it, so a Deferred row for it (if any) is closed too — no extra call.
-        markDeferredClosed(data.source().db, parsed.repo, parsed.number);
+        // Queued (`serialSync`) so it never joins, and is rolled back with, a suspended `serialTx`.
+        const db = data.source().db;
+        await serialSync(() => markDeferredClosed(db, parsed.repo, parsed.number));
         data
           .source()
           .db.run("UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);

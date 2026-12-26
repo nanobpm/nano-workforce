@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { beforeEach, test } from "node:test";
 import { type DeferredIssue, markDeferredClosed, recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { DEFERRED_REFRESH_INTERVAL_MS, pollDeferredRefresh, resetDeferredRefreshForTests } from "./deferredRefresh.ts";
+import { serialTx } from "./serialTx.ts";
 
 function freshDb() {
   const db = new DatabaseSync(":memory:");
@@ -107,4 +108,43 @@ test("#2025 reopening a repo's sole issue after an empty listing restores it on 
   const res = await pollDeferredRefresh(db, { listOpenDeferred: async () => open }, DEFERRED_REFRESH_INTERVAL_MS);
   assert.deepEqual(res, { refreshed: ["o/a"], failed: [] });
   assert.deepEqual(openKeys(db), ["o/a#1"]);
+});
+
+test("#2025 a refresh never joins (and is rolled back with) another handler's suspended serialTx", async () => {
+  const raw = new DatabaseSync(":memory:");
+  for (const f of ["265_deferred_followups.sql", "267_deferred_followups_filed_at_provenance.sql"]) {
+    raw.exec(readFileSync(new URL(`../db/migrations/${f}`, import.meta.url), "utf8"));
+  }
+  const db = {
+    run: (sql: string, params: unknown[] = []) => raw.prepare(sql).run(...(params as never[])),
+    all: <T>(sql: string, params: unknown[] = []) => raw.prepare(sql).all(...(params as never[])) as T[],
+  };
+  recordDeferredFollowUp(db, row("o/a", 1));
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const txSrc = {
+    async tx<T>(fn: (t: unknown) => Promise<T>): Promise<T> {
+      raw.exec("BEGIN");
+      try {
+        const out = await fn(raw);
+        raw.exec("COMMIT");
+        return out;
+      } catch (err) {
+        raw.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+  const suspended = serialTx(txSrc, async () => {
+    await gate;
+    throw new Error("handler fails");
+  });
+  const refresh = pollDeferredRefresh(db, { listOpenDeferred: async () => [] });
+  await new Promise((r) => setTimeout(r, 10));
+  release();
+  await assert.rejects(suspended);
+  await refresh;
+  assert.deepEqual(openKeys(db), []);
 });

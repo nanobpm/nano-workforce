@@ -2,6 +2,7 @@
 // list-and-sync step: the release gate's collect step and the poller's periodic pass both use it.
 import { withKeyLock } from "./autoAccept.ts";
 import { type DeferredIssue, deferredRevision, syncDeferredFollowUps } from "./deferredFollowUp.ts";
+import { serialSync } from "./serialTx.ts";
 
 /** The DB surface the refresh needs (`data.source().db`). */
 export interface DeferredRefreshDb {
@@ -11,16 +12,18 @@ export interface DeferredRefreshDb {
 
 /** List a repo's open deferred follow-ups and reconcile its rows, under the per-repo
  *  `deferred-sync:` lock. The write revision is taken BEFORE the read, so a follow-up recorded while
- *  the list is in flight stays open. A failed listing throws before any row is touched. */
+ *  the list is in flight stays open. A failed listing throws before any row is touched. The revision
+ *  read and the sync each run through the process-wide `serialSync` queue (GitHub I/O stays outside
+ *  it), so neither can join — and be rolled back with — another handler's suspended `serialTx`. */
 export async function refreshDeferredRepo(
   db: DeferredRefreshDb,
   github: { listOpenDeferred(repo: string): Promise<DeferredIssue[]> },
   repo: string,
 ): Promise<DeferredIssue[]> {
   return withKeyLock(`deferred-sync:${repo.trim().toLowerCase()}`, async () => {
-    const asOfRev = deferredRevision(db);
+    const asOfRev = await serialSync(() => deferredRevision(db));
     const listed = await github.listOpenDeferred(repo);
-    syncDeferredFollowUps(db, repo, listed, asOfRev);
+    await serialSync(() => syncDeferredFollowUps(db, repo, listed, asOfRev));
     return listed;
   });
 }
