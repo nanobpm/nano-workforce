@@ -149,13 +149,15 @@ async function interruptedStart(app: TestApp, processStarted: boolean): Promise<
   return { runId: lostId, key: processStarted ? processInstanceKey : null };
 }
 const HOUR = 60 * 60_000;
+/** Age every run onto the test engine's clock, which starts at the epoch: the search is bounded by start date. */
+const ageRuns = (app: TestApp) => app.db.open().exec("UPDATE batch_runs SET created_at = ?", [new Date(5 * 60_000).toISOString()]);
 
 test("a run whose process never started ends failed on the poll", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const { runId } = await interruptedStart(app, false);
     await pollOnce(app.db, app.engine, "", undefined, { github: false });
     assertEquals((await readBatch(app.db, runId))?.status, "planning", "a recent start may still be in flight");
-    await app.db.open().exec("UPDATE batch_runs SET created_at = ?", [new Date(Date.now() - HOUR).toISOString()]);
+    await ageRuns(app);
     await pollOnce(app.db, app.engine, "", undefined, { github: false });
     const run = await readBatch(app.db, runId);
     assertEquals([run?.status, run?.error], ["failed", "the planning process was never started"]);
@@ -165,26 +167,50 @@ test("a run whose process never started ends failed on the poll", async () => {
 test("a run whose process started without its key recorded is linked, not failed", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const { runId, key } = await interruptedStart(app, true);
-    assertEquals(await recoverUnlinkedBatches(app.db, app.engine, new Date(Date.now() + HOUR)), 1);
+    await ageRuns(app);
+    assertEquals(await recoverUnlinkedBatches(app.db, app.engine), 1);
     const run = await readBatch(app.db, runId);
     assertEquals([run?.status, run?.processInstanceKey], ["planning", key]);
     assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "staged");
   });
 });
 
+const page = (totalItems: number) => ({ items: [], page: { totalItems, hasMoreTotalItems: false, startCursor: null, endCursor: null } });
+
 test("an unlinked run is left alone when the engine can't answer or the start records its key meanwhile", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const { runId } = await interruptedStart(app, false);
     const later = new Date(Date.now() + HOUR);
-    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables: () => Promise.reject(new Error("engine down")) }, later), 0);
+    const searchVariables = async () => [];
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) }, later), 0);
     assertEquals((await readBatch(app.db, runId))?.status, "planning");
-    const searchVariables = async () => {
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage: async () => page(1) }, later), 0);
+    assertEquals((await readBatch(app.db, runId))?.status, "planning", "a truncated search does not prove absence");
+    const searchProcessInstancesPage = async () => {
       await app.db.open().exec("UPDATE batch_runs SET process_key = '42' WHERE run_id = ?", [runId]);
-      return [];
+      return page(0);
     };
-    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables }, later), 0);
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage }, later), 0);
     const run = await readBatch(app.db, runId);
     assertEquals([run?.status, run?.processInstanceKey], ["planning", "42"]);
+  });
+});
+
+test("the recovery search never scans the engine's whole variable store", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, key } = await interruptedStart(app, true);
+    await ageRuns(app);
+    const searched: (string | undefined)[] = [];
+    const engine: Parameters<typeof recoverUnlinkedBatches>[1] = {
+      searchProcessInstancesPage: (q) => app.engine.searchProcessInstancesPage(q),
+      searchVariables: (f) => {
+        searched.push(f.processInstanceKey);
+        return app.engine.searchVariables(f);
+      },
+    };
+    assertEquals(await recoverUnlinkedBatches(app.db, engine), 1);
+    assertEquals((await readBatch(app.db, runId))?.processInstanceKey, key);
+    assertEquals(searched, [key ?? undefined], "one read, keyed by the candidate process");
   });
 });
 

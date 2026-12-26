@@ -10,9 +10,9 @@ import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { type BatchIssue, type BatchPlan, batchIntent, DEFAULT_BATCH_PARALLEL, type Footprint, footprintUnits, MAX_BATCH_PARALLEL, scheduleBatch } from "./batchSchedule.ts";
-import { findInstanceByToken, type InstanceTokenSearch } from "./deliveredIssue.ts";
 import { proposalReviewUrl } from "./deliveryGraphProposals.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
+import { findTaggedInstances } from "./engineCreate.ts";
 import { fetchDefaultBranch, fetchPrFiles, GITHUB_REST_TIMEOUT_MS, githubRest, isRepoSlug } from "./github.ts";
 import { throwOnGraphqlErrors } from "./githubTransient.ts";
 import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
@@ -360,21 +360,22 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
  *  (issue #2036): instance tracking can't see a run without a key, so it would stay `planning` forever. A run
  *  whose process exists gets its key and carries on; one without a process fails. When the engine can't
  *  answer, the run waits for the next pass. Returns how many runs it linked or failed. */
-export async function recoverUnlinkedBatches(data: DataLayer, engine: InstanceTokenSearch, now: Date = new Date()): Promise<number> {
+export async function recoverUnlinkedBatches(data: DataLayer, engine: Parameters<typeof findTaggedInstances>[0], now: Date = new Date()): Promise<number> {
   const db = data.open();
-  const unlinked = await serialSection(() => db.query<Pick<BatchRunRow, "run_id">>(
-    "SELECT run_id FROM batch_runs WHERE status = 'planning' AND process_key IS NULL AND created_at < ? ORDER BY created_at",
+  const unlinked = await serialSection(() => db.query<Pick<BatchRunRow, "run_id" | "created_at">>(
+    "SELECT run_id, created_at FROM batch_runs WHERE status = 'planning' AND process_key IS NULL AND created_at < ? ORDER BY created_at",
     [new Date(now.getTime() - UNLINKED_AFTER_MS).toISOString()],
   ));
   let recovered = 0;
-  for (const { run_id: runId } of unlinked) {
+  for (const { run_id: runId, created_at: createdAt } of unlinked) {
     try {
-      const key = await findInstanceByToken(engine, "batchRunId", runId);
-      if (key === undefined) continue;
+      const found = await findTaggedInstances(engine, { processDefinitionId: BATCH_PROCESS_ID, startedAfterMs: Date.parse(createdAt) }, "batchRunId", runId);
+      if (found === undefined) continue; // cannot tell: never read as "no process"
+      const key = found[0];
       const changed = await serialSection(async () => {
         // Re-read under the queue: the start may have written its key during the search.
         if ((await trackedRun(data, runId)).process_key !== null) return false;
-        if (key === null) return settleBatch(db, runId, { status: "failed", error: "the planning process was never started" }, now.toISOString());
+        if (key === undefined) return settleBatch(db, runId, { status: "failed", error: "the planning process was never started" }, now.toISOString());
         return (await db.exec("UPDATE batch_runs SET process_key = ? WHERE run_id = ?", [key, runId])).changed > 0;
       });
       if (changed) recovered++;
