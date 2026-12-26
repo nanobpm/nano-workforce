@@ -393,10 +393,10 @@ export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIs
 }
 
 /** Mark one follow-up's row closed because nwf itself closed (or observed closed) its issue — no
- *  GitHub call. A no-op when the issue has no row. Bumps `rev`, so an in-flight listing taken before
+ *  GitHub call. A no-op when the issue has no row. Always bumps `rev`, even on an already-closed row, so an in-flight listing taken before
  *  it can never reopen it; the next periodic refresh reopens it if GitHub says it is open again. */
 export function markDeferredClosed(db: SyncDb, repo: string, number: number): void {
-  db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ? AND state = 'open'`, [
+  db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ?`, [
     new Date().toISOString(),
     deferredIssueKey(repo, number),
   ]);

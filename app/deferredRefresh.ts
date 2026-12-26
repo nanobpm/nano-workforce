@@ -25,7 +25,7 @@ export async function refreshDeferredRepo(
   });
 }
 
-/** How often the poller refreshes the Deferred page (one list call per repo with open rows). */
+/** How often the poller refreshes the Deferred page (one list call per repo with any row). */
 export const DEFERRED_REFRESH_INTERVAL_MS = 30 * 60_000;
 
 let lastRefreshAt: number | null = null;
@@ -35,7 +35,8 @@ export function resetDeferredRefreshForTests(): void {
   lastRefreshAt = null;
 }
 
-/** Refresh every repo with open rows, at most once per {@link DEFERRED_REFRESH_INTERVAL_MS} (the
+/** Refresh every repo with any row (open or closed, so an issue reopened on GitHub returns even
+ *  after its repo's last open row closed), at most once per {@link DEFERRED_REFRESH_INTERVAL_MS} (the
  *  first pass after boot runs at once, so stale rows clear after a deployment). One repo failing
  *  leaves its rows unchanged and never stops the others. Returns the repos that failed, or null when
  *  the pass was not due. */
@@ -46,7 +47,7 @@ export async function pollDeferredRefresh(
 ): Promise<{ refreshed: string[]; failed: string[] } | null> {
   if (lastRefreshAt !== null && now - lastRefreshAt < DEFERRED_REFRESH_INTERVAL_MS) return null;
   lastRefreshAt = now;
-  const repos = db.all<{ repo: string }>("SELECT DISTINCT lower(repo) AS repo FROM deferred_followups WHERE state = 'open' ORDER BY 1").map((r) => r.repo);
+  const repos = db.all<{ repo: string }>("SELECT DISTINCT lower(repo) AS repo FROM deferred_followups ORDER BY 1").map((r) => r.repo);
   const refreshed: string[] = [];
   const failed: string[] = [];
   for (const repo of repos) {

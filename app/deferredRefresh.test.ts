@@ -83,3 +83,28 @@ test("#2025 markDeferredClosed closes the row nwf closed, and a stale in-flight 
   });
   assert.deepEqual(openKeys(db), []);
 });
+
+test("#2025 a stale listing cannot reopen a row that was already closed when nwf closed it again", async () => {
+  const db = freshDb();
+  recordDeferredFollowUp(db, row("o/a", 3));
+  markDeferredClosed(db, "o/a", 3); // locally closed; GitHub then reopens it
+  await pollDeferredRefresh(db, {
+    listOpenDeferred: async () => {
+      markDeferredClosed(db, "o/a", 3); // nwf closes it again while the listing is in flight
+      return [gh("o/a", 3)];
+    },
+  });
+  assert.deepEqual(openKeys(db), []);
+});
+
+test("#2025 reopening a repo's sole issue after an empty listing restores it on a later refresh", async () => {
+  const db = freshDb();
+  recordDeferredFollowUp(db, row("o/a", 1));
+  let open: DeferredIssue[] = [];
+  await pollDeferredRefresh(db, { listOpenDeferred: async () => open }, 0);
+  assert.deepEqual(openKeys(db), []);
+  open = [gh("o/a", 1)];
+  const res = await pollDeferredRefresh(db, { listOpenDeferred: async () => open }, DEFERRED_REFRESH_INTERVAL_MS);
+  assert.deepEqual(res, { refreshed: ["o/a"], failed: [] });
+  assert.deepEqual(openKeys(db), ["o/a#1"]);
+});
