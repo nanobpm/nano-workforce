@@ -978,6 +978,7 @@ with individual runs:
 |---|---|---|
 | One issue → one PR | `startFeature` | `c8ctl nwf start feature` |
 | Issues one after another, or all in parallel, optionally behind PR/issue/epic gates | `sequenceIssues` (`parallel`, `after`, `behind`) | `c8ctl nwf sequence` |
+| A set of independent issues in ONE repository: run in parallel what does not touch the same files | `startBatch` (§9.8) | `c8ctl nwf start batch` |
 | Issues in ONE repository with explicit "X needs Y" dependencies (fan-out, fan-in, diamonds, several roots) | `planDeliveryIntent` then `stageDeliveryIntent` | `c8ctl nwf graph plan`, then `c8ctl nwf graph stage-intent` |
 | Anything else: humans, probes, connectors, several repositories | a raw `DeliveryGraph` (§9.1–9.2) | `c8ctl nwf graph compile` |
 
@@ -1011,6 +1012,44 @@ and nwf never infers a dependency you did not write. The tested example is
 
 The offline eval in `evals/graph-authoring/` (see `docs/graph-authoring-eval.md`) scores an agent
 transcript against these rules.
+
+### 9.8 Batch dispatch: plan a set of issues into waves (`start batch`)
+
+Use `startBatch` when the operator hands you a set of issues and the only question is which can run at
+the same time. An agent predicts the files each issue will touch; nwf then builds the waves.
+
+```sh
+d8ctl nwf start batch "owner/repo#101 owner/repo#102 owner/repo#107"
+d8ctl nwf start batch --repo=owner/repo --label=ready --maxParallel=4
+d8ctl nwf start batch --repo=owner/repo --milestone="v2" --planOnly=true
+d8ctl nwf batch status <runId>
+```
+
+- **Quote the issues as one argument.** The CLI binds one value per field, so unquoted references after
+  the first are rejected. Spaces and commas both separate.
+- **`--planOnly=true` shows the waves without staging.** The CLI's own `--dry-run` is different: it
+  prints the HTTP request and sends nothing, so no plan is made.
+- `label` and `milestone` select open issues; given together, both must match. Issues you name are added
+  to the selection. A batch covers one repository.
+- Planning is asynchronous. Poll `batch status <runId>` until `status` leaves `planning`. It is then
+  `staged` (with `digest` and `reviewUrl`), `planned` (plan only), `failed` (see `error`) or `abandoned`.
+- `waves` lists the issues per wave, and every entry of `edges` has a `why`.
+
+**Which issues wait.** Two issues conflict when their predicted footprints share a file or a declared
+area. It is the footprint model of the overlap detection, so the repository's `overlap.ignore`,
+`overlap.areas` and `overlap.editAnywhere` apply: edit-anywhere files never serialise. An issue without a
+usable prediction is assumed to conflict with all others. Conflicting issues run in this order: priority
+label (`priority:high`, `P1`), size label (`size:small` first), fewer predicted files, then the older
+issue. `maxParallel` (default 10) caps the issues in flight for this batch; it does not count other runs.
+
+**Hand off.** Give the operator the `digest` and `reviewUrl`, then stop: dispatch is one confirmation in
+the cockpit. Check for in-flight work first, as in §9.7 step 1.
+
+**Hit rate.** Once an issue's PR merges, nwf compares its real files with the prediction. `nwf status`
+reports `footprints`: `compared` (issues measured), `hitRate` (share of the changed files and areas that
+were predicted) and `precision` (share of the predicted ones that changed). A low `hitRate` means missed
+conflicts and a low `precision` means needless waiting; tune `resources/prompts/footprint.md`. Runtime
+overlap detection still catches what the prediction missed.
 
 ---
 

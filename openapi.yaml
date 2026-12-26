@@ -395,6 +395,65 @@ components:
           type: object
           nullable: true
           description: Always null for a parked follow-up.
+    BatchRunSummary:
+      type: object
+      required: [runId, repo, name, status, planOnly, maxParallel, processInstanceKey, digest, reviewUrl, error, createdAt, updatedAt]
+      properties:
+        runId: { type: string }
+        repo: { type: string }
+        name: { type: string }
+        status: { type: string, description: "planning, planned (plan-only), staged, failed or abandoned." }
+        planOnly: { type: boolean }
+        maxParallel: { type: integer }
+        processInstanceKey: { type: string, nullable: true }
+        digest: { type: string, nullable: true, description: Digest of the staged proposal. }
+        reviewUrl: { type: string, nullable: true, description: Where the operator reviews and confirms it. }
+        error: { type: string, nullable: true }
+        createdAt: { type: string }
+        updatedAt: { type: string }
+    BatchRun:
+      type: object
+      description: A batch run with its schedule (issue 1291). `waves` and `edges` are empty until planned.
+      allOf:
+        - $ref: "#/components/schemas/BatchRunSummary"
+        - type: object
+          required: [issues, waves, edges, footprints]
+          properties:
+            issues:
+              type: array
+              items:
+                type: object
+                required: [number, title, labels]
+                properties:
+                  number: { type: integer }
+                  title: { type: string }
+                  labels: { type: array, items: { type: string } }
+            waves:
+              type: array
+              description: Issue numbers per wave.
+              items: { type: array, items: { type: integer } }
+            edges:
+              type: array
+              description: Why one issue waits for another.
+              items:
+                type: object
+                required: [before, after, reason, shared, why]
+                properties:
+                  before: { type: integer }
+                  after: { type: integer }
+                  reason: { type: string, enum: [shared-footprint, unknown-footprint, parallel-cap] }
+                  shared: { type: array, items: { type: string } }
+                  why: { type: string }
+            footprints:
+              type: array
+              items:
+                type: object
+                required: [issue, files, areas, confidence]
+                properties:
+                  issue: { type: integer }
+                  files: { type: array, items: { type: string } }
+                  areas: { type: array, items: { type: string } }
+                  confidence: { type: number, nullable: true }
     ActivePrList:
       type: object
       required:
@@ -413,6 +472,23 @@ components:
             description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        footprints:
+          type: object
+          additionalProperties: false
+          required: [compared, hitRate, precision]
+          description: How well batch dispatch predicted the files and areas each issue's merged PR changed (issue 1291).
+          properties:
+            compared:
+              type: integer
+              description: Predictions compared with a merged PR.
+            hitRate:
+              type: number
+              nullable: true
+              description: Share of the changed files/areas that were predicted (0 to 1); null before the first comparison.
+            precision:
+              type: number
+              nullable: true
+              description: Share of the predicted files/areas that were changed (0 to 1); null before the first comparison.
         friction:
           type: object
           additionalProperties: false
@@ -12054,6 +12130,109 @@ paths:
                   mode: { type: string }
         "400":
           description: Invalid repo or mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/start/batch:
+    post:
+      operationId: startBatch
+      x-cli:
+        command: [start, batch]
+        positional: [issues]
+      summary: Plan a set of issues into parallel waves and stage the delivery graph (issue 1291).
+      description: >-
+        Batch dispatch for one repository. An agent predicts the files each issue will touch; issues
+        whose footprints overlap run one after another, the rest in parallel, at most `maxParallel` at
+        once. The result is STAGED for one operator confirmation, never dispatched. Planning is
+        asynchronous: poll `getBatch` with the returned `runId`. `planOnly` plans without staging.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                issues: { type: string, description: "owner/repo#123 references or issue URLs, separated by spaces or commas (quote them as one CLI argument)." }
+                repo: { type: string, description: "owner/repo for the selectors; optional when issues are given." }
+                label: { type: string, description: Add the open issues with this label. }
+                milestone: { type: string, description: Add the open issues in this milestone (title or number). }
+                name: { type: string, description: Name of the staged graph. }
+                baseBranch: { type: string, description: Base branch; defaults to the default branch. }
+                maxParallel: { type: integer, minimum: 1, maximum: 32, description: Most issues in flight at once (default 10). }
+                planOnly: { type: boolean, description: Plan and show the waves without staging. }
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: Planning started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runId, repo, issues, planOnly, status, processInstanceKey, next]
+                properties:
+                  runId: { type: string }
+                  repo: { type: string }
+                  issues: { type: array, items: { type: integer } }
+                  planOnly: { type: boolean }
+                  status: { type: string }
+                  processInstanceKey: { type: string }
+                  next: { type: string }
+        "400":
+          description: No, unparseable, closed or too many issues, or issues in several repositories.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: GitHub could not be read; nothing was started.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /batch:
+    get:
+      operationId: getBatch
+      x-cli:
+        command: [batch, status]
+        positional: [run]
+      summary: Read batch plans (issue 1291), one run with its waves and edge reasons, or the latest runs.
+      parameters:
+        - name: run
+          in: query
+          example: 3f0c2b1e-5d7a-4c7e-9a55-0f6f2f1f8f10
+          required: false
+          schema: { type: string }
+          description: The `runId` returned by `startBatch`. Omit to list the latest runs.
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The run (with `run`) or `{ runs }` (without).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BatchRun"
+                  - type: object
+                    required: [runs]
+                    properties:
+                      runs:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/BatchRunSummary"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No such batch run.
           content:
             application/json:
               schema:

@@ -39,7 +39,10 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
     // Issue #1189: record who staged the sequence IN the staging transaction (dispatch stays the
     // operator-only cockpit action) — the revision is dispatchable the moment it commits, so a later
     // write would race a concurrent dispatch into launching it ownerless.
-    (digest, stageSeq) => submitterUpsert(stagedRun(digest, stageSeq), withDeclaredAgent(escalationOwnership(caller, null), declaredAgentOf(req, app.log))),
+    (t, digest, stageSeq) => {
+      const { sql, params } = submitterUpsert(stagedRun(digest, stageSeq), withDeclaredAgent(escalationOwnership(caller, null), declaredAgentOf(req, app.log)));
+      return t.exec(sql, params);
+    },
   );
   if (!staged.ok) {
     // A generated graph is well-formed by construction; a compile failure here is a generator defect,
