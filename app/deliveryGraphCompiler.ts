@@ -3075,6 +3075,10 @@ export function agentLockReleaseFeel(el: string): string {
 function agentLockInputLines(el: string, indent: string): string[] {
   const lock = `nodeInputs.${el}.lock`;
   return [
+    // PR #2019 review (#866): every lock scope reads `nodeInputs.<el>.lock`, and a missing one reads as
+    // "no lock needed" — an unlocked agent (acquire) or a leaked hold (release). The claim -> lock path
+    // bypasses both the node-entry preflight and the Retry reset, so each lock scope re-asserts FIRST.
+    `${indent}<zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.runKey)) then ${lock}.runKey else null`)} target="featureKey" />`,
     `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.repo)) then ${lock}.repo else null`)} target="repo" />`,
     `${indent}<zeebe:input ${attr("source", '="shared"')} target="lockMode" />`,
@@ -3265,7 +3269,8 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     "        <bpmn:extensionElements>",
     `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
     "          <zeebe:ioMapping>",
-    ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"')),
+    // The called gate's start envelope is featureKey/repo only: the preflight already ran in this scope.
+    ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"') && !l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`)),
     `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
     // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="nodeId" />`,

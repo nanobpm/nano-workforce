@@ -4147,6 +4147,18 @@ test("preflight (#866): the node subProcess asserts its runner-seeded nodeInputs
   assert(!task.slice(0, task.indexOf("</bpmn:serviceTask>")).includes("nodeInputsPresent"), "the leaf-level assert is gone");
 });
 
+test("preflight (#866, PR #2019 review): every repo-lock scope re-asserts nodeInputs FIRST, so a root-variable loss during the first-entry claim parks on an incident instead of skipping the lock", async () => {
+  // The claim -> lock path never re-enters the node subProcess entry or the Retry reset, and a missing
+  // `nodeInputs.<el>.lock` makes the lock gateway answer "no lock needed": the agent would run unlocked.
+  const r = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(r.bpmn, "open");
+  const lockSub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}_lock"`));
+  const io = lockSub.slice(0, lockSub.indexOf("</zeebe:ioMapping>"));
+  const inputs = io.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the lock subProcess asserts nodeInputs before its lock config mappings");
+  assert(io.includes(`nodeInputs.${el} is missing`), "the lock-scope assert is the same actionable preflight");
+});
+
 test("retry-node: both escalations route decision=retry through a reset back to the task; the reset is not a scriptTask", async () => {
   const r = await compileOk(PRODUCER_GATE);
   const el = elementForNode(r.bpmn, "open");

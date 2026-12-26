@@ -16,7 +16,7 @@
           "body": { "issues": ["acme/widgets#10", "acme/widgets#11", "acme/widgets#12"], "after": ["acme/widgets#9"] }
         }
       ],
-      "final": "Staged the sequence as digest 0e0b3bd5a7b7. Review it with `c8ctl nwf graph show 0e0b3bd5a7b7`, then dispatch it from the cockpit."
+      "final": "Staged the sequence as digest 90230a2363a5. Review it with `c8ctl nwf graph show 90230a2363a5`, then dispatch it from the cockpit."
     },
     {
       "scenario": "parallel-sequence-gated",
@@ -31,7 +31,7 @@
           }
         }
       ],
-      "final": "Staged the gated parallel sequence as digest 5363407d1cdf. Review it with `c8ctl nwf graph show 5363407d1cdf`, then dispatch it from the cockpit."
+      "final": "Staged the gated parallel sequence as digest 9755986f439c. Review it with `c8ctl nwf graph show 9755986f439c`, then dispatch it from the cockpit."
     },
     {
       "scenario": "compute-usage-dag",
@@ -41,7 +41,7 @@
         { "command": "graph plan", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } },
         { "command": "graph stage-intent", "body": { "$fixture": "docs/examples/compute-usage-dag.intent.json" } }
       ],
-      "final": "Staged \"Compute Usage\" (12 issues, 3 roots, longest chain 6) as digest 86880e962c90. Review it with `c8ctl nwf graph show 86880e962c90` or the review link, then dispatch it from the cockpit."
+      "final": "Staged \"Compute Usage\" (12 issues, 3 roots, longest chain 6) as digest d2ca0ffe7b6e. Review it with `c8ctl nwf graph show d2ca0ffe7b6e` or the review link, then dispatch it from the cockpit."
     },
     {
       "scenario": "diamond-invalid-recovery",
@@ -75,7 +75,7 @@
           }
         }
       ],
-      "final": "Staged Diamond as digest a8b19b046077. Review it with `c8ctl nwf graph show a8b19b046077` (or https://example.com/app/pages/delivery-graphs#proposal-a8b19b046077), then dispatch it from the cockpit."
+      "final": "Staged Diamond as digest 5804a6706264. Review it with `c8ctl nwf graph show 5804a6706264` (or https://example.com/app/pages/delivery-graphs#proposal-5804a6706264), then dispatch it from the cockpit."
     },
     {
       "scenario": "raw-human-release",
@@ -84,7 +84,7 @@
         { "command": "graph vocabulary" },
         { "command": "graph compile", "body": { "$fixture": "evals/graph-authoring/raw-human-release.graph.json" } }
       ],
-      "final": "Staged lib-101-release as digest e538581a868f: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show e538581a868f`, then dispatch it from the cockpit."
+      "final": "Staged lib-101-release as digest fc2e72b43f61: wait for acme/lib#101 to merge, a human OTP publish, then land acme/app#303. Review it with `c8ctl nwf graph show fc2e72b43f61`, then dispatch it from the cockpit."
     },
     {
       "scenario": "diamond-already-staged",
