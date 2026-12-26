@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { checkDeliveredIssue, closeDeliveredIssue, noteRemainingScope } from "./deliveredIssue.ts";
-import { recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { deferredRevision, recordDeferredFollowUp, syncDeferredFollowUps } from "./deferredFollowUp.ts";
 import { type Rest, settleIssueWithEvidence } from "./deliveryPrecheck.ts";
 import { defaultCloseCompleted, defaultIssueClosure } from "./followUpGithub.ts";
 
@@ -60,6 +60,18 @@ for (const [name, observe] of observers) {
     await observe(rest, db);
     assert.deepEqual(openKeys(db), []);
     assert.deepEqual(calls, ["GET repos/o/r/issues/7"]);
+  });
+}
+
+// The read's "closed" is older than a reopen a refresh recorded while it was in flight: the reopen wins.
+for (const [name, observe] of observers) {
+  test(`#2028 ${name}: an older 'closed' read never overwrites a reopen recorded while it was in flight`, async () => {
+    const db = freshDb();
+    await observe(async () => {
+      syncDeferredFollowUps(db, "o/r", [{ number: 7, url: "u", title: "t", body: "", createdAt: "2026-01-01T00:00:00Z" }], deferredRevision(db));
+      return { state: "closed", state_reason: "not_planned" };
+    }, db);
+    assert.deepEqual(openKeys(db), ["o/r#7"]);
   });
 }
 

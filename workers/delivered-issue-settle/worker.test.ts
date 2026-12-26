@@ -181,7 +181,7 @@ test("#1527 review: an issue closed while classification/an operator answer was 
     };
     const questions: string[] = [];
     const deferredKeys: unknown[] = [];
-    const deferredDb = { run: (_sql: string, params: unknown[] = []) => deferredKeys.push(params[1]) };
+    const deferredDb = { run: (_sql: string, params: unknown[] = []) => deferredKeys.push(params[1]), all: <T>(): T[] => [] };
     const out = await runDeliveredIssueSettle({ rest, deferredDb, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, ...v });
     assert.deepEqual(out, { issueSettled: true }, JSON.stringify(v));
     assert.deepEqual(questions, [], JSON.stringify(v));

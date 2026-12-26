@@ -30,7 +30,7 @@
 // draft one from the branch) and continues to the converge path; only a run with NO commit to
 // deliver parks for a human.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { noteDeferredClosed } from "../../app/deferredFollowUp.ts";
+import { deferredClosedObserver } from "../../app/deferredFollowUp.ts";
 import { ALREADY_DELIVERED_LABEL, settleIssueWithEvidence, verifyDeliveredClaim } from "../../app/deliveryPrecheck.ts";
 import { blockedFeatureQuestion, type FeatureRunStatus, featureRuns, featureRunsTracking, recordFeatureEscalation } from "../../app/feature.ts";
 import { reconcileBlockedFeature, shouldReconcileBlockedFeature } from "../../app/featureReconcile.ts";
@@ -185,9 +185,10 @@ const handle = async (
   if (status === "skipped" && job.variables.claimIssue === true) {
     const row = await featureRuns(app.data).get(featureKey);
     if (row?.repo && row.issue_number) {
+      const observedClosed = await deferredClosedObserver(app.data.source().db);
       const issueState = await fetchIssueState(row.repo, row.issue_number, process.env.GITHUB_TOKEN ?? "");
       // Issue #2028: observed closed, so its Deferred row (if any) closes now — no extra GitHub call.
-      if (issueState === "closed") await noteDeferredClosed(app.data.source().db, row.repo, row.issue_number);
+      if (issueState === "closed") await observedClosed(row.repo, row.issue_number);
       const res = resolveSkippedFeature({ issueKey: featureKey, issueState, summary });
       // Issue #1254: an agent that skipped because the scope is ALREADY delivered and linked the merged
       // PR gets its claim VERIFIED (PR merged + touches this issue); a verified claim closes the issue

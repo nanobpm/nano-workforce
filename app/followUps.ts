@@ -27,7 +27,7 @@
 // joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { markDeferredClosed, noteDeferredClosed } from "./deferredFollowUp.ts";
+import { deferredClosedObserver, deferredRevision, markDeferredClosed, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import {
@@ -627,9 +627,10 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       // An unconfigured repo is skipped without a state read: an inaccessible repo's 404 must not
       // abort the harvest and starve valid sibling follow-ups of their review task.
       const repoConfigured = configured(parsed.repo);
+      const observedClosed = await deferredClosedObserver(data.source().db);
       const issueState = repoConfigured ? await deps.github.issueState(parsed.repo, parsed.number) : null;
       // Issue #2028: observed closed, so its Deferred row (if any) closes now — no extra GitHub call.
-      if (issueState === "closed") await noteDeferredClosed(data.source().db, parsed.repo, parsed.number);
+      if (issueState === "closed") await observedClosed(parsed.repo, parsed.number);
       // An unreadable state for a configured repo (transient error OR a permanent 404 — the seam
       // cannot tell them apart) is isolated to this ref (`decideFollowUp` maps it to a human
       // `review`/`listed` row, never an auto-dispatch) — but only AFTER the local ownership and
@@ -933,51 +934,56 @@ export function recordReviewDecisions(
   return counts;
 }
 
-/** The {@link actionIneligibility} reason for an issue GitHub reported closed. */
-const FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON = "issue closed before the decision was applied";
+/** Why a reviewed follow-up can no longer be acted on. `closedAsOf` is set only when GitHub reported the
+ *  issue closed: the `deferredRevision` taken before that read, so applying it never hides a newer reopen. */
+interface Ineligibility {
+  reason: string;
+  closedAsOf?: number;
+}
 
 /** Record an ACCEPTED ineligibility (dispatch AND close). Synchronous: run it inside `serialSync`.
  *  Issue #2028: an issue observed closed also closes its Deferred row here, not in the probe — a
  *  timed-out dispatch probe is not cancelled, and its late answer must not hide a newer reopen. */
-function skipIneligible(data: DataLayer, prKey: string, issueRef: string, reason: string, at: string): void {
-  const issue = reason === FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON ? parseIssue(issueRef) : null;
-  if (issue) markDeferredClosed(data.source().db, issue.repo, issue.number);
-  setStatus(data, prKey, issueRef, "skipped", reason, at);
+function skipIneligible(data: DataLayer, prKey: string, issueRef: string, why: Ineligibility, at: string): void {
+  const issue = why.closedAsOf !== undefined ? parseIssue(issueRef) : null;
+  if (issue) markDeferredClosed(data.source().db, issue.repo, issue.number, why.closedAsOf);
+  setStatus(data, prKey, issueRef, "skipped", why.reason, at);
 }
 
 /** The ONE eligibility check for acting on a reviewed follow-up (dispatch AND close): returns a skip
  *  reason, `null` when still eligible, or throws on an unreadable issue state so the row retries.
  *  Re-checked right before acting because the target can change while the review task waits.
  *  Side-effect-free: callers record an accepted reason through {@link skipIneligible}. */
-async function actionIneligibility(data: DataLayer, github: FollowUpGithub, planDelivery: PlanDeliveryReader | undefined, configured: (repo: string) => boolean, issueRef: string, prKey: string): Promise<string | null> {
+async function actionIneligibility(data: DataLayer, github: FollowUpGithub, planDelivery: PlanDeliveryReader | undefined, configured: (repo: string) => boolean, issueRef: string, prKey: string): Promise<Ineligibility | null> {
   const db = data.source().db;
   // Safe to repeat: a live run (the existing already-running check) is never restarted.
-  if (await hasLiveRun(data, issueRef, planDelivery)) return "a run is already live for this issue";
+  if (await hasLiveRun(data, issueRef, planDelivery)) return { reason: "a run is already live for this issue" };
   // An operator can re-approve a row skipped for an unconfigured repo: re-apply the harvest's
   // configured-repo predicate so an unknown repo is ALWAYS skipped, however the row got approved.
   // Re-read the issue right before starting: it may have closed while the review task waited or
   // a failed dispatch backed off. A failed read throws, so the row keeps its retry/backoff.
   const issue = parseIssue(issueRef);
-  if (issue && !configured(issue.repo)) return "repo is not configured for nwf";
+  if (issue && !configured(issue.repo)) return { reason: "repo is not configured for nwf" };
   if (issue) {
+    const closedAsOf = await serialSync(() => deferredRevision(db));
     const state = await github.issueState(issue.repo, issue.number);
     if (state === null) throw new Error(`could not read the state of ${issueRef}`);
-    if (state === "closed") return FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON;
-    if (state === "pull_request") return "reference is a pull request, not an issue";
+    if (state === "closed") return { reason: "issue closed before the decision was applied", closedAsOf };
+    if (state === "pull_request") return { reason: "reference is a pull request, not an issue" };
   }
   // Another merged PR harvested the same follow-up and already dispatched it: never start twice.
   const other = db.all<{ pr_key: string }>(
     "SELECT pr_key FROM followups WHERE issue_ref = ? COLLATE NOCASE AND status IN ('dispatched','auto-accept') AND pr_key <> ? LIMIT 1",
     [issueRef, prKey],
   )[0];
-  if (other) return `already dispatched from ${other.pr_key}`;
+  if (other) return { reason: `already dispatched from ${other.pr_key}` };
   // Also the auto-accept ledger: an auto-accept follow-up dispatched before its PR was harvested
   // (e.g. outside the harvest window on upgrade) has no `followups` row.
   const ledger = db.all<{ pr_key: string }>(
     "SELECT pr_key FROM auto_accept_decisions WHERE followup_issue = ? COLLATE NOCASE AND decision = 'accept' AND dispatched_at IS NOT NULL AND pr_key <> ? LIMIT 1",
     [issueRef, prKey],
   )[0];
-  return ledger ? `already dispatched from ${ledger.pr_key}` : null;
+  return ledger ? { reason: `already dispatched from ${ledger.pr_key}` } : null;
 }
 
 // ── Dispatch (the ONE replay-safe loop, app/followUpDispatch.ts, shared with auto-accept) ──────
@@ -1013,6 +1019,8 @@ async function dispatchApproved(
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND issue_ref = ?";
   const startedThisPass = new Set<string>();
+  // The probe's full answer per row, for `skipped` (the loop itself carries only the reason text).
+  const ineligible = new Map<FollowUpRow, Ineligibility>();
   const REQUEUED = "\u0000requeued-for-review";
   return runFollowUpDispatches(
     rows.map((r) => ({
@@ -1034,7 +1042,10 @@ async function dispatchApproved(
         // Issue #1308: never start one issue twice in a pass (two merged PRs naming it), whatever the row.
         if (startedThisPass.has(c.issueRef.toLowerCase())) return "already dispatched in this pass";
         const why = await actionIneligibility(data, github, planDelivery, configured, c.issueRef, c.row.pr_key);
-        if (why !== null) return why;
+        if (why !== null) {
+          ineligible.set(c.row, why);
+          return why.reason;
+        }
         // A POLICY approval (not an operator's) re-checks the repo config right before acting: auto-dispatch
         // switched off since the harvest → back to a human review task, never a start. An unreadable
         // descriptor throws, so the row retries with backoff.
@@ -1062,7 +1073,7 @@ async function dispatchApproved(
         // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
         // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
         if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
-        else skipIneligible(data, c.row.pr_key, c.row.issue_ref, reason, at);
+        else skipIneligible(data, c.row.pr_key, c.row.issue_ref, ineligible.get(c.row) ?? { reason }, at);
       }),
       failed: (c, msg) =>
         persistFollowUp(

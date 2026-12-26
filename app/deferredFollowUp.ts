@@ -393,11 +393,16 @@ export function syncDeferredFollowUps(db: DeferredSyncDb, repo: string, open: De
   );
 }
 
+/** {@link DeferredSyncDb} plus the read an observed-closed path needs for its {@link deferredRevision}. */
+export interface DeferredObserverDb extends DeferredSyncDb {
+  all<T>(sql: string, params?: unknown[]): T[];
+}
+
 /** Mark one follow-up's row closed because nwf itself closed (or observed closed) its issue — no
  *  GitHub call. A no-op when the issue has no row. Always bumps `rev`, even on an already-closed row, so an in-flight listing taken before
  *  it can never reopen it; the next periodic refresh reopens it if GitHub says it is open again.
- *  Pass `asOfRev` (the {@link deferredRevision} taken before the issue was READ) when other GitHub reads
- *  run between that read and this write: a row a newer sync wrote meanwhile (a reopen) is left untouched. */
+ *  An OBSERVED close must pass `asOfRev` (the {@link deferredRevision} taken before the issue was READ):
+ *  a row a newer sync wrote meanwhile (a reopen) is left untouched. */
 export function markDeferredClosed(db: DeferredSyncDb, repo: string, number: number, asOfRev?: number): void {
   db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ?${asOfRev !== undefined ? " AND rev <= ?" : ""}`, [
     new Date().toISOString(),
@@ -407,8 +412,18 @@ export function markDeferredClosed(db: DeferredSyncDb, repo: string, number: num
 }
 
 /** Issue #2028: {@link markDeferredClosed} queued through the process-wide `serialSync` queue, so it
- *  never joins (and is rolled back with) a suspended `serialTx`. The ONE hook every nwf close and
- *  observed-closed path calls; it makes no GitHub call. */
-export function noteDeferredClosed(db: DeferredSyncDb, repo: string, number: number, asOfRev?: number): Promise<void> {
-  return serialSync(() => markDeferredClosed(db, repo, number, asOfRev));
+ *  never joins (and is rolled back with) a suspended `serialTx`. The ONE hook for an issue nwf ITSELF just
+ *  closed; an issue merely READ as closed goes through {@link deferredClosedObserver}. No GitHub call. */
+export function noteDeferredClosed(db: DeferredSyncDb, repo: string, number: number): Promise<void> {
+  return serialSync(() => markDeferredClosed(db, repo, number));
+}
+
+/** Issue #2028: the hook for a path that READS an issue's state. Await it BEFORE the read, then call the
+ *  returned function when the read says closed: the row closes unless a refresh wrote it since (a reopen
+ *  is newer than this read). Taking the revision here means an observed close cannot be written without
+ *  it. With no `db` (pure unit tests) the returned function does nothing. */
+export async function deferredClosedObserver(db: DeferredObserverDb | undefined): Promise<(repo: string, number: number) => Promise<void>> {
+  if (!db) return async () => {};
+  const asOfRev = await serialSync(() => deferredRevision(db));
+  return (repo, number) => serialSync(() => markDeferredClosed(db, repo, number, asOfRev));
 }

@@ -49,7 +49,7 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
         },
         // Issue #2028: the Deferred read model a verified close marks closed.
         source() {
-          return { db: { run: (sql: string, params: unknown[] = []) => deferredWrites.push({ sql, params }) } };
+          return { db: { run: (sql: string, params: unknown[] = []) => deferredWrites.push({ sql, params }), all: () => [{ r: 0 }] } };
         },
         open() {
           return {
@@ -437,8 +437,8 @@ test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)
     );
     assertEquals(out.featureStatus, "skipped");
     assertEquals(rows[0].status, "skipped");
-    // Issue #2028: observed closed → its Deferred row is marked closed.
-    assertEquals(deferredWrites.map((w) => w.params[1]), ["owner/repo#7"]);
+    // Issue #2028: observed closed → its Deferred row is marked closed, only as of the revision before the read.
+    assertEquals(deferredWrites.map((w) => w.params.slice(1)), [["owner/repo#7", 0]]);
   } finally {
     restore();
   }

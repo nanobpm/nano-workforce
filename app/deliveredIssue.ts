@@ -16,7 +16,7 @@
 //     target run's open escalation when there is one (`readinessTargetNote`).
 
 import type { DataLayer } from "@nanobpm/urban";
-import { type DeferredSyncDb, noteDeferredClosed } from "./deferredFollowUp.ts";
+import { type DeferredObserverDb, deferredClosedObserver, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt, type Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
@@ -68,17 +68,18 @@ const KNOWN_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
  *  an unmerged PR, an empty PR list, or a closed issue all answer `none` (nothing to settle). Read errors
  *  — and an UNREADABLE response ({@link DeliveredIssueUnreadableError}) — propagate so the durable job
  *  retries instead of silently skipping the check. */
-export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[], deferredDb?: DeferredSyncDb): Promise<DeliveredIssueCheck> {
+export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[], deferredDb?: DeferredObserverDb): Promise<DeliveredIssueCheck> {
   const none: DeliveredIssueCheck = { state: "none", prUrls: [] };
   const prs = prKeys.map((k) => parsePr(k)).filter((p) => p !== null);
   if (prs.length === 0 || prs.length !== prKeys.filter((k) => typeof k === "string" && k.trim() !== "").length) return none;
+  const observedClosed = await deferredClosedObserver(deferredDb);
   const issue = rec(await rest("GET", `repos/${repo}/issues/${issueNumber}`));
   if (!issue) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber}`);
   // Fail closed on an unrecognised shape (e.g. `{}`): only a known state may answer "nothing to settle".
   if (!KNOWN_STATES.has(str(issue.state))) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber} (unrecognised state)`);
   if (issue.pull_request) return none;
   if (str(issue.state) !== "open") {
-    if (deferredDb) await noteDeferredClosed(deferredDb, repo, issueNumber);
+    await observedClosed(repo, issueNumber);
     return none;
   }
   const urls: string[] = [];
@@ -155,7 +156,7 @@ export async function closeDeliveredIssue(
   prUrls: readonly string[],
   reason: string | null,
   by: "classifier" | "operator",
-  deferredDb?: DeferredSyncDb,
+  deferredDb?: DeferredObserverDb,
 ): Promise<void> {
   if (!(await isIssueStillOpen(rest, repo, n, deferredDb))) return;
   const body = deliveredIssueCloseBody(prUrls, reason, by);
@@ -195,10 +196,11 @@ export async function deliveryPredatesReopen(rest: Rest, repo: string, n: number
  *  hours-long) classifier/operator step. Closed → false; an unreadable answer throws (retryable).
  *  Issue #2028: observed closed also closes the issue's Deferred row (a retry after a close whose
  *  response was lost lands here), with no further GitHub call. */
-export async function isIssueStillOpen(rest: Rest, repo: string, n: number, deferredDb?: DeferredSyncDb): Promise<boolean> {
+export async function isIssueStillOpen(rest: Rest, repo: string, n: number, deferredDb?: DeferredObserverDb): Promise<boolean> {
+  const observedClosed = await deferredClosedObserver(deferredDb);
   const state = str(rec(await rest("GET", `repos/${repo}/issues/${n}`))?.state);
   if (state === "closed") {
-    if (deferredDb) await noteDeferredClosed(deferredDb, repo, n);
+    await observedClosed(repo, n);
     return false;
   }
   if (state !== "open") throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
@@ -207,7 +209,7 @@ export async function isIssueStillOpen(rest: Rest, repo: string, n: number, defe
 
 /** Record the operator's remaining-scope answer on the issue (idempotent per answer text). An issue closed
  *  meanwhile gets no "stays open" note. */
-export async function noteRemainingScope(rest: Rest, repo: string, n: number, prUrls: readonly string[], note: string, deferredDb?: DeferredSyncDb): Promise<void> {
+export async function noteRemainingScope(rest: Rest, repo: string, n: number, prUrls: readonly string[], note: string, deferredDb?: DeferredObserverDb): Promise<void> {
   if (!(await isIssueStillOpen(rest, repo, n, deferredDb))) return;
   const body = [
     DELIVERED_ISSUE_REMAINING_MARKER,

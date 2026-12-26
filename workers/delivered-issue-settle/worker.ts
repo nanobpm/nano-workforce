@@ -6,7 +6,7 @@
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 
 import type { AppJobHandler } from "@nanobpm/urban";
-import type { DeferredSyncDb } from "../../app/deferredFollowUp.ts";
+import type { DeferredObserverDb } from "../../app/deferredFollowUp.ts";
 import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
@@ -21,7 +21,7 @@ type Out = WorkerOutputs["pr.delivered-issue-settle"];
 export interface SettleDeps {
   rest: Rest;
   /** Issue #2028: the app DB whose Deferred row a close (or an observed-closed read) marks closed (absent in pure unit tests). */
-  deferredDb?: DeferredSyncDb;
+  deferredDb?: DeferredObserverDb;
   recordQuestion: (question: string) => Promise<void>;
   /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
    *  remaining scope, so an automated (classifier) close is skipped once it lost ownership. */

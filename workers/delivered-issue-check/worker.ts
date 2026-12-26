@@ -5,7 +5,7 @@
 // open), it reports `issueOpenAfterDelivery` so the scope classifier judges whether to close the issue,
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
-import type { DeferredSyncDb } from "../../app/deferredFollowUp.ts";
+import type { DeferredObserverDb } from "../../app/deferredFollowUp.ts";
 import { checkDeliveredIssue, DeliveredIssueUnreadableError, markIssueSettleDone, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
@@ -16,7 +16,7 @@ type In = WorkerInputs["pr.delivered-issue-check"];
 type Out = WorkerOutputs["pr.delivered-issue-check"];
 
 /** The check over an injected REST seam (unit-testable). */
-export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | null; issueNumber?: number | null; prKey?: string | null }, deferredDb?: DeferredSyncDb): Promise<Out> {
+export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | null; issueNumber?: number | null; prKey?: string | null }, deferredDb?: DeferredObserverDb): Promise<Out> {
   const no: Out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
   if (!v.repo || !v.issueNumber || !v.prKey) return no;
   const r = await checkDeliveredIssue(rest, v.repo, v.issueNumber, [v.prKey], deferredDb);

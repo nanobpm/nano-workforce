@@ -2204,3 +2204,27 @@ test("#2028 review: a timed-out dispatch probe that answers 'closed' late never 
     assertEquals(followUpsForPr(data, "o/r#7").map((x) => x.status), ["approved"]);
   });
 });
+
+test("#2028 review: harvest, close and in-time dispatch reads of 'closed' never hide a reopen recorded while they were in flight", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    seedDeferred(data, 12, 14);
+    const fake = fakeGithub({ body: "Follow-up: #12, #14" });
+    const { deps: d } = deps(fake);
+    // A refresh records the issue as open again while the state read is in flight.
+    fake.github.issueState = async (_repo, n) => {
+      seedDeferred(data, n);
+      return "closed";
+    };
+    const reasons = () => Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.reason]));
+    await pollFollowUps(data, d);
+    assertEquals(reasons(), { "o/r#12": "issue is closed", "o/r#14": "issue is closed" });
+    assertEquals(deferredOpen(data), ["o/r#12", "o/r#14"]);
+    data.source().db.run("UPDATE followups SET status = 'close' WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#12'");
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#14'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    await pollFollowUps(data, d);
+    assertEquals(reasons(), { "o/r#12": "issue closed before the decision was applied", "o/r#14": "issue closed before the decision was applied" });
+    assertEquals(deferredOpen(data), ["o/r#12", "o/r#14"]);
+  });
+});
