@@ -18,6 +18,7 @@ import {
   FOLLOWUP_NOT_AGENT_FILED_REASON,
   issueAgentFiledOrOptedIn,
   FOLLOWUP_MERGE_PROBE_MS,
+  FOLLOWUP_NOTICE_WINDOW_MS,
   FOLLOWUP_REVIEW_ELEMENT,
   type FollowUpGithub,
   type FollowUpPassDeps,
@@ -468,6 +469,90 @@ test("#2021 an incomplete commit list harvests what is readable, raises ONE noti
     assertEquals(r2.harvested, 0);
     assertEquals(fake.calls.prTexts, 1);
     assertEquals(comments.length, 1);
+  });
+});
+
+const INCOMPLETE = { body: "Closes #1", commitsIncomplete: { readable: 250, total: 281 } };
+const at = (ms: number) => new Date(NOW.getTime() + ms);
+
+test("#2021 an unreadable marker scan never posts the notice; it posts once absence is confirmed", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const comments: string[] = [];
+    const fake = fakeGithub({ ...INCOMPLETE, comments });
+    const scan = fake.github.hasComment;
+    fake.github.hasComment = async () => null;
+    const logs: string[] = [];
+    const { deps: d } = deps(fake, { log: (m) => logs.push(m) });
+    assertEquals((await pollFollowUps(data, d)).harvested, 1);
+    assertEquals(comments.length, 0);
+    assertEquals(logs.some((l) => l.includes("PR comments unreadable")), true);
+    fake.github.hasComment = scan;
+    await pollFollowUps(data, { ...d, now: at(30_000) });
+    assertEquals(comments.length, 0, "backoff holds");
+    await pollFollowUps(data, { ...d, now: at(60_000) });
+    await pollFollowUps(data, { ...d, now: at(3_600_000) });
+    assertEquals(comments.length, 1);
+    assertEquals(fake.calls.prTexts, 1);
+  });
+});
+
+test("#2021 a failed notice post is retried after the harvest finalized, without re-reading commits or duplicating", async () => {
+  // `lands`: the comment reached GitHub but its response was lost, so the retry must adopt it.
+  for (const lands of [false, true]) {
+    await withData(async (data) => {
+      await seedMergedPr(data);
+      const comments: string[] = [];
+      const fake = fakeGithub({ ...INCOMPLETE, comments });
+      const post = fake.github.commentIssue;
+      fake.github.commentIssue = async (repo, n, body) => {
+        if (lands) await post(repo, n, body);
+        throw new Error("HTTP 502");
+      };
+      const { deps: d } = deps(fake);
+      assertEquals((await pollFollowUps(data, d)).harvested, 1);
+      fake.github.commentIssue = post;
+      await pollFollowUps(data, { ...d, now: at(60_000) });
+      await pollFollowUps(data, { ...d, now: at(3_600_000) });
+      assertEquals(comments.length, 1);
+      assertEquals(fake.calls.prTexts, 1);
+    });
+  }
+});
+
+test("#2021 no notice is posted for a harvest that fails and is retried", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const comments: string[] = [];
+    const fake = fakeGithub({ ...INCOMPLETE, comments });
+    const search = fake.github.issuesWithProvenance;
+    fake.github.issuesWithProvenance = async () => {
+      throw new Error("HTTP 502");
+    };
+    const { deps: d } = deps(fake);
+    assertEquals((await pollFollowUps(data, d)).harvested, 0);
+    assertEquals(comments.length, 0);
+    fake.github.issuesWithProvenance = search;
+    assertEquals((await pollFollowUps(data, d)).harvested, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+test("#2021 a permanently undeliverable notice stops being retried when its window closes", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const fake = fakeGithub(INCOMPLETE);
+    let posts = 0;
+    fake.github.commentIssue = async () => {
+      posts++;
+      throw new Error("HTTP 403");
+    };
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, { ...d, now: at(FOLLOWUP_NOTICE_WINDOW_MS) });
+    assertEquals(posts, 2);
+    await pollFollowUps(data, { ...d, now: at(2 * FOLLOWUP_NOTICE_WINDOW_MS) });
+    assertEquals(posts, 2);
   });
 });
 

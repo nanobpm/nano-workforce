@@ -464,6 +464,7 @@ export async function pollFollowUps(data: DataLayer, deps: FollowUpPassDeps): Pr
       log(`follow-ups: harvest of ${pr.pr_key} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  await deliverIncompleteNotices(data, deps.github, now, log);
   // Issue #1299 review: claim stamps and grace ages read a LIVE clock, not the pass-start `now`, so slow
   // harvest work earlier in the pass can never consume a fresh claim's consistency grace.
   const fixedNow = deps.now;
@@ -547,7 +548,6 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       return false;
     }
   }
-  if (texts.commitsIncomplete) await noticeIncompleteCommits(deps, pr, texts.commitsIncomplete);
   const allText = [texts.title, texts.body, ...texts.commitMessages].join("\n\n");
   const parent = followUpParent(data, pr.pr_key, `${texts.title}\n${texts.body}`, texts.baseRef);
 
@@ -661,29 +661,54 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       ],
     );
   }
-  db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count) VALUES (?, ?, ?)", [pr.pr_key, at, found.size]);
+  // The notice is recorded WITH the finalized harvest (one statement), so it is never lost to a failed
+  // comment and never posted for a harvest that is retried; `deliverIncompleteNotices` posts it.
+  const notice = texts.commitsIncomplete ? incompleteCommitsNotice(texts.commitsIncomplete) : null;
+  if (texts.commitsIncomplete) log(`follow-ups: ${pr.pr_key}: commit list incomplete (${texts.commitsIncomplete.readable} of ${texts.commitsIncomplete.total} readable); harvested without the rest`);
+  db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, incomplete_notice) VALUES (?, ?, ?, ?)", [pr.pr_key, at, found.size, notice]);
   return true;
 }
 
 /** Issue #2021: marks the one notice posted on a merged PR whose commit list stayed incomplete. */
 export const FOLLOWUP_INCOMPLETE_COMMITS_MARKER = "<!-- nwf:followup-harvest-incomplete-commits -->";
 
-/** Issue #2021: one visible notice (a PR comment, deduped by marker, plus a log line) naming the commits
- *  the harvest skipped. A failed comment is logged, never retried: the harvest finalizes regardless. */
-async function noticeIncompleteCommits(deps: FollowUpPassDeps, pr: { pr_key: string; repo: string; number: number }, c: { readable: number; total: number }): Promise<void> {
-  const log = deps.log ?? ((m: string) => console.warn(m));
-  const skipped = c.total - c.readable;
-  log(`follow-ups: ${pr.pr_key}: commit list incomplete (${c.readable} of ${c.total} readable); harvesting without ${skipped} commit message(s)`);
-  try {
-    if ((await deps.github.hasComment(pr.repo, pr.number, FOLLOWUP_INCOMPLETE_COMMITS_MARKER)) === true) return;
-    await deps.github.commentIssue(
-      pr.repo,
-      pr.number,
-      `Follow-up harvest: only ${c.readable} of this PR's ${c.total} commits could be read, so follow-up references in the other ${skipped} commit message(s) were skipped. ` +
-        `The PR body, provenance-marked issues and linked issues were harvested. Link any follow-up deferred only in a skipped commit message by hand.\n\n${FOLLOWUP_INCOMPLETE_COMMITS_MARKER}\n<!-- nano-agent -->`,
-    );
-  } catch (err) {
-    log(`follow-ups: ${pr.pr_key}: incomplete-commits notice not posted: ${err instanceof Error ? err.message : String(err)}`);
+/** Pure (issue #2021): the PR comment naming the commits an incomplete harvest skipped. */
+function incompleteCommitsNotice(c: { readable: number; total: number }): string {
+  return (
+    `Follow-up harvest: only ${c.readable} of this PR's ${c.total} commits could be read, so follow-up references in the other ${c.total - c.readable} commit message(s) were skipped. ` +
+    `The PR body, provenance-marked issues and linked issues were harvested. Link any follow-up deferred only in a skipped commit message by hand.\n\n${FOLLOWUP_INCOMPLETE_COMMITS_MARKER}\n<!-- nano-agent -->`
+  );
+}
+
+/** Issue #2021: how long after the harvest an undeliverable notice is retried (e.g. a locked PR). */
+export const FOLLOWUP_NOTICE_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
+/** Issue #2021: deliver every pending incomplete-commits notice, independently of the (finalized)
+ *  harvest. It posts only once the marker is CONFIRMED absent, so a lost response never duplicates it;
+ *  an unreadable scan or a failed post is logged and retried with backoff until the window closes. */
+async function deliverIncompleteNotices(data: DataLayer, github: FollowUpGithub, now: Date, log: (m: string) => void): Promise<void> {
+  const db = data.source().db;
+  const pending = db.all<{ pr_key: string; harvested_at: string; incomplete_notice: string; incomplete_notice_attempts: number | null; incomplete_notice_last_at: string | null }>(
+    "SELECT pr_key, harvested_at, incomplete_notice, incomplete_notice_attempts, incomplete_notice_last_at FROM followup_harvests WHERE incomplete_notice IS NOT NULL",
+  );
+  for (const n of pending) {
+    const attempts = Number(n.incomplete_notice_attempts ?? 0);
+    const last = Date.parse(n.incomplete_notice_last_at ?? "");
+    if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(attempts)) continue;
+    const settle = () => db.run("UPDATE followup_harvests SET incomplete_notice = NULL WHERE pr_key = ?", [n.pr_key]);
+    try {
+      const pr = parsePr(n.pr_key);
+      if (!pr) throw new Error("unparseable PR key");
+      const posted = await github.hasComment(pr.repo, pr.number, FOLLOWUP_INCOMPLETE_COMMITS_MARKER);
+      if (posted === null) throw new Error("PR comments unreadable");
+      if (!posted) await github.commentIssue(pr.repo, pr.number, n.incomplete_notice);
+      settle();
+    } catch (err) {
+      const giveUp = attempts > 0 && now.getTime() - Date.parse(n.harvested_at) >= FOLLOWUP_NOTICE_WINDOW_MS;
+      log(`follow-ups: ${n.pr_key}: incomplete-commits notice not posted (${giveUp ? "giving up" : "will retry"}): ${err instanceof Error ? err.message : String(err)}`);
+      if (giveUp) settle();
+      else db.run("UPDATE followup_harvests SET incomplete_notice_attempts = ?, incomplete_notice_last_at = ? WHERE pr_key = ?", [attempts + 1, now.toISOString(), n.pr_key]);
+    }
   }
 }
 
