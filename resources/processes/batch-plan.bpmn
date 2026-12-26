@@ -28,6 +28,10 @@
         </zeebe:linkedResources>
         <zeebe:ioMapping>
           <zeebe:input source="=footprintBrief" target="appendPrompt" />
+          <zeebe:input source="=null" target="footprints" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=footprints" target="footprints" />
+          <zeebe:output source="=friction" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>b_start</bpmn:incoming>
