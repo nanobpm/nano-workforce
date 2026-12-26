@@ -592,7 +592,8 @@ async function applyAutoAcceptExclusive(
   // A COMPLETED acceptance replay is still an authorisation (PR #1457 review): preserving the stored
   // decision must never let a delivery that has lost run ownership (or whose head moved) clear the
   // review block. Fence it exactly like the pending path below.
-  if (existing?.decision === "accept" && Number(existing.comment_posted) === 1 && (await superseded())) {
+  const replay = existing?.decision === "accept" && Number(existing.comment_posted) === 1;
+  if (replay && (await superseded())) {
     return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   }
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
@@ -600,8 +601,7 @@ async function applyAutoAcceptExclusive(
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
   // security finding on the same head downgrades it to escalate. The follow-up identifiers already on
   // the row are kept, so a later re-accept reuses the same issue rather than filing a second one.
-  const cls: AutoAcceptClassification =
-    existing?.decision === "accept" && Number(existing.comment_posted) === 1
+  const cls: AutoAcceptClassification = replay
       ? { decision: "accept", category: null, reason: existing.reason }
       : classifyResidualFindings({
           findings: ctx.findings,
@@ -625,6 +625,9 @@ async function applyAutoAcceptExclusive(
     }),
   );
   if (cls.decision !== "accept") return { ...cls, followUpUrl: null };
+  // The queued write above can wait behind another transaction: re-fence a COMPLETED replay after it,
+  // because no later check covers a row whose comment is already posted (PR #2022 review).
+  if (replay && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
 
   let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
   let followUpUrl = row?.followup_url ?? null;

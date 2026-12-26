@@ -307,6 +307,20 @@ test("#1139 applyAutoAccept: a COMPLETED acceptance replay is still fenced — a
   });
 });
 
+test("#1139 applyAutoAccept: a COMPLETED replay superseded while its queued ledger write waits is not carried forward (PR #2022 review)", async () => {
+  await withData(async (data) => {
+    await seedPr(data, 7, { status: "waiting_merge" });
+    const { gh, calls } = fakeGithub();
+    const ok = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => true });
+    assertEquals(ok.decision, "accept");
+    // The entry fence passes; ownership moves while the queued decision write waits.
+    let checks = 0;
+    const stale = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => ++checks < 2 });
+    assertEquals([stale.decision, stale.category], ["escalate", "superseded"]);
+    assertEquals(calls, { issues: 1, comments: 1 });
+  });
+});
+
 test("#1139 ownsRunLive: authorisation requires a POSITIVE, live owner match (fails closed on missing identity)", async () => {
   await withData(async (data) => {
     const app = { data };
