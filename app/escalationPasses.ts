@@ -23,7 +23,7 @@ import { resolveEngineAddress } from "./enginePreflight.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "./escalationSteward.ts";
 import { blockedFeatureQuestion, FEATURE_BLOCKED_ELEMENT, FEATURE_ESCALATION_ELEMENT, featureEscalations, featureRuns, readinessWaitLabel } from "./feature.ts";
 import { FOLLOWUP_REVIEW_ELEMENT, followUpReviewSubjects, openFollowUpReviewKeys } from "./followUps.ts";
-import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps } from "./friction.ts";
+import { FRICTION_PROCESS_ID, FRICTION_SUMMARY_ELEMENT, frictionAppBaseUrl, frictionIntervalMs, frictionRepo, frictionSummaryMayBeOpen, frictionSweepSummary, frictionSweeps, leaseLive, nextSweepDelayMs, readWatermark } from "./friction.ts";
 import { assessmentAcceptor, assessmentAcceptVariables, assessmentHeadFromQuestion, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION, STEWARD_ACCEPTOR } from "./humanAssessment.ts";
 import { escalatedForInstance, ISSUE_LABELLING_REVIEW_ELEMENT, issueLabellingDecisions, labellingReviewQuestion } from "./issueLabelling.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -1502,7 +1502,13 @@ export async function pollFrictionSweep(data: DataLayer, engine: EngineClient) {
   // `friction_sweeps` row (any status) — and pace off whichever is later. Only a never-swept install
   // starts immediately.
   const lastTick = Math.max(lastFrictionTick, await lastDurableFrictionSweepMs(data));
-  if (lastTick !== 0 && nowMs - lastTick < frictionIntervalMs()) return;
+  // Issue #2030: while the watermark is still backlogged, re-sweep shortly after the running sweep
+  // releases its lease instead of waiting a whole interval.
+  const delay = nextSweepDelayMs(readWatermark(data), new Date(nowMs));
+  if (lastTick !== 0 && nowMs - lastTick < delay) return;
+  // A prompt re-sweep waits for the running sweep's lease; a full interval never does (a wedged
+  // holder must not block every later sweep), and an expired lease never blocks it.
+  if (lastTick !== 0 && nowMs - lastTick < frictionIntervalMs() && leaseLive(data, new Date(nowMs))) return;
   await engine.createInstance({ processDefinitionId: FRICTION_PROCESS_ID, variables: {} });
   lastFrictionTick = nowMs;
 }
