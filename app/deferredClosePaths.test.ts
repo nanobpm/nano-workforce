@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { closeDeliveredIssue } from "./deliveredIssue.ts";
+import { checkDeliveredIssue, closeDeliveredIssue, noteRemainingScope } from "./deliveredIssue.ts";
 import { recordDeferredFollowUp } from "./deferredFollowUp.ts";
 import { type Rest, settleIssueWithEvidence } from "./deliveryPrecheck.ts";
-import { defaultCloseCompleted } from "./followUpGithub.ts";
+import { defaultCloseCompleted, defaultIssueClosure } from "./followUpGithub.ts";
 
 function freshDb() {
   const db = new DatabaseSync(":memory:");
@@ -45,11 +45,23 @@ test("#2028 closeDeliveredIssue closes the Deferred row, with no extra GitHub ca
   assert.deepEqual(calls, without.calls);
 });
 
-test("#2028 closeDeliveredIssue leaves the row open when the issue was not closed by nwf", async () => {
-  const db = freshDb();
-  await closeDeliveredIssue(fakeRest({ "GET repos/o/r/issues/7": { state: "closed", state_reason: "not_planned" } }).rest, "o/r", 7, ["u"], null, "classifier", db);
-  assert.deepEqual(openKeys(db), ["o/r#7"]);
-});
+// An already-closed read (closed by a human, or a retry after a PATCH whose response was lost): the row
+// closes from that one read, with no evidence comment and no re-close.
+const observers: Array<[string, (rest: Rest, db: ReturnType<typeof freshDb>) => Promise<unknown>]> = [
+  ["closeDeliveredIssue", (rest, db) => closeDeliveredIssue(rest, "o/r", 7, ["u"], null, "classifier", db)],
+  ["noteRemainingScope", (rest, db) => noteRemainingScope(rest, "o/r", 7, ["u"], "docs", db)],
+  ["checkDeliveredIssue", (rest, db) => checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"], db)],
+  ["defaultIssueClosure", (rest, db) => defaultIssueClosure("", rest, db)("o/r", 7)],
+];
+for (const [name, observe] of observers) {
+  test(`#2028 ${name}: an issue observed already closed closes its Deferred row from the one read`, async () => {
+    const db = freshDb();
+    const { rest, calls } = fakeRest({ "GET repos/o/r/issues/7": { state: "closed", state_reason: "not_planned" } });
+    await observe(rest, db);
+    assert.deepEqual(openKeys(db), []);
+    assert.deepEqual(calls, ["GET repos/o/r/issues/7"]);
+  });
+}
 
 test("#2028 settleIssueWithEvidence closes the Deferred row only when it closes the issue", async () => {
   const db = freshDb();

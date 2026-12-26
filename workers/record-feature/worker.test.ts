@@ -429,7 +429,7 @@ for (const [state, label] of [["open", "open"], [null, "unreadable"]] as const) 
 test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)", async () => {
   const restore = stubIssueState("closed");
   const rows = [{ ...ROW }];
-  const { app } = fakeApp(rows);
+  const { app, deferredWrites } = fakeApp(rows);
   try {
     const out = await handler(
       { jobKey: "j-closed", variables: { featureKey: "owner/repo#7", status: "skipped", claimIssue: true } } as never,
@@ -437,6 +437,8 @@ test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)
     );
     assertEquals(out.featureStatus, "skipped");
     assertEquals(rows[0].status, "skipped");
+    // Issue #2028: observed closed → its Deferred row is marked closed.
+    assertEquals(deferredWrites.map((w) => w.params[1]), ["owner/repo#7"]);
   } finally {
     restore();
   }

@@ -51,6 +51,7 @@ import { openRolledBackTx } from "../test/rollbackTx.ts";
 import followUpsApply from "../workers/followups-apply/worker.ts";
 import { serialSync } from "./serialTx.ts";
 import { recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { FOLLOWUP_PROBE_TIMEOUT_MS } from "./followUpDispatch.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const NOW = new Date("2026-12-16T10:00:00Z");
@@ -2169,5 +2170,37 @@ test("#2028 close/dispatch: an issue closed before the decision was applied clos
     assertEquals(by, { "o/r#12": "issue closed before the decision was applied", "o/r#14": "issue closed before the decision was applied" });
     assertEquals(fake.closed, []);
     assertEquals(deferredOpen(data), []);
+  });
+});
+
+test("#2028 review: a timed-out dispatch probe that answers 'closed' late never hides a newer reopen", async (t) => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    const fake = fakeGithub({ body: "Follow-up: #14" });
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#14'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    let answer: (s: "closed") => void = () => {};
+    const probing = new Promise<void>((started) => {
+      fake.github.issueState = () => {
+        started();
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      };
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pass = pollFollowUps(data, d);
+    await probing;
+    t.mock.timers.tick(FOLLOWUP_PROBE_TIMEOUT_MS);
+    await pass;
+    t.mock.timers.reset();
+    seedDeferred(data, 14); // a refresh recorded the issue as open again
+    answer("closed");
+    await new Promise((r) => setImmediate(r));
+    await serialSync(() => {});
+    assertEquals(deferredOpen(data), ["o/r#14"]);
+    assertEquals(followUpsForPr(data, "o/r#7").map((x) => x.status), ["approved"]);
   });
 });

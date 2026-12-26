@@ -373,11 +373,11 @@ export async function precheckIssueDelivery(
   n: number,
   branch: string | undefined,
   base?: string,
-): Promise<DeliveryDecision & { close: boolean; reopenedAt: number }> {
+): Promise<DeliveryDecision & { close: boolean; observedClosed: boolean; reopenedAt: number }> {
   const facts = await gatherIssueDeliveryFacts(rest, repo, n, branch, base);
   const d = classifyIssueDelivery(`${repo}#${n}`, facts);
   // Close only an OPEN issue with merged-PR evidence; an epic stays open as its sub-issues' tracker.
-  return { ...d, close: d.verdict === "already-delivered" && facts.state === "open", reopenedAt: facts.reopenedAt ?? 0 };
+  return { ...d, close: d.verdict === "already-delivered" && facts.state === "open", observedClosed: facts.state === "closed", reopenedAt: facts.reopenedAt ?? 0 };
 }
 
 /** Extract PR references from an agent summary: PR URLs, `owner/repo#n`, or bare `#n` (same repo). */

@@ -27,7 +27,7 @@
 // joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { noteDeferredClosed } from "./deferredFollowUp.ts";
+import { markDeferredClosed, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import {
@@ -933,9 +933,22 @@ export function recordReviewDecisions(
   return counts;
 }
 
+/** The {@link actionIneligibility} reason for an issue GitHub reported closed. */
+const FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON = "issue closed before the decision was applied";
+
+/** Record an ACCEPTED ineligibility (dispatch AND close). Synchronous: run it inside `serialSync`.
+ *  Issue #2028: an issue observed closed also closes its Deferred row here, not in the probe — a
+ *  timed-out dispatch probe is not cancelled, and its late answer must not hide a newer reopen. */
+function skipIneligible(data: DataLayer, prKey: string, issueRef: string, reason: string, at: string): void {
+  const issue = reason === FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON ? parseIssue(issueRef) : null;
+  if (issue) markDeferredClosed(data.source().db, issue.repo, issue.number);
+  setStatus(data, prKey, issueRef, "skipped", reason, at);
+}
+
 /** The ONE eligibility check for acting on a reviewed follow-up (dispatch AND close): returns a skip
  *  reason, `null` when still eligible, or throws on an unreadable issue state so the row retries.
- *  Re-checked right before acting because the target can change while the review task waits. */
+ *  Re-checked right before acting because the target can change while the review task waits.
+ *  Side-effect-free: callers record an accepted reason through {@link skipIneligible}. */
 async function actionIneligibility(data: DataLayer, github: FollowUpGithub, planDelivery: PlanDeliveryReader | undefined, configured: (repo: string) => boolean, issueRef: string, prKey: string): Promise<string | null> {
   const db = data.source().db;
   // Safe to repeat: a live run (the existing already-running check) is never restarted.
@@ -949,11 +962,7 @@ async function actionIneligibility(data: DataLayer, github: FollowUpGithub, plan
   if (issue) {
     const state = await github.issueState(issue.repo, issue.number);
     if (state === null) throw new Error(`could not read the state of ${issueRef}`);
-    if (state === "closed") {
-      // Issue #2028: observed closed, so its Deferred row (if any) closes now — no extra GitHub call.
-      await noteDeferredClosed(db, issue.repo, issue.number);
-      return "issue closed before the decision was applied";
-    }
+    if (state === "closed") return FOLLOWUP_CLOSED_BEFORE_APPLIED_REASON;
     if (state === "pull_request") return "reference is a pull request, not an issue";
   }
   // Another merged PR harvested the same follow-up and already dispatched it: never start twice.
@@ -1053,7 +1062,7 @@ async function dispatchApproved(
         // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
         // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
         if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
-        else setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
+        else skipIneligible(data, c.row.pr_key, c.row.issue_ref, reason, at);
       }),
       failed: (c, msg) =>
         persistFollowUp(
@@ -1084,7 +1093,7 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
       if (!r.closed_on_github_at) {
         const skip = await actionIneligibility(data, github, planDelivery, configured, r.issue_ref, r.pr_key);
         if (skip !== null) {
-          await serialSync(() => setStatus(data, r.pr_key, r.issue_ref, "skipped", skip, now.toISOString()));
+          await serialSync(() => skipIneligible(data, r.pr_key, r.issue_ref, skip, now.toISOString()));
           continue;
         }
         await github.closeIssue(parsed.repo, parsed.number);

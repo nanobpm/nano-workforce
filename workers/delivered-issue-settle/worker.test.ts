@@ -180,10 +180,14 @@ test("#1527 review: an issue closed while classification/an operator answer was 
       return method === "GET" && path === "repos/o/r/issues/7" ? { state: "closed" } : [];
     };
     const questions: string[] = [];
-    const out = await runDeliveredIssueSettle({ rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, ...v });
+    const deferredKeys: unknown[] = [];
+    const deferredDb = { run: (_sql: string, params: unknown[] = []) => deferredKeys.push(params[1]) };
+    const out = await runDeliveredIssueSettle({ rest, deferredDb, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true }, { ...base, ...v });
     assert.deepEqual(out, { issueSettled: true }, JSON.stringify(v));
     assert.deepEqual(questions, [], JSON.stringify(v));
     assert.ok(!calls.some((c) => !c.startsWith("GET")), JSON.stringify(v));
+    // Issue #2028: observed closed → its Deferred row is marked closed.
+    assert.deepEqual(deferredKeys, ["o/r#7"], JSON.stringify(v));
   }
 });
 

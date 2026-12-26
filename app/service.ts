@@ -142,7 +142,7 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     const followUpGithub = defaultFollowUpGithub(token, async () => false);
     const settled = await pollSplitParents({
       listRuns: async (select) => listMergedSplitRuns(data.source().db, select),
-      issueClosure: defaultIssueClosure(token),
+      issueClosure: defaultIssueClosure(token, undefined, data.source().db),
       reopenedAt: defaultIssueReopenedAt(token),
       prMergedAt: defaultPrMergedAt(token),
       liveOwner: issueLiveOwner(data, token),

@@ -20,7 +20,7 @@ type Out = WorkerOutputs["pr.delivered-issue-settle"];
 
 export interface SettleDeps {
   rest: Rest;
-  /** Issue #2028: the app DB whose Deferred row a close marks closed (absent in pure unit tests). */
+  /** Issue #2028: the app DB whose Deferred row a close (or an observed-closed read) marks closed (absent in pure unit tests). */
   deferredDb?: DeferredSyncDb;
   recordQuestion: (question: string) => Promise<void>;
   /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
@@ -66,7 +66,7 @@ async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliver
   const prUrls = splitDeliveredPrs(v.deliveredPrs);
   // An issue closed while classification / the operator's answer was pending is already settled: never
   // escalate it as "still open" nor post a "stays open" note (#1527 review). `close` re-reads it itself.
-  if (action.kind !== "close" && !(await isIssueStillOpen(deps.rest, v.repo, v.issueNumber))) return { issueSettled: true };
+  if (action.kind !== "close" && !(await isIssueStillOpen(deps.rest, v.repo, v.issueNumber, deps.deferredDb))) return { issueSettled: true };
   switch (action.kind) {
     case "close":
       // A classifier verdict over evidence that predates the issue's latest reopen is stale: ask the
@@ -78,7 +78,7 @@ async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliver
       await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by, deps.deferredDb);
       return { issueSettled: true };
     case "remaining":
-      await noteRemainingScope(deps.rest, v.repo, v.issueNumber, prUrls, action.note);
+      await noteRemainingScope(deps.rest, v.repo, v.issueNumber, prUrls, action.note, deps.deferredDb);
       return { issueSettled: true };
     case "escalate":
       await deps.recordQuestion(issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, prUrls));

@@ -395,17 +395,20 @@ export function syncDeferredFollowUps(db: DeferredSyncDb, repo: string, open: De
 
 /** Mark one follow-up's row closed because nwf itself closed (or observed closed) its issue — no
  *  GitHub call. A no-op when the issue has no row. Always bumps `rev`, even on an already-closed row, so an in-flight listing taken before
- *  it can never reopen it; the next periodic refresh reopens it if GitHub says it is open again. */
-export function markDeferredClosed(db: DeferredSyncDb, repo: string, number: number): void {
-  db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ?`, [
+ *  it can never reopen it; the next periodic refresh reopens it if GitHub says it is open again.
+ *  Pass `asOfRev` (the {@link deferredRevision} taken before the issue was READ) when other GitHub reads
+ *  run between that read and this write: a row a newer sync wrote meanwhile (a reopen) is left untouched. */
+export function markDeferredClosed(db: DeferredSyncDb, repo: string, number: number, asOfRev?: number): void {
+  db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ?${asOfRev !== undefined ? " AND rev <= ?" : ""}`, [
     new Date().toISOString(),
     deferredIssueKey(repo, number),
+    ...(asOfRev !== undefined ? [asOfRev] : []),
   ]);
 }
 
 /** Issue #2028: {@link markDeferredClosed} queued through the process-wide `serialSync` queue, so it
  *  never joins (and is rolled back with) a suspended `serialTx`. The ONE hook every nwf close and
  *  observed-closed path calls; it makes no GitHub call. */
-export function noteDeferredClosed(db: DeferredSyncDb, repo: string, number: number): Promise<void> {
-  return serialSync(() => markDeferredClosed(db, repo, number));
+export function noteDeferredClosed(db: DeferredSyncDb, repo: string, number: number, asOfRev?: number): Promise<void> {
+  return serialSync(() => markDeferredClosed(db, repo, number, asOfRev));
 }

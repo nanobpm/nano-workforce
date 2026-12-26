@@ -5,6 +5,7 @@
 // open), it reports `issueOpenAfterDelivery` so the scope classifier judges whether to close the issue,
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
+import type { DeferredSyncDb } from "../../app/deferredFollowUp.ts";
 import { checkDeliveredIssue, DeliveredIssueUnreadableError, markIssueSettleDone, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
@@ -15,10 +16,10 @@ type In = WorkerInputs["pr.delivered-issue-check"];
 type Out = WorkerOutputs["pr.delivered-issue-check"];
 
 /** The check over an injected REST seam (unit-testable). */
-export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | null; issueNumber?: number | null; prKey?: string | null }): Promise<Out> {
+export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | null; issueNumber?: number | null; prKey?: string | null }, deferredDb?: DeferredSyncDb): Promise<Out> {
   const no: Out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
   if (!v.repo || !v.issueNumber || !v.prKey) return no;
-  const r = await checkDeliveredIssue(rest, v.repo, v.issueNumber, [v.prKey]);
+  const r = await checkDeliveredIssue(rest, v.repo, v.issueNumber, [v.prKey], deferredDb);
   return r.state === "open-after-delivery" ? { issueOpenAfterDelivery: true, deliveredPrs: r.prUrls.join("\n") } : no;
 }
 
@@ -61,7 +62,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivered-issue-check.rest", process.env.GITHUB_TOKEN ?? "");
   let out: Out;
   try {
-    out = await runDeliveredIssueCheck(rest, job.variables);
+    out = await runDeliveredIssueCheck(rest, job.variables, app.data.source().db);
   } catch (err) {
     // Fail closed: ONLY a verified not-found (a deleted issue or PR) proves there is nothing this
     // run can settle. Every other failure — transient (retry), auth/permission (401/403, incident until
