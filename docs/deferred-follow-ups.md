@@ -56,5 +56,6 @@ hand-labelled issues, and closing ones no longer open) each time a release gate 
 and by the poller every 30 minutes (and on the first poll after a restart) for every repo with open
 rows, so a closed or reopened issue shows on the page within about half an hour. That refresh is one
 paged list call per repo, paced with the poller's other GitHub stages; a repo whose listing fails keeps
-its rows unchanged until the next refresh. When nwf closes a follow-up issue itself, its row closes at
-once.
+its rows unchanged until the next refresh. When an operator closes a follow-up issue from the
+follow-up dispatch loop, its row closes at once; other issues nwf closes or sees closed wait for the
+next refresh.
