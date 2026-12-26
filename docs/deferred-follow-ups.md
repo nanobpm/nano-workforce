@@ -52,4 +52,10 @@ a start request may override it with `"mode"`.
 
 The **Deferred** page lists open deferred follow-ups per repo with their age and source PR, plus every
 release-gate run. Rows are added when nwf files a follow-up and reconciled against GitHub (including
-hand-labelled issues, and closing ones no longer open) each time a release gate runs for the repo.
+hand-labelled issues, and closing ones no longer open) each time a release gate runs for the repo,
+and by the poller every 30 minutes (and on the first poll after a restart) for every repo with open
+rows, so a closed or reopened issue shows on the page within about half an hour. That refresh is one
+paged list call per repo, paced with the poller's other GitHub stages; a repo whose listing fails keeps
+its rows unchanged until the next refresh. When an operator closes a follow-up issue from the
+follow-up dispatch loop, its row closes at once; other issues nwf closes or sees closed wait for the
+next refresh.
