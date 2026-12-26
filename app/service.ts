@@ -13,7 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
-import { currentBatchGithub, pollFootprintActuals } from "./batchDispatch.ts";
+import { currentBatchGithub, pollFootprintActuals, recoverUnlinkedBatches } from "./batchDispatch.ts";
 import { pollDeferredRefresh } from "./deferredRefresh.ts";
 import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
@@ -401,6 +401,12 @@ async function pollOncePass(
     await pollFrictionSweep(data, engine);
   } catch (err) {
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Issue #2036: settle batch runs whose start was interrupted before their process key was recorded.
+  try {
+    await recoverUnlinkedBatches(data, engine);
+  } catch (err) {
+    console.error(`[poller] unlinked batch runs: ${err instanceof Error ? err.message : String(err)}`);
   }
   // Issue #1182: refresh the open intermittent-test issue cache in the background (best-effort,
   // never throws; in-flight reads are shared) so a slow or rate-limited GitHub never stalls the poll.
