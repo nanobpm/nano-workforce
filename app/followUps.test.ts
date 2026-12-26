@@ -108,6 +108,8 @@ function fakeGithub(opts: {
   /** Issue #1308: issues filed by a human with no provenance marker (default: agent-filed). */
   humanIssues?: number[];
   optedIn?: number[];
+  commitsIncomplete?: { readable: number; total: number };
+  comments?: string[];
 }): Fake {
   const closed: string[] = [];
   const calls = { prTexts: 0 };
@@ -117,7 +119,7 @@ function fakeGithub(opts: {
     github: {
       async prTexts() {
         calls.prTexts++;
-        return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt };
+        return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt, ...(opts.commitsIncomplete ? { commitsIncomplete: opts.commitsIncomplete } : {}) };
       },
       async issuesWithProvenance() {
         return (opts.provenance ?? []).map((p) => ({ ...p, createdAt: p.createdAt === undefined ? "2026-12-15T10:00:00Z" : p.createdAt, url: `https://github.com/o/r/issues/${p.number}` }));
@@ -136,9 +138,11 @@ function fakeGithub(opts: {
       async closeIssue(repo, n) {
         closed.push(`${repo}#${n}`);
       },
-      async commentIssue() {},
-      async hasComment() {
-        return false;
+      async commentIssue(repo, n, body) {
+        opts.comments?.push(`${repo}#${n}:${body}`);
+      },
+      async hasComment(_repo, _n, marker) {
+        return (opts.comments ?? []).some((c) => c.includes(marker));
       },
       async isMerged() {
         return true;
@@ -446,6 +450,25 @@ test("#1259 applyReviewDecisions: an unnamed ref is HELD, never silently dispatc
     ["o/r#3", "close"],
     ["o/r#4", "held"],
   ]);
+});
+
+test("#2021 an incomplete commit list harvests what is readable, raises ONE notice and never retries", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    await seedFeature(data, 1, 7);
+    const comments: string[] = [];
+    const fake = fakeGithub({ body: "Closes #1\n\nDeferred-to: #12", commitsIncomplete: { readable: 250, total: 281 }, comments });
+    const { deps: d } = deps(fake);
+    const r1 = await pollFollowUps(data, d);
+    assertEquals(r1.harvested, 1);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+    assertEquals(comments.length, 1);
+    assertStringIncludes(comments[0] ?? "", "250 of this PR's 281 commits");
+    const r2 = await pollFollowUps(data, d);
+    assertEquals(r2.harvested, 0);
+    assertEquals(fake.calls.prTexts, 1);
+    assertEquals(comments.length, 1);
+  });
 });
 
 // ── The pass (harvest → task / dispatch), idempotent ────────────────────────────────────────────

@@ -392,7 +392,17 @@ export interface FollowUpGithub {
   prTexts(
     repo: string,
     number: number,
-  ): Promise<{ title: string; body: string; baseRef: string | null; headRef: string | null; commitMessages: string[]; mergedAt: string | null } | null>;
+  ): Promise<{
+    title: string;
+    body: string;
+    baseRef: string | null;
+    headRef: string | null;
+    commitMessages: string[];
+    mergedAt: string | null;
+    /** Issue #2021: set when the commit list cannot be read in full even past GitHub's 250-commit cap;
+     *  the harvest proceeds with what is readable and raises one notice instead of retrying forever. */
+    commitsIncomplete?: { readable: number; total: number };
+  } | null>;
   /** Issues (in the PR's repo, by trusted authors) carrying a provenance marker naming `prKey` or the
    *  PR's head branch. Candidates only — the caller re-checks the parsed marker. */
   issuesWithProvenance(repo: string, prKey: string, headRef: string | null): Promise<Array<{ number: number; url: string; body: string; createdAt: string | null }>>;
@@ -537,6 +547,7 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       return false;
     }
   }
+  if (texts.commitsIncomplete) await noticeIncompleteCommits(deps, pr, texts.commitsIncomplete);
   const allText = [texts.title, texts.body, ...texts.commitMessages].join("\n\n");
   const parent = followUpParent(data, pr.pr_key, `${texts.title}\n${texts.body}`, texts.baseRef);
 
@@ -652,6 +663,28 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   }
   db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count) VALUES (?, ?, ?)", [pr.pr_key, at, found.size]);
   return true;
+}
+
+/** Issue #2021: marks the one notice posted on a merged PR whose commit list stayed incomplete. */
+export const FOLLOWUP_INCOMPLETE_COMMITS_MARKER = "<!-- nwf:followup-harvest-incomplete-commits -->";
+
+/** Issue #2021: one visible notice (a PR comment, deduped by marker, plus a log line) naming the commits
+ *  the harvest skipped. A failed comment is logged, never retried: the harvest finalizes regardless. */
+async function noticeIncompleteCommits(deps: FollowUpPassDeps, pr: { pr_key: string; repo: string; number: number }, c: { readable: number; total: number }): Promise<void> {
+  const log = deps.log ?? ((m: string) => console.warn(m));
+  const skipped = c.total - c.readable;
+  log(`follow-ups: ${pr.pr_key}: commit list incomplete (${c.readable} of ${c.total} readable); harvesting without ${skipped} commit message(s)`);
+  try {
+    if ((await deps.github.hasComment(pr.repo, pr.number, FOLLOWUP_INCOMPLETE_COMMITS_MARKER)) === true) return;
+    await deps.github.commentIssue(
+      pr.repo,
+      pr.number,
+      `Follow-up harvest: only ${c.readable} of this PR's ${c.total} commits could be read, so follow-up references in the other ${skipped} commit message(s) were skipped. ` +
+        `The PR body, provenance-marked issues and linked issues were harvested. Link any follow-up deferred only in a skipped commit message by hand.\n\n${FOLLOWUP_INCOMPLETE_COMMITS_MARKER}\n<!-- nano-agent -->`,
+    );
+  } catch (err) {
+    log(`follow-ups: ${pr.pr_key}: incomplete-commits notice not posted: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** Pure: the review task's question — what merged and what it deferred. */
