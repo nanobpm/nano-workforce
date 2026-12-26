@@ -142,6 +142,20 @@
       "pollMs": 5000
     },
     {
+      "table": "batch_runs",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "planning"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "release_gates",
       "keyField": "process_key",
       "statusField": "status",
@@ -465,6 +479,10 @@
       "handler": "workers/start-convergence-mcp/worker.ts"
     },
     {
+      "taskType": "pr.batch-plan",
+      "handler": "workers/batch-plan/worker.ts"
+    },
+    {
       "taskType": "pr.triage-fetch",
       "handler": "workers/triage-fetch/worker.ts"
     },
@@ -524,6 +542,7 @@
     "senior:adversarial-review",
     "senior:escalation-steward",
     "senior:friction-analyst",
+    "senior:footprint",
     "senior:triage",
     "senior:triage-assess",
     "senior:triage-video",
