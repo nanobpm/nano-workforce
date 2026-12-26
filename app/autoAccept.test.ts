@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
@@ -248,6 +249,29 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
     assertEquals(started, ["o/r#901@main:true"]);
   });
+});
+
+test("#2021 an auto-accept dispatch stamp survives another handler's rolled-back transaction", async () => {
+  for (const fails of [false, true]) {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      await applyAutoAccept(data, gh, ctx);
+      await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+      let other: { done: Promise<void> } | undefined;
+      const deps = {
+        async start() {
+          other = await openRolledBackTx(data);
+          if (fails) throw new Error("HTTP 502");
+        },
+        log() {},
+      };
+      assertEquals(await pollAutoAcceptFollowUps(data, deps), fails ? 0 : 1);
+      await other?.done;
+      const row = data.source().db.all<{ d: string | null; n: number | null }>("SELECT dispatched_at AS d, dispatch_attempts AS n FROM auto_accept_decisions")[0];
+      assertEquals([row?.d != null, Number(row?.n ?? 0)], fails ? [false, 1] : [true, 0]);
+    });
+  }
 });
 
 test("#1259 auto-accept follow-up already dispatched by another PR's run is retired, never restarted", async () => {

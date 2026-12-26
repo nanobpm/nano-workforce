@@ -23,7 +23,7 @@ import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { startFeature } from "./feature.ts";
 import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
-import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
+import { type FollowUpDispatchDeps, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
@@ -779,20 +779,17 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       // Durably retire an already-handled candidate WITHOUT starting it: stamp it dispatched (it was —
       // by the other run) and keep the reason visible, so no later pass reconsiders it.
       skipped: (c, reason) =>
-        data
-          .source()
-          .db.run(`UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
-      claim: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
-      done: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
+        persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
+      claim: (c) => persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
+      done: (c) => persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
       // Never parked: retried with exponential backoff; the last error stays visible on the row.
       failed: (c, msg) =>
-        data
-          .source()
-          .db.run(
-            "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
-              `dispatch_last_attempt_at = ? ${where}`,
-            [msg, at, c.row.pr_key, c.row.head_sha],
-          ),
+        persistFollowUp(
+          data,
+          "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
+            `dispatch_last_attempt_at = ? ${where}`,
+          [msg, at, c.row.pr_key, c.row.head_sha],
+        ),
     },
   );
 }

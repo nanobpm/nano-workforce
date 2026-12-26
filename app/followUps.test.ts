@@ -47,6 +47,9 @@ import { plans } from "./plan.ts";
 import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
+import followUpsApply from "../workers/followups-apply/worker.ts";
+import { serialSync } from "./serialTx.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const NOW = new Date("2026-12-16T10:00:00Z");
@@ -553,6 +556,68 @@ test("#2021 a permanently undeliverable notice stops being retried when its wind
     assertEquals(posts, 2);
     await pollFollowUps(data, { ...d, now: at(2 * FOLLOWUP_NOTICE_WINDOW_MS) });
     assertEquals(posts, 2);
+  });
+});
+
+/** Wrap every async method so another handler's transaction is OPEN when the call returns, and rolls back
+ *  shortly after: any write the caller then makes outside the write queue joins it and is lost. */
+function underRollbacks<T extends object>(data: DataLayer, target: T): T {
+  return new Proxy(target, {
+    get(t, k) {
+      const fn = Reflect.get(t, k);
+      if (typeof fn !== "function") return fn;
+      return async (...args: unknown[]) => {
+        const out = await Reflect.apply(fn, t, args);
+        await openRolledBackTx(data);
+        return out;
+      };
+    },
+  });
+}
+
+test("#2021 no write of the pass is lost to another handler's rolled-back transaction", async () => {
+  // Harvest, notice (delivered / failed), review claim, then dispatch, skip and close (succeeded / failed).
+  const run = async (hostile: boolean, failing: boolean) => {
+    let state: unknown;
+    await withData(async (data) => {
+      await seedMergedPr(data);
+      await seedFeature(data, 1, 7);
+      const comments: string[] = [];
+      const fake = fakeGithub({ body: "Closes #1\n\nFollow-up: #12, #13, #14", commitsIncomplete: { readable: 250, total: 281 }, comments });
+      // A value-shaped failure, so the wrapper still opens its transaction first.
+      if (failing) fake.github.hasComment = async () => null;
+      const { deps: d, started, instances } = deps(fake);
+      const wrapped: FollowUpPassDeps = hostile
+        ? { ...d, github: underRollbacks(data, d.github), engine: underRollbacks(data, d.engine), dispatch: underRollbacks(data, d.dispatch) }
+        : d;
+      const settle = () => serialSync(() => undefined);
+      const results = [await pollFollowUps(data, wrapped)];
+      await settle();
+      recordReviewDecisions(data, "o/r#7", { dispatch: "#12, #13", hold: "", close: "#14" }, NOW);
+      const issueState = fake.github.issueState;
+      fake.github.issueState = async (repo, n) => (n === 13 ? "closed" : failing ? null : issueState(repo, n));
+      for (const ms of [60_000, 3_600_000]) {
+        results.push(await pollFollowUps(data, { ...wrapped, now: at(ms) }));
+        await settle();
+      }
+      const db = data.source().db;
+      state = { results, started, comments, closed: fake.closed, reads: fake.calls.prTexts, instances: instances.length, rows: followUpsForPr(data, "o/r#7"), harvests: db.all("SELECT * FROM followup_harvests") };
+    });
+    return state;
+  };
+  for (const failing of [false, true]) assertEquals(await run(true, failing), await run(false, failing));
+});
+
+test("#2021 the operator's review decisions survive another handler's rolled-back transaction", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const { deps: d } = deps(fakeGithub({ body: "Follow-up: #12" }));
+    await pollFollowUps(data, d);
+    const processInstanceKey = data.source().db.all<{ k: string }>("SELECT review_process_key AS k FROM followup_harvests")[0]?.k;
+    const other = await openRolledBackTx(data);
+    await followUpsApply({ processInstanceKey, variables: { followupPrKey: "o/r#7", dispatch: "#12" } } as never, { data, log: { info() {} } } as never);
+    await other.done;
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "approved");
   });
 });
 

@@ -27,7 +27,7 @@
 // joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { featureRunsTracking } from "./feature.ts";
-import { type FollowUpDispatchDeps, followUpBackoffMs, runFollowUpDispatches } from "./followUpDispatch.ts";
+import { type FollowUpDispatchDeps, followUpBackoffMs, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import {
   FOLLOW_UP_POLICY_INHERIT,
   FOLLOWUP_POLICIES,
@@ -42,6 +42,7 @@ import { parseIssue } from "./issueParse.ts";
 import { parseClosingIssueNumbers, parseFollowUpRefs, parseLinkedIssueNumbers } from "./operatorFeedback.ts";
 import { plansTracking, type TrackedPlan } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
+import { serialSync } from "./serialTx.ts";
 
 export { FOLLOW_UP_POLICY_INHERIT, FOLLOWUP_POLICIES, type FollowUpPolicy, freezeFollowUpPolicyOntoPr, parseFollowUpPolicy, parseFollowUpRefs, readFollowUpPolicy };
 
@@ -529,7 +530,7 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   if (pr.status === "converged") {
     const last = db.all<{ probed_at: string }>("SELECT probed_at FROM followup_merge_probes WHERE pr_key = ?", [pr.pr_key])[0];
     if (last && now.getTime() - Date.parse(last.probed_at) < FOLLOWUP_MERGE_PROBE_MS) return false;
-    db.run("INSERT INTO followup_merge_probes (pr_key, probed_at) VALUES (?, ?) ON CONFLICT(pr_key) DO UPDATE SET probed_at = excluded.probed_at", [pr.pr_key, at]);
+    await persistFollowUp(data, "INSERT INTO followup_merge_probes (pr_key, probed_at) VALUES (?, ?) ON CONFLICT(pr_key) DO UPDATE SET probed_at = excluded.probed_at", [pr.pr_key, at]);
     if (!(await deps.github.isMerged(pr.pr_key))) return false;
   }
   const texts = await deps.github.prTexts(pr.repo, pr.number);
@@ -544,7 +545,7 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
     if (!Number.isFinite(mergedMs)) throw new Error("PR merge time unreadable");
     const started = db.all("SELECT 1 FROM followups WHERE pr_key = ? LIMIT 1", [pr.pr_key]).length > 0;
     if (!started && now.getTime() - mergedMs > HARVEST_WINDOW_MS) {
-      db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES (?, ?, 0, 1)", [pr.pr_key, at]);
+      await persistFollowUp(data, "INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES (?, ?, 0, 1)", [pr.pr_key, at]);
       return false;
     }
   }
@@ -639,7 +640,8 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
         parentCount: followUpParentCount(data, parent),
       });
     }
-    db.run(
+    await persistFollowUp(
+      data,
       "INSERT OR IGNORE INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, epic_key, depth, policy, status, reason, " +
         "base_branch, converge, auto_merge, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       [
@@ -665,7 +667,7 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   // comment and never posted for a harvest that is retried; `deliverIncompleteNotices` posts it.
   const notice = texts.commitsIncomplete ? incompleteCommitsNotice(texts.commitsIncomplete) : null;
   if (texts.commitsIncomplete) log(`follow-ups: ${pr.pr_key}: commit list incomplete (${texts.commitsIncomplete.readable} of ${texts.commitsIncomplete.total} readable); harvested without the rest`);
-  db.run("INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, incomplete_notice) VALUES (?, ?, ?, ?)", [pr.pr_key, at, found.size, notice]);
+  await persistFollowUp(data, "INSERT OR IGNORE INTO followup_harvests (pr_key, harvested_at, followup_count, incomplete_notice) VALUES (?, ?, ?, ?)", [pr.pr_key, at, found.size, notice]);
   return true;
 }
 
@@ -687,27 +689,27 @@ export const FOLLOWUP_NOTICE_WINDOW_MS = 7 * 24 * 60 * 60_000;
  *  harvest. It posts only once the marker is CONFIRMED absent, so a lost response never duplicates it;
  *  an unreadable scan or a failed post is logged and retried with backoff until the window closes. */
 async function deliverIncompleteNotices(data: DataLayer, github: FollowUpGithub, now: Date, log: (m: string) => void): Promise<void> {
-  const db = data.source().db;
-  const pending = db.all<{ pr_key: string; harvested_at: string; incomplete_notice: string; incomplete_notice_attempts: number | null; incomplete_notice_last_at: string | null }>(
+  // Queued read: it must never act on a harvest another handler's open transaction could still roll back.
+  const pending = await serialSync(() => data.source().db.all<{ pr_key: string; harvested_at: string; incomplete_notice: string; incomplete_notice_attempts: number | null; incomplete_notice_last_at: string | null }>(
     "SELECT pr_key, harvested_at, incomplete_notice, incomplete_notice_attempts, incomplete_notice_last_at FROM followup_harvests WHERE incomplete_notice IS NOT NULL",
-  );
+  ));
   for (const n of pending) {
     const attempts = Number(n.incomplete_notice_attempts ?? 0);
     const last = Date.parse(n.incomplete_notice_last_at ?? "");
     if (Number.isFinite(last) && now.getTime() - last < followUpBackoffMs(attempts)) continue;
-    const settle = () => db.run("UPDATE followup_harvests SET incomplete_notice = NULL WHERE pr_key = ?", [n.pr_key]);
+    const settle = () => persistFollowUp(data, "UPDATE followup_harvests SET incomplete_notice = NULL WHERE pr_key = ?", [n.pr_key]);
     try {
       const pr = parsePr(n.pr_key);
       if (!pr) throw new Error("unparseable PR key");
       const posted = await github.hasComment(pr.repo, pr.number, FOLLOWUP_INCOMPLETE_COMMITS_MARKER);
       if (posted === null) throw new Error("PR comments unreadable");
       if (!posted) await github.commentIssue(pr.repo, pr.number, n.incomplete_notice);
-      settle();
+      await settle();
     } catch (err) {
       const giveUp = attempts > 0 && now.getTime() - Date.parse(n.harvested_at) >= FOLLOWUP_NOTICE_WINDOW_MS;
       log(`follow-ups: ${n.pr_key}: incomplete-commits notice not posted (${giveUp ? "giving up" : "will retry"}): ${err instanceof Error ? err.message : String(err)}`);
-      if (giveUp) settle();
-      else db.run("UPDATE followup_harvests SET incomplete_notice_attempts = ?, incomplete_notice_last_at = ? WHERE pr_key = ?", [attempts + 1, now.toISOString(), n.pr_key]);
+      if (giveUp) await settle();
+      else await persistFollowUp(data, "UPDATE followup_harvests SET incomplete_notice_attempts = ?, incomplete_notice_last_at = ? WHERE pr_key = ?", [attempts + 1, now.toISOString(), n.pr_key]);
     }
   }
 }
@@ -757,7 +759,7 @@ async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, cl
       continue;
     }
     if (found !== undefined) {
-      db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
+      await persistFollowUp(data, "UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [
         String(found),
         pr_key,
         review_claimed_at,
@@ -766,7 +768,7 @@ async function reconcileReviewClaims(data: DataLayer, deps: FollowUpPassDeps, cl
     }
     const age = clock().getTime() - Date.parse(review_claimed_at);
     if (!Number.isFinite(age) || age >= FOLLOWUP_REVIEW_RECONCILE_GRACE_MS) {
-      db.run("UPDATE followup_harvests SET review_claimed_at = NULL WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [pr_key, review_claimed_at]);
+      await persistFollowUp(data, "UPDATE followup_harvests SET review_claimed_at = NULL WHERE pr_key = ? AND review_claimed_at = ? AND review_process_key IS NULL", [pr_key, review_claimed_at]);
     }
   }
 }
@@ -800,7 +802,7 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: (
   let opened = 0;
   for (const { pr_key } of pending) {
     const claimedAt = clock().toISOString();
-    const claim = db.run("UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
+    const claim = await persistFollowUp(data, "UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
     if (claim.changes === 0) continue;
     const rows = followUpsForPr(data, pr_key).filter((r) => r.status === "review");
     const pr = parsePr(pr_key);
@@ -817,7 +819,7 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: (
           close: "",
         },
       });
-      db.run("UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ?", [String(created.processInstanceKey), pr_key]);
+      await persistFollowUp(data, "UPDATE followup_harvests SET review_process_key = ? WHERE pr_key = ?", [String(created.processInstanceKey), pr_key]);
       opened++;
     } catch (err) {
       // Keep the claim: the reconcile above adopts the instance if the start landed, or releases the
@@ -1023,21 +1025,22 @@ async function dispatchApproved(
         }
         return null;
       },
-      claim: (c) => db.run(`UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
+      claim: (c) => persistFollowUp(data, `UPDATE followups SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.issue_ref]),
       // Record the issue as started only AFTER a successful start (or replay recovery): a failed start
       // must not permanently skip a sibling approval of the same issue that could succeed.
-      done: (c) => {
+      done: async (c) => {
         startedThisPass.add(c.issueRef.toLowerCase());
-        db.run(`UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
+        await persistFollowUp(data, `UPDATE followups SET status = 'dispatched', dispatched_at = ?, updated_at = ? ${where}`, [at, at, c.row.pr_key, c.row.issue_ref]);
       },
-      skipped: (c, reason) => {
+      skipped: (c, reason) => serialSync(() => {
         // The probe stays side-effect-free (a timed-out probe is not cancelled and may finish after a
         // later pass dispatched the row); the requeue happens here, only for a probe that returned in time.
         if (reason.startsWith(REQUEUED)) requeueForReview(data, c.row.pr_key, c.row.issue_ref, reason.slice(REQUEUED.length), at);
         else setStatus(data, c.row.pr_key, c.row.issue_ref, "skipped", reason, at);
-      },
+      }),
       failed: (c, msg) =>
-        db.run(
+        persistFollowUp(
+          data,
           `UPDATE followups SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, dispatch_last_attempt_at = ?, updated_at = ? ${where}`,
           [msg, at, at, c.row.pr_key, c.row.issue_ref],
         ),
@@ -1064,13 +1067,11 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
       if (!r.closed_on_github_at) {
         const skip = await actionIneligibility(data, github, planDelivery, configured, r.issue_ref, r.pr_key);
         if (skip !== null) {
-          setStatus(data, r.pr_key, r.issue_ref, "skipped", skip, now.toISOString());
+          await serialSync(() => setStatus(data, r.pr_key, r.issue_ref, "skipped", skip, now.toISOString()));
           continue;
         }
         await github.closeIssue(parsed.repo, parsed.number);
-        data
-          .source()
-          .db.run("UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
+        await persistFollowUp(data, "UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
       }
       // Issue #1413: a retry after the close checkpoint may follow a comment that LANDED but whose
       // response was lost (the host died before the status write). The per-row marker makes the
@@ -1079,17 +1080,16 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
       const posted = r.closed_on_github_at ? await github.hasComment(parsed.repo, parsed.number, marker) : false;
       if (posted === null) throw new Error(`could not read the comments of ${r.issue_ref} to check for an earlier close comment`);
       if (!posted) await github.commentIssue(parsed.repo, parsed.number, `Closed by the operator from the follow-up review of ${r.pr_key}.\n\n${marker}\n<!-- nano-agent -->`);
-      setStatus(data, r.pr_key, r.issue_ref, "closed", "closed by the operator", now.toISOString());
+      await serialSync(() => setStatus(data, r.pr_key, r.issue_ref, "closed", "closed by the operator", now.toISOString()));
       closed++;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const at = now.toISOString();
-      data
-        .source()
-        .db.run(
-          "UPDATE followups SET close_attempts = COALESCE(close_attempts, 0) + 1, close_error = ?, close_last_attempt_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?",
-          [msg, at, at, r.pr_key, r.issue_ref],
-        );
+      await persistFollowUp(
+        data,
+        "UPDATE followups SET close_attempts = COALESCE(close_attempts, 0) + 1, close_error = ?, close_last_attempt_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?",
+        [msg, at, at, r.pr_key, r.issue_ref],
+      );
       log(`follow-ups: closing ${r.issue_ref} failed: ${msg}`);
     }
   }
