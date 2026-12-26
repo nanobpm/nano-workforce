@@ -47,8 +47,10 @@ function memApp(rows: any[], userTaskRows: any[] = [], deliveryRows: any[] = [])
       },
     };
   };
-  return { data: { table: withTrackingViews(table) }, log: noopLog() } as any as AppApi;
+  return { data: { table: withTrackingViews(table), open: () => ({ query: noFootprints }) }, log: noopLog() } as any as AppApi;
 }
+/** The one SQL read `/status` makes directly: the batch-dispatch footprint totals (issue #1291). */
+const noFootprints = async () => [{ compared: 0, hits: 0, actual: 0, predicted: 0 }];
 
 function input(headers: Record<string, string> = {}) {
   return {
@@ -688,6 +690,7 @@ test("PR #950 review: a legacy row whose policy the engine proved is hydrated on
   const app: any = memApp(rows);
   const writes: unknown[][] = [];
   app.data.open = () => ({
+    query: noFootprints,
     exec: async (sql: string, params: unknown[]) => {
       assert(/WHERE "pr_key" = \? AND "process_key" = \? AND "merge_requested" IS NULL$/.test(sql), "guarded write-back");
       writes.push(params);
@@ -712,6 +715,7 @@ test("PR #950 review: hydration never overwrites a concurrently stamped approval
   const app: any = memApp(rows);
   const sqls: string[] = [];
   app.data.open = () => ({
+    query: noFootprints,
     exec: async (sql: string) => {
       sqls.push(sql);
       return { changed: 1 };
