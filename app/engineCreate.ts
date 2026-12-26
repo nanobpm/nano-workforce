@@ -24,8 +24,8 @@ export const ENGINE_BACKPRESSURE_BACKOFF_MS = 60_000;
  *  absence is trusted as "never created". A search earlier than this may simply lag the commit. */
 export const CREATE_TAG_SETTLE_MS = 2 * 60_000;
 
-/** How far before a create intent's timestamp the instance search starts (clock skew between the app
- *  host and the engine, plus the time between stamping the intent and the engine's commit). */
+/** How far the instance search reaches before a create intent's timestamp, and past its upper bound
+ *  (clock skew between the app host and the engine, plus the time between stamping the intent and the engine's commit). */
 export const CREATE_TAG_START_SLACK_MS = 5 * 60_000;
 
 /** Page size of the bounded instance walk, and the most pages it reads before giving up. A walk that
@@ -108,10 +108,12 @@ export function newCreateTag(): string {
 }
 
 /** Where to look for a create: the instances of one process definition, started on or after
- *  `startedAfterMs` — or, with no timestamp (a legacy intent), every ACTIVE one. */
+ *  `startedAfterMs` — or, with no timestamp (a legacy intent), every ACTIVE one. `startedBeforeMs`, the
+ *  latest the create can have committed, keeps later instances out of the bounded walk. */
 export interface CreatedInstanceScope {
   readonly processDefinitionId: string;
   readonly startedAfterMs: number | null;
+  readonly startedBeforeMs?: number;
 }
 
 /** The keys of every instance in `scope` seeded with `name = tag` (issue #1963). `undefined` = cannot
@@ -127,10 +129,11 @@ export async function findTaggedInstances(
   name: string,
   tag: string,
 ): Promise<string[] | undefined> {
+  const before = scope.startedBeforeMs === undefined ? {} : { $lte: new Date(scope.startedBeforeMs + CREATE_TAG_START_SLACK_MS).toISOString() };
   const filter =
     scope.startedAfterMs === null
       ? { processDefinitionId: scope.processDefinitionId, state: "ACTIVE" as const }
-      : { processDefinitionId: scope.processDefinitionId, startDate: { $gte: new Date(scope.startedAfterMs - CREATE_TAG_START_SLACK_MS).toISOString() } };
+      : { processDefinitionId: scope.processDefinitionId, startDate: { $gte: new Date(scope.startedAfterMs - CREATE_TAG_START_SLACK_MS).toISOString(), ...before } };
   const candidates: string[] = [];
   let after: string | undefined;
   let total = 0;

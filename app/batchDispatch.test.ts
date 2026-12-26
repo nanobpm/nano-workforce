@@ -214,6 +214,25 @@ test("the recovery search never scans the engine's whole variable store", async 
   });
 });
 
+test("batches started later are not searched, so they can't keep an interrupted run planning", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, key } = await interruptedStart(app, true);
+    await ageRuns(app);
+    await app.advanceTime(HOUR);
+    await begin(app, { issues: `${REPO}#2` });
+    const searched: (string | undefined)[] = [];
+    const engine: Parameters<typeof recoverUnlinkedBatches>[1] = {
+      searchProcessInstancesPage: (q) => app.engine.searchProcessInstancesPage(q),
+      searchVariables: (f) => {
+        searched.push(f.processInstanceKey);
+        return app.engine.searchVariables(f);
+      },
+    };
+    assertEquals(await recoverUnlinkedBatches(app.db, engine), 1);
+    assertEquals([(await readBatch(app.db, runId))?.processInstanceKey, searched], [key, [key]]);
+  });
+});
+
 test("a footprint agent that never answers fails the run at its SLA", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const { runId } = await startBatch({ data: app.db, engine: app.engine, github: stubGithub(), origin: "http://localhost", agentSlaTimeout: "PT5M" }, { issues: `${REPO}#1` });

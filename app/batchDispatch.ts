@@ -369,7 +369,10 @@ export async function recoverUnlinkedBatches(data: DataLayer, engine: Parameters
   let recovered = 0;
   for (const { run_id: runId, created_at: createdAt } of unlinked) {
     try {
-      const found = await findTaggedInstances(engine, { processDefinitionId: BATCH_PROCESS_ID, startedAfterMs: Date.parse(createdAt) }, "batchRunId", runId);
+      // Bounded on both sides: batches started later must not push the walk over its page limit.
+      const startedAfterMs = Date.parse(createdAt);
+      const scope = { processDefinitionId: BATCH_PROCESS_ID, startedAfterMs, startedBeforeMs: startedAfterMs + UNLINKED_AFTER_MS };
+      const found = await findTaggedInstances(engine, scope, "batchRunId", runId);
       if (found === undefined) continue; // cannot tell: never read as "no process"
       const key = found[0];
       const changed = await serialSection(async () => {
