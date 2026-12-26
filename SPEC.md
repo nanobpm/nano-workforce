@@ -1225,8 +1225,9 @@ each escalation names the limit that fired:
   checkpoint in a process-scoped variable of that name: without the input, a later round would inherit
   the ref of a run that already finished (issue #2039; `npm run check:agent-definitions` enforces it).
   Only `implement-task`, the merge-loop's `fix-ci` / `rebase` and delivery-graph agent nodes resume; all
-  others pass `null`. Before a resume, `pr.verify-checkpoint` re-checks the ref and drops it on a
-  confirmed 404; if GitHub or the repository cannot be read, the checkpoint is kept.
+  others pass `null`. Before a resume, `pr.verify-checkpoint` re-checks the ref and drops it only
+  when the repository is readable and has no such ref; if GitHub or the repository cannot be read
+  (including a 404 for lost access), the checkpoint is kept.
 
 - **Mechanism.** Every process start that hosts an external agent task seeds the validated
   `agentSlaTimeout` process variable (`app/agentSla.ts` `AGENT_SLA_TIMEOUT`, env

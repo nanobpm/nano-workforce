@@ -1,9 +1,10 @@
 // pr.verify-checkpoint — re-checks a WIP checkpoint just before a resumed agent task gets it (issue #2039).
 //
 // The budget verdict that cancelled the previous run named the ref, but the harness deletes it once that
-// run finalizes. A confirmed 404 drops the checkpoint (`verifiedCheckpoint: null`), so the agent starts
-// fresh instead of fetching a dead ref. Anything undetermined keeps it: a GitHub blip must neither discard
-// unfinished work nor block the retry.
+// run finalizes. A ref confirmed gone from a readable repository drops the checkpoint
+// (`verifiedCheckpoint: null`), so the agent starts fresh instead of fetching a dead ref. Anything
+// undetermined keeps it: a GitHub blip or lost repository access must neither discard unfinished work nor
+// block the retry.
 import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { wipCheckpointExists } from "../../app/wipCheckpoint.ts";
