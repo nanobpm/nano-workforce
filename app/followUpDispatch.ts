@@ -1,7 +1,17 @@
 // The ONE replay-safe follow-up dispatch loop (issue #1259), shared by the harvested follow-ups
 // (app/followUps.ts) and the auto-accept follow-up (app/autoAccept.ts `pollAutoAcceptFollowUps`) —
-// one implementation of backoff, claim-before-start, and replay recovery. Leaf module (no app imports)
-// so both callers can depend on it without an import cycle.
+// one implementation of backoff, claim-before-start, and replay recovery. Leaf module (it imports only
+// the write queue) so both callers can depend on it without an import cycle.
+import type { DataLayer } from "@nanobpm/urban";
+import { serialSync } from "./serialTx.ts";
+
+/** ONE follow-up write of a poller pass, committed through the process-wide write queue (PR #2022
+ *  review): the pass shares its SQLite connection with every handler, so an unqueued write made while a
+ *  `serialTx` is suspended joins that transaction and is lost when it rolls back. GitHub/engine I/O stays
+ *  outside the queue. */
+export function persistFollowUp(data: DataLayer, sql: string, params: Array<string | number | null>): Promise<{ changes: number }> {
+  return serialSync(() => ({ changes: Number(data.source().db.run(sql, params).changes) }));
+}
 
 export interface FollowUpDispatchDeps {
   /** Start the follow-up run (admission + `startFeature`). Injectable for tests. `epicKey` is the epic
@@ -80,10 +90,11 @@ export async function runFollowUpDispatches<T extends DispatchCandidate>(
     probeTimeoutMs?: number;
     eligible?(c: T): Promise<boolean>;
     skip?(c: T): Promise<string | null>;
-    claim(c: T): void;
-    done(c: T): void;
-    skipped?(c: T, reason: string): void;
-    failed(c: T, msg: string): void;
+    /** The writes are awaited, so a caller can commit them through the write queue (`serialSync`). */
+    claim(c: T): unknown;
+    done(c: T): unknown;
+    skipped?(c: T, reason: string): unknown;
+    failed(c: T, msg: string): unknown;
   },
 ): Promise<number> {
   const log = deps.log ?? ((m: string) => console.warn(m));
@@ -94,10 +105,10 @@ export async function runFollowUpDispatches<T extends DispatchCandidate>(
     // has a terminal state, else flag it ONCE (first attempt) and never retry it — it never gates or
     // delays a valid sibling and never re-fails every tick.
     if (!isFollowUpIssueRef(c.issueRef)) {
-      if (ops.skipped) ops.skipped(c, "no issue reference");
+      if (ops.skipped) await ops.skipped(c, "no issue reference");
       else if (c.attempts === 0) {
         log(`${c.label}: no issue reference — not dispatched`);
-        ops.failed(c, "no issue reference");
+        await ops.failed(c, "no issue reference");
       }
       continue;
     }
@@ -106,23 +117,23 @@ export async function runFollowUpDispatches<T extends DispatchCandidate>(
     try {
       if (ops.eligible && !(await withProbeTimeout(ops.eligible(c), ms, "eligibility"))) continue;
       if (c.claimedAt && deps.launchedSince && (await withProbeTimeout(deps.launchedSince(c.issueRef, c.claimedAt), ms, "launch"))) {
-        ops.done(c);
+        await ops.done(c);
         dispatched++;
         continue;
       }
       const why = ops.skip ? await withProbeTimeout(ops.skip(c), ms, "skip") : null;
       if (why !== null) {
-        ops.skipped?.(c, why);
+        await ops.skipped?.(c, why);
         continue;
       }
-      ops.claim(c);
+      await ops.claim(c);
       await deps.start(c.issueRef, c.baseBranch, c.autoMerge, c.converge, c.epicKey ?? null);
-      ops.done(c);
+      await ops.done(c);
       dispatched++;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log(`${c.label} failed to start: ${msg}`);
-      ops.failed(c, msg);
+      await ops.failed(c, msg);
     }
   }
   return dispatched;
