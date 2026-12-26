@@ -16,13 +16,35 @@ const s = (v: unknown): string => (typeof v === "string" ? v : "");
 
 type RestApi = (method: string, path: string, body?: Record<string, unknown>) => Promise<unknown>;
 
+/** GitHub's "list commits on a pull request" endpoint returns at most this many commits. */
+export const PR_COMMITS_ENDPOINT_CAP = 250;
+
+/** Issue #2021: every commit message between `base` and `head` via the paged compare endpoint (not
+ *  capped at 250); null when a page is unreadable. Stops at `total` or a short page. */
+async function compareCommitMessages(api: RestApi, repo: string, base: string, head: string, total: number): Promise<string[] | null> {
+  const out: string[] = [];
+  try {
+    for (let page = 1; out.length < total && page <= Math.ceil(total / 100) + 1; page++) {
+      const res = await api("GET", `repos/${repo}/compare/${base}...${head}?per_page=100&page=${page}`);
+      if (!isRecord(res) || !Array.isArray(res.commits)) return out.length > 0 ? out : null;
+      for (const c of res.commits) if (isRecord(c) && isRecord(c.commit)) out.push(s(c.commit.message));
+      if (res.commits.length < 100) break;
+    }
+  } catch {
+    return out.length > 0 ? out : null;
+  }
+  return out;
+}
+
 export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) => Promise<boolean>, api: RestApi = githubRestApi(token)): FollowUpGithub {
   return {
     async prTexts(repo, number) {
       const pr = await api("GET", `repos/${repo}/pulls/${number}`);
       if (!isRecord(pr)) return null;
       // FAIL on a partial commit list: the caller finalizes the harvest, so a truncated list (an
-      // unreadable page, or GitHub's 250-commit cap on this endpoint) would lose follow-ups forever.
+      // unreadable page) would lose follow-ups forever. GitHub's pull-request commits endpoint caps
+      // at 250 commits (issue #2021), so a larger PR is re-read through the paged compare endpoint;
+      // only a list that STILL cannot be read in full is returned flagged `commitsIncomplete`.
       const commitMessages: string[] = [];
       for (let page = 1; page <= 10; page++) {
         const res = await api("GET", `repos/${repo}/pulls/${number}/commits?per_page=100&page=${page}`);
@@ -30,10 +52,28 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
         for (const c of res) if (isRecord(c) && isRecord(c.commit)) commitMessages.push(s(c.commit.message));
         if (res.length < 100) break;
       }
-      if (typeof pr.commits !== "number" || pr.commits !== commitMessages.length) {
+      const total = typeof pr.commits === "number" ? pr.commits : null;
+      let messages = commitMessages;
+      let commitsIncomplete: { readable: number; total: number } | null = null;
+      if (total !== null && total > PR_COMMITS_ENDPOINT_CAP && commitMessages.length === PR_COMMITS_ENDPOINT_CAP) {
+        const baseSha = isRecord(pr.base) ? s(pr.base.sha) : "";
+        const headSha = isRecord(pr.head) ? s(pr.head.sha) : "";
+        const viaCompare = baseSha && headSha ? await compareCommitMessages(api, repo, baseSha, headSha, total) : null;
+        if (viaCompare && viaCompare.length === total) messages = viaCompare;
+        else commitsIncomplete = { readable: Math.max(commitMessages.length, viaCompare?.length ?? 0), total };
+        if (commitsIncomplete && viaCompare && viaCompare.length > commitMessages.length) messages = viaCompare;
+      } else if (total === null || total !== commitMessages.length) {
         throw new Error(`follow-up commit listing is incomplete (${commitMessages.length} of ${String(pr.commits)} commits readable)`);
       }
-      return { title: s(pr.title), body: s(pr.body), baseRef: isRecord(pr.base) ? s(pr.base.ref) || null : null, headRef: isRecord(pr.head) ? s(pr.head.ref) || null : null, commitMessages, mergedAt: s(pr.merged_at) || null };
+      return {
+        title: s(pr.title),
+        body: s(pr.body),
+        baseRef: isRecord(pr.base) ? s(pr.base.ref) || null : null,
+        headRef: isRecord(pr.head) ? s(pr.head.ref) || null : null,
+        commitMessages: messages,
+        mergedAt: s(pr.merged_at) || null,
+        ...(commitsIncomplete ? { commitsIncomplete } : {}),
+      };
     },
     async issuesWithProvenance(repo, prKey, headRef) {
       const terms = [`"pr=${prKey}"`, ...(headRef ? [`"branch=${headRef}"`] : [])].join(" OR ");

@@ -13,6 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { pollDeferredRefresh } from "./deferredRefresh.ts";
 import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
@@ -45,6 +46,7 @@ import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewWaiterRefs, trackedPrRefs, workforceOwnedProcessKeys } from "./prProjection.ts";
 import { prsTracking } from "./prSubmit.ts";
+import { currentReleaseGateGithub } from "./releaseGate.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
@@ -357,6 +359,14 @@ async function pollOncePass(
     }
   }
   if (github) await pollGithubFollowUps(data, engine, token);
+  // Issue #2025: reconcile the Deferred page with GitHub on a slow cadence, independent of release gates.
+  if (github) {
+    try {
+      await withGithubStage("deferred-refresh", () => pollDeferredRefresh(data.source().db, currentReleaseGateGithub()));
+    } catch (err) {
+      console.error(`[poller] deferred refresh: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
