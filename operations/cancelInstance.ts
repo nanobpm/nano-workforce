@@ -41,7 +41,8 @@ import type { AppApi } from "@nanobpm/urban";
 import { cancelInstanceReconciling } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
-import { repoAccess, requireOperator } from "../app/identity.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
+import { recordOperatorAction, repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { parseIssue } from "../app/issueParse.ts";
 import { parsePr } from "../app/prParse.ts";
@@ -86,7 +87,7 @@ export default defineOperation("cancelInstance", async ({ req, body, caller }, a
     app.log.warn("cancelInstance rejected: missing/invalid shared secret");
     return { status: 401, body: { error: "unauthorized" } };
   }
-  return cancelTrackedRun(app, body, "/actions/cancel", caller);
+  return cancelTrackedRun(app, body, "/actions/cancel", caller, declaredAgentOf(req, app.log));
 });
 
 const REPO_RE = /^[^/\s]+\/[^/\s]+$/;
@@ -198,6 +199,8 @@ export async function cancelTrackedRun(
   body: unknown,
   door: string,
   caller?: Caller,
+  /** Issue #2024: the agent id the request declared — recorded with the command, never trusted. */
+  declaredAgent: string | null = null,
 ): Promise<{ status: number; body: CancelInstanceResponse }> {
   if (!app.data) {
     app.log.warn("cancelInstance: no data source configured — cannot reconcile the record");
@@ -465,8 +468,24 @@ export async function cancelTrackedRun(
       state: result.state,
       reconciled,
     });
+    await recordOperatorAction(app.data, {
+      command: door === "/actions/cancel-pr" ? "cancel-pr" : "cancel",
+      subjectKey: cancelledSubjectKey(resolvedRecord?.row, processInstanceKey),
+      caller,
+      declaredAgent,
+    });
     return { status: 200, body: responseBody };
   });
+}
+
+/** The subject a cancel is recorded under (issue #2024): the run's own key (a PR, plan, feature or
+ *  delivery run key) when the tracked record carries one, else the engine instance key. */
+function cancelledSubjectKey(row: Record<string, unknown> | undefined, processInstanceKey: string): string {
+  for (const col of ["pr_key", "plan_key", "feature_key", "run_key"]) {
+    const v = row?.[col];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return processInstanceKey;
 }
 
 

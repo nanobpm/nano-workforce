@@ -16,11 +16,12 @@
 import { acknowledgeVia } from "../app/acknowledge.ts";
 import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { requireOperator } from "../app/identity.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
-export default defineOperation("acknowledgeDone", async ({ body, caller }, app) => {
+export default defineOperation("acknowledgeDone", async ({ body, caller, req }, app) => {
   // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
   const operator = requireOperator(caller);
   if (!operator.ok) return { status: operator.status, body: operator.body };
@@ -34,5 +35,5 @@ export default defineOperation("acknowledgeDone", async ({ body, caller }, app) 
   const featureKey = pickKey(body, "featureKey");
   if (!featureKey) return { status: 400, body: { ok: false, error: "featureKey is required" } };
 
-  return acknowledgeVia(app, ACK_SURFACES.feature, featureKey);
+  return acknowledgeVia(app, ACK_SURFACES.feature, featureKey, { caller, declaredAgent: declaredAgentOf(req, app.log) });
 });

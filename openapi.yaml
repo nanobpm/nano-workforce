@@ -202,6 +202,10 @@ components:
           type: string
           nullable: true
           description: "Who submitted this PR's convergence loop (issue #1189): the verified caller's username or client id. Null when auth is disabled, the run predates it, or the PR came from a feature/epic (see the run's own submittedBy)."
+        declaredAgent:
+          type: string
+          nullable: true
+          description: "The agent id the submitter DECLARED with the X-Nano-Agent-Id header (issue #2024), shown as 'agent (declared)'. A self-declared claim, never verified and never used for authorization; null when none was sent."
         prKey:
           type: string
         repo:
@@ -461,6 +465,10 @@ components:
           type: string
           nullable: true
           description: "Who submitted the run (issue #1189): the verified caller's username or client id. Null when auth is disabled or the run predates it."
+        declaredAgent:
+          type: string
+          nullable: true
+          description: "The agent id the submitter DECLARED with the X-Nano-Agent-Id header (issue #2024), shown as 'agent (declared)'. A self-declared claim, never verified and never used for authorization; null when none was sent."
         kind:
           type: string
           enum: [feature, epic, pr, delivery]
@@ -1376,6 +1384,10 @@ components:
           type: string
           nullable: true
           description: "Who submitted the origin request (issue #1189): the verified caller's username or client id. Null when auth is disabled or the run predates it."
+        declaredAgent:
+          type: string
+          nullable: true
+          description: "The agent id the submitter DECLARED with the X-Nano-Agent-Id header (issue #2024), shown as 'agent (declared)'. A self-declared claim, never verified and never used for authorization; null when none was sent."
         processInstanceKey:
           type: string
           nullable: true
@@ -1516,6 +1528,29 @@ components:
           description: "The round the PR converged on (its latest converged round); null while unconverged (issue #1948)."
         reviewMetrics:
           $ref: "#/components/schemas/PrReviewMetrics"
+        declaredAgent:
+          type: string
+          nullable: true
+          description: "The agent id this PR's convergence-loop submitter DECLARED with the X-Nano-Agent-Id header (issue #2024), shown as 'agent (declared)'. A self-declared claim, never verified."
+        operatorActions:
+          type: array
+          description: "Operator commands recorded against this PR (issue #2024): cancel, cancel-pr and acknowledge, with the verified actor and the declared agent id, if any."
+          items:
+            type: object
+            additionalProperties: false
+            required: [command, actor, declaredAgent, at]
+            properties:
+              command:
+                type: string
+              actor:
+                type: string
+                description: "The verified attribution (the principal, or `operator` with auth disabled)."
+              declaredAgent:
+                type: string
+                nullable: true
+                description: "The agent id the request DECLARED (X-Nano-Agent-Id); a claim, not a credential."
+              at:
+                type: string
     PrReviewMetrics:
       type: object
       description: "Per-PR review metrics (issue #1948): findings per reviewed head split nit vs. fix, the nit share, and rounds to converge. Derived from the same review-comment read the churn guard uses."

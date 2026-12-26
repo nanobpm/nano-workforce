@@ -11,6 +11,7 @@
 // when NANO_PR_WEBHOOK_SECRET is set, callers must present it via the x-hook-secret header.
 import { pickKey } from "../app/apiShape.ts";
 import { fetchReviewFindingHistory } from "../app/github.ts";
+import { declaredSubmitterOf, operatorActionsFor } from "../app/identity.ts";
 import { prHistory, prKeyForProcess } from "../app/prHistory.ts";
 import { parsePr } from "../app/prParse.ts";
 import { reviewMetrics } from "../app/reviewGuide.ts";
@@ -40,7 +41,8 @@ export default defineOperation("getPrHistory", async ({ query, req }, app) => {
     return { status: 200, body: { prKey: processKeyArg, rounds: [], escalations: [], roundsToConverge: null } };
   }
 
-  const history = await prHistory(app.data, prKey);
+  // Issue #2024: who declared themselves as the submitting agent, and every operator command recorded.
+  const history = { ...(await prHistory(app.data, prKey)), declaredAgent: declaredSubmitterOf(app.data, { kind: "pr", subjectKey: prKey }), operatorActions: operatorActionsFor(app.data, prKey) };
   // Opt-in (issue #1948): per-head findings split nit vs. fix need a GitHub read, so the default
   // DB-only response stays cheap. An unreadable history omits the metrics rather than failing the read.
   if (query.reviewMetrics === "true") {

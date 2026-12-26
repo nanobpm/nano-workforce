@@ -863,6 +863,14 @@ export const WIRE_CONTRACTS = {
     shape:
       '{ epics: Array<{ issue|url: string, baseBranch: string, allowSharedBase?: boolean, confirmDefaultBase?: boolean }>, deps?: Array<{ consumer: string, producer: string, package: string, capabilityRef: string }> }',
   },
+  "X-Nano-Agent-Id": {
+    category: "wire",
+    name: "X-Nano-Agent-Id",
+    owner: "app/declaredAgent.ts (parseDeclaredAgent, consumer); nanobpm/nano-coder (producer)",
+    semantics:
+      "The OPTIONAL declared agent id request header (issue #2024), e.g. `nano-coder:release-steward`. A self-declared CLAIM, never a credential: recorded as its own `declaredAgent` field on submits (run_submitters.declared_agent), escalation answers (task_completions.declared_agent) and operator commands (operator_actions), shown as 'agent (declared)', and named on GitHub comments nwf posts because of the request. It never fills or overrides `submittedBy`/`answeredBy` and never affects authorization, operator checks, escalation ownership or whether an acceptance counts. An invalid value is ignored with a log warning and never fails the request. Consume this ONE header — do not re-declare a synonym.",
+    shape: "X-Nano-Agent-Id: <1-128 chars of [A-Za-z0-9._:/@-]>",
+  },
   "world.checkpoint": {
     category: "wire",
     name: "world.checkpoint",

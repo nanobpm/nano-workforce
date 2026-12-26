@@ -7,6 +7,7 @@
 
 import { completeEscalationAsHuman, escalationTaskGate, taskCompletions } from "../app/agentCompletion.ts";
 import { type AcceptAssessmentIo, acceptAssessment } from "../app/assessmentAcceptance.ts";
+import { declaredAgentOf, withDeclaredAgentLine } from "../app/declaredAgent.ts";
 import { fetchLatestCopilotReview, fetchPrHead, fetchReviewThreads } from "../app/github.ts";
 import { attributionOf, completionActorKind, isAuthenticated } from "../app/identity.ts";
 import { listIssueComments, postIssueComment } from "../app/issuePrLink.ts";
@@ -43,6 +44,9 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
   // The acceptor is the verified caller, never the body; with auth off the body's name (or `operator`).
   const actor = isAuthenticated(caller) ? attributionOf(caller) : str(body.operator) || "operator";
   const token = process.env.GITHUB_TOKEN ?? "";
+  // Issue #2024: the declared agent is recorded and named on the GitHub comment; it never changes who
+  // the acceptor is or whether the acceptance counts.
+  const declaredAgent = declaredAgentOf(req, app.log);
   const io: AcceptAssessmentIo = {
     openTask: async (key) => {
       const row = await userTasks(app.data).get(key);
@@ -74,7 +78,8 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
         ? { status: 403, error: "forbidden: not the assignee, a candidate, or an operator" }
         : { status: 409, error: `cannot verify task ownership: ${denied.reason ?? "task not open on the engine"}` };
     },
-    postComment: (repo, n, text) => postIssueComment(repo, n, text, token, POST_TIMEOUT_MS),
+    // The marker stays the comment's first line, unchanged; the declared agent goes on its own line.
+    postComment: (repo, n, text) => postIssueComment(repo, n, withDeclaredAgentLine(text, declaredAgent), token, POST_TIMEOUT_MS),
     complete: async (key, task, variables, acceptor) => {
       const r = await completeEscalationAsHuman(app.data, app.engine, {
         userTaskKey: key,
@@ -82,6 +87,7 @@ export default defineOperation("acceptAssessment", async ({ req, body, caller },
         variables,
         ...(task.processInstanceKey ? { processInstanceKey: task.processInstanceKey } : {}),
         caller,
+        declaredAgent,
       });
       if (!r.ok || r.completionId === undefined) return { ok: false, reason: r.reason ?? "not completed" };
       await userTasks(app.data).delete(key).catch(() => undefined);

@@ -27,6 +27,7 @@
 // delegate narrows the validated shape and applies the shared human-completion contract.
 
 import { completeEscalationAsHuman } from "../app/agentCompletion.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
 import { attributionOf } from "../app/identity.ts";
 import { userTasks } from "../app/userTasks.ts";
@@ -34,7 +35,7 @@ import { defineOperation } from "../nano-generated/operations.ts";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-export default defineOperation("completeUserTask", async ({ body, caller }, app) => {
+export default defineOperation("completeUserTask", async ({ body, caller, req }, app) => {
   if (!body || typeof body !== "object") {
     app.log.warn("complete-user-task rejected: missing request body");
     return { status: 400, body: { ok: false, error: "userTaskKey and variables are required" } };
@@ -59,6 +60,8 @@ export default defineOperation("completeUserTask", async ({ body, caller }, app)
     // Issue #1479: a task the read model has not projected is located via the paged engine sweep.
     processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
     caller,
+    // Issue #2024: recorded beside the verified answerer, never in place of it.
+    declaredAgent: declaredAgentOf(req, app.log),
   });
   if (r.ok) {
     // Reconcile this operation's OWN action immediately: drop the read-model row so the Tasks page

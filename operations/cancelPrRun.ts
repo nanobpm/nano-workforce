@@ -10,13 +10,14 @@
 // attach x-hook-secret, so a guard would 401 every button press on a secured deployment. The guarded
 // `/actions/cancel` stays the API/MCP door; this one is excluded from MCP (`x-mcp`).
 
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { requireOperator } from "../app/identity.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 import { cancelTrackedRun } from "./cancelInstance.ts";
 
-export default defineOperation("cancelPrRun", async ({ body, caller }, app) => {
+export default defineOperation("cancelPrRun", async ({ body, caller, req }, app) => {
   // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
   const operator = requireOperator(caller);
   if (!operator.ok) return { status: operator.status, body: operator.body };
-  return cancelTrackedRun(app, body, "/actions/cancel-pr", caller);
+  return cancelTrackedRun(app, body, "/actions/cancel-pr", caller, declaredAgentOf(req, app.log));
 });

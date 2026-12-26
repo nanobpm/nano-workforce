@@ -10,7 +10,7 @@ import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { completeEscalationAsHuman, latestCompletion } from "./agentCompletion.ts";
-import { escalationOwnership } from "./identity.ts";
+import { escalationOwnership, operatorActionsFor, recordOperatorAction } from "./identity.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const engines: WasmEngineClient[] = [];
@@ -176,6 +176,49 @@ test("issue #1944: an operator completes without any ownership lookup (a failing
     const op = { kind: "user" as const, username: "olga", roles: ["operator"], groups: [], claims: {} };
     const ok = await completeEscalationAsHuman(app.db, engine, { userTaskKey, operatorId: "olga", caller: op, variables: { resolution: "answer", answer: "x" } });
     assertEquals(ok.ok, true, JSON.stringify(ok));
+  } finally {
+    await app.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue #2024: an answer and an operator command record the declared agent beside the verified actor", async () => {
+  const dir = testTmpDir("nwf-declared-agent-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const engine = await createWasmEngineClient();
+    engines.push(engine);
+    const userTaskKey = await parkAliceEscalation(engine);
+    const ok = await completeEscalationAsHuman(app.db, engine, {
+      userTaskKey,
+      operatorId: "alice",
+      caller: alice,
+      declaredAgent: "nano-coder:sess-1a2b3c4d",
+      variables: { resolution: "answer", answer: "use v2" },
+    });
+    assertEquals(ok.ok, true, JSON.stringify(ok));
+    const audit = await latestCompletion(app.db, userTaskKey);
+    assert(audit);
+    assertEquals(audit.actor_id, "alice", "the claim never replaces the verified answerer");
+    assertEquals(audit.declared_agent, "nano-coder:sess-1a2b3c4d");
+
+    await recordOperatorAction(app.db, { command: "cancel-pr", subjectKey: "o/r#1", caller: undefined, declaredAgent: "nano-coder:release-steward" });
+    await recordOperatorAction(app.db, { command: "acknowledge", subjectKey: "o/r#1", caller: undefined, declaredAgent: null });
+    const actions = operatorActionsFor(app.db, "o/r#1");
+    assertEquals(
+      actions.map((a) => [a.command, a.actor, a.declaredAgent]),
+      [
+        ["cancel-pr", "operator", "nano-coder:release-steward"],
+        ["acknowledge", "operator", null],
+      ],
+    );
+
+    // The Lineage page's "Declared agents" grid lists only rows that carried a declared agent.
+    const grid = app.db
+      .source()
+      .db.all<{ action: string; verified_actor: string; declared_agent: string }>("SELECT action, verified_actor, declared_agent FROM declared_agent_activity ORDER BY at");
+    assertEquals(grid.map((r) => r.declared_agent).sort(), ["nano-coder:release-steward", "nano-coder:sess-1a2b3c4d"]);
+    assert(grid.some((r) => r.verified_actor === "alice" && r.action.startsWith("answer")));
   } finally {
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });

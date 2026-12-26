@@ -28,7 +28,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
-import { escalationOwnership } from "./identity.ts";
+import { escalationOwnership, withDeclaredAgent } from "./identity.ts";
 import {
   type AdmittedEpic,
   admittedEpics,
@@ -137,6 +137,8 @@ export async function lowerAdmittedSet(
   planKeys: readonly string[],
   env: Record<string, string | undefined> = process.env,
   caller?: Caller,
+  /** Issue #2024: the agent id the request declared (`X-Nano-Agent-Id`); recorded, never trusted. */
+  declaredAgent: string | null = null,
 ): Promise<LoweringResult> {
   // Read the staged epics (for repo/base/issue) and the staged edges (the DAG) for the set.
   const epicByKey = new Map<string, AdmittedEpic>();
@@ -171,7 +173,7 @@ export async function lowerAdmittedSet(
     // already running keeps its original submitter (startPlan short-circuits before writing it). An
     // internal launch with no caller CLEARS the attribution rather than inheriting a previous
     // launch's submitter (issue #1940); startPlan persists it before the instance exists.
-    const ownership = caller === undefined ? undefined : escalationOwnership(caller, parsed.repo);
+    const ownership = caller === undefined ? undefined : withDeclaredAgent(escalationOwnership(caller, parsed.repo), declaredAgent);
     await startPlan(data, engine, parsed, staged.base_branch, {
       readinessProbes: gate?.probes,
       probeTimeout: gate?.probeTimeout,

@@ -10,8 +10,10 @@
 //
 // Invalid input (empty `issues`, an unparseable `owner/repo#N` ref, an unknown target/probe per the
 // S3 vocabulary) is a 400 carrying the uniform `issues[{path,message}]` contract; nothing is staged.
+
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { compileAndStageDeliveryGraph } from "../app/deliveryGraphStage.ts";
-import { escalationOwnership, principalOf, stagedRun, submitterUpsert } from "../app/identity.ts";
+import { escalationOwnership, principalOf, stagedRun, submitterUpsert, withDeclaredAgent } from "../app/identity.ts";
 import { resolvePublicOrigin } from "../app/resolveApiBase.ts";
 import { buildSequenceGraph } from "../app/sequenceIssues.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -37,7 +39,7 @@ export default defineOperation("sequenceIssues", async ({ body, req, caller }, a
     // Issue #1189: record who staged the sequence IN the staging transaction (dispatch stays the
     // operator-only cockpit action) — the revision is dispatchable the moment it commits, so a later
     // write would race a concurrent dispatch into launching it ownerless.
-    (digest, stageSeq) => submitterUpsert(stagedRun(digest, stageSeq), escalationOwnership(caller, null)),
+    (digest, stageSeq) => submitterUpsert(stagedRun(digest, stageSeq), withDeclaredAgent(escalationOwnership(caller, null), declaredAgentOf(req, app.log))),
   );
   if (!staged.ok) {
     // A generated graph is well-formed by construction; a compile failure here is a generator defect,

@@ -5,12 +5,15 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { bindSubmitterProcess, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
+import { bindSubmitterProcess, declaredSubmitterOf, withDeclaredAgent, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
   db.exec(readFileSync(new URL("../db/migrations/293_run_submitters_authorized_repos.sql", import.meta.url), "utf8"));
+  // Issue #2024: 298's run_submitters column (its other DDL targets tables this fake does not model).
+  const m298 = readFileSync(new URL("../db/migrations/298_declared_agent.sql", import.meta.url), "utf8");
+  for (const stmt of m298.split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
   const layer = {
     source: () => ({
       db: {
@@ -137,4 +140,14 @@ test("issue #1940 review: a machine dispatch of a user-staged revision keeps the
   assertEquals(enrollmentRepoRefusal(read, "acme/api#3", "acme/api"), null);
   // Without the exemption the same assignee with no scope fails closed.
   assertEquals(typeof enrollmentRepoRefusal({ ...read, repoScopeExempt: false }, "acme/api#3", "acme/api"), "string");
+});
+
+test("issue #2024: the declared agent is stored beside the submitter and cleared by a fresh ownerless launch", async () => {
+  const data = fakeData();
+  const run = { kind: "pr" as const, subjectKey: "acme/api#3", processKey: "1" };
+  await recordSubmitter(data, run, withDeclaredAgent(owner("alice"), "nano-coder:a"));
+  assertEquals(submitterOf(data, run), "alice");
+  assertEquals(declaredSubmitterOf(data, run), "nano-coder:a");
+  await recordSubmitter(data, { ...run, processKey: "2" }, ownerlessOwnership("acme/api"));
+  assertEquals(declaredSubmitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
 });

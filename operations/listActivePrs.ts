@@ -10,7 +10,7 @@
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrerequisite.ts";
 import { frictionSweepLag } from "../app/friction.ts";
-import { submitterOf } from "../app/identity.ts";
+import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
 import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
 import { activeDeliveries, activePrs } from "../app/prProjection.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
@@ -50,7 +50,10 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
-  const attributed = prs.map((p) => ({ ...p, submittedBy: submitterOf(app.data, { kind: "pr", subjectKey: p.prKey, processKey: p.processKey }) }));
+  const attributed = prs.map((p) => {
+    const ref = { kind: "pr" as const, subjectKey: p.prKey, processKey: p.processKey };
+    return { ...p, submittedBy: submitterOf(app.data, ref), declaredAgent: declaredSubmitterOf(app.data, ref) };
+  });
   const body = activePrsBody(attributed, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data));
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
   return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()) } };

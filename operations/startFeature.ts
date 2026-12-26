@@ -16,6 +16,7 @@ import { InvalidAgentSlaOverrideError, parseAgentSlaOverride } from "../app/agen
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import {
   ADOPTED_FEATURE_AUTO_RESOLVE_WARNING,
   ALREADY_RUNNING_WARNING,
@@ -26,7 +27,7 @@ import { ContradictoryFeatureFlagsError, type FeatureFlags, resolveFeatureFlags 
 import { blockedOnWithIssueDependencies, type FeatureReadiness, InvalidProbeTimeoutError, parseFeatureReadiness } from "../app/featureReadiness.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { BaseBranchMustExistError, fetchDefaultBranch, fetchIssueMeta } from "../app/github.ts";
-import { admitSubmitter, callerFingerprint } from "../app/identity.ts";
+import { admitSubmitter, callerFingerprint, withDeclaredAgent } from "../app/identity.ts";
 import { coalesceInFlight, requestFingerprint } from "../app/inFlightCoalesce.ts";
 import {
   admitPlan,
@@ -73,7 +74,7 @@ export default defineOperation("startFeature", async (input, app) => {
   return value;
 });
 
-async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
+async function startFeatureOnce({ body, caller, req }: StartFeatureInput, app: StartFeatureApp): Promise<StartFeatureOutcome> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -379,7 +380,7 @@ async function startFeatureOnce({ body, caller }: StartFeatureInput, app: StartF
     exclusive,
     // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
     // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
-    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings, ownership: admitted.ownership },
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) },
   ),
     (r) => r.outcome === "started",
   );
