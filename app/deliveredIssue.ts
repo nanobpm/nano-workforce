@@ -512,20 +512,27 @@ export function gateTargetsFromProbeTargetVar(row: { value: string; isTruncated?
   return h ? [{ handle: h, confirmedIssue: isIssueUrl(v) }] : [];
 }
 
-/** The settle instance an interrupted start created under claim `token` (it carries the token as its
- *  `settleClaim` variable), for {@link DeliveredIssuePassDeps.adopt}. The search is narrowed by VALUE, so
- *  it is one engine read whose answer does not depend on how many settle instances are live: an unfiltered
- *  name-only search fills its 100-row page once 100 settles are live, cannot prove absence, and would leave
- *  every stale claim unrecoverable (#1534). `null` = no such instance; `undefined` = cannot tell. */
-export async function adoptSettleInstance(
-  engine: { searchVariables: (f: { name: string; value: string }) => Promise<readonly { name: string; value: string; processInstanceKey: string }[]> },
-  token: string,
-): Promise<string | null | undefined> {
+/** The engine read {@link findInstanceByToken} needs. */
+export interface InstanceTokenSearch {
+  searchVariables: (f: { name: string; value: string }) => Promise<readonly { name: string; value: string; processInstanceKey: string }[]>;
+}
+
+/** The instance an interrupted start created, found by the unique `token` it carries in the variable `name`.
+ *  The search is narrowed by VALUE, so it is one engine read whose answer does not depend on how many such
+ *  instances are live: an unfiltered name-only search fills its 100-row page once 100 are live, cannot prove
+ *  absence, and would leave every stale start unrecoverable (#1534). `null` = no such instance;
+ *  `undefined` = cannot tell. */
+export async function findInstanceByToken(engine: InstanceTokenSearch, name: string, token: string): Promise<string | null | undefined> {
   const value = JSON.stringify(token);
-  const rows = await engine.searchVariables({ name: "settleClaim", value });
-  const hit = rows.find((r) => r.name === "settleClaim" && r.value === value);
+  const rows = await engine.searchVariables({ name, value });
+  const hit = rows.find((r) => r.name === name && r.value === value);
   if (hit) return String(hit.processInstanceKey);
   return rows.length >= 100 ? undefined : null;
+}
+
+/** The settle instance an interrupted start created under claim `token`, for {@link DeliveredIssuePassDeps.adopt}. */
+export function adoptSettleInstance(engine: InstanceTokenSearch, token: string): Promise<string | null | undefined> {
+  return findInstanceByToken(engine, "settleClaim", token);
 }
 
 // ── `feature_issue_settles` store (db/migrations/254) ────────────────────────────────────────────

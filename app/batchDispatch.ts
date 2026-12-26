@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { type BatchIssue, type BatchPlan, batchIntent, DEFAULT_BATCH_PARALLEL, type Footprint, footprintUnits, MAX_BATCH_PARALLEL, scheduleBatch } from "./batchSchedule.ts";
+import { findInstanceByToken, type InstanceTokenSearch } from "./deliveredIssue.ts";
 import { proposalReviewUrl } from "./deliveryGraphProposals.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
 import { fetchDefaultBranch, fetchPrFiles, GITHUB_REST_TIMEOUT_MS, githubRest, isRepoSlug } from "./github.ts";
@@ -32,6 +33,9 @@ const COMPARE_WINDOW_MS = 60 * 24 * 60 * 60_000;
 /** The least time between two looks at one issue, and the most issues looked at per poll pass. */
 const COMPARE_EVERY_MS = 30 * 60_000;
 const COMPARE_PER_PASS = 5;
+/** How old a run without a process key must be before {@link recoverUnlinkedBatches} looks at it: longer
+ *  than a start request can be in flight plus the lag of the engine's search. */
+const UNLINKED_AFTER_MS = 10 * 60_000;
 
 export type BatchPolicy = Pick<OverlapPolicy, "ignore" | "areas" | "editAnywhere">;
 
@@ -96,8 +100,9 @@ export interface BatchGithub {
   defaultBranch(repo: string): Promise<string | null>;
   /** The repo's overlap policy, or null when it could not be read. */
   policy(repo: string): Promise<BatchPolicy | null>;
-  /** The merged PR in this repository that closed the issue, or null. */
-  mergedPr(repo: string, number: number): Promise<number | null>;
+  /** The PR in this repository that closes the issue and merged last, counting only merges after `since`
+   *  (ISO time); null when there is none. */
+  mergedPr(repo: string, number: number, since: string): Promise<number | null>;
   prFiles(repo: string, number: number): Promise<string[] | null>;
 }
 
@@ -121,7 +126,7 @@ function issueInfo(raw: unknown): (BatchIssueInfo & { open: boolean }) | null {
   };
 }
 
-const CLOSING_PRS = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{number state repository{nameWithOwner}}}}}}`;
+const CLOSING_PRS = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{number state mergedAt repository{nameWithOwner}}}}}}`;
 
 /** The production {@link BatchGithub}, over the shared GitHub transport. */
 export function batchGithub(token: string): BatchGithub {
@@ -170,17 +175,21 @@ export function batchGithub(token: string): BatchGithub {
       const { ignore, areas, editAnywhere } = protocol.overlap ?? DEFAULT_OVERLAP_POLICY;
       return { ignore, ...(areas ? { areas } : {}), ...(editAnywhere ? { editAnywhere } : {}) };
     },
-    async mergedPr(repo, number) {
+    async mergedPr(repo, number, since) {
       const [owner, name] = repo.split("/");
       const res = await rest("POST", "graphql", { query: CLOSING_PRS, variables: { owner, name, number } });
       throwOnGraphqlErrors(res);
       const nodes = dig(res, "data", "repository", "issue", "closedByPullRequestsReferences", "nodes");
+      // A reopened issue still lists the PRs that closed it before; those say nothing about this prediction.
+      let latest: { number: number; at: number } | null = null;
       for (const pr of Array.isArray(nodes) ? nodes : []) {
         const n = dig(pr, "number");
+        const mergedAt = Date.parse(String(dig(pr, "mergedAt")));
         const at = dig(pr, "repository", "nameWithOwner");
-        if (dig(pr, "state") === "MERGED" && typeof n === "number" && typeof at === "string" && at.toLowerCase() === repo.toLowerCase()) return n;
+        if (dig(pr, "state") !== "MERGED" || typeof n !== "number" || typeof at !== "string" || at.toLowerCase() !== repo.toLowerCase()) continue;
+        if (mergedAt > (latest?.at ?? Date.parse(since))) latest = { number: n, at: mergedAt };
       }
-      return null;
+      return latest?.number ?? null;
     },
     prFiles: (repo, number) => fetchPrFiles(repo, number, token, GITHUB_REST_TIMEOUT_MS),
   };
@@ -345,6 +354,35 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
     await failBatch(deps.data, runId, `could not start the planning process: ${err instanceof Error ? err.message : String(err)}`);
     throw err;
   }
+}
+
+/** Settle runs whose start was interrupted between the `batch_runs` insert and the `process_key` write
+ *  (issue #2036): instance tracking can't see a run without a key, so it would stay `planning` forever. A run
+ *  whose process exists gets its key and carries on; one without a process fails. When the engine can't
+ *  answer, the run waits for the next pass. Returns how many runs it linked or failed. */
+export async function recoverUnlinkedBatches(data: DataLayer, engine: InstanceTokenSearch, now: Date = new Date()): Promise<number> {
+  const db = data.open();
+  const unlinked = await serialSection(() => db.query<Pick<BatchRunRow, "run_id">>(
+    "SELECT run_id FROM batch_runs WHERE status = 'planning' AND process_key IS NULL AND created_at < ? ORDER BY created_at",
+    [new Date(now.getTime() - UNLINKED_AFTER_MS).toISOString()],
+  ));
+  let recovered = 0;
+  for (const { run_id: runId } of unlinked) {
+    try {
+      const key = await findInstanceByToken(engine, "batchRunId", runId);
+      if (key === undefined) continue;
+      const changed = await serialSection(async () => {
+        // Re-read under the queue: the start may have written its key during the search.
+        if ((await trackedRun(data, runId)).process_key !== null) return false;
+        if (key === null) return settleBatch(db, runId, { status: "failed", error: "the planning process was never started" }, now.toISOString());
+        return (await db.exec("UPDATE batch_runs SET process_key = ? WHERE run_id = ?", [key, runId])).changed > 0;
+      });
+      if (changed) recovered++;
+    } catch (err) {
+      console.error(`[poller] batch run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return recovered;
 }
 
 // ── Plan ─────────────────────────────────────────────────────────────────────────────────────────
@@ -549,7 +587,7 @@ export async function pollFootprintActuals(data: DataLayer, github: BatchGithub,
     // Stamp first: an issue whose read fails waits its turn instead of blocking the others.
     await serialSection(() => db.exec("UPDATE issue_footprints SET checked_at = ? WHERE issue_key = ?", [at, row.issue_key]));
     try {
-      const pr = await github.mergedPr(row.repo, row.issue_number);
+      const pr = await github.mergedPr(row.repo, row.issue_number, row.predicted_at);
       const files = pr === null ? null : await github.prFiles(row.repo, pr);
       if (pr === null || files === null) continue;
       const footprint: Footprint = JSON.parse(row.footprint);
