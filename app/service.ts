@@ -142,14 +142,14 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     const followUpGithub = defaultFollowUpGithub(token, async () => false);
     const settled = await pollSplitParents({
       listRuns: async (select) => listMergedSplitRuns(data.source().db, select),
-      issueClosure: defaultIssueClosure(token),
+      issueClosure: defaultIssueClosure(token, undefined, data.source().db),
       reopenedAt: defaultIssueReopenedAt(token),
       prMergedAt: defaultPrMergedAt(token),
       liveOwner: issueLiveOwner(data, token),
       openSubIssues: (repo, n) => fetchSubIssueKeys(githubRest("service.split-parent-sub-issues", token), repo, n),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       deliverySettle: (run) => deliverySettleState(data.source().db, run),
-      closeIssue: defaultCloseCompleted(token),
+      closeIssue: defaultCloseCompleted(token, undefined, data.source().db),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
       hasComment: async (repo, n, marker) => {
         const comments = await listIssueComments(repo, n, token);

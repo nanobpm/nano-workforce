@@ -50,6 +50,8 @@ import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { openRolledBackTx } from "../test/rollbackTx.ts";
 import followUpsApply from "../workers/followups-apply/worker.ts";
 import { serialSync } from "./serialTx.ts";
+import { recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { FOLLOWUP_PROBE_TIMEOUT_MS } from "./followUpDispatch.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const NOW = new Date("2026-12-16T10:00:00Z");
@@ -2130,5 +2132,99 @@ test("#1299 review: each claim is stamped from a live clock, not the pass-start 
     } finally {
       mock.timers.reset();
     }
+  });
+});
+
+// Issue #2028: an observed-closed follow-up closes its Deferred row at once, with no extra GitHub call.
+const deferredOpen = (data: DataLayer) => data.source().db.all<{ issue_key: string }>("SELECT issue_key FROM deferred_followups_open ORDER BY issue_key", []).map((r) => r.issue_key);
+function seedDeferred(data: DataLayer, ...ns: number[]): void {
+  for (const n of ns) recordDeferredFollowUp(data.source().db, { repo: "o/r", number: n, url: `https://github.com/o/r/issues/${n}`, title: `t${n}`, sourcePrUrl: null, sourceSha7: null });
+}
+
+test("#2028 harvest: a follow-up observed closed ('issue is closed') closes its Deferred row", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    seedDeferred(data, 12, 13);
+    const fake = fakeGithub({ body: "Follow-up: #12, #13", closedIssues: [12] });
+    await pollFollowUps(data, deps(fake).deps);
+    const by = Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.reason]));
+    assertEquals(by["o/r#12"], "issue is closed");
+    assertEquals(deferredOpen(data), ["o/r#13"]);
+  });
+});
+
+test("#2028 close/dispatch: an issue closed before the decision was applied closes its Deferred row", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    const fake = fakeGithub({ body: "Follow-up: #12, #14" });
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    seedDeferred(data, 12, 14);
+    data.source().db.run("UPDATE followups SET status = 'close' WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#12'");
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#14'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    fake.github.issueState = async () => "closed";
+    await pollFollowUps(data, d);
+    const by = Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.reason]));
+    assertEquals(by, { "o/r#12": "issue closed before the decision was applied", "o/r#14": "issue closed before the decision was applied" });
+    assertEquals(fake.closed, []);
+    assertEquals(deferredOpen(data), []);
+  });
+});
+
+test("#2028 review: a timed-out dispatch probe that answers 'closed' late never hides a newer reopen", async (t) => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    const fake = fakeGithub({ body: "Follow-up: #14" });
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#14'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    let answer: (s: "closed") => void = () => {};
+    const probing = new Promise<void>((started) => {
+      fake.github.issueState = () => {
+        started();
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      };
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pass = pollFollowUps(data, d);
+    await probing;
+    t.mock.timers.tick(FOLLOWUP_PROBE_TIMEOUT_MS);
+    await pass;
+    t.mock.timers.reset();
+    seedDeferred(data, 14); // a refresh recorded the issue as open again
+    answer("closed");
+    await new Promise((r) => setImmediate(r));
+    await serialSync(() => {});
+    assertEquals(deferredOpen(data), ["o/r#14"]);
+    assertEquals(followUpsForPr(data, "o/r#7").map((x) => x.status), ["approved"]);
+  });
+});
+
+test("#2028 review: harvest, close and in-time dispatch reads of 'closed' never hide a reopen recorded while they were in flight", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data, 7);
+    setFollowUpPolicy(data, "o/r#7", "off");
+    seedDeferred(data, 12, 14);
+    const fake = fakeGithub({ body: "Follow-up: #12, #14" });
+    const { deps: d } = deps(fake);
+    // A refresh records the issue as open again while the state read is in flight.
+    fake.github.issueState = async (_repo, n) => {
+      seedDeferred(data, n);
+      return "closed";
+    };
+    const reasons = () => Object.fromEntries(followUpsForPr(data, "o/r#7").map((x) => [x.issue_ref, x.reason]));
+    await pollFollowUps(data, d);
+    assertEquals(reasons(), { "o/r#12": "issue is closed", "o/r#14": "issue is closed" });
+    assertEquals(deferredOpen(data), ["o/r#12", "o/r#14"]);
+    data.source().db.run("UPDATE followups SET status = 'close' WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#12'");
+    data.source().db.run("UPDATE followups SET status = 'approved', reason = ? WHERE pr_key = 'o/r#7' AND issue_ref = 'o/r#14'", [FOLLOWUP_OPERATOR_APPROVED_REASON]);
+    await pollFollowUps(data, d);
+    assertEquals(reasons(), { "o/r#12": "issue closed before the decision was applied", "o/r#14": "issue closed before the decision was applied" });
+    assertEquals(deferredOpen(data), ["o/r#12", "o/r#14"]);
   });
 });
