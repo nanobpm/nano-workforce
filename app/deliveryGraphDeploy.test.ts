@@ -24,7 +24,7 @@ import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE,
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { supervisorPush } from "./authFaultEscalation.ts";
-import { bridgedSupervisorPushed } from "./supervisorPushBridge.ts";
+import { cellOfReconcileElement, bridgedSupervisorPushed } from "./supervisorPushBridge.ts";
 import { jobStream } from "./agentic/correlation.ts";
 import {
   TRANSCRIPT_URL_BASE_VAR,
@@ -1476,7 +1476,7 @@ async function runAuthEscalationHandoff(remoteHead: string): Promise<{ inScope: 
     await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
       const v = job.variables;
       inScope.push(supervisorPush(v).pushed);
-      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), remoteHead: async () => remoteHead });
+      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), cell: cellOfReconcileElement(job.elementId) ?? "", remoteHead: async () => remoteHead });
       bridged.push(pushed);
       const res = await reconcileDeliveryPr(
         { repo: "owner/repo", base: "main", branch: String(v.prReconcileBranch), nodeId: "open", status: v.status, question: v.question, pr: v.pr, supervisorPushed: pushed },

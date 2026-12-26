@@ -71,6 +71,7 @@ import { AGENT_TASK_NS } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
+import { PUSH_EVIDENCE_CELL_VAR } from "./supervisorPushBridge.ts";
 
 export { redactFreeText };
 
@@ -2629,6 +2630,9 @@ function serviceBodyLines(
     ...(kind === "agent"
       ? [
         `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="${AGENT_RESUME_CHECKPOINT_VAR}" />`,
+        // Issue #1323: tag this attempt's task scope with its cell, so the `<el>_prr` reconcile reads the
+        // CURRENT attempt's task-local supervisor push envelope (app/supervisorPushBridge.ts).
+        `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="${PUSH_EVIDENCE_CELL_VAR}" />`,
         `            <zeebe:output source="=null" target="${slaCheckpointVar}" />`,
       ]
       : []),
