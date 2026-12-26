@@ -1777,12 +1777,13 @@ nothing.
 - **Order** is priority, size, age. Every edge points forward in that order, so the graph is acyclic and
   the same predictions give the same digest.
 - **Liveness**: the agent step has an `agentSlaTimeout` boundary ending the run `failed`; instance
-  tracking marks a cancelled run `abandoned`.
+  tracking marks a cancelled run `abandoned`. A run left without a process key (the app stopped during the
+  start) is settled by `recoverUnlinkedBatches`: linked to its process when the engine has one, else `failed`.
 - **Idempotency**: the run's outcome commits in the staging transaction, only while the run's
   derived status is `planning`. A redelivered planning job replays that outcome and never stages again; a
   cancelled run never gets one.
-- **Feedback**: `pollFootprintActuals` compares each staged prediction with the files of the merged PR
-  that closed the issue; `nwf status` reports the totals as `footprints`.
+- **Feedback**: `pollFootprintActuals` compares each staged prediction with the files of the PR
+  that closed the issue, the latest one merged after the prediction; `nwf status` reports the totals as `footprints`.
 
 ## 13.7 Issue labelling (`issue-labelling.bpmn`) — issue #896
 

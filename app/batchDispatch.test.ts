@@ -9,6 +9,7 @@ import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   type BatchGithub,
+  batchGithub,
   type BatchIssueInfo,
   type BatchPolicy,
   BatchInputError,
@@ -19,6 +20,7 @@ import {
   pollFootprintActuals,
   readBatch,
   recordBatchPlan,
+  recoverUnlinkedBatches,
   setBatchGithubFactory,
   startBatch,
 } from "./batchDispatch.ts";
@@ -26,6 +28,7 @@ import { markProposalDismissed } from "./deliveryGraphProposals.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
 import { withCancelKeyLock } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
+import { pollOnce } from "./service.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const REPO = "acme/widgets";
@@ -138,6 +141,98 @@ test("a failed process start leaves a failed run, not a planning one", async () 
   });
 });
 
+/** Leave a run as an app stop inside `startBatch` does: the row exists, its process key was never written. */
+async function interruptedStart(app: TestApp, processStarted: boolean): Promise<{ runId: string; key: string | null }> {
+  const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1` });
+  const lostId = processStarted ? runId : `${runId}-lost`;
+  await app.db.open().exec("UPDATE batch_runs SET run_id = ?, process_key = NULL WHERE run_id = ?", [lostId, runId]);
+  return { runId: lostId, key: processStarted ? processInstanceKey : null };
+}
+const HOUR = 60 * 60_000;
+/** Age every run onto the test engine's clock, which starts at the epoch: the search is bounded by start date. */
+const ageRuns = (app: TestApp) => app.db.open().exec("UPDATE batch_runs SET created_at = ?", [new Date(5 * 60_000).toISOString()]);
+
+test("a run whose process never started ends failed on the poll", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId } = await interruptedStart(app, false);
+    await pollOnce(app.db, app.engine, "", undefined, { github: false });
+    assertEquals((await readBatch(app.db, runId))?.status, "planning", "a recent start may still be in flight");
+    await ageRuns(app);
+    await pollOnce(app.db, app.engine, "", undefined, { github: false });
+    const run = await readBatch(app.db, runId);
+    assertEquals([run?.status, run?.error], ["failed", "the planning process was never started"]);
+  });
+});
+
+test("a run whose process started without its key recorded is linked, not failed", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, key } = await interruptedStart(app, true);
+    await ageRuns(app);
+    assertEquals(await recoverUnlinkedBatches(app.db, app.engine), 1);
+    const run = await readBatch(app.db, runId);
+    assertEquals([run?.status, run?.processInstanceKey], ["planning", key]);
+    assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "staged");
+  });
+});
+
+const page = (totalItems: number) => ({ items: [], page: { totalItems, hasMoreTotalItems: false, startCursor: null, endCursor: null } });
+
+test("an unlinked run is left alone when the engine can't answer or the start records its key meanwhile", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId } = await interruptedStart(app, false);
+    const later = new Date(Date.now() + HOUR);
+    const searchVariables = async () => [];
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) }, later), 0);
+    assertEquals((await readBatch(app.db, runId))?.status, "planning");
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage: async () => page(1) }, later), 0);
+    assertEquals((await readBatch(app.db, runId))?.status, "planning", "a truncated search does not prove absence");
+    const searchProcessInstancesPage = async () => {
+      await app.db.open().exec("UPDATE batch_runs SET process_key = '42' WHERE run_id = ?", [runId]);
+      return page(0);
+    };
+    assertEquals(await recoverUnlinkedBatches(app.db, { searchVariables, searchProcessInstancesPage }, later), 0);
+    const run = await readBatch(app.db, runId);
+    assertEquals([run?.status, run?.processInstanceKey], ["planning", "42"]);
+  });
+});
+
+test("the recovery search never scans the engine's whole variable store", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, key } = await interruptedStart(app, true);
+    await ageRuns(app);
+    const searched: (string | undefined)[] = [];
+    const engine: Parameters<typeof recoverUnlinkedBatches>[1] = {
+      searchProcessInstancesPage: (q) => app.engine.searchProcessInstancesPage(q),
+      searchVariables: (f) => {
+        searched.push(f.processInstanceKey);
+        return app.engine.searchVariables(f);
+      },
+    };
+    assertEquals(await recoverUnlinkedBatches(app.db, engine), 1);
+    assertEquals((await readBatch(app.db, runId))?.processInstanceKey, key);
+    assertEquals(searched, [key ?? undefined], "one read, keyed by the candidate process");
+  });
+});
+
+test("batches started later are not searched, so they can't keep an interrupted run planning", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, key } = await interruptedStart(app, true);
+    await ageRuns(app);
+    await app.advanceTime(HOUR);
+    await begin(app, { issues: `${REPO}#2` });
+    const searched: (string | undefined)[] = [];
+    const engine: Parameters<typeof recoverUnlinkedBatches>[1] = {
+      searchProcessInstancesPage: (q) => app.engine.searchProcessInstancesPage(q),
+      searchVariables: (f) => {
+        searched.push(f.processInstanceKey);
+        return app.engine.searchVariables(f);
+      },
+    };
+    assertEquals(await recoverUnlinkedBatches(app.db, engine), 1);
+    assertEquals([(await readBatch(app.db, runId))?.processInstanceKey, searched], [key, [key]]);
+  });
+});
+
 test("a footprint agent that never answers fails the run at its SLA", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const { runId } = await startBatch({ data: app.db, engine: app.engine, github: stubGithub(), origin: "http://localhost", agentSlaTimeout: "PT5M" }, { issues: `${REPO}#1` });
@@ -172,6 +267,44 @@ test("the merged PR's files are compared with the prediction, and nwf status rep
     const { body } = await call(app, "listActivePrs");
     assertEquals(body.footprints, { compared: 1, hitRate: 0.667, precision: 0.5 });
     assertEquals(await pollFootprintActuals(app.db, github, new Date(t0 + 120 * 60_000)), 0, "compared once");
+  });
+});
+
+test("a reopened issue is measured against the latest PR merged after its prediction", async () => {
+  const pr = (number: number, mergedAt: string | null, nameWithOwner = REPO) => ({ number, state: mergedAt === null ? "OPEN" : "MERGED", mergedAt, repository: { nameWithOwner } });
+  const before = pr(10, "2020-01-01T00:00:00Z");
+  let nodes = [before];
+  const prevFetch = globalThis.fetch;
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  globalThis.fetch = async () => Response.json({ data: { repository: { issue: { closedByPullRequestsReferences: { nodes } } } } });
+  try {
+    const real = batchGithub("t");
+    const since = "2026-01-01T00:00:00.000Z";
+    assertEquals(await real.mergedPr(REPO, 1, since), null, "merged before the prediction");
+    nodes = [before, pr(11, "2026-02-01T00:00:00Z"), pr(13, "2026-04-01T00:00:00Z"), pr(12, "2026-03-01T00:00:00Z"), pr(14, null), pr(15, "2026-05-01T00:00:00Z", "acme/other")];
+    assertEquals(await real.mergedPr(REPO, 1, since), 13);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+  }
+});
+
+test("the comparison asks for PRs merged after the prediction", async () => {
+  const asked: string[] = [];
+  const github = stubGithub({
+    mergedPr: async (_repo, _number, since) => {
+      asked.push(since);
+      return null;
+    },
+  });
+  await withApp(github, undefined, async (app) => {
+    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    const predictedAt = new Date();
+    await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])], predictedAt);
+    await pollFootprintActuals(app.db, github, new Date(predictedAt.getTime() + 1000));
+    assertEquals(asked, [predictedAt.toISOString()]);
   });
 });
 
