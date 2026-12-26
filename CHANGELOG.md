@@ -1,3 +1,9 @@
+## [0.354.2](https://github.com/nanobpm/nano-workforce/compare/v0.354.1...v0.354.2) (2026-12-26)
+
+### Bug Fixes
+
+* **follow-ups:** harvest merged PRs with more than 250 commits ([#2022](https://github.com/nanobpm/nano-workforce/issues/2022)) ([9948987](https://github.com/nanobpm/nano-workforce/commit/9948987c8f29c6696a83f0182aaf8374f6aa4663))
+
 ## [0.354.1](https://github.com/nanobpm/nano-workforce/compare/v0.354.0...v0.354.1) (2026-12-26)
 
 ### Bug Fixes
