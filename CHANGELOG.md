@@ -1,3 +1,9 @@
+## [0.354.4](https://github.com/nanobpm/nano-workforce/compare/v0.354.3...v0.354.4) (2026-12-26)
+
+### Bug Fixes
+
+* **friction:** scale history cap, re-sweep promptly and bound lag while backlogged ([#2031](https://github.com/nanobpm/nano-workforce/issues/2031)) ([4e9581d](https://github.com/nanobpm/nano-workforce/commit/4e9581dad8dea4ca686b88643bfbe9c6f02da7ca))
+
 ## [0.354.3](https://github.com/nanobpm/nano-workforce/compare/v0.354.2...v0.354.3) (2026-12-26)
 
 ### Bug Fixes
