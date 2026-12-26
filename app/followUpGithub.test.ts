@@ -20,8 +20,39 @@ test("#1259 prTexts: a complete commit listing is returned", async () => {
   assertEquals((await gh.prTexts("o/r", 1))?.commitMessages.length, 150);
 });
 
-test("#1259 prTexts: a >250-commit PR (endpoint cap) fails instead of finalizing a truncated list", async () => {
-  const gh = defaultFollowUpGithub("", merged, fakeApi(300, 250));
+// A 281-commit PR: the pulls endpoint stops at 250; the compare endpoint pages every commit.
+function cappedApi(total: number, compareReadable: number | null) {
+  return async (_m: string, path: string): Promise<unknown> => {
+    if (path === "repos/o/r/pulls/1") return { title: "t", body: "b", commits: total, base: { ref: "main", sha: "b0" }, head: { ref: "h", sha: "h0" } };
+    const page = Number(/&page=(\d+)/.exec(path)?.[1] ?? "1");
+    const start = (page - 1) * 100;
+    const msg = (i: number) => ({ commit: { message: i === 270 ? "fix\n\nDeferred-to: #99" : `c${i}` } });
+    if (path.startsWith("repos/o/r/pulls/1/commits")) return Array.from({ length: Math.max(0, Math.min(100, 250 - start)) }, (_, i) => msg(start + i));
+    if (path.startsWith("repos/o/r/compare/b0...h0")) {
+      if (compareReadable === null) throw new Error("boom");
+      return { total_commits: total, commits: Array.from({ length: Math.max(0, Math.min(100, compareReadable - start)) }, (_, i) => msg(start + i)) };
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+}
+
+test("#2021 prTexts: a >250-commit PR is read in full through the compare endpoint", async () => {
+  const t = await defaultFollowUpGithub("", merged, cappedApi(281, 281)).prTexts("o/r", 1);
+  assertEquals(t?.commitMessages.length, 281);
+  assertEquals(t?.commitsIncomplete, undefined);
+  assertEquals(t?.commitMessages.some((m) => m.includes("Deferred-to: #99")), true);
+});
+
+test("#2021 prTexts: a list that stays incomplete is returned flagged, not thrown", async () => {
+  const t = await defaultFollowUpGithub("", merged, cappedApi(281, null)).prTexts("o/r", 1);
+  assertEquals(t?.commitMessages.length, 250);
+  assertEquals(t?.commitsIncomplete, { readable: 250, total: 281 });
+  const t2 = await defaultFollowUpGithub("", merged, cappedApi(281, 260)).prTexts("o/r", 1);
+  assertEquals(t2?.commitsIncomplete, { readable: 260, total: 281 });
+});
+
+test("#1259 prTexts: a short listing under the cap still fails instead of finalizing a truncated list", async () => {
+  const gh = defaultFollowUpGithub("", merged, fakeApi(200, 150));
   await assertRejects(() => gh.prTexts("o/r", 1));
 });
 

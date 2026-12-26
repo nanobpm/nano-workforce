@@ -1,3 +1,21 @@
+## [0.354.3](https://github.com/nanobpm/nano-workforce/compare/v0.354.2...v0.354.3) (2026-12-26)
+
+### Bug Fixes
+
+* **deferred:** refresh the Deferred page from GitHub periodically ([#2026](https://github.com/nanobpm/nano-workforce/issues/2026)) ([a0466f6](https://github.com/nanobpm/nano-workforce/commit/a0466f65b0189a90d90bf69db213245b16f5c7de))
+
+## [0.354.2](https://github.com/nanobpm/nano-workforce/compare/v0.354.1...v0.354.2) (2026-12-26)
+
+### Bug Fixes
+
+* **follow-ups:** harvest merged PRs with more than 250 commits ([#2022](https://github.com/nanobpm/nano-workforce/issues/2022)) ([9948987](https://github.com/nanobpm/nano-workforce/commit/9948987c8f29c6696a83f0182aaf8374f6aa4663))
+
+## [0.354.1](https://github.com/nanobpm/nano-workforce/compare/v0.354.0...v0.354.1) (2026-12-26)
+
+### Bug Fixes
+
+* **delivery-graph:** move the missing-nodeInputs preflight to node sub-process entry ([#2019](https://github.com/nanobpm/nano-workforce/issues/2019)) ([ec67c3b](https://github.com/nanobpm/nano-workforce/commit/ec67c3b237202f761c013892cfba31b2821e5942)), closes [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866)
+
 ## [0.354.0](https://github.com/nanobpm/nano-workforce/compare/v0.353.1...v0.354.0) (2026-12-25)
 
 ### Features

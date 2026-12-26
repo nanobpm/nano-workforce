@@ -10,10 +10,8 @@
 //   4. `release.deferred-record` records the outcome on the `release_gates` row.
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { withKeyLock } from "./autoAccept.ts";
 import {
   defaultDeferredGithub,
-  deferredRevision,
   knownLimitationsSection,
   parseDeferredSource,
   type ReleaseGateGithub,
@@ -22,8 +20,8 @@ import {
   releaseGateListing,
   releaseGateMode,
   type SourceMerge,
-  syncDeferredFollowUps,
 } from "./deferredFollowUp.ts";
+import { refreshDeferredRepo } from "./deferredRefresh.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 
 import { RELEASE_APPROVAL_ELEMENT, RELEASE_GATE_PROCESS_ID } from "./releaseGateIds.ts";
@@ -116,12 +114,7 @@ export async function collectReleaseGate(
   // otherwise apply an older snapshot after a newer one started, leaving stale open rows. The write
   // revision is taken BEFORE the read: a follow-up recorded while the list is in flight stays open,
   // and a preceding sync's writes (even in the same millisecond) are still refreshed.
-  const open = await withKeyLock(`deferred-sync:${gate.repo.trim().toLowerCase()}`, async () => {
-    const asOfRev = deferredRevision(deps.data.source().db);
-    const listed = await deps.github.listOpenDeferred(gate.repo);
-    syncDeferredFollowUps(deps.data.source().db, gate.repo, listed, asOfRev);
-    return listed;
-  });
+  const open = await refreshDeferredRepo(deps.data.source().db, deps.github, gate.repo);
   const release = await deps.github.latestRelease(gate.repo);
   const merged = new Map<string, SourceMerge | null>();
   for (const issue of open) {

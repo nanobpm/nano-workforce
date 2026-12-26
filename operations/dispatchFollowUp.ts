@@ -8,6 +8,7 @@
 // the authenticated app-view gateway; the page runtime cannot attach the shared webhook secret header.
 
 import { approveFollowUp } from "../app/followUps.ts";
+import { serialSync } from "../app/serialTx.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("dispatchFollowUp", async ({ body }, app) => {
@@ -16,7 +17,7 @@ export default defineOperation("dispatchFollowUp", async ({ body }, app) => {
   if (!prKey || !issueRef) return { status: 400, body: { ok: false, error: "prKey and issueRef are required" } };
   const exists = app.data.source().db.all("SELECT 1 FROM followups WHERE pr_key = ? AND issue_ref = ?", [prKey, issueRef]).length > 0;
   if (!exists) return { status: 404, body: { ok: false, error: `no follow-up ${issueRef} harvested from ${prKey}` } };
-  if (!approveFollowUp(app.data, prKey, issueRef)) {
+  if (!(await serialSync(() => approveFollowUp(app.data, prKey, issueRef)))) {
     return { status: 409, body: { ok: false, error: `${issueRef} is not awaiting a decision (already approved, dispatched or closed)` } };
   }
   app.log.info("follow-up approved for dispatch", { prKey, issueRef });

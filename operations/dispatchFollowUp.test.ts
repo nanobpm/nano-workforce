@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const dirs: string[] = [];
@@ -42,6 +43,14 @@ for (const status of ["held", "listed", "review", "skipped"]) {
     assert.equal(statusOf(app), "approved");
   });
 }
+
+test("#2021 an approval survives another handler's rolled-back transaction", async () => {
+  const app = await boot("held");
+  const other = await openRolledBackTx(app.db, 500);
+  assert.equal((await call(app, { prKey: "o/r#7", issueRef: "o/r#12" })).status, 200);
+  await other.done;
+  assert.equal(statusOf(app), "approved");
+});
 
 test("#1259 Dispatch refuses a follow-up that is already dispatched (409) and changes nothing", async () => {
   const app = await boot("dispatched");
