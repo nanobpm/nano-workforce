@@ -21,6 +21,9 @@ export const AGENT_RESULT_ENVELOPE = "io.nanobpm.agentResult";
 /** Task-local tag naming the compiled cell (`<el>`) on every attempt of its agent task's scope. */
 export const PUSH_EVIDENCE_CELL_VAR = "pushEvidenceCell";
 
+/** The engine's variable-search page size: a full page cannot prove it holds the newest attempt. */
+export const VARIABLE_SEARCH_PAGE = 100;
+
 export type PushEvidenceEngine = Pick<EngineClient, "searchVariables">;
 
 /** The compiled cell (`<el>`) of a `<el>_prr` reconcile element id (`undefined` otherwise). */
@@ -47,6 +50,8 @@ export async function currentAttemptAgentResult(
 ): Promise<unknown> {
   const value = JSON.stringify(cell);
   const tags = await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_CELL_VAR, value });
+  // A full page may omit the newest attempt (the search returns one page), so fail closed (#1323 review).
+  if (tags.length >= VARIABLE_SEARCH_PAGE) return undefined;
   let latest: string | undefined;
   for (const t of tags) {
     if (t.name !== PUSH_EVIDENCE_CELL_VAR || t.value !== value) continue;

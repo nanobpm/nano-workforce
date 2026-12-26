@@ -28,6 +28,7 @@ import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMess
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
 import { isResolvableRepo } from "./repoEnvelope.ts";
+import { PUSH_EVIDENCE_CELL_VAR } from "./supervisorPushBridge.ts";
 
 /** The CLOSED node-kind allowlist (ADR 0005 Decision 2) — the trust boundary. Extensible only by a
  * deliberate ADR/PR (add the openapi variant + a case here), never by a graph author. Kept as the
@@ -546,9 +547,10 @@ export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly stri
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would
   // escalate instead of routing.
   // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
-  // would be satisfied by the compiler-seeded input while the published fact stays null.
+  // would be satisfied by the compiler-seeded input while the published fact stays null. So is the #1323
+  // compiler-owned `pushEvidenceCell` attempt tag: an emit of it would be satisfied by the cell id.
   const completionControl =
-    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS] : [];
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS, PUSH_EVIDENCE_CELL_VAR] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 

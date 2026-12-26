@@ -53,6 +53,13 @@ test("issue #1323 review: the current attempt's envelope is found however many o
   assertEquals(await run(engineOf(["5000"], rows), async () => "abc"), true);
 });
 
+test("issue #1323 review: a full page of same-cell attempts fails closed (the newest may be off-page)", async () => {
+  const attempts = Array.from({ length: 100 }, (_, i) => String(1 + i));
+  const rows = [env("100", { pushed: true, headSha: "abc", commits: ["abc"] })];
+  assertEquals(await run(engineOf(attempts, rows), async () => "abc"), false);
+  assertEquals(await run(engineOf(attempts.slice(1), rows), async () => "abc"), true, "under a page still selects the newest");
+});
+
 test("issue #1323: the cell derives from the reconcile element", () => {
   assertEquals(cellOfReconcileElement("n_open_prr"), "n_open");
   assertEquals(cellOfReconcileElement("other"), undefined);
