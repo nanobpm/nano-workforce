@@ -1,3 +1,9 @@
+## [0.354.1](https://github.com/nanobpm/nano-workforce/compare/v0.354.0...v0.354.1) (2026-12-26)
+
+### Bug Fixes
+
+* **delivery-graph:** move the missing-nodeInputs preflight to node sub-process entry ([#2019](https://github.com/nanobpm/nano-workforce/issues/2019)) ([ec67c3b](https://github.com/nanobpm/nano-workforce/commit/ec67c3b237202f761c013892cfba31b2821e5942)), closes [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866) [#866](https://github.com/nanobpm/nano-workforce/issues/866)
+
 ## [0.354.0](https://github.com/nanobpm/nano-workforce/compare/v0.353.1...v0.354.0) (2026-12-25)
 
 ### Features

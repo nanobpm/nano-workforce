@@ -18,6 +18,7 @@ import {
   FOLLOWUP_NOT_AGENT_FILED_REASON,
   issueAgentFiledOrOptedIn,
   FOLLOWUP_MERGE_PROBE_MS,
+  FOLLOWUP_NOTICE_WINDOW_MS,
   FOLLOWUP_REVIEW_ELEMENT,
   type FollowUpGithub,
   type FollowUpPassDeps,
@@ -46,6 +47,9 @@ import { plans } from "./plan.ts";
 import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
+import followUpsApply from "../workers/followups-apply/worker.ts";
+import { serialSync } from "./serialTx.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const NOW = new Date("2026-12-16T10:00:00Z");
@@ -108,6 +112,8 @@ function fakeGithub(opts: {
   /** Issue #1308: issues filed by a human with no provenance marker (default: agent-filed). */
   humanIssues?: number[];
   optedIn?: number[];
+  commitsIncomplete?: { readable: number; total: number };
+  comments?: string[];
 }): Fake {
   const closed: string[] = [];
   const calls = { prTexts: 0 };
@@ -117,7 +123,7 @@ function fakeGithub(opts: {
     github: {
       async prTexts() {
         calls.prTexts++;
-        return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt };
+        return { title: "feat: x", body: opts.body ?? "", baseRef: "main", headRef: opts.headRef ?? "feat/issue-1", commitMessages: opts.commits ?? [], mergedAt: opts.mergedAt === undefined ? NOW.toISOString() : opts.mergedAt, ...(opts.commitsIncomplete ? { commitsIncomplete: opts.commitsIncomplete } : {}) };
       },
       async issuesWithProvenance() {
         return (opts.provenance ?? []).map((p) => ({ ...p, createdAt: p.createdAt === undefined ? "2026-12-15T10:00:00Z" : p.createdAt, url: `https://github.com/o/r/issues/${p.number}` }));
@@ -136,9 +142,11 @@ function fakeGithub(opts: {
       async closeIssue(repo, n) {
         closed.push(`${repo}#${n}`);
       },
-      async commentIssue() {},
-      async hasComment() {
-        return false;
+      async commentIssue(repo, n, body) {
+        opts.comments?.push(`${repo}#${n}:${body}`);
+      },
+      async hasComment(_repo, _n, marker) {
+        return (opts.comments ?? []).some((c) => c.includes(marker));
       },
       async isMerged() {
         return true;
@@ -446,6 +454,195 @@ test("#1259 applyReviewDecisions: an unnamed ref is HELD, never silently dispatc
     ["o/r#3", "close"],
     ["o/r#4", "held"],
   ]);
+});
+
+test("#2021 an incomplete commit list harvests what is readable, raises ONE notice and never retries", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    await seedFeature(data, 1, 7);
+    const comments: string[] = [];
+    const fake = fakeGithub({ body: "Closes #1\n\nDeferred-to: #12", commitsIncomplete: { readable: 250, total: 281 }, comments });
+    const { deps: d } = deps(fake);
+    const r1 = await pollFollowUps(data, d);
+    assertEquals(r1.harvested, 1);
+    assertEquals(followUpsForPr(data, "o/r#7").map((r) => r.issue_ref), ["o/r#12"]);
+    assertEquals(comments.length, 1);
+    assertStringIncludes(comments[0] ?? "", "250 of this PR's 281 commits");
+    const r2 = await pollFollowUps(data, d);
+    assertEquals(r2.harvested, 0);
+    assertEquals(fake.calls.prTexts, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+const INCOMPLETE = { body: "Closes #1", commitsIncomplete: { readable: 250, total: 281 } };
+const at = (ms: number) => new Date(NOW.getTime() + ms);
+
+test("#2021 an unreadable marker scan never posts the notice; it posts once absence is confirmed", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const comments: string[] = [];
+    const fake = fakeGithub({ ...INCOMPLETE, comments });
+    const scan = fake.github.hasComment;
+    fake.github.hasComment = async () => null;
+    const logs: string[] = [];
+    const { deps: d } = deps(fake, { log: (m) => logs.push(m) });
+    assertEquals((await pollFollowUps(data, d)).harvested, 1);
+    assertEquals(comments.length, 0);
+    assertEquals(logs.some((l) => l.includes("PR comments unreadable")), true);
+    fake.github.hasComment = scan;
+    await pollFollowUps(data, { ...d, now: at(30_000) });
+    assertEquals(comments.length, 0, "backoff holds");
+    await pollFollowUps(data, { ...d, now: at(60_000) });
+    await pollFollowUps(data, { ...d, now: at(3_600_000) });
+    assertEquals(comments.length, 1);
+    assertEquals(fake.calls.prTexts, 1);
+  });
+});
+
+test("#2021 a failed notice post is retried after the harvest finalized, without re-reading commits or duplicating", async () => {
+  // `lands`: the comment reached GitHub but its response was lost, so the retry must adopt it.
+  for (const lands of [false, true]) {
+    await withData(async (data) => {
+      await seedMergedPr(data);
+      const comments: string[] = [];
+      const fake = fakeGithub({ ...INCOMPLETE, comments });
+      const post = fake.github.commentIssue;
+      fake.github.commentIssue = async (repo, n, body) => {
+        if (lands) await post(repo, n, body);
+        throw new Error("HTTP 502");
+      };
+      const { deps: d } = deps(fake);
+      assertEquals((await pollFollowUps(data, d)).harvested, 1);
+      fake.github.commentIssue = post;
+      await pollFollowUps(data, { ...d, now: at(60_000) });
+      await pollFollowUps(data, { ...d, now: at(3_600_000) });
+      assertEquals(comments.length, 1);
+      assertEquals(fake.calls.prTexts, 1);
+    });
+  }
+});
+
+test("#2021 no notice is posted for a harvest that fails and is retried", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const comments: string[] = [];
+    const fake = fakeGithub({ ...INCOMPLETE, comments });
+    const search = fake.github.issuesWithProvenance;
+    fake.github.issuesWithProvenance = async () => {
+      throw new Error("HTTP 502");
+    };
+    const { deps: d } = deps(fake);
+    assertEquals((await pollFollowUps(data, d)).harvested, 0);
+    assertEquals(comments.length, 0);
+    fake.github.issuesWithProvenance = search;
+    assertEquals((await pollFollowUps(data, d)).harvested, 1);
+    assertEquals(comments.length, 1);
+  });
+});
+
+test("#2021 a permanently undeliverable notice stops being retried when its window closes", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const fake = fakeGithub(INCOMPLETE);
+    let posts = 0;
+    fake.github.commentIssue = async () => {
+      posts++;
+      throw new Error("HTTP 403");
+    };
+    const { deps: d } = deps(fake);
+    await pollFollowUps(data, d);
+    await pollFollowUps(data, { ...d, now: at(FOLLOWUP_NOTICE_WINDOW_MS) });
+    assertEquals(posts, 2);
+    await pollFollowUps(data, { ...d, now: at(2 * FOLLOWUP_NOTICE_WINDOW_MS) });
+    assertEquals(posts, 2);
+  });
+});
+
+/** Wrap every async method so another handler's transaction is OPEN when the call returns, and rolls back
+ *  shortly after: any write the caller then makes outside the write queue joins it and is lost. */
+function underRollbacks<T extends object>(data: DataLayer, target: T): T {
+  return new Proxy(target, {
+    get(t, k) {
+      const fn = Reflect.get(t, k);
+      if (typeof fn !== "function") return fn;
+      return async (...args: unknown[]) => {
+        const out = await Reflect.apply(fn, t, args);
+        await openRolledBackTx(data);
+        return out;
+      };
+    },
+  });
+}
+
+test("#2021 no write of the pass is lost to another handler's rolled-back transaction", async () => {
+  // Harvest, notice (delivered / failed), review claim, then dispatch, skip and close (succeeded / failed).
+  const run = async (hostile: boolean, failing: boolean) => {
+    let state: unknown;
+    await withData(async (data) => {
+      await seedMergedPr(data);
+      await seedFeature(data, 1, 7);
+      const comments: string[] = [];
+      const fake = fakeGithub({ body: "Closes #1\n\nFollow-up: #12, #13, #14", commitsIncomplete: { readable: 250, total: 281 }, comments });
+      // A value-shaped failure, so the wrapper still opens its transaction first.
+      if (failing) fake.github.hasComment = async () => null;
+      const { deps: d, started, instances } = deps(fake);
+      const wrapped: FollowUpPassDeps = hostile
+        ? { ...d, github: underRollbacks(data, d.github), engine: underRollbacks(data, d.engine), dispatch: underRollbacks(data, d.dispatch) }
+        : d;
+      const settle = () => serialSync(() => undefined);
+      const results = [await pollFollowUps(data, wrapped)];
+      await settle();
+      recordReviewDecisions(data, "o/r#7", { dispatch: "#12, #13", hold: "", close: "#14" }, NOW);
+      const issueState = fake.github.issueState;
+      fake.github.issueState = async (repo, n) => (n === 13 ? "closed" : failing ? null : issueState(repo, n));
+      for (const ms of [60_000, 3_600_000]) {
+        results.push(await pollFollowUps(data, { ...wrapped, now: at(ms) }));
+        await settle();
+      }
+      const db = data.source().db;
+      state = { results, started, comments, closed: fake.closed, reads: fake.calls.prTexts, instances: instances.length, rows: followUpsForPr(data, "o/r#7"), harvests: db.all("SELECT * FROM followup_harvests") };
+    });
+    return state;
+  };
+  for (const failing of [false, true]) assertEquals(await run(true, failing), await run(false, failing));
+});
+
+test("#2021 the operator's review decisions survive another handler's rolled-back transaction", async () => {
+  await withData(async (data) => {
+    await seedMergedPr(data);
+    const { deps: d } = deps(fakeGithub({ body: "Follow-up: #12" }));
+    await pollFollowUps(data, d);
+    const processInstanceKey = data.source().db.all<{ k: string }>("SELECT review_process_key AS k FROM followup_harvests")[0]?.k;
+    const other = await openRolledBackTx(data);
+    await followUpsApply({ processInstanceKey, variables: { followupPrKey: "o/r#7", dispatch: "#12" } } as never, { data, log: { info() {} } } as never);
+    await other.done;
+    assertEquals(followUpsForPr(data, "o/r#7")[0]?.status, "approved");
+  });
+});
+
+test("#2021 an approval queued ahead of the review claim never opens an empty review task", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES ('o/r#7', ?, 1, 0)", [NOW.toISOString()]);
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) " +
+        "VALUES ('o/r#7', 'o/r#12', 'https://github.com/o/r/issues/12', 'linked', 'o/r#1', 0, 'task', 'review', 'main', 1, 0, 't', 't')",
+    );
+    // Another handler holds the write queue; the operator's approval is queued behind it, so the pass
+    // snapshots the row as `review` but its claim commits only after the approval.
+    let release = () => {};
+    const held = serialSync(() => new Promise<void>((r) => { release = r; }));
+    const approval = serialSync(() => approveFollowUp(data, "o/r#7", "o/r#12", NOW));
+    const { deps: d, instances } = deps(fakeGithub({}));
+    const pass = pollFollowUps(data, d);
+    await new Promise((r) => setImmediate(r));
+    release();
+    await Promise.all([held, approval]);
+    const r = await pass;
+    // No review task; the approved row goes straight to the dispatch loop instead.
+    assertEquals([r.reviews, instances.length, r.dispatched], [0, 0, 1]);
+  });
 });
 
 // ── The pass (harvest → task / dispatch), idempotent ────────────────────────────────────────────
