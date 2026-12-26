@@ -1772,11 +1772,14 @@ through the shared compile-and-stage flow. It never dispatches; `planOnly` recor
 nothing.
 
 - **Conflicts** use the overlap policy's footprint model (files, areas, ignored and edit-anywhere files).
-  An issue without a prediction conflicts with every other one.
+  An issue without a prediction conflicts with every other one. A prediction that may be incomplete
+  (over 500 entries, malformed, an undeclared area, two entries for one issue) counts as none.
 - **Order** is priority, size, age. Every edge points forward in that order, so the graph is acyclic and
   the same predictions give the same digest.
 - **Liveness**: the agent step has an `agentSlaTimeout` boundary ending the run `failed`; instance
   tracking marks a cancelled run `abandoned`.
+- **Idempotency**: the run's outcome commits in the staging transaction, only while the run is
+  `planning`. A redelivered planning job replays that outcome and never stages again.
 - **Feedback**: `pollFootprintActuals` compares each staged prediction with the files of the merged PR
   that closed the issue; `nwf status` reports the totals as `footprints`.
 

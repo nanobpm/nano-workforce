@@ -208,9 +208,10 @@ describe("compileAndDispatchDeliveryGraph — operator one-call compile + dispat
 
   test("issue #1189 review: a staging attribution commits atomically with the revision (dispatchable ⇒ attributed)", async () => {
     const app = await boot();
-    const staged = await compileAndStageDeliveryGraph(app.db, HUMAN_ONLY, JSON.stringify(HUMAN_ONLY), "http://localhost", (digest, seq) =>
-      submitterUpsert(stagedRun(digest, seq), { submittedBy: "alice", escalationAssignee: "alice", escalationCandidateGroup: null }),
-    );
+    const staged = await compileAndStageDeliveryGraph(app.db, HUMAN_ONLY, JSON.stringify(HUMAN_ONLY), "http://localhost", (t, digest, seq) => {
+      const { sql, params } = submitterUpsert(stagedRun(digest, seq), { submittedBy: "alice", escalationAssignee: "alice", escalationCandidateGroup: null });
+      return t.exec(sql, params);
+    });
     assert.ok(staged.ok);
     const owner = recordedOwnership(app.db, stagedRun(staged.digest, staged.stageSeq), null);
     assert.equal(owner.submittedBy, "alice");

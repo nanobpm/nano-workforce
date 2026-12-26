@@ -10,19 +10,22 @@ import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { type BatchIssue, type BatchPlan, batchIntent, DEFAULT_BATCH_PARALLEL, type Footprint, footprintUnits, MAX_BATCH_PARALLEL, scheduleBatch } from "./batchSchedule.ts";
+import { proposalReviewUrl } from "./deliveryGraphProposals.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
 import { fetchDefaultBranch, fetchPrFiles, GITHUB_REST_TIMEOUT_MS, githubRest, isRepoSlug } from "./github.ts";
 import { throwOnGraphqlErrors } from "./githubTransient.ts";
-import { derivedTrackingTable } from "./instanceTracking.ts";
+import { derivedTrackingTable, trackingTargetFor } from "./instanceTracking.ts";
 import { MAX_INTENT_ISSUES, MAX_INTENT_NAME_LENGTH } from "./issueIntent.ts";
 import { previewIssueIntent } from "./issueIntentGraph.ts";
 import { parseIssue } from "./issueParse.ts";
 import { loadMergeProtocolChecked } from "./mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
+import { serialSection } from "./serialTx.ts";
 
 export const BATCH_PROCESS_ID = "batch-plan";
-/** Bounds on one agent footprint, so a runaway answer can't bloat the row. */
+/** The most files (or areas) one prediction may list. A longer one is unusable, never cut: the entry
+ *  that was dropped could be the only conflict. */
 const MAX_FOOTPRINT_ENTRIES = 500;
 /** How long a prediction waits for its merged PR before the comparison gives up. */
 const COMPARE_WINDOW_MS = 60 * 24 * 60 * 60_000;
@@ -304,7 +307,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   const at = (deps.now ?? (() => new Date()))().toISOString();
   const runId = randomUUID();
   const planOnly = req.planOnly === true;
-  await batchRuns(deps.data).insert({
+  await serialSection(() => batchRuns(deps.data).insert({
     run_id: runId,
     repo,
     name,
@@ -323,7 +326,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
     error: null,
     created_at: at,
     updated_at: at,
-  });
+  }));
   try {
     const { processInstanceKey } = await deps.engine.createInstance({
       processDefinitionId: BATCH_PROCESS_ID,
@@ -335,7 +338,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
         ...repoEnvelopeVars(repo, baseBranch),
       },
     });
-    await batchRuns(deps.data).update(runId, { process_key: String(processInstanceKey) });
+    await serialSection(() => batchRuns(deps.data).update(runId, { process_key: String(processInstanceKey) }));
     return { runId, repo, issues: issues.map((i) => i.number), planOnly, status: "planning", processInstanceKey: String(processInstanceKey) };
   } catch (err) {
     await failBatch(deps.data, runId, `could not start the planning process: ${err instanceof Error ? err.message : String(err)}`);
@@ -345,18 +348,64 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
 
 // ── Plan ─────────────────────────────────────────────────────────────────────────────────────────
 
-export async function failBatch(data: DataLayer, runId: string, error: string): Promise<void> {
-  await batchRuns(data).update(runId, { status: "failed", error, updated_at: new Date().toISOString() });
+type BatchOutcome = Pick<BatchRunRow, "status"> & Partial<Pick<BatchRunRow, "footprints" | "plan" | "digest" | "review_url" | "error">>;
+
+/** The one write that ends planning. Only a `planning` run can be settled, so a redelivered or late job
+ *  never changes the outcome. Returns whether this call settled it. Call it with the shared queue held. */
+async function settleBatch(db: ReturnType<DataLayer["open"]>, runId: string, o: BatchOutcome, at: string): Promise<boolean> {
+  const { changed } = await db.exec(
+    `UPDATE batch_runs SET status = ?, footprints = ?, plan = ?, digest = ?, review_url = ?, error = ?, updated_at = ?
+      WHERE run_id = ? AND status = 'planning'`,
+    [o.status, o.footprints ?? null, o.plan ?? null, o.digest ?? null, o.review_url ?? null, o.error ?? null, at, runId],
+  );
+  return changed > 0;
 }
 
-function strings(v: unknown): string[] {
-  if (!Array.isArray(v)) return [];
-  const cleaned = v.filter((s): s is string => typeof s === "string").map((s) => s.trim().replace(/^\.?\//, ""));
-  return [...new Set(cleaned.filter((s) => s !== ""))].slice(0, MAX_FOOTPRINT_ENTRIES);
+/** Settle the run unless it already is, and return the status that is on record. */
+async function settleOrReplay(data: DataLayer, runId: string, outcome: BatchOutcome, at: string): Promise<string> {
+  return serialSection(async () => {
+    if (await settleBatch(data.open(), runId, outcome, at)) return outcome.status;
+    return persistedStatus(await batchRuns(data).get(runId), runId);
+  });
 }
 
-/** The usable predictions in an agent's answer. An entry that names neither a file nor a declared area
- *  says nothing about conflicts, so it is dropped and its issue is scheduled as "unknown". */
+function persistedStatus(row: BatchRunRow | undefined, runId: string): string {
+  if (!row) throw new Error(`no batch run ${runId}`);
+  return row.status;
+}
+
+/** Mark a run failed. Returns the run's status, which differs when it was already settled. */
+export function failBatch(data: DataLayer, runId: string, error: string): Promise<string> {
+  return settleOrReplay(data, runId, { status: "failed", error }, new Date().toISOString());
+}
+
+/** A list of names from the agent, or null when any part of it is unreadable or it is too long: a partial
+ *  footprint hides conflicts. An absent list is empty. */
+function strings(v: unknown): string[] | null {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) return null;
+  const out = new Set<string>();
+  for (const s of v) {
+    if (typeof s !== "string") return null;
+    const name = s.trim().replace(/^\.?\//, "");
+    if (name !== "") out.add(name);
+  }
+  return out.size > MAX_FOOTPRINT_ENTRIES ? null : [...out];
+}
+
+/** One issue's prediction, or null when it can't be trusted to be complete (see {@link strings}), names an
+ *  area the repository does not declare, or names nothing at all. */
+function footprintOf(issue: number, e: Record<string, unknown>, policy: BatchPolicy): Footprint | null {
+  const files = strings(e.files);
+  const areas = strings(e.areas);
+  if (files === null || areas === null || files.length + areas.length === 0) return null;
+  if (!areas.every((a) => Object.hasOwn(policy.areas ?? {}, a))) return null;
+  const c = e.confidence;
+  return { issue, files, areas, confidence: typeof c === "number" && c >= 0 && c <= 1 ? c : null };
+}
+
+/** The usable predictions in an agent's answer. An unusable entry, or two entries for one issue, leaves
+ *  that issue out, so it is scheduled as "unknown" (conflicting with every other one). */
 export function parseFootprints(raw: unknown, issues: readonly number[], policy: BatchPolicy): Footprint[] {
   let value = raw;
   if (typeof raw === "string") {
@@ -366,32 +415,33 @@ export function parseFootprints(raw: unknown, issues: readonly number[], policy:
       return [];
     }
   }
-  const out = new Map<number, Footprint>();
+  const out = new Map<number, Footprint | null>();
   for (const e of Array.isArray(value) ? value : []) {
     if (!isRecord(e)) continue;
     const ref = typeof e.issue === "string" ? /(?:^|#)(\d+)$/.exec(e.issue.trim())?.[1] : e.issue;
     const issue = Number(ref);
-    if (!issues.includes(issue) || out.has(issue)) continue;
-    const files = strings(e.files);
-    const areas = strings(e.areas).filter((a) => Object.hasOwn(policy.areas ?? {}, a));
-    if (files.length === 0 && areas.length === 0) continue;
-    const c = e.confidence;
-    out.set(issue, { issue, files, areas, confidence: typeof c === "number" && c >= 0 && c <= 1 ? c : null });
+    if (!issues.includes(issue)) continue;
+    out.set(issue, out.has(issue) ? null : footprintOf(issue, e, policy));
   }
-  return [...out.values()].sort((a, b) => a.issue - b.issue);
+  return [...out.values()].filter((f) => f !== null).sort((a, b) => a.issue - b.issue);
 }
 
-/** Turn the agent's predictions into a schedule and, unless the run is plan-only, stage it. Safe to repeat:
- *  the same answer produces the same digest. Returns the run's new status. */
+/** Thrown inside the staging transaction when another delivery settled the run first: rolls the stage back. */
+class BatchSettledError extends Error {}
+
+/** Turn the agent's predictions into a schedule and, unless the run is plan-only, stage it. Returns the
+ *  run's status. The outcome commits in the staging transaction, fenced on the run still planning, so a
+ *  redelivered job replays it and never stages again (the operator may have dismissed or dispatched the
+ *  proposal, or staged a newer one, since). */
 export async function recordBatchPlan(data: DataLayer, runId: string, rawFootprints: unknown, now: Date = new Date()): Promise<string> {
-  const row = await batchRuns(data).get(runId);
+  const row = await serialSection(() => batchRuns(data).get(runId));
   if (!row) throw new Error(`no batch run ${runId}`);
+  if (row.status !== "planning") return row.status;
   const issues: BatchIssueInfo[] = JSON.parse(row.issues);
   const policy: BatchPolicy = JSON.parse(row.policy);
   const footprints = parseFootprints(rawFootprints, issues.map((i) => i.number), policy);
   if (footprints.length === 0) {
-    await failBatch(data, runId, "the footprint agent returned no usable prediction");
-    return "failed";
+    return failBatch(data, runId, "the footprint agent returned no usable prediction");
   }
   const byIssue = new Map(footprints.map((f) => [f.issue, f]));
   const plan = scheduleBatch(
@@ -400,34 +450,32 @@ export async function recordBatchPlan(data: DataLayer, runId: string, rawFootpri
     row.max_parallel,
   );
   const at = now.toISOString();
-  const planned = { footprints: JSON.stringify(footprints), plan: JSON.stringify(plan), updated_at: at };
-  if (row.plan_only === 1) {
-    await batchRuns(data).update(runId, { ...planned, status: "planned" });
-    return "planned";
-  }
+  const planned = { footprints: JSON.stringify(footprints), plan: JSON.stringify(plan) };
+  const fail = (errors: readonly { message: string }[]) =>
+    settleOrReplay(data, runId, { ...planned, status: "failed", error: errors.map((e) => e.message).join("; ") }, at);
+  if (row.plan_only === 1) return settleOrReplay(data, runId, { ...planned, status: "planned" }, at);
   const preview = await previewIssueIntent(batchIntent(plan, { name: row.name, repository: row.repo, baseBranch: row.base_branch }));
-  if (!preview.ok) {
-    await batchRuns(data).update(runId, { ...planned, status: "failed", error: preview.errors.map((e) => e.message).join("; ") });
-    return "failed";
-  }
+  if (!preview.ok) return fail(preview.errors);
   const graph = preview.lowered.graph;
-  const staged = await compileAndStageDeliveryGraph(data, graph, JSON.stringify(graph), row.origin);
-  if (!staged.ok) {
-    await batchRuns(data).update(runId, { ...planned, status: "failed", error: staged.body.errors.map((e) => e.message).join("; ") });
-    return "failed";
+  try {
+    const staged = await compileAndStageDeliveryGraph(data, graph, JSON.stringify(graph), row.origin, async (t, digest) => {
+      const outcome = { ...planned, status: "staged", digest, review_url: proposalReviewUrl(digest, row.origin) };
+      if (!(await settleBatch(t, runId, outcome, at))) throw new BatchSettledError(`batch run ${runId} is already settled`);
+      for (const f of footprints) {
+        await t.exec(
+          `INSERT INTO issue_footprints (issue_key, repo, issue_number, run_id, footprint, policy, predicted_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(issue_key) DO UPDATE SET run_id = excluded.run_id, footprint = excluded.footprint, policy = excluded.policy,
+               predicted_at = excluded.predicted_at, checked_at = NULL, pr_key = NULL, predicted_units = NULL, actual_units = NULL,
+               hit_units = NULL, compared_at = NULL`,
+          [`${row.repo}#${f.issue}`, row.repo, f.issue, runId, JSON.stringify(f), row.policy, at],
+        );
+      }
+    });
+    return staged.ok ? "staged" : fail(staged.body.errors);
+  } catch (err) {
+    if (!(err instanceof BatchSettledError)) throw err;
+    return persistedStatus(await serialSection(() => batchRuns(data).get(runId)), runId);
   }
-  for (const f of footprints) {
-    await data.open().exec(
-      `INSERT INTO issue_footprints (issue_key, repo, issue_number, run_id, footprint, policy, predicted_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(issue_key) DO UPDATE SET run_id = excluded.run_id, footprint = excluded.footprint, policy = excluded.policy,
-           predicted_at = excluded.predicted_at, checked_at = NULL, pr_key = NULL, predicted_units = NULL, actual_units = NULL,
-           hit_units = NULL, compared_at = NULL
-         WHERE issue_footprints.run_id <> excluded.run_id`,
-      [`${row.repo}#${f.issue}`, row.repo, f.issue, runId, JSON.stringify(f), row.policy, at],
-    );
-  }
-  await batchRuns(data).update(runId, { ...planned, status: "staged", digest: staged.digest, review_url: staged.body.reviewUrl });
-  return "staged";
 }
 
 // ── Read ─────────────────────────────────────────────────────────────────────────────────────────
@@ -474,11 +522,8 @@ export function edgeText(e: BatchPlan["edges"][number]): string {
 
 /** The latest runs, newest first. */
 export async function listBatches(data: DataLayer) {
-  const rows = await batchTracking(data).all();
-  return rows
-    .sort((a, b) => b.created_at.localeCompare(a.created_at))
-    .slice(0, 50)
-    .map(batchSummary);
+  const rows = await data.open().query<BatchTrackedRow>(`SELECT * FROM "${trackingTargetFor("batch_runs").view}" ORDER BY created_at DESC LIMIT 50`);
+  return rows.map(batchSummary);
 }
 
 // ── Feedback: prediction versus actual ───────────────────────────────────────────────────────────
@@ -488,16 +533,16 @@ export async function listBatches(data: DataLayer) {
 export async function pollFootprintActuals(data: DataLayer, github: BatchGithub, now: Date = new Date()): Promise<number> {
   const at = now.toISOString();
   const db = data.open();
-  const pending = await db.query<FootprintRow>(
+  const pending = await serialSection(() => db.query<FootprintRow>(
     `SELECT * FROM issue_footprints
       WHERE compared_at IS NULL AND predicted_at > ? AND (checked_at IS NULL OR checked_at < ?)
       ORDER BY checked_at IS NOT NULL, checked_at, issue_key LIMIT ?`,
     [new Date(now.getTime() - COMPARE_WINDOW_MS).toISOString(), new Date(now.getTime() - COMPARE_EVERY_MS).toISOString(), COMPARE_PER_PASS],
-  );
+  ));
   let compared = 0;
   for (const row of pending) {
     // Stamp first: an issue whose read fails waits its turn instead of blocking the others.
-    await db.exec("UPDATE issue_footprints SET checked_at = ? WHERE issue_key = ?", [at, row.issue_key]);
+    await serialSection(() => db.exec("UPDATE issue_footprints SET checked_at = ? WHERE issue_key = ?", [at, row.issue_key]));
     try {
       const pr = await github.mergedPr(row.repo, row.issue_number);
       const files = pr === null ? null : await github.prFiles(row.repo, pr);
@@ -506,13 +551,13 @@ export async function pollFootprintActuals(data: DataLayer, github: BatchGithub,
       const policy: BatchPolicy = JSON.parse(row.policy);
       const predicted = footprintUnits(footprint, policy);
       const actual = new Set(footprintUnits({ ...footprint, files, areas: [] }, policy));
-      await db.exec(
+      const { changed } = await serialSection(() => db.exec(
         // Fenced on `predicted_at`: a re-plan during the read owns the row now.
         `UPDATE issue_footprints SET pr_key = ?, predicted_units = ?, actual_units = ?, hit_units = ?, compared_at = ?
           WHERE issue_key = ? AND predicted_at = ?`,
         [`${row.repo}#${pr}`, predicted.length, actual.size, predicted.filter((u) => actual.has(u)).length, at, row.issue_key, row.predicted_at],
-      );
-      compared += 1;
+      ));
+      compared += changed;
     } catch (err) {
       console.error(`[poller] footprint ${row.issue_key}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -531,9 +576,12 @@ export interface FootprintHitRate {
 
 /** The hit rate `nwf status` reports. */
 export async function footprintHitRate(data: DataLayer): Promise<FootprintHitRate> {
-  const rows = (await data.table<FootprintRow>("issue_footprints", "issue_key").all()).filter((r) => r.compared_at);
-  const sum = (of: (r: FootprintRow) => number | null) => rows.reduce((n, r) => n + (of(r) ?? 0), 0);
-  const hits = sum((r) => r.hit_units);
-  const share = (of: number) => (of === 0 ? null : Math.round((hits / of) * 1000) / 1000);
-  return { compared: rows.length, hitRate: share(sum((r) => r.actual_units)), precision: share(sum((r) => r.predicted_units)) };
+  // Aggregated in SQL: `/status` is a hot endpoint and the table keeps every prediction ever made.
+  const [t] = await data.open().query<{ compared: number; hits: number; actual: number; predicted: number }>(
+    `SELECT COUNT(*) AS compared, COALESCE(SUM(hit_units), 0) AS hits, COALESCE(SUM(actual_units), 0) AS actual,
+            COALESCE(SUM(predicted_units), 0) AS predicted
+       FROM issue_footprints WHERE compared_at IS NOT NULL`,
+  );
+  const share = (of: number) => (of === 0 ? null : Math.round((t.hits / of) * 1000) / 1000);
+  return { compared: t.compared, hitRate: share(t.actual), precision: share(t.predicted) };
 }

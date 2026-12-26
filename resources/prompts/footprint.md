@@ -25,7 +25,7 @@ For each issue:
    files that the change must touch: registries, manifests, schemas, routing tables. Generated files
    and lockfiles do not matter.
 3. List an area only when you expect changes inside it but cannot name the files. Use the declared
-   area names exactly.
+   area names exactly; an undeclared area makes the whole prediction unusable.
 4. Set `confidence` from 0 to 1: how likely your list covers every file the PR will change.
 
 If an issue is too vague to predict, leave it out. The app then runs it on its own, which is safer than
@@ -43,7 +43,8 @@ Result variables (returned as described in "How to return your result"):
 }
 ```
 
-- `footprints` — one entry per issue you could predict; `issue` is the issue number.
+- `footprints` — exactly one entry per issue you could predict; `issue` is the issue number. An
+  entry with more than 500 files is treated as no prediction: use areas for a change that wide.
 
 <!-- push-contract:begin -->
 ## Git and GitHub access (read-only role)

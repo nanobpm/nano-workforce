@@ -12,14 +12,19 @@ import {
   type BatchIssueInfo,
   type BatchPolicy,
   BatchInputError,
+  failBatch,
   footprintHitRate,
+  listBatches,
   parseFootprints,
   pollFootprintActuals,
   readBatch,
+  recordBatchPlan,
   setBatchGithubFactory,
   startBatch,
 } from "./batchDispatch.ts";
+import { markProposalDismissed } from "./deliveryGraphProposals.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
+import { serialTx } from "./serialTx.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const REPO = "acme/widgets";
@@ -169,12 +174,131 @@ test("the merged PR's files are compared with the prediction, and nwf status rep
   });
 });
 
-test("parseFootprints keeps only usable entries for the batch's issues", () => {
-  const got = parseFootprints(
-    [{ issue: `${REPO}#2`, files: ["./src/b.ts", "src/b.ts", 7], areas: ["ui", "undeclared"], confidence: 3 }, { issue: 1, files: [], areas: ["undeclared"] }, fp(8, ["x"]), null],
-    [1, 2],
-    POLICY,
-  );
+test("parseFootprints keeps only complete entries for the batch's issues", () => {
+  const got = parseFootprints([{ issue: `${REPO}#2`, files: ["./src/b.ts", "src/b.ts"], areas: ["ui"], confidence: 3 }, { issue: 1, files: [] }, fp(8, ["x"]), null], [1, 2], POLICY);
   assertEquals(got, [{ issue: 2, files: ["src/b.ts"], areas: ["ui"], confidence: null }]);
   assertEquals(parseFootprints("{", [1], POLICY), []);
+});
+
+test("a prediction that may be incomplete is unknown, never a partial footprint", () => {
+  const many = Array.from({ length: 500 }, (_, i) => `src/f${i}.ts`);
+  assertEquals(parseFootprints([fp(1, many)], [1], POLICY)[0]?.files.length, 500, "the limit itself is usable");
+  const partial: Record<string, unknown[]> = {
+    "too many files": [fp(1, [...many, "src/shared.ts"])],
+    "too many areas": [{ issue: 1, files: ["a"], areas: many }],
+    "an unreadable file": [{ issue: 1, files: ["src/a.ts", 7], areas: [] }],
+    "files is not a list": [{ issue: 1, files: "src/a.ts", areas: ["ui"] }],
+    "an undeclared area": [{ issue: 1, files: ["src/a.ts"], areas: ["nope"] }],
+    "two entries for one issue": [fp(1, ["src/a.ts"]), fp(1, ["src/shared.ts"])],
+    "three entries for one issue": [fp(1, ["src/a.ts"]), fp(1, ["src/b.ts"]), fp(1, ["src/shared.ts"])],
+  };
+  for (const [why, answer] of Object.entries(partial)) assertEquals(parseFootprints(answer, [1], POLICY), [], why);
+});
+
+/** Run `fn` while another handler's transaction is open on the shared connection, then roll that back. */
+async function duringRollback<T>(app: TestApp, fn: () => Promise<T>): Promise<T> {
+  const gate = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const other = serialTx(app.db.open(), async () => {
+    opened.resolve();
+    await gate.promise;
+    throw new Error("rolled back");
+  }).catch(() => undefined);
+  await opened.promise;
+  const running = fn();
+  // Give an unqueued write every chance to join the open transaction.
+  await Promise.race([running, new Promise((r) => setTimeout(r, 100))]);
+  gate.resolve();
+  await other;
+  return running;
+}
+
+const begin = (app: TestApp, req: Parameters<typeof startBatch>[1]) => startBatch({ data: app.db, engine: app.engine, github: stubGithub(), origin: "http://localhost" }, req);
+
+test("another handler's rollback never undoes a batch write", async () => {
+  const github = stubGithub({ mergedPr: async () => 77, prFiles: async () => ["src/a.ts"] });
+  await withApp(github, undefined, async (app) => {
+    const { runId, processInstanceKey } = await duringRollback(app, () => begin(app, { issues: `${REPO}#1`, planOnly: true }));
+    assertEquals((await readBatch(app.db, runId))?.processInstanceKey, processInstanceKey);
+    assertEquals(await duringRollback(app, () => recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])])), "planned");
+    assertEquals((await readBatch(app.db, runId))?.status, "planned");
+
+    const failed = await begin(app, { issues: `${REPO}#1` });
+    await duringRollback(app, () => failBatch(app.db, failed.runId, "boom"));
+    assertEquals((await readBatch(app.db, failed.runId))?.error, "boom");
+
+    const staged = await begin(app, { issues: `${REPO}#1` });
+    await duringRollback(app, () => recordBatchPlan(app.db, staged.runId, [fp(1, ["src/a.ts"])]));
+    assertEquals(await duringRollback(app, () => pollFootprintActuals(app.db, github, new Date(Date.now() + 1000))), 1);
+    assertEquals(await footprintHitRate(app.db), { compared: 1, hitRate: 1, precision: 1 });
+  });
+});
+
+const proposals = (app: TestApp) => app.db.open().query<{ digest: string; status: string; stage_seq: number }>("SELECT digest, status, stage_seq FROM delivery_graph_proposals");
+
+test("a redelivered planning job replays its outcome instead of staging again", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const answer = [fp(1, ["src/a.ts"])];
+    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    assertEquals(await recordBatchPlan(app.db, runId, answer), "staged");
+    const before = await readBatch(app.db, runId);
+    assert(before?.digest);
+    assert(await markProposalDismissed(app.db, before.digest));
+    const dismissed = await proposals(app);
+    assertEquals(await recordBatchPlan(app.db, runId, answer), "staged");
+    assertEquals(await failBatch(app.db, runId, "late SLA"), "staged", "a settled run keeps its outcome");
+    assertEquals(await proposals(app), dismissed, "the dismissed proposal stays dismissed");
+    assertEquals(await readBatch(app.db, runId), before);
+  });
+});
+
+test("concurrent deliveries of one planning job stage once", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId } = await begin(app, { issues: `${REPO}#1 ${REPO}#2` });
+    // Different answers, so each delivery would stage its own digest.
+    const got = await Promise.all([recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"]), fp(2, ["src/a.ts"])]), recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"]), fp(2, ["src/b.ts"])])]);
+    assertEquals(got, ["staged", "staged"]);
+    const rows = await proposals(app);
+    assertEquals(rows.map((r) => [r.status, r.stage_seq]), [["staged", 1]]);
+    assertEquals(rows[0]?.digest, (await readBatch(app.db, runId))?.digest);
+  });
+});
+
+test("a run that failed is never staged by a late planning job", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    await failBatch(app.db, runId, "SLA");
+    assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "failed");
+    assertEquals(await proposals(app), []);
+  });
+});
+
+test("status and the batch list aggregate in SQL instead of loading every row", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const db = app.db.open();
+    for (let i = 0; i < 60; i++) {
+      await db.exec(
+        `INSERT INTO batch_runs (run_id, repo, name, base_branch, max_parallel, status, issues, policy, origin, created_at, updated_at)
+         VALUES (?, 'o/r', 'n', 'main', 1, 'planned', '[]', '{}', '', ?, '')`,
+        [`r${i}`, new Date(i * 1000).toISOString()],
+      );
+    }
+    const seen: number[] = [];
+    const counting = new Proxy(app.db, {
+      get(target, key) {
+        if (key === "table") throw new Error("a whole-table read");
+        if (key !== "open") return Reflect.get(target, key);
+        return () => ({
+          query: async (sql: string, params?: unknown[]) => {
+            const rows = await db.query(sql, params);
+            seen.push(rows.length);
+            return rows;
+          },
+        });
+      },
+    });
+    assertEquals((await listBatches(counting)).map((r) => r.runId)[0], "r59");
+    assertEquals(await footprintHitRate(counting), { compared: 0, hitRate: null, precision: null });
+    assertEquals(seen, [50, 1]);
+  });
 });

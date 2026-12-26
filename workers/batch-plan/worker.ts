@@ -7,9 +7,10 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, { batchStatus: string }> = async (job, app) => {
   const runId = String(job.variables.batchRunId ?? "");
-  let batchStatus = "failed";
-  if (job.variables.batchSlaExpired === true) await failBatch(app.data, runId, "the footprint agent did not finish within its SLA");
-  else batchStatus = await recordBatchPlan(app.data, runId, job.variables.footprints);
+  const batchStatus =
+    job.variables.batchSlaExpired === true
+      ? await failBatch(app.data, runId, "the footprint agent did not finish within its SLA")
+      : await recordBatchPlan(app.data, runId, job.variables.footprints);
   app.log.info("batch plan", { runId, batchStatus });
   return { batchStatus };
 };
