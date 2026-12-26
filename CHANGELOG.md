@@ -1,3 +1,9 @@
+## [0.355.0](https://github.com/nanobpm/nano-workforce/compare/v0.354.4...v0.355.0) (2026-12-26)
+
+### Features
+
+* **identity:** record a declared agent id on submits, answers and operator commands ([#2027](https://github.com/nanobpm/nano-workforce/issues/2027)) ([8dbf3f9](https://github.com/nanobpm/nano-workforce/commit/8dbf3f97998f9a234cf815e7db22a6421c2872df))
+
 ## [0.354.4](https://github.com/nanobpm/nano-workforce/compare/v0.354.3...v0.354.4) (2026-12-26)
 
 ### Bug Fixes
