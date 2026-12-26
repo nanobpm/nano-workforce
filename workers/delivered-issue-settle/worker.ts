@@ -4,7 +4,9 @@
 // `issue-open-after-delivery` escalation. An operator answer wins; otherwise a classifier "complete"
 // closes the issue with an evidence comment linking the PRs. Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
+
 import type { AppJobHandler } from "@nanobpm/urban";
+import type { DeferredSyncDb } from "../../app/deferredFollowUp.ts";
 import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
@@ -18,6 +20,8 @@ type Out = WorkerOutputs["pr.delivered-issue-settle"];
 
 export interface SettleDeps {
   rest: Rest;
+  /** Issue #2028: the app DB whose Deferred row a close marks closed (absent in pure unit tests). */
+  deferredDb?: DeferredSyncDb;
   recordQuestion: (question: string) => Promise<void>;
   /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
    *  remaining scope, so an automated (classifier) close is skipped once it lost ownership. */
@@ -71,7 +75,7 @@ async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliver
         await deps.recordQuestion(`${issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, prUrls)} (It was reopened after this delivery merged.)`);
         return { issueSettled: false };
       }
-      await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by);
+      await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, action.by === "classifier" ? (v.issueDeliveryReason ?? null) : (v.issueOpenNote ?? null), action.by, deps.deferredDb);
       return { issueSettled: true };
     case "remaining":
       await noteRemainingScope(deps.rest, v.repo, v.issueNumber, prUrls, action.note);
@@ -115,7 +119,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // DB-only ownership check (incl. the claim match) inside the process-wide queue: never reads uncommitted state.
   const stillOwns = () => settleRunStillOwnsQueued(app.data, target.featureKey, target.runProcessKey, settleInstanceKey, settleClaim);
   const out = await runDeliveredIssueSettle(
-    { rest, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
+    { rest, deferredDb: app.data.source().db, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
     { ...job.variables, repo: target.repo, issueNumber: target.issueNumber, deliveredPrs: target.deliveredPrs },
   );
   // Settled: the instance ends, so retire it from the per-poll user-task scan (the ledger row stays).

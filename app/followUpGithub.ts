@@ -2,6 +2,7 @@
 // REST/gh transport (`githubRestApi`, app/friction.ts). Kept out of app/followUps.ts so the pure
 // pipeline stays importable from the user-task modules without pulling the transport in.
 
+import { type DeferredSyncDb, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt } from "./deliveryPrecheck.ts";
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
@@ -177,9 +178,11 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
 }
 
 /** Close an issue as completed (split-parent settlement, #1765). */
-export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<void> {
+export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token), deferredDb?: DeferredSyncDb): (repo: string, number: number) => Promise<void> {
   return async (repo, number) => {
     await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
+    // Issue #2028: nwf closed it, so its Deferred row (if any) closes now, not on the next refresh.
+    if (deferredDb) await noteDeferredClosed(deferredDb, repo, number);
   };
 }
 

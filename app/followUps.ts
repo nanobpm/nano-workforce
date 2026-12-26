@@ -27,7 +27,7 @@
 // joins the current wave; it runs standalone and stays linked through `followups.epic_key`.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { markDeferredClosed } from "./deferredFollowUp.ts";
+import { noteDeferredClosed } from "./deferredFollowUp.ts";
 import { featureRunsTracking } from "./feature.ts";
 import { type FollowUpDispatchDeps, followUpBackoffMs, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import {
@@ -628,6 +628,8 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
       // abort the harvest and starve valid sibling follow-ups of their review task.
       const repoConfigured = configured(parsed.repo);
       const issueState = repoConfigured ? await deps.github.issueState(parsed.repo, parsed.number) : null;
+      // Issue #2028: observed closed, so its Deferred row (if any) closes now — no extra GitHub call.
+      if (issueState === "closed") await noteDeferredClosed(data.source().db, parsed.repo, parsed.number);
       // An unreadable state for a configured repo (transient error OR a permanent 404 — the seam
       // cannot tell them apart) is isolated to this ref (`decideFollowUp` maps it to a human
       // `review`/`listed` row, never an auto-dispatch) — but only AFTER the local ownership and
@@ -947,7 +949,11 @@ async function actionIneligibility(data: DataLayer, github: FollowUpGithub, plan
   if (issue) {
     const state = await github.issueState(issue.repo, issue.number);
     if (state === null) throw new Error(`could not read the state of ${issueRef}`);
-    if (state === "closed") return "issue closed before the decision was applied";
+    if (state === "closed") {
+      // Issue #2028: observed closed, so its Deferred row (if any) closes now — no extra GitHub call.
+      await noteDeferredClosed(db, issue.repo, issue.number);
+      return "issue closed before the decision was applied";
+    }
     if (state === "pull_request") return "reference is a pull request, not an issue";
   }
   // Another merged PR harvested the same follow-up and already dispatched it: never start twice.
@@ -1084,8 +1090,7 @@ async function closeRequested(data: DataLayer, github: FollowUpGithub, planDeliv
         await github.closeIssue(parsed.repo, parsed.number);
         // Issue #2025: nwf closed it, so a Deferred row for it (if any) is closed too — no extra call.
         // Queued (`serialSync`) so it never joins, and is rolled back with, a suspended `serialTx`.
-        const db = data.source().db;
-        await serialSync(() => markDeferredClosed(db, parsed.repo, parsed.number));
+        await noteDeferredClosed(data.source().db, parsed.repo, parsed.number);
         await persistFollowUp(data, "UPDATE followups SET closed_on_github_at = ?, updated_at = ? WHERE pr_key = ? AND issue_ref = ?", [now.toISOString(), now.toISOString(), r.pr_key, r.issue_ref]);
       }
       // Issue #1413: a retry after the close checkpoint may follow a comment that LANDED but whose

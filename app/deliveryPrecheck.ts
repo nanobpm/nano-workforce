@@ -22,6 +22,7 @@
 // fake GitHub responses. Reads FAIL OPEN at pre-dispatch (an unreadable fact never blocks dispatch —
 // the run proceeds exactly as before this check existed).
 
+import { type DeferredSyncDb, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { restMergeView } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
@@ -348,6 +349,7 @@ export async function settleIssueWithEvidence(
   evidence: string,
   close: boolean,
   reopenedAt = 0,
+  deferredDb?: DeferredSyncDb,
 ): Promise<void> {
   // A `null` reply means no usable transport (token mode without a token): the write did NOT happen,
   // so fail loudly rather than let a caller treat an unposted comment / still-open issue as settled.
@@ -359,6 +361,8 @@ export async function settleIssueWithEvidence(
   if (close) {
     const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
     if (closed === null || closed === undefined) throw new Error(`closing ${repo}#${n} did not happen (no GitHub transport)`);
+    // Issue #2028: nwf closed it, so its Deferred row (if any) closes now, not on the next refresh.
+    if (deferredDb) await noteDeferredClosed(deferredDb, repo, n);
   }
 }
 

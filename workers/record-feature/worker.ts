@@ -194,7 +194,7 @@ const handle = async (
         const verified = await verifyDeliveredClaim(rest, row.repo, row.issue_number, summary, job.variables.baseBranch || undefined).catch(() => null);
         if (verified) {
           try {
-            await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", verified.evidence, true, verified.reopenedAt);
+            await settleIssueWithEvidence(rest, row.repo, row.issue_number, "already-delivered", verified.evidence, true, verified.reopenedAt, app.data.source().db);
             deliveredLabel = ALREADY_DELIVERED_LABEL;
           } catch (e) {
             app.log.warn("record-feature: closing a verified-delivered issue failed", { featureKey, error: String(e) });

@@ -7,6 +7,7 @@ import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubFetch, githubHttpErrorFrom } from "./githubTransient.ts";
 import { parsePr } from "./prParse.ts";
+import { serialSync } from "./serialTx.ts";
 
 /** The label every deferred follow-up carries (created on demand in the target repo). */
 export const DEFERRED_LABEL = "deferred-from-review";
@@ -302,7 +303,7 @@ export function defaultDeferredGithub(token: string): DeferredFilingGithub & Rel
 // ── Read model (the Deferred view) ───────────────────────────────────────────────────────────────
 
 /** Minimal sync DB surface (`data.source().db`). */
-interface SyncDb {
+export interface DeferredSyncDb {
   run(sql: string, params?: unknown[]): unknown;
 }
 
@@ -340,7 +341,7 @@ export function canonicalTimestamp(at: string | undefined | null): string | null
 }
 
 export function recordDeferredFollowUp(
-  db: SyncDb,
+  db: DeferredSyncDb,
   row: { repo: string; number: number; url: string; title: string; sourcePrUrl: string | null; sourceSha7: string | null; filedAt?: string },
   opts: { authoritative?: boolean; asOf?: number } = {},
 ): void {
@@ -373,7 +374,7 @@ export function recordDeferredFollowUp(
  *  taken before the list was READ: only rows last written at or before it are closed, so a follow-up a filer records while the list is in
  *  flight (absent from that snapshot) is never closed by a stale list, and only rows last written
  *  at or before it are reopened/overwritten, so a stale list never reopens a row a newer sync closed. */
-export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIssue[], asOfRev?: number): void {
+export function syncDeferredFollowUps(db: DeferredSyncDb, repo: string, open: DeferredIssue[], asOfRev?: number): void {
   for (const i of open) {
     const src = parseDeferredSource(i.body);
     recordDeferredFollowUp(
@@ -395,9 +396,16 @@ export function syncDeferredFollowUps(db: SyncDb, repo: string, open: DeferredIs
 /** Mark one follow-up's row closed because nwf itself closed (or observed closed) its issue — no
  *  GitHub call. A no-op when the issue has no row. Always bumps `rev`, even on an already-closed row, so an in-flight listing taken before
  *  it can never reopen it; the next periodic refresh reopens it if GitHub says it is open again. */
-export function markDeferredClosed(db: SyncDb, repo: string, number: number): void {
+export function markDeferredClosed(db: DeferredSyncDb, repo: string, number: number): void {
   db.run(`UPDATE deferred_followups SET state = 'closed', updated_at = ?, rev = ${NEXT_REV} WHERE issue_key = ?`, [
     new Date().toISOString(),
     deferredIssueKey(repo, number),
   ]);
+}
+
+/** Issue #2028: {@link markDeferredClosed} queued through the process-wide `serialSync` queue, so it
+ *  never joins (and is rolled back with) a suspended `serialTx`. The ONE hook every nwf close and
+ *  observed-closed path calls; it makes no GitHub call. */
+export function noteDeferredClosed(db: DeferredSyncDb, repo: string, number: number): Promise<void> {
+  return serialSync(() => markDeferredClosed(db, repo, number));
 }

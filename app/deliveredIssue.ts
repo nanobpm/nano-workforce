@@ -14,7 +14,9 @@
 //   • the escalation question raised on that run otherwise (`issueOpenAfterDeliveryQuestion`), and
 //   • the readiness-gate wording that says when a gate's target issue has no live run, linking the
 //     target run's open escalation when there is one (`readinessTargetNote`).
+
 import type { DataLayer } from "@nanobpm/urban";
+import { type DeferredSyncDb, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt, type Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
@@ -142,12 +144,22 @@ export function deliveredIssueCloseBody(prUrls: readonly string[], reason: strin
  *  The issue is re-read immediately before writing: the open check ran before the (possibly hours-long)
  *  classifier/operator step, so an issue someone closed meanwhile (e.g. as not planned) is left untouched —
  *  never re-closed as `completed` nor given misleading completion evidence. */
-export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): Promise<void> {
+export async function closeDeliveredIssue(
+  rest: Rest,
+  repo: string,
+  n: number,
+  prUrls: readonly string[],
+  reason: string | null,
+  by: "classifier" | "operator",
+  deferredDb?: DeferredSyncDb,
+): Promise<void> {
   if (!(await isIssueStillOpen(rest, repo, n))) return;
   const body = deliveredIssueCloseBody(prUrls, reason, by);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
+  // Issue #2028: nwf closed it, so its Deferred row (if any) closes now, not on the next refresh.
+  if (deferredDb) await noteDeferredClosed(deferredDb, repo, n);
 }
 
 /** Does the delivery evidence PREDATE the issue's latest reopen (#1527 review)? A human who reopened the

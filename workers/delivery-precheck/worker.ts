@@ -32,7 +32,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   app.log.info("delivery-precheck", { featureKey, verdict: d.verdict, close: d.close });
   if (d.verdict === "none") return { deliveryVerdict: "none" };
   try {
-    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close, d.reopenedAt);
+    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close, d.reopenedAt, app.data.source().db);
   } catch (e) {
     // An open issue we meant to CLOSE must not be left open with no owner (#1243): propagate so the
     // durable task retries / incidents instead of reporting a settled delivery.
