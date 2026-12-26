@@ -625,9 +625,6 @@ async function applyAutoAcceptExclusive(
     }),
   );
   if (cls.decision !== "accept") return { ...cls, followUpUrl: null };
-  // The queued write above can wait behind another transaction: re-fence a COMPLETED replay after it,
-  // because no later check covers a row whose comment is already posted (PR #2022 review).
-  if (replay && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
 
   let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
   let followUpUrl = row?.followup_url ?? null;
@@ -639,7 +636,8 @@ async function applyAutoAcceptExclusive(
     round,
     findings: ctx.findings,
   });
-  if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+  // The queued write above can wait behind another transaction: re-fence before any external effect.
+  if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (followUpUrl === null) {
     // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
     // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
@@ -648,7 +646,7 @@ async function applyAutoAcceptExclusive(
     // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
     // Re-check the fence AFTER the (possibly paginated) marker lookup: a job superseded during it must
     // not file — or adopt — a follow-up for the superseded head.
-    if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+    if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
     const made = found ?? (await github.createIssue(ctx.repo, issue));
     // An adopted issue may predate the label (or a crashed create) — reconcile it before recording.
     if (found !== null) await github.labelFollowUp(ctx.repo, found.number);
@@ -720,6 +718,10 @@ async function applyAutoAcceptExclusive(
   const merges = data.table("merges", "id");
   const prior = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
+  // THE authorisation fence, for every path (pending, comment already posted, completed replay): it runs
+  // after the last queued write and read above, any of which can wait behind another transaction while
+  // the owner or head moves. Add no wait between it and the record/return below (PR #2022 review).
+  if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (!prior.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
     await merges.insert({
       pr_key: ctx.prKey,
