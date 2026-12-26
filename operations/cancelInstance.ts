@@ -42,7 +42,7 @@ import { cancelInstanceReconciling } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { declaredAgentOf } from "../app/declaredAgent.ts";
-import { recordOperatorAction, repoAccess, requireOperator } from "../app/identity.ts";
+import { operatorSubjectOf, recordOperatorAction, repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { parseIssue } from "../app/issueParse.ts";
 import { parsePr } from "../app/prParse.ts";
@@ -346,6 +346,16 @@ export async function cancelTrackedRun(
       };
     }
 
+    // Issue #2024: the engine confirmed termination, so the command took effect — record who cancelled
+    // and the declared agent NOW, before any post-termination finalization can return a 502 (a later
+    // retry would otherwise record only the retrying caller).
+    await recordOperatorAction(app.data, {
+      command: door === "/actions/cancel-pr" ? "cancel-pr" : "cancel",
+      subject: operatorSubjectOf(resolvedRecord?.table, resolvedRecord?.row, processInstanceKey),
+      caller,
+      declaredAgent,
+    });
+
     // The engine confirmed termination. COMMIT the provenance row so the read models fold this run's
     // terminated edge to `cancelled` with this actor/time/reason — but ONLY when this cancel is a
     // FRESH termination. A cancel over an instance that was already TERMINATED (a retry over an
@@ -468,26 +478,9 @@ export async function cancelTrackedRun(
       state: result.state,
       reconciled,
     });
-    await recordOperatorAction(app.data, {
-      command: door === "/actions/cancel-pr" ? "cancel-pr" : "cancel",
-      subjectKey: cancelledSubjectKey(resolvedRecord?.row, processInstanceKey),
-      caller,
-      declaredAgent,
-    });
     return { status: 200, body: responseBody };
   });
 }
-
-/** The subject a cancel is recorded under (issue #2024): the run's own key (a PR, plan, feature or
- *  delivery run key) when the tracked record carries one, else the engine instance key. */
-function cancelledSubjectKey(row: Record<string, unknown> | undefined, processInstanceKey: string): string {
-  for (const col of ["pr_key", "plan_key", "feature_key", "run_key"]) {
-    const v = row?.[col];
-    if (typeof v === "string" && v.trim() !== "") return v.trim();
-  }
-  return processInstanceKey;
-}
-
 
 /** Attempts made to finalize (commit) a confirmed cancellation's provenance before giving up. */
 export const COMMIT_ATTEMPTS = 3;

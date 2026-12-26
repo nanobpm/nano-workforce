@@ -202,9 +202,9 @@ test("issue #2024: an answer and an operator command record the declared agent b
     assertEquals(audit.actor_id, "alice", "the claim never replaces the verified answerer");
     assertEquals(audit.declared_agent, "nano-coder:sess-1a2b3c4d");
 
-    await recordOperatorAction(app.db, { command: "cancel-pr", subjectKey: "o/r#1", caller: undefined, declaredAgent: "nano-coder:release-steward" });
-    await recordOperatorAction(app.db, { command: "acknowledge", subjectKey: "o/r#1", caller: undefined, declaredAgent: null });
-    const actions = operatorActionsFor(app.db, "o/r#1");
+    await recordOperatorAction(app.db, { command: "cancel-pr", subject: { kind: "pull_requests", key: "o/r#1" }, caller: undefined, declaredAgent: "nano-coder:release-steward" });
+    await recordOperatorAction(app.db, { command: "acknowledge", subject: { kind: "pull_requests", key: "o/r#1" }, caller: undefined, declaredAgent: null });
+    const actions = operatorActionsFor(app.db, { kind: "pull_requests", key: "o/r#1" });
     assertEquals(
       actions.map((a) => [a.command, a.actor, a.declaredAgent]),
       [
@@ -212,13 +212,17 @@ test("issue #2024: an answer and an operator command record the declared agent b
         ["acknowledge", "operator", null],
       ],
     );
+    // A delivery run explicitly keyed like a PR is a different subject: never PR history.
+    await recordOperatorAction(app.db, { command: "cancel", subject: { kind: "delivery_graph_runs", key: "o/r#1" }, caller: undefined, declaredAgent: "nano-coder:other" });
+    assertEquals(operatorActionsFor(app.db, { kind: "pull_requests", key: "o/r#1" }).length, 2);
+    assertEquals(operatorActionsFor(app.db, { kind: "delivery_graph_runs", key: "o/r#1" }).map((a) => a.command), ["cancel"]);
 
     // The Lineage page's "Declared agents" grid lists only rows that carried a declared agent.
     const grid = app.db
       .source()
-      .db.all<{ action: string; verified_actor: string; declared_agent: string }>("SELECT action, verified_actor, declared_agent FROM declared_agent_activity ORDER BY at");
-    assertEquals(grid.map((r) => r.declared_agent).sort(), ["nano-coder:release-steward", "nano-coder:sess-1a2b3c4d"]);
-    assert(grid.some((r) => r.verified_actor === "alice" && r.action.startsWith("answer")));
+      .db.all<{ action: string; recorded_actor: string; declared_agent: string }>("SELECT action, recorded_actor, declared_agent FROM declared_agent_activity ORDER BY at");
+    assertEquals(grid.map((r) => r.declared_agent).sort(), ["nano-coder:other", "nano-coder:release-steward", "nano-coder:sess-1a2b3c4d"]);
+    assert(grid.some((r) => r.recorded_actor === "alice" && r.action.startsWith("answer")));
   } finally {
     await app.stop?.();
     rmSync(dir, { recursive: true, force: true });

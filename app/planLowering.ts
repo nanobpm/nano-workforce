@@ -28,7 +28,7 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
-import { escalationOwnership, withDeclaredAgent } from "./identity.ts";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, escalationOwnership, withDeclaredAgent } from "./identity.ts";
 import {
   type AdmittedEpic,
   admittedEpics,
@@ -131,6 +131,16 @@ export interface LoweringResult {
  * exists, so the FK holds). Idempotent end-to-end: re-running it neither double-starts an epic, nor
  * re-seeds a gate, nor duplicates an edge. The set's membership is `planKeys` (every admitted epic,
  * roots included) — the same list the door staged. */
+/** The ownership an epic launch records (issue #1189/#1940/#2024). A caller owns its epic; a launch
+ *  with no caller (auth off, or internal) keeps the unassigned `operators` defaults and clears any
+ *  previous submitter, but still records the agent the request DECLARED — the declaration is a
+ *  claim that needs no verified caller. Only a callerless launch with no declaration is `undefined`. */
+export function launchOwnership(caller: Caller | undefined, repo: string, declaredAgent: string | null): EscalationOwnership | undefined {
+  if (caller !== undefined) return withDeclaredAgent(escalationOwnership(caller, repo), declaredAgent);
+  if (!declaredAgent) return undefined;
+  return withDeclaredAgent({ submittedBy: null, escalationAssignee: null, escalationCandidateGroup: DEFAULT_ESCALATION_GROUP }, declaredAgent);
+}
+
 export async function lowerAdmittedSet(
   data: DataLayer,
   engine: EngineClient,
@@ -173,7 +183,7 @@ export async function lowerAdmittedSet(
     // already running keeps its original submitter (startPlan short-circuits before writing it). An
     // internal launch with no caller CLEARS the attribution rather than inheriting a previous
     // launch's submitter (issue #1940); startPlan persists it before the instance exists.
-    const ownership = caller === undefined ? undefined : withDeclaredAgent(escalationOwnership(caller, parsed.repo), declaredAgent);
+    const ownership = launchOwnership(caller, parsed.repo, declaredAgent);
     await startPlan(data, engine, parsed, staged.base_branch, {
       readinessProbes: gate?.probes,
       probeTimeout: gate?.probeTimeout,

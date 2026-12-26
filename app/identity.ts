@@ -463,19 +463,46 @@ export interface OperatorRequest {
 /** An operator command recorded with its attribution (issue #2024). */
 export type OperatorCommand = "cancel" | "cancel-pr" | "acknowledge" | "incident-retry";
 
+/** The aggregate an operator command targeted (issue #2024): its base table and its OWN key. Keys of
+ *  different aggregates can collide (a delivery run may be keyed `o/r#1`), so a subject is always the
+ *  (kind, key) pair. `instance` is a bare engine key with no tracked aggregate. */
+export interface OperatorSubject {
+  kind: string;
+  key: string;
+}
+
+/** Each tracked aggregate's own subject-key column. A row can carry ANOTHER aggregate's key too (a
+ *  feature run records the `pr_key` it produced), so the column is chosen by table, never by probing. */
+const OPERATOR_SUBJECT_KEY_COLUMN: Readonly<Record<string, string>> = {
+  pull_requests: "pr_key",
+  plans: "plan_key",
+  feature_runs: "feature_key",
+  delivery_graph_runs: "run_key",
+};
+
+/** The ONE resolver for the subject of an operator command over a tracked record (cancel, incident
+ *  retry): the record's own key under its table, else the engine instance key. */
+export function operatorSubjectOf(table: string | undefined, row: Record<string, unknown> | undefined, processInstanceKey: string): OperatorSubject {
+  const column = table === undefined ? undefined : OPERATOR_SUBJECT_KEY_COLUMN[table];
+  const value = column === undefined ? undefined : row?.[column];
+  if (table !== undefined && typeof value === "string" && value.trim() !== "") return { kind: table, key: value.trim() };
+  return { kind: "instance", key: processInstanceKey };
+}
+
 /** Record an operator command made through a request door: the verified attribution and the declared
  *  agent. Best-effort: attribution must never fail a command that has already taken effect. */
 export async function recordOperatorAction(
   data: DataLayer,
-  input: { command: OperatorCommand; subjectKey: string | null; caller: Caller | undefined; declaredAgent: string | null },
+  input: { command: OperatorCommand; subject: OperatorSubject; caller: Caller | undefined; declaredAgent: string | null },
 ): Promise<void> {
   try {
     await serialSync(() =>
       data
         .source()
-        .db.run("INSERT INTO operator_actions (command, subject_key, actor, declared_agent, created_at) VALUES (?, ?, ?, ?, ?)", [
+        .db.run("INSERT INTO operator_actions (command, subject_kind, subject_key, actor, declared_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)", [
           input.command,
-          input.subjectKey,
+          input.subject.kind,
+          input.subject.key,
           attributionOf(input.caller),
           input.declaredAgent,
           new Date().toISOString(),
@@ -487,13 +514,13 @@ export async function recordOperatorAction(
 }
 
 /** The operator commands recorded for a subject, oldest first (issue #2024). */
-export function operatorActionsFor(data: DataLayer, subjectKey: string): { command: string; actor: string; declaredAgent: string | null; at: string }[] {
+export function operatorActionsFor(data: DataLayer, subject: OperatorSubject): { command: string; actor: string; declaredAgent: string | null; at: string }[] {
   try {
     return data
       .source()
       .db.all<{ command: string; actor: string; declared_agent: string | null; created_at: string }>(
-        "SELECT command, actor, declared_agent, created_at FROM operator_actions WHERE subject_key = ? ORDER BY id",
-        [subjectKey],
+        "SELECT command, actor, declared_agent, created_at FROM operator_actions WHERE subject_kind = ? AND subject_key = ? ORDER BY id",
+        [subject.kind, subject.key],
       )
       .map((r) => ({ command: r.command, actor: r.actor, declaredAgent: r.declared_agent ?? null, at: r.created_at }));
   } catch {

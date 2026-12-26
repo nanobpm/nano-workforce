@@ -42,7 +42,7 @@ export default defineOperation("getPrHistory", async ({ query, req }, app) => {
   }
 
   // Issue #2024: who declared themselves as the submitting agent, and every operator command recorded.
-  const history = { ...(await prHistory(app.data, prKey)), declaredAgent: declaredSubmitterOf(app.data, { kind: "pr", subjectKey: prKey }), operatorActions: operatorActionsFor(app.data, prKey) };
+  const history = { ...(await prHistory(app.data, prKey)), declaredAgent: declaredSubmitterOf(app.data, { kind: "pr", subjectKey: prKey }), operatorActions: operatorActionsFor(app.data, { kind: "pull_requests", key: prKey }) };
   // Opt-in (issue #1948): per-head findings split nit vs. fix need a GitHub read, so the default
   // DB-only response stays cheap. An unreadable history omits the metrics rather than failing the read.
   if (query.reviewMetrics === "true") {

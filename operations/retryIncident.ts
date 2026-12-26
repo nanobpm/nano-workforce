@@ -41,7 +41,7 @@ import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchIt
 import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
-import { recordOperatorAction, requireOperator } from "../app/identity.ts";
+import { operatorSubjectOf, recordOperatorAction, requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -169,7 +169,7 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
 
   app.log.info("retryIncident: incident resolved and job retried", { processInstanceKey, incidentKey, jobKey });
   // Issue #2024: who retried, and the agent the request declared.
-  await recordOperatorAction(app.data, { command: "incident-retry", subjectKey: processInstanceKey, caller, declaredAgent: declaredAgentOf(req, app.log) });
+  await recordOperatorAction(app.data, { command: "incident-retry", subject: operatorSubjectOf(record.table, record.row, processInstanceKey), caller, declaredAgent: declaredAgentOf(req, app.log) });
   return { status: 200, body: { ok: true, processInstanceKey, incidentKey, jobKey } };
 });
 

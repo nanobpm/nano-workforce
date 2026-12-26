@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import type { PlanDep } from "./plan.ts";
-import { capabilityProbeForEdge, deriveEpicSchedule, lowerAdmittedSet } from "./planLowering.ts";
+import { capabilityProbeForEdge, deriveEpicSchedule, launchOwnership, lowerAdmittedSet } from "./planLowering.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 const edge = (consumer: string, producer: string, pkg = "@scope/pkg", capRef = producer): PlanDep => ({
   plan_key: consumer,
@@ -234,4 +234,14 @@ test("lowerAdmittedSet preserves the staged autoResolveEscalations source (issue
   assertEquals(byKey.get("o/r#2")?.["autoResolveEscalationsSource"], "default");
   assertEquals(byKey.get("o/r#3")?.["autoResolveEscalationsSource"], "explicit");
   assertEquals(byKey.get("o/r#4")?.["autoResolveEscalationsSource"], "explicit");
+});
+
+test("launchOwnership: an auth-off epic launch keeps the declared agent with operators defaults (issue #2024)", () => {
+  assertEquals(launchOwnership(undefined, "o/r", "nano-coder:a"), {
+    submittedBy: null,
+    escalationAssignee: null,
+    escalationCandidateGroup: "operators",
+    declaredAgent: "nano-coder:a",
+  });
+  assertEquals(launchOwnership(undefined, "o/r", null), undefined);
 });

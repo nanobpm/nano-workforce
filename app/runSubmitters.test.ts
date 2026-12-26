@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
+import { operatorSubjectOf } from "./identity.ts";
 import { bindSubmitterProcess, declaredSubmitterOf, withDeclaredAgent, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
@@ -150,4 +151,15 @@ test("issue #2024: the declared agent is stored beside the submitter and cleared
   assertEquals(declaredSubmitterOf(data, run), "nano-coder:a");
   await recordSubmitter(data, { ...run, processKey: "2" }, ownerlessOwnership("acme/api"));
   assertEquals(declaredSubmitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
+});
+
+test("operatorSubjectOf picks the tracked aggregate's OWN key by table (issue #2024)", () => {
+  // A feature row also carries the PR it produced: the cancel is the feature's, not the PR's.
+  assertEquals(operatorSubjectOf("feature_runs", { feature_key: "o/r#7", pr_key: "o/r#9" }, "PI-1"), { kind: "feature_runs", key: "o/r#7" });
+  assertEquals(operatorSubjectOf("pull_requests", { pr_key: "o/r#9" }, "PI-1"), { kind: "pull_requests", key: "o/r#9" });
+  assertEquals(operatorSubjectOf("delivery_graph_runs", { run_key: "o/r#1" }, "PI-1"), { kind: "delivery_graph_runs", key: "o/r#1" });
+  assertEquals(operatorSubjectOf("plans", { plan_key: "o/r#3" }, "PI-1"), { kind: "plans", key: "o/r#3" });
+  // No tracked record, or one with no own-key column: the bare engine instance.
+  assertEquals(operatorSubjectOf(undefined, undefined, "PI-1"), { kind: "instance", key: "PI-1" });
+  assertEquals(operatorSubjectOf("triage_runs", { pr_key: "o/r#9" }, "PI-1"), { kind: "instance", key: "PI-1" });
 });

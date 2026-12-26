@@ -96,6 +96,6 @@ export async function acknowledgeVia(app: AppApi, surface: AckSurface, key: stri
 
   app.log.info(`operator acknowledged ${surface.label}`, { key });
   // Issue #2024: who acknowledged, and the agent the request declared.
-  if (by) await recordOperatorAction(app.data, { command: "acknowledge", subjectKey: key, caller: by.caller, declaredAgent: by.declaredAgent });
+  if (by) await recordOperatorAction(app.data, { command: "acknowledge", subject: { kind: surface.baseTable, key }, caller: by.caller, declaredAgent: by.declaredAgent });
   return { status: 200, body: { ok: true, message: "acknowledged" } };
 }
