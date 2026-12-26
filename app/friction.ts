@@ -2417,8 +2417,12 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     // Count DISTINCT agent runs that STARTED after the deploy: a re-read of one ongoing run must not
     // consume the verification budget, and a run started before the deploy (even if first swept
     // after it) ran the old code, so it never vouches for the fix. An unknown start never counts.
+    // Issue #2030 review: a lag skip after the deploy left an unanalysed gap that may hold a
+    // recurrence, so the clean-run baseline restarts at the end of the newest such gap.
+    const gapEnd = db.all<{ to: string | null }>("SELECT MAX(skipped_to) AS \"to\" FROM friction_sweeps WHERE skipped_to IS NOT NULL AND skipped_to > ?", [fix.deployed_at])[0]?.to ?? null;
+    const baseline = gapEnd ?? fix.deployed_at;
     const swept = Number(
-      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [fix.deployed_at])[0]?.n ?? 0,
+      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [baseline])[0]?.n ?? 0,
     );
     return swept < deps.verifyRuns ? { kind: "pending" } : { kind: "verified", swept };
   };
@@ -2923,6 +2927,13 @@ export async function releaseLease(data: DataLayer, holder: string, now: Date): 
 /** The current lease holder (null when free) — for tests and the page. */
 export function leaseHolder(data: DataLayer): string | null {
   return readLease(data)?.holder ?? null;
+}
+
+/** Whether a sweep holds an UNEXPIRED lease at `now` (issue #2030 review): an expired holder is
+ *  takeover-eligible in {@link acquireLease}, so it must not delay a prompt re-sweep either. */
+export function leaseLive(data: DataLayer, now: Date): boolean {
+  const cur = readLease(data);
+  return !!cur?.holder && !!cur.expires_at && Date.parse(cur.expires_at) > now.getTime();
 }
 
 /** Record a skipped firing ("sweep already running") as its own sweep row, so the Friction page shows it. */

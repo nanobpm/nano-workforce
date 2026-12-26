@@ -27,7 +27,7 @@ function stubEngine(opts: { active?: string[]; failStart?: boolean } = {}) {
 }
 
 /** A DataLayer whose `friction_sweeps` table holds the given sweep_key → status rows. */
-function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | null = null, opts: { watermark?: string; holder?: string } = {}): DataLayer {
+function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | null = null, opts: { watermark?: string; holder?: string; expiresAt?: string } = {}): DataLayer {
   const data = {
     source: () => ({
       db: {
@@ -37,7 +37,7 @@ function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | nul
               ? [{ watermark: opts.watermark }]
               : []
             : sql.includes("friction_sweep_lock")
-              ? [{ holder: opts.holder ?? null, expires_at: null }]
+              ? [{ holder: opts.holder ?? null, expires_at: opts.expiresAt ?? new Date(Date.now() + 60 * 60 * 1000).toISOString() }]
               : [],
       },
     }),
@@ -178,5 +178,12 @@ test("pollFrictionSweep: still backlogged after a sweep → the next one starts 
     const { engine, created } = stubEngine();
     await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: backlogged, holder: "PI-RUNNING" }), engine));
     assertEquals(created.length, 0, "backlogged but a sweep still holds the lease → wait for it to complete");
+  }
+  {
+    const poll = await freshPoller();
+    const { engine, created } = stubEngine();
+    const expired = new Date(now - 60 * 1000).toISOString();
+    await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: backlogged, holder: "PI-CRASHED", expiresAt: expired }), engine));
+    assertEquals(created.length, 1, "an expired (crashed) holder's lease never blocks the prompt re-sweep");
   }
 });
