@@ -275,6 +275,27 @@ test("#2021 an auto-accept dispatch stamp survives another handler's rolled-back
   }
 });
 
+for (const hook of ["findIssueByMarker", "createIssue"] as const) {
+  test(`PR #2022 review: a foreign tx rolled back during ${hook} loses no auto-accept ledger write`, async () => {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      let other: { done: Promise<void> } | undefined;
+      const inner = gh[hook].bind(gh) as (...a: unknown[]) => Promise<unknown>;
+      (gh as unknown as Record<string, unknown>)[hook] = async (...a: unknown[]) => {
+        other = await openRolledBackTx(data, 50);
+        return inner(...a);
+      };
+      await applyAutoAccept(data, gh, ctx);
+      await other?.done;
+      const row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+      assertEquals([row?.decision, Number(row?.comment_posted), row?.followup_issue != null], ["accept", 1, true]);
+      const deferred = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM deferred_followups")[0];
+      assertEquals(Number(deferred?.n), 1);
+    });
+  });
+}
+
 test("PR #2022 review: a candidate stamped only by another handler's rolled-back tx is never dispatched", async () => {
   await withData(async (data) => {
     const { gh } = fakeGithub();

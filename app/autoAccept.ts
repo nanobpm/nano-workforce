@@ -612,14 +612,18 @@ async function applyAutoAcceptExclusive(
           issueTexts: ctx.issueTexts,
           issueTextsUnreadable: ctx.issueTextsUnreadable,
         });
-  recordAutoAcceptDecision(data, {
-    prKey: ctx.prKey,
-    head: ctx.head,
-    round: typeof ctx.round === "number" ? ctx.round : null,
-    afterRounds: ctx.afterRounds,
-    baseBranch: ctx.baseBranch,
-    ...cls,
-  });
+  // Every auto-accept ledger write goes through the serial queue, so none can join (and roll back
+  // with) another handler's open transaction while a later queued stamp survives.
+  await serialSync(() =>
+    recordAutoAcceptDecision(data, {
+      prKey: ctx.prKey,
+      head: ctx.head,
+      round: typeof ctx.round === "number" ? ctx.round : null,
+      afterRounds: ctx.afterRounds,
+      baseBranch: ctx.baseBranch,
+      ...cls,
+    }),
+  );
   if (cls.decision !== "accept") return { ...cls, followUpUrl: null };
 
   let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
@@ -646,23 +650,26 @@ async function applyAutoAcceptExclusive(
     // An adopted issue may predate the label (or a crashed create) — reconcile it before recording.
     if (found !== null) await github.labelFollowUp(ctx.repo, found.number);
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
-    data
-      .source()
-      .db.run("UPDATE auto_accept_decisions SET followup_issue = ?, followup_url = ? WHERE pr_key = ? AND head_sha = ?", [
-        `${ctx.repo}#${made.number}`,
-        followUpUrl,
-        ctx.prKey,
-        ctx.head,
-      ]);
-    recordDeferredFollowUp(data.source().db, {
-      repo: ctx.repo,
-      number: made.number,
-      url: followUpUrl,
-      title: issue.title,
-      sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-      sourceSha7: ctx.head.slice(0, 7),
+    const url = followUpUrl;
+    row = await serialSync(() => {
+      data
+        .source()
+        .db.run("UPDATE auto_accept_decisions SET followup_issue = ?, followup_url = ? WHERE pr_key = ? AND head_sha = ?", [
+          `${ctx.repo}#${made.number}`,
+          url,
+          ctx.prKey,
+          ctx.head,
+        ]);
+      recordDeferredFollowUp(data.source().db, {
+        repo: ctx.repo,
+        number: made.number,
+        url,
+        title: issue.title,
+        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+        sourceSha7: ctx.head.slice(0, 7),
+      });
+      return readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     });
-    row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
   } else if (row !== null && Number(row.comment_posted) !== 1) {
     // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
@@ -672,14 +679,17 @@ async function applyAutoAcceptExclusive(
       await github.updateIssueBody(ctx.repo, n, issue.body);
       await github.labelFollowUp(ctx.repo, n);
       // A pre-upgrade acceptance has a follow-up but no read-model row: surface it on the Deferred page.
-      recordDeferredFollowUp(data.source().db, {
-        repo: ctx.repo,
-        number: n,
-        url: followUpUrl,
-        title: issue.title,
-        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-        sourceSha7: ctx.head.slice(0, 7),
-      });
+      const url = followUpUrl;
+      await serialSync(() =>
+        recordDeferredFollowUp(data.source().db, {
+          repo: ctx.repo,
+          number: n,
+          url,
+          title: issue.title,
+          sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+          sourceSha7: ctx.head.slice(0, 7),
+        }),
+      );
     }
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
