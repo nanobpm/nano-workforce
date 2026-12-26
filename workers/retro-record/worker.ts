@@ -11,6 +11,7 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { recordRetro } from "../../app/retro.ts";
 import { parseProcessObservations, recordRetroObservations } from "../../app/retroObservations.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
@@ -71,4 +72,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

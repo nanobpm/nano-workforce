@@ -15,7 +15,7 @@
 // `pushed: true`, its pushed head is a commit that run authored (`runAuthoredHead`), and that head is the
 // remote branch's current head. Anything else (no attempt, no or truncated envelope, a failed push) fails
 // closed, so the auth-only escalation still pages a human.
-import type { EngineClient } from "@nanobpm/urban";
+import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { runAuthoredHead } from "./authFaultEscalation.ts";
 
 export const AGENT_RESULT_ENVELOPE = "io.nanobpm.agentResult";
@@ -71,4 +71,53 @@ export async function bridgedSupervisorPushed(input: {
   } catch {
     return false;
   }
+}
+
+/** Process variable naming the attempt (`<element>#<n>`) of the last SETTLED agent task. Written by the
+ *  model's `<agent>-settle` step (or fixed by the consumer's own ioMapping), never by the agent. */
+export const AGENT_RESULT_ATTEMPT_VAR = "agentResultAttempt";
+
+const VISIBILITY_ATTEMPTS = 3;
+const VISIBILITY_WAIT_MS = 200;
+
+async function attemptMarkerVisible(engine: PushEvidenceEngine, processInstanceKey: string, attempt: string): Promise<boolean> {
+  const value = JSON.stringify(attempt);
+  const rows = await engine.searchVariables({ processInstanceKey, name: AGENT_RESULT_ATTEMPT_VAR, value });
+  return rows.some((r) => r.name === AGENT_RESULT_ATTEMPT_VAR && r.value === value);
+}
+
+/** The job's variables with the settled agent attempt's envelope bridged in (issue #890). Every agent task
+ *  declares explicit outputs, so the harness's envelope stays task-local. A job without an attempt tag (an
+ *  instance on an older definition) is left as-is; a tagged one carries ONLY that attempt's envelope, or
+ *  none when it can't be read, never a leftover from an earlier agent. The envelope is evidence and audit
+ *  text, never required, so a failed lookup does not fail the job. The read model can lag: the attempt
+ *  marker is written after the envelope, so until the marker is visible an absent envelope may just be
+ *  unindexed and gets a short bounded wait; once it is visible, absent means the agent returned none. */
+export async function bridgeAgentResult<V extends object>(
+  engine: PushEvidenceEngine | undefined,
+  processInstanceKey: unknown,
+  variables: V,
+  waitMs = VISIBILITY_WAIT_MS,
+): Promise<V> {
+  const attempt = AGENT_RESULT_ATTEMPT_VAR in variables ? variables[AGENT_RESULT_ATTEMPT_VAR] : undefined;
+  if (typeof attempt !== "string" || attempt === "") return variables;
+  let envelope: unknown;
+  for (let i = 0; engine && processInstanceKey != null && envelope === undefined && i < VISIBILITY_ATTEMPTS; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    try {
+      // Marker first: read the other way round, both could land between the two reads.
+      const caughtUp = await attemptMarkerVisible(engine, String(processInstanceKey), attempt);
+      envelope = await attemptAgentResult(engine, String(processInstanceKey), attempt);
+      if (caughtUp) break;
+    } catch {
+      break; // An unreadable engine is no evidence.
+    }
+  }
+  return { ...variables, [AGENT_RESULT_ENVELOPE]: envelope };
+}
+
+/** Wrap a worker that reads `io.nanobpm.agentResult` so it sees the settled attempt's envelope. */
+export function withAgentResult<In extends object, Out extends object>(handler: AppJobHandler<In, Out>): AppJobHandler<In, Out> {
+  return async (job, app) =>
+    handler({ ...job, variables: await bridgeAgentResult(app.engine, job.processInstanceKey, job.variables) }, app);
 }

@@ -14,6 +14,7 @@ import { markConformanceSynthesisSla, recordConformance } from "../../app/confor
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { CLEARED_RETRO_OUTCOME } from "../../app/retroPromotion.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 const AGENT_RESULT_KEY = "io.nanobpm.agentResult";
@@ -170,4 +171,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { ...CLEARED_RETRO_OUTCOME, hasDeviations };
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

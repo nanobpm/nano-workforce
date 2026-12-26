@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgedSupervisorPushed, pushEvidenceMatchesHead, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
+import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 
 test("issue #1323: push evidence counts only for a run-authored head equal to the remote branch head", () => {
   const pushed = { pushed: true, headSha: "ABC", commits: ["abc"] };
@@ -63,4 +63,41 @@ test("issue #1323 review: the current attempt is found however many other attemp
     rows.push(env(String(1000 + i), { pushed: true, headSha: `x${i}`, commits: [`x${i}`] }));
   }
   assertEquals(await run(engineOf(attempts, rows), "n#301", async () => "abc"), true);
+});
+
+test("issue #890: bridgeAgentResult injects exactly the settled attempt's envelope, or none", async () => {
+  const engine = engineOf({ "7": "review-round#0", "8": "fix-ci#1" }, [env("7", { headSha: "abc" }), env("8", { headSha: "def" })]);
+  const get = async (vars: Record<string, unknown>, e: PushEvidenceEngine | undefined = engine) =>
+    (await bridgeAgentResult(e, "1", vars, 0))[AGENT_RESULT_ENVELOPE];
+  assertEquals(await get({ [AGENT_RESULT_ATTEMPT_VAR]: "fix-ci#1" }), { headSha: "def" });
+  const stale = { [AGENT_RESULT_ENVELOPE]: { headSha: "old" } };
+  assertEquals(await get({ ...stale, [AGENT_RESULT_ATTEMPT_VAR]: "fix-ci#2" }), undefined, "an unseen attempt never falls back to a leftover");
+  assertEquals(await get(stale), { headSha: "old" }, "an untagged job (older definition) is left as-is");
+  const failing: PushEvidenceEngine = { searchVariables: async () => { throw new Error("down"); } };
+  assertEquals(await get({ [AGENT_RESULT_ATTEMPT_VAR]: "fix-ci#1" }, failing), undefined, "a failed read does not fail the job");
+});
+
+test("issue #890: bridgeAgentResult waits only while the read model lags", async () => {
+  const marker = (v: string): Row => ({ name: AGENT_RESULT_ATTEMPT_VAR, value: JSON.stringify(v), isTruncated: false, scopeKey: "1" });
+  const served = (tag: Record<string, string>, rows: Row[], visibleFrom: number) => {
+    const ready = engineOf(tag, rows);
+    let polls = 0;
+    const engine: PushEvidenceEngine = {
+      searchVariables: async (f) => {
+        const isMarker = (f as { name?: string }).name === AGENT_RESULT_ATTEMPT_VAR;
+        if (isMarker) polls++;
+        if (polls < visibleFrom) return [];
+        return isMarker ? ([marker("n#1")] as never) : ready.searchVariables(f);
+      },
+    };
+    return { engine, polls: () => polls };
+  };
+  const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
+  const lagging = served({ "7": "n#1" }, [env("7", { headSha: "abc" })], 2);
+  assertEquals((await bridgeAgentResult(lagging.engine, "1", vars, 0))[AGENT_RESULT_ENVELOPE], { headSha: "abc" });
+  assertEquals(lagging.polls(), 2);
+  // The marker is written after the envelope, so once it is visible an absent envelope is final: no wait.
+  const none = served({ "7": "n#1" }, [], 1);
+  assertEquals((await bridgeAgentResult(none.engine, "1", vars, 0))[AGENT_RESULT_ENVELOPE], undefined);
+  assertEquals(none.polls(), 1);
 });

@@ -1342,7 +1342,7 @@ test("review-round resets the scopePending marker after record-answer has consum
 test("classify-scope feeds gw-scope-gate, which blocks on scopeBlocked = true", () => {
   const toGate = flowElement("f_toScopeGate");
   assert(toGate, "f_toScopeGate flow missing");
-  assertStringIncludes(toGate, 'sourceRef="classify-scope"');
+  assertStringIncludes(toGate, 'sourceRef="classify-scope-settle"');
   assertStringIncludes(toGate, 'targetRef="gw-scope-gate"');
   const blocked = flowElement("f_scopeBlocked");
   assert(blocked, "f_scopeBlocked flow missing");
@@ -2218,7 +2218,9 @@ test("converge-gate #1176: an accept exit that still blocks on operator feedback
 test("convergence-loop: the review round consumes the operator-feedback brief (cleared on completion)", async () => {
   const { readFileSync } = await import("node:fs");
   const xml = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
-  const round = xml.slice(xml.indexOf('<bpmn:serviceTask id="review-round"'), xml.indexOf("</bpmn:serviceTask>", xml.indexOf('<bpmn:serviceTask id="review-round"')));
+  // The step right after the agent clears it: the agent task itself maps out only the agent's own result.
+  const at = xml.indexOf('id="review-round-settle"');
+  const round = xml.slice(at, xml.indexOf("</bpmn:intermediateThrowEvent>", at));
   assertStringIncludes(round, '<zeebe:output source="=null" target="operatorFeedbackBrief" />');
 });
 
@@ -2780,12 +2782,4 @@ test("record-answer preserves the escalation answer in lastEscalationAnswer for 
   const shape = flat.match(/<nano:shape id="PrConvergeGateIn".*?<\/nano:shape>/);
   assert(shape, "gate shape missing");
   assertStringIncludes(shape[0], 'name="lastEscalationAnswer"');
-  // Agent completions merge undeclared result keys into process state, so every agent task that
-  // snapshots/restores scopeAnswer must snapshot/restore lastEscalationAnswer the same way.
-  const guarded = [...flat.matchAll(/<bpmn:serviceTask\b[^>]*>.*?<\/bpmn:serviceTask>/g)].map((m) => m[0]).filter((t) => t.includes('target="guardScopeAnswer"'));
-  assert(guarded.length > 0, "no scopeAnswer-guarded tasks");
-  for (const t of guarded) {
-    assertStringIncludes(t, '<zeebe:input source="=if is defined(lastEscalationAnswer) then lastEscalationAnswer else null" target="guardLastEscalationAnswer" />');
-    assertStringIncludes(t, '<zeebe:output source="=guardLastEscalationAnswer" target="lastEscalationAnswer" />');
-  }
 });

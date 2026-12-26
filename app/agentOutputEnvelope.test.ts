@@ -1,21 +1,15 @@
 // Regression guard for issue #887 — an external-agent job's completion variables must not clobber
 // engine-owned process state.
 //
-// The defect (engine host PI 351101, incident 363350 at `gw-guard`): a `senior:pr-review` job returned
-// `round: "4"` (a STRING) alongside its result. The engine merges EVERY variable an external agent
-// returns into process scope UNFILTERED (the `io.nanobpm.dataEnvelope.out` shape is typing-only — no
-// runtime filtering/coercion), so the agent's string overwrote the engine-owned integer counter
-// `round`. The next `gw-guard` evaluation (`round >= maxRounds`) then raised
-//   "comparison not defined for string and number"
-// and wedged the loop on an unrecoverable incident.
+// The defect: a `senior:pr-review` job returned `round: "4"` (a STRING) alongside its result. The task
+// had no output mapping that contained the completion, so the string overwrote the engine-owned integer
+// counter and the next `gw-guard` evaluation (`round >= maxRounds`) wedged the loop on an incident.
 //
-// Failure CLASS: any external-agent task can corrupt engine-owned state (round, maxRounds, the
-// adversarial/ack/husk counters, prKey…) by name collision or type drift. The categorical fix snapshots
-// each engine-owned control variable into a task-LOCAL input before the agent runs and RESTORES it from
-// that snapshot on the task's output mapping, so an agent completion can never alter it (the snapshot is
-// the pre-merge value; an output `source="=round"` would read the already-clobbered merge — proven by the
-// `app/agentCompletion*`/testkit notes). The agent's real outputs (status/summary/question for a review
-// round, findings for the adversarial pass, the scope verdict) still flow through untouched.
+// Failure CLASS: any external-agent task can corrupt engine-owned state by name collision or type drift.
+// Since issue #890 the completion is an ALLOWLIST: every agent task declares explicit outputs, so the
+// engine keeps the raw completion task-local and only the mapped result fields reach process scope.
+// Counters advance in the `<agent>-settle` step after the task, which cannot see the agent's locals.
+// The structural rule over every process is app/agentResultAllowlist.test.ts; these tests pin behaviour.
 //
 // These deploy the committed convergence-loop into the real WASM engine and drive a token to `gw-guard`
 // with an agent that echoes `round: "4"`; the fix means NO incident is raised and `round` stays the
@@ -131,8 +125,8 @@ function instanceVars(engine: WasmEngineClient): Record<string, unknown> {
 async function variableValue(engine: WasmEngineClient, processInstanceKey: string, name: string): Promise<unknown> {
   // Read the PROCESS-ROOT scope only. Since @nanobpm/engine-wasm 0.21 the variable search also
   // returns same-named rows from retained task-local scopes (e.g. the agent's raw echo on the
-  // `classify-scope` element), so a scope-blind `find` could return the un-guarded local copy
-  // instead of the engine-owned process variable the snapshot/restore guard protects.
+  // `classify-scope` element), so a scope-blind `find` could return the agent's local copy
+  // instead of the engine-owned process variable.
   const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name });
   const row = rows.find((v) => v.name === name && String(v.scopeKey) === String(processInstanceKey));
   assert(row, `expected variable ${name} to be present`);
@@ -170,7 +164,7 @@ test("a review-round agent echoing PR identity inputs cannot alter them", async 
   // `repo`/`prNumber`/`prUrl` are the agent's declared *inputs* (PrReviewRoundIn), not its outputs —
   // but the engine merges a completion UNFILTERED, so an input-echo would replace the valid process
   // identity that `progress-check`, `converge-gate`, and `finalize` go on to read. The snapshot/restore
-  // guard must pin them.
+  // allowlist must keep them.
   const { engine } = await boot({
     responses: {
       "senior:pr-review": {
@@ -192,12 +186,12 @@ test("a review-round agent echoing PR identity inputs cannot alter them", async 
 
 // The adversarial reviewer (`senior:adversarial-review`) and scope classifier
 // (`senior:scope-classify`) are hardened by the SAME snapshot/restore mappings as `review-round`;
-// these drive each of those tasks with an engine-owned-field echo so removing either task's guard
+// these drive each of those tasks with an engine-owned-field echo so widening either task's outputs
 // turns this suite red (the `review-round` regressions above would stay green).
 
 test("an adversarial-review agent echoing engine counters cannot alter them", async () => {
   // advMax: 1 makes the adversarial pass due on round 1. The agent echoes `advPass`/`advMax` (and a
-  // counter) as the WRONG type; the guard must keep the engine's own increment (0 → 1) and budget.
+  // counter) as the WRONG type; the allowlist must keep the engine's own increment (0 → 1) and budget.
   const { engine } = await boot({
     vars: { advMax: 1 },
     responses: {
@@ -235,7 +229,7 @@ test("an adversarial-review agent echoing PR identity inputs cannot alter them",
 
 test("a scope-classify agent echoing engine-owned fields cannot alter them", async () => {
   // Drive to the scope classifier via a `converged` review. The classifier echoes prKey + the PR
-  // identity inputs; the guard must keep them. The instance runs to completion, so read the
+  // identity inputs; the allowlist must keep them. The instance runs to completion, so read the
   // variables back through the read channel (a completed instance's `snapshot().variables` is folded).
   const { engine, processInstanceKey } = await boot({
     responses: {
@@ -263,13 +257,11 @@ test("a scope-classify agent echoing engine-owned fields cannot alter them", asy
 // `convergeOnly` are ALSO engine-owned and must survive an agent completion.
 // A converged review that echoes `humanApproval:false` would bypass `gw-approval`
 // (skip the required human merge approval), and `convergeOnly:false` would hand a
-// review-only PR to the merge loop. The snapshot/restore guard pins both.
+// review-only PR to the merge loop. Neither is an output of any agent task.
 //
 // `humanApproval` is MONOTONIC (false→true only — the host flips it true via
 // `engine.setVariables` when a gated caller adopts a live loop, app/service.ts).
-// So its restore is `(guardHumanApproval = true) or (humanApproval = true)`: it
-// recovers a snapshot-true against an agent's false AND preserves a concurrent
-// host-set true, but never lets an agent force it back to false.
+// No agent task maps it, so a completion neither lowers it nor races a concurrent host-set true.
 // ---------------------------------------------------------------------------
 
 test("a review-round agent echoing humanApproval:false cannot bypass the approval gate", async () => {
@@ -393,12 +385,12 @@ test("an agent echoing autoMerge on a legacy (autoMerge-absent) run cannot injec
 //     — a forged `reviewStale:true` suppresses the max-round escalation.
 //   * `check-progress` (pr.progress-check) consumes `roundEntryHead` as the
 //     within-round baseline — a forged head falsifies the progress decision.
-// The snapshot/restore guard pins both on all three agent tasks.
+// Neither is an output of any of the three agent tasks.
 // ---------------------------------------------------------------------------
 
 test("a review-round agent echoing reviewStale:true cannot suppress the max-round escalation", async () => {
   // Seeded at the max-round boundary with reviewStale false. The agent echoes reviewStale:true;
-  // without the guard, gw-guard's `reviewStale != true` arm would go false and suppress escalation.
+  // if it leaked, gw-guard's `reviewStale != true` arm would go false and suppress escalation.
   const { engine } = await boot({
     vars: { round: 20, maxRounds: 20, reviewStale: false },
     responses: { "senior:pr-review": { status: "addressed", summary: "fixed", reviewStale: true } },
@@ -469,10 +461,7 @@ test("a scope-classify agent echoing reviewStale/roundEntryHead cannot alter the
 //   * `abandonBrief` feeds the `appendPrompt` input of the NEXT agent task
 //     (`=(if (abandonBrief = null) then "" else abandonBrief)`) — a non-string
 //     echo makes that later prompt mapping carry a non-string / wrong brief.
-// The snapshot/restore guard pins both on all three agent tasks. (The reserved
-// dotted `io.nanobpm.agentTask` envelope was DECLINED — it has no FEEL-path
-// access and a backtick-escaped restore, untested on this engine, would null the
-// fleet-critical repository envelope; see the PR discussion.)
+// Neither is an output of any of the three agent tasks.
 
 test("a review-round agent echoing abandonUrl/abandonBrief cannot clobber the seeded capability or brief", async () => {
   const { engine } = await boot({

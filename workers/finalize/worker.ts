@@ -13,6 +13,7 @@ import { maybeStartRetro } from "../../app/retro.ts";
 import { readRunCancellation, withCancelKeyLock } from "../../app/runTerminal.ts";
 import { serialSection } from "../../app/serialTx.ts";
 import { AUTO_MERGE } from "../../app/serviceConfig.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 import { loadLiveScopeRulings, loadLiveScopeRulingsInQueue } from "../scope-rulings/worker.ts";
 import { scopeRulingsChanged } from "../scope-rulings-check/worker.ts";
@@ -100,10 +101,8 @@ const handler: AppJobHandler<In> = async (job, app) => {
   //
   // Merge intent (issue #916, hardened in #1007 review round 3): the DURABLE `merge_requested`
   // projection `submitPr` stamps (and adoption narrows) is the authoritative opt-out — an
-  // adoption narrowing that lands while a review/fix agent is live is reverted in the PROCESS
-  // VARIABLES when that agent's completion restores its guard snapshots
-  // (convergence-loop.bpmn's `guardAutoMerge`/`guardConvergeOnly` outputs), but the projection
-  // compare-and-set survives, so reading it here can never un-do an operator's explicit
+  // adoption narrowing that lands while a review/fix agent is live may not have reached the process
+  // variables yet, but the projection's compare-and-set has, so reading it here can never un-do an operator's explicit
   // review-only pin. The process variables (`autoMerge` canonical, `convergeOnly` legacy inverse)
   // remain the fallback for a legacy row written before the projection existed
   // (`merge_requested` NULL) — mirroring `mergePolicyFromRow`'s serve path.
@@ -285,4 +284,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { finalizeStatus: status };
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));

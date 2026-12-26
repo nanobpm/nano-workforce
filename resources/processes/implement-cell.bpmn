@@ -151,6 +151,7 @@
             <zeebe:linkedResource resourceId="prompts/feature.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
           </zeebe:linkedResources>
           <zeebe:ioMapping>
+            <zeebe:input source="=&#34;implement-task#&#34; + string(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0)" target="pushEvidenceAttempt" />
             <zeebe:input source="=null" target="friction" />
             <zeebe:input source="=if is defined(implementCheckpoint) then implementCheckpoint else null" target="resumeFromCheckpoint" />
             <zeebe:input source="=&#34;&#10;&#10;---&#10;&#10;&#34; + task.prompt + (if (is defined(baseBranchBrief) and baseBranchBrief != null) then baseBranchBrief else &#34;&#34;) + (if (is defined(blackboardBrief) and blackboardBrief != null) then blackboardBrief else &#34;&#34;) + (if (is defined(resolvedDepsBrief) and resolvedDepsBrief != null) then resolvedDepsBrief else &#34;&#34;) + (if (is defined(resolvedArtifacts) = false or resolvedArtifacts = null or count(resolvedArtifacts[item != null]) = 0) then &#34;&#34; else (&#34;&#10;&#10;---&#10;&#10;**Bound upstream readiness.** Build/install/clone against EXACTLY these resolved published versions (the ones first carrying the awaited capability), and bump the consumer dependency to them — never merely the newest:&#10;&#10;&#34; + string join(resolvedArtifacts[item != null], &#34;&#10;&#34;))) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions) + (if (is defined(retryNudge) and retryNudge != null) then retryNudge else &#34;&#34;)" target="appendPrompt" />
@@ -168,8 +169,18 @@
           </zeebe:ioMapping>
         </bpmn:extensionElements>
         <bpmn:incoming>iw_toTask</bpmn:incoming>
-        <bpmn:outgoing>iw_taskDone</bpmn:outgoing>
+        <bpmn:outgoing>iw_toSettle</bpmn:outgoing>
       </bpmn:serviceTask>
+      <bpmn:intermediateThrowEvent id="implement-task-settle" name="Record the attempt">
+        <bpmn:extensionElements>
+          <zeebe:ioMapping>
+            <zeebe:output source="=&#34;implement-task#&#34; + string(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0)" target="agentResultAttempt" />
+            <zeebe:output source="=(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0) + 1" target="agentAttemptSeq" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:incoming>iw_toSettle</bpmn:incoming>
+        <bpmn:outgoing>iw_taskDone</bpmn:outgoing>
+      </bpmn:intermediateThrowEvent>
       <bpmn:endEvent id="iw_end" name="Agent done">
         <bpmn:incoming>iw_taskDone</bpmn:incoming>
         <bpmn:terminateEventDefinition id="iw_endTerm" />
@@ -225,7 +236,8 @@
       </bpmn:endEvent>
       <bpmn:sequenceFlow id="iw_toFork" sourceRef="iw_start" targetRef="iw_fork" />
       <bpmn:sequenceFlow id="iw_toTask" sourceRef="iw_fork" targetRef="implement-task" />
-      <bpmn:sequenceFlow id="iw_taskDone" sourceRef="implement-task" targetRef="iw_end" />
+      <bpmn:sequenceFlow id="iw_toSettle" sourceRef="implement-task" targetRef="implement-task-settle" />
+      <bpmn:sequenceFlow id="iw_taskDone" sourceRef="implement-task-settle" targetRef="iw_end" />
       <bpmn:sequenceFlow id="iw_toCheckTimer" sourceRef="iw_fork" targetRef="iw_check_timer" />
       <bpmn:sequenceFlow id="iw_toCheck" sourceRef="iw_check_timer" targetRef="implement-sla-check" />
       <bpmn:sequenceFlow id="iw_checkLoop" sourceRef="implement-sla-check" targetRef="iw_check_timer" />
@@ -369,6 +381,8 @@
         <zeebe:ioMapping>
           <zeebe:input source="=&#34;senior:feature&#34;" target="agentSlaJobType" />
           <zeebe:output source="=question" target="question" />
+          <zeebe:output source="=null" target="agentResultAttempt" />
+          <zeebe:output source="=(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0) + 1" target="agentAttemptSeq" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>ic_sla</bpmn:incoming>
@@ -843,10 +857,16 @@
       <bpmndi:BPMNShape id="BPMNShape_implement-task" bpmnElement="implement-task">
         <dc:Bounds x="366" y="218" width="100" height="80" />
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_iw_end" bpmnElement="iw_end">
+      <bpmndi:BPMNShape id="BPMNShape_implement-task-settle" bpmnElement="implement-task-settle">
         <dc:Bounds x="598" y="240" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="580" y="281" width="73" height="14" />
+          <dc:Bounds x="580" y="281" width="73" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_iw_end" bpmnElement="iw_end">
+        <dc:Bounds x="766" y="240" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="748" y="281" width="73" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_check_timer" bpmnElement="iw_check_timer">
@@ -887,9 +907,13 @@
         <di:waypoint x="266" y="258" />
         <di:waypoint x="366" y="258" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_iw_taskDone" bpmnElement="iw_taskDone">
+      <bpmndi:BPMNEdge id="BPMNEdge_iw_toSettle" bpmnElement="iw_toSettle">
         <di:waypoint x="466" y="258" />
         <di:waypoint x="598" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_iw_taskDone" bpmnElement="iw_taskDone">
+        <di:waypoint x="634" y="258" />
+        <di:waypoint x="766" y="258" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toCheckTimer" bpmnElement="iw_toCheckTimer">
         <di:waypoint x="241" y="283" />
