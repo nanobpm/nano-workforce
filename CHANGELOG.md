@@ -1,3 +1,9 @@
+## [0.356.0](https://github.com/nanobpm/nano-workforce/compare/v0.355.2...v0.356.0) (2026-12-26)
+
+### Features
+
+* plan and stage a batch of issues as conflict-free waves ([#2035](https://github.com/nanobpm/nano-workforce/issues/2035)) ([a18b9d6](https://github.com/nanobpm/nano-workforce/commit/a18b9d6a4fb44122d85a3a3e60abc87f55746a82))
+
 ## [0.355.2](https://github.com/nanobpm/nano-workforce/compare/v0.355.1...v0.355.2) (2026-12-26)
 
 ### Bug Fixes
