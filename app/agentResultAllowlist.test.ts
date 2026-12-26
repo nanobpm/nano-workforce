@@ -118,6 +118,17 @@ test("each SLA path past a tagged agent advances the attempt and clears the stal
   }
 });
 
+// The envelope never reaches process scope, so a worker reading it without a bridge silently sees nothing.
+test("every worker that reads the agent-result envelope bridges it", () => {
+  const dir = new URL("../workers/", import.meta.url);
+  const readers = readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    .map((f) => ({ f, code: readFileSync(new URL(f, dir), "utf8").replace(/^\s*(\/\/|\*|\/\*).*$/gm, "") }))
+    .filter(({ code }) => /["'`]io\.nanobpm\.agentResult["'`]|\b(AGENT_RESULT_ENVELOPE|supervisorPush|runAuthoredHead)\b/.test(code));
+  assert(readers.length >= 7, `found the envelope readers; saw ${readers.length}`);
+  assertEquals(readers.filter(({ code }) => !/\b(withAgentResult|bridgedSupervisorPushed)\(/.test(code)).map(({ f }) => f), []);
+});
+
 const engines: WasmEngineClient[] = [];
 after(async () => {
   await Promise.all(engines.map((e) => e.close()));
