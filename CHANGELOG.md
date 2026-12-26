@@ -1,3 +1,9 @@
+## [0.355.1](https://github.com/nanobpm/nano-workforce/compare/v0.355.0...v0.355.1) (2026-12-26)
+
+### Bug Fixes
+
+* **delivery-graph:** bridge supervisor push evidence to the <el>_prr reconcile step ([#2029](https://github.com/nanobpm/nano-workforce/issues/2029)) ([9dbecfb](https://github.com/nanobpm/nano-workforce/commit/9dbecfb31ceed0f3bf679d2373db40b0b254208b)), closes [#1323](https://github.com/nanobpm/nano-workforce/issues/1323)
+
 ## [0.355.0](https://github.com/nanobpm/nano-workforce/compare/v0.354.4...v0.355.0) (2026-12-26)
 
 ### Features
