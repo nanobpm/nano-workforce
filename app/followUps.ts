@@ -991,7 +991,8 @@ async function dispatchApproved(
   log: (m: string) => void,
 ): Promise<number> {
   const db = data.source().db;
-  const rows = db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'approved'");
+  // Serial read: never dispatch from another handler's uncommitted (possibly rolled-back) write.
+  const rows = await serialSync(() => db.all<FollowUpRow>("SELECT * FROM followups WHERE status = 'approved'"));
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND issue_ref = ?";
   const startedThisPass = new Set<string>();

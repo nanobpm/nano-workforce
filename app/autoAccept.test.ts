@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { openRolledBackTx } from "../test/rollbackTx.ts";
+import { serialTx } from "./serialTx.ts";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
@@ -272,6 +273,29 @@ test("#2021 an auto-accept dispatch stamp survives another handler's rolled-back
       assertEquals([row?.d != null, Number(row?.n ?? 0)], fails ? [false, 1] : [true, 0]);
     });
   }
+});
+
+test("PR #2022 review: a candidate stamped only by another handler's rolled-back tx is never dispatched", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 0");
+    const started: string[] = [];
+    let done: Promise<void> = Promise.resolve();
+    await new Promise<void>((opened) => {
+      done = serialTx(data.open(), async () => {
+        data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 1");
+        opened();
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+        throw new Error("rolled back");
+      }).catch(() => {});
+    });
+    const dispatched = await pollAutoAcceptFollowUps(data, { async start(ref: string) { started.push(ref); } });
+    await done;
+    assertEquals([dispatched, started], [0, []]);
+  });
 });
 
 test("#1259 auto-accept follow-up already dispatched by another PR's run is retired, never restarted", async () => {

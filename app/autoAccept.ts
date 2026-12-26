@@ -696,12 +696,11 @@ async function applyAutoAcceptExclusive(
         autoAcceptComment({ prKey: ctx.prKey, head: ctx.head, followUpUrl, round: row.round ?? ctx.afterRounds, afterRounds: ctx.afterRounds }),
       );
     }
-    data
-      .source()
-      .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
-        ctx.prKey,
-        ctx.head,
-      ]);
+    // Through the serial queue, so the stamp never joins (and rolls back with) another handler's open tx.
+    await persistFollowUp(data, "UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
+      ctx.prKey,
+      ctx.head,
+    ]);
   }
   // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head, so
   // the accepted verdict does not re-park at merge time.
@@ -730,9 +729,10 @@ export { followUpBackoffMs, MAX_FOLLOWUP_BACKOFF_MS } from "./followUpDispatch.t
 /** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
  *  dispatched yet. Best-effort per row; a failing start is retried with backoff on a later pass. */
 export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDispatchDeps, now: Date = new Date()): Promise<number> {
-  const rows = data
-    .source()
-    .db.all<{
+  // Read the candidates through the serial queue: a bare read can see another handler's UNCOMMITTED
+  // write (e.g. a `comment_posted = 1` that later rolls back) and dispatch an ineligible row.
+  const rows = await serialSync(() =>
+    data.source().db.all<{
       pr_key: string;
       head_sha: string;
       followup_issue: string;
@@ -747,7 +747,8 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
         "d.dispatch_claimed_at, p.merge_requested, p.status AS pr_status FROM auto_accept_decisions d " +
         "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
         "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL",
-    );
+    ),
+  );
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND head_sha = ?";
   // Issue #1259: the ONE replay-safe follow-up dispatch loop (shared with the harvested follow-ups).
