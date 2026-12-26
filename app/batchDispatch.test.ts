@@ -24,6 +24,7 @@ import {
 } from "./batchDispatch.ts";
 import { markProposalDismissed } from "./deliveryGraphProposals.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
+import { withCancelKeyLock } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -269,6 +270,59 @@ test("a run that failed is never staged by a late planning job", async () => {
     const { runId } = await begin(app, { issues: `${REPO}#1` });
     await failBatch(app.db, runId, "SLA");
     assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "failed");
+    assertEquals(await proposals(app), []);
+  });
+});
+
+/** What the reconciler records when the engine terminates an instance; the base row is never touched. */
+const terminate = (app: TestApp, key: string) =>
+  app.db.open().exec("INSERT OR REPLACE INTO _urban_instance_state (process_instance_key, state, waiting_on_human, updated_at) VALUES (?, 'TERMINATED', 0, 't')", [key]);
+
+test("a planning job for a cancelled run stages nothing and keeps the run cancelled", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    for (const planOnly of [false, true]) {
+      const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1`, planOnly });
+      const cancelled = await call(app, "cancelInstance", { body: { processInstanceKey } });
+      assertEquals(cancelled.status, 200, JSON.stringify(cancelled.body));
+      assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "abandoned");
+      assertEquals(await failBatch(app.db, runId, "late SLA"), "abandoned");
+      const run = await readBatch(app.db, runId);
+      assertEquals([run?.status, run?.digest, run?.error, run?.waves], ["abandoned", null, null, []]);
+    }
+    assertEquals(await proposals(app), []);
+  });
+});
+
+test("a cancel that lands while the job waits to commit wins, whatever the outcome", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const cases = [{ planOnly: false, answer: [fp(1, ["src/a.ts"])] }, { planOnly: true, answer: [fp(1, ["src/a.ts"])] }, { planOnly: false, answer: "nonsense" }];
+    for (const { planOnly, answer } of cases) {
+      const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1`, planOnly });
+      // The job's first read is queued before the termination, its commit after it.
+      const job = recordBatchPlan(app.db, runId, answer);
+      await serialTx(app.db.open(), () => terminate(app, processInstanceKey));
+      assertEquals(await job, "abandoned");
+      const [base] = await app.db.open().query<{ status: string }>("SELECT status FROM batch_runs WHERE run_id = ?", [runId]);
+      assertEquals(base?.status, "planning", "no outcome was written");
+    }
+    assertEquals(await proposals(app), []);
+    assertEquals(await app.db.open().query("SELECT issue_key FROM issue_footprints"), []);
+  });
+});
+
+test("the planning job waits for a cancel in progress", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1` });
+    let settled: Promise<unknown> = Promise.resolve();
+    await withCancelKeyLock(processInstanceKey, async () => {
+      await app.engine.registerWorker("senior:footprint", async () => ({ footprints: [fp(1, ["src/a.ts"])] }));
+      settled = app.settle();
+      // Give an unlocked job every chance to stage before the cancel is recorded.
+      await new Promise((r) => setTimeout(r, 200));
+      await terminate(app, processInstanceKey);
+    });
+    await settled;
+    assertEquals((await readBatch(app.db, runId))?.status, "abandoned");
     assertEquals(await proposals(app), []);
   });
 });

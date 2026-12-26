@@ -1778,8 +1778,9 @@ nothing.
   the same predictions give the same digest.
 - **Liveness**: the agent step has an `agentSlaTimeout` boundary ending the run `failed`; instance
   tracking marks a cancelled run `abandoned`.
-- **Idempotency**: the run's outcome commits in the staging transaction, only while the run is
-  `planning`. A redelivered planning job replays that outcome and never stages again.
+- **Idempotency**: the run's outcome commits in the staging transaction, only while the run's
+  derived status is `planning`. A redelivered planning job replays that outcome and never stages again; a
+  cancelled run never gets one.
 - **Feedback**: `pollFootprintActuals` compares each staged prediction with the files of the merged PR
   that closed the issue; `nwf status` reports the totals as `footprints`.
 

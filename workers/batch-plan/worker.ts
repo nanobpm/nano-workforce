@@ -4,13 +4,17 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { failBatch, recordBatchPlan } from "../../app/batchDispatch.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { withCancelKeyLock } from "../../app/runTerminal.ts";
 
 const handler: AppJobHandler<Record<string, unknown>, { batchStatus: string }> = async (job, app) => {
   const runId = String(job.variables.batchRunId ?? "");
-  const batchStatus =
+  const settle = () =>
     job.variables.batchSlaExpired === true
-      ? await failBatch(app.data, runId, "the footprint agent did not finish within its SLA")
-      : await recordBatchPlan(app.data, runId, job.variables.footprints);
+      ? failBatch(app.data, runId, "the footprint agent did not finish within its SLA")
+      : recordBatchPlan(app.data, runId, job.variables.footprints);
+  // Under the cancel door's lock: a cancel is either fully recorded before this job reads the run's status,
+  // or it starts after the outcome committed.
+  const batchStatus = job.processInstanceKey == null ? await settle() : await withCancelKeyLock(String(job.processInstanceKey), settle);
   app.log.info("batch plan", { runId, batchStatus });
   return { batchStatus };
 };

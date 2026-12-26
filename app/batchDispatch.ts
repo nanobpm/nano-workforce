@@ -78,7 +78,8 @@ interface FootprintRow {
 }
 
 const batchRuns = (data: DataLayer) => data.table<BatchRunRow>("batch_runs", "run_id");
-/** Reads that show a status go through the tracking view, so a cancelled run never looks live. */
+/** Every read of a run's status goes through the tracking view: a cancelled run keeps `planning` on the
+ *  base row, and only the view derives `abandoned`. */
 const batchTracking = (data: DataLayer) => derivedTrackingTable<BatchTrackedRow>(data, "batch_runs", "run_id");
 
 /** A request the caller must fix (HTTP 400). */
@@ -350,13 +351,15 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
 
 type BatchOutcome = Pick<BatchRunRow, "status"> & Partial<Pick<BatchRunRow, "footprints" | "plan" | "digest" | "review_url" | "error">>;
 
-/** The one write that ends planning. Only a `planning` run can be settled, so a redelivered or late job
- *  never changes the outcome. Returns whether this call settled it. Call it with the shared queue held. */
+/** The one write that ends planning. Only a run whose DERIVED status is `planning` can be settled, so a
+ *  redelivered or late job never changes the outcome and a cancelled run never gets one. Returns whether
+ *  this call settled it. Call it with the shared queue held. */
 async function settleBatch(db: ReturnType<DataLayer["open"]>, runId: string, o: BatchOutcome, at: string): Promise<boolean> {
+  const { view, statusColumn } = trackingTargetFor("batch_runs");
   const { changed } = await db.exec(
     `UPDATE batch_runs SET status = ?, footprints = ?, plan = ?, digest = ?, review_url = ?, error = ?, updated_at = ?
-      WHERE run_id = ? AND status = 'planning'`,
-    [o.status, o.footprints ?? null, o.plan ?? null, o.digest ?? null, o.review_url ?? null, o.error ?? null, at, runId],
+      WHERE run_id = ? AND EXISTS (SELECT 1 FROM "${view}" v WHERE v.run_id = ? AND v."${statusColumn}" = 'planning')`,
+    [o.status, o.footprints ?? null, o.plan ?? null, o.digest ?? null, o.review_url ?? null, o.error ?? null, at, runId, runId],
   );
   return changed > 0;
 }
@@ -365,16 +368,19 @@ async function settleBatch(db: ReturnType<DataLayer["open"]>, runId: string, o: 
 async function settleOrReplay(data: DataLayer, runId: string, outcome: BatchOutcome, at: string): Promise<string> {
   return serialSection(async () => {
     if (await settleBatch(data.open(), runId, outcome, at)) return outcome.status;
-    return persistedStatus(await batchRuns(data).get(runId), runId);
+    return currentStatus(data, runId);
   });
 }
 
-function persistedStatus(row: BatchRunRow | undefined, runId: string): string {
+/** The run as the tracking view derives it. Call it with the shared queue held. */
+async function trackedRun(data: DataLayer, runId: string): Promise<BatchTrackedRow> {
+  const row = await batchTracking(data).get(runId);
   if (!row) throw new Error(`no batch run ${runId}`);
-  return row.status;
+  return row;
 }
+const currentStatus = async (data: DataLayer, runId: string): Promise<string> => (await trackedRun(data, runId)).derived_status;
 
-/** Mark a run failed. Returns the run's status, which differs when it was already settled. */
+/** Mark a run failed. Returns the run's status, which differs when it was already settled or cancelled. */
 export function failBatch(data: DataLayer, runId: string, error: string): Promise<string> {
   return settleOrReplay(data, runId, { status: "failed", error }, new Date().toISOString());
 }
@@ -426,7 +432,7 @@ export function parseFootprints(raw: unknown, issues: readonly number[], policy:
   return [...out.values()].filter((f) => f !== null).sort((a, b) => a.issue - b.issue);
 }
 
-/** Thrown inside the staging transaction when another delivery settled the run first: rolls the stage back. */
+/** Thrown inside the staging transaction when the run was settled or cancelled first: rolls the stage back. */
 class BatchSettledError extends Error {}
 
 /** Turn the agent's predictions into a schedule and, unless the run is plan-only, stage it. Returns the
@@ -434,9 +440,8 @@ class BatchSettledError extends Error {}
  *  redelivered job replays it and never stages again (the operator may have dismissed or dispatched the
  *  proposal, or staged a newer one, since). */
 export async function recordBatchPlan(data: DataLayer, runId: string, rawFootprints: unknown, now: Date = new Date()): Promise<string> {
-  const row = await serialSection(() => batchRuns(data).get(runId));
-  if (!row) throw new Error(`no batch run ${runId}`);
-  if (row.status !== "planning") return row.status;
+  const row = await serialSection(() => trackedRun(data, runId));
+  if (row.derived_status !== "planning") return row.derived_status;
   const issues: BatchIssueInfo[] = JSON.parse(row.issues);
   const policy: BatchPolicy = JSON.parse(row.policy);
   const footprints = parseFootprints(rawFootprints, issues.map((i) => i.number), policy);
@@ -460,7 +465,7 @@ export async function recordBatchPlan(data: DataLayer, runId: string, rawFootpri
   try {
     const staged = await compileAndStageDeliveryGraph(data, graph, JSON.stringify(graph), row.origin, async (t, digest) => {
       const outcome = { ...planned, status: "staged", digest, review_url: proposalReviewUrl(digest, row.origin) };
-      if (!(await settleBatch(t, runId, outcome, at))) throw new BatchSettledError(`batch run ${runId} is already settled`);
+      if (!(await settleBatch(t, runId, outcome, at))) throw new BatchSettledError(`batch run ${runId} is no longer planning`);
       for (const f of footprints) {
         await t.exec(
           `INSERT INTO issue_footprints (issue_key, repo, issue_number, run_id, footprint, policy, predicted_at) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -474,7 +479,7 @@ export async function recordBatchPlan(data: DataLayer, runId: string, rawFootpri
     return staged.ok ? "staged" : fail(staged.body.errors);
   } catch (err) {
     if (!(err instanceof BatchSettledError)) throw err;
-    return persistedStatus(await serialSection(() => batchRuns(data).get(runId)), runId);
+    return serialSection(() => currentStatus(data, runId));
   }
 }
 
