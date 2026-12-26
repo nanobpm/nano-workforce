@@ -621,6 +621,30 @@ test("#2021 the operator's review decisions survive another handler's rolled-bac
   });
 });
 
+test("#2021 an approval queued ahead of the review claim never opens an empty review task", async () => {
+  await withData(async (data) => {
+    const db = data.source().db;
+    db.run("INSERT INTO followup_harvests (pr_key, harvested_at, followup_count, skipped) VALUES ('o/r#7', ?, 1, 0)", [NOW.toISOString()]);
+    db.run(
+      "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) " +
+        "VALUES ('o/r#7', 'o/r#12', 'https://github.com/o/r/issues/12', 'linked', 'o/r#1', 0, 'task', 'review', 'main', 1, 0, 't', 't')",
+    );
+    // Another handler holds the write queue; the operator's approval is queued behind it, so the pass
+    // snapshots the row as `review` but its claim commits only after the approval.
+    let release = () => {};
+    const held = serialSync(() => new Promise<void>((r) => { release = r; }));
+    const approval = serialSync(() => approveFollowUp(data, "o/r#7", "o/r#12", NOW));
+    const { deps: d, instances } = deps(fakeGithub({}));
+    const pass = pollFollowUps(data, d);
+    await new Promise((r) => setImmediate(r));
+    release();
+    await Promise.all([held, approval]);
+    const r = await pass;
+    // No review task; the approved row goes straight to the dispatch loop instead.
+    assertEquals([r.reviews, instances.length, r.dispatched], [0, 0, 1]);
+  });
+});
+
 // ── The pass (harvest → task / dispatch), idempotent ────────────────────────────────────────────
 
 test("#1259 task policy: a merged PR with follow-ups opens ONE review task; a second pass adds nothing", async () => {

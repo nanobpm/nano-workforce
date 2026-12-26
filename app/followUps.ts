@@ -583,10 +583,15 @@ async function harvestPr(data: DataLayer, deps: FollowUpPassDeps, pr: { pr_key: 
   // Only a FULLY applied acceptance (`comment_posted = 1`) is delegated to the auto-accept dispatcher,
   // which dispatches only those rows; a pending one goes through the normal follow-up policy instead.
   const autoAccepted = new Set<string>();
-  for (const r of db.all<{ followup_issue: string; followup_url: string | null; comment_posted: number | null }>(
-    "SELECT followup_issue, followup_url, comment_posted FROM auto_accept_decisions WHERE pr_key = ? AND decision = 'accept' AND followup_issue IS NOT NULL",
-    [pr.pr_key],
-  )) {
+  // Read through the serial queue so an uncommitted (possibly rolled-back) auto-accept write is never
+  // observed: the decision derived here is persisted by a queued insert that outlives that transaction.
+  const acceptRows = await serialSync(() =>
+    db.all<{ followup_issue: string; followup_url: string | null; comment_posted: number | null }>(
+      "SELECT followup_issue, followup_url, comment_posted FROM auto_accept_decisions WHERE pr_key = ? AND decision = 'accept' AND followup_issue IS NOT NULL",
+      [pr.pr_key],
+    ),
+  );
+  for (const r of acceptRows) {
     const key = r.followup_issue.toLowerCase();
     if (Number(r.comment_posted) === 1) {
       autoAccepted.add(key);
@@ -802,7 +807,10 @@ async function openReviewTasks(data: DataLayer, deps: FollowUpPassDeps, clock: (
   let opened = 0;
   for (const { pr_key } of pending) {
     const claimedAt = clock().toISOString();
-    const claim = await persistFollowUp(data, "UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL", [claimedAt, pr_key]);
+    const claim = await persistFollowUp(data, "UPDATE followup_harvests SET review_claimed_at = ?, review_claim_tokened = 1 WHERE pr_key = ? AND review_claimed_at IS NULL " +
+        "AND EXISTS (SELECT 1 FROM followups f WHERE f.pr_key = followup_harvests.pr_key AND f.status = 'review')",
+      [claimedAt, pr_key],
+    );
     if (claim.changes === 0) continue;
     const rows = followUpsForPr(data, pr_key).filter((r) => r.status === "review");
     const pr = parsePr(pr_key);
