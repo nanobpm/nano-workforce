@@ -1679,6 +1679,27 @@ form or `POST /actions/start/triage` (`GET /triage` reads status). One row per i
 - **Liveness**: every agent/decision step has an `agentSlaTimeout` boundary ending the run `failed`;
   instance tracking marks a cancelled run `abandoned`. Operator guide: `docs/issue-triage.md`.
 
+## 13.6a Batch dispatch (`batch-plan.bpmn`) — issue #1291
+
+`POST /actions/start/batch` takes a set of issues in one repository (references, a label, a milestone)
+and stages one delivery graph. `senior:footprint` predicts each issue's files and areas; `pr.batch-plan`
+schedules them (`app/batchSchedule.ts`), lowers the schedule to an issue-dependency intent and stages it
+through the shared compile-and-stage flow. It never dispatches; `planOnly` records the plan and stages
+nothing.
+
+- **Conflicts** use the overlap policy's footprint model (files, areas, ignored and edit-anywhere files).
+  An issue without a prediction conflicts with every other one. A prediction that may be incomplete
+  (over 500 entries, malformed, an undeclared area, two entries for one issue) counts as none.
+- **Order** is priority, size, age. Every edge points forward in that order, so the graph is acyclic and
+  the same predictions give the same digest.
+- **Liveness**: the agent step has an `agentSlaTimeout` boundary ending the run `failed`; instance
+  tracking marks a cancelled run `abandoned`.
+- **Idempotency**: the run's outcome commits in the staging transaction, only while the run's
+  derived status is `planning`. A redelivered planning job replays that outcome and never stages again; a
+  cancelled run never gets one.
+- **Feedback**: `pollFootprintActuals` compares each staged prediction with the files of the merged PR
+  that closed the issue; `nwf status` reports the totals as `footprints`.
+
 ## 13.7 Issue labelling (`issue-labelling.bpmn`) — issue #896
 
 An **opt-in**, once-a-day loop that labels untriaged GitHub issues. The agent only **proposes**

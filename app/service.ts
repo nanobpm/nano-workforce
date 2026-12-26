@@ -13,6 +13,7 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { currentBatchGithub, pollFootprintActuals } from "./batchDispatch.ts";
 import { pollDeferredRefresh } from "./deferredRefresh.ts";
 import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
@@ -410,6 +411,12 @@ async function pollOncePass(
       await pollTriageReplies(data, engine, currentTriageGithub());
     } catch (err) {
       console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Batch dispatch (issue #1291): compare predicted footprints with what the merged PRs changed.
+    try {
+      await pollFootprintActuals(data, currentBatchGithub());
+    } catch (err) {
+      console.error(`[poller] footprint actuals: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   await pollEpicPhase(data, engine, engineRest);

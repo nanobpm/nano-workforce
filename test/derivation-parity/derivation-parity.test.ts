@@ -54,6 +54,7 @@ test("every corpus model is either ported or has a documented blocker", () => {
     "delivery-human",
     "friction-sweep",
     "issue-triage",
+    "batch-plan",
     "implement-cell",
     "agent-work-sla",
     "converge-cell",
@@ -142,6 +143,7 @@ test("class-1 blocked goldens genuinely have multiple top-level start/end events
     "delivery-human",
     "friction-sweep",
     "issue-triage",
+    "batch-plan",
     // Since issue #976 (the MCP tool message start + terminate end alongside the API's none start).
     "convergence-loop",
     // Issue #1384: an embedded poll subProcess (its own start/end) under a timer boundary.

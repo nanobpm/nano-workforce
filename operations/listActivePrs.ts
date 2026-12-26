@@ -8,6 +8,7 @@
 // callers must present it via the x-hook-secret header. Unset → open (unchanged default).
 
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
+import { footprintHitRate } from "../app/batchDispatch.ts";
 import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrerequisite.ts";
 import { frictionSweepLag } from "../app/friction.ts";
 import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
@@ -55,8 +56,9 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
     return { ...p, submittedBy: submitterOf(app.data, ref), declaredAgent: declaredSubmitterOf(app.data, ref) };
   });
   const body = activePrsBody(attributed, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data));
+  // Issue #1291: how well batch dispatch predicted the files each issue touched.
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
-  return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()) } };
+  return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()), footprints: await footprintHitRate(app.data) } };
 });
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the
