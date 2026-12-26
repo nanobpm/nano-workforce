@@ -15,9 +15,10 @@ import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import handler from "./worker.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: tiny in-memory app double, mirrors record-feature-implementing.worker.test
-function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: string[] } {
+function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: string[]; deferredWrites: Array<{ sql: string; params: unknown[] }> } {
   const stores: Record<string, Record<string, unknown>[]> = { feature_runs: rows };
   const linkWrites: string[] = [];
+  const deferredWrites: Array<{ sql: string; params: unknown[] }> = [];
   return {
     app: {
       stores,
@@ -45,6 +46,10 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
               return Promise.resolve(row);
             },
           };
+        },
+        // Issue #2028: the Deferred read model a verified close marks closed.
+        source() {
+          return { db: { run: (sql: string, params: unknown[] = []) => deferredWrites.push({ sql, params }), all: () => [{ r: 0 }] } };
         },
         open() {
           return {
@@ -75,6 +80,7 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
       log: noopLog(),
     },
     linkWrites,
+    deferredWrites,
   };
 }
 
@@ -423,7 +429,7 @@ for (const [state, label] of [["open", "open"], [null, "unreadable"]] as const) 
 test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)", async () => {
   const restore = stubIssueState("closed");
   const rows = [{ ...ROW }];
-  const { app } = fakeApp(rows);
+  const { app, deferredWrites } = fakeApp(rows);
   try {
     const out = await handler(
       { jobKey: "j-closed", variables: { featureKey: "owner/repo#7", status: "skipped", claimIssue: true } } as never,
@@ -431,6 +437,8 @@ test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)
     );
     assertEquals(out.featureStatus, "skipped");
     assertEquals(rows[0].status, "skipped");
+    // Issue #2028: observed closed → its Deferred row is marked closed, only as of the revision before the read.
+    assertEquals(deferredWrites.map((w) => w.params.slice(1)), [["owner/repo#7", 0]]);
   } finally {
     restore();
   }
@@ -495,12 +503,14 @@ const deliveredJob = {
 test("#1254: a VERIFIED already-delivered skip closes the issue with evidence instead of escalating", async () => {
   const gh = stubDeliveredClaim({ merged_at: "2026-12-01T00:00:00Z", body: "Closes #7" });
   const rows = [{ ...ROW }];
-  const { app } = fakeApp(rows);
+  const { app, deferredWrites } = fakeApp(rows);
   try {
     const out = await handler(deliveredJob as never, app);
     assertEquals(out.featureStatus, "skipped");
     assertEquals(rows[0].status, "skipped");
     assertEquals(rows[0].delivery_label, "already delivered");
+    // Issue #2028: nwf closed the issue, so its Deferred row is marked closed (no extra GitHub call).
+    assertEquals(deferredWrites.map((w) => w.params[1]), ["owner/repo#7"]);
     assertEquals(app.stores.feature_escalations, undefined, "no escalation recorded");
     assertEquals(gh.posted.length, 1);
     assert(gh.posted[0].includes("https://github.com/owner/repo/pull/3027"), "the comment links the evidence");

@@ -1,3 +1,9 @@
+## [0.355.2](https://github.com/nanobpm/nano-workforce/compare/v0.355.1...v0.355.2) (2026-12-26)
+
+### Bug Fixes
+
+* **followups:** close Deferred rows on every nwf close and observed-closed path ([#2032](https://github.com/nanobpm/nano-workforce/issues/2032)) ([5277fb3](https://github.com/nanobpm/nano-workforce/commit/5277fb3615a75a15748e1c84a7662ac0f68f0ad0)), closes [#2028](https://github.com/nanobpm/nano-workforce/issues/2028)
+
 ## [0.355.1](https://github.com/nanobpm/nano-workforce/compare/v0.355.0...v0.355.1) (2026-12-26)
 
 ### Bug Fixes

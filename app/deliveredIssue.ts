@@ -14,7 +14,9 @@
 //   • the escalation question raised on that run otherwise (`issueOpenAfterDeliveryQuestion`), and
 //   • the readiness-gate wording that says when a gate's target issue has no live run, linking the
 //     target run's open escalation when there is one (`readinessTargetNote`).
+
 import type { DataLayer } from "@nanobpm/urban";
+import { type DeferredObserverDb, deferredClosedObserver, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt, type Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
@@ -66,15 +68,20 @@ const KNOWN_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
  *  an unmerged PR, an empty PR list, or a closed issue all answer `none` (nothing to settle). Read errors
  *  — and an UNREADABLE response ({@link DeliveredIssueUnreadableError}) — propagate so the durable job
  *  retries instead of silently skipping the check. */
-export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[]): Promise<DeliveredIssueCheck> {
+export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[], deferredDb?: DeferredObserverDb): Promise<DeliveredIssueCheck> {
   const none: DeliveredIssueCheck = { state: "none", prUrls: [] };
   const prs = prKeys.map((k) => parsePr(k)).filter((p) => p !== null);
   if (prs.length === 0 || prs.length !== prKeys.filter((k) => typeof k === "string" && k.trim() !== "").length) return none;
+  const observedClosed = await deferredClosedObserver(deferredDb);
   const issue = rec(await rest("GET", `repos/${repo}/issues/${issueNumber}`));
   if (!issue) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber}`);
   // Fail closed on an unrecognised shape (e.g. `{}`): only a known state may answer "nothing to settle".
   if (!KNOWN_STATES.has(str(issue.state))) throw new DeliveredIssueUnreadableError(`${repo}#${issueNumber} (unrecognised state)`);
-  if (issue.pull_request || str(issue.state) !== "open") return none;
+  if (issue.pull_request) return none;
+  if (str(issue.state) !== "open") {
+    await observedClosed(repo, issueNumber);
+    return none;
+  }
   const urls: string[] = [];
   for (const pr of prs) {
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
@@ -142,12 +149,22 @@ export function deliveredIssueCloseBody(prUrls: readonly string[], reason: strin
  *  The issue is re-read immediately before writing: the open check ran before the (possibly hours-long)
  *  classifier/operator step, so an issue someone closed meanwhile (e.g. as not planned) is left untouched —
  *  never re-closed as `completed` nor given misleading completion evidence. */
-export async function closeDeliveredIssue(rest: Rest, repo: string, n: number, prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): Promise<void> {
-  if (!(await isIssueStillOpen(rest, repo, n))) return;
+export async function closeDeliveredIssue(
+  rest: Rest,
+  repo: string,
+  n: number,
+  prUrls: readonly string[],
+  reason: string | null,
+  by: "classifier" | "operator",
+  deferredDb?: DeferredObserverDb,
+): Promise<void> {
+  if (!(await isIssueStillOpen(rest, repo, n, deferredDb))) return;
   const body = deliveredIssueCloseBody(prUrls, reason, by);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
+  // Issue #2028: nwf closed it, so its Deferred row (if any) closes now, not on the next refresh.
+  if (deferredDb) await noteDeferredClosed(deferredDb, repo, n);
 }
 
 /** Does the delivery evidence PREDATE the issue's latest reopen (#1527 review)? A human who reopened the
@@ -176,18 +193,24 @@ export async function deliveryPredatesReopen(rest: Rest, repo: string, n: number
 }
 
 /** Re-read the issue right before a settle write/escalation: the open check ran before the (possibly
- *  hours-long) classifier/operator step. Closed → false; an unreadable answer throws (retryable). */
-export async function isIssueStillOpen(rest: Rest, repo: string, n: number): Promise<boolean> {
+ *  hours-long) classifier/operator step. Closed → false; an unreadable answer throws (retryable).
+ *  Issue #2028: observed closed also closes the issue's Deferred row (a retry after a close whose
+ *  response was lost lands here), with no further GitHub call. */
+export async function isIssueStillOpen(rest: Rest, repo: string, n: number, deferredDb?: DeferredObserverDb): Promise<boolean> {
+  const observedClosed = await deferredClosedObserver(deferredDb);
   const state = str(rec(await rest("GET", `repos/${repo}/issues/${n}`))?.state);
-  if (state === "closed") return false;
+  if (state === "closed") {
+    await observedClosed(repo, n);
+    return false;
+  }
   if (state !== "open") throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
   return true;
 }
 
 /** Record the operator's remaining-scope answer on the issue (idempotent per answer text). An issue closed
  *  meanwhile gets no "stays open" note. */
-export async function noteRemainingScope(rest: Rest, repo: string, n: number, prUrls: readonly string[], note: string): Promise<void> {
-  if (!(await isIssueStillOpen(rest, repo, n))) return;
+export async function noteRemainingScope(rest: Rest, repo: string, n: number, prUrls: readonly string[], note: string, deferredDb?: DeferredObserverDb): Promise<void> {
+  if (!(await isIssueStillOpen(rest, repo, n, deferredDb))) return;
   const body = [
     DELIVERED_ISSUE_REMAINING_MARKER,
     `This issue stays open after its feature run delivered ${prUrls.join(", ") || "its PRs"}. Remaining scope, per the operator:`,

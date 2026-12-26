@@ -2,6 +2,7 @@
 // REST/gh transport (`githubRestApi`, app/friction.ts). Kept out of app/followUps.ts so the pure
 // pipeline stays importable from the user-task modules without pulling the transport in.
 
+import { type DeferredObserverDb, type DeferredSyncDb, deferredClosedObserver, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt } from "./deliveryPrecheck.ts";
 import type { FollowUpGithub } from "./followUps.ts";
 import { githubRestApi } from "./friction.ts";
@@ -156,8 +157,9 @@ export function defaultFollowUpGithub(token: string, isMerged: (prKey: string) =
 
 /** Issue #1765: an issue's state WITH its close reason (split-parent settlement); `null` = unreadable,
  *  `pull_request` = the reference is a CONFIRMED PR (not a follow-up issue). */
-export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<IssueClosure> {
+export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(token), deferredDb?: DeferredObserverDb): (repo: string, number: number) => Promise<IssueClosure> {
   return async (repo, number) => {
+    const observedClosed = await deferredClosedObserver(deferredDb);
     let res: unknown;
     try {
       res = await api("GET", `repos/${repo}/issues/${number}`);
@@ -169,6 +171,9 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
     const st = s(res.state).toLowerCase();
     if (st === "open") return { state: "open" };
     if (st !== "closed") return null;
+    // Issue #2028: observed closed (e.g. a retry after a close whose response was lost), so its Deferred
+    // row (if any) closes now — no extra GitHub call.
+    await observedClosed(repo, number);
     const r = s(res.state_reason).toLowerCase();
     const reason = r === "completed" || r === "not_planned" || r === "duplicate" ? r : null;
     const closedAt = Date.parse(s(res.closed_at));
@@ -177,9 +182,11 @@ export function defaultIssueClosure(token: string, api: RestApi = githubRestApi(
 }
 
 /** Close an issue as completed (split-parent settlement, #1765). */
-export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token)): (repo: string, number: number) => Promise<void> {
+export function defaultCloseCompleted(token: string, api: RestApi = githubRestApi(token), deferredDb?: DeferredSyncDb): (repo: string, number: number) => Promise<void> {
   return async (repo, number) => {
     await api("PATCH", `repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
+    // Issue #2028: nwf closed it, so its Deferred row (if any) closes now, not on the next refresh.
+    if (deferredDb) await noteDeferredClosed(deferredDb, repo, number);
   };
 }
 
