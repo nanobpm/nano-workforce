@@ -3,7 +3,7 @@
 // caller no longer filters the whole `/status` list client-side (and can see a feature run before its
 // PR exists). The projection lives in app/runLookup.ts and reuses the `/status` row projections.
 // Read-only. The optional shared-secret guard mirrors `listActivePrs`.
-import { submitterOf } from "../app/identity.ts";
+import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
 import { parseIssue } from "../app/issueParse.ts";
 import { parsePr } from "../app/prParse.ts";
 import { lookupRun } from "../app/runLookup.ts";
@@ -39,5 +39,7 @@ export default defineOperation("getRun", async ({ req, query }, app) => {
   const run = key === "" ? null : await lookupRunKey(key, (k) => lookupRun(app.data, app.engine, k));
   if (!run) return { status: 404, body: { error: `nwf has never tracked a run with key ${key}` } };
   // Issue #1189: who submitted the run (null when auth is disabled or the run predates it).
-  return { status: 200, body: { ...run, submittedBy: submitterOf(app.data, { kind: run.kind, subjectKey: run.key, processKey: run.processInstanceKey }) } };
+  const ref = { kind: run.kind, subjectKey: run.key, processKey: run.processInstanceKey };
+  // Issue #2024: the declared agent sits beside the verified submitter, never in its place.
+  return { status: 200, body: { ...run, submittedBy: submitterOf(app.data, ref), declaredAgent: declaredSubmitterOf(app.data, ref) } };
 });

@@ -50,6 +50,9 @@ export type ActorKind = "agent" | "human";
 export interface Actor {
   kind: ActorKind;
   id: string;
+  /** Issue #2024: the agent id the request DECLARED (`X-Nano-Agent-Id`). Recorded beside `id`, never
+   *  in place of it, and never consulted for any decision. */
+  declaredAgent?: string | null;
 }
 
 /** One escalation user-task completion, recorded for attribution + reversibility. */
@@ -78,6 +81,8 @@ export interface TaskCompletion {
   reverted_note: string | null;
   reverted_at: string | null;
   created_at: string;
+  /** Issue #2024: the declared agent id of the request that made this completion (a claim). */
+  declared_agent?: string | null;
 }
 
 export const taskCompletions = (data: DataLayer) =>
@@ -584,6 +589,7 @@ export async function completeUserTaskAttributed(
     reverted_note: null,
     reverted_at: null,
     created_at: now(),
+    declared_agent: actor.declaredAgent ?? null,
   });
   });
   const completionId = Number(id);
@@ -923,6 +929,8 @@ export async function completeEscalationAsAgent(
      *  callers (the steward's record step, the permission bridge) omit it. With a verified caller the
      *  task-ownership gate applies and the recorded agent id is the caller's principal, never the body's. */
     caller?: Caller;
+    /** Issue #2024: the request's declared agent id, recorded only. */
+    declaredAgent?: string | null;
   },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
@@ -954,7 +962,7 @@ export async function completeEscalationAsAgent(
     data,
     engine,
     { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
-    { kind: "agent", id: agentId },
+    { kind: "agent", id: agentId, declaredAgent: input.declaredAgent ?? null },
   );
   return { ok: true, completionId, userTaskKey, elementId: resolved.elementId };
 }
@@ -970,7 +978,7 @@ export async function completeEscalationAsAgent(
 export async function completeEscalationAsHuman(
   data: DataLayer,
   engine: EngineClient,
-  input: { userTaskKey: string; variables: Record<string, unknown>; operatorId: string; processInstanceKey?: string; caller?: Caller },
+  input: { userTaskKey: string; variables: Record<string, unknown>; operatorId: string; processInstanceKey?: string; caller?: Caller; declaredAgent?: string | null },
 ): Promise<AgentCompleteResult> {
   const userTaskKey = input.userTaskKey.trim();
   if (!userTaskKey) return { ok: false, reason: "userTaskKey is required" };
@@ -1011,7 +1019,7 @@ export async function completeEscalationAsHuman(
     { userTaskKey, processInstanceKey: resolved.processInstanceKey, elementId: resolved.elementId, variables: input.variables },
     // The ledger records the VERIFIED caller when authenticated; `operatorId` is only the fallback for
     // anonymous (auth disabled) or trusted internal calls.
-    { kind: actorKind, id: isAuthenticated(input.caller) ? attributionOf(input.caller) : operatorId },
+    { kind: actorKind, id: isAuthenticated(input.caller) ? attributionOf(input.caller) : operatorId, declaredAgent: input.declaredAgent ?? null },
   );
   return { ok: true, completionId, userTaskKey, elementId: resolved.elementId };
 }

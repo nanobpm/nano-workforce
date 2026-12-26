@@ -21,6 +21,48 @@ per run kind and subject, with the run's process key. An epic set records only t
 starts (an `alreadyRunning` epic keeps its submitter), and an issue sequence's staged submitter moves
 to the launched delivery run at dispatch. The poller's automatic PR adoption records no submitter.
 
+## Declared agent id
+
+Issue: https://github.com/nanobpm/nano-workforce/issues/2024
+
+Several agents often drive nwf for one operator. With auth disabled they all look the same, and on
+GitHub every action comes from the operator's account. An agent can say which agent it is with the
+optional request header:
+
+```
+X-Nano-Agent-Id: nano-coder:release-steward
+```
+
+- **Format.** 1 to 128 characters from `[A-Za-z0-9._:/@-]`. An invalid value is ignored with a log
+  warning; it never fails the request. Parsed only by `app/declaredAgent.ts`.
+- **A claim, not a credential.** Anyone can send any value, so it can be forged. It never affects
+  authorization, operator checks, escalation ownership or whether an acceptance counts: a header
+  naming an operator or the steward gets exactly the same `403` as no header.
+- **Its own field.** It is stored and returned as `declaredAgent` and never fills or overrides
+  `submittedBy` or `answeredBy`. With auth off a submit shows `declaredAgent` while `submittedBy`
+  stays null; with auth on both are recorded.
+
+| Action | Stored in | Where it shows |
+| --- | --- | --- |
+| Submit a feature, epic, epic set, convergence loop, issue sequence, or adopt a PR | `run_submitters.declared_agent`, next to the submitter | `GET /run` (`nwf show`), `/status` PR rows, `/lineage` threads, `prs history` |
+| Answer an escalation (task inbox, agent-complete, accept-assessment) | `task_completions.declared_agent`; agent-complete keeps the body's `agentId` as the recorded id | the Lineage page's "Declared agents" grid |
+| Cancel, cancel-pr, acknowledge, incident retry | `operator_actions.declared_agent`, with the verified actor | `prs history` (`operatorActions`), the "Declared agents" grid |
+
+An `alreadyRunning` start keeps the original value, and two concurrent identical starts that differ
+only in this header start one run: the first request's value wins. Surfaces label it
+"agent (declared)".
+
+GitHub comments nwf posts because of such a request (the accept-assessment marker comment, the
+agent scope-decision note) add a line naming the declared agent, inside a code span so it cannot
+inject markdown or mention anyone. Existing markers are unchanged. **GitHub still shows the shared
+operator account** as the author; the line is the only per-agent attribution there.
+
+**Accepting an assessment.** `app/humanAssessment.ts` attributes a trusted account's plain
+`nano-assessment: accept <sha>` comment to that human, even when an agent using the account posted
+it. Agents should accept through the API door (`POST /app/api/actions/accept-assessment`, sending
+`X-Nano-Agent-Id`), where the agent is recorded, and not by posting the raw comment. Which
+acceptances count is unchanged.
+
 ## Who may do what
 
 - **Escalations are user tasks owned by people.** Every submitted run seeds `escalationAssignee`

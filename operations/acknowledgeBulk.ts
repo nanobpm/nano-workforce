@@ -10,13 +10,14 @@
 
 import { acknowledgeVia } from "../app/acknowledge.ts";
 import { ACK_KINDS, ACK_SURFACES, isAckKind } from "../app/ackSurfaces.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { requireOperator } from "../app/identity.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 /** Upper bound on one bulk request — a page-sized selection, not an unbounded sweep. */
 export const MAX_BULK_KEYS = 200;
 
-export default defineOperation("acknowledgeBulk", async ({ body, caller }, app) => {
+export default defineOperation("acknowledgeBulk", async ({ body, caller, req }, app) => {
   // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
   const operator = requireOperator(caller);
   if (!operator.ok) return { status: operator.status, body: operator.body };
@@ -38,8 +39,9 @@ export default defineOperation("acknowledgeBulk", async ({ body, caller }, app) 
   }
 
   const results: { key: string; status: number; ok: boolean; error?: string }[] = [];
+  const by = { caller, declaredAgent: declaredAgentOf(req, app.log) };
   for (const key of unique) {
-    const r = await acknowledgeVia(app, ACK_SURFACES[kind], key);
+    const r = await acknowledgeVia(app, ACK_SURFACES[kind], key, by);
     results.push({ key, status: r.status, ok: r.body.ok, ...(r.body.error ? { error: r.body.error } : {}) });
   }
   const acknowledged = results.filter((r) => r.ok).length;

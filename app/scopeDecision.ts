@@ -12,6 +12,7 @@
 // loop carries into the scope classifier (`scopeAnsweredBy`), plus the visible "scope reduced by agent
 // decision" note the loop posts on the PR and its linked issues when a scope escalation was answered
 // by anything other than the operator.
+import { declaredAgentCommentLine } from "./declaredAgent.ts";
 import { parseLinkedIssueNumbers, SCOPE_DECISION_NOTE_MARKER } from "./operatorFeedback.ts";
 
 /** Who answered an escalation, derived from the completion's auth identity. `unknown` (no ledger row
@@ -64,7 +65,7 @@ export function scopeDecisionNoteKey(input: { repo: string; prNumber: number; de
   return `<!-- nwf:scope-agent-decision-key ${repo}#${input.prNumber}:${id} -->`;
 }
 
-export function agentScopeDecisionNote(input: { prUrl: string; answeredBy: AnsweredBy; answer: string | undefined; key?: string }): string {
+export function agentScopeDecisionNote(input: { prUrl: string; answeredBy: AnsweredBy; answer: string | undefined; key?: string; declaredAgent?: string | null }): string {
   const who = input.answeredBy === "agent" ? "an agent (not the operator)" : "an unattributed completer (not a verified operator)";
   // The answer is agent-authored free text landing in a PRIVILEGED (app-token) comment: render it inert
   // in a fenced code block whose fence is longer than any backtick run in the text, so it cannot close
@@ -85,6 +86,8 @@ export function agentScopeDecisionNote(input: { prUrl: string; answeredBy: Answe
     "Answer recorded:",
     "",
     quoted,
+    // Issue #2024: name the agent the answering request declared (escaped; a claim, never verified).
+    ...(declaredAgentCommentLine(input.declaredAgent) ? ["", declaredAgentCommentLine(input.declaredAgent)] : []),
   ].join("\n");
 }
 
@@ -128,7 +131,7 @@ function withNoteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
  *  each post's failure is swallowed (and reported in the result) so a GitHub hiccup never fails the
  *  answer reconcile. Returns the numbers it posted on. */
 export async function postAgentScopeDecisionNote(
-  input: { repo: string; prNumber: number; prUrl: string; answeredBy: AnsweredBy; answer: string | undefined; decisionId?: string | number | null },
+  input: { repo: string; prNumber: number; prUrl: string; answeredBy: AnsweredBy; answer: string | undefined; decisionId?: string | number | null; declaredAgent?: string | null },
   deps: ScopeNoteDeps,
   opts: { budgetMs?: number; now?: () => number } = {},
 ): Promise<{ posted: number[]; failed: number[] }> {

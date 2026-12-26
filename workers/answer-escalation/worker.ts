@@ -346,7 +346,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     (await escs.find({ pr_key: prKey })).some((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
   if ((retiredNow || crashRetry) && job.variables.scopePending === true && !isOperatorDecision(answeredBy) && repo !== undefined && prNumber !== undefined) {
     await postAgentScopeDecisionNote(
-      { repo, prNumber, prUrl: nonBlank(job.variables.prUrl) ?? `${repo}#${prNumber}`, answeredBy, answer, decisionId: target?.id ?? escalationId },
+      { repo, prNumber, prUrl: nonBlank(job.variables.prUrl) ?? `${repo}#${prNumber}`, answeredBy, answer, decisionId: target?.id ?? escalationId, declaredAgent: adjudicator?.declaredAgent ?? null },
       scopeNoteDeps,
     );
   }
@@ -377,7 +377,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
  *  0046) is preserved so a later auto-resume replays with the ORIGINAL attribution and never launders
  *  an agent decision into a human one. `undefined` (fails open to a fresh human task) when the identity
  *  is unavailable or no ledger row exactly matches — rather than attribute a wrong one. */
-async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processInstanceKey: unknown, winningAnswer: string | undefined, completedUserTaskKey: string | undefined, completedCompletionId: number | undefined): Promise<{ id: string; kind: string; notFirstHand: boolean } | undefined> {
+async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processInstanceKey: unknown, winningAnswer: string | undefined, completedUserTaskKey: string | undefined, completedCompletionId: number | undefined): Promise<{ id: string; kind: string; notFirstHand: boolean; declaredAgent: string | null } | undefined> {
   // Exact ledger-id match by PRIMARY KEY. The engine resumed this token with exactly ONE completion's
   // variables, and that completion stamped its own (globally unique) ledger id here — so look the
   // winner up DIRECTLY by primary key, BEFORE the process-instance fallback below. It must NOT be found
@@ -392,7 +392,7 @@ async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processI
     const exact = await taskCompletions(app.data).get(completedCompletionId);
     // `autoApplied` carries a replay's provenance (issue #1870 review): a reverted or auto-applied
     // completion never records a fresh design ruling.
-    return exact ? { id: exact.actor_id, kind: exact.actor_kind, notFirstHand: exact.auto_applied !== 0 || exact.reverted !== 0 } : undefined;
+    return exact ? { id: exact.actor_id, kind: exact.actor_kind, notFirstHand: exact.auto_applied !== 0 || exact.reverted !== 0, declaredAgent: exact.declared_agent ?? null } : undefined;
   }
   // Process-instance fallback for a resume that carried no completion id (a pre-fix / out-of-band
   // token): require the carried user-task identity, then — when the winning answer is known — keep only
@@ -411,7 +411,7 @@ async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processI
   }
   if (candidates.length !== 1) return undefined;
   const only = candidates[0];
-  return { id: only.actor_id, kind: only.actor_kind, notFirstHand: only.auto_applied !== 0 || only.reverted !== 0 };
+  return { id: only.actor_id, kind: only.actor_kind, notFirstHand: only.auto_applied !== 0 || only.reverted !== 0, declaredAgent: only.declared_agent ?? null };
 }
 
 /** The trimmed `answer` field recorded in a completion's `variables_json`, or undefined when the JSON

@@ -21,6 +21,7 @@
 //      the VIEW). The VIEW then folds the row to `list_bucket='history'` / `ack_open=0` at read time.
 
 import type { AppApi } from "@nanobpm/urban";
+import { type OperatorRequest, recordOperatorAction } from "./identity.ts";
 
 /** A dismissable surface: the read-model VIEW the Dismiss affordance + this guard both read `ack_open`
  * off, the base RECORD table the `acknowledged_at` stamp lands on, the primary-key column both are
@@ -63,7 +64,7 @@ export interface AckResult {
  * - 200 (stamped) — `ack_open=1`: stamp `acknowledged_at = now()` on the base record table; the VIEW
  *   folds the row to History (`list_bucket='history'`, `ack_open=0`) on the next read.
  */
-export async function acknowledgeVia(app: AppApi, surface: AckSurface, key: string): Promise<AckResult> {
+export async function acknowledgeVia(app: AppApi, surface: AckSurface, key: string, by?: OperatorRequest): Promise<AckResult> {
   const view = app.data.table<AckViewRow>(surface.view, surface.keyColumn);
   const row = await view.get(key);
   if (!row) {
@@ -94,5 +95,7 @@ export async function acknowledgeVia(app: AppApi, surface: AckSurface, key: stri
     .update(key, { acknowledged_at: now, updated_at: now });
 
   app.log.info(`operator acknowledged ${surface.label}`, { key });
+  // Issue #2024: who acknowledged, and the agent the request declared.
+  if (by) await recordOperatorAction(app.data, { command: "acknowledge", subject: { kind: surface.baseTable, key }, caller: by.caller, declaredAgent: by.declaredAgent });
   return { status: 200, body: { ok: true, message: "acknowledged" } };
 }
