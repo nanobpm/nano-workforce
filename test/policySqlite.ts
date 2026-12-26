@@ -15,8 +15,8 @@ export function policySqlite(seed: { subject_key: string; after_rounds: number }
   // exists, through this same gateway.
   db.exec(migration("292_run_submitters.sql"));
   db.exec(migration("293_run_submitters_authorized_repos.sql"));
-  // Issue #2024: only 299's run_submitters column (its other DDL targets tables this seam does not model).
-  for (const stmt of migration("299_declared_agent.sql").split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
+  // Issue #2024: only 300's run_submitters column (its other DDL targets tables this seam does not model).
+  for (const stmt of migration("300_declared_agent.sql").split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
   for (const r of seed) db.prepare("INSERT INTO auto_accept_policies (subject_key, after_rounds, updated_at) VALUES (?, ?, 't')").run(r.subject_key, r.after_rounds);
   const gateway = {
     all: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[],

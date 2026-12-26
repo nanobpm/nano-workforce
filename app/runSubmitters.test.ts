@@ -12,9 +12,9 @@ function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
   db.exec(readFileSync(new URL("../db/migrations/293_run_submitters_authorized_repos.sql", import.meta.url), "utf8"));
-  // Issue #2024: 299's run_submitters column (its other DDL targets tables this fake does not model).
-  const m299 = readFileSync(new URL("../db/migrations/299_declared_agent.sql", import.meta.url), "utf8");
-  for (const stmt of m299.split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
+  // Issue #2024: 300's run_submitters column (its other DDL targets tables this fake does not model).
+  const m300 = readFileSync(new URL("../db/migrations/300_declared_agent.sql", import.meta.url), "utf8");
+  for (const stmt of m300.split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
   const layer = {
     source: () => ({
       db: {

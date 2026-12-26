@@ -44,6 +44,8 @@ import {
   escalationSubjectUrl,
   frictionSummaryMayBeOpen,
   frictionSweeps,
+  frictionSweepLag,
+  frictionSweepSummary,
   leaseHolder,
   markFailed,
   MAX_FILING_REPLAYS,
@@ -2513,4 +2515,48 @@ test("injected <system-reminder> memory notes are stripped before classifying (i
     "[nano-coder: 2 values redacted from this output as likely secrets (github-token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]";
   assertEquals(stripInjectedNotes(`out\n\n${producerNotice}`), "out");
   assertEquals(stripInjectedNotes(`out\n\n${producerNotice}\nPermission denied`), "out\n\nPermission denied");
+});
+
+// Issue #2030: the history byte cap scales in backlog mode, and a lag past the bound skips forward.
+async function seedWatermark(data: DataLayer, at: string): Promise<void> {
+  await data.open().exec("INSERT INTO friction_watermark (id, watermark, updated_at) VALUES ('sweep', ?, ?)", [at, at]);
+}
+
+test("a backlogged sweep whose run histories exceed the byte cap still advances past what the cap allows (#2030)", async () => {
+  const now = new Date("2026-01-03T00:00:00.000Z");
+  const big = (k: number) => rec("ASSISTANT", "y".repeat(4000), [], k);
+  const runs = [0, 1, 2, 3].map((i) => ({ key: `R${i}`, at: new Date(Date.parse("2026-01-01T12:00:00.000Z") + i * 3_600_000).toISOString(), records: [big(1), big(2)] }));
+  const cap = 9_000; // one run's history fits the un-scaled cap
+  let normalEnd = "";
+  await withData(async (data) => {
+    // Lag ~1 interval: not backlogged → the un-scaled cap reads one run.
+    await seedWatermark(data, "2026-01-01T11:00:00.000Z");
+    const res = await collectFriction({ data, engine: engineStub({ runs }).engine, sweepKey: "S1", now: new Date("2026-01-01T20:00:00.000Z"), config: CONFIG, baseUrl: "http://h", historyByteCap: cap });
+    normalEnd = res.windowEnd;
+    assert(Date.parse(normalEnd) < Date.parse(runs[1]?.at ?? ""), `normal sweep reads one run: ${normalEnd}`);
+  });
+  await withData(async (data) => {
+    // Lag 37h > 12h + 6h: backlogged → the cap scales and every run is read in one sweep.
+    await seedWatermark(data, "2026-01-01T11:00:00.000Z");
+    const res = await collectFriction({ data, engine: engineStub({ runs }).engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h", historyByteCap: cap });
+    assertEquals(res.windowEnd, now.toISOString(), "the backlogged sweep read every run");
+  });
+});
+
+test("a watermark lagging past the bound skips forward and records the skipped range (#2030)", async () => {
+  await withData(async (data) => {
+    const now = new Date("2026-12-26T06:00:00.000Z");
+    await seedWatermark(data, "2026-12-20T16:12:02.000Z");
+    const res = await collectFriction({ data, engine: engineStub({ runs: [] }).engine, sweepKey: "S1", now, config: CONFIG, baseUrl: "http://h" });
+    assertEquals(res.skipped, { from: "2026-12-20T16:12:02.000Z", to: "2026-12-25T18:00:00.000Z" });
+    assertEquals(res.freshStart, "2026-12-25T18:00:00.000Z");
+    assertEquals(readWatermark(data), now.toISOString());
+    const row = await frictionSweeps(data).get("S1");
+    assertEquals([row?.skipped_from, row?.skipped_to], ["2026-12-20T16:12:02.000Z", "2026-12-25T18:00:00.000Z"]);
+    assertEquals(frictionSweepLag(data, now).lastSkipped, { from: "2026-12-20T16:12:02.000Z", to: "2026-12-25T18:00:00.000Z", at: now.toISOString() });
+    assert(row && frictionSweepSummary(row, "http://h").includes("Skipped 2026-12-20T16:12:02.000Z → 2026-12-25T18:00:00.000Z: backlog exceeded 48h"));
+    // Within the bound: no skip.
+    const next = await collectFriction({ data, engine: engineStub({ runs: [] }).engine, sweepKey: "S2", now: new Date("2026-12-26T18:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
+    assertEquals(next.skipped, null);
+  });
 });

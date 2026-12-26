@@ -112,6 +112,37 @@ export function frictionIntervalMs(): number {
   return ms > 0 ? ms : isoDurationToMs(DEFAULT_FRICTION_INTERVAL, DEFAULT_FRICTION_INTERVAL);
 }
 
+const DEFAULT_FRICTION_MAX_LAG = "PT48H";
+
+/** The bounded-lag ceiling in ms (`NANO_FRICTION_MAX_LAG`, default 48h, issue #2030): a watermark
+ *  lagging `now` by more than this is skipped forward to `now − interval` before collecting, and the
+ *  skipped range is recorded on the sweep row. A malformed/zero value falls back to the default. */
+export function frictionMaxLagMs(): number {
+  const ms = isoDurationToMs(readEnvOr("NANO_FRICTION_MAX_LAG", DEFAULT_FRICTION_MAX_LAG).trim(), DEFAULT_FRICTION_MAX_LAG);
+  return ms > 0 ? ms : isoDurationToMs(DEFAULT_FRICTION_MAX_LAG, DEFAULT_FRICTION_MAX_LAG);
+}
+
+/** Pure (issue #2030): the range a lag-bounded sweep skips — `{ from: watermark, to: now − interval }`
+ *  when the watermark lags `now` by more than `maxLagMs`, else null. */
+export function lagSkipRange(
+  watermark: string | null,
+  now: Date,
+  intervalMs: number = frictionIntervalMs(),
+  maxLagMs: number = frictionMaxLagMs(),
+): { from: string; to: string } | null {
+  const lag = frictionLagMs(watermark, now);
+  if (watermark === null || lag === null || lag <= maxLagMs) return null;
+  const to = now.getTime() - intervalMs;
+  if (to <= Date.parse(watermark)) return null;
+  return { from: watermark, to: new Date(to).toISOString() };
+}
+
+/** Pure (issue #2030): the delay before the poller starts the next sweep — {@link BACKLOG_RESWEEP_MS}
+ *  while the watermark is still backlogged, else the configured interval. */
+export function nextSweepDelayMs(watermark: string | null, now: Date, intervalMs: number = frictionIntervalMs()): number {
+  return isFrictionBacklogged(watermark, now, intervalMs) ? Math.min(BACKLOG_RESWEEP_MS, intervalMs) : intervalMs;
+}
+
 /** The sweep's configuration, read through the ONE typed env schema (app/contracts.ts). */
 export function frictionConfig(): FrictionConfig {
   return {
@@ -687,6 +718,9 @@ export interface FrictionSweepRow {
   fresh_window_start?: string | null;
   /** Carried signals this sweep aged out instead of re-carrying them (issue #1831). */
   carry_expired?: number;
+  /** Issue #2030: the range a lag-bounded sweep skipped unanalysed (null when none). */
+  skipped_from?: string | null;
+  skipped_to?: string | null;
   /** The aged-out signals collapsed per `kind · fingerprint` (one `N× header` line each). */
   carry_expired_detail?: string | null;
 }
@@ -701,15 +735,25 @@ export function readWatermark(data: DataLayer): string | null {
 
 /** The friction sweep's catch-up state for `/status` (`nwf status`, issue #1831): the watermark (the
  *  last swept instant) and how far it lags `now` — null before the first sweep. */
-export function frictionSweepLag(data: DataLayer, now: Date): { watermark: string | null; lagMs: number | null } {
+export function frictionSweepLag(
+  data: DataLayer,
+  now: Date,
+): { watermark: string | null; lagMs: number | null; lastSkipped: { from: string; to: string; at: string } | null } {
   // Advisory: a read failure must never break `/status`, so it degrades to "unknown".
   let watermark: string | null = null;
+  let lastSkipped: { from: string; to: string; at: string } | null = null;
   try {
     watermark = readWatermark(data);
+    const row = data
+      .source()
+      .db.all<{ from: string; to: string; at: string }>(
+        "SELECT skipped_from AS \"from\", skipped_to AS \"to\", created_at AS at FROM friction_sweeps WHERE skipped_from IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+      )[0];
+    lastSkipped = row ? { from: row.from, to: row.to, at: row.at } : null;
   } catch {
-    return { watermark: null, lagMs: null };
+    return { watermark: null, lagMs: null, lastSkipped: null };
   }
-  return { watermark, lagMs: frictionLagMs(watermark, now) };
+  return { watermark, lagMs: frictionLagMs(watermark, now), lastSkipped };
 }
 
 // ── GitHub (findings repo) ───────────────────────────────────────────────────────────────────────
@@ -980,6 +1024,8 @@ export interface CollectResult {
   carriedFrom?: string | null;
   /** Carried signals aged out by this sweep ({@link CARRY_MAX_AGE_MS}). */
   carryExpired?: number;
+  /** Issue #2030: the range this sweep skipped because the backlog exceeded the lag bound. */
+  skipped?: { from: string; to: string } | null;
 }
 
 /** A BROWSER-facing link to a run: the Cockpit page focused on the owning process instance. Never the
@@ -1205,6 +1251,9 @@ export const AGENT_INSTANCE_MAX_PAGES = 20;
  *  caught up it returns to {@link AGENT_INSTANCE_MAX_PAGES}. */
 export const BACKLOG_LAG_MS = 6 * 60 * 60 * 1000;
 export const BACKLOG_PAGE_MULTIPLIER = 4;
+/** Issue #2030: while still backlogged after a sweep, the poller starts the next one this soon
+ *  instead of waiting a whole `NANO_FRICTION_INTERVAL`. */
+export const BACKLOG_RESWEEP_MS = 10 * 60 * 1000;
 /** Issue #1831: a carried/stranded signal older than this (by `occurred_at`, else its sweep's window
  *  start) is AGED OUT instead of re-carried, so the `#carry` chain drains and the analysis start
  *  advances. What was dropped is recorded on the sweep row (`carry_expired*`), collapsed per group. */
@@ -1239,9 +1288,11 @@ export function newRegionBudget(
   priorWatermark: string | null,
   now: Date,
   intervalMs: number = frictionIntervalMs(),
-): { maxPages: number; maxBytes: number } {
+  historyByteCap: number = HISTORY_SWEEP_BYTE_CAP,
+): { maxPages: number; maxBytes: number; historyBytes: number } {
+  // Issue #2030: the history byte cap scales too, or it becomes the binding limit once pages do.
   const factor = isFrictionBacklogged(priorWatermark, now, intervalMs) ? BACKLOG_PAGE_MULTIPLIER : 1;
-  return { maxPages: AGENT_INSTANCE_MAX_PAGES * factor, maxBytes: AGENT_INSTANCE_BYTE_CAP * factor };
+  return { maxPages: AGENT_INSTANCE_MAX_PAGES * factor, maxBytes: AGENT_INSTANCE_BYTE_CAP * factor, historyBytes: historyByteCap * factor };
 }
 
 /** Pure: how far the sweep watermark trails `now` (ms, never negative), or null before the first sweep. */
@@ -1436,20 +1487,27 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     };
   }
   const priorWatermark = readWatermark(data);
+  const intervalMs = frictionIntervalMs();
+  // Issue #2030: a watermark lagging past the bound skips forward (recorded on the sweep row) so the
+  // sweep analyses recent work instead of chasing a backlog it can never drain.
+  const skipped = lagSkipRange(priorWatermark, deps.now, intervalMs);
+  if (skipped) deps.log?.warn("friction collect: backlog exceeded the lag bound — skipping forward", { from: skipped.from, to: skipped.to });
+  const effectiveWatermark = skipped ? skipped.to : priorWatermark;
   let windowEnd = deps.now.toISOString();
-  const windowStart = priorWatermark ?? new Date(deps.now.getTime() - FIRST_SWEEP_LOOKBACK_MS).toISOString();
+  const windowStart = effectiveWatermark ?? new Date(deps.now.getTime() - FIRST_SWEEP_LOOKBACK_MS).toISOString();
   // The READ window reaches SWEEP_OVERLAP_MS behind the watermark (late-visible completions).
-  const readStart = priorWatermark === null ? windowStart : new Date(Date.parse(priorWatermark) - SWEEP_OVERLAP_MS).toISOString();
+  const readStart = effectiveWatermark === null ? windowStart : new Date(Date.parse(effectiveWatermark) - SWEEP_OVERLAP_MS).toISOString();
 
   // ── Read (no writes yet: any throw here leaves the watermark where it was). ──
   const signals: FrictionSignal[] = [];
   const runs: RunSummary[] = [];
-  const budget = historyBudget(deps.historyByteCap);
+  const regionBudget = newRegionBudget(effectiveWatermark, deps.now, intervalMs, deps.historyByteCap ?? HISTORY_SWEEP_BYTE_CAP);
+  const budget = historyBudget(regionBudget.historyBytes);
   // Two separately-budgeted listings (#1499 review): the NEW region (watermark, windowEnd] and the
   // late-visible OVERLAP (readStart, watermark]. Already-swept overlap rows can never consume the new
   // region's page budget, so a window over the ceiling always makes forward progress next sweep.
   // Issue #1831: a backlogged sweep reads a larger page budget so it catches up faster than real time.
-  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, newRegionBudget(priorWatermark, deps.now, frictionIntervalMs()));
+  const listed = await listWindowAgentInstances(engine, { readStart: windowStart, windowEnd }, { maxPages: regionBudget.maxPages, maxBytes: regionBudget.maxBytes });
   const overlap =
     readStart === windowStart
       ? null
@@ -1567,7 +1625,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   }
   if (firstUnread !== null) {
     deps.log?.warn("friction collect: history byte cap reached — unread runs re-swept next time", {
-      cap: deps.historyByteCap ?? HISTORY_SWEEP_BYTE_CAP,
+      cap: regionBudget.historyBytes,
       windowEnd,
     });
   }
@@ -1876,8 +1934,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
       `INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count,
          tool_error_count, permission_block_count, timeout_count, missing_generated_count, repeated_command_count,
          failed_job_count, incident_count, escalation_count, self_reported_count, tokens_total, digest, created_at, updated_at, listing_truncated,
-         fresh_window_start, carry_expired, carry_expired_detail)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         fresh_window_start, carry_expired, carry_expired_detail, skipped_from, skipped_to)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sweepKey,
         analysisStart,
@@ -1905,6 +1963,8 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
         windowStart,
         expired.length,
         expired.length > 0 ? collapseExpired(expired) : null,
+        skipped?.from ?? null,
+        skipped?.to ?? null,
       ],
     );
     return false;
@@ -1922,6 +1982,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     freshStart: windowStart,
     carriedFrom,
     carryExpired: expired.length,
+    skipped,
   };
 }
 
@@ -2356,8 +2417,12 @@ async function checkFixesNow(deps: FixCheckDeps): Promise<FixCheckResult> {
     // Count DISTINCT agent runs that STARTED after the deploy: a re-read of one ongoing run must not
     // consume the verification budget, and a run started before the deploy (even if first swept
     // after it) ran the old code, so it never vouches for the fix. An unknown start never counts.
+    // Issue #2030 review: a lag skip after the deploy left an unanalysed gap that may hold a
+    // recurrence, so the clean-run baseline restarts at the end of the newest such gap.
+    const gapEnd = db.all<{ to: string | null }>("SELECT MAX(skipped_to) AS \"to\" FROM friction_sweeps WHERE skipped_to IS NOT NULL AND skipped_to > ?", [fix.deployed_at])[0]?.to ?? null;
+    const baseline = gapEnd ?? fix.deployed_at;
     const swept = Number(
-      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [fix.deployed_at])[0]?.n ?? 0,
+      db.all<{ n: number | null }>("SELECT COUNT(*) AS n FROM friction_run_log WHERE started_at IS NOT NULL AND started_at > ?", [baseline])[0]?.n ?? 0,
     );
     return swept < deps.verifyRuns ? { kind: "pending" } : { kind: "verified", swept };
   };
@@ -2729,7 +2794,7 @@ export async function recordFiled(data: DataLayer, sweepKey: string, res: FileRe
 /** The operator summary (markdown) the `friction-summary` user task renders: the window, what was
  *  swept, and a clickable link to every issue opened or updated. */
 export function summaryMarkdown(
-  sweep: Pick<FrictionSweepRow, "window_start" | "window_end" | "runs_swept" | "signal_count" | "fresh_window_start" | "carry_expired">,
+  sweep: Pick<FrictionSweepRow, "window_start" | "window_end" | "runs_swept" | "signal_count" | "fresh_window_start" | "carry_expired" | "skipped_from" | "skipped_to">,
   res: FileResult,
   baseUrl: string,
 ): string {
@@ -2738,6 +2803,9 @@ export function summaryMarkdown(
     "",
     `Swept ${sweep.runs_swept} agent run(s); ${sweep.signal_count} friction signal(s).`,
     ...(sweep.carry_expired ? [`Aged out ${sweep.carry_expired} carried signal(s) older than ${CARRY_MAX_AGE_MS / 3_600_000}h (not re-analysed).`] : []),
+    ...(sweep.skipped_from && sweep.skipped_to
+      ? [`Skipped ${sweep.skipped_from} → ${sweep.skipped_to}: backlog exceeded ${Math.round(frictionMaxLagMs() / 3_600_000)}h (not analysed).`]
+      : []),
     "",
     `**Opened (${res.created.length})**`,
     ...(res.created.length > 0 ? res.created.map((u) => `- [${u}](${u})`) : ["- none"]),
@@ -2859,6 +2927,13 @@ export async function releaseLease(data: DataLayer, holder: string, now: Date): 
 /** The current lease holder (null when free) — for tests and the page. */
 export function leaseHolder(data: DataLayer): string | null {
   return readLease(data)?.holder ?? null;
+}
+
+/** Whether a sweep holds an UNEXPIRED lease at `now` (issue #2030 review): an expired holder is
+ *  takeover-eligible in {@link acquireLease}, so it must not delay a prompt re-sweep either. */
+export function leaseLive(data: DataLayer, now: Date): boolean {
+  const cur = readLease(data);
+  return !!cur?.holder && !!cur.expires_at && Date.parse(cur.expires_at) > now.getTime();
 }
 
 /** Record a skipped firing ("sweep already running") as its own sweep row, so the Friction page shows it. */

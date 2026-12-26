@@ -482,6 +482,28 @@ test("clean-run verification waits while the latest sweep's listing was truncate
   });
 });
 
+test("a lag skip after the deploy restarts the clean-run baseline at the gap's end (#2030 review)", async () => {
+  await withData(async (data) => {
+    await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
+    await markFixed(data, { repo: CONFIG.repo, issue: 9, version: "v1.2.0", deployedAt: "2026-12-17T06:00:00Z" });
+    // Clean runs ledgered before the gap: an unread recurrence may sit in the skipped range.
+    await insertRuns(data, "pre", "2026-12-17T06:05:00.000Z", 5);
+    await data
+      .open()
+      .exec(
+        "INSERT INTO friction_sweeps (sweep_key, window_start, window_end, status, runs_swept, signal_count, created_at, updated_at, skipped_from, skipped_to) VALUES ('s1', ?, ?, 'noop', 0, 0, ?, ?, ?, ?)",
+        ["2026-12-18T00:00:00.000Z", "2026-12-20T00:00:00.000Z", "2026-12-20T00:00:00.000Z", "2026-12-20T00:00:00.000Z", "2026-12-17T07:00:00.000Z", "2026-12-18T00:00:00.000Z"],
+      );
+    const { github, calls } = githubStub();
+    const held = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-20T00:00:00Z") });
+    assertEquals(held.pending, [9]);
+    assertEquals(calls, []);
+    await insertRuns(data, "post", "2026-12-18T01:00:00.000Z", 3);
+    const done = await checkFixes({ data, github, repo: CONFIG.repo, verifyRuns: 3, leaseHeld: HELD, now: new Date("2026-12-20T01:00:00Z") });
+    assertEquals(done.verified, [9]);
+  });
+});
+
 test("a verified fix is still watched: a later covered signal reopens it, and it is never re-verified", async () => {
   await withData(async (data) => {
     await recordIssueSignals(data, CONFIG.repo, 9, ["fp"]);
