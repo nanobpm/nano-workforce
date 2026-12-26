@@ -618,7 +618,7 @@ test("a clipped fact beyond the per-request call cap is not fetched and flags th
 });
 
 test("fetchFullVariableValue sends the engine auth provider's credential (and none when NONE)", async () => {
-  const { fetchFullVariableValue } = await import("./deliveryGraphProgress.ts");
+  const { fetchFullVariableValue } = await import("./engineVariable.ts");
   const { staticEngineAuth } = await import("./engineAuth.ts");
   const seen: (string | null)[] = [];
   const fetchImpl: typeof fetch = async (_url, init) => {

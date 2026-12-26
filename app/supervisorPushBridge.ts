@@ -13,23 +13,28 @@
 // never substitute an earlier one. The envelope is then fetched by exact scope.
 // Push evidence counts only when it is also BOUND to this cell's run-scoped branch: the envelope reports
 // `pushed: true`, its pushed head is a commit that run authored (`runAuthoredHead`), and that head is the
-// remote branch's current head. Anything else (no attempt, no or truncated envelope, a failed push) fails
+// remote branch's current head. Anything else (no attempt, no or unreadable envelope, a failed push) fails
 // closed, so the auth-only escalation still pages a human.
 import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { runAuthoredHead } from "./authFaultEscalation.ts";
+import { fetchFullVariableValue } from "./engineVariable.ts";
 
 export const AGENT_RESULT_ENVELOPE = "io.nanobpm.agentResult";
 /** Task-local tag naming the attempt (`<el>#<n>`) on the scope of a compiled cell's agent task. */
 export const PUSH_EVIDENCE_ATTEMPT_VAR = "pushEvidenceAttempt";
 
 export type PushEvidenceEngine = Pick<EngineClient, "searchVariables">;
+/** Reads a variable's full value by key; `undefined` when it can't be read. */
+export type FullVariableReader = (variableKey: string) => Promise<string | undefined>;
 
 /** The `io.nanobpm.agentResult` envelope recorded by exactly the agent-task attempt tagged `attempt`,
- *  decoded; `undefined` unless one such attempt is visible with a readable envelope. */
+ *  decoded; `undefined` unless one such attempt is visible with a readable envelope. The engine's search
+ *  clips long values, and an envelope carries the whole transcript, so a clipped one is re-read in full. */
 export async function attemptAgentResult(
   engine: PushEvidenceEngine,
   processInstanceKey: string,
   attempt: string,
+  fetchFull: FullVariableReader = fetchFullVariableValue,
 ): Promise<unknown> {
   const value = JSON.stringify(attempt);
   const tags = (await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR, value }))
@@ -38,8 +43,8 @@ export async function attemptAgentResult(
   const scopeKey = String(tags[0].scopeKey);
   const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: AGENT_RESULT_ENVELOPE });
   const row = rows.find((r) => r.name === AGENT_RESULT_ENVELOPE && String(r.scopeKey) === scopeKey);
-  if (row === undefined || row.isTruncated) return undefined;
-  const raw: unknown = row.value;
+  if (row === undefined) return undefined;
+  const raw: unknown = row.isTruncated ? await fetchFull(row.variableKey) : row.value;
   try {
     return typeof raw === "string" ? JSON.parse(raw) : raw;
   } catch {
@@ -62,10 +67,11 @@ export async function bridgedSupervisorPushed(input: {
   /** The `<el>#<n>` tag the `_prr` job carries (`prReconcileAttempt`); anything else is no evidence. */
   attempt: unknown;
   remoteHead: () => Promise<string | null>;
+  fetchFull?: FullVariableReader;
 }): Promise<boolean> {
   if (typeof input.attempt !== "string" || input.attempt === "") return false;
   try {
-    const envelope = await attemptAgentResult(input.engine, input.processInstanceKey, input.attempt);
+    const envelope = await attemptAgentResult(input.engine, input.processInstanceKey, input.attempt, input.fetchFull);
     if (envelope === undefined) return false;
     return pushEvidenceMatchesHead([envelope], await input.remoteHead());
   } catch {
@@ -98,6 +104,7 @@ export async function bridgeAgentResult<V extends object>(
   processInstanceKey: unknown,
   variables: V,
   waitMs = VISIBILITY_WAIT_MS,
+  fetchFull?: FullVariableReader,
 ): Promise<V> {
   const attempt = AGENT_RESULT_ATTEMPT_VAR in variables ? variables[AGENT_RESULT_ATTEMPT_VAR] : undefined;
   if (typeof attempt !== "string" || attempt === "") return variables;
@@ -107,7 +114,7 @@ export async function bridgeAgentResult<V extends object>(
     try {
       // Marker first: read the other way round, both could land between the two reads.
       const caughtUp = await attemptMarkerVisible(engine, String(processInstanceKey), attempt);
-      envelope = await attemptAgentResult(engine, String(processInstanceKey), attempt);
+      envelope = await attemptAgentResult(engine, String(processInstanceKey), attempt, fetchFull);
       if (caughtUp) break;
     } catch {
       break; // An unreadable engine is no evidence.

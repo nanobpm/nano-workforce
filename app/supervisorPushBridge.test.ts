@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
+import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, withAgentResult, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 
 test("issue #1323: push evidence counts only for a run-authored head equal to the remote branch head", () => {
   const pushed = { pushed: true, headSha: "ABC", commits: ["abc"] };
@@ -12,7 +12,7 @@ test("issue #1323: push evidence counts only for a run-authored head equal to th
   assert(!pushEvidenceMatchesHead(["junk", null], "abc"));
 });
 
-type Row = { name: string; value: string; isTruncated: boolean; scopeKey: string };
+type Row = { name: string; value: string; isTruncated: boolean; scopeKey: string; variableKey?: string };
 const env = (scopeKey: string, o: unknown): Row => ({ name: AGENT_RESULT_ENVELOPE, value: JSON.stringify(o), isTruncated: false, scopeKey });
 // A fake engine: `attempts` maps a scope key to its `<el>#<n>` tag; a variable search honours name/value/scopeKey.
 const engineOf = (attempts: Record<string, string>, rows: Row[]): PushEvidenceEngine => ({
@@ -37,7 +37,6 @@ test("issue #1323: the bridge reads the current attempt's envelope and fails clo
   assertEquals(await run(engine, "n#2", async () => "abc"), false, "an attempt without an envelope is no evidence");
   assertEquals(await run(engine, undefined, async () => "abc"), false, "a job without an attempt tag has no evidence");
   assertEquals(await run(engineOf({ "7": "n#1", "9": "n#1" }, rows), "n#1", async () => "abc"), false, "an ambiguous attempt is no evidence");
-  assertEquals(await run(engineOf({ "7": "n#1" }, [{ ...rows[0], isTruncated: true }]), "n#1", async () => "abc"), false);
   const failing: PushEvidenceEngine = { searchVariables: async () => { throw new Error("down"); } };
   assertEquals(await run(failing, "n#1", async () => "abc"), false);
   assertEquals(await run(engine, "n#1", async () => { throw new Error("gh"); }), false);
@@ -100,4 +99,39 @@ test("issue #890: bridgeAgentResult waits only while the read model lags", async
   const none = served({ "7": "n#1" }, [], 1);
   assertEquals((await bridgeAgentResult(none.engine, "1", vars, 0))[AGENT_RESULT_ENVELOPE], undefined);
   assertEquals(none.polls(), 1);
+});
+
+test("issue #890 review: an envelope the search clipped is re-read in full, and a preview is never decoded", async () => {
+  const envelope = { pushed: true, headSha: "abc", commits: ["abc"], branch: "retro/o-r-1", output: "x".repeat(20_000) };
+  const row = env("7", envelope);
+  // `0` is valid JSON, so a decoded preview would be visible as a wrong envelope rather than as none.
+  for (const preview of [row.value.slice(0, 8191), "0"]) {
+    const engine = engineOf({ "7": "n#1" }, [{ ...row, value: preview, isTruncated: true, variableKey: "vk-7" }]);
+    const full = async (key: string) => (key === "vk-7" ? row.value : undefined);
+    const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
+    assertEquals((await bridgeAgentResult(engine, "1", vars, 0, full))[AGENT_RESULT_ENVELOPE], envelope);
+    assertEquals((await bridgeAgentResult(engine, "1", vars, 0, async () => undefined))[AGENT_RESULT_ENVELOPE], undefined);
+    const pushed = (fetchFull: (key: string) => Promise<string | undefined>) =>
+      bridgedSupervisorPushed({ engine, processInstanceKey: "1", attempt: "n#1", remoteHead: async () => "abc", fetchFull });
+    assertEquals(await pushed(full), true);
+    assertEquals(await pushed(async () => undefined), false, "an unreadable envelope fails closed");
+  }
+});
+
+test("issue #890 review: withAgentResult reads a clipped envelope from the engine's single-variable endpoint", async (t) => {
+  const row = env("7", { branch: "retro/o-r-1", output: "x".repeat(20_000) });
+  const engine = engineOf({ "7": "n#1" }, [{ ...row, value: row.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" }]);
+  const urls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ value: row.value }), { status: 200 });
+  });
+  let seen: unknown;
+  const worker = withAgentResult(async (job: { variables: Record<string, unknown> }) => {
+    seen = job.variables[AGENT_RESULT_ENVELOPE];
+    return {};
+  });
+  await worker({ processInstanceKey: "1", variables: { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" } } as never, { engine } as never);
+  assertEquals(seen, JSON.parse(row.value));
+  assert(urls.length > 0 && urls.every((u) => u.endsWith("/variables/vk-7")), `got ${urls}`);
 });

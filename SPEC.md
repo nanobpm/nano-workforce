@@ -556,7 +556,7 @@ Notes:
   (issue #1323): each agent task is tagged `pushEvidenceAttempt = "<element>#<n>"`, the settle
   step publishes that tag as `agentResultAttempt`, and `withAgentResult`
   (`app/supervisorPushBridge.ts`) fetches exactly that attempt's envelope from the engine's
-  read model. An SLA interrupt skips the settle step, so its path advances the sequence and
+  read model, re-reading it by key when the search clipped it. An SLA interrupt skips the settle step, so its path advances the sequence and
   clears the tag. `retro` has no settle step: its `<agent>-sla-arm` step advances the sequence on
   every entry into the work, retries included, and the recorders map the tag in themselves.
   A tag is never a literal, because a re-entered agent would reuse it. A missing or ambiguous attempt yields no envelope, never an earlier one.
