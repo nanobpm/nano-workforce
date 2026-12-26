@@ -429,6 +429,27 @@ components:
               type: integer
               nullable: true
               description: now − watermark in milliseconds; null before the first sweep.
+            lastSkipped:
+              type: object
+              nullable: true
+              additionalProperties: false
+              required:
+                - from
+                - to
+                - at
+              description: >-
+                The most recent range a sweep skipped unanalysed because the backlog exceeded
+                NANO_FRICTION_MAX_LAG (issue #2030); null when none was ever skipped.
+              properties:
+                from:
+                  type: string
+                  description: The watermark the sweep skipped from.
+                to:
+                  type: string
+                  description: The instant it skipped forward to (now − NANO_FRICTION_INTERVAL).
+                at:
+                  type: string
+                  description: When the skipping sweep ran.
         version:
           type: object
           additionalProperties: false

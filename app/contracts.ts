@@ -310,6 +310,14 @@ export const ENV_CONTRACTS = {
       "How often the poller starts a friction sweep when `NANO_FRICTION_REPO` is set (ISO-8601 duration, or an `R/P…` cycle whose period is used), parsed with the canonical `isoDurationToMs` (issue #1100). A malformed or zero value falls back to the default.",
     default: "PT12H",
   },
+  NANO_FRICTION_MAX_LAG: {
+    category: "env",
+    name: "NANO_FRICTION_MAX_LAG",
+    owner: "app/friction.ts",
+    semantics:
+      "Bounded friction-sweep lag (issue #2030, ISO-8601 duration): when the sweep watermark lags `now` by more than this, the next sweep advances it to `now − NANO_FRICTION_INTERVAL` before collecting, records the skipped range on its sweep row and surfaces it in `nwf status` and the sweep summary. A malformed or zero value falls back to the default.",
+    default: "PT48H",
+  },
   NANO_FRICTION_MIN_OCCURRENCES: {
     category: "env",
     name: "NANO_FRICTION_MIN_OCCURRENCES",
