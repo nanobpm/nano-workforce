@@ -8,7 +8,7 @@ import { isAuthFaultText, supervisorPush } from "../../app/authFaultEscalation.t
 import { changedReconcileFields, type DeliveryPrReconcileResult, reconcileDeliveryPr } from "../../app/deliveryPrReconcile.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, fetchDefaultBranch, listPrsForHead } from "../../app/github.ts";
 import { classifyGithubError, describeGithubFailure, retryingGithubWorker } from "../../app/githubTransient.ts";
-import { bridgedSupervisorPushed, cellOfReconcileElement } from "../../app/supervisorPushBridge.ts";
+import { bridgedSupervisorPushed } from "../../app/supervisorPushBridge.ts";
 
 // Only node-LOCAL agent result vars (AGENT_RESULT_LOCAL_VARS) that the reconcile actually CHANGED are
 // returned (`changedReconcileFields`): the compiled task maps no outputs, and an unchanged write would
@@ -22,10 +22,9 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   // bridge it from the engine's read model — only when it matters (an auth-fault question).
   const repo = typeof v.prReconcileRepo === "string" ? v.prReconcileRepo : "";
   const branch = typeof v.prReconcileBranch === "string" ? v.prReconcileBranch : "";
-  const cell = cellOfReconcileElement(job.elementId);
   const supervisorPushed = supervisorPush(v).pushed ||
-    (isAuthFaultText(v.question) && repo !== "" && branch !== "" && job.processInstanceKey !== undefined && cell !== undefined &&
-      await bridgedSupervisorPushed({ engine: app.engine, processInstanceKey: job.processInstanceKey, cell, remoteHead: () => fetchBranchHead(repo, branch, token) }));
+    (isAuthFaultText(v.question) && repo !== "" && branch !== "" && job.processInstanceKey !== undefined &&
+      await bridgedSupervisorPushed({ engine: app.engine, processInstanceKey: job.processInstanceKey, attempt: v.prReconcileAttempt, remoteHead: () => fetchBranchHead(repo, branch, token) }));
   const { lookupError, ...res } = await reconcileDeliveryPr(
     {
       repo: v.prReconcileRepo,

@@ -24,7 +24,7 @@ import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE,
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
 import { supervisorPush } from "./authFaultEscalation.ts";
-import { cellOfReconcileElement, bridgedSupervisorPushed } from "./supervisorPushBridge.ts";
+import { bridgedSupervisorPushed, PUSH_EVIDENCE_ATTEMPT_VAR, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 import { jobStream } from "./agentic/correlation.ts";
 import {
   TRANSCRIPT_URL_BASE_VAR,
@@ -1476,7 +1476,7 @@ async function runAuthEscalationHandoff(remoteHead: string): Promise<{ inScope: 
     await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
       const v = job.variables;
       inScope.push(supervisorPush(v).pushed);
-      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), cell: cellOfReconcileElement(job.elementId) ?? "", remoteHead: async () => remoteHead });
+      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), attempt: v.prReconcileAttempt, remoteHead: async () => remoteHead });
       bridged.push(pushed);
       const res = await reconcileDeliveryPr(
         { repo: "owner/repo", base: "main", branch: String(v.prReconcileBranch), nodeId: "open", status: v.status, question: v.question, pr: v.pr, supervisorPushed: pushed },
@@ -1518,6 +1518,53 @@ test("issue #1323: the supervisor envelope passes through agent completion to th
   assertEquals(r.openTasks, 0, "no human is paged for a false auth escalation");
   assertEquals(r.connectorVars.length, 1, "the consumer runs");
   assert(JSON.stringify(r.connectorVars[0]).includes("owner/repo#21"), `the consumer binds the reconciled PR, got ${JSON.stringify(r.connectorVars[0])}`);
+});
+
+test("issue #1323 review: after a Retry whose push failed, a read model still showing only the first attempt clears nothing", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    let runs = 0;
+    await engine.registerWorker("senior:feature", async () => {
+      runs++;
+      return runs === 1
+        ? { status: "blocked", pr: null, question: "Which API?", "io.nanobpm.agentResult": { pushed: true, headSha: "c0ffee", commits: ["c0ffee"] } }
+        : { status: "escalated", pr: null, question: "git push failed: could not read Username for 'https://github.com'.", "io.nanobpm.agentResult": { pushed: false, headSha: "beef00", commits: ["beef00"] } };
+    });
+    // The first attempt's scope key; the lagging view hides every later attempt's tag.
+    let firstScope: string | undefined;
+    const lagging: PushEvidenceEngine = {
+      searchVariables: async (f) => {
+        const rows = await engine.searchVariables(f);
+        return rows.filter((r) => r.name !== PUSH_EVIDENCE_ATTEMPT_VAR || String(r.scopeKey) === firstScope);
+      },
+    };
+    const attempts: unknown[] = [];
+    const bridged: boolean[] = [];
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      const processInstanceKey = String(job.processInstanceKey);
+      if (firstScope === undefined) {
+        const [tag] = await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR });
+        firstScope = String(tag?.scopeKey);
+      }
+      attempts.push(job.variables.prReconcileAttempt);
+      bridged.push(await bridgedSupervisorPushed({ engine: lagging, processInstanceKey, attempt: job.variables.prReconcileAttempt, remoteHead: async () => "c0ffee" }));
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc, "the first attempt parks on its producer contract");
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.drain();
+    assertEquals(runs, 2, "the Retry re-runs the agent");
+    assertEquals(new Set(attempts).size, 2, `each attempt carries its own identity, got ${JSON.stringify(attempts)}`);
+    assertEquals(bridged, [true, false], "the first attempt's evidence never stands in for the Retry's");
+    assert((await openGraphTasks(engine, key)).length > 0, "the Retry's escalation parks for a human");
+  } finally {
+    await engine.close();
+  }
 });
 
 test("issue #1323: push evidence for a different head fails closed and the auth escalation still pages", async () => {

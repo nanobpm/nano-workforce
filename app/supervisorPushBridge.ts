@@ -6,61 +6,38 @@
 // name a variable whose name contains dots. The variable is still recorded in the engine's read model
 // (scoped to the completed task), so the `pr.reconcile-delivery-pr` worker reads it back from there.
 //
-// The read is scoped to the CURRENT attempt of this cell's agent task: the compiler tags every attempt's
-// task scope with a task-local `pushEvidenceCell = "<el>"` input, so a value-narrowed search finds this
-// cell's attempts only, the newest scope (element-instance keys grow) is the current one, so a Retry's
-// stale envelope from an earlier attempt never counts, and the envelope is fetched by exact scope, so no
-// search page of other cells' envelopes can hide it. Push evidence then counts only when it is BOUND to this cell's
-// run-scoped branch: the envelope reports `pushed: true`, its pushed head is a commit that run authored
-// (`runAuthoredHead`), and that head is the remote branch's current head. Anything else (no attempt,
-// no or truncated envelope, a failed push) fails closed, so the auth-only escalation still pages a human.
+// The read is scoped to the CURRENT attempt of this cell's agent task. The compiler numbers every entry
+// into the cell's work (`<el>#<n>`), tags the task scope with it (`pushEvidenceAttempt`) and hands the
+// same tag to `<el>_prr` as a job variable. That identity comes from the engine's live state, NOT from the
+// eventually consistent read model, so a lagging search can only miss the current attempt (no evidence),
+// never substitute an earlier one. The envelope is then fetched by exact scope.
+// Push evidence counts only when it is also BOUND to this cell's run-scoped branch: the envelope reports
+// `pushed: true`, its pushed head is a commit that run authored (`runAuthoredHead`), and that head is the
+// remote branch's current head. Anything else (no attempt, no or truncated envelope, a failed push) fails
+// closed, so the auth-only escalation still pages a human.
 import type { EngineClient } from "@nanobpm/urban";
 import { runAuthoredHead } from "./authFaultEscalation.ts";
 
 export const AGENT_RESULT_ENVELOPE = "io.nanobpm.agentResult";
-/** Task-local tag naming the compiled cell (`<el>`) on every attempt of its agent task's scope. */
-export const PUSH_EVIDENCE_CELL_VAR = "pushEvidenceCell";
-
-/** The engine's variable-search page size: a full page cannot prove it holds the newest attempt. */
-export const VARIABLE_SEARCH_PAGE = 100;
+/** Task-local tag naming the attempt (`<el>#<n>`) on the scope of a compiled cell's agent task. */
+export const PUSH_EVIDENCE_ATTEMPT_VAR = "pushEvidenceAttempt";
 
 export type PushEvidenceEngine = Pick<EngineClient, "searchVariables">;
 
-/** The compiled cell (`<el>`) of a `<el>_prr` reconcile element id (`undefined` otherwise). */
-export function cellOfReconcileElement(reconcileElementId: unknown): string | undefined {
-  if (typeof reconcileElementId !== "string" || !reconcileElementId.endsWith("_prr")) return undefined;
-  const cell = reconcileElementId.slice(0, -"_prr".length);
-  return cell === "" ? undefined : cell;
-}
-
-const keyOrder = (k: string): bigint => {
-  try {
-    return BigInt(k);
-  } catch {
-    return -1n;
-  }
-};
-
-/** The `io.nanobpm.agentResult` envelope of the CURRENT (newest) attempt of `cell`'s agent task, decoded;
- *  `undefined` when there is no attempt or that attempt recorded no readable envelope. */
-export async function currentAttemptAgentResult(
+/** The `io.nanobpm.agentResult` envelope recorded by exactly the agent-task attempt tagged `attempt`,
+ *  decoded; `undefined` unless one such attempt is visible with a readable envelope. */
+export async function attemptAgentResult(
   engine: PushEvidenceEngine,
   processInstanceKey: string,
-  cell: string,
+  attempt: string,
 ): Promise<unknown> {
-  const value = JSON.stringify(cell);
-  const tags = await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_CELL_VAR, value });
-  // A full page may omit the newest attempt (the search returns one page), so fail closed (#1323 review).
-  if (tags.length >= VARIABLE_SEARCH_PAGE) return undefined;
-  let latest: string | undefined;
-  for (const t of tags) {
-    if (t.name !== PUSH_EVIDENCE_CELL_VAR || t.value !== value) continue;
-    const k = String(t.scopeKey);
-    if (latest === undefined || keyOrder(k) > keyOrder(latest)) latest = k;
-  }
-  if (latest === undefined) return undefined;
-  const rows = await engine.searchVariables({ processInstanceKey, scopeKey: latest, name: AGENT_RESULT_ENVELOPE });
-  const row = rows.find((r) => r.name === AGENT_RESULT_ENVELOPE && String(r.scopeKey) === latest);
+  const value = JSON.stringify(attempt);
+  const tags = (await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR, value }))
+    .filter((t) => t.name === PUSH_EVIDENCE_ATTEMPT_VAR && t.value === value);
+  if (tags.length !== 1) return undefined; // Not visible yet, or not a unique attempt: no evidence.
+  const scopeKey = String(tags[0].scopeKey);
+  const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: AGENT_RESULT_ENVELOPE });
+  const row = rows.find((r) => r.name === AGENT_RESULT_ENVELOPE && String(r.scopeKey) === scopeKey);
   if (row === undefined || row.isTruncated) return undefined;
   const raw: unknown = row.value;
   try {
@@ -82,11 +59,13 @@ export function pushEvidenceMatchesHead(envelopes: readonly unknown[], remoteHea
 export async function bridgedSupervisorPushed(input: {
   engine: PushEvidenceEngine;
   processInstanceKey: string;
-  cell: string;
+  /** The `<el>#<n>` tag the `_prr` job carries (`prReconcileAttempt`); anything else is no evidence. */
+  attempt: unknown;
   remoteHead: () => Promise<string | null>;
 }): Promise<boolean> {
+  if (typeof input.attempt !== "string" || input.attempt === "") return false;
   try {
-    const envelope = await currentAttemptAgentResult(input.engine, input.processInstanceKey, input.cell);
+    const envelope = await attemptAgentResult(input.engine, input.processInstanceKey, input.attempt);
     if (envelope === undefined) return false;
     return pushEvidenceMatchesHead([envelope], await input.remoteHead());
   } catch {

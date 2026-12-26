@@ -28,7 +28,7 @@ import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMess
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
 import { isResolvableRepo } from "./repoEnvelope.ts";
-import { PUSH_EVIDENCE_CELL_VAR } from "./supervisorPushBridge.ts";
+import { PUSH_EVIDENCE_ATTEMPT_VAR } from "./supervisorPushBridge.ts";
 
 /** The CLOSED node-kind allowlist (ADR 0005 Decision 2) — the trust boundary. Extensible only by a
  * deliberate ADR/PR (add the openapi variant + a case here), never by a graph author. Kept as the
@@ -465,7 +465,7 @@ export const HUMAN_CONFIG_VARS = [
 ] as const;
 
 /** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
-export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"] as const;
+export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued", "prReconcileAttempt"] as const;
 
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
@@ -548,9 +548,9 @@ export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly stri
   // escalate instead of routing.
   // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
   // would be satisfied by the compiler-seeded input while the published fact stays null. So is the #1323
-  // compiler-owned `pushEvidenceCell` attempt tag: an emit of it would be satisfied by the cell id.
+  // compiler-owned `pushEvidenceAttempt` tag: an emit of it would be satisfied by the attempt id.
   const completionControl =
-    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS, PUSH_EVIDENCE_CELL_VAR] : [];
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS, PUSH_EVIDENCE_ATTEMPT_VAR] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 
