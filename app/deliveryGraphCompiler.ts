@@ -71,6 +71,7 @@ import { AGENT_TASK_NS } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
+import { PUSH_EVIDENCE_ATTEMPT_VAR } from "./supervisorPushBridge.ts";
 
 export { redactFreeText };
 
@@ -2518,7 +2519,7 @@ export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnro
  * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
  * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
  * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
-function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, continuedVar?: string): string[] {
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, attemptTag: string, continuedVar?: string): string[] {
   const inputs = PR_RECONCILE_FIELDS.map((f) => {
     const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
     return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
@@ -2535,6 +2536,8 @@ function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing
     "          <zeebe:ioMapping>",
     ...inputs,
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    // Issue #1323: the CURRENT work attempt, so the worker reads that attempt's push envelope only.
+    `            <zeebe:input ${attr("source", attemptTag)} target="prReconcileAttempt" />`,
     // An operator Continue re-entering the reconcile adopts an existing remote PR (issue #1201 review).
     ...(continuedVar !== undefined
       ? [`            <zeebe:input ${attr("source", `=is defined(${continuedVar}) and ${continuedVar} = true`)} target="prReconcileContinued" />`]
@@ -2589,6 +2592,10 @@ function serviceBodyLines(
   const reservedFlagTargets = nodeEmits.map((f) => factSourceVar(kind, f));
   const contractMetVar = nodeControlVar(el, "contractMet", reservedFlagTargets);
   const slaCheckpointVar = nodeControlVar(el, "slaCheckpoint", reservedFlagTargets);
+  // Issue #1323: `<el>_slaArm` (the only way into `<el>_work`) increments this on every entry, so
+  // `<el>#<n>` names one agent-task attempt, including one cancelled by the work SLA.
+  const workAttemptVar = nodeControlVar(el, "workAttempt", reservedFlagTargets);
+  const attemptTag = `=${feelStr(`${el}#`)} + string(${workAttemptVar})`;
   const taskExt = [
     "        <bpmn:extensionElements>",
     `          <zeebe:taskDefinition ${taskDefAttr} />`,
@@ -2629,6 +2636,9 @@ function serviceBodyLines(
     ...(kind === "agent"
       ? [
         `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="${AGENT_RESUME_CHECKPOINT_VAR}" />`,
+        // Issue #1323: tag this attempt's task scope, so the `<el>_prr` reconcile (which carries the same
+        // tag) reads exactly this attempt's supervisor push envelope (app/supervisorPushBridge.ts).
+        `            <zeebe:input ${attr("source", attemptTag)} target="${PUSH_EVIDENCE_ATTEMPT_VAR}" />`,
         `            <zeebe:output source="=null" target="${slaCheckpointVar}" />`,
       ]
       : []),
@@ -2732,6 +2742,7 @@ function serviceBodyLines(
         // Every path into work holds the lock, so a prior claim/lock-drain cancel is cleared HERE (PR #1981
         // review): a later Retry must not re-enter the lock wait for a step that already holds the repo.
         `            <zeebe:output source="=false" target="${nodeControlVar(el, "claimCancelled", reservedFlagTargets)}" />`,
+        `            <zeebe:output ${attr("source", `=if (is defined(${workAttemptVar}) and ${workAttemptVar} != null) then ${workAttemptVar} + 1 else 1`)} target="${workAttemptVar}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
@@ -2877,7 +2888,7 @@ function serviceBodyLines(
           "      </bpmn:exclusiveGateway>",
           `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
           flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
-          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractRecheck ? continuedVar : undefined),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, attemptTag, contractRecheck ? continuedVar : undefined),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),

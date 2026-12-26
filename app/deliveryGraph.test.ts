@@ -3762,8 +3762,12 @@ test("#1083 still rejected: mixed leaves (a nested-arm tail beside an always-fir
   assert(errors.some((e) => e.message.includes("terminal nodes mix")), JSON.stringify(errors));
 });
 
+test("issue #1323 review: the compiler-owned pushEvidenceAttempt tag is a reserved agent fact name", () => {
+  assert(reservedDeliveryFactNames("agent").includes("pushEvidenceAttempt"));
+});
+
 test("the #1201 PR-reconcile inputs are reserved agent fact names", () => {
-  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"]) {
+  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued", "prReconcileAttempt"]) {
     assert(reservedDeliveryFactNames("agent").includes(n), `${n} is reserved`);
   }
 });
