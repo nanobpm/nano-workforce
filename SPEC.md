@@ -557,7 +557,9 @@ Notes:
   step publishes that tag as `agentResultAttempt`, and `withAgentResult`
   (`app/supervisorPushBridge.ts`) fetches exactly that attempt's envelope from the engine's
   read model. An SLA interrupt skips the settle step, so its path advances the sequence and
-  clears the tag. A missing or ambiguous attempt yields no envelope, never an earlier one.
+  clears the tag. `retro` has no settle step: its `<agent>-sla-arm` step advances the sequence on
+  every entry into the work, retries included, and the recorders map the tag in themselves.
+  A tag is never a literal, because a re-entered agent would reuse it. A missing or ambiguous attempt yields no envelope, never an earlier one.
   An agent cannot reach the `io.nanobpm.agentTask` envelope either.
   `app/agentResultAllowlist.test.ts` enforces these rules over every process.
 

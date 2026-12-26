@@ -118,6 +118,22 @@ test("each SLA path past a tagged agent advances the attempt and clears the stal
   }
 });
 
+// A literal tag is reused when a loop re-enters the agent (the retro synthesis retry after an SLA timeout),
+// and two scopes with one tag yield no evidence at all.
+test("every attempt tag follows the engine-owned sequence, and every consumer names a real agent's tag", () => {
+  const tagged = agentTasks.flatMap((t) => t.inputs.filter((i) => i.target === "pushEvidenceAttempt").map((i) => ({ at: t.at, source: i.source })));
+  assertEquals(tagged.length, 9);
+  assertEquals(tagged.filter((t) => !reads(t.source, "agentAttemptSeq")).map((t) => t.at), []);
+  let consumers = 0;
+  for (const { file, xml } of processes) {
+    for (const c of mappings("input", xml).filter((i) => i.target === AGENT_RESULT_ATTEMPT_VAR)) {
+      assert(tagged.some((t) => t.at.startsWith(`${file}#`) && t.source === c.source), `${file}: ${c.source}`);
+      consumers++;
+    }
+  }
+  assertEquals(consumers, 3);
+});
+
 // The envelope never reaches process scope, so a worker reading it without a bridge silently sees nothing.
 test("every worker that reads the agent-result envelope bridges it", () => {
   const dir = new URL("../workers/", import.meta.url);
@@ -169,4 +185,47 @@ test("engine: a review round's undeclared keys never reach process scope, and it
   assertEquals([seen.status, seen.humanApproval, seen.agentAttemptSeq, seen[AGENT_RESULT_ATTEMPT_VAR]], ["addressed", true, 1, "review-round#0"]);
   const bridged = await bridgeAgentResult(engine, processInstanceKey, seen);
   assertEquals(bridged[AGENT_RESULT_ENVELOPE], envelope);
+});
+
+test("engine: a retro synthesis retried after an SLA timeout still hands its envelope to promote-pr and record", async () => {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "r.bpmn", content: readFileSync(new URL("retro.bpmn", DIR), "utf8"), contentType: "text/xml" }]);
+  const audit = { branch: "conformance-branch" };
+  const envelope = { branch: "retro/o-r-1", transcript: "retry" };
+  const seen: Record<string, Record<string, unknown>> = {};
+  const cleared = { status: null, pr: null, branch: null };
+  await engine.registerWorker("pr.retro-gather", () => ({ conformanceDigest: "", retroDigest: "", retroLearnings: 1 }));
+  await engine.registerWorker("senior:conformance", () => ({ status: "met", hasDeviations: false, [AGENT_RESULT_ENVELOPE]: audit }));
+  await engine.registerWorker("pr.conformance-record", (job) => {
+    seen[job.elementId] = { ...job.variables };
+    return cleared;
+  });
+  await engine.registerWorker("pr.conformance-ack", () => cleared);
+  await engine.registerWorker("pr.agent-sla-check", () => ({ agentSlaExpired: true }));
+  for (const type of ["pr.retro-promote-pr", "pr.retro-record"]) {
+    await engine.registerWorker(type, (job) => {
+      seen[job.elementId] = { ...job.variables };
+      return {};
+    });
+  }
+  const { processInstanceKey } = await engine.createInstance({
+    processDefinitionId: "retro",
+    awaitCompletion: false,
+    variables: { planKey: "o/r#1", repo: "o/r", issueUrl: "https://example.test/issues/1", agentSlaTimeout: "PT2H" },
+  });
+  // No synthesis worker yet: the first run hangs until the SLA check interrupts it.
+  await engine.advanceTime(5 * 60_000 + 1);
+  assert(seen["record-synthesize-sla"], "the first synthesis timed out");
+  await engine.registerWorker("senior:retro", () => ({ status: "filed", [AGENT_RESULT_ENVELOPE]: envelope }));
+  const [task] = await engine.searchUserTasks({ processInstanceKey });
+  assert(task, "the timeout parked on the human review");
+  await engine.completeUserTask(task.userTaskKey, {});
+  const bridged = async (id: string): Promise<unknown> => {
+    assert(seen[id], `${id} ran`);
+    return (await bridgeAgentResult(engine, processInstanceKey, seen[id], 0))[AGENT_RESULT_ENVELOPE];
+  };
+  assertEquals(await bridged("record-conformance"), audit);
+  assertEquals(await bridged("promote-pr"), envelope);
+  assertEquals(await bridged("record"), envelope);
 });

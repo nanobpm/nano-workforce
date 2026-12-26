@@ -118,13 +118,16 @@ const ConformanceRecordIn = envelope("ConformanceRecordIn", {
   summary: { type: "string", optional: true },
 });
 
+/** The tag of the current entry into an agent's work; the golden's SLA-arm step advances the sequence. */
+const attemptTag = (id: string) =>
+  `="${id}#" + string(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0)`;
 /** An agent task's allowlisted result (issue #890): null-seeded locals plus explicit outputs, tagged with
  *  the attempt its consumers bridge the reserved result envelope from. */
 const agentIo = (id: string, fields: readonly string[]) => ({
-  input: [{ source: `="${id}#1"`, target: "pushEvidenceAttempt" }, ...fields.map((f) => ({ source: "=null", target: f }))],
+  input: [{ source: attemptTag(id), target: "pushEvidenceAttempt" }, ...fields.map((f) => ({ source: "=null", target: f }))],
   output: fields.map((f) => ({ source: `=${f}`, target: f })),
 });
-const bridged = (id: string) => ({ source: `="${id}#1"`, target: "agentResultAttempt" });
+const bridged = (id: string) => ({ source: attemptTag(id), target: "agentResultAttempt" });
 
 /** The code-first port of `resources/processes/retro.bpmn` — complete but for the
  *  class-3 agent-task marker, so it is exported for the parity diagnostic that
