@@ -1569,22 +1569,15 @@ route flag) are **also root-scoped** — their gateways live outside the node's 
 and so cannot read node scope, and the `<el>_`-prefixed, node-unique names can never
 collide across parallel nodes. So the node-local rule governs a node's *result/emit scratch*;
 these node-unique control booleans are intentionally published to root so the routing
-gateways can read them on either engine's scope semantics. A **preflight `assert`** on the inner leaf
-task's input fails LOUD (raising an incident naming the missing `nodeInputs.<el>`)
-before any job exists when the runner-seeded config was lost — see the `KNOWN
-LIMITATION` in `serviceBodyLines` (fail-loud-only, nano-workforce#866). Resolving that
-incident re-evaluates **only the leaf's inputs** — the subProcess-level config mappings
-(`prompt`/`appendPrompt`/`nodeTimeout`, connector `target`/`payload`/`dedupeKey`) ran once
-at subProcess entry and are **not** re-mapped on a leaf resolve, so the node would
-activate **unconfigured**. The in-subprocess **"Retry this step"** loop does **not**
-help here either: it loops directly back to the inner service task (to reset the
-node-local scratch), bypassing the subProcess entry mappings, so it too leaves the
-config null. **Recovery therefore requires re-entering the sub-process from OUTSIDE —
-relaunch/re-enter the node so its subProcess input mappings re-evaluate against the
-restored `nodeInputs`** — not merely resolving the incident or using "Retry this step".
-The correct in-model fix is to run this check at sub-process *entry* (Camunda parity,
-nano-bpm#1336); until then the preflight fails loud so the node never runs blind
-*without* an incident, and the operator re-enters the sub-process to recover.
+gateways can read them on either engine's scope semantics. A **preflight `assert`** runs at sub-process **entry** (an input mapping on the
+node's subProcess, `nodeInputsPresent`, nano-workforce#866) and is re-asserted in every
+repo-lock scope (the lock-wait wrapper and the release gates), so a lost runner-seeded
+config fails LOUD with an incident naming the missing `nodeInputs.<el>` before any lock is
+claimed or job exists. Because the check sits on the sub-process itself (Camunda parity,
+nano-bpm#1336), **recovery is: restore the instance's root variables (`nodeInputs`), then
+resolve the incident once** — the parked sub-process re-evaluates all its entry mappings
+(`prompt`/`appendPrompt`/`nodeTimeout`, connector `target`/`payload`/`dedupeKey`) from the
+restored config and the node runs configured. No relaunch or outside re-entry is needed.
 
 Because an `agent`/`connector` node's emit source **is the fact's own name**, declared
 node-local in the same subProcess scope as the escalation form controls and the node's
