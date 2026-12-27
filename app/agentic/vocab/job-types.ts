@@ -447,3 +447,24 @@ export function externalAgentTasksMissingSlaBoundary(xml: string): string[] {
   }
   return missing;
 }
+
+const RESUME_CHECKPOINT_INPUT = /<(?:\w+:)?input\b(?=[^>]*\btarget="resumeFromCheckpoint")[^>]*\bsource="([^"]*)"/;
+
+/**
+ * DEFECT-CLASS GUARD (issue #2039): ids of external agent tasks that do not declare their own
+ * `resumeFromCheckpoint` input. The harness records its checkpoint in ONE process-scoped variable of that
+ * name, so a task without a task-local input inherits the ref of an earlier, already finished run (whose
+ * ref is deleted). The input is `=null`, or a node's own checkpoint variable where a cancelled run is
+ * resumed; one that reads `resumeFromCheckpoint` itself is the same leak.
+ */
+export function externalAgentTasksInheritingCheckpoint(xml: string): string[] {
+  const out: string[] = [];
+  for (const [block] of xml.matchAll(SERVICE_TASK)) {
+    const ext = extensionElementsOf(block);
+    if (!EXTERNAL_AGENT_MARKER.test(ext)) continue;
+    const source = ext.match(RESUME_CHECKPOINT_INPUT)?.[1];
+    if (source !== undefined && !/\bresumeFromCheckpoint\b/.test(source)) continue;
+    out.push(block.match(SERVICE_TASK_ID)?.[1] ?? "(no id)");
+  }
+  return out;
+}

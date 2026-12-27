@@ -2,7 +2,7 @@
 // exact task occurrence. A new checkpoint is progress, and after a cancelled run the resumed job gets
 // the ref as `resumeFromCheckpoint`.
 import type { EngineClient } from "@nanobpm/urban";
-import { fetchRefSha, readGithubJson } from "./github.ts";
+import { readGithubJson } from "./github.ts";
 import { AGENT_TASK_NS, checkoutRepoOf, isResolvableRepo, taskHeadersFromXml } from "./repoEnvelope.ts";
 
 export interface WipCheckpoint {
@@ -12,7 +12,8 @@ export interface WipCheckpoint {
   readonly committedAt: string | null;
 }
 
-export const wipCheckpointRef = (elementInstanceKey: string): string => `refs/nano/wip/${elementInstanceKey}`;
+const WIP_REF_PREFIX = "refs/nano/wip/";
+export const wipCheckpointRef = (elementInstanceKey: string): string => `${WIP_REF_PREFIX}${elementInstanceKey}`;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -102,6 +103,29 @@ async function jobRepo(engine: CheckpointEngine, processInstanceKey: string, ele
   throw new CheckpointRepoUncertainError("the run names no checked-out repository");
 }
 
+type CheckpointGithub = { readGithubJson: typeof readGithubJson };
+
+/** The SHA of a WIP ref, or `null` when the repository is readable and has no such ref. It lists matching
+ * refs instead of reading the one ref, because GitHub answers 404 both for a deleted ref and for a private
+ * repository the credential lost access to; the listing answers `[]` for the first and 404 for the second.
+ * THROWS on anything but a well-formed listing. */
+async function wipRefSha(repo: string, elementInstanceKey: string, token: string, github: CheckpointGithub): Promise<string | null> {
+  const ref = wipCheckpointRef(elementInstanceKey);
+  const unreadable = () => new Error(`the refs matching ${ref} of ${repo} are unreadable`);
+  const listing = await github.readGithubJson(`repos/${repo}/git/matching-refs/nano/wip/${encodeURIComponent(elementInstanceKey)}`, token);
+  if (!Array.isArray(listing)) throw unreadable();
+  let sha: string | null = null;
+  // The listing is a prefix match, so `…/42` also returns `…/420`.
+  for (const entry of listing) {
+    if (!isRecord(entry) || typeof entry.ref !== "string") throw unreadable();
+    if (entry.ref !== ref) continue;
+    const target = isRecord(entry.object) ? entry.object.sha : undefined;
+    if (typeof target !== "string" || target === "") throw unreadable();
+    sha = target;
+  }
+  return sha;
+}
+
 /** The verified checkpoint of one task occurrence, or `null` when it has none. THROWS when that cannot be
  * determined (an unreadable GitHub, an uncertain checkout repository, or a missing `elementInstanceKey`),
  * so none of these is read as "no checkpoint". */
@@ -110,12 +134,12 @@ export async function readWipCheckpoint(
   /** `elementId` names the agent task whose deployed headers may carry its repository. */
   job: { processInstanceKey: string; elementInstanceKey: string | null; elementId?: string | null },
   token: string,
-  github: { fetchRefSha: typeof fetchRefSha; readGithubJson: typeof readGithubJson } = { fetchRefSha, readGithubJson },
+  github: CheckpointGithub = { readGithubJson },
 ): Promise<WipCheckpoint | null> {
   if (!job.elementInstanceKey) throw new CheckpointRepoUncertainError("the job names no task occurrence (elementInstanceKey)");
   const repo = await jobRepo(engine, job.processInstanceKey, job.elementInstanceKey, job.elementId ?? null);
   const ref = wipCheckpointRef(job.elementInstanceKey);
-  const sha = await github.fetchRefSha(repo, ref.slice("refs/".length), token, 15_000);
+  const sha = await wipRefSha(repo, job.elementInstanceKey, token, github);
   if (sha === null) return null;
   const commit = await github.readGithubJson(`repos/${repo}/git/commits/${sha}`, token);
   const committer = isRecord(commit) ? commit.committer : undefined;
@@ -126,4 +150,20 @@ export async function readWipCheckpoint(
     throw new Error(`checkpoint commit ${sha} of ${repo} is unreadable`);
   }
   return { ref, sha, committedAt: new Date(date).toISOString() };
+}
+
+/** Whether a checkpoint about to be handed to a resumed job still exists (issue #2039): the harness deletes
+ * the ref once its run finalizes, which can race the budget verdict that named it. `false` ONLY when
+ * the readable repository has no such ref (or a value that is no WIP ref at all); THROWS when that cannot be determined. */
+export async function wipCheckpointExists(
+  engine: CheckpointEngine,
+  /** `elementId` names the agent task that wrote the checkpoint. */
+  checkpoint: { processInstanceKey: string; ref: string; elementId: string | null },
+  token: string,
+  github: CheckpointGithub = { readGithubJson },
+): Promise<boolean> {
+  const elementInstanceKey = checkpoint.ref.startsWith(WIP_REF_PREFIX) ? checkpoint.ref.slice(WIP_REF_PREFIX.length) : "";
+  if (elementInstanceKey.length === 0) return false;
+  const repo = await jobRepo(engine, checkpoint.processInstanceKey, elementInstanceKey, checkpoint.elementId);
+  return (await wipRefSha(repo, elementInstanceKey, token, github)) !== null;
 }
