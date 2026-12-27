@@ -20,6 +20,12 @@ export function readinessWaitKeyFor(prKey: string, jobKey: string | number): str
   return `${prKey}@wait:${String(jobKey)}`;
 }
 
+/** The job that parked the wait `waitKey` of `prKey` (the inverse of {@link readinessWaitKeyFor}). */
+export function parkingJobOf(prKey: string, waitKey: string): string | undefined {
+  const prefix = readinessWaitKeyFor(prKey, "");
+  return waitKey.startsWith(prefix) && waitKey.length > prefix.length ? waitKey.slice(prefix.length) : undefined;
+}
+
 interface ReadinessWaitRow {
   pr_key: string;
   wait_key: string;

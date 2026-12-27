@@ -17,3 +17,6 @@ dist/
 
 # Test scratch dirs (test DBs must live under the project root)
 .test-tmp/
+
+# Logs of apps a local gateway supervises (e2e:gateway)
+/nanobpm-workspace/

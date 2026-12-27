@@ -106,6 +106,8 @@ another one is started meanwhile.
 
 - The old app pauses its pollers once it has gone two thirds of the lease time without confirming its lease.
   The new app waits that long before it starts.
+- A lease that ran out is not simply renewed: the old app has to take the next one, which fails if another app
+  has it. If nobody took over, the old app carries on.
 - As soon as the old app reaches the engine again it sees that it was replaced, logs `app lease lost` and
   exits with code 1. A supervisor may restart it; it is then refused as out of date.
 - A frozen app can still finish the one step it was in when it wakes up, for example a GitHub comment or a
@@ -118,7 +120,7 @@ another one is started meanwhile.
 `NANO_APP_LEASE_TTL_MS` (default `30000`) is how long a lease lasts without a renewal. `0` turns the check
 off, and then nothing detects a second app.
 
-Each start adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
+Each start, and each lease that ran out, adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
 because a number that is used twice could let two apps start. Do not delete them by hand.
 
 The check needs an engine with cluster variables. On one without them the app logs a warning and starts

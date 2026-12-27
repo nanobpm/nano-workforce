@@ -11,9 +11,12 @@
 // The epochs are NEVER deleted, and a contender only ever creates the one after an epoch it has read. So a
 // create that succeeds proves that no higher epoch exists, however old the contender's read was. That matters
 // because the engine's reads (search and get) are eventually consistent: no read could prove it. The cost is
-// one small variable per start of the app.
+// one small variable per start of the app, and per lease that ran out.
 //
-//   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists.
+//   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists. That only
+//     confirms a lease that has not run out: a contender watches it for longer than that, so it cannot have been
+//     replaced. Once it has run out, neither the write nor the (possibly outdated) read proves anything, so the
+//     holder has to win the next epoch, like any contender.
 //   - A contender takes over only a released lease, or one it has itself watched for a full TTL without a
 //     change. Clocks are never compared between machines.
 //     The exception is a restart on the same machine and database whose old process is gone.
@@ -22,7 +25,7 @@
 //
 // If two apps overlap anyway (the holder was frozen or cut off for longer than a TTL), the old one pauses
 // its pollers once its lease is unconfirmed for two thirds of the TTL, and stops the process as soon as it
-// sees the higher epoch. The new one waits that long before it starts. See docs/recovery.md.
+// sees the higher epoch or fails to win the next one. The new one waits that long before it starts. See docs/recovery.md.
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -355,14 +358,33 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     lost = true;
     opts.onLost(reason);
   };
+  /** The lease ran out, so another app may have replaced it unseen. Only winning the next epoch proves that none has. */
+  const reacquire = async (startedAt: number): Promise<void> => {
+    const next = epoch + 1;
+    if (await store.create({ epoch: next, value: { ...mine, beat: ++mine.beat } })) {
+      epoch = next;
+      confirmedAt = startedAt;
+      log.info(`app lease: ran out and was taken again (lease ${epoch})`);
+      return;
+    }
+    const top = await store.current(next);
+    if (top?.epoch === next && top.value.holder === mine.holder) {
+      // An earlier attempt whose answer was lost. It may have been replaced since, so the next one has to be won.
+      epoch = next;
+      throw new Error(`lease ${next} was taken, but too long ago to count`);
+    }
+    lose(top ? `${describe(top)} has taken over` : "another app has taken over");
+  };
   const renew = async (): Promise<void> => {
     const startedAt = now();
     try {
+      if (!active()) return await reacquire(startedAt);
       const kept = await store.update({ epoch, value: { ...mine, beat: ++mine.beat } });
       const top = kept ? await store.current(epoch) : null;
       if (top && top.epoch > epoch) lose(`${describe(top)} has taken over`);
       else if (!kept) lose("the lease was removed from the engine");
-      else confirmedAt = startedAt;
+      // A write that landed only after the lease ran out proves nothing: the next pass takes it again.
+      else if (active()) confirmedAt = startedAt;
     } catch (err) {
       log.warn(`app lease: renewal failed (${message(err)}); ${active() ? "still active" : "polling is paused until it succeeds"}`);
     }

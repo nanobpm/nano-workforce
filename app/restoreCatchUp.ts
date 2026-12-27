@@ -23,8 +23,10 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { DataLayer, EngineClient, HostContext, ProcessInstanceSnapshot, UserTaskSummary } from "@nanobpm/urban";
 import { createUrbanApp, paginate } from "@nanobpm/urban/runtime";
+import { abandonedLabelFor } from "../workers/record-feature-abandoned/worker.ts";
 import { PR_CLAIM_CANCELLED_OUTCOME, PR_LOCK_ABANDONED_OUTCOME, recordPrAbandoned } from "../workers/record-pr-abandoned/worker.ts";
 import { parseCapabilityNeeds } from "./capabilityNeed.ts";
+import { ownedAssessmentWait, readCloserLook, retireAssessmentWait, writeCloserLook } from "./closerLook.ts";
 import { fetchFullVariableValue } from "./engineVariable.ts";
 import { featureEscalations, featureRuns, recordFeatureEscalation } from "./feature.ts";
 import { classifyPrLiveness, fetchPrState, listBranchPrs } from "./github.ts";
@@ -32,7 +34,7 @@ import { baseStatusFieldFor, engineBackedBindings } from "./instanceTracking.ts"
 import { foldAbandonedPlan, PLAN_CLAIM_CANCELLED_OUTCOME, PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME, type PlanTaskStatus, plans, planTaskDeps, planTaskNeeds, planTasks } from "./plan.ts";
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
-import { armReadinessWait } from "./readinessWait.ts";
+import { armReadinessWait, parkingJobOf } from "./readinessWait.ts";
 import { sliceBranchCreate } from "./repoEnvelope.ts";
 import { coveringRunFor, lockModeOf, lockRunKeyOf, prInRepo, type RecoveredRepoLock, recoverRepoLock } from "./repoLockStore.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
@@ -99,9 +101,11 @@ export function livePrStatus(processId: string, parked: ReadonlySet<string>): st
   }
   if (parked.has("wait-answer")) return "escalated";
   // A review wait and an assessment wait are both woken by the review poller.
-  if (["gw-review-wait", "wait-review", "gw-assessment-wait", "wait-assessment"].some((e) => parked.has(e))) return "waiting_review";
+  if (["gw-review-wait", "wait-review", ...ASSESSMENT_WAIT].some((e) => parked.has(e))) return "waiting_review";
   return "converging";
 }
+
+const ASSESSMENT_WAIT = ["gw-assessment-wait", "wait-assessment"];
 
 /** The backups this database still has to catch up from, oldest first. */
 async function owedRestores(data: DataLayer): Promise<{ id: number; backup_at: string }[]> {
@@ -231,7 +235,8 @@ class CatchUp {
     if (before && (before.status !== status || before.process_key !== key)) facts.outcome = null;
     // A merge loop only starts for a converged PR whose merge was requested.
     if (merging) Object.assign(facts, { converged_at: before?.converged_at ?? at, merge_requested: before?.merge_requested ?? 1 });
-    if (status === "waiting_review" && before?.status !== status) facts.waiting_since = at;
+    const newAssessment = await this.assessmentWait(pr.prKey, key, !merging && ASSESSMENT_WAIT.some((e) => parked.has(e)), vars);
+    if (status === "waiting_review" && (before?.status !== status || newAssessment)) facts.waiting_since = at;
     if (status === "waiting_deps" && before?.status !== status) facts.waiting_deps_since = at;
     await this.upsert("pull_requests", "pr_key", pr.prKey, facts, {
       repo: pr.repo,
@@ -251,6 +256,30 @@ class CatchUp {
     if (status === "waiting_review" && waitKey !== null) await armReadinessWait(this.deps.data, pr.prKey, waitKey);
     await this.prDependencies(pr.prKey, before === undefined, vars.dependsOn);
     await this.prEscalations(pr.prKey, round, status === "escalated", vars);
+  }
+
+  /** Whether a PR waits for a human assessment is a `closer_look_rounds` record: without it the poller takes the
+   *  wait for an ordinary review wait, and with an outdated one the reverse. True when it was recorded anew. */
+  private async assessmentWait(prKey: string, key: string, waiting: boolean, vars: Vars): Promise<boolean> {
+    const { data } = this.deps;
+    const known = readCloserLook(data, prKey);
+    if (!waiting) {
+      if (known?.phase === "awaiting") retireAssessmentWait(data, prKey, null);
+      return false;
+    }
+    const waitKey = text(vars.readinessWaitKey);
+    const jobKey = waitKey === null ? undefined : parkingJobOf(prKey, waitKey);
+    if (ownedAssessmentWait(known, key) !== null && known?.jobKey === jobKey) return false;
+    writeCloserLook(data, prKey, {
+      phase: "awaiting",
+      // The assessed head is not in the instance. It is the round's entry head unless the round pushed; any
+      // other head makes the poller send the run straight back to the gate, which reads the real one.
+      head: text(vars.roundEntryHead) ?? "unknown",
+      owner: key,
+      ...(jobKey === undefined ? {} : { jobKey, result: JSON.stringify({ convergeBlocked: false, assessmentPending: true, readinessWaitKey: waitKey }) }),
+    });
+    this.note("rebuilt", "closer_look_rounds", prKey, "waits for a human assessment");
+    return true;
   }
 
   /** The PRs this one's merge waits on: the declared ones travel with the instance. An edge an agent
@@ -622,6 +651,11 @@ class CatchUp {
         return await set("done", "its run completed", { outcome: row.outcome ?? "finished after the last backup", updated_at: at });
       }
       case "feature_runs": {
+        for (const [end, reason] of Object.entries(FEATURE_ABANDON_ENDS)) {
+          if (!(await this.reached(String(row.process_key), end))) continue;
+          const label = abandonedLabelFor(reason);
+          return await set("abandoned", label, { delivery_label: label, updated_at: at });
+        }
         // The poller folds a completed `running` row from its PR; give it both.
         const pr = deliveredPr(await this.variables(String(row.process_key)));
         if (row.status !== "running" || (pr && !row.pr_key)) await set("running", "its run completed; the delivery poller settles it", { pr_key: pr?.prKey ?? row.pr_key ?? null, updated_at: at });
@@ -840,6 +874,9 @@ interface LockStage {
 /** What an instance of a lock element says: `completed` when it completed, `open` otherwise (still active, or
  *  cut off by the drain timeout, which leaves the request in the queue). */
 type LockElements = Record<string, { open?: LockStage["state"]; completed: LockStage["state"] }>;
+
+/** The end events of a feature run that a human abandoned, with the `abandonReason` recorded before each. */
+export const FEATURE_ABANDON_ENDS: Record<string, string> = { EndReadinessAbandoned: "readiness", EndClaimCancelled: "claim", EndLockAbandoned: "lock" };
 
 /** The release that keeps the lock while the feature's PR is live (`workers/lock-release/worker.ts`). */
 const RETAINING_RELEASE = "lock-release";

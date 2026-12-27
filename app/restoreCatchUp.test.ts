@@ -5,9 +5,11 @@ import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
-import { freshData } from "../test/reconcileDb.ts";
+import { freshData, sqliteDb } from "../test/reconcileDb.ts";
+import { ownedAssessmentWait, readCloserLook, writeCloserLook } from "./closerLook.ts";
+import { selectFreshReview } from "./reviewStage.ts";
 import { acquireRepoLock } from "./repoLockStore.ts";
-import { type CatchUpDeps, catchUpAfterRestore, livePrStatus, LOCK_ELEMENTS } from "./restoreCatchUp.ts";
+import { type CatchUpDeps, catchUpAfterRestore, FEATURE_ABANDON_ENDS, livePrStatus, LOCK_ELEMENTS } from "./restoreCatchUp.ts";
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
 
@@ -58,7 +60,7 @@ function restored(): { data: DataLayer; raw: DatabaseSync } {
   const { data, raw } = freshData();
   const gw = data.open();
   raw.prepare("INSERT INTO app_restores (backup_at) VALUES (?)").run(BACKUP_AT);
-  return { data: { open: () => gw, table: (n: string, pk: string) => gw.table(n, pk) } as unknown as DataLayer, raw };
+  return { data: { open: () => gw, source: () => ({ db: sqliteDb(raw) }), table: (n: string, pk: string) => gw.table(n, pk) } as unknown as DataLayer, raw };
 }
 function seedPr(raw: DatabaseSync, n: number, status: string): void {
   raw
@@ -432,4 +434,62 @@ test("a delivery graph that began and ended since the backup is reported", async
   const { data } = restored();
   const report = await catchUpAfterRestore({ data, engine: fakeEngine([{ key: "9", process: "delivery-graph-abc", state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z" }]) });
   assert.deepEqual(report?.notRecoverable.map((i) => i.table), ["delivery_graph_runs"]);
+});
+
+test("a run that began to wait for an assessment since the backup is not taken for an ordinary review wait", async () => {
+  const waiting = (vars: Record<string, unknown>) =>
+    fakeEngine([{ key: "1", process: "convergence-loop", vars: { prKey: "owner/repo#1", ...vars }, at: ["gw-assessment-wait"] }]);
+  const waitKey = "owner/repo#1@wait:77";
+  const { data, raw } = restored();
+  seedPr(raw, 1, "waiting_review");
+  raw.prepare("UPDATE pull_requests SET waiting_since = ?").run(BACKUP_AT);
+  await catchUpAfterRestore({ data, engine: waiting({ roundEntryHead: "abc123", readinessWaitKey: waitKey }) });
+  const wait = ownedAssessmentWait(readCloserLook(data, "owner/repo#1"), "1");
+  assert.deepEqual([wait?.head, wait?.jobKey], ["abc123", "77"]);
+  assert.match(wait?.result ?? "", new RegExp(waitKey), "the gate clears this wait's key when it ends");
+  const since = String(raw.prepare("SELECT waiting_since FROM pull_requests").get()?.waiting_since);
+  assert.equal(selectFreshReview([{ id: 5, submitted_at: "2026-01-02T00:00:00Z" }], 0, since), undefined, "the verdict being assessed is not consumed again");
+
+  // Without the head, the poller must see a changed one and send the run back to the gate.
+  const old = restored();
+  await catchUpAfterRestore({ data: old.data, engine: waiting({}) });
+  assert.equal(ownedAssessmentWait(readCloserLook(old.data, "owner/repo#1"), "1")?.head, "unknown");
+
+  // A record the backup has for the same wait is exact, so it stays.
+  const same = restored();
+  seedPr(same.raw, 1, "waiting_review");
+  writeCloserLook(same.data, "owner/repo#1", { phase: "awaiting", head: "exact", jobKey: "77", owner: "1" });
+  await catchUpAfterRestore({ data: same.data, engine: waiting({ roundEntryHead: "abc123", readinessWaitKey: waitKey }) });
+  assert.equal(readCloserLook(same.data, "owner/repo#1")?.head, "exact");
+});
+
+test("an assessment wait that ended since the backup does not hold up the run's next review wait", async () => {
+  const { data, raw } = restored();
+  seedPr(raw, 1, "waiting_review");
+  writeCloserLook(data, "owner/repo#1", { phase: "awaiting", head: "abc123", jobKey: "77", owner: "1" });
+  await catchUpAfterRestore({ data, engine: fakeEngine([{ key: "1", process: "convergence-loop", vars: { prKey: "owner/repo#1" }, at: ["gw-review-wait"] }]) });
+  assert.equal(readCloserLook(data, "owner/repo#1")?.phase, "escalated");
+});
+
+test("a feature run a human abandoned since the backup stays abandoned, with the reason", async () => {
+  const model = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
+  // Every top-level end event of the model but the normal one and the MCP start's.
+  const ends = [...model.matchAll(/^ {4}<bpmn:endEvent id="(\w+)"/gm)].map((m) => m[1]).filter((e) => e !== "End" && e !== "EndMcp");
+  assert.deepEqual(ends.sort(), Object.keys(FEATURE_ABANDON_ENDS).sort());
+  const labels: Record<string, string> = {
+    EndReadinessAbandoned: "upstream never ready (abandoned)",
+    EndClaimCancelled: "issue claimed elsewhere (cancelled)",
+    EndLockAbandoned: "repo lock never drained (abandoned)",
+  };
+  const { data, raw } = restored();
+  const cases = ends.flatMap((end) => ["running", "waiting_lock"].map((status) => ({ end, status })));
+  for (const [i, { status }] of cases.entries()) {
+    raw
+      .prepare("INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES (?, 'owner/repo', ?, 'https://example.com', 'main', ?, ?, ?, ?)")
+      .run(`owner/repo#${i + 1}`, i + 1, status, String(i + 1), BACKUP_AT, BACKUP_AT);
+  }
+  const report = await catchUpAfterRestore({ data, engine: fakeEngine(cases.map(({ end }, i): FakeInstance => ({ key: String(i + 1), process: "feature", state: "COMPLETED", steps: [[5, end]] }))) });
+  const rows = raw.prepare("SELECT status, delivery_label FROM feature_runs ORDER BY issue_number").all();
+  assert.deepEqual(rows.map((r) => Object.values(r)), cases.map(({ end }) => ["abandoned", labels[end]]));
+  assert.deepEqual(report?.notRecoverable, []);
 });
