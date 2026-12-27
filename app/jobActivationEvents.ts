@@ -134,19 +134,33 @@ export function closeVanishedActivations(db: SqliteDb, liveJobKeys: readonly str
   return markActivationJobsGone(db, unseenActivationJobKeys(db, liveJobKeys, Number.MAX_SAFE_INTEGER), now);
 }
 
-/** Retention of closed activation rows. */
+/** Retention of activation rows: closed ones, and those of an ABANDONED job (see
+ * {@link pruneJobActivationEvents}). */
 export const JOB_ACTIVATION_EVENTS_RETENTION_MS = 14 * 86_400_000;
 /** Hard cap on retained rows, so a churning fleet cannot grow the table without bound inside the window. */
 export const JOB_ACTIVATION_EVENTS_MAX_ROWS = 20_000;
 
-/** Truncate the history: drop closed rows older than the retention, then the oldest closed rows beyond
- * the row cap. Open leases are never dropped, nor is the latest attempt of a job not yet confirmed gone
- * (its attempt number is the watermark the next reactivation counts from). Returns rows deleted. */
-export function pruneJobActivationEvents(db: SqliteDb, nowMs: number, maxRows: number = JOB_ACTIVATION_EVENTS_MAX_ROWS): number {
+/** Truncate the history: drop rows older than the retention, then the oldest closed rows beyond the row
+ * cap. An open lease, and the latest attempt of a job not yet confirmed gone (its attempt number is the
+ * watermark the next reactivation counts from), are kept while the job is live or inside the retention.
+ *
+ * Past it, a job absent from `liveJobKeys` is ABANDONED and its rows go too, open or not (issue #1992):
+ * its absence may never get confirmed (a targeted read that keeps failing), so waiting for `job_gone_at`
+ * would keep them forever. `liveJobKeys` must therefore come from a COMPLETE sweep. Returns rows deleted. */
+export function pruneJobActivationEvents(
+  db: SqliteDb,
+  nowMs: number,
+  liveJobKeys: readonly string[],
+  maxRows: number = JOB_ACTIVATION_EVENTS_MAX_ROWS,
+): number {
   const cut = new Date(nowMs - JOB_ACTIVATION_EVENTS_RETENTION_MS).toISOString();
   const prunable = `ended_at IS NOT NULL AND NOT (job_gone_at IS NULL
     AND attempt = (SELECT MAX(attempt) FROM job_activation_events x WHERE x.job_key = job_activation_events.job_key))`;
-  let deleted = db.run(`DELETE FROM job_activation_events WHERE ${prunable} AND ended_at < ?`, [cut]).changes;
+  let deleted = db.run(
+    `DELETE FROM job_activation_events WHERE COALESCE(ended_at, last_seen_at) < ?
+       AND ((${prunable}) OR job_key NOT IN (SELECT value FROM json_each(?)))`,
+    [cut, JSON.stringify([...new Set(liveJobKeys)])],
+  ).changes;
   const total = db.all<{ n: number }>("SELECT COUNT(*) AS n FROM job_activation_events")[0]?.n ?? 0;
   if (total > maxRows) {
     deleted += db.run(

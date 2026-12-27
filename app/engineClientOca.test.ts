@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { CamundaClient } from "@camunda8/orchestration-cluster-api";
 import { BpmnError, createNanoSdkEngineClient } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
-import { createAuthenticatedEngineClient, engineClientConfig, gatewayOnlyFetch, isNanoSdkClient, meteredEngineClientFactory, resolveEngineTransport } from "./engineAuth.ts";
+import { createAuthenticatedEngineClient, engineClientConfig, gatewayOnlyFetch, isNanoSdkClient, meteredEngineClientFactory, resolveEngineTransport, SDK_AUTH_KEYS } from "./engineAuth.ts";
 import {
   resetWorkerTransportsForTest,
   selectedWorkerTransport,
@@ -112,6 +112,81 @@ test("BASIC: the Falcon WebSocket upgrade carries the Authorization header", asy
     stub.close();
   }
 });
+
+const AUTH_KEYS = [...SDK_AUTH_KEYS, "CAMUNDA_TOKEN", "CAMUNDA_BEARER_TOKEN"];
+const BLANKS = { empty: "", "whitespace-only": " \t " };
+const EXPECTED_AUTHORIZATION: Record<string, string | undefined> = {
+  NONE: undefined,
+  BASIC: `Basic ${Buffer.from("demo:pw").toString("base64")}`,
+  OAUTH: "Bearer issued",
+  BEARER: "Bearer tkn",
+};
+
+/** Run `fn` with every SDK setting of the host's environment (all `CAMUNDA_*` / `ZEEBE_*` keys, not
+ *  only auth: e.g. CAMUNDA_OAUTH_SCOPE changes the token body, CAMUNDA_OAUTH_CACHE_DIR persists a
+ *  token across cases) replaced by `env`'s (absent = unset). */
+async function withAmbientAuth(env: Record<string, string>, fn: () => Promise<void>): Promise<void> {
+  const keys = [...new Set([...AUTH_KEYS, ...Object.keys(env), ...Object.keys(process.env).filter((k) => /^(CAMUNDA|ZEEBE)_/.test(k))])];
+  const saved = keys.map((k) => ({ k, v: process.env[k] }));
+  const set = (k: string, v: string | undefined) => {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  };
+  try {
+    for (const k of keys) set(k, env[k]);
+    await fn();
+  } finally {
+    for (const { k, v } of saved) set(k, v);
+  }
+}
+
+/** What the client authenticates with: its strategy, its header, and any OAuth token request bodies. */
+async function observeAuth(env?: Record<string, string>) {
+  const tokenRequests: string[] = [];
+  const { client, auth } = createAuthenticatedEngineClient({
+    restAddress: REST,
+    ...(env ? { env } : {}),
+    fetch: async (input, init) => {
+      tokenRequests.push(await new Request(input, init).text());
+      return Response.json({ access_token: "issued", token_type: "Bearer", expires_in: 3600 });
+    },
+  });
+  const { authorization } = await auth.headers();
+  return { strategy: client.getConfig().auth.strategy, resolved: auth.strategy, authorization, tokenRequests };
+}
+
+for (const [strategy, env] of Object.entries(STRATEGY_ENVS)) {
+  for (const [kind, blank] of Object.entries(BLANKS)) {
+    const blanks = Object.fromEntries(AUTH_KEYS.map((k) => [k, blank]));
+    // The blank can sit in the ambient environment, in an explicit `env`, or in the ambient
+    // environment that IS the source (production: no `env` option).
+    const sources = {
+      "ambient, beside an explicit env": { ambient: blanks, explicit: env },
+      "in the explicit env": { ambient: {}, explicit: { ...blanks, ...env } },
+      "in the ambient env the config derives from": { ambient: { ...blanks, ...env }, explicit: undefined },
+    };
+    for (const [where, { ambient, explicit }] of Object.entries(sources)) {
+      test(`${strategy}: a blank (${kind}) auth variable, ${where}, authenticates exactly like an unset one`, async () => {
+        let unset: Awaited<ReturnType<typeof observeAuth>> | undefined;
+        await withAmbientAuth({}, async () => {
+          unset = await observeAuth(env);
+        });
+        await withAmbientAuth(ambient, async () => {
+          const observed = await observeAuth(explicit);
+          assertEquals(observed.strategy, strategy);
+          assertEquals(observed.resolved, strategy);
+          assertEquals(observed.authorization, EXPECTED_AUTHORIZATION[strategy]);
+          assertEquals(observed.tokenRequests.length, strategy === "OAUTH" ? 1 : 0);
+          for (const body of observed.tokenRequests) {
+            assert(new URLSearchParams(body).get("audience")?.trim(), "the token request names a non-blank audience");
+          }
+          // Same credentials AND same audience in the OAuth token request as with the variable unset.
+          assertEquals(observed, unset);
+        });
+      });
+    }
+  }
+}
 
 test("the selected worker transport is summarised, logged on change, and reported on /app/api/version", () => {
   resetWorkerTransportsForTest();
