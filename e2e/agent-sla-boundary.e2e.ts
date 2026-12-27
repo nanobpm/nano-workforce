@@ -362,13 +362,14 @@ describe("agent-task SLA boundary — runtime escalation (#849)", () => {
 describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 review r2)", () => {
   const savedEnv = new Map<string, string | undefined>();
   let restoreGithub: (() => void) | undefined;
+  const githubState = admitGithubState("owner/repo", "main");
 
   before(() => {
     for (const [k, v] of Object.entries(GITHUB_ENV_OVERRIDES)) {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    restoreGithub = installAdmitGithub(admitGithubState("owner/repo", "main"));
+    restoreGithub = installAdmitGithub(githubState);
   });
 
   after(() => {
@@ -473,6 +474,80 @@ describe("agent-task SLA boundary — rerouted recorder→escalation arms (#849 
         `an unobserved job escalates with honest ambiguity (got: ${slaAudit?.summary})`,
       );
     } finally {
+      await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  // Issue #1998: merge-cell tries an automatic fix before the human decision, and a hung fix agent
+  // must still reach that decision.
+  async function startAutoFix(app: TestApp): Promise<string> {
+    const { processInstanceKey } = await app.engine.createInstance({
+      processDefinitionId: "merge-cell",
+      variables: {
+        planKey: "owner/repo#1",
+        repo: "owner/repo",
+        baseBranch: "epic/fix",
+        trialMergeWave: 1,
+        waveOpenHeads: [{ repo: "owner/repo", prNumber: 1 }, { repo: "owner/repo", prNumber: 2 }],
+        agentSlaTimeout: AGENT_SLA_TIMEOUT,
+        escalationSlaTimeout: DEFAULT_ESCALATION_SLA_TIMEOUT,
+      },
+    });
+    await settleFully(app);
+    return String(processInstanceKey);
+  }
+  const diagnosed = {
+    result: "suite-failed",
+    failing: ["build"],
+    regressed: ["build"],
+    remediation: "lockfile-drift",
+    remediationTarget: "epic-base",
+    summary: "lockfile is stale",
+  };
+
+  test("merge-cell: a pushed automatic fix reruns the trial, which passes without a human (#1998)", async () => {
+    const { app, dbDir } = await bootApp();
+    githubState.branches.set("epic/fix", "1".repeat(40));
+    try {
+      let trials = 0;
+      await app.engine.registerWorker("senior:trial-merge", async () => (++trials === 1 ? diagnosed : { result: "clean" }));
+      await app.engine.registerWorker("senior:integration-fix", async () => {
+        githubState.branches.set("epic/fix", "2".repeat(40));
+        return { status: "fixed", summary: "regenerated the lockfile" };
+      });
+      await startAutoFix(app);
+      const flows = takenFlows(app);
+      assert.equal(trials, 2);
+      assert.ok(flows.includes("gw-trial-fixed->trial-sla-arm"), flows.join(", "));
+      assert.ok(flows.includes("gw-trial->merge-passed"), flows.join(", "));
+      assert.ok(!flows.includes("gw-trial->trial-merge-decision"), flows.join(", "));
+    } finally {
+      githubState.branches.delete("epic/fix");
+      await app.stop();
+      rmSync(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  test("integration-fix: a hung fix agent hits be_fix_agent_sla and the merge-cell asks the human (#1998)", async () => {
+    const { app, dbDir } = await bootApp();
+    githubState.branches.set("epic/fix", "1".repeat(40));
+    try {
+      await app.engine.registerWorker("senior:trial-merge", async () => diagnosed);
+      parkAgent(app, "senior:integration-fix");
+      const processKey = await startAutoFix(app);
+      await observeAgentJob(app, "senior:integration-fix", "agent-stuck");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.9);
+      assert.ok(!takenFlows(app).includes("be_fix_agent_sla->record-integration-fix-sla"), "within the work budget");
+      await stepTime(app, PINNED_AGENT_SLA_MS * 0.2);
+      const flows = takenFlows(app);
+      assert.ok(flows.includes("be_fix_agent_sla->record-integration-fix-sla"), flows.join(", "));
+      assert.ok(flows.includes("gw-trial-fixed->trial-merge-decision"), flows.join(", "));
+      assert.ok((await openTaskById(app, processKey, "trial-merge-decision"))?.userTaskKey, "a completable decision task parked");
+      const [row] = await app.db.table<{ plan_key: string; summary: string | null }>("plan_trial_merges", "id").find({ plan_key: "owner/repo#1" });
+      assert.match(row.summary ?? "", /did not land: Ceiling reached:/);
+    } finally {
+      githubState.branches.delete("epic/fix");
       await app.stop();
       rmSync(dbDir, { recursive: true, force: true });
     }

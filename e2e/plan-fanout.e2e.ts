@@ -559,6 +559,89 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
     );
   });
 
+  // Issue #1998: a diagnosed mechanical failure is fixed and retried before a human is asked.
+  const diagnosed = (target: string) => ({
+    result: "suite-failed",
+    failing: ["build"],
+    regressed: ["build"],
+    inherited: [],
+    inheritedHeads: [],
+    remediation: "build-order",
+    remediationTarget: target,
+    summary: "codegen runs after tsc",
+  });
+
+  async function driveAutoFix(opts: { trial: (attempt: number) => Record<string, unknown>; fix: Stub }) {
+    githubState.branches.set("epic/e2e", "1".repeat(40));
+    let trials = 0;
+    const fixes: EngineJob[] = [];
+    let flows: string[] = [];
+    let summary = "";
+    let decisions = 0;
+    try {
+      await withApp(
+        {
+          "senior:plan": twoTaskPlan,
+          "senior:plan-review": approveReview,
+          "senior:feature": openBothPrs,
+          "senior:trial-merge": () => opts.trial(++trials),
+          "senior:integration-fix": (job) => {
+            fixes.push(job);
+            return opts.fix(job);
+          },
+        },
+        async ({ app, planKey }) => {
+          await settleFully(app);
+          flows = takenFlows(app);
+          const open = await app.engine.searchUserTasks({ state: "CREATED" });
+          decisions = open.filter((t: InboxTask) => t.elementId === "trial-merge-decision").length;
+          const rows = await app.db.table<{ id: number; plan_key: string; summary: string | null }>("plan_trial_merges", "id").find({ plan_key: planKey });
+          summary = rows.sort((x, y) => y.id - x.id)[0]?.summary ?? "";
+        },
+      );
+    } finally {
+      githubState.branches.delete("epic/e2e");
+    }
+    return { trials, fixes, flows, summary, decisions };
+  }
+  const pushFix: Stub = () => {
+    githubState.branches.set("epic/e2e", "2".repeat(40));
+    return { status: "fixed", summary: "moved codegen first" };
+  };
+
+  test("trial-merge auto-fix: a pushed fix reruns the trial and no human is asked (issue #1998)", async () => {
+    const r = await driveAutoFix({ trial: (n) => (n === 1 ? diagnosed("epic-base") : { result: "clean" }), fix: pushFix });
+    assert.equal(r.trials, 2);
+    assert.equal(r.fixes.length, 1);
+    assert.equal(r.decisions, 0);
+    assert.ok(r.flows.includes("gw-trial-fixed->trial-merge"), r.flows.join(", "));
+  });
+
+  test("trial-merge auto-fix: a rerun that is still red asks the human after one attempt", async () => {
+    const r = await driveAutoFix({ trial: () => diagnosed("epic-base"), fix: pushFix });
+    assert.equal(r.trials, 2);
+    assert.equal(r.fixes.length, 1, "one automatic attempt per wave");
+    assert.equal(r.decisions, 1);
+    assert.match(r.summary, /was pushed: moved codegen first/);
+  });
+
+  test("trial-merge auto-fix: a blocked agent asks the human without a rerun", async () => {
+    const r = await driveAutoFix({
+      trial: () => diagnosed("epic-base"),
+      fix: () => ({ status: "blocked", summary: "not a build-order defect", question: "Which contract wins?" }),
+    });
+    assert.equal(r.trials, 1);
+    assert.equal(r.decisions, 1);
+    assert.match(r.summary, /Which contract wins\?/);
+  });
+
+  test("trial-merge auto-fix: a claimed fix that never reached the branch asks the human", async () => {
+    const r = await driveAutoFix({ trial: () => diagnosed("epic-base"), fix: () => ({ status: "fixed", summary: "done" }) });
+    assert.equal(r.trials, 1);
+    assert.equal(r.decisions, 1);
+    assert.match(r.summary, /gained no commit/);
+  });
+
   test("an epic slice that opens a PR posts NO comment on the parent epic (issue #907)", async () => {
     // The "PR opened" issue link is gated on `claimIssue`, which only a single-issue feature run
     // seeds (app/feature.ts). An epic slice's `issue` is the SHARED parent epic, which must never be

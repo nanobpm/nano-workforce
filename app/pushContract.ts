@@ -66,7 +66,7 @@ export const PUSH_CONTRACT_PROMPT_CONDITIONAL = [HEADING, "", SANDBOX, "", ...CO
  *  they get the GitHub-access-only {@link PUSH_CONTRACT_PROMPT_READ_ONLY} form instead.
  *  `trial-merge.md` is read-only too: it is a scratch-only integration check ("Never push").
  *  `retro.md` IS code-changing: it promotes lessons into docs/scripts/CI via a signed-off PR. */
-export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md", "retro.md"];
+export const CODE_CHANGING_PROMPTS: readonly string[] = ["feature.md", "review-round.md", "fix-ci.md", "rebase.md", "retro.md", "integration-fix.md"];
 
 /** Remove any marked block (and the blank line before it). Idempotent. */
 export function withoutPushContract(md: string): string {

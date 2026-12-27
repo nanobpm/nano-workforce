@@ -1408,9 +1408,23 @@ reads each open head and drops it from `waveOpenHeads` when `headHasRedRequiredC
 evaluated ahead of the draft verdict) holds, listing it in `trialMergeRedHeads`. The head still
 converges through `openedPrs`, where its own loop's `senior:fix-ci` round fixes it; an unreadable head
 stays in the trial. With fewer than two green heads left, the trial is skipped
-(`trialMergeSkipReason: "red-required-checks"`). Still deferred from the autonomy ladder:
-**auto-remediation** (a `senior:integration-fix` agent fixes and reruns before
-a human is parked).
+(`trialMergeSkipReason: "red-required-checks"`).
+
+**Auto-remediation (issue #1998).** On `suite-failed` the trial agent may also name a mechanical
+cause: `remediation` is one of `build-order`, `lockfile-drift` or `missing-script`, and
+`remediationTarget` is where the fix belongs (`epic-base`, or the owning PR as `owner/repo#N`).
+`trialRemediation` accepts it only when the agent itself reported `suite-failed` (never an SLA
+timeout or an invalid result), the target is a head of this trial or an `epic/*` base, and the wave
+has not had an automatic attempt yet. `record-trial-merge` then sets `trialMergeAutoFix`, and
+`gw-trial` calls the `integration-fix` process instead of opening the user task:
+`prepare-integration-fix` resolves the branch and its head SHA (it refuses fork heads and default
+branches) → `senior:integration-fix` commits the fix → `record-integration-fix` checks that the
+branch head really moved. Only then does the caller rerun the trial. The human decision opens when
+the agent reports `blocked` (a design disagreement or a failed fix), the branch did not move, the
+agent exceeds its SLA, or the rerun is still red; the question says what the attempt did. There is
+one automatic attempt per wave, and an operator-requested rerun does not renew it. The process runs
+in its own instance so its repository envelope never reaches the caller's later agents. Both
+`plan-fanout` and `merge-cell` use it.
 
 A human escalation is then reserved for its one true case: **two slices that each pass
 but encode incompatible decisions about a shared contract** — a genuine design call.

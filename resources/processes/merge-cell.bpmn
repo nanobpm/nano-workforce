@@ -17,6 +17,9 @@
           <nano:extend name="agentSlaTimeout" type="string" />
           <nano:extend name="escalationSlaTimeout" type="string" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="repo" type="string" optional="true" />
+          <nano:extend name="baseBranch" type="string" optional="true" />
+          <nano:extend name="customInstructions" type="string" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>
@@ -38,6 +41,7 @@
       <bpmn:incoming>mc_toTrial</bpmn:incoming>
       <bpmn:incoming>mc_rerun</bpmn:incoming>
       <bpmn:incoming>mc_sla</bpmn:incoming>
+      <bpmn:incoming>mc_trialFixRerun</bpmn:incoming>
       <bpmn:outgoing>trial_toWork</bpmn:outgoing>
     </bpmn:intermediateThrowEvent>
     <bpmn:sequenceFlow id="trial_toWork" sourceRef="trial-sla-arm" targetRef="trial-work" />
@@ -68,6 +72,8 @@
             <zeebe:input source="=null" target="regressed" />
             <zeebe:input source="=null" target="inherited" />
             <zeebe:input source="=null" target="inheritedHeads" />
+            <zeebe:input source="=null" target="remediation" />
+            <zeebe:input source="=null" target="remediationTarget" />
             <zeebe:input source="=null" target="summary" />
             <zeebe:input source="=null" target="answer" />
             <zeebe:input source="=null" target="friction" />
@@ -77,6 +83,8 @@
             <zeebe:output source="=regressed" target="regressed" />
             <zeebe:output source="=inherited" target="inherited" />
             <zeebe:output source="=inheritedHeads" target="inheritedHeads" />
+            <zeebe:output source="=remediation" target="remediation" />
+            <zeebe:output source="=remediationTarget" target="remediationTarget" />
             <zeebe:output source="=summary" target="summary" />
             <zeebe:output source="=friction" target="friction" />
           </zeebe:ioMapping>
@@ -180,6 +188,8 @@
           <zeebe:input source="=null" target="regressed" />
           <zeebe:input source="=null" target="inherited" />
           <zeebe:input source="=null" target="inheritedHeads" />
+          <zeebe:input source="=null" target="remediation" />
+          <zeebe:input source="=null" target="remediationTarget" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>mc_agentSla</bpmn:incoming>
@@ -188,8 +198,35 @@
     <bpmn:exclusiveGateway id="gw-trial" name="trial red?" default="mc_proceed">
       <bpmn:incoming>mc_toGwTrial</bpmn:incoming>
       <bpmn:incoming>mc_slaToGwTrial</bpmn:incoming>
+      <bpmn:outgoing>mc_trialAutoFix</bpmn:outgoing>
       <bpmn:outgoing>mc_escalate</bpmn:outgoing>
       <bpmn:outgoing>mc_proceed</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:callActivity id="integration-fix-call" name="Auto-fix the integration failure">
+      <bpmn:extensionElements>
+        <zeebe:calledElement processId="integration-fix" propagateAllChildVariables="false" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=planKey" target="planKey" />
+          <zeebe:input source="=trialFixWave" target="trialFixWave" />
+          <zeebe:input source="=trialFixRepo" target="trialFixRepo" />
+          <zeebe:input source="=trialFixClass" target="trialFixClass" />
+          <zeebe:input source="=trialFixTarget" target="trialFixTarget" />
+          <zeebe:input source="=trialFixFindings" target="trialFixFindings" />
+          <zeebe:input source="=waveOpenHeads" target="waveOpenHeads" />
+          <zeebe:input source="=if (is defined(baseBranch)) then baseBranch else null" target="baseBranch" />
+          <zeebe:input source="=if (is defined(customInstructions)) then customInstructions else null" target="customInstructions" />
+          <zeebe:input source="=agentSlaTimeout" target="agentSlaTimeout" />
+          <zeebe:output source="=trialFixed" target="trialFixed" />
+          <zeebe:output source="=trialFixSummary" target="trialFixSummary" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>mc_trialAutoFix</bpmn:incoming>
+      <bpmn:outgoing>mc_toGwTrialFixed</bpmn:outgoing>
+    </bpmn:callActivity>
+    <bpmn:exclusiveGateway id="gw-trial-fixed" name="fix pushed?" default="mc_trialFixFailed">
+      <bpmn:incoming>mc_toGwTrialFixed</bpmn:incoming>
+      <bpmn:outgoing>mc_trialFixRerun</bpmn:outgoing>
+      <bpmn:outgoing>mc_trialFixFailed</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:userTask id="trial-merge-decision" name="Trial-merge decision (human)">
       <bpmn:extensionElements>
@@ -203,6 +240,7 @@
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>mc_escalate</bpmn:incoming>
+      <bpmn:incoming>mc_trialFixFailed</bpmn:incoming>
       <bpmn:outgoing>mc_toResolve</bpmn:outgoing>
     </bpmn:userTask>
     <bpmn:boundaryEvent id="be_trial_sla" name="SLA elapsed" attachedToRef="trial-merge-decision">
@@ -238,8 +276,16 @@
     <bpmn:sequenceFlow id="mc_toRecord" sourceRef="trial-work" targetRef="record-trial-merge" />
     <bpmn:sequenceFlow id="mc_toGwTrial" sourceRef="record-trial-merge" targetRef="gw-trial" />
     <bpmn:sequenceFlow id="mc_slaToGwTrial" sourceRef="record-trial-merge-sla" targetRef="gw-trial" />
+    <bpmn:sequenceFlow id="mc_trialAutoFix" name="diagnosable, first attempt" sourceRef="gw-trial" targetRef="integration-fix-call">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialMergeRed and trialMergeAutoFix = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="mc_toGwTrialFixed" sourceRef="integration-fix-call" targetRef="gw-trial-fixed" />
+    <bpmn:sequenceFlow id="mc_trialFixRerun" name="rerun trial" sourceRef="gw-trial-fixed" targetRef="trial-sla-arm">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialFixed = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="mc_trialFixFailed" name="not fixed" sourceRef="gw-trial-fixed" targetRef="trial-merge-decision" />
     <bpmn:sequenceFlow id="mc_escalate" name="suite failed" sourceRef="gw-trial" targetRef="trial-merge-decision">
-      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialMergeRed</bpmn:conditionExpression>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=trialMergeRed and not(trialMergeAutoFix = true)</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="mc_proceed" name="proceed" sourceRef="gw-trial" targetRef="merge-passed" />
     <bpmn:sequenceFlow id="mc_toResolve" sourceRef="trial-merge-decision" targetRef="resolve-trial-attention" />
@@ -283,28 +329,37 @@
           <dc:Bounds x="782" y="150" width="71" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
-      <bpmndi:BPMNShape id="BPMNShape_trial-merge-decision" bpmnElement="trial-merge-decision">
+      <bpmndi:BPMNShape id="BPMNShape_integration-fix-call" bpmnElement="integration-fix-call">
         <dc:Bounds x="902" y="240" width="100" height="80" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-trial-fixed" bpmnElement="gw-trial-fixed" isMarkerVisible="true">
+        <dc:Bounds x="1102" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1088" y="236" width="78" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_trial-merge-decision" bpmnElement="trial-merge-decision">
+        <dc:Bounds x="1252" y="240" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_resolve-trial-attention" bpmnElement="resolve-trial-attention">
-        <dc:Bounds x="1102" y="240" width="100" height="80" />
+        <dc:Bounds x="1452" y="240" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-trial-answer" bpmnElement="gw-trial-answer" isMarkerVisible="true">
-        <dc:Bounds x="1302" y="255" width="50" height="50" />
+        <dc:Bounds x="1652" y="255" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1357" y="273" width="53" height="14" />
+          <dc:Bounds x="1707" y="273" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_merge-passed" bpmnElement="merge-passed">
-        <dc:Bounds x="1452" y="102" width="36" height="36" />
+        <dc:Bounds x="1802" y="102" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1429" y="143" width="82" height="28" />
+          <dc:Bounds x="1779" y="143" width="82" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_merge-abandoned" bpmnElement="merge-abandoned">
-        <dc:Bounds x="1452" y="422" width="36" height="36" />
+        <dc:Bounds x="1802" y="422" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1436" y="463" width="69" height="14" />
+          <dc:Bounds x="1786" y="463" width="69" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_trial_agent_sla" bpmnElement="be_trial_agent_sla">
@@ -314,9 +369,9 @@
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_be_trial_sla" bpmnElement="be_trial_sla">
-        <dc:Bounds x="934" y="302" width="36" height="36" />
+        <dc:Bounds x="1284" y="302" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="910" y="383" width="84" height="14" />
+          <dc:Bounds x="1260" y="383" width="84" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_trial_toWork" bpmnElement="trial_toWork">
@@ -337,42 +392,65 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_proceed" bpmnElement="mc_proceed">
         <di:waypoint x="802" y="120" />
-        <di:waypoint x="1452" y="120" />
+        <di:waypoint x="1802" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1038" y="98" width="53" height="14" />
+          <dc:Bounds x="1463" y="98" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_trialFixFailed" bpmnElement="mc_trialFixFailed">
+        <di:waypoint x="1152" y="280" />
+        <di:waypoint x="1252" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1170" y="288" width="64" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_toResolve" bpmnElement="mc_toResolve">
+        <di:waypoint x="1352" y="280" />
+        <di:waypoint x="1452" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_toAnswerGw" bpmnElement="mc_toAnswerGw">
+        <di:waypoint x="1552" y="280" />
+        <di:waypoint x="1652" y="280" />
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_rerun" bpmnElement="mc_rerun">
-        <di:waypoint x="1327" y="305" />
-        <di:waypoint x="1327" y="360" />
+        <di:waypoint x="1677" y="305" />
+        <di:waypoint x="1677" y="360" />
         <di:waypoint x="234" y="360" />
         <di:waypoint x="234" y="138" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="758" y="338" width="46" height="14" />
+          <dc:Bounds x="933" y="368" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_mc_escalate" bpmnElement="mc_escalate">
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_trialAutoFix" bpmnElement="mc_trialAutoFix">
         <di:waypoint x="777" y="145" />
         <di:waypoint x="777" y="280" />
         <di:waypoint x="902" y="280" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="782" y="206" width="85" height="14" />
+          <dc:Bounds x="782" y="192" width="88" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_escalate" bpmnElement="mc_escalate">
+        <di:waypoint x="802" y="120" />
+        <di:waypoint x="1302" y="120" />
+        <di:waypoint x="1302" y="240" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1307" y="173" width="85" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_answerProceed" bpmnElement="mc_answerProceed">
-        <di:waypoint x="1327" y="255" />
-        <di:waypoint x="1327" y="120" />
-        <di:waypoint x="1452" y="120" />
+        <di:waypoint x="1677" y="255" />
+        <di:waypoint x="1677" y="120" />
+        <di:waypoint x="1802" y="120" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1332" y="181" width="53" height="14" />
+          <dc:Bounds x="1682" y="181" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_answerAbandon" bpmnElement="mc_answerAbandon">
-        <di:waypoint x="1327" y="305" />
-        <di:waypoint x="1327" y="440" />
-        <di:waypoint x="1452" y="440" />
+        <di:waypoint x="1677" y="305" />
+        <di:waypoint x="1677" y="440" />
+        <di:waypoint x="1802" y="440" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="1332" y="393" width="53" height="14" />
+          <dc:Bounds x="1682" y="393" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_slaToGwTrial" bpmnElement="mc_slaToGwTrial">
@@ -382,13 +460,9 @@
         <di:waypoint x="777" y="75" />
         <di:waypoint x="777" y="95" />
       </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_mc_toResolve" bpmnElement="mc_toResolve">
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_toGwTrialFixed" bpmnElement="mc_toGwTrialFixed">
         <di:waypoint x="1002" y="280" />
         <di:waypoint x="1102" y="280" />
-      </bpmndi:BPMNEdge>
-      <bpmndi:BPMNEdge id="BPMNEdge_mc_toAnswerGw" bpmnElement="mc_toAnswerGw">
-        <di:waypoint x="1202" y="280" />
-        <di:waypoint x="1302" y="280" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_agentSla" bpmnElement="mc_agentSla">
         <di:waypoint x="402" y="178" />
@@ -400,13 +474,22 @@
           <dc:Bounds x="432" y="165" width="70" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_mc_trialFixRerun" bpmnElement="mc_trialFixRerun">
+        <di:waypoint x="1127" y="305" />
+        <di:waypoint x="1127" y="340" />
+        <di:waypoint x="234" y="340" />
+        <di:waypoint x="234" y="138" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="642" y="318" width="78" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_mc_sla" bpmnElement="mc_sla">
-        <di:waypoint x="952" y="338" />
-        <di:waypoint x="952" y="358" />
+        <di:waypoint x="1302" y="338" />
+        <di:waypoint x="1302" y="358" />
         <di:waypoint x="234" y="358" />
         <di:waypoint x="234" y="138" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="556" y="325" width="74" height="28" />
+          <dc:Bounds x="1151" y="325" width="74" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
