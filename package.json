@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.357.1",
+  "version": "0.358.0",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -82,14 +82,14 @@
   "dependencies": {
     "@camunda8/orchestration-cluster-api": "11.0.0-alpha.78",
     "@nanobpm/agentic": "^0.16.1",
-    "@nanobpm/urban": "^1.1.0",
+    "@nanobpm/urban": "^1.2.0",
     "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz",
     "marked": "^18.4.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@nanobpm/engine-wasm": "0.30.1",
-    "@nanobpm/urban-testkit": "^1.15.0",
+    "@nanobpm/urban-testkit": "^1.15.1",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^8.0.0",
     "@semantic-release/exec": "^8.0.0",
