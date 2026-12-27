@@ -8,12 +8,15 @@ The job payload (stdin JSON) carries:
 
 - `variables.repo` — the base repository `owner/repo`; if absent, use `waveOpenHeads[0].repo`.
 - `variables.waveOpenHeads` — the wave's open PR heads: `{ repo, prNumber, headRef?, headSha? }[]`.
+- `variables.baseBranch` — the branch the wave lands on (e.g. an `epic/*` branch); absent means the
+  repo's default branch.
 - `variables.answer` — present only after a human escalation answer. Treat `proceed` as an explicit override only when the process uses it; otherwise re-run the gate against current heads.
 
 ## What to do
 
 1. Clone (if your directory has no checkout of it) or check out `variables.repo` (falling back to
-   `waveOpenHeads[0].repo`) at its default branch in scratch local state.
+   `waveOpenHeads[0].repo`) at the **current** tip of `variables.baseBranch` (its default branch
+   when absent) in scratch local state. An automatic fix may have just landed on that branch.
 2. Fetch each PR's **current** head (re-resolve it on every run; `headSha` is only a hint).
 3. Trial-merge the heads into a throwaway local branch. **Never push. Never open a PR.**
 4. On a textual conflict, stop and report `merge-conflict` with the PR pairs and files (do not
@@ -36,7 +39,16 @@ The job payload (stdin JSON) carries:
      head(s) it is red on.
    If you cannot determine a check's baseline on the trial's exact base SHA (stale or missing
    evidence and no isolated run), put it in `regressed` (fail safe).
-8. Clean up any scratch clone, worktree or ref you created.
+8. On `suite-failed` with a regression, decide whether its cause is **mechanical**. Set `remediation`
+   and `remediationTarget` only when you have diagnosed the root cause as exactly one of:
+   - `build-order` — a target or package is built before something it needs;
+   - `lockfile-drift` — the merged manifests and the lockfile disagree;
+   - `missing-script` — a script, target or file path one side calls was removed or renamed.
+
+   One automatic fix is then tried before a human is asked. Leave both out when you are unsure, when
+   there are several unrelated causes, or when the heads disagree on behaviour or a shared contract:
+   that is a design decision for a human.
+9. Clean up any scratch clone, worktree or ref you created.
 
 ## Output contract
 
@@ -75,7 +87,13 @@ A `suite-failed` example whose only failure was already red on both heads alone:
   `inherited[i]` is red on alone (e.g. `"owner/repo#1"`). The wave proceeds without a human only
   when `regressed` is `[]` and every `failing` check is in `inherited` with a non-blank
   `inheritedHeads` entry; anything else escalates.
-- `summary` — short human-readable result.
+- `remediation` — optional, with `suite-failed`: exactly `build-order`, `lockfile-drift` or
+  `missing-script` (step 8). Omit it to go straight to a human.
+- `remediationTarget` — required with `remediation`: the one place the fix belongs, either the owning
+  PR as `owner/repo#N` (one of `waveOpenHeads`) or `epic-base` when no single PR owns it and
+  `baseBranch` is an `epic/*` branch.
+- `summary` — short human-readable result. With `remediation`, state the root cause and the evidence:
+  the fixing agent starts from it.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)

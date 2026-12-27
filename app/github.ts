@@ -4837,7 +4837,7 @@ export class BaseBranchMustExistError extends Error {
 }
 
 /** Whether `branch` matches the auto-creatable `epic/*` convention (migration 019). */
-function isEpicBranch(branch: string): boolean {
+export function isEpicBranch(branch: string): boolean {
   return branch.startsWith("epic/");
 }
 
