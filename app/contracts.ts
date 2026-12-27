@@ -112,6 +112,14 @@ export const ENV_CONTRACTS = {
       "Cadence in milliseconds of the dedicated review-wait pass (issue #1390): `pollReviews` also runs on this faster loop so a waiting_review PR is visited every few minutes, independent of the full poll pass.",
     default: "120000",
   },
+  NANO_APP_LEASE_TTL_MS: {
+    category: "env",
+    name: "NANO_APP_LEASE_TTL_MS",
+    owner: "app/appLease.ts",
+    semantics:
+      "How long in milliseconds the single active app's lease on the engine lasts without a renewal (issue #2041). After the active app is lost, a start on another machine waits up to one and two thirds of it. Minimum 1000; 0 disables the lease, so a second app on the engine goes undetected.",
+    default: "30000",
+  },
   NANO_PR_CLONE_TIMEOUT_MS: {
     category: "env",
     name: "NANO_PR_CLONE_TIMEOUT_MS",

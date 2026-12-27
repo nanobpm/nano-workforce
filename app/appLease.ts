@@ -1,0 +1,358 @@
+// nano-workforce — one active app per engine (issue #2041).
+//
+// Two apps with separate databases on one engine split its jobs between them: each database sees part
+// of every run, and both apps act on GitHub. So the app takes a lease on the ENGINE, the one thing both
+// share, before it deploys anything or activates a job.
+//
+// The lease is a series of global cluster variables `nwf_app_lease_<epoch>`. The highest epoch is the
+// lease. Creating a variable is atomic on the engine (409 when it exists), so exactly one contender wins
+// each epoch, and an old holder can only ever write its own, lower epoch.
+//
+//   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists.
+//   - A contender takes over only a released lease, or one it has itself watched for a full TTL without a
+//     change. Clocks are never compared between machines.
+//     The exception is a restart on the same machine and database whose old process is gone.
+//   - A database that was not the last one to hold the lease is refused (`LeaseRefusedError`) unless it is
+//     new or freshly restored: it is out of date, and it would pick up the runs where it left off.
+//
+// If two apps overlap anyway (the holder was frozen or cut off for longer than a TTL), the old one pauses
+// its pollers once its lease is unconfirmed for two thirds of the TTL, and stops the process as soon as it
+// sees the higher epoch. The new one waits that long before it starts. See docs/recovery.md.
+
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { hostname } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { readEnvOr } from "./contracts.ts";
+import { type EngineAuth, engineFetch } from "./engineAuth.ts";
+
+const PREFIX = "nwf_app_lease_";
+const REQUEST_TIMEOUT_MS = 5_000;
+const HOLDERS_DDL = "CREATE TABLE IF NOT EXISTS app_lease_holders (holder TEXT PRIMARY KEY, created_at TEXT NOT NULL)";
+
+/** The configured TTL; 0 means the operator turned the lease off. */
+export function appLeaseTtlMs(): number {
+  const raw = readEnvOr("NANO_APP_LEASE_TTL_MS");
+  const ms = Number(raw);
+  if (raw.trim() === "" || !Number.isInteger(ms) || (ms !== 0 && ms < 1_000)) {
+    throw new Error(`NANO_APP_LEASE_TTL_MS must be 0 or a whole number of at least 1000, got "${raw}"`);
+  }
+  return ms;
+}
+
+export interface LeaseValue {
+  /** Unique per boot. */
+  holder: string;
+  /** The machine and process that hold it, for the operator and for `processIsGone`. */
+  host: string;
+  pid: number;
+  ttlMs: number;
+  /** Changes on every renewal. */
+  beat: number;
+  released: boolean;
+}
+
+interface Lease {
+  epoch: number;
+  value: LeaseValue;
+}
+
+/** Another app holds the lease, or this database is out of date. Not retryable by waiting. */
+export class LeaseRefusedError extends Error {
+  override readonly name = "LeaseRefusedError";
+}
+
+class LeaseHttpError extends Error {
+  readonly status: number;
+  constructor(op: string, status: number) {
+    super(`engine answered ${status} to ${op}`);
+    this.status = status;
+  }
+}
+
+/** The engine's cluster-variable API, as far as the lease needs it. */
+export interface LeaseStore {
+  /** The highest epoch, or null. Throws `LeaseHttpError` 404 when the engine has no cluster variables. */
+  current(): Promise<Lease | null>;
+  /** False when the epoch already exists. */
+  create(lease: Lease): Promise<boolean>;
+  /** False when the epoch is gone. */
+  update(lease: Lease): Promise<boolean>;
+  /** Drop every epoch below `epoch`. */
+  prune(epoch: number): Promise<void>;
+}
+
+function parseValue(raw: unknown): LeaseValue | null {
+  try {
+    let v: unknown = raw;
+    // The engine returns a variable's value as JSON text, and ours is itself a JSON string.
+    for (let i = 0; i < 2 && typeof v === "string"; i++) v = JSON.parse(v);
+    if (typeof v !== "object" || v === null) return null;
+    const { holder, host, pid, ttlMs, beat, released } = Object.fromEntries(Object.entries(v));
+    if (typeof holder !== "string" || typeof ttlMs !== "number" || typeof beat !== "number") return null;
+    return { holder, host: typeof host === "string" ? host : "", pid: typeof pid === "number" ? pid : 0, ttlMs, beat, released: released === true };
+  } catch {
+    return null;
+  }
+}
+
+export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth; fetchImpl?: typeof fetch }): LeaseStore {
+  const base = rest.restAddress.replace(/\/+$/, "");
+  const call = (method: string, path: string, body?: unknown): Promise<Response> =>
+    engineFetch(
+      `${base}${path}`,
+      {
+        method,
+        headers: { accept: "application/json", "content-type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+      { auth: rest.auth, fetchImpl: rest.fetchImpl },
+    );
+  const list = async (): Promise<{ epoch: number; raw: unknown }[]> => {
+    const res = await call("POST", "/cluster-variables/search", { filter: { name: { $like: `${PREFIX}*` } }, page: { limit: 100 } });
+    if (!res.ok) throw new LeaseHttpError("the lease search", res.status);
+    const body: unknown = await res.json();
+    const items = typeof body === "object" && body !== null && "items" in body && Array.isArray(body.items) ? body.items : [];
+    return items.flatMap((it: { name?: unknown; value?: unknown }) => {
+      const m = /^nwf_app_lease_(\d+)$/.exec(String(it.name ?? ""));
+      return m ? [{ epoch: Number(m[1]), raw: it.value }] : [];
+    });
+  };
+  return {
+    async current() {
+      const top = (await list()).sort((a, b) => b.epoch - a.epoch)[0];
+      if (!top) return null;
+      // A search may truncate a value, so read the winner by name.
+      const res = await call("GET", `/cluster-variables/global/${PREFIX}${top.epoch}`);
+      if (res.status !== 404 && !res.ok) throw new LeaseHttpError("the lease read", res.status);
+      const body: unknown = res.ok ? await res.json() : null;
+      const value = parseValue(typeof body === "object" && body !== null && "value" in body ? body.value : top.raw);
+      if (!value) throw new Error(`the engine's app lease ${PREFIX}${top.epoch} is not readable`);
+      return { epoch: top.epoch, value };
+    },
+    async create({ epoch, value }) {
+      const res = await call("POST", "/cluster-variables/global", { name: `${PREFIX}${epoch}`, value: JSON.stringify(value) });
+      if (res.status === 409) return false;
+      if (!res.ok) throw new LeaseHttpError("the lease create", res.status);
+      return true;
+    },
+    async update({ epoch, value }) {
+      const res = await call("PUT", `/cluster-variables/global/${PREFIX}${epoch}`, { value: JSON.stringify(value) });
+      if (res.status === 404) return false;
+      if (!res.ok) throw new LeaseHttpError("the lease renewal", res.status);
+      return true;
+    },
+    async prune(epoch) {
+      for (const old of await list()) {
+        if (old.epoch < epoch) await call("DELETE", `/cluster-variables/global/${PREFIX}${old.epoch}`);
+      }
+    },
+  };
+}
+
+/** What the app database says about its past leases. */
+export interface LeaseHistory {
+  /** The holder id belongs to this database. */
+  held(holder: string): boolean;
+  /** New, or restored and not caught up yet: it may take over from a different database. */
+  mayTakeOver: boolean;
+  /** Record a holder id BEFORE it is used, so a crash can never make this database look out of date. */
+  record(holder: string): void;
+}
+
+/** Runs before urban opens (and migrates) the database, hence its own short-lived connections. */
+export function databaseLeaseHistory(path: string): LeaseHistory {
+  const has = (db: DatabaseSync, table: string): boolean =>
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
+  const held = new Set<string>();
+  let mayTakeOver = true;
+  if (path !== ":memory:" && existsSync(path)) {
+    const db = new DatabaseSync(path, { timeout: 30_000 });
+    try {
+      const restored = has(db, "app_restores") && db.prepare("SELECT 1 FROM app_restores WHERE caught_up_at IS NULL").get() !== undefined;
+      mayTakeOver = restored || !has(db, "_urban_migrations");
+      if (has(db, "app_lease_holders")) {
+        for (const r of db.prepare("SELECT holder FROM app_lease_holders").all()) held.add(String(r.holder));
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return {
+    held: (holder) => held.has(holder),
+    mayTakeOver,
+    record(holder) {
+      held.add(holder);
+      if (path === ":memory:") return;
+      const db = new DatabaseSync(path, { timeout: 30_000 });
+      try {
+        db.exec(HOLDERS_DDL);
+        db.prepare("INSERT OR IGNORE INTO app_lease_holders (holder, created_at) VALUES (?, ?)").run(holder, new Date().toISOString());
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+export interface AppLease {
+  /** False while the lease is unconfirmed or lost: start no new work. */
+  active(): boolean;
+  /** Stop renewing and let the next app in at once. */
+  release(): Promise<void>;
+}
+
+/** The lease of an app that runs without one (opted out, or the engine cannot store it). */
+export const NO_LEASE: AppLease = { active: () => true, release: () => Promise.resolve() };
+
+export interface AcquireOptions {
+  store: LeaseStore;
+  history: LeaseHistory;
+  ttlMs: number;
+  /** Called once when another app has taken over. The app must stop. */
+  onLost: (reason: string) => void;
+  log: { info(m: string): void; warn(m: string): void };
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const describe = (l: Lease): string => `${l.value.host || l.value.holder} pid ${l.value.pid} (lease ${l.epoch})`;
+
+/** Whether the holder ran on this machine and its process no longer exists. False when in doubt. */
+export function processIsGone(v: Pick<LeaseValue, "host" | "pid">): boolean {
+  if (v.host !== hostname() || !Number.isInteger(v.pid) || v.pid <= 0) return false;
+  try {
+    process.kill(v.pid, 0); // signal 0 only checks that the process exists
+    return false;
+  } catch (err) {
+    return err instanceof Error && "code" in err && err.code === "ESRCH";
+  }
+}
+
+/** Become the one active app, or throw. Resolves once it is safe to deploy and activate jobs. */
+export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
+  const { store, history, ttlMs, log } = opts;
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const step = Math.max(10, Math.floor(ttlMs / 6));
+  const mine: LeaseValue = { holder: randomUUID(), host: hostname(), pid: process.pid, ttlMs, beat: 0, released: false };
+
+  /** Retry what the engine may recover from; a refusal or missing feature is final. */
+  const patiently = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
+    for (let warned = false; ; warned = true) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (err instanceof LeaseHttpError && err.status < 500 && err.status !== 408 && err.status !== 429) throw err;
+        if (!warned) log.warn(`app lease: cannot ${what} yet (${message(err)}); retrying`);
+        await sleep(step);
+      }
+    }
+  };
+
+  let epoch = 0;
+  let waitOutHolder = false;
+  try {
+    for (;;) {
+      const seen = await patiently("read the lease", () => store.current());
+      if (seen && !history.held(seen.value.holder) && !history.mayTakeOver) {
+        throw new LeaseRefusedError(
+          `this database is out of date: ${describe(seen)} has run against this engine with another database since. ` +
+            "Keep this app stopped. To make this database the active one anyway, stop the other app, then back this one up and restore it (docs/recovery.md).",
+        );
+      }
+      let expired = false;
+      // A restart after a crash or a hard stop: same database, same machine, and the process is gone.
+      const ownCrash = seen !== null && history.held(seen.value.holder) && processIsGone(seen.value);
+      if (seen && !seen.value.released && !ownCrash) {
+        log.info(`app lease: held by ${describe(seen)}; checking whether it is alive`);
+        const window = Math.max(ttlMs, seen.value.ttlMs);
+        let last = seen;
+        // Counted in observed steps, not wall time, so a suspended machine never counts its sleep.
+        let still = 0;
+        let watched = 0;
+        while (still < window && !last.value.released) {
+          await sleep(step);
+          const cur = await patiently("read the lease", () => store.current());
+          watched += step;
+          still = cur && cur.epoch === last.epoch && cur.value.beat === last.value.beat ? still + step : 0;
+          if (cur) last = cur;
+          if (still === 0 && !last.value.released && watched >= window) {
+            throw new LeaseRefusedError(
+              `another app is active on this engine: ${describe(last)}. Two apps must not share an engine; stop that one first (docs/recovery.md).`,
+            );
+          }
+        }
+        // The lease may have moved to a different database meanwhile: judge it again.
+        if (last.epoch !== seen.epoch || last.value.released) continue;
+        expired = true;
+      }
+      epoch = (seen?.epoch ?? 0) + 1;
+      history.record(mine.holder);
+      if (!(await patiently("take the lease", () => store.create({ epoch, value: mine })))) {
+        // Lost the race, or an earlier attempt's answer was lost and the lease is ours after all.
+        const cur = await patiently("read the lease", () => store.current());
+        if (cur?.value.holder !== mine.holder) continue;
+      }
+      waitOutHolder = expired;
+      break;
+    }
+  } catch (err) {
+    if (err instanceof LeaseHttpError && err.status === 404) {
+      log.warn("app lease: this engine has no cluster variables, so a second app on it cannot be detected (docs/recovery.md)");
+      return NO_LEASE;
+    }
+    throw err;
+  }
+
+  let confirmedAt = now();
+  let lost = false;
+  let released = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let renewing: Promise<void> = Promise.resolve();
+  const lose = (reason: string): void => {
+    if (lost || released) return;
+    lost = true;
+    opts.onLost(reason);
+  };
+  const renew = async (): Promise<void> => {
+    const startedAt = now();
+    try {
+      const kept = await store.update({ epoch, value: { ...mine, beat: ++mine.beat } });
+      const top = await store.current();
+      if (top && top.epoch > epoch) lose(`${describe(top)} has taken over`);
+      else if (!kept) lose("the lease was removed from the engine");
+      else confirmedAt = startedAt;
+    } catch (err) {
+      log.warn(`app lease: renewal failed (${message(err)}); ${active() ? "still active" : "polling is paused until it succeeds"}`);
+    }
+  };
+  const active = (): boolean => !lost && !released && now() - confirmedAt < (ttlMs * 2) / 3;
+  const schedule = (): void => {
+    if (lost || released) return;
+    timer = setTimeout(() => {
+      renewing = renew().then(schedule);
+    }, Math.floor(ttlMs / 3));
+    timer.unref?.();
+  };
+  schedule();
+  await store.prune(epoch).catch((err) => log.warn(`app lease: could not remove old leases (${message(err)})`));
+  if (waitOutHolder) {
+    log.info("app lease: the previous app stopped without releasing it; waiting for it to notice in case it is only cut off");
+    await sleep(Math.ceil((ttlMs * 2) / 3));
+  }
+  log.info(`app lease: this app is active (lease ${epoch})`);
+  return {
+    active,
+    async release() {
+      if (released) return;
+      released = true;
+      if (timer) clearTimeout(timer);
+      await renewing;
+      if (lost) return;
+      await store.update({ epoch, value: { ...mine, beat: ++mine.beat, released: true } }).catch((err) => log.warn(`app lease: release failed (${message(err)})`));
+    },
+  };
+}

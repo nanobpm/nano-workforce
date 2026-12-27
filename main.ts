@@ -28,9 +28,11 @@ import { currentPresenceRegistry } from "./app/agentic/families/presence.family.
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { agentProgressTracker } from "./app/agentProgress.ts";
 import { createAgentWatchdog } from "./app/agentWatchdog.ts";
+import { type AppLease, acquireAppLease, appLeaseTtlMs, databaseLeaseHistory, engineLeaseStore, LeaseRefusedError, NO_LEASE } from "./app/appLease.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
+import { DEFAULT_APP_DB_URL, fileUrlToDbPath } from "./app/dbBackup.ts";
 import { meteredEngineClientFactory } from "./app/engineAuth.ts";
 import { announceEngine, resolveEngineAddress } from "./app/enginePreflight.ts";
 import { reconcileEscalationInbox } from "./app/escalationPasses.ts";
@@ -41,6 +43,7 @@ import { withCompleteFailureClassifier } from "./app/jobLock.ts";
 import { ESCALATION_SLA_TIMEOUT } from "./app/plan.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
+import { catchUpBeforeStart, describeCatchUp } from "./app/restoreCatchUp.ts";
 import { pollReviews } from "./app/reviewStage.ts";
 import { pollOnce } from "./app/service.ts";
 import { MAX_ROUNDS } from "./app/serviceConfig.ts";
@@ -112,6 +115,47 @@ await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),
 });
+
+// Issue #2041: one active app per engine. Taken BEFORE the runtime deploys, activates a job or serves a
+// page, so a second app (or an old machine coming back with an outdated database) never gets that far.
+const leaseTtlMs = appLeaseTtlMs();
+let lease: AppLease = NO_LEASE;
+if (leaseTtlMs === 0) {
+  host.log("warn", "app lease disabled (NANO_APP_LEASE_TTL_MS=0): a second app on this engine will not be detected");
+} else {
+  try {
+    lease = await acquireAppLease({
+      store: engineLeaseStore({ restAddress: engineAddress.restAddress }),
+      history: databaseLeaseHistory(fileUrlToDbPath(process.env.NANO_APP_DB_URL ?? DEFAULT_APP_DB_URL)),
+      ttlMs: leaseTtlMs,
+      // No drain: every further write would race the app that took over. The engine hands the jobs this
+      // process was working on to that app when they time out.
+      onLost: (reason) => {
+        console.error(`app lease lost: ${reason}. Stopping: two apps must not run against one engine (docs/recovery.md).`);
+        process.exit(1);
+      },
+      log: { info: (m) => host.log("info", m), warn: (m) => host.log("warn", m) },
+    });
+  } catch (err) {
+    if (!(err instanceof LeaseRefusedError)) throw err;
+    console.error(`nano-workforce did not start: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+// Issue #2041: a restored database is older than the engine. Bring it up to date before the runtime hosts a
+// worker or a poller acts on it. An engine that cannot be read aborts the start; the catch-up stays owed.
+try {
+  const report = await catchUpBeforeStart({ host, engine, dbPath: fileUrlToDbPath(process.env.NANO_APP_DB_URL ?? DEFAULT_APP_DB_URL) });
+  if (report) {
+    const { summary, warnings } = describeCatchUp(report);
+    host.log("info", summary);
+    for (const w of warnings) host.log("warn", w);
+  }
+} catch (err) {
+  await lease.release();
+  throw err;
+}
 
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime
 // signal handler would only stop the HTTP server, leaving the poller keeping us alive).
@@ -242,6 +286,11 @@ await checkGhTransportAtStartup((m) => app.log.error(m)).catch(() => null);
 let shuttingDown = false;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 async function pollLoop(): Promise<void> {
+  // Every loop here acts on GitHub or the engine, so each sits out while the lease is unconfirmed (#2041).
+  if (!lease.active()) {
+    if (!shuttingDown) pollTimer = setTimeout(() => void pollLoop(), POLL_MS);
+    return;
+  }
   // Local/engine reconciliation (user tasks, incidents, job activation, …) runs every POLL_MS; only
   // the GitHub-consuming stages are paced by the token's quota (issue #1183), so an exhausted pool
   // never delays surfacing new human tasks or incidents.
@@ -307,7 +356,7 @@ const activationCollector = startActivationCollector(
     ? {
       scan: (signal) => {
         const data = app.data;
-        if (!data) return Promise.resolve("incomplete");
+        if (!data || !lease.active()) return Promise.resolve("incomplete");
         return pollAgentActivations(data, { restAddress: engineAddress.restAddress }, signal, agentWatchdog);
       },
       log: (m) => app.log.warn(m),
@@ -330,9 +379,9 @@ async function reviewLoop(): Promise<void> {
     // gh mode hides response headers (review reads go through `runGh`), so refresh the quota
     // observation here before the guard — otherwise this loop reuses the full loop's stale
     // `remaining` and keeps spending after exhaustion. No-op on the token transport.
-    if (app.data) await sampleGhQuota();
+    if (app.data && lease.active()) await sampleGhQuota();
     // Budget on the REVIEW-sweep cost (measured around this call), not the full-poll cost.
-    if (app.data && reviewPassAllowed(REVIEW_POLL_MS)) {
+    if (app.data && lease.active() && reviewPassAllowed(REVIEW_POLL_MS)) {
       beginGithubReviewQuotaPass();
       try {
         await pollReviews(app.data, engine, GITHUB_TOKEN);
@@ -358,7 +407,7 @@ if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTim
 let escalationTimer: ReturnType<typeof setTimeout> | null = null;
 async function escalationReconcileLoop(): Promise<void> {
   try {
-    if (app.data) await reconcileEscalationInbox(app.data, engine, { restAddress: engineAddress.restAddress });
+    if (app.data && lease.active()) await reconcileEscalationInbox(app.data, engine, { restAddress: engineAddress.restAddress });
   } catch (err) {
     console.error("escalation reconcile error:", err);
   }
@@ -371,7 +420,7 @@ if (app.data) escalationTimer = setTimeout(() => void escalationReconcileLoop(),
 let computeTimer: ReturnType<typeof setTimeout> | null = null;
 async function computeCollectLoop(): Promise<void> {
   try {
-    if (app.data) await collectComputeUsage({ db: app.data.source().db, engine, log: { warn: (m, meta) => console.warn(m, meta ?? {}) } });
+    if (app.data && lease.active()) await collectComputeUsage({ db: app.data.source().db, engine, log: { warn: (m, meta) => console.warn(m, meta ?? {}) } });
   } catch (err) {
     console.error("compute collect error:", err);
   }
@@ -411,6 +460,8 @@ async function drainAndExit(): Promise<void> {
   try {
     await app.stop();
   } catch { /* already stopped */ }
+  // Last: the next app may start the moment the lease is free.
+  await lease.release();
   process.exit(0);
 }
 for (const sig of ["SIGINT", "SIGTERM"] as const) {

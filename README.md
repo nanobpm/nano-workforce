@@ -388,6 +388,7 @@ agent at that URL to author, compile, and submit a graph unaided. See
 |---|---|---|
 | `PR_REVIEW_PORT` | `3000` | app HTTP port |
 | `NANO_APP_DB_URL` | `file:./app.db` | sqlite datasource |
+| `NANO_APP_LEASE_TTL_MS` | `30000` | how long the active app's lease on the engine lasts without a renewal. A second app on the same engine is refused; `0` turns the check off. See [docs/recovery.md](docs/recovery.md#one-app-per-engine) |
 | `NANOBPMN_BASE_URL` | `http://localhost:8080` | engine base URL (or set `CAMUNDA_REST_ADDRESS` to the `/v2` REST address directly). See [Engine address & the startup preflight](#engine-address--the-startup-preflight) |
 | `GITHUB_TOKEN` | — | token for the review poller / merge (or use the host `gh` CLI) |
 | `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI, needs gh >= 2.48), `token` (`GITHUB_TOKEN` over HTTP), or `auto` (gh only when present and >= 2.48) |
@@ -667,6 +668,17 @@ run as abandoned and stop — the exact failure behind
 [`jwulf/c8ctl-plugin-nano#76`](https://github.com/jwulf/c8ctl-plugin-nano/issues/76). Fix it by
 binding wide + setting a routable `NANO_WORKFORCE_BASE_URL`, or by fronting nwf with the console proxy.
 
+
+### Back up and recover
+
+```sh
+npm run backup -- /backups/nano-workforce.db    # safe while the app runs
+npm run restore -- /backups/nano-workforce.db   # on the new machine, then npm start
+```
+
+After a restore the app catches up with the engine on its first start: active runs, open questions and
+merges carry on. [docs/recovery.md](docs/recovery.md) has the full steps and what is lost. Run only one app
+per engine; a second one refuses to start.
 
 ### Purge
 

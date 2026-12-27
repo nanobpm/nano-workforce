@@ -33,6 +33,8 @@
   "scripts": {
     "prestart": "urban gen",
     "start": "node --experimental-strip-types main.ts",
+    "backup": "node --experimental-strip-types scripts/backup-db.ts",
+    "restore": "node --experimental-strip-types scripts/restore-db.ts",
     "purge": "node --experimental-strip-types scripts/purge-db.ts",
     "prepack": "node --experimental-strip-types scripts/pack-deps.ts --write-shrinkwrap",
     "postpack": "node --experimental-strip-types scripts/pack-deps.ts --clean-shrinkwrap",

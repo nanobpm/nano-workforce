@@ -906,6 +906,21 @@ Requires a GitHub token (`GITHUB_TOKEN`) or the host `gh` CLI. One cheap API cal
 per waiting PR per interval (plus at most one reviewer-state check + re-request per
 nudge window).
 
+## 10a. One active app, backup and restore (issue #2041)
+
+Operator steps: `docs/recovery.md`.
+
+- **One active app per engine** (`app/appLease.ts`). Before it deploys, works or serves anything, `main.ts`
+  takes a lease held in the engine's cluster variables. It is refused while another app renews the lease, and
+  when its database is not the last one that held it (unless that database is new or freshly restored). The
+  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits.
+- **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
+  (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
+- **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore, before workers and pollers.
+  The engine is the truth: live runs get their rows and open questions back, rows whose instance completed are
+  finished, and what cannot be recovered is reported. It never marks a run orphaned. If the engine cannot be
+  read, the app does not start and the catch-up stays owed.
+
 ## 11. Merge stage (`merge-loop.bpmn`)
 
 With `NANO_PR_AUTO_MERGE` on (default), the `pr.finalize` worker does not stop at
@@ -1173,6 +1188,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `PORT` | 8090 | app HTTP port |
 | `NANO_APP_DB_URL` | `file:./app.db` | sqlite |
 | `GITHUB_TOKEN` | — | GitHub API (poller + agent) |
+| `NANO_APP_LEASE_TTL_MS` | 30000 | lifetime of the active app's lease without a renewal (§10a); `0` disables it |
 | `NANO_PR_POLL_MS` | 60000 | poll interval |
 | `NANO_PR_MAX_ROUNDS` | 20 | default round cap (per-submit `maxRounds` override, clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `/app/api/agent`, `/app/api/version`, `/app/api/status`) |
