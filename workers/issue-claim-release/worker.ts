@@ -32,12 +32,18 @@ export async function runRelease(io: ClaimIo, vars: In, ledger?: ClaimLedger, in
   const runKey = lockRunKeyOf({ featureKey: str(vars.featureKey), planKey: str(vars.planKey) }) ?? "";
   const ref = ledger && runKey ? { ledger, runKey, instance } : undefined;
   const valid = !!repo && Number.isInteger(issueNumber) && issueNumber > 0;
-  // Ownership is the variable OR the durable ledger (a claim job whose completion was lost).
-  const claimed = vars.issueClaimedByUs === true || (valid && ref ? await ref.ledger.owns(runKey, repo, issueNumber) : false);
-  if (!claimed || !valid) return { issueClaimedByUs: claimed };
+  if (!valid) return { issueClaimedByUs: vars.issueClaimedByUs === true };
+  if (vars.issueClaimedByUs !== true && !ref) return { issueClaimedByUs: false };
+  // Ownership is the variable OR the durable ledger (a claim job whose completion was lost), read UNDER the
+  // claim lock (issue #2017): an in-flight claim that wrote first is seen and released, never missed.
+  let claimed = false;
+  const owns = async (): Promise<boolean> => {
+    claimed = vars.issueClaimedByUs === true || (ref ? await ref.ledger.owns(runKey, repo, issueNumber) : false);
+    return claimed;
+  };
   // A failed release is recorded `release_pending` in the ledger; the poller retries it until confirmed.
-  const settled = await releaseIssueClaim(io, repo, issueNumber, true, ref);
-  return { issueClaimedByUs: !settled };
+  const settled = await releaseIssueClaim(io, repo, issueNumber, true, ref, owns);
+  return { issueClaimedByUs: claimed && !settled };
 }
 
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, { issueClaimedByUs: boolean }> {

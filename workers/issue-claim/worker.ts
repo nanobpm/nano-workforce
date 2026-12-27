@@ -44,7 +44,7 @@ export interface ClaimOut extends Record<string, unknown> {
 }
 
 /** Pure-ish: the claim step's result variables for one job's inputs. */
-export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string, binding?: BindingWait): Promise<ClaimOut> {
+export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, instance?: string, binding?: BindingWait, attemptLive?: () => Promise<boolean>): Promise<ClaimOut> {
   const repo = typeof vars.repo === "string" ? vars.repo.trim() : "";
   const issueNumber = typeof vars.issueNumber === "number" ? vars.issueNumber : Number(vars.issueNumber);
   const prior = vars.issueClaimedByUs === true;
@@ -55,7 +55,7 @@ export async function runClaim(io: ClaimIo, vars: In, ledger?: ClaimLedger, inst
   const runKey = typeof vars.featureKey === "string" ? vars.featureKey.trim() : "";
   const launch = typeof vars.launchedAt === "string" && vars.launchedAt.trim() ? vars.launchedAt.trim() : undefined;
   const forCaller = vars.claimForCaller === true;
-  const ref = ledger && runKey ? { ledger, runKey, instance, launch, requireBound: forCaller && !!instance } : undefined;
+  const ref = ledger && runKey ? { ledger, runKey, instance, launch, requireBound: forCaller && !!instance, attemptLive: forCaller ? attemptLive : undefined } : undefined;
   if (ledger && runKey && instance && forCaller) await awaitCallerBinding(ledger, runKey, binding ?? DEFAULT_BINDING_WAIT);
   const r = await claimIssue(io, repo, issueNumber, { takeover: vars.claimTakeover === true, claimedByUs: prior, ref });
   // The take-over flag is one-shot: reset it so a later re-check never silently re-takes the issue.
@@ -151,6 +151,19 @@ export async function ancestorInstanceOf(own: string, depth: number, parentOf: P
   return at;
 }
 
+/** The engine-backed liveness of a claim-gate job's OWN gate instance (issue #2017): a gate terminated by
+ *  its step's skip is a cancelled attempt, fenced under the claim lock; undefined without an engine. */
+export function engineAttemptLive(
+  engine: { searchProcessInstances(q: { processInstanceKeys: string[] }): Promise<{ state?: string | null }[]> } | undefined,
+  own: string,
+): (() => Promise<boolean>) | undefined {
+  if (!engine) return undefined;
+  return async () => {
+    const [row] = await engine.searchProcessInstances({ processInstanceKeys: [own] });
+    return row?.state === "ACTIVE";
+  };
+}
+
 /** The engine-backed {@link ParentInstanceOf}, or undefined without an engine. */
 export function engineParentOf(engine: { searchProcessInstances(q: { processInstanceKeys: string[] }): Promise<{ parentProcessInstanceKey?: string | null }[]> } | undefined): ParentInstanceOf | undefined {
   if (!engine) return undefined;
@@ -163,7 +176,8 @@ export function engineParentOf(engine: { searchProcessInstances(q: { processInst
 export function makeHandler(io: () => ClaimIo): AppJobHandler<In, ClaimOut> {
   return async (job, app) => {
     const instance = await claimInstanceOf(job, engineParentOf(app?.engine));
-    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance);
+    const live = engineAttemptLive(app?.engine, String(job.processInstanceKey));
+    const out = await runClaim(io(), job.variables, app?.data ? dbClaimLedger(app.data) : undefined, instance, undefined, live);
     if (out.claimOutcome === "unknown") app?.log?.warn("issue-claim: claim could not be evaluated; continuing", { repo: job.variables.repo, issueNumber: job.variables.issueNumber });
     else app?.log?.info("issue-claim", { repo: job.variables.repo, issueNumber: job.variables.issueNumber, outcome: out.claimOutcome });
     return out;
