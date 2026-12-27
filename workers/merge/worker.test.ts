@@ -4,7 +4,8 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
-import { assessorAcceptComment, reviewBodyHash } from "../../app/closerLookAssessor.ts";
+import { assessorAcceptComment } from "../../app/closerLookAssessor.ts";
+import { reviewBodyHash } from "../../app/humanAssessment.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
