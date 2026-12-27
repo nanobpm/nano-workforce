@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -64,13 +64,6 @@ export interface MergeProtocol {
    * protection), filled by {@link withGithubRequiredChecks} ONLY when the repo declares no
    * `requiredChecks`. Consulted solely by `requiredChecksVerdict` to block on a settled red one. */
   githubRequiredChecks?: GithubRequiredCheck[];
-  /** Issue #2055: every check name the repo's descriptor OR GitHub requires, set by
-   * {@link withGithubRequiredChecks} only when EVERY one of those policy reads succeeded. A check
-   * outside this list is provably optional; absent means that can't be proven. */
-  knownRequiredChecks?: string[];
-  /** The branch {@link knownRequiredChecks} was read for; a PR targeting any other base gets no
-   * optional-cancellation filtering. */
-  knownRequiredChecksBranch?: string;
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -121,11 +114,6 @@ function strArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === "string");
 }
-/** Protocols whose `requiredChecks` may not be the repo's full current declaration (issue #2055
- * review): served from an expired cache entry after a failed refresh, or parsed from a list holding
- * an entry the lenient parser dropped. They still gate, but never prove a check is optional. */
-const unprovenProtocols = new WeakSet<MergeProtocol>();
-
 /** Parse `requiredChecks`, tolerating both the rich object shape (`{ name, acceptedConclusions }`)
  * and a bare list of check names (each → `{ name, acceptedConclusions: ["success"] }`). Entries
  * without a usable `name` are dropped. Total — never throws. */
@@ -183,22 +171,18 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
   const landRaw = isRecord(raw.land) ? raw.land : {};
   const method = oneOf<LandMethod>(landRaw.method, LAND_METHODS) ?? DEFAULT_MERGE_PROTOCOL.land.method;
   const comment = str(landRaw.comment);
-  const requiredChecks = requiredCheckArray(raw.requiredChecks);
-  const protocol: MergeProtocol = {
+  return {
     autoMerge: bool(raw.autoMerge) ?? DEFAULT_MERGE_PROTOCOL.autoMerge,
     freshHeadRun: oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) ?? DEFAULT_MERGE_PROTOCOL.freshHeadRun,
     waitForChecks: bool(raw.waitForChecks) ?? DEFAULT_MERGE_PROTOCOL.waitForChecks,
     land: comment !== undefined ? { method, comment } : { method },
-    requiredChecks,
+    requiredChecks: requiredCheckArray(raw.requiredChecks),
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
     ...followUpsField(raw.followUps),
   };
-  const declared = raw.requiredChecks;
-  if (declared !== undefined && !(Array.isArray(declared) && declared.length === requiredChecks.length)) unprovenProtocols.add(protocol);
-  return protocol;
 }
 
 /** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
@@ -264,12 +248,6 @@ function parseJsonLoose(text: string): unknown {
 // pass. TTL keeps a mid-flight edit from being ignored for long.
 const CACHE_TTL_MS = 5 * 60_000;
 const cache = new Map<string, { at: number; protocol: MergeProtocol }>();
-
-/** Test hook: age a repo's cached descriptor past its TTL so the next read refreshes. */
-export function expireMergeProtocolCacheForTest(repo: string): void {
-  const hit = cache.get(repo);
-  if (hit) cache.set(repo, { ...hit, at: 0 });
-}
 
 /** Clear the in-memory descriptor cache (tests). */
 export function _clearMergeProtocolCache(): void {
@@ -367,11 +345,7 @@ export async function loadMergeProtocolChecked(
     }
   } catch {
     // Unreadable: keep the last good policy (don't refresh its timestamp, so the next call retries).
-    // Marked stale: still gates, but never proves the CURRENT requirements (issue #2055).
-    if (!hit) return null;
-    const stale = { ...hit.protocol };
-    unprovenProtocols.add(stale);
-    return stale;
+    return hit ? hit.protocol : null;
   }
   if (malformed) {
     cache.delete(repo);
@@ -386,27 +360,18 @@ export async function loadMergeProtocolChecked(
 /** Issue #901: complete a loaded protocol with the checks GitHub requires on the default branch,
  * so `classifyMergeability` blocks an `UNSTABLE` PR whose red check a ruleset (or classic branch
  * protection) requires, even on a repo that declares no merge protocol. A protocol that DECLARES
- * `requiredChecks` keeps gating on its declaration alone (it is authoritative) and only learns
- * `knownRequiredChecks`; a `null` (unreadable)
+ * `requiredChecks` is returned untouched (the declaration is authoritative); a `null` (unreadable)
  * protocol is completed onto the default one. Never throws: an unreadable GitHub policy adds none. */
 export async function withGithubRequiredChecks(
   protocol: MergeProtocol | null,
   repo: string,
   token: string,
-  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[] | GithubRequiredChecksRead> = fetchGithubRequiredChecks,
+  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[]> = fetchGithubRequiredChecks,
 ): Promise<MergeProtocol | null> {
-  const read = await fetchRequired(repo, token).catch((): GithubRequiredChecksRead => ({ names: [], complete: false }));
-  const { names, complete, branch } = Array.isArray(read) ? { names: read, complete: false, branch: undefined } : read;
-  const declared = protocol?.requiredChecks ?? [];
-  // `null` is a failed descriptor read and an unproven one a failed refresh or a partly
-  // unparseable `requiredChecks`, so the declared checks are unknown too; without the branch the read covers, completeness proves nothing about a PR.
-  const known =
-    protocol !== null && !unprovenProtocols.has(protocol) && complete && branch
-      ? { knownRequiredChecks: [...new Set([...declared, ...names].map((c) => c.name))], knownRequiredChecksBranch: branch }
-      : {};
-  if (protocol && (declared.length > 0 || names.length === 0)) return { ...protocol, ...known };
+  if (protocol && protocol.requiredChecks.length > 0) return protocol;
+  const names = await fetchRequired(repo, token).catch(() => []);
   if (names.length === 0) return protocol;
-  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names, ...known };
+  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names };
 }
 
 /** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the

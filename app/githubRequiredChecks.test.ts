@@ -2,7 +2,7 @@
 // the default branch) must classify `blocked` → fix-ci, even when the repo declares no merge protocol.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { classicProtectionRequiredCheckNames, classifyMergeability, isClassicBranchPolicy, isClassicChecksPolicy, collectGithubPages, githubRequiredChecksVerdict, type PrState, rulesetRequiredCheckNames } from "./github.ts";
+import { classicProtectionRequiredCheckNames, classifyMergeability, collectGithubPages, githubRequiredChecksVerdict, type PrState, rulesetRequiredCheckNames } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { landTimeFailingChecks } from "../workers/merge/worker.ts";
 
@@ -91,10 +91,15 @@ test("token mode (checks unenumerable) keeps today's behaviour", () => {
   assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: [{ name: "rustfmt" }] }), "ready");
 });
 
-test("a declared protocol is authoritative: GitHub's required checks never gate, they only say what is required", async () => {
-  const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "ci", acceptedConclusions: ["SUCCESS"] }] };
-  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => ({ names: [{ name: "rustfmt" }], complete: true, branch: "main" }));
-  assertEquals(out, { ...declared, knownRequiredChecks: ["ci", "rustfmt"], knownRequiredChecksBranch: "main" });
+test("a declared protocol is authoritative: GitHub's required checks are not fetched", async () => {
+  let fetched = false;
+  const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
+  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => {
+    fetched = true;
+    return [{ name: "rustfmt" }];
+  });
+  assertEquals(fetched, false);
+  assertEquals(out, declared);
 });
 
 test("an unreadable GitHub policy adds nothing", async () => {
@@ -188,19 +193,4 @@ test("an app-pinned required check: every failing run of the pinned app counts; 
   assertEquals(githubRequiredChecksVerdict(st, required), "blocked");
   const ownGreenOtherGreen = prState({ checkGateConclusions: { rustfmt: ["SUCCESS", "SUCCESS"] }, checkGateApps: { rustfmt: [999, 15368] } });
   assertEquals(githubRequiredChecksVerdict(ownGreenOtherGreen, required), "pass");
-});
-
-// PR #2056 review: a classic policy read is complete only when its CONTENTS are a policy.
-test("isClassicChecksPolicy / isClassicBranchPolicy: only real policies or explicit 'off' are complete", () => {
-  assertEquals(isClassicChecksPolicy({ contexts: null }), false);
-  assertEquals(isClassicChecksPolicy({}), false);
-  assertEquals(isClassicChecksPolicy(null), false);
-  assertEquals(isClassicChecksPolicy({ contexts: [] }), true);
-  assertEquals(isClassicBranchPolicy({ protection: null }), false);
-  assertEquals(isClassicBranchPolicy({ protected: true, protection: { enabled: true } }), false);
-  assertEquals(isClassicBranchPolicy({ protection: { required_status_checks: { contexts: null } } }), false);
-  assertEquals(isClassicBranchPolicy(null), false);
-  assertEquals(isClassicBranchPolicy({ protected: false }), true);
-  assertEquals(isClassicBranchPolicy({ protection: { enabled: false } }), true);
-  assertEquals(isClassicBranchPolicy({ protection: { enabled: true, required_status_checks: { contexts: ["build"] } } }), true);
 });

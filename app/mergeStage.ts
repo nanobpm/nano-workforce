@@ -27,12 +27,12 @@ import { TERMINAL_STATUSES } from "./delivery.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
-import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry, withoutNonRequiredCancelled } from "./github.ts";
+import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, recordUnmetCondition, routedMergeState, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
-import { DEFAULT_MERGE_PROTOCOL, draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
+import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
@@ -980,7 +980,7 @@ export async function pollMerges(
       // `required_conversation_resolution`) surface as the `review-threads` verdict below instead
       // of polling as "waiting" until the mergeable-wait timer escalates the misleading
       // "mergeability never settled". One extra GraphQL read per pass per waiting PR.
-      let st = await fetchPrState(repo, number, token, { withReviewThreads: true });
+      const st = await fetchPrState(repo, number, token, { withReviewThreads: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal (merged/closed) → the shared pre-check publishes `merge-ready {ready}`,
       // routing through `gw-mergeable → attempt-merge` whose idempotent already-merged check completes
@@ -1051,10 +1051,7 @@ export async function pollMerges(
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
-      // An unreadable descriptor gates like the default one, but proves no check optional (issue #2055).
-      const protocol = (await withGithubRequiredChecks(await loadMergeProtocolChecked(repo, token).catch(() => null), repo, token)) ?? DEFAULT_MERGE_PROTOCOL;
-      // Issue #2055: the `merge-ready` payload must not list a cancelled check that is not required.
-      st = withoutNonRequiredCancelled(st, protocol);
+      const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
       const verdict = classifyMergeability(st, protocol ?? undefined);
       // Issue #1465: a person's pending queue removal takes precedence over EVERY mergeability-specific
       // remedy (branch update, fix-ci, rebase, waiting) — escalate, never act behind them. Check-failure

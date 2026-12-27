@@ -9,7 +9,7 @@ import { reviewBodyHash } from "../../app/humanAssessment.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL } from "../../app/mergeProtocol.ts";
+import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
@@ -2267,35 +2267,22 @@ test("#901: a refused merge re-reads checks AFTER the refusal and reports the at
   });
 });
 
-test("#2055: a refused merge whose only failing check is a cancelled non-required one is not a CI refusal", async () => {
-  const attempt = async (repo: string, upgrade: string, rulesStatus: number): Promise<unknown> => {
-    // One repo per case: the GitHub policy read is cached per repo.
-    const routes = (url: string): Response | null => {
-      if (url.includes(`/repos/${repo}/rules/branches/`)) return new Response("[]", { status: rulesStatus });
-      if (url.endsWith(`/repos/${repo}/branches/main`)) return new Response(JSON.stringify({ protection: { enabled: false } }));
-      if (url.endsWith(`/repos/${repo}/branches/main/protection/required_status_checks`)) return new Response("{}", { status: 404 });
-      if (url.endsWith(`/repos/${repo}`)) return new Response(JSON.stringify({ default_branch: "main" }));
-      return refusingRoutes(url);
-    };
-    let blocked: unknown;
-    await withGithub(routes, async () => {
+test("#2055: a refused merge whose head has only a check awaiting its re-run retries instead of escalating", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const attempt = async (state: Record<string, unknown>) => {
       const { app } = fakeApp();
       const h = makeHandler({
         readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
         readHeadSha: async () => "reviewedhead",
-        loadProtocol: async () => ({ ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] }),
-        readPrState: async () =>
-          ({ failingChecks: 1, failingCheckNames: ["upgrade"], checkGateConclusions: { build: ["SUCCESS"], upgrade: [upgrade] }, headRefOid: "reviewedhead", baseRefName: "main" }) as any,
+        readPrState: async () => ({ checkGateConclusions: {}, headRefOid: "reviewedhead", ...state }) as any,
       });
-      const job = { variables: { prKey: `${repo}#9`, repo, prNumber: 9 } } as any;
-      blocked = ((await h(job, app)) as Record<string, unknown>).blockedByChecks;
-    });
-    return blocked;
-  };
-  assertEquals(await attempt("acme/policy-read", "CANCELLED", 200), false);
-  assertEquals(await attempt("acme/policy-failed", "FAILURE", 200), true);
-  // The ruleset read failed, so the cancelled check may be required: it still counts.
-  assertEquals(await attempt("acme/policy-partial", "CANCELLED", 403), true);
+      const job = { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any;
+      return ((await h(job, app)) as Record<string, unknown>).mergeStatus;
+    };
+    assertEquals(await attempt({ failingChecks: 0, failingCheckNames: [], awaitingRerunCheckNames: ["build"] }), "retry");
+    assertEquals(await attempt({ failingChecks: 1, failingCheckNames: ["lint"], awaitingRerunCheckNames: ["build"] }), "blocked");
+    assertEquals(await attempt({ failingChecks: 0, failingCheckNames: [], awaitingRerunCheckNames: [] }), "blocked");
+  });
 });
 
 test("#901: a timed-out post-refusal check read is CANCELLED, not left running past the lock", async () => {

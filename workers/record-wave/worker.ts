@@ -18,7 +18,7 @@ import { REPLAN_STATUS, serializeAfter } from "../../app/featurePrerequisite.ts"
 import { fetchPrFiles, fetchPrHead, fetchPrState, headHasRedRequiredChecks, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
-import { loadMergeProtocol, loadMergeProtocolChecked, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
+import { loadMergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
 import {
   type PlanTask,
@@ -283,7 +283,7 @@ export const makeHandler = (deps: RecordWaveDeps): AppJobHandler<In, Out> => asy
       // Issue #1997 (shift-left): a head with a red required check never enters the trial — the
       // trial would only re-discover that per-PR defect. It still converges below (`openedPrs`),
       // where its own loop routes it to `senior:fix-ci`, exactly as `classifyMergeability` gates it.
-      const gated = (await withGithubRequiredChecks(await loadMergeProtocolChecked(repo, token).catch(() => null), repo, token)) ?? protocol;
+      const gated = (await withGithubRequiredChecks(protocol, repo, token)) ?? protocol;
       const { trial, red } = await partitionTrialHeads(waveOpenHeads, async (head) => {
         const state = await deps.fetchHeadState(head.repo, head.prNumber, token);
         return state ? headHasRedRequiredChecks(state, gated) : null;

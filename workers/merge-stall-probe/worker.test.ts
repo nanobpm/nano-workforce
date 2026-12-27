@@ -12,7 +12,6 @@ import { accountStall, makeHandler, readStallProtocol } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
-    baseRefName: "main",
     merged: false,
     state: "open",
     mergeStateStatus: "BLOCKED",
@@ -519,17 +518,4 @@ test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506
   const out = (await probe({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, { log: noopLog(), data: {}, engine: null } as any)) as Record<string, unknown>;
   assertEquals(out.mergeState, "waiting");
   assertEquals(calls, [["o/r", 1, "h9"]]);
-});
-
-test("merge-stall-probe: a cancelled non-required check never dispatches fix-ci nor is published as failing (#2055)", async () => {
-  const cancelled = { checkGateConclusions: { build: ["SUCCESS"], upgrade: ["CANCELLED"] }, presentCheckNames: ["build", "upgrade"], failingChecks: 1, failingCheckNames: ["upgrade"] };
-  const ghMerge: MergeProtocol = { ...MERGIFY, land: { method: "gh-merge" }, knownRequiredChecks: ["build"], knownRequiredChecksBranch: "main" };
-  const out = await run(state(cancelled), ghMerge);
-  assertEquals(out.mergeState, "waiting");
-  assertEquals(out.failingChecks, 0);
-  assertEquals(out.failingChecksList, "");
-  // Beside a real required failure, only the real one is published.
-  const red = await run(state({ ...cancelled, checkGateConclusions: { build: ["FAILURE"], upgrade: ["CANCELLED"] }, failingChecks: 2, failingCheckNames: ["build", "upgrade"] }), ghMerge);
-  assertEquals(red.mergeState, "blocked");
-  assertEquals(red.failingChecksList, "build");
 });
