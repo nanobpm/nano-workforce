@@ -8,6 +8,7 @@ import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
 import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
+import { auditRecordsAcceptance } from "./closerLookAssessor.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
@@ -23,7 +24,7 @@ import { clearRollbackPending, creatingIntent, ensurePr, MERGE_CREATE_TAG_VARIAB
 import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
-import { isReviewMissingOrStale, parseReviewHead } from "./reviewWait.ts";
+import { isReviewMissingOrStale } from "./reviewWait.ts";
 import { serialTx } from "./serialTx.ts";
 import { MERGE_PROCESS_ID, now } from "./serviceConfig.ts";
 
@@ -560,12 +561,11 @@ export async function headReviewConvergence(
     if (findings.length === 0) return "converged";
     if (!isAssessmentOnly(findings, reviewerThreads)) return "findings";
     // A human answer in the merge loop is recorded as an audit row; every other acceptance is a comment.
-    // A steward's row is not proof on its own: its grant is live and re-read below.
-    const rows = await data.table<{ pr_key: string; outcome: string | null; method: string | null; detail: string | null }>("merges", "id").find({ pr_key: prKey });
-    if (rows.some((r) => r.outcome === "assessment-accepted" && r.method !== "steward-assessment" && parseReviewHead(r.detail) === state.head)) return "converged";
+    const reviewBody = state.body ?? "";
+    if (auditRecordsAcceptance(await data.table("merges", "id").find({ pr_key: prKey }), state.head, reviewBody)) return "converged";
     const comments = await listIssueComments(repo, number, token);
     if (comments === null) return "unknown";
-    const accepted = await acceptanceFor(comments, state.head, githubAssessmentCarryReader(repo, number, token), await loadStewardGrants(data, prKey));
+    const accepted = await acceptanceFor(comments, state.head, githubAssessmentCarryReader(repo, number, token), await loadStewardGrants(data, prKey, { head: state.head, reviewBody }));
     return accepted.kind === "exact" || accepted.kind === "carried" ? "converged" : "findings";
   } catch {
     return "unknown";

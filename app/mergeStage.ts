@@ -392,6 +392,31 @@ export async function runWaitingRemedies(
   }
 }
 
+/** Records a `fresh_head_run_head` value for a GitHub mutation this run is ABOUT to make, only while the run
+ * still owns a live row that wants the merge: one conditional write, so a replacement run never inherits a
+ * predecessor's intent. `false` = nothing written, so don't mutate. Queued, so it is committed before the
+ * mutation and can't be rolled back with another handler's suspended transaction. */
+async function recordOwnedMarker(data: DataLayer, prKey: string, owner: string | null, marker: string | null): Promise<boolean> {
+  const written = await serialSection(() =>
+    data
+      .open()
+      .exec(
+        `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ? AND "status" = 'waiting_merge' AND "merge_requested" IS NOT 0`,
+        [marker, now(), prKey, owner],
+      ),
+  );
+  return written.changed > 0;
+}
+
+/** Moves OUR marker `from` on to `to`, whichever run owns the row now: the marker describes the PR, not the
+ * run, so a resubmission in between must neither keep a dead intent nor lose the proof that the app converted
+ * the PR. A row holding any other value (a replacement's own marker) is left alone. */
+async function replaceMarker(data: DataLayer, prKey: string, from: string, to: string | null): Promise<void> {
+  await serialSection(() =>
+    data.open().exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" IS ?`, [to, now(), prKey, from]),
+  );
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -452,7 +477,7 @@ export async function maybeEnsureFreshHeadRun(
         const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
         if (count === null) return false;
         if (count === pending.before) {
-          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          if (lastAction) await replaceMarker(data, prKey, lastAction, null);
           lastAction = null;
         } else {
           await recordRecoveredToggle(data, prKey, pendingHead);
@@ -499,12 +524,8 @@ export async function maybeEnsureFreshHeadRun(
   const beforeMutate = stillCurrent
     ? async (): Promise<boolean> => (action !== "ready" || !st.isDraft || (await readDraftHold(repo, number)) === false) && (await stillCurrent())
     : undefined;
-  // Marker writes go through the shared queue: they must be committed before the GitHub mutation they
-  // describe, never joined to (and rolled back with) another handler's suspended transaction.
-  const setMarker = (marker: string): Promise<void> =>
-    serialSection(async () => {
-      await prs(data).update(prKey, { fresh_head_run_head: marker, updated_at: now() });
-    });
+  const owner = pr.process_key ?? null;
+  let intentMarker: string | null = null;
   let toggleUnprovable = false;
   let onConverted: (() => Promise<void>) | undefined;
   let verifyConverted: (() => Promise<boolean | null>) | undefined;
@@ -521,8 +542,13 @@ export async function maybeEnsureFreshHeadRun(
         console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: head or owner changed -> ${prKey}`);
         return false;
       }
-      await setMarker(togglePendingMarker(head, before));
-      onConverted = () => setMarker(togglePendingMarker(head, before, true));
+      const marker = togglePendingMarker(head, before);
+      if (!(await recordOwnedMarker(data, prKey, owner, marker))) {
+        console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: run no longer owns the PR -> ${prKey}`);
+        return false;
+      }
+      intentMarker = marker;
+      onConverted = () => replaceMarker(data, prKey, marker, togglePendingMarker(head, before, true));
       // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
       // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
       verifyConverted = async () => {
@@ -552,7 +578,6 @@ export async function maybeEnsureFreshHeadRun(
   // The generation of THIS close attempt (PR #1791 review): a fresh one per attempt, so a same-head retry's
   // intent is never confirmed, settled or reopened on by an earlier attempt's late cleanup.
   let requestId: string | undefined;
-  const owner = pr.process_key ?? null;
   // With no head SHA there is no intent to record, so the destructive close is vetoed outright. A run that
   // lost the row, or is no longer live, vetoes too (checked in the same statement as the intent write).
   const onClosing = !reopenHeadNow
@@ -611,20 +636,17 @@ export async function maybeEnsureFreshHeadRun(
     return false;
   }
   const ok = result === true;
-  const restoreMarker = (): Promise<unknown> =>
-    serialSection(() =>
-      data
-        .open()
-        .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [lastAction ?? null, now(), prKey, owner]),
-    ).catch(() => undefined);
+  const restoreMarker = async (): Promise<void> => {
+    if (intentMarker !== null) await replaceMarker(data, prKey, intentMarker, lastAction ?? null).catch(() => undefined);
+  };
   // A failed close+reopen keeps its intent (the close may have landed on a timeout).
   if (st.headRefOid && ok && applied === "reopen" && closingStarted && reopenHeadNow) {
     // Settle this operation's intent (either phase) and record the head the nudge ran for.
     // Recorded and settled together, head first (PR #1791 review), bound to this attempt's generation.
     await completeNudge(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], requestId);
   } else if (st.headRefOid && !ok && action === "toggle" && applied === "reopen" && !closingStarted) {
-    // The reopen fallback never started closing (refused, or VETOED because a resubmission took the row). Restore the pre-toggle value only while this run still owns the row —
-    // never overwrite a replacement's recovery marker.
+    // The reopen fallback never started closing (refused, or VETOED because a resubmission took the row). Restore the
+    // pre-toggle value over our own intent only, never over a replacement's recovery marker.
     await restoreMarker();
   } else if (st.headRefOid && ok) {
     // A completed toggle/ready nudge supersedes any older close attempt (PR #1791 review), so that attempt's
@@ -1188,16 +1210,7 @@ export async function pollMerges(
           recordPromotion: async () => {
             // A `reopen` repo starts CI by close+reopen only, so its nudge must stay available.
             if (draftPolicy.freshHeadRun === "reopen") return true;
-            // Queued, so it is committed before the mutation and can't be rolled back with another handler's tx.
-            const written = await serialSection(() =>
-              data
-                .open()
-                .exec(
-                  `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ? AND "status" = 'waiting_merge' AND "merge_requested" IS NOT 0`,
-                  [st.headRefOid, now(), prKey, capturedOwner],
-                ),
-            );
-            return written.changed > 0;
+            return await recordOwnedMarker(data, prKey, capturedOwner ?? null, st.headRefOid);
           },
         });
         console.log(`[poller] draft until converged -> ${routed} -> ${prKey}`);

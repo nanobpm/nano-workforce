@@ -51,7 +51,7 @@ import {
   resolvedRearmForJob,
   unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
-import { assessorAuditMatchesReview, reviewBodyHash, reviewBodyToken } from "../../app/closerLookAssessor.ts";
+import { auditRecordsAcceptance, reviewBodyHash, reviewBodyToken } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
@@ -756,15 +756,8 @@ export function makeHandler(deps: {
     // assessment (it is no longer the newest row). A new head needs a new decision.
     // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
     // retry re-derives it below against `loadStewardGrants` (review r4958641250).
-    const acceptedBefore = prior.some(
-      (r) =>
-        String(r.outcome ?? "") === "assessment-accepted" &&
-        String(r.method ?? "") !== "steward-assessment" &&
-        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
-        // Issue #1994: the assessor's acceptance binds to the exact review body it assessed, so a newer,
-        // different closer-look review on the same commit is not cleared by it.
-        (String(r.method ?? "") !== "closer-look-assessor" || assessorAuditMatchesReview(String(r.detail ?? ""), backstopReview.body)),
-    );
+    // Issue #1994: an assessor acceptance also binds to the exact review body it assessed.
+    const acceptedBefore = auditRecordsAcceptance(prior, headTrimmed, backstopReview.body);
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }

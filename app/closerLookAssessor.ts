@@ -29,7 +29,7 @@ import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, recor
 import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
-import { reviewHeadToken } from "./reviewWait.ts";
+import { parseReviewHead, reviewHeadToken } from "./reviewWait.ts";
 
 /** A PR may be sent back by the assessor at most this many times; the next send-back escalates. */
 export const CLOSER_LOOK_SEND_BACK_CAP = 2;
@@ -62,6 +62,22 @@ export function reviewBodyToken(reviewHash: string): string {
  *  detail (earlier text is agent-supplied, so a token inside it proves nothing); a missing one fails CLOSED. */
 export function assessorAuditMatchesReview(detail: string, reviewBody: string): boolean {
   return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
+}
+
+/** Pure: does a merge-audit row already record an acceptance of `reviewBody` on `head`? THE one rule for the
+ *  merge backstop and the draft-promotion check (issue #2051). A steward's row never counts: its grant is live
+ *  and must be re-read (`loadStewardGrants`). An assessor's row counts only for the review body it assessed. */
+export function auditRecordsAcceptance(rows: readonly Record<string, unknown>[], head: string, reviewBody: string): boolean {
+  return rows.some((r) => {
+    const method = String(r.method ?? "");
+    const detail = typeof r.detail === "string" ? r.detail : null;
+    return (
+      String(r.outcome ?? "") === "assessment-accepted" &&
+      method !== "steward-assessment" &&
+      parseReviewHead(detail) === head &&
+      (method !== "closer-look-assessor" || assessorAuditMatchesReview(detail ?? "", reviewBody))
+    );
+  });
 }
 
 export type AssessorDecision = "accept" | "send-back" | "escalate";

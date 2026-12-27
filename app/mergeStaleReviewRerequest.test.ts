@@ -8,6 +8,7 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
+import { assessorAcceptComment, reviewBodyHash, reviewBodyToken } from "./closerLookAssessor.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 import { headReviewConvergence } from "./prTermination.ts";
@@ -45,6 +46,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   }
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
+    // The finished assessor acceptances `loadStewardGrants` reads.
+    source: () => ({ db: { all: () => stores["closer_look_assessments"] ?? [] } }),
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
@@ -140,7 +143,7 @@ function githubFetch(fx: {
         fx.comments.push(String(JSON.parse(String(init.body)).body));
         return json({ id: fx.comments.length }, 201);
       }
-      return json(fx.comments.map((body, i) => ({ id: i + 1, body, user: { login: "x" }, created_at: "2026-11-23T16:00:00Z" })));
+      return json(fx.comments.map((body, i) => ({ id: i + 1, body, user: { login: "x" }, author_association: "OWNER", created_at: "2026-11-23T16:00:00Z" })));
     }
     if (/\/pulls\/\d+\/reviews$/.test(u.pathname)) {
       if (fx.reviewsStatus) return json({}, fx.reviewsStatus);
@@ -441,6 +444,31 @@ test("#2051: a head-current review converges only without open findings or with 
   assertEquals(await read(LOOK), "findings", "a steward's grant is re-read, not cached");
   stores["merges"] = [row("human-assessment", NEW_HEAD)];
   assertEquals(await read(LOOK), "converged");
+});
+
+test("#2051: an assessor acceptance clears only the review body it assessed, and carries over a clean rebase", async () => {
+  const LOOK = "### \u{1F535} Needs a closer look\n\nThe retry may double-write.";
+  const NEWER = "### \u{1F535} Needs a closer look\n\nThe cache is never invalidated.";
+  const KEY = "o/r#1856";
+  const read = (data: DataLayer, reviewBody: string, over = {}) =>
+    withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, reviewBody, comments: [], ...over }, () => headReviewConvergence(data, KEY, "o/r", 1856, "tok", NEW_HEAD));
+  const audit = setup();
+  audit.stores["merges"] = [{ id: 1, pr_key: KEY, outcome: "assessment-accepted", method: "closer-look-assessor", detail: `accepted [head ${NEW_HEAD}] ${reviewBodyToken(reviewBodyHash(LOOK))}` }];
+  assertEquals(await read(audit.data, LOOK), "converged");
+  assertEquals(await read(audit.data, NEWER), "findings", "a newer review on the same commit is a new verdict");
+
+  const accept = (head: string) => assessorAcceptComment({ prKey: KEY, head, reason: "Bounded cost.", followUpUrl: "https://github.com/o/r/issues/1" });
+  const exact = setup();
+  exact.stores["closer_look_assessments"] = [{ head_sha: NEW_HEAD, review_hash: reviewBodyHash(LOOK) }];
+  assertEquals(await read(exact.data, LOOK, { comments: [accept(NEW_HEAD)] }), "converged");
+  assertEquals(await read(exact.data, NEWER, { comments: [accept(NEW_HEAD)] }), "findings");
+
+  const carried = setup();
+  carried.stores["closer_look_assessments"] = [{ head_sha: OLD_HEAD, review_hash: reviewBodyHash(LOOK) }];
+  const same = "@@ -1 +1 @@\n-x\n+y";
+  const from = OLD_HEAD.slice(0, 7); // the acceptance line names the short sha
+  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "converged");
+  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: `${same}2` } }), "findings");
 });
 
 test("#2051: summary-only findings on a kept draft go back to convergence, never to promotion", async () => {
