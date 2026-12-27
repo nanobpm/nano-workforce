@@ -102,3 +102,37 @@ test("record-trial-merge escalation names regressed, unclassified and inherited 
     assertEquals(text.indexOf("e2e") < text.indexOf("lint") && text.indexOf("lint") < text.indexOf('"check":"build"'), true);
   }
 });
+
+const diagnosed = {
+  failing: ["build"],
+  regressed: ["build"],
+  inherited: [],
+  inheritedHeads: [],
+  remediation: "build-order",
+  remediationTarget: "o/r#1",
+  waveOpenHeads: [{ repo: "o/r", prNumber: 1 }, { repo: "o/r", prNumber: 2 }],
+};
+
+test("record-trial-merge auto-fixes a diagnosed failure and clears the diagnosis", async () => {
+  const { out } = await run(diagnosed);
+  assertEquals([out.trialMergeRed, out.trialMergeAutoFix, out.trialFixWave, out.trialFixTarget], [true, true, 1, "o/r#1"]);
+  assertEquals([out.remediation, out.remediationTarget], [null, null]);
+});
+
+for (const [name, vars] of [
+  ["an undiagnosed failure", { remediation: undefined }],
+  ["an agent SLA timeout", { agentSlaJobType: "senior:trial-merge" }],
+  ["an invalid verdict", { result: "green-ish" }],
+] as const) {
+  test(`record-trial-merge asks the human without a fix attempt on ${name}`, async () => {
+    const { out } = await run({ ...diagnosed, ...vars });
+    assertEquals([out.trialMergeRed, out.trialMergeAutoFix], [true, false]);
+  });
+}
+
+test("record-trial-merge asks the human when the rerun after a fix is still red, naming the fix", async () => {
+  const { out, row } = await run({ ...diagnosed, trialFixWave: 1, trialFixSummary: "Automatic fix was pushed" });
+  assertEquals(out.trialMergeAutoFix, false);
+  assertEquals(String(row.summary).includes("Automatic fix was pushed"), true);
+  assertEquals(String(out.question).includes("Automatic fix was pushed"), true);
+});

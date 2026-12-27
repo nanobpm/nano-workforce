@@ -209,14 +209,14 @@ app emits, then put it to work:
 c8ctl nano hire \
   --name fleet \
   --rank senior \
-  --capabilities pr-review plan plan-review feature trial-merge fix-ci rebase retro \
+  --capabilities pr-review plan plan-review feature trial-merge integration-fix fix-ci rebase retro \
   --command 'copilot -p - --allow-all-tools' \
   --model <your-model>
 
 c8ctl nano work fleet         # polls every senior:* agent task below until Ctrl-C
 ```
 
-`--rank senior` × those eight capabilities subscribes the worker to exactly the agent
+`--rank senior` × those nine capabilities subscribes the worker to exactly the agent
 task types the four workflows emit (one `senior:<capability>` job type per
 capability):
 
@@ -227,6 +227,7 @@ capability):
 | `plan-review` | `senior:plan-review` | `plan-fanout` | Review the plan before fan-out |
 | `feature` | `senior:feature` | `plan-fanout` | Implement one planned task → open a PR |
 | `trial-merge` | `senior:trial-merge` | `plan-fanout` | Integration gate: trial-merge a wave, catch semantic conflicts CI can't see |
+| `integration-fix` | `senior:integration-fix` | `integration-fix` | Fix a mechanical trial-merge failure (build order, lockfile drift, missing script) once, before a human is asked |
 | `fix-ci` | `senior:fix-ci` | `merge-loop` | Green a `blocked` PR's failing checks |
 | `rebase` | `senior:rebase` | `merge-loop` | Bring a conflicting PR up to date with its base (merge or rebase, per the repo's conflict strategy) |
 | `retro` | `senior:retro` | `retro` | Synthesize a finished epic's learnings and promote the recurring ones |
@@ -254,7 +255,7 @@ Already have a narrower worker? Extend it in place instead of re-hiring — this
 the roles onto the profile, then restart its worker:
 
 ```sh
-c8ctl nano assign <name> pr-review plan plan-review feature trial-merge fix-ci rebase retro
+c8ctl nano assign <name> pr-review plan plan-review feature trial-merge integration-fix fix-ci rebase retro
 ```
 
 ---

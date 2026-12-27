@@ -32,6 +32,7 @@ import type { DataLayer } from "@nanobpm/urban";
 export const AGENT_SLA_JOB_TYPES: readonly string[] = [
   "senior:feature", // implement-cell
   "senior:trial-merge", // merge-cell
+  "senior:integration-fix", // integration-fix cell (be_fix_agent_sla)
   "senior:conformance", // retro conformance
   "senior:retro", // retro synthesize
   "senior:fix-ci", // merge-loop CI-fix cell (be_fixci_sla)

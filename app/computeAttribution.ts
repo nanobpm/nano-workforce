@@ -53,6 +53,7 @@ const STAGE_BY_PROCESS: Record<string, ComputeStage> = {
   "converge-cell": "review",
   "followup-review": "review",
   "merge-cell": "merge",
+  "integration-fix": "merge",
   "merge-loop": "merge",
   retro: "retro",
   "escalation-steward": "escalation",
