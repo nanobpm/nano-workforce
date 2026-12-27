@@ -118,6 +118,42 @@ test("issue #890 review: an envelope the search clipped is re-read in full, and 
   }
 });
 
+test("issue #890 review: one failed read does not drop a recorded envelope, and the retries are bounded", async (t) => {
+  const row = env("7", { headSha: "abc", output: "x".repeat(20_000) });
+  const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
+  const marker: Row = { name: AGENT_RESULT_ATTEMPT_VAR, value: JSON.stringify("n#1"), isTruncated: false, scopeKey: "1" };
+  // The marker is visible throughout, so only the failure itself can justify another try.
+  const engineFailing = (failures: number, envelope: Row): PushEvidenceEngine => {
+    const ready = engineOf({ "7": "n#1" }, [envelope]);
+    return {
+      searchVariables: async (f) => {
+        if ((f as { name?: string }).name === AGENT_RESULT_ATTEMPT_VAR) return [marker] as never;
+        if (failures-- > 0) throw new Error("down");
+        return ready.searchVariables(f);
+      },
+    };
+  };
+  const clipped = { ...row, value: row.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" };
+  for (const [failures, expected, tries] of [[1, JSON.parse(row.value), 2], [Number.POSITIVE_INFINITY, undefined, 3]] as const) {
+    let reads = 0;
+    const full = async () => (++reads > failures ? row.value : undefined);
+    assertEquals((await bridgeAgentResult(engineFailing(0, clipped), "1", vars, 0, full))[AGENT_RESULT_ENVELOPE], expected, "full-value read");
+    assertEquals(reads, tries);
+    assertEquals((await bridgeAgentResult(engineFailing(failures, row), "1", vars, 0))[AGENT_RESULT_ENVELOPE], expected, "search");
+  }
+  // A read that fails only after a long timeout is not repeated: the job's lock must outlive the bridge.
+  let now = 0;
+  let slowReads = 0;
+  t.mock.method(Date, "now", () => now);
+  const slow = async () => {
+    slowReads++;
+    now += 10_000;
+    return undefined;
+  };
+  assertEquals((await bridgeAgentResult(engineFailing(0, clipped), "1", vars, 0, slow))[AGENT_RESULT_ENVELOPE], undefined);
+  assertEquals(slowReads, 1);
+});
+
 test("issue #890 review: withAgentResult reads a clipped envelope from the engine's single-variable endpoint", async (t) => {
   const row = env("7", { branch: "retro/o-r-1", output: "x".repeat(20_000) });
   const engine = engineOf({ "7": "n#1" }, [{ ...row, value: row.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" }]);

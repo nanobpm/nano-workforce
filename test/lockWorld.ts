@@ -3,6 +3,7 @@
 // the worker-level lock tests (app/repoLockConvergence.test.ts) and the engine-backed concurrency test
 // (app/convergenceLockEngine.test.ts) — one harness, not two divergent copies.
 import type { DatabaseSync } from "node:sqlite";
+import type { EngineClient } from "@nanobpm/urban";
 import { noopLog } from "./log.ts";
 import { freshData } from "./reconcileDb.ts";
 
@@ -12,7 +13,7 @@ type Publish = (m: { name: string; correlationKey?: string; variables?: Record<s
 
 /** Build the world. `engine` defaults to a double that records each published correlation key; pass a
  *  real engine (e.g. the testkit WASM engine) to route `lock-granted` to live process instances. */
-export function world(realEngine?: { publishMessage: Publish }) {
+export function world(realEngine?: { publishMessage: Publish; searchVariables?: EngineClient["searchVariables"] }) {
   const { data, raw } = freshData();
   raw.exec(`CREATE VIEW IF NOT EXISTS feature_runs__tracking AS SELECT *, status AS derived_status FROM feature_runs`);
   raw.exec(`CREATE VIEW IF NOT EXISTS plans__tracking AS SELECT *, status AS derived_status FROM plans`);
@@ -22,8 +23,12 @@ export function world(realEngine?: { publishMessage: Publish }) {
     published.push(String(m.correlationKey));
     if (realEngine) await realEngine.publishMessage(m);
   };
-  // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage is exercised.
-  const engine: any = realEngine ? { ...realEngine, publishMessage: recording } : { publishMessage: recording };
+  // biome-ignore lint/suspicious/noExplicitAny: engine double — only publishMessage and searchVariables are exercised.
+  const engine: any = {
+    publishMessage: recording,
+    // Spreading a real engine would drop its prototype methods, so forward by name (the agent-result bridge reads variables).
+    searchVariables: async (filter: Parameters<EngineClient["searchVariables"]>[0]) => (realEngine?.searchVariables ? realEngine.searchVariables(filter) : []),
+  };
   // A minimal `table()` surface over the same raw DB for the row-level writers (mark-merged, abandon).
   const table = (name: string, key: string) => {
     const where = (q: Record<string, unknown>) => {

@@ -29,7 +29,8 @@ export type FullVariableReader = (variableKey: string) => Promise<string | undef
 
 /** The `io.nanobpm.agentResult` envelope recorded by exactly the agent-task attempt tagged `attempt`,
  *  decoded; `undefined` unless one such attempt is visible with a readable envelope. The engine's search
- *  clips long values, and an envelope carries the whole transcript, so a clipped one is re-read in full. */
+ *  clips long values, and an envelope carries the whole transcript, so a clipped one is re-read in full.
+ *  Throws when a recorded envelope can't be read, so the caller can tell that from an absent one. */
 export async function attemptAgentResult(
   engine: PushEvidenceEngine,
   processInstanceKey: string,
@@ -45,6 +46,7 @@ export async function attemptAgentResult(
   const row = rows.find((r) => r.name === AGENT_RESULT_ENVELOPE && String(r.scopeKey) === scopeKey);
   if (row === undefined) return undefined;
   const raw: unknown = row.isTruncated ? await fetchFull(row.variableKey) : row.value;
+  if (raw === undefined) throw new Error(`the agent-result envelope of ${attempt} could not be read in full`);
   try {
     return typeof raw === "string" ? JSON.parse(raw) : raw;
   } catch {
@@ -85,6 +87,9 @@ export const AGENT_RESULT_ATTEMPT_VAR = "agentResultAttempt";
 
 const VISIBILITY_ATTEMPTS = 3;
 const VISIBILITY_WAIT_MS = 200;
+/** A failed read is retried only within this much elapsed time: a slow failure (a full-value read can take
+ *  10 s to time out) must not be repeated until the job's lock expires and the job runs twice. */
+const FAILED_READ_RETRY_BUDGET_MS = 5_000;
 
 async function attemptMarkerVisible(engine: PushEvidenceEngine, processInstanceKey: string, attempt: string): Promise<boolean> {
   const value = JSON.stringify(attempt);
@@ -98,7 +103,9 @@ async function attemptMarkerVisible(engine: PushEvidenceEngine, processInstanceK
  *  none when it can't be read, never a leftover from an earlier agent. The envelope is evidence and audit
  *  text, never required, so a failed lookup does not fail the job. The read model can lag: the attempt
  *  marker is written after the envelope, so until the marker is visible an absent envelope may just be
- *  unindexed and gets a short bounded wait; once it is visible, absent means the agent returned none. */
+ *  unindexed and gets a short bounded wait; once it is visible, absent means the agent returned none. A
+ *  read that FAILED says nothing about absence, so it is retried within the same bound,
+ *  unless the failure itself was slow. */
 export async function bridgeAgentResult<V extends object>(
   engine: PushEvidenceEngine | undefined,
   processInstanceKey: unknown,
@@ -109,6 +116,7 @@ export async function bridgeAgentResult<V extends object>(
   const attempt = AGENT_RESULT_ATTEMPT_VAR in variables ? variables[AGENT_RESULT_ATTEMPT_VAR] : undefined;
   if (typeof attempt !== "string" || attempt === "") return variables;
   let envelope: unknown;
+  const started = Date.now();
   for (let i = 0; engine && processInstanceKey != null && envelope === undefined && i < VISIBILITY_ATTEMPTS; i++) {
     if (i > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
     try {
@@ -117,7 +125,8 @@ export async function bridgeAgentResult<V extends object>(
       envelope = await attemptAgentResult(engine, String(processInstanceKey), attempt, fetchFull);
       if (caughtUp) break;
     } catch {
-      break; // An unreadable engine is no evidence.
+      // A failed read is not an absent envelope: try again. Out of tries or time, the result is no evidence.
+      if (Date.now() - started >= FAILED_READ_RETRY_BUDGET_MS) break;
     }
   }
   return { ...variables, [AGENT_RESULT_ENVELOPE]: envelope };
