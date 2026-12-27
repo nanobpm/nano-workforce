@@ -14,6 +14,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resetViewerLoginCache } from "../app/issueClaim.ts";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
+import { acquireRepoLock, releaseRepoLock } from "../app/repoLockStore.ts";
 import { type AdmitGithubState, admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
 
@@ -300,7 +301,10 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     await app.engine.completeUserTask(tasks[0].userTaskKey, { resolution: "cancel" });
     await app.settle();
     assert.equal(ran, 0, "a cancelled claim never runs the agent");
-    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `the cancel skips the step (flows: ${takenFlows(app).join(", ")})`);
+    // Issue #2017: the skipped step hands back the free target it had already claimed.
+    assert.deepEqual(state.assignees.get(7) ?? [], [], "the claim taken before the cancel is released");
+    assert.deepEqual(await claimStates(), ["7:released"]);
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clRel"), `the cancel skips the step (flows: ${takenFlows(app).join(", ")})`);
     assert.deepEqual(state.assignees.get(8), [OTHER]);
   });
 
@@ -320,7 +324,7 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     await app.engine.completeUserTask(tasks[0].userTaskKey, { resolution: "cancel" });
     await settleFully(app);
     assert.equal(ran, 0, "a cancelled claim never runs the agent");
-    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `one cancel skips the step without answering the other (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clRel"), `one cancel skips the step without answering the other (flows: ${takenFlows(app).join(", ")})`);
     assert.equal((await claimTasks()).length, 0, "the sibling target's warning is withdrawn");
   });
 
@@ -356,7 +360,7 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     assert.equal(ran, 0, "a cancelled claim never runs the agent");
     // PR #1792 review: the cancelled step ends `skipped` THROUGH the producer-contract gate (no required
     // emits here, so the skip satisfies it), never straight to the end.
-    assert.ok(takenFlows(app).includes("n0_clGw->n0_clSkipCt"), `the cancel evaluates the skip contract (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("n0_clGw->n0_clRel"), `the cancel releases the step's claims first (flows: ${takenFlows(app).join(", ")})`);
     assert.ok(takenFlows(app).includes("n0_clSkipCt->n0_gate"), `the cancel routes through the contract gate (flows: ${takenFlows(app).join(", ")})`);
     assert.ok(takenFlows(app).includes("n0_gate->n0_unlockGw"), `a contract-safe skip proceeds (flows: ${takenFlows(app).join(", ")})`);
     assert.deepEqual(state.assignees.get(7), [OTHER]);
@@ -386,11 +390,113 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     await app.engine.completeUserTask(task.userTaskKey, { resolution: "cancel" });
     await app.settle();
     const flows = takenFlows(app);
-    assert.ok(flows.includes("n0_clGw->n0_clSkipCt"), `the cancel evaluates the skip contract (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("n0_clGw->n0_clRel"), `the cancel releases the step's claims first (flows: ${flows.join(", ")})`);
     assert.ok(flows.includes("n0_clSkipCt->n0_gate"), `the cancel routes through the contract gate (flows: ${flows.join(", ")})`);
     assert.ok(!flows.includes("n0_gate->n0_unlockGw"), "a skip that strands the split never proceeds");
     const parked = (await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId);
     assert.ok(parked.some((id) => id?.endsWith("__contract") || id?.includes("__n0")), `parks on the producer-contract escalation (open: ${parked.join(", ")})`);
     assert.deepEqual(state.assignees.get(7), [OTHER]);
+  });
+
+  // Issue #2017: a step skipped while a sibling still waits on a human must not keep its claims — the graph
+  // is live, so the run-ended reconcile would leave the issue looking held.
+  const CLOSES_7_8 = "Deliver the full stated scope of owner/repo#7. Deliver the full stated scope of owner/repo#8. Closes owner/repo#7. Closes owner/repo#8.";
+  const HUMAN_SIBLING: DeliveryGraph["nodes"][number] = { id: "review", kind: "human", human: { prompt: "check the rollout" } };
+  const openTasks = async () => await app.engine.searchUserTasks({ state: "CREATED" });
+  const claimStates = async () =>
+    (await app.db.open().query<{ issue_number: number; run_key: string; state: string }>(`SELECT issue_number, run_key, state FROM issue_claims ORDER BY issue_number, run_key`)).map((r) => `${r.issue_number}:${r.state}`);
+
+  /** Start `graph` behind a queued exclusive run and wait for `count` lock-drain escalations. */
+  async function drainTasks(graph: DeliveryGraph, count = 1) {
+    assert.ok((await acquireRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "holder", mode: "shared" })).granted);
+    assert.equal((await acquireRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "excl", mode: "exclusive" })).granted, false);
+    const run = await runDeliveryGraph(app.engine, graph, { repository: "owner/repo", baseBranch: "main", lockDrainTimeout: "PT1M" });
+    assert.ok(run.ok, JSON.stringify(run));
+    await app.settle();
+    const drains = async () => (await openTasks()).filter((t) => t.elementId === "lock-drain-escalation");
+    for (let i = 0; i < 5 && (await drains()).length < count; i++) {
+      await app.advanceTime(61_000);
+      await app.settle();
+    }
+    const tasks = await drains();
+    assert.equal(tasks.length, count, `lock-drain escalations (flows: ${takenFlows(app).join(", ")})`);
+    return tasks;
+  }
+
+  test("delivery graph: abandoning the lock wait releases every claim of that step while a sibling still waits on a human (issue #2017)", async () => {
+    state.assignees.set(9, [US]);
+    const impl = closingStep(CLOSES_7_8).nodes[0];
+    const [drain] = await drainTasks({ name: "abandon graph", nodes: [impl, HUMAN_SIBLING], edges: [] });
+    assert.deepEqual([state.assignees.get(7), state.assignees.get(8)], [[US], [US]], "claimed before the lock wait");
+    await app.engine.completeUserTask(drain.userTaskKey, { resolution: "abandon" });
+    await settleFully(app);
+    assert.ok((await openTasks()).length > 0, "the sibling still waits on a human, so the graph is live");
+    assert.deepEqual([state.assignees.get(7) ?? [], state.assignees.get(8) ?? []], [[], []], `both claims are released (flows: ${takenFlows(app).join(", ")})`);
+    assert.deepEqual(await claimStates(), ["7:released", "8:released"]);
+    assert.deepEqual(state.assignees.get(9), [US], "an assignment this step never made is untouched");
+    const flows = takenFlows(app);
+    assert.ok(flows.includes("n0_ldMark->n0_clRel") && flows.includes("n0_clRel->n0_clSkipCt"), `released before the skip contract (flows: ${flows.join(", ")})`);
+  });
+
+  test("delivery graph: abandoning never removes an assignment the step did not add (issue #2017)", async () => {
+    state.assignees.set(7, [US]);
+    const impl = closingStep(CLOSES_7_8).nodes[0];
+    const [drain] = await drainTasks({ name: "abandon pre-assigned", nodes: [impl, HUMAN_SIBLING], edges: [] });
+    await app.engine.completeUserTask(drain.userTaskKey, { resolution: "abandon" });
+    await settleFully(app);
+    assert.deepEqual(state.assignees.get(7), [US], "assigned before the run: not ours to remove");
+    assert.deepEqual(state.assignees.get(8) ?? [], [], "the step's own claim is released");
+  });
+
+  test("delivery graph: an abandoned step keeps a claim another step of the graph also closes (issue #2017)", async () => {
+    const [a] = closingStep(CLOSES_7_8).nodes;
+    const [b] = closingStep("Deliver the full stated scope of Owner/Repo#7. Deliver the full stated scope of owner/repo#9. Closes Owner/Repo#7. Closes owner/repo#9.").nodes;
+    const tasks = await drainTasks({ name: "abandon shared", nodes: [{ ...a, id: "a" }, { ...b, id: "b" }], edges: [] }, 2);
+    // Abandon whichever step's claim added the shared assignment: its ledger row is the one a release would act on.
+    const owners = await app.db.open().query<{ run_key: string }>(`SELECT run_key FROM issue_claims WHERE issue_number = 7 AND state = 'held'`);
+    assert.equal(owners.length, 1, "one step added the shared assignment");
+    const [element, own, other] = owners[0].run_key.endsWith(":n0:lock") ? ["n0", 8, 9] : ["n1", 9, 8];
+    const mine: typeof tasks = [];
+    for (const t of tasks) {
+      const vars = await app.engine.searchVariables({ userTaskKey: t.userTaskKey, name: "nodeElement" });
+      if (vars.some((v) => String(v.value).includes(element))) mine.push(t);
+    }
+    assert.equal(mine.length, 1);
+    await app.engine.completeUserTask(mine[0].userTaskKey, { resolution: "abandon" });
+    await settleFully(app);
+    assert.deepEqual(state.assignees.get(7), [US], "the sibling still relies on the shared assignment");
+    assert.deepEqual(state.assignees.get(own) ?? [], [], "the abandoned step's unshared claim is released");
+    assert.deepEqual(state.assignees.get(other), [US], "the sibling's own claim is untouched");
+  });
+
+  test("delivery graph: Retry after an abandon re-claims the released issue before its agent runs (issue #2017)", async () => {
+    let atJob: string[] | undefined;
+    await app.engine.registerWorker("senior:feature", async () => {
+      atJob = [...(state.assignees.get(7) ?? [])];
+      return { status: "done", approved: true };
+    });
+    await app.engine.registerWorker("senior:yes", async () => ({ status: "done" }));
+    const [drain] = await drainTasks({
+      name: "abandon retry",
+      nodes: [
+        { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Deliver the full stated scope of owner/repo#7. Closes owner/repo#7." }, emits: [{ name: "approved", type: "boolean" }] },
+        { id: "yes", kind: "agent", agent: { jobType: "senior:yes" } },
+        { id: "no", kind: "agent", agent: { jobType: "senior:no" } },
+      ],
+      edges: [
+        { from: "impl", to: "yes", when: "impl.approved", equals: true },
+        { from: "impl", to: "no", when: "impl.approved", equals: false },
+      ],
+    });
+    await app.engine.completeUserTask(drain.userTaskKey, { resolution: "abandon" });
+    await settleFully(app);
+    assert.deepEqual(state.assignees.get(7) ?? [], [], "released while the skip contract waits on a human");
+    const contract = (await openTasks()).find((t) => t.elementId?.startsWith("delivery-human-task"));
+    assert.ok(contract, "the stranded split parks on the producer-contract escalation");
+    await releaseRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "holder" });
+    await releaseRepoLock(app.db, app.engine, { repo: "owner/repo", runKey: "excl" });
+    await app.engine.completeUserTask(contract.userTaskKey, { decision: "retry" });
+    await settleFully(app);
+    assert.deepEqual(atJob, [US], `re-claimed before the agent job (flows: ${takenFlows(app).join(", ")})`);
   });
 });
