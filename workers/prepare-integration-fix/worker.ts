@@ -4,10 +4,10 @@
 // cannot resolve safely is a refusal with a reason, never a failed job: the human decision is next.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { fetchBranchHead, fetchPrHead, isEpicBranch } from "../../app/github.ts";
-import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { repoEnvelopeVars } from "../../app/repoEnvelope.ts";
-import { EPIC_BASE_TARGET } from "../../app/trialMerge.ts";
+import { EPIC_BASE_TARGET } from "../../app/trialRemediation.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.prepare-integration-fix"];
@@ -64,7 +64,7 @@ export function makeHandler(deps: PrepareDeps): AppJobHandler<In, Record<string,
         ].join("\n"),
       };
     } catch (err) {
-      const reason = err instanceof Refusal ? err.message : "GitHub could not be read";
+      const reason = err instanceof Refusal ? err.message : `GitHub could not be read (${classifyGithubError(err).cause})`;
       app.log.warn("prepare-integration-fix: no automatic fix", { target: vars.trialFixTarget, err: String(err) });
       return { trialFixReady: false, trialFixRefusal: reason, trialFixBranch: null, trialFixHeadBefore: null };
     }

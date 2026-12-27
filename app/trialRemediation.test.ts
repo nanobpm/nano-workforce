@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { trialRemediation } from "./trialMerge.ts";
+import { trialRemediation } from "./trialRemediation.ts";
 
 const heads = [{ repo: "o/r", prNumber: 1 }, { repo: "o/r", prNumber: 2 }];
 const base = { remediation: "lockfile-drift", target: "o/r#2", heads, repo: "o/r", baseBranch: "epic/x", wave: 1, attemptedWave: null };

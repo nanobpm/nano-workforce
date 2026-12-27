@@ -15,8 +15,8 @@ import {
   trialInheritedOnly,
   trialMergeDecision,
   trialMergeTaskId,
-  trialRemediation,
 } from "../../app/trialMerge.ts";
+import { trialRemediation } from "../../app/trialRemediation.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordTrialMergeIn` in plan-fanout.bpmn) — ADR 0040.

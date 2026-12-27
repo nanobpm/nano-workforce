@@ -1390,7 +1390,8 @@ reads each open head and drops it from `waveOpenHeads` when `headHasRedRequiredC
 evaluated ahead of the draft verdict) holds, listing it in `trialMergeRedHeads`. The head still
 converges through `openedPrs`, where its own loop's `senior:fix-ci` round fixes it; an unreadable head
 stays in the trial. With fewer than two green heads left, the trial is skipped
-(`trialMergeSkipReason: "red-required-checks"`). 
+(`trialMergeSkipReason: "red-required-checks"`).
+
 **Auto-remediation (issue #1998).** On `suite-failed` the trial agent may also name a mechanical
 cause: `remediation` is one of `build-order`, `lockfile-drift` or `missing-script`, and
 `remediationTarget` is where the fix belongs (`epic-base`, or the owning PR as `owner/repo#N`).

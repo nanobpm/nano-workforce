@@ -6,7 +6,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { fetchBranchHead } from "../../app/github.ts";
-import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { noteTrialFixOutcome } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -26,12 +26,14 @@ async function failureOf(vars: In, branchHead: typeof fetchBranchHead): Promise<
   if (str(vars.trialFixStatus) !== "fixed") return `the agent could not fix it${said ? `: ${said}` : ""}`;
   const branch = str(vars.trialFixBranch);
   let head: string | null = null;
+  let cause = "not-found";
   try {
     head = branch ? await branchHead(vars.trialFixRepo, branch, process.env.GITHUB_TOKEN ?? "") : null;
-  } catch {
+  } catch (err) {
     // Unreadable is not proof of a push: fall through to the human decision.
+    cause = classifyGithubError(err).cause;
   }
-  if (head === null) return `the agent reported a fix, but branch ${branch ?? "(unknown)"} could not be read`;
+  if (head === null) return `the agent reported a fix, but branch ${branch ?? "(unknown)"} could not be read (${cause})`;
   return head === vars.trialFixHeadBefore ? `the agent reported a fix, but branch ${branch} gained no commit` : null;
 }
 

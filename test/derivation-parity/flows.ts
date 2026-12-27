@@ -401,4 +401,12 @@ export const PORTS: readonly PortEntry[] = [
       "@nanobpm/workflow `defineFlow` with whole-model parity (its ioMappings and task headers " +
       "need a faithful port).",
   },
+  {
+    model: "integration-fix",
+    blockedReason:
+      "blocked (agent-task marker + SLA scope): single top-level start/end, but its " +
+      "`senior:integration-fix` task carries the <zeebe:agentDefinition agentType=\"external\" /> " +
+      "marker and runs in an activation-anchored SLA subProcess bounded by an interrupting " +
+      "conditional boundary event (issue #1161), none of which defineFlow can express.",
+  },
 ];
