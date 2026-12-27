@@ -69,7 +69,7 @@ import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { TERMINAL_STATUSES } from "../../app/delivery.ts";
-import { keepsDraftUntilConverged, mergeGateState } from "../../app/draftUntilConverged.ts";
+import { keepsDraftUntilConverged, mergeGateState, missingPostReadyChecks } from "../../app/draftUntilConverged.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -909,8 +909,9 @@ export function requiredChecksGate<T extends Parameters<typeof requiredChecksVer
   if (keepsDraftUntilConverged(protocol) && state.isDraft === true) return state;
   const gated = mergeGateState(state, protocol);
   if (gated === null) return null;
-  if (requiredChecksVerdict(gated, protocol) === "pass") return state;
-  const names = protocol.requiredChecks.map((c) => c.name);
+  const missing = missingPostReadyChecks(state, protocol);
+  if (missing.length === 0 && requiredChecksVerdict(gated, protocol) === "pass") return state;
+  const names = protocol.requiredChecks.length > 0 ? protocol.requiredChecks.map((c) => c.name) : missing;
   return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
 }
 

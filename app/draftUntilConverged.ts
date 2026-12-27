@@ -7,6 +7,7 @@
 // in app/github.ts and app/mergeStage.ts.
 
 import type { PrState } from "./github.ts";
+import { appCanMeetRequirement, requiredGateConclusions } from "./githubRequiredChecks.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
 
 /** Pure: does this repo keep first-push drafts in draft until review converges? Off unless declared. */
@@ -14,24 +15,62 @@ export function keepsDraftUntilConverged(protocol: Pick<MergeProtocol, "draftUnt
   return protocol?.draftUntilConverged === true;
 }
 
-/** The part of a rollup entry that dates a run against the ready transition. */
+/** The part of a rollup entry that identifies a run and dates it against the ready transition. */
 export interface DatedRun {
+  /** Set on a CheckRun; a commit status has only `context`. */
+  name?: string;
+  context?: string;
   event?: string;
+  appId?: number;
   /** `checkSuite.createdAt`: when the workflow run was TRIGGERED. A rerun keeps its suite, and with it
    * the draft-era event payload, so this (not `startedAt`) tells which PR state the run saw. */
   suiteCreatedAt?: string;
 }
 
-const PR_EVENTS: ReadonlySet<string> = new Set(["pull_request", "pull_request_target"]);
+/** A check gate whose draft-era run has no post-ready replacement yet. */
+export interface AwaitedGate {
+  name: string;
+  appId?: number;
+}
 
-/** Pure: was this run triggered by a pull-request event BEFORE the PR was last marked ready? Runs of other
- * events (push, dynamic) and status contexts don't depend on the draft flag. A pull-request run with no
- * readable trigger time counts as pre-ready (fail closed). */
+const PR_EVENTS: ReadonlySet<string> = new Set(["pull_request", "pull_request_target"]);
+/** The GitHub App id of GitHub Actions. Its runs always have a triggering event. */
+const GITHUB_ACTIONS_APP_ID = 15368;
+
+const eventOf = (run: DatedRun): string => (run.event ?? "").trim().toLowerCase();
+
+/** Pure: can the PR's draft flag have shaped this run? Not for a commit status, a run of a known other event
+ * (push, dynamic), or a run of another app than Actions, which has no workflow event and is not started by
+ * the ready transition. A CheckRun of unknown provenance counts as a pull-request run (fail closed). */
+function dependsOnDraft(run: DatedRun): boolean {
+  if (!run.name && run.context) return false;
+  const event = eventOf(run);
+  if (event !== "") return PR_EVENTS.has(event);
+  return run.appId === undefined || run.appId === GITHUB_ACTIONS_APP_ID;
+}
+
+/** Pure: may this run date from BEFORE the PR was last marked ready? Only runs that depend on the draft flag
+ * qualify, and one with no readable trigger time counts as pre-ready (fail closed). */
 export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
-  if (!PR_EVENTS.has((run.event ?? "").trim().toLowerCase())) return false;
+  if (!dependsOnDraft(run)) return false;
   const triggered = Date.parse(run.suiteCreatedAt ?? "");
   const ready = Date.parse(lastReadyAt);
   return Number.isNaN(triggered) || Number.isNaN(ready) || triggered < ready;
+}
+
+/** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run counts). `awaited`
+ * are the draft-era gates with no post-ready run of the same name, event and app. A same-named run of another
+ * event (push) is a different gate and never replaces one. */
+export function splitAtReady<R extends DatedRun>(runs: R[], lastReadyAt: string | null, nameOf: (run: R) => string): { kept: R[]; awaited: AwaitedGate[] } {
+  if (lastReadyAt === null) return { kept: runs, awaited: [] };
+  const kept = runs.filter((r) => !isPreReadyRun(r, lastReadyAt));
+  const replacements = kept.filter(dependsOnDraft);
+  const agree = <T>(a: T | undefined, b: T | undefined) => a === undefined || b === undefined || a === b;
+  const awaited = runs
+    .filter((r) => isPreReadyRun(r, lastReadyAt))
+    .filter((r) => !replacements.some((k) => nameOf(k) === nameOf(r) && agree(eventOf(k) || undefined, eventOf(r) || undefined) && agree(k.appId, r.appId)))
+    .map((r) => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) }));
+  return { kept, awaited };
 }
 
 /** Pure: the state the merge gate judges. For a repo without the policy, and for a draft, it is `s` itself.
@@ -41,7 +80,7 @@ export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
 export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: MergeProtocol): S | null {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft) return s;
   if (!s.postReadyChecks) return null;
-  const { preReadyCheckNames: _dropped, ...checks } = s.postReadyChecks;
+  const { awaitedGates: _awaited, ...checks } = s.postReadyChecks;
   return { ...s, ...checks };
 }
 
@@ -49,15 +88,23 @@ export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: Merg
  * GitHub) names them; with no such list every check that ran on the draft is expected to run again. */
 export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft || !s.postReadyChecks) return [];
-  const present = new Set(s.postReadyChecks.presentCheckNames);
-  const required = requiredNames(protocol);
-  return s.postReadyChecks.preReadyCheckNames.filter((n) => !present.has(n) && (required === null || required.has(n)));
+  const declared = protocol?.requiredChecks ?? [];
+  const github = protocol?.githubRequiredChecks ?? [];
+  const counts = (g: AwaitedGate): boolean => {
+    if (declared.length > 0) return declared.some((c) => c.name === g.name);
+    return github.length === 0 || github.some((c) => c.name === g.name && appCanMeetRequirement(c, g.appId));
+  };
+  return [...new Set(s.postReadyChecks.awaitedGates.filter(counts).map((g) => g.name))];
 }
 
-function requiredNames(protocol?: MergeProtocol): Set<string> | null {
+/** The gate conclusions a red check is judged on: those of the required checks when the repo (or GitHub)
+ * names them, else all of them. GitHub's requirements are matched app-aware, as at the merge gate. */
+function judgedConclusions(s: PrState, protocol?: MergeProtocol): string[] {
   const declared = protocol?.requiredChecks ?? [];
-  const names = (declared.length > 0 ? declared : (protocol?.githubRequiredChecks ?? [])).map((c) => c.name);
-  return names.length > 0 ? new Set(names) : null;
+  const github = protocol?.githubRequiredChecks ?? [];
+  if (declared.length > 0) return declared.flatMap((c) => s.checkGateConclusions[c.name] ?? []);
+  if (github.length > 0) return github.flatMap((c) => requiredGateConclusions(s, c));
+  return Object.values(s.checkGateConclusions).flat();
 }
 
 /** Conclusions that are a real defect on a draft head. CANCELLED/STALE are left out: marking the PR ready
@@ -71,10 +118,7 @@ const DRAFT_RED: ReadonlySet<string> = new Set(["FAILURE", "TIMED_OUT", "ACTION_
  *    the run the promotion starts is the one the merge gate requires. */
 export function convergedDraftVerdict(s: PrState, protocol?: MergeProtocol): "conflict" | "blocked" | "review-threads" | "waiting" | "promote" {
   if (s.mergeStateStatus === "DIRTY") return "conflict";
-  const required = requiredNames(protocol);
-  const red = Object.entries(s.checkGateConclusions).some(
-    ([name, gates]) => (required === null || required.has(name)) && gates.some((g) => DRAFT_RED.has(g.toUpperCase())),
-  );
+  const red = judgedConclusions(s, protocol).some((g) => DRAFT_RED.has(g.toUpperCase()));
   if (red) return "blocked";
   if (!s.mergeStateStatus || s.mergeStateStatus === "UNKNOWN") return "waiting";
   if (s.unresolvedThreads < 0) return "waiting";

@@ -10,6 +10,7 @@ import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
+import { headReviewConvergence } from "./prTermination.ts";
 import { pollMerges } from "./mergeStage.ts";
 import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS } from "./reviewStage.ts";
 
@@ -82,18 +83,20 @@ function githubFetch(fx: {
   comments?: string[];
   commentPostStatus?: number;
   /** Issue #2051: serve the PR as an nwf first-push draft and the repo with this merge protocol. */
-  draft?: { protocol: Record<string, unknown>; ready: number };
+  draft?: { protocol: Record<string, unknown> | null; ready: number; onReady?: () => void };
+  reviewBody?: string;
 }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
     const json = (obj: unknown, status = 200) =>
       Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } }));
-    if (fx.draft && u.pathname.endsWith("/contents/.github/merge-protocol.json")) return json(fx.draft.protocol);
+    if (fx.draft && u.pathname.endsWith("/contents/.github/merge-protocol.json")) return fx.draft.protocol === null ? json({}, 502) : json(fx.draft.protocol);
     if (fx.draft && u.pathname.endsWith("/contents/AGENTS.md")) return json({}, 404);
     if (fx.draft && u.pathname === "/graphql") {
       const q = String(init?.body);
       if (q.includes("markPullRequestReadyForReview")) {
         fx.draft.ready++;
+        fx.draft.onReady?.();
         return json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
       }
       if (!q.includes("reviewThreads")) return json({ data: { repository: { pullRequest: { id: "PR_1", body: "x\n<!-- nwf:first-push-draft -->", timelineItems: { nodes: [] } } } } });
@@ -137,7 +140,7 @@ function githubFetch(fx: {
       return json(
         fx.reviewCommit === null
           ? []
-          : [{ id: 1, user: { login: "copilot-pull-request-reviewer[bot]" }, body: "Approval recommended", commit_id: fx.reviewCommit, state: "COMMENTED" }],
+          : [{ id: 1, user: { login: "copilot-pull-request-reviewer[bot]" }, body: fx.reviewBody ?? "Approval recommended", commit_id: fx.reviewCommit, state: "COMMENTED" }],
       );
     }
     if (/\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(u.pathname)) {
@@ -390,7 +393,7 @@ test("PR #1502 review: an UNRECORDED scoped decision (comment POST fails) defers
 test("#2051: the merge poller asks for a current review on a kept draft, then promotes it exactly once", async () => {
   const { data, stores, engine, messages } = setup();
   Object.assign(stores["pull_requests"][0], { pr_key: "o/kept#1856", repo: "o/kept" });
-  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0 };
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0, onReady: () => assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD, "recorded before the mutation") };
   const posts: string[] = [];
   await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, draft }, () => pollMerges(data, engine, "tok"));
   assertEquals([posts.length, draft.ready], [1, 0]);
@@ -402,4 +405,48 @@ test("#2051: the merge poller asks for a current review on a kept draft, then pr
   assertEquals([posts.length, draft.ready], [1, 1]);
   assertEquals(messages.length, 0);
   assertEquals(stores["pull_requests"][0].status, "waiting_merge");
+});
+
+test("#2051: an unreadable policy leaves the draft alone", async () => {
+  const { data, stores, engine, messages } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/unread#1856", repo: "o/unread" });
+  const draft = { protocol: null, ready: 0 };
+  await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, draft }, () => pollMerges(data, engine, "tok"));
+  assertEquals([draft.ready, messages.length], [0, 0]);
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge");
+});
+
+test("#2051: a head-current review converges only without open findings or with an acceptance for this head", async () => {
+  const { data, stores } = setup();
+  const read = (reviewBody: string, over = {}) =>
+    withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, reviewBody, comments: [], ...over }, () => headReviewConvergence(data, "o/r#1856", "o/r", 1856, "tok"));
+  const LOOK = "### \u{1F535} Needs a closer look";
+  assertEquals(await read("Approval recommended"), "converged");
+  assertEquals(await read("### \u{1F7E1} Changes recommended"), "findings");
+  assertEquals(await read("Approval recommended", { reviewCommit: OLD_HEAD }), "stale");
+  assertEquals(await read("Approval recommended", { reviewsStatus: 502 }), "unknown");
+  assertEquals(await read(LOOK), "findings");
+  const row = (method: string, head: string) => ({ id: 1, pr_key: "o/r#1856", outcome: "assessment-accepted", method, detail: `accepted [head ${head}]` });
+  stores["merges"] = [row("human-assessment", OLD_HEAD)];
+  assertEquals(await read(LOOK), "findings");
+  stores["merges"] = [row("steward-assessment", NEW_HEAD)];
+  assertEquals(await read(LOOK), "findings", "a steward's grant is re-read, not cached");
+  stores["merges"] = [row("human-assessment", NEW_HEAD)];
+  assertEquals(await read(LOOK), "converged");
+});
+
+test("#2051: summary-only findings on a kept draft go back to convergence, never to promotion", async () => {
+  const { data, stores, engine } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/kept2#1856", repo: "o/kept2" });
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0 };
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, draft, reviewBody: "### \u{1F7E1} Changes recommended" }, () => pollMerges(data, engine, "tok"));
+  } finally {
+    console.log = log;
+  }
+  assertEquals(draft.ready, 0);
+  assertEquals(lines.some((l) => l.includes("draft until converged -> review-findings")), true);
 });

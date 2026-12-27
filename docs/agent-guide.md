@@ -387,7 +387,7 @@ later review round pays for a full CI run. Set `"draftUntilConverged": true` in 
 `merge-protocol` descriptor to keep the draft until review converges:
 
 - Review rounds run on the draft. Copilot reviews are requested on the draft as usual.
-- When the review is current and no thread is open, the app marks the PR ready once. A review-only run
+- When the review is current with no open finding and no thread is open, the app marks the PR ready once. A review-only run
   does this when it converges; otherwise the merge stage does it. A conflict, a red required check or an
   open thread is handled first, still as a draft. A draft a person converted is never marked ready.
 - The PR merges only on checks that were triggered **after** it was last marked ready. A check that only

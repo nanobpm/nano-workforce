@@ -1056,12 +1056,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   protocol (`app/draftUntilConverged.ts`), `pr.progress-check` does not promote the first-push
   draft at the review park. The merge poller routes that draft (`routeConvergedDraft`): a human
   hold parks it; a conflict, a red required check or an open thread takes its ordinary arm;
-  otherwise it needs a head-current review and is marked ready once, recording
-  `fresh_head_run_head` so the fresh-head-run nudge does not start CI twice. A review-only run is
+  otherwise it needs a head-current review with no open finding (`headReviewConvergence`; summary-only
+  findings go back to convergence) and is marked ready once, recording `fresh_head_run_head` first
+  so the fresh-head-run nudge does not start CI twice. An unreadable policy leaves the draft alone. A review-only run is
   promoted by `pr.finalize`. For the ready PR, `classifyMergeability` judges only the runs whose
   check suite was created after the last `ReadyForReviewEvent`: a draft-era run counts as not yet
-  run, and an unreadable transition is `waiting`. A post-ready head gets a fresh CI run only once
-  its review is current. The stall-probe defers such a draft as an ordinary stall round.
+  run until the same gate (name, event and app) runs again, a check run of unknown origin counts as
+  draft-era, and an unreadable transition is `waiting`. A post-ready head gets a fresh CI run only
+  once its review has converged, and only from the app (never from the fix-ci or rebase agent). The stall-probe defers such a draft as an ordinary stall round.
 - **Rebase failure classification (#1700)** — every failed or SLA-expired
   `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies
   the failure from worker evidence (`never-activated`, `missing-workspace`,

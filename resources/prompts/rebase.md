@@ -72,7 +72,7 @@ not a human decision**:
 5. If the repo's merge protocol says pushes don't re-run CI, produce a fresh head run as it documents
    (e.g. `gh pr ready <prNumber> --repo <repo>` on a draft the app opened, or close+reopen). Never mark
    ready a draft a person converted: that is a merge hold. If the protocol sets
-   `draftUntilConverged: true`, leave any draft as it is: the app marks it ready.
+   `draftUntilConverged: true`, skip this step, draft or not: the app starts CI once the new head is reviewed.
 
 ## Operator resolution instructions
 

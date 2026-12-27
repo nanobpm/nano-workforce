@@ -8,18 +8,22 @@ import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
 import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
+import { loadStewardGrants } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { CREATE_TAG_SETTLE_MS, findTaggedInstances } from "./engineCreate.ts";
-import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError } from "./github.ts";
+import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError, parseReviewOpenFindings, reconcileReviewOpenFindings } from "./github.ts";
+import { acceptanceFor, isAssessmentOnly } from "./humanAssessment.ts";
+import { listIssueComments } from "./issuePrLink.ts";
 import { retireHandedOffMergeLoop } from "./mergeStage.ts";
+import { isAgentAttributedThread } from "./operatorFeedback.ts";
 import { planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { clearRollbackPending, creatingIntent, ensurePr, MERGE_CREATE_TAG_VARIABLE, type PullRequest, parseCreatingIntent, prs, prsTracking } from "./prSubmit.ts";
 import { type RebaseReviewDecision, rebaseReviewDecision, reviewVerdictClean } from "./rebaseReviewCarry.ts";
 import { releasePrRunLock, withRepoLocksOf } from "./repoLockStore.ts";
 import { FINALIZED_BASE_STATUSES, RETIRE_REASON_MARK, readCurrentHead, retireTerminalReviewWait } from "./reviewStage.ts";
-import { isReviewMissingOrStale } from "./reviewWait.ts";
+import { isReviewMissingOrStale, parseReviewHead } from "./reviewWait.ts";
 import { serialTx } from "./serialTx.ts";
 import { MERGE_PROCESS_ID, now } from "./serviceConfig.ts";
 
@@ -507,7 +511,7 @@ export async function headReviewState(
   token: string,
 ): Promise<
   | { kind: "stale"; head: string; scoped?: Extract<RebaseReviewDecision, { kind: "scoped" }> }
-  | { kind: "current" }
+  | { kind: "current"; head: string; body: string | null }
   | { kind: "carried" }
   | { kind: "unknown" }
 > {
@@ -516,7 +520,7 @@ export async function headReviewState(
     readCurrentHead(repo, number, token).catch(() => null),
   ]);
   if (review === null || !head) return { kind: "unknown" };
-  if (!isReviewMissingOrStale(review.commitId, head)) return { kind: "current" };
+  if (!isReviewMissingOrStale(review.commitId, head)) return { kind: "current", head, body: review.body ?? null };
   // Issue #1497 / PR #1502 review: a head moved only by a clean rebase keeps its converged verdict, so
   // asking for a fresh review here would start the very round the carry avoids. The SAME canonical
   // decision `pr.merge` applies (CI-green is still re-verified there at land time); any doubt asks.
@@ -528,4 +532,39 @@ export async function headReviewState(
   }).catch((): RebaseReviewDecision => ({ kind: "none" }));
   if (decision.kind === "carried") return { kind: "carried" };
   return decision.kind === "scoped" ? { kind: "stale", head, scoped: decision } : { kind: "stale", head };
+}
+
+/** Issue #2051: has review CONVERGED on the PR's current head? Stricter than {@link headReviewState}: a
+ * head-current review must also have no open finding, judged by the same rules as the converge gate and the
+ * merge backstop (findings reconciled with live threads; a "Needs a closer look" verdict cleared by an
+ * acceptance for this head). `findings` belongs back in convergence; `unknown` (a failed read) must wait. */
+export async function headReviewConvergence(
+  data: DataLayer,
+  prKey: string,
+  repo: string,
+  number: number,
+  token: string,
+): Promise<"converged" | "findings" | "stale" | "unknown"> {
+  try {
+    const state = await headReviewState(repo, number, token);
+    if (state.kind === "carried") return "converged";
+    if (state.kind !== "current") return state.kind;
+    if (parseReviewOpenFindings(state.body).length === 0) return "converged";
+    const threads = await fetchReviewThreads(repo, number, token);
+    if (threads === null) return "unknown";
+    const reviewerThreads = threads.filter((t) => !isAgentAttributedThread(t));
+    const findings = reconcileReviewOpenFindings(state.body, reviewerThreads);
+    if (findings.length === 0) return "converged";
+    if (!isAssessmentOnly(findings, reviewerThreads)) return "findings";
+    // A human answer in the merge loop is recorded as an audit row; every other acceptance is a comment.
+    // A steward's row is not proof on its own: its grant is live and re-read below.
+    const rows = await data.table<{ pr_key: string; outcome: string | null; method: string | null; detail: string | null }>("merges", "id").find({ pr_key: prKey });
+    if (rows.some((r) => r.outcome === "assessment-accepted" && r.method !== "steward-assessment" && parseReviewHead(r.detail) === state.head)) return "converged";
+    const comments = await listIssueComments(repo, number, token);
+    if (comments === null) return "unknown";
+    const accepted = await acceptanceFor(comments, state.head, githubAssessmentCarryReader(repo, number, token), await loadStewardGrants(data, prKey));
+    return accepted.kind === "exact" || accepted.kind === "carried" ? "converged" : "findings";
+  } catch {
+    return "unknown";
+  }
 }

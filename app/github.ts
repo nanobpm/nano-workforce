@@ -14,9 +14,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
-import { isPreReadyRun, mergeGateState, missingPostReadyChecks } from "./draftUntilConverged.ts";
+import { type AwaitedGate, mergeGateState, missingPostReadyChecks, splitAtReady } from "./draftUntilConverged.ts";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
+import { GITHUB_PASSING_CONCLUSIONS, requiredGateConclusions } from "./githubRequiredChecks.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
@@ -1810,9 +1811,9 @@ export interface PrState {
    * problem (issue #921). */
   unresolvedThreads: number;
   /** Issue #2051: the same check fields derived from the runs triggered since the PR was last marked ready,
-   * plus the names of the checks that ran before it. Consumed only through `mergeGateState`, for a repo that
+   * plus the draft-era gates that have not run again since. Consumed only through `mergeGateState`, for a repo that
    * opted in to `draftUntilConverged`. Absent = the ready transition is unread (always so in token mode). */
-  postReadyChecks?: HeadCheckFields & { preReadyCheckNames: string[] };
+  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[] };
 }
 
 /** The per-check fields {@link headCheckFields} derives from one rollup. */
@@ -1884,9 +1885,8 @@ function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
 /** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
 function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
   if (lastReadyAt === undefined) return {};
-  const pre = lastReadyAt === null ? [] : rollup.filter((c) => isPreReadyRun(c, lastReadyAt));
-  const dropped = new Set(pre);
-  return { postReadyChecks: { ...headCheckFields(rollup.filter((c) => !dropped.has(c))), preReadyCheckNames: allCheckNames(pre) } };
+  const { kept, awaited } = splitAtReady(rollup, lastReadyAt, checkKey);
+  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited } };
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -3675,9 +3675,6 @@ export interface GithubRequiredCheck {
   appUnknown?: boolean;
 }
 
-/** Conclusions GitHub itself treats as satisfying a required status check. */
-const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
-
 /** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
  * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
  * It only ever answers `blocked` (a GitHub-required check settled red on the head → fix-ci) or
@@ -3689,25 +3686,8 @@ export function githubRequiredChecksVerdict(
   githubRequired: readonly GithubRequiredCheck[],
 ): "blocked" | "pass" {
   if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
-  for (const { name, appId, appUnknown } of githubRequired) {
-    const apps = s.checkGateApps?.[name] ?? [];
-    const gates = s.checkGateConclusions[name] ?? [];
-    if (appUnknown && appId === undefined) {
-      const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
-      if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
-      continue;
-    }
-    for (let i = 0; i < gates.length; i++) {
-      // An app-pinned requirement is matched by name AND app (PR #1396): a run KNOWN to be another
-      // app's neither satisfies nor blocks it. A run whose app is unknown may be the pinned app's, so a
-      // red one still blocks (fail closed). Every run is checked — no green run ever satisfies it.
-      const app = apps[i];
-      if (appId !== undefined && typeof app === "number" && app !== appId) continue;
-      const conclusion = gates[i].toUpperCase();
-      if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
-    }
-  }
-  return "pass";
+  const red = (g: string) => !GITHUB_PASSING_CONCLUSIONS.has(g);
+  return githubRequired.some((req) => requiredGateConclusions(s, req).some(red)) ? "blocked" : "pass";
 }
 
 /** The OUTSTANDING (absent or still-pending) declared-required check names on this head — the same
@@ -3728,7 +3708,7 @@ export function outstandingRequiredChecks(
   const pending = new Set(s.pendingCheckNames);
   const out: string[] = [];
   for (const rc of required) {
-    if (!present.has(rc.name)) {
+    if (!present.has(rc.name) || missing.includes(rc.name)) {
       out.push(rc.name);
       continue;
     }
