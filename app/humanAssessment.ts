@@ -48,7 +48,8 @@ const NO_GRANTS: StewardGrants = new Map();
 /** The grant key for a host-recorded closer-look ASSESSOR acceptance of `head` on `prKey`. The assessor
  *  (app/closerLookAssessor.ts) posts an agent-attributed accept comment carrying the hidden marker
  *  `<!-- nwf:closer-look-assessor <prKey>@<head> -->`; like the steward's, that text grants nothing on its
- *  own — it counts only when `loadStewardGrants` found the host's `closer_look_assessments` accept row. */
+ *  own — it counts only when `loadStewardGrants` found the host's `closer_look_assessments` accept row, bound to the
+ *  current review body (issue #1994). */
 export function assessorGrantKey(prKey: string, head: string): string {
   return `closer-look-assessor:${prKey}@${head.trim().toLowerCase()}`;
 }
@@ -112,8 +113,12 @@ function acceptanceAuthor(c: IssueComment, grants: StewardGrants): AcceptanceAut
   return { author: c.login };
 }
 
+/** One counted acceptance. `assessor` marks a host-granted closer-look ASSESSOR acceptance: `login` is then
+ *  only the posting account, so callers must never record it as that human's decision (issue #1994). */
+type Accepted = { sha: string; login: string; assessor?: true };
+
 /** Pure: the accepted sha + acceptor of one line under `who`, enforcing a steward grant's head. */
-function lineAcceptance(line: string, who: AcceptanceAuthor): { sha: string; login: string } | null {
+function lineAcceptance(line: string, who: AcceptanceAuthor): Accepted | null {
   const m = markedAcceptance(line, who.author);
   if (m === null) return null;
   // A CARRIED line naming the steward is plain text any agent could post, and it names a NEW head the
@@ -125,7 +130,7 @@ function lineAcceptance(line: string, who: AcceptanceAuthor): { sha: string; log
   // A granted steward comment authorises ONLY the head its completed task assessed — never a carried
   // line or an accept for another head smuggled into the same body.
   // A granted assessor comment likewise authorises only its recorded head, first-hand (never a carry).
-  if (who.assessor === true) return who.grantHead !== undefined && m.from === undefined && shaCompatible(m.sha, who.grantHead) ? m : null;
+  if (who.assessor === true) return who.grantHead !== undefined && m.from === undefined && shaCompatible(m.sha, who.grantHead) ? { ...m, assessor: true } : null;
   if (who.grantHead !== undefined && (m.login !== STEWARD_ACCEPTOR || !shaCompatible(m.sha, who.grantHead))) return null;
   return m;
 }
@@ -235,6 +240,10 @@ export function assessmentQuestion(args: {
  * attribution the poller stamps when it resumes a parked assessment from a PR comment, so the resumed
  * completion is a first-hand HUMAN decision by the person who posted the marker. */
 export function assessmentAcceptor(comments: readonly IssueComment[], head: string, grants: StewardGrants = NO_GRANTS): string | null {
+  return exactAcceptance(comments, head, grants)?.login ?? null;
+}
+
+function exactAcceptance(comments: readonly IssueComment[], head: string, grants: StewardGrants): Accepted | null {
   const h = head.trim().toLowerCase();
   if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
   for (const c of comments) {
@@ -246,7 +255,7 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
       const marked = m.sha;
       // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
       // head, and a full-sha marker accepts the short head an escalation question names.
-      if (h.startsWith(marked) || marked.startsWith(h)) return m.login;
+      if (h.startsWith(marked) || marked.startsWith(h)) return m;
     }
   }
   return null;
@@ -341,6 +350,14 @@ export function assessmentCarriedMarker(head: string, from: string, acceptor: st
   return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} by @${acceptor} (merge-only head; PR diff unchanged)`;
 }
 
+/** Pure: the NON-authoritative audit line for an assessor acceptance carried to a merge-only head (issue
+ * #1994). It never parses as an acceptance (neither `accept` nor `carried`), so a reread cannot turn the
+ * assessor's review-bound grant into an unbound human one: each read re-derives the carry from the
+ * original host-granted assessor comment and the PR-side diff instead. */
+export function assessorCarriedAuditLine(head: string, from: string): string {
+  return `nano-assessment-audit: closer-look assessor acceptance of ${from.slice(0, 7)} applies to ${head.slice(0, 7)} (merge-only head; PR diff unchanged; non-authoritative)`;
+}
+
 /** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
  * author for a first-hand accept, the embedded original acceptor for a carried line — or null. */
 function markedAcceptance(line: string, author: string | null): { sha: string; login: string; from?: string } | null {
@@ -355,8 +372,8 @@ function markedAcceptance(line: string, author: string | null): { sha: string; l
 
 /** Pure: the newest trusted, non-bot acceptance on the PR (any head), or null. Newest by comment
  * `createdAt` (ties: later in the list, then later line in the body). Quoted markers never count. */
-export function latestAcceptance(comments: readonly IssueComment[], grants: StewardGrants = NO_GRANTS): { sha: string; login: string } | null {
-  let best: { sha: string; login: string; at: string } | null = null;
+export function latestAcceptance(comments: readonly IssueComment[], grants: StewardGrants = NO_GRANTS): Accepted | null {
+  let best: (Accepted & { at: string }) | null = null;
   for (const c of comments) {
     const who = acceptanceAuthor(c, grants);
     if (who === undefined) continue;
@@ -366,7 +383,7 @@ export function latestAcceptance(comments: readonly IssueComment[], grants: Stew
       if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
     }
   }
-  return best ? { sha: best.sha, login: best.login } : null;
+  return best ? { sha: best.sha, login: best.login, ...(best.assessor ? { assessor: true } : {}) } : null;
 }
 
 /** Pure: the comparison form of one file patch — the bytes verbatim. Hunk ranges, whitespace and
@@ -406,8 +423,8 @@ export interface AssessmentCarryReader {
 }
 
 export type AssessmentAcceptance =
-  | { kind: "exact"; acceptor: string }
-  | { kind: "carried"; acceptor: string; from: string; marker: string }
+  | { kind: "exact"; acceptor: string; assessor?: true }
+  | { kind: "carried"; acceptor: string; from: string; marker: string; assessor?: true }
   | { kind: "conflicts"; from: string; files: string[] }
   | { kind: "none" };
 
@@ -422,13 +439,30 @@ export async function acceptanceFor(
   reader: AssessmentCarryReader | null | undefined,
   grants: StewardGrants = NO_GRANTS,
 ): Promise<AssessmentAcceptance> {
-  const exact = assessmentAcceptor(comments, head, grants);
-  if (exact !== null) return { kind: "exact", acceptor: exact };
+  const exact = exactAcceptance(comments, head, grants);
+  if (exact !== null) return { kind: "exact", acceptor: exact.login, ...(exact.assessor ? { assessor: true } : {}) };
   const prior = latestAcceptance(comments, grants);
   if (prior === null || !reader) return { kind: "none" };
   const d = await headDiffCarry(prior.sha, head.trim(), reader);
-  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login) };
+  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: prior.assessor ? assessorCarriedAuditLine(head.trim(), prior.sha) : assessmentCarriedMarker(head.trim(), prior.sha, prior.login), ...(prior.assessor ? { assessor: true } : {}) };
   return d.kind === "changed" && d.mergeOnly ? { kind: "conflicts", from: prior.sha, files: d.files } : { kind: "none" };
+}
+
+/** Post a carried acceptance's audit line unless a trusted comment on the PR already records it. An assessor
+ * or steward carry is re-derived on EVERY read (its line is never an acceptance), so the gate, the merge
+ * backstop and their redeliveries would otherwise each repeat it. The line names the source and target
+ * heads, so it is its own dedupe key; a hit only skips the post and never grants anything. */
+export async function postCarriedOnce(
+  acceptance: AssessmentAcceptance,
+  comments: readonly IssueComment[] | null,
+  post: (marker: string) => Promise<void>,
+): Promise<void> {
+  if (acceptance.kind !== "carried") return;
+  const { marker } = acceptance;
+  const recorded = (comments ?? []).some(
+    (c) => isTrustedAuthor(c.association, c.login) && markdownProseLines(c.body ?? "").some((l) => l.trim() === marker),
+  );
+  if (!recorded) await post(marker);
 }
 
 /** Outcome of comparing a head against an earlier (reviewed / accepted) head's PR-side diff. */
