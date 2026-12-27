@@ -1,3 +1,9 @@
+## [0.356.3](https://github.com/nanobpm/nano-workforce/compare/v0.356.2...v0.356.3) (2026-12-27)
+
+### Bug Fixes
+
+* make every external agent completion a structural allowlist ([#2037](https://github.com/nanobpm/nano-workforce/issues/2037)) ([6991d49](https://github.com/nanobpm/nano-workforce/commit/6991d496ed899932426f768cdf6d8c976dcd84c2))
+
 ## [0.356.2](https://github.com/nanobpm/nano-workforce/compare/v0.356.1...v0.356.2) (2026-12-27)
 
 ### Bug Fixes
