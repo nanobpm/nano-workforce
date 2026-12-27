@@ -263,6 +263,9 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     await startPr(4, true);
     await answerReview("owner/repo#4", { status: "converged", summary: "all good" });
     await reaches(4, "converged");
+    // The row says so before the run has released its lock and ended.
+    const ended = query(oldDb, "SELECT process_key FROM pull_requests WHERE pr_key = 'owner/repo#4'")[0]?.process_key;
+    await waitFor("the run of PR 4 to end", async () => ((await engine("GET", `/process-instances/${ended}`)).state === "COMPLETED" ? true : undefined));
 
     // The machine is lost. Its disk turns up again later, so keep a copy for the next test.
     current.proc.kill("SIGKILL");

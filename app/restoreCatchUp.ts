@@ -686,6 +686,8 @@ class CatchUp {
    *  other work could start beside it. */
   private async repoLocks(): Promise<void> {
     const found: (Omit<RecoveredRepoLock, "now"> & { seq: bigint; prKey?: string; ownerLost?: boolean })[] = [];
+    // First, and the sort below is stable: a PR's retained hold must win over the plain one of its merge loop.
+    for (const lock of await this.retainedLocks()) found.push({ ...lock, seq: 0n });
     for (const i of this.live.values()) {
       const id = i.processDefinitionId ?? "";
       const processKey = i.processInstanceKey;
@@ -704,6 +706,7 @@ class CatchUp {
       const mode = lockModeOf(vars.lockMode);
       if (id === MERGE_PROCESS_ID) {
         // The hold follows the PR from its convergence loop; the poller parks it again when the PR waits.
+        if (await this.releasedBeforeMerge(repo, runKey)) continue;
         found.push({ repo, runKey, mode, state: "held", processKey, seq: 0n, prKey: runKey });
         continue;
       }
@@ -713,7 +716,6 @@ class CatchUp {
       if (id === "feature" && stage.elementId === RETAINING_RELEASE && (await this.liveChildPr(repo, vars)) !== null) stage.state = "held";
       found.push({ repo, runKey, mode, state: stage.state, processKey, seq: stage.seq, ...(id === PROCESS_ID ? { prKey: runKey } : {}) });
     }
-    for (const lock of await this.retainedLocks()) found.push({ ...lock, seq: 0n });
 
     // A PR runs under the lock of the feature or epic that opened it, so those come first; waiters keep the
     // order in which they asked.
@@ -727,6 +729,23 @@ class CatchUp {
       this.note("rebuilt", "repo_locks", lock.runKey, `${lock.mode} lock on ${lock.repo}: ${lock.state}`);
       if (ownerLost && lock.state === "held") this.note("notRecoverable", "repo_locks", lock.runKey, `who releases the lock on ${lock.repo}: if it is still held after the graph has ended, release it by hand`);
     }
+  }
+
+  /** A merge loop takes no lock itself, so a release the backup has for its PR (an operator's, say) stands,
+   *  unless a later convergence loop took the lock again. */
+  private async releasedBeforeMerge(repo: string, prKey: string): Promise<boolean> {
+    const row = (
+      await this.deps.data
+        .open()
+        .query<{ state: string; process_key: string | null }>("SELECT state, process_key FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?", [repo, prKey])
+    )[0];
+    if (row?.state !== "released" || row.process_key === null) return false;
+    const since = new Date(Date.parse(this.backupAt) - CLOCK_SKEW_MS).toISOString();
+    for (const i of await this.instances({ state: "COMPLETED", startDate: { $gte: since } })) {
+      if (i.processDefinitionId !== PROCESS_ID || BigInt(i.processInstanceKey) <= BigInt(row.process_key)) continue;
+      if (parsePr((await this.variables(i.processInstanceKey)).prKey)?.prKey === prKey) return false;
+    }
+    return true;
   }
 
   /** The step locks of a delivery graph, from the config its instance carries. */

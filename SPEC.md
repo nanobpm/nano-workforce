@@ -868,7 +868,9 @@ Operator steps: `docs/recovery.md`.
 - **One active app per engine** (`app/appLease.ts`). Before it deploys, works or serves anything, `main.ts`
   takes a lease held in the engine's cluster variables. It is refused while another app renews the lease, and
   when its database is not the last one that held it (unless that database is new or freshly restored). The
-  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits.
+  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits. Each start
+  creates the next numbered lease variable, and none is ever deleted: the engine's reads can be stale, so the
+  atomic create of a never-used number is what proves that no newer lease exists.
 - **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
   (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
 - **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore, before workers and pollers.

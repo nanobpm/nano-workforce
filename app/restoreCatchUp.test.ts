@@ -338,6 +338,38 @@ test("an ended exclusive feature still protects its live PR", async () => {
   assert.equal(locks(raw).filter((l) => l.includes("exclusive held")).length, 1, locks(raw).join("; "));
 });
 
+test("an ended exclusive feature protects its PR in the merge loop too", async () => {
+  const { data, raw } = restored();
+  const engine = fakeEngine([
+    { key: "8", process: "merge-loop", vars: { prKey: "owner/repo#7", repo: "owner/repo" }, at: ["gw-merge-wait"] },
+    feature("1", 1, "exclusive", [[10, "lock-wait"], [11, "lock-release"]], { state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z", vars: { pr: "owner/repo#7" } }),
+  ]);
+  await catchUpAfterRestore({ data, engine });
+  assert.deepEqual(locks(raw), ["owner/repo#7 exclusive held 8"]);
+});
+
+test("a lock an operator released before the backup stays released", async () => {
+  const release = (raw: DatabaseSync, runKey: string, processKey: string) =>
+    raw.prepare("INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, process_key) VALUES ('owner/repo', ?, 'exclusive', 'released', ?, ?)").run(runKey, BACKUP_AT, processKey);
+  const pr = { prKey: "owner/repo#7", repo: "owner/repo" };
+  const taken: FakeInstance["steps"] = [[10, "lock-wait"]];
+  const later = { state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z" } as const;
+  const merge: FakeInstance = { key: "9", process: "merge-loop", vars: pr, at: ["gw-merge-wait"] };
+  const cases: [string, string, FakeInstance[], string][] = [
+    ["the same instance", "owner/repo#1", [feature("5", 1, "exclusive", taken)], "owner/repo#1 exclusive released 5"],
+    ["a new instance", "owner/repo#1", [feature("6", 1, "exclusive", taken)], "owner/repo#1 exclusive held 6"],
+    ["a convergence loop", "owner/repo#7", [{ key: "5", process: "convergence-loop", steps: taken, vars: pr }], "owner/repo#7 exclusive released 5"],
+    ["its merge loop", "owner/repo#7", [{ key: "5", process: "convergence-loop", vars: pr, ...later }, merge], "owner/repo#7 exclusive released 5"],
+    ["a later run's merge loop", "owner/repo#7", [{ key: "6", process: "convergence-loop", vars: pr, ...later }, merge], "owner/repo#7 shared held 9"],
+  ];
+  for (const [name, runKey, instances, want] of cases) {
+    const { data, raw } = restored();
+    release(raw, runKey, "5");
+    await catchUpAfterRestore({ data, engine: fakeEngine(instances) });
+    assert.deepEqual(locks(raw), [want], name);
+  }
+});
+
 test("a delivery graph's step locks come from its own config and steps", async () => {
   const { data, raw } = restored();
   const lock = (el: string) => ({ lock: { repo: "owner/repo", runKey: `run:${el}:lock` } });

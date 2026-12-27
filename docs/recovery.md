@@ -71,7 +71,7 @@ worker or poller runs.
 | Run still active on the engine | Active again, at the point it has reached, even if it started after the backup. It is never marked orphaned |
 | Open question | Open again with its text, and can be answered |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
-| Repo lock held or waited for | Restored from the engine: an exclusive run stays alone in its repo, a waiting run stays queued |
+| Repo lock held or waited for | Restored from the engine: an exclusive run stays alone in its repo, a waiting run stays queued. A lock you released by hand before the backup stays released; one released by hand since then has to be released again |
 | Run that ended since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
 | Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
 | PR waiting for a review or a merge | The poller reads GitHub again and carries on |
@@ -117,6 +117,9 @@ another one is started meanwhile.
 
 `NANO_APP_LEASE_TTL_MS` (default `30000`) is how long a lease lasts without a renewal. `0` turns the check
 off, and then nothing detects a second app.
+
+Each start adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
+because a number that is used twice could let two apps start. Do not delete them by hand.
 
 The check needs an engine with cluster variables. On one without them the app logs a warning and starts
 unprotected. An app from a release before this check does not take a lease either, so stop it yourself.

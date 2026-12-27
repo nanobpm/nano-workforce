@@ -8,6 +8,11 @@
 // lease. Creating a variable is atomic on the engine (409 when it exists), so exactly one contender wins
 // each epoch, and an old holder can only ever write its own, lower epoch.
 //
+// The epochs are NEVER deleted, and a contender only ever creates the one after an epoch it has read. So a
+// create that succeeds proves that no higher epoch exists, however old the contender's read was. That matters
+// because the engine's reads (search and get) are eventually consistent: no read could prove it. The cost is
+// one small variable per start of the app.
+//
 //   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists.
 //   - A contender takes over only a released lease, or one it has itself watched for a full TTL without a
 //     change. Clocks are never compared between machines.
@@ -72,14 +77,13 @@ class LeaseHttpError extends Error {
 
 /** The engine's cluster-variable API, as far as the lease needs it. */
 export interface LeaseStore {
-  /** The highest epoch, or null. Throws `LeaseHttpError` 404 when the engine has no cluster variables. */
-  current(): Promise<Lease | null>;
-  /** False when the epoch already exists. */
+  /** The highest visible epoch, or null. It may be out of date. `known` is an epoch that exists, to start
+   *  from it instead of searching. Throws `LeaseHttpError` 404 when the engine has no cluster variables. */
+  current(known?: number): Promise<Lease | null>;
+  /** Atomic. False when the epoch already exists. */
   create(lease: Lease): Promise<boolean>;
   /** False when the epoch is gone. */
   update(lease: Lease): Promise<boolean>;
-  /** Drop every epoch below `epoch`. */
-  prune(epoch: number): Promise<void>;
 }
 
 function parseValue(raw: unknown): LeaseValue | null {
@@ -111,7 +115,7 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
     );
   const list = async (): Promise<number[]> => {
     const epochs: number[] = [];
-    // Every page: failed prunes can leave more epochs than one page holds, and the newest one is the lease.
+    // Every page: there is one epoch per start of the app, and the newest one is the lease.
     const seen = new Set<string>();
     for (let after: string | undefined; ; ) {
       const res = await call("POST", "/cluster-variables/search", { filter: { name: { $like: `${PREFIX}*` } }, page: { limit: 100, ...(after ? { after } : {}) } });
@@ -129,19 +133,28 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
       after = next;
     }
   };
+  /** Null when the epoch does not exist, or is not visible yet. */
+  const read = async (epoch: number): Promise<LeaseValue | null> => {
+    const res = await call("GET", `/cluster-variables/global/${PREFIX}${epoch}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new LeaseHttpError("the lease read", res.status);
+    const body: unknown = await res.json();
+    const value = parseValue(typeof body === "object" && body !== null && "value" in body ? body.value : null);
+    if (!value) throw new Error(`the engine's app lease ${PREFIX}${epoch} is not readable`);
+    return value;
+  };
   return {
-    async current() {
-      const epoch = (await list()).reduce((a, b) => Math.max(a, b), 0);
+    async current(known = 0) {
+      let epoch = known > 0 ? known : Math.max(0, ...(await list()));
       if (epoch === 0) return null;
-      // The search is eventually consistent (and may truncate a value), so the winner is read by name. One
-      // that is gone was pruned below a newer epoch the search does not show yet: never answer from the
-      // stale search result. Not a `LeaseHttpError`, so callers read again instead of giving up.
-      const res = await call("GET", `/cluster-variables/global/${PREFIX}${epoch}`);
-      if (res.status === 404) throw new Error(`the app lease ${PREFIX}${epoch} was superseded while it was read`);
-      if (!res.ok) throw new LeaseHttpError("the lease read", res.status);
-      const body: unknown = await res.json();
-      const value = parseValue(typeof body === "object" && body !== null && "value" in body ? body.value : null);
-      if (!value) throw new Error(`the engine's app lease ${PREFIX}${epoch} is not readable`);
+      let value = await read(epoch);
+      // Reads are eventually consistent. Not a `LeaseHttpError`, so callers read again instead of giving up.
+      if (!value) throw new Error(`the app lease ${PREFIX}${epoch} is not visible yet`);
+      // The epochs have no gaps, so walking up finds what the search does not show yet.
+      for (let next = await read(epoch + 1); next; next = await read(epoch + 1)) {
+        epoch += 1;
+        value = next;
+      }
       return { epoch, value };
     },
     async create({ epoch, value }) {
@@ -155,11 +168,6 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
       if (res.status === 404) return false;
       if (!res.ok) throw new LeaseHttpError("the lease renewal", res.status);
       return true;
-    },
-    async prune(epoch) {
-      for (const old of await list()) {
-        if (old < epoch) await call("DELETE", `/cluster-variables/global/${PREFIX}${old}`);
-      }
     },
   };
 }
@@ -266,10 +274,14 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   };
 
   let epoch = 0;
+  /** An epoch known to exist, so a stale search cannot send the contender back to an older one. */
+  let known = 0;
+  let confirmedAt = 0;
   let waitOutHolder = false;
   try {
     for (;;) {
-      const seen = await patiently("read the lease", () => store.current());
+      const seen = await patiently("read the lease", () => store.current(known));
+      known = seen?.epoch ?? 0;
       if (seen && !history.held(seen.value.holder) && !history.mayTakeOver) {
         throw new LeaseRefusedError(
           `this database is out of date: ${describe(seen)} has run against this engine with another database since. ` +
@@ -288,7 +300,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
         let watched = 0;
         while (still < window && !last.value.released) {
           await sleep(step);
-          const cur = await patiently("read the lease", () => store.current());
+          const cur = await patiently("read the lease", () => store.current(last.epoch));
           watched += step;
           still = cur && cur.epoch === last.epoch && cur.value.beat === last.value.beat ? still + step : 0;
           if (cur) last = cur;
@@ -299,21 +311,30 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
           }
         }
         // The lease may have moved to a different database meanwhile: judge it again.
-        if (last.epoch !== seen.epoch || last.value.released) continue;
+        if (last.epoch !== seen.epoch || last.value.released) {
+          known = last.epoch;
+          continue;
+        }
         expired = true;
       }
       epoch = (seen?.epoch ?? 0) + 1;
       history.record(mine.holder);
-      if (!(await patiently("take the lease", () => store.create({ epoch, value: mine })))) {
+      const firstTry = now();
+      let lastTry = firstTry;
+      const created = await patiently("take the lease", () => {
+        lastTry = now();
+        return store.create({ epoch, value: mine });
+      });
+      known = epoch; // created just now or before: it exists either way
+      if (!created) {
         // Lost the race, or an earlier attempt's answer was lost and the lease is ours after all.
-        const cur = await patiently("read the lease", () => store.current());
-        if (cur?.value.holder !== mine.holder) continue;
+        const cur = await patiently("read the lease", () => store.current(known));
+        if (cur?.epoch !== epoch || cur.value.holder !== mine.holder) continue;
       }
-      // A contender delayed between its read and its create can recreate an epoch that was already
-      // superseded and pruned: the create succeeds below a higher holder. Only the highest epoch is the
-      // lease, so confirm it before starting anything; otherwise judge the actual holder again.
-      const top = await patiently("confirm the lease", () => store.current());
-      if (top?.epoch !== epoch || top.value.holder !== mine.holder) continue;
+      // The lease counts from before the create. If the answer took so long (a suspended machine) that
+      // another app may have taken it over since, judge it again as if it were somebody else's.
+      confirmedAt = created ? lastTry : firstTry;
+      if (now() - confirmedAt >= (ttlMs * 2) / 3) continue;
       waitOutHolder = expired;
       break;
     }
@@ -325,7 +346,6 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     throw err;
   }
 
-  let confirmedAt = now();
   let lost = false;
   let released = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -339,7 +359,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     const startedAt = now();
     try {
       const kept = await store.update({ epoch, value: { ...mine, beat: ++mine.beat } });
-      const top = await store.current();
+      const top = kept ? await store.current(epoch) : null;
       if (top && top.epoch > epoch) lose(`${describe(top)} has taken over`);
       else if (!kept) lose("the lease was removed from the engine");
       else confirmedAt = startedAt;
@@ -356,7 +376,6 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     timer.unref?.();
   };
   schedule();
-  await store.prune(epoch).catch((err) => log.warn(`app lease: could not remove old leases (${message(err)})`));
   if (waitOutHolder) {
     log.info("app lease: the previous app stopped without releasing it; waiting for it to notice in case it is only cut off");
     await sleep(Math.ceil((ttlMs * 2) / 3));

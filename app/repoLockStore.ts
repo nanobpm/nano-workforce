@@ -948,7 +948,9 @@ export interface RecoveredRepoLock {
 
 /** Write a lock row as the engine knows it, before any worker or poller runs. The grant already happened, so
  *  this never decides one; a waiter is granted by its own re-check. True when the row was changed. The park
- *  fence of a recovered park is unknown and stays empty: the run's own resume must be able to pass it. */
+ *  fence of a recovered park is unknown and stays empty: the run's own resume must be able to pass it.
+ *  A row the backup has as released is final for its instance, as in {@link acquireRepoLock}: an operator's
+ *  release does not reach the engine, which would still say "held". */
 export async function recoverRepoLock(data: DataLayer, lock: RecoveredRepoLock): Promise<boolean> {
   const repo = normaliseRepo(lock.repo);
   return await withRepoLock(repo, async () => {
@@ -958,7 +960,8 @@ export async function recoverRepoLock(data: DataLayer, lock: RecoveredRepoLock):
          -- A request the backup already knew keeps its place in the queue.
          "requested_at" = CASE WHEN "repo_locks"."process_key" IS excluded."process_key" THEN "repo_locks"."requested_at" ELSE excluded."requested_at" END,
          "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "park_fence" = NULL, "rev" = "repo_locks"."rev" + 1
-       WHERE "repo_locks"."mode" != excluded."mode" OR "repo_locks"."state" != excluded."state" OR "repo_locks"."process_key" IS NOT excluded."process_key"`,
+       WHERE ("repo_locks"."mode" != excluded."mode" OR "repo_locks"."state" != excluded."state" OR "repo_locks"."process_key" IS NOT excluded."process_key")
+         AND NOT ("repo_locks"."state" = '${RELEASED}' AND "repo_locks"."process_key" IS excluded."process_key")`,
       [repo, lock.runKey, lock.mode, lock.state, lock.now, lock.state === "held" ? lock.now : null, lock.processKey],
     );
     return res.changed > 0;
