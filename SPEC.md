@@ -916,7 +916,8 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     are ordered only by GitHub's run number and attempt: while the newest is queued or in
     progress, a check cancelled in an older run reads as **pending**; once it settles, only its
     own results count for the checks it reported. Such a decided check is
-    kept beside another workflow's same-named one, never collapsed with it. An unknown workflow
+    kept beside another workflow's same-named one, never collapsed with it, and a red one blocks a
+    required check whatever that other one says. An unknown workflow
     id, run number or attempt leaves the workflow to the collapse above. A cancelled check that no policy requires is ignored, but
     only when the descriptor and every GitHub required-check policy were read.
   - **Agent verdict** — when `fix-ci` pushes nothing because the failing checks are

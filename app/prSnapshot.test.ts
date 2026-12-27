@@ -453,6 +453,9 @@ test("#2055 the snapshot path carries run number, attempt and run status, and a 
   const st = await fetchPrState("o/r", 6, "", { post: fakeTransport(new Map([[6, pr("IN_PROGRESS")]])).post });
   assert.deepEqual([st?.failingCheckNames, st?.pendingCheckNames, st?.awaitingRerunCheckNames], [[], ["build"], ["build"]]);
   prSnapshots.clear();
+  const red = prNode(6, { rollup: [run(1, "build", "CANCELLED", 1, "COMPLETED"), run(2, "build", "FAILURE", 2, "COMPLETED")] });
+  assert.deepEqual((await fetchPrState("o/r", 6, "", { post: fakeTransport(new Map([[6, red]])).post }))?.decidedFailingCheckNames, ["build"]);
+  prSnapshots.clear();
   const fp = (status: string) => fingerprintOf({ headRefOid: "h", commits: { nodes: [{ commit: { statusCheckRollup: { fpStates: { nodes: [run(2, "setup", "SUCCESS", 2, status)] } } } }] } });
   assert.notEqual(fp("IN_PROGRESS"), fp("COMPLETED"));
 });

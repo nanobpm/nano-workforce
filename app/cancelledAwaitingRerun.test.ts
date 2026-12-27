@@ -2,7 +2,7 @@
 // the same head is queued or running; a cancelled non-required check never blocks or escalates.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, type PrState, isClassicChecksPolicy, isRulesetChecksReadable, pendingCheckNames, requiredChecksFromPolicies, withoutNonRequiredCancelled } from "./github.ts";
+import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, decidedFailingCheckNames, failingCheckNames, headHasRedRequiredChecks, type PrState, isClassicChecksPolicy, isRulesetChecksReadable, pendingCheckNames, requiredChecksFromPolicies, withoutNonRequiredCancelled } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, expireMergeProtocolCacheForTest, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 
 type Rollup = Parameters<typeof failingCheckNames>[0];
@@ -22,6 +22,7 @@ function stateOf(rollup: Rollup, mergeStateStatus = "BLOCKED"): PrState {
     checkGateConclusions: checkGateConclusions(rollup),
     checkGateApps: checkGateApps(rollup),
     awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+    decidedFailingCheckNames: decidedFailingCheckNames(rollup),
     totalChecks: rollup.length,
     isDraft: false,
     headRefOid: null,
@@ -205,6 +206,23 @@ test("#2055: another workflow's same-named check never erases a decided gate, wh
     const green = [check("build", 1, "CANCELLED", at("04")), check("build", 2, "SUCCESS", at("04")), check("build", 1, "FAILURE", { ...other, ...at(minute) })];
     for (const o of orderings(green)) assertEquals(sorted(o), ["FAILURE", "SUCCESS"]);
   }
+});
+
+test("#2055: another workflow's same-named success never answers for a gate the newest run decided red", () => {
+  const passing = check("build", 1, "SUCCESS", { workflowName: "Other", workflowId: 10 });
+  const verdict = (rollup: Rollup, pin: object) => classifyMergeability(stateOf(rollup, "UNSTABLE"), { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: [{ name: "build", ...pin }] });
+  const red: Rollup[] = [
+    [check("build", 1, "CANCELLED"), check("build", 2, "FAILURE"), passing],
+    [check("build", 1, "CANCELLED"), check("build", 2, "CANCELLED"), passing],
+    [check("build", 1, "CANCELLED"), check("build", 2, "FAILURE", running), check("deploy", 2, "IN_PROGRESS"), passing],
+    [check("build", 1, "CANCELLED"), check("build", 2, "FAILURE"), check("setup", 3, "QUEUED"), passing],
+  ];
+  for (const rollup of red) {
+    for (const o of orderings(rollup)) for (const pin of [{}, { appId: 1 }, { appUnknown: true }]) assertEquals(verdict(o, pin), "blocked");
+  }
+  for (const o of orderings([check("build", 1, "CANCELLED"), check("build", 2, "SUCCESS"), passing])) assertEquals(verdict(o, { appUnknown: true }), "ready");
+  // An undecided red gate (one run, another event) keeps today's reading: the green run may be the pinned app's.
+  for (const o of orderings([check("build", 1, "FAILURE", { event: "push" }), passing])) assertEquals(verdict(o, { appUnknown: true }), "ready");
 });
 
 test("#2055: two workflows sharing a display name are never ordered against each other", () => {

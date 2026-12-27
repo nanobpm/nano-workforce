@@ -1776,6 +1776,9 @@ export interface PrState {
   checkGateApps?: Record<string, (number | null)[]>;
   /** Issue #2055: pending checks whose latest result is a cancellation a newer run is replacing. */
   awaitingRerunCheckNames?: string[];
+  /** Issue #2055: checks with a red result the newest workflow run decided
+   * ({@link decidedFailingCheckNames}). No same-named green run may answer for them. */
+  decidedFailingCheckNames?: string[];
   /** The PR's base branch (`null`/absent when unread): optional-cancellation filtering applies only
    * when it equals the branch whose policy was read ({@link MergeProtocol.knownRequiredChecksBranch}). */
   baseRefName?: string | null;
@@ -1869,6 +1872,8 @@ interface RollupEntry {
   runStatus?: string;
   /** Set by {@link decideByNewestRun} on the pending stand-in for a cancelled gate. */
   awaitingRerun?: true;
+  /** Set by {@link decideByNewestRun} on every entry it keeps: this result is final for its gate. */
+  decidedByRun?: true;
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -2096,7 +2101,7 @@ function decideByNewestRun(rollup: RollupEntry[]): Map<RollupEntry, RollupEntry 
       const older = gate.filter((c) => !newestRun.has(c));
       /** Only `keep` is read for this gate. */
       const decide = (keep: RollupEntry[]): void => {
-        for (const c of gate) decided.set(c, keep.includes(c) ? c : null);
+        for (const c of gate) decided.set(c, keep.includes(c) ? { ...c, decidedByRun: true } : null);
       };
       if (own.length > 0 && (!inFlight || own.some(failed))) {
         decide(own);
@@ -2119,6 +2124,17 @@ function decideByNewestRun(rollup: RollupEntry[]): Map<RollupEntry, RollupEntry 
 /** Names of the checks {@link decideByNewestRun} holds pending in place of a cancellation. */
 export function awaitingRerunCheckNames(rollup: RollupEntry[]): string[] {
   return [...new Set(latestRunPerCheck(rollup).filter((c) => c.awaitingRerun).map(checkKey))];
+}
+
+/** Names of the checks with a settled, non-passing gate {@link decideByNewestRun} decided. The per-gate
+ * conclusions alone can't tell such a gate from an undecided one, which a same-named green run may answer
+ * for when the requirement's app is unknown ({@link githubRequiredChecksVerdict}). */
+export function decidedFailingCheckNames(rollup: RollupEntry[]): string[] {
+  const red = latestRunPerCheck(rollup).filter((c) => {
+    const conclusion = (c.conclusion || c.state || "").toUpperCase();
+    return c.decidedByRun && conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion);
+  });
+  return [...new Set(red.map(checkKey))];
 }
 
 /** Issue #2055: drop every settled-CANCELLED gate that is provably NOT required. Only when every
@@ -2939,6 +2955,7 @@ export async function prStateFromSnapshot(
     checkGateConclusions: checkGateConclusions(rollup),
     checkGateApps: checkGateApps(rollup),
     awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+    decidedFailingCheckNames: decidedFailingCheckNames(rollup),
     baseRefName: snap.baseRefName ?? null,
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
@@ -3029,6 +3046,7 @@ async function fetchPrStateGhPaged(
       checkGateConclusions: checkGateConclusions(rollup),
       checkGateApps: checkGateApps(rollup),
       awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+      decidedFailingCheckNames: decidedFailingCheckNames(rollup),
       baseRefName: j.baseRefName ?? null,
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
@@ -3715,7 +3733,7 @@ export function classifyBlockedCause(s: PrState): BlockedCause {
  * enumerated (`failingChecks < 0`, so the per-check lists are empty), it returns `"pass"` and never
  * newly blocks or waits — repos keep exactly today's behaviour. */
 export function requiredChecksVerdict(
-  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames">,
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames">,
   protocol?: MergeProtocol,
 ): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
@@ -3775,7 +3793,8 @@ export interface GithubRequiredCheck {
   appId?: number;
   /** PR #1396: the policy source exposed only the context NAME, so whether it is app-pinned is
    * unknown (distinct from an explicitly unpinned requirement). Such a requirement blocks only when
-   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate. */
+   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate — or when
+   * the red result was decided by its workflow's newest run (issue #2055). */
   appUnknown?: boolean;
 }
 
@@ -3790,7 +3809,7 @@ const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
  * runs on `merge_group` is legitimately absent from the head, and waiting on it would wedge the
  * loop. Token mode (`failingChecks < 0`, checks unenumerable) keeps today's behaviour: `pass`. */
 export function githubRequiredChecksVerdict(
-  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames">,
+  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames">,
   githubRequired: readonly GithubRequiredCheck[],
 ): "blocked" | "waiting" | "pass" {
   if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
@@ -3800,6 +3819,9 @@ export function githubRequiredChecksVerdict(
     const gates = s.checkGateConclusions[name] ?? [];
     const awaiting = s.awaitingRerunCheckNames?.includes(name) ?? false;
     if (appUnknown && appId === undefined) {
+      // A red result the newest workflow run decided is final: only undecided gates may be answered
+      // for by a same-named green run.
+      if (s.decidedFailingCheckNames?.includes(name)) return "blocked";
       const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
       if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
       // A same-named green run doesn't answer for the gate whose cancelled run is being replaced.
