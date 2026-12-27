@@ -34,10 +34,12 @@ base="${CHECK_BASE:-origin/main}"
 # Changed paths INCLUDE deletions (a removed resource must still select the tests that read it) and
 # non-ignored untracked files (a new test/file not yet `git add`ed); scheduling re-checks existence.
 mb="$(git merge-base "$base" HEAD 2>/dev/null || echo HEAD)"
-mapfile -t changed < <({ git diff --name-only "$mb"; git diff --name-only; git ls-files --others --exclude-standard; } | sort -u)
-mapfile -t all_tests < <({ git ls-files '*.test.ts'; git ls-files --others --exclude-standard '*.test.ts'; } | sort -u)
+# Stock macOS bash is 3.2: no `mapfile`, and an EMPTY "${array[@]}" is an unbound variable under `set -u`.
+# So read lists with `while read`, and expand a possibly empty array only behind a length check.
+all_tests=()
+while IFS= read -r f; do all_tests+=("$f"); done < <({ git ls-files '*.test.ts'; git ls-files --others --exclude-standard '*.test.ts'; } | sort -u)
 tests=()
-for f in "${changed[@]}"; do
+while IFS= read -r f; do
   [[ -n "$f" ]] || continue
   case "$f" in
     *.test.ts) [[ -f "$f" ]] && tests+=("$f") ;;
@@ -52,11 +54,13 @@ for f in "${changed[@]}"; do
   esac
   name="$(basename "$f")"
   if ((${#all_tests[@]})); then
-    mapfile -t refs < <(grep -lF -- "$name" "${all_tests[@]}" 2>/dev/null || true)
-    for r in "${refs[@]}"; do if [[ -f "$r" ]]; then tests+=("$r"); fi; done
+    while IFS= read -r r; do
+      if [[ -f "$r" ]]; then tests+=("$r"); fi
+    done < <(grep -lF -- "$name" "${all_tests[@]}" 2>/dev/null || true)
   fi
-done
+done < <({ git diff --name-only "$mb"; git diff --name-only; git ls-files --others --exclude-standard; } | sort -u)
 if ((${#tests[@]})); then
-  mapfile -t tests < <(printf '%s\n' "${tests[@]}" | sort -u)
-  node --experimental-strip-types scripts/run-unit-tests.ts "${tests[@]}"
+  selected=()
+  while IFS= read -r t; do selected+=("$t"); done < <(printf '%s\n' "${tests[@]}" | sort -u)
+  node --experimental-strip-types scripts/run-unit-tests.ts "${selected[@]}"
 fi

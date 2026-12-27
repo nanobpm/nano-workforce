@@ -126,6 +126,46 @@ test("check.sh never exits 127: a failed install or a still-missing tool is a cl
   }
 });
 
+test("check.sh needs no bash 4 builtin (stock macOS bash is 3.2) and still selects the affected tests", () => {
+  const { ws } = workspace(null);
+  copyFileSync("scripts/check.sh", join(ws, "scripts/check.sh"));
+  const root = join(ws, "..");
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "npm"), "#!/bin/sh\nexit 0\n");
+  chmodSync(join(bin, "npm"), 0o755);
+  // Make any bash behave like 3.2 here: the builtins it lacks are "command not found".
+  writeFileSync(join(root, "bash32.sh"), "enable -n mapfile readarray 2>/dev/null || true\n");
+  mkdirSync(join(ws, "node_modules/.bin"), { recursive: true });
+  for (const t of ["biome", "tsc", "urban"]) writeFileSync(join(ws, "node_modules/.bin", t), "", { mode: 0o755 });
+  writeFileSync(join(ws, ".gitignore"), "node_modules\n");
+  writeFileSync(join(ws, "scripts/run-unit-tests.ts"), 'console.log(`selected:${process.argv.slice(2).join(",")}`);\n');
+  writeFileSync(join(ws, "a b.ts"), "");
+  writeFileSync(join(ws, "a b.test.ts"), "");
+  writeFileSync(join(ws, "importer.test.ts"), '// "./a b.ts"\n');
+  writeFileSync(join(ws, "unrelated.test.ts"), "");
+  const git = (...args: string[]) => {
+    const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: ws, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "base");
+  const check = () =>
+    spawnSync("bash", ["scripts/check.sh"], {
+      cwd: ws,
+      encoding: "utf8",
+      env: { ...process.env, CHECK_BASE: "HEAD", BASH_ENV: join(root, "bash32.sh"), PATH: `${bin}${delimiter}${process.env.PATH}` },
+    });
+  const clean = check();
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.doesNotMatch(clean.stdout, /selected:/);
+  writeFileSync(join(ws, "a b.ts"), "export {};\n");
+  const changed = check();
+  assert.equal(changed.status, 0, changed.stderr);
+  assert.match(changed.stdout, /^selected:a b\.test\.ts,importer\.test\.ts$/m);
+});
+
 test("check command derivation: repo script wins, then the setting, then no gate", () => {
   const { ws, state } = workspace(null);
   assert.equal(resolveCheckCommand(ws, null), null);
