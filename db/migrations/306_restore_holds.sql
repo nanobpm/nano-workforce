@@ -1,4 +1,4 @@
--- 304_restore_holds.sql — issue #2041: the runs held after a restore (app/restoreHolds.ts). EXPAND only (one new
+-- 306_restore_holds.sql — issue #2041: the runs held after a restore (app/restoreHolds.ts). EXPAND only (one new
 -- table, new triggers).
 --
 -- The runner wraps each file in its own transaction, so this file must NOT contain BEGIN/COMMIT.

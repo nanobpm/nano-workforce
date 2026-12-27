@@ -1,4 +1,4 @@
--- 303_app_restores.sql — issue #2041: backup provenance and the pending catch-up after a restore
+-- 305_app_restores.sql — issue #2041: backup provenance and the pending catch-up after a restore
 -- (app/dbBackup.ts, app/restoreCatchUp.ts). EXPAND only (one new table). `npm run backup` also runs this file
 -- on the copy it takes, whatever that copy's age, so it must not refer to any other table.
 --
