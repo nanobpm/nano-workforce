@@ -12,7 +12,7 @@ import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
-import handler, { MERGE_ESCALATION_PREFIX, describeQueueState, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { MERGE_ESCALATION_PREFIX, describeQueueState, landTimeAwaitingRerun, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 // Minimal emulation of the close-intent writes the merge worker issues (issue #1782): settling an intent
 // (`DELETE … WHERE pr_key AND head AND state IN (…)`) and recording the nudged head.
@@ -3660,3 +3660,17 @@ for (const [name, replies, want, reply] of [
     });
   });
 }
+
+// PR #2056 review: a required re-run queued between the ready verdict and the refusal routes to the
+// bounded retry gate, never to a human escalation.
+test("landTimeAwaitingRerun: only a readable, current-head, failure-free read with a pending re-run", () => {
+  const st = { failingChecks: 0, awaitingRerunCheckNames: ["build"], headRefOid: "abc" };
+  assertEquals(landTimeAwaitingRerun(st, "abc"), true);
+  assertEquals(landTimeAwaitingRerun(st, null), true);
+  assertEquals(landTimeAwaitingRerun(st, "def"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, failingChecks: 1 }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, failingChecks: -1 }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, awaitingRerunCheckNames: [] }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, headRefOid: "" }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun(null, "abc"), false);
+});

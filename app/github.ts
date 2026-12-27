@@ -6191,6 +6191,24 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   return out;
 }
 
+/** True when `v` is a readable classic `required_status_checks` policy: its `contexts` is an array
+ * (an absent/`null` list carries no requirements and proves nothing). */
+export function isClassicChecksPolicy(v: unknown): v is { contexts: unknown[] } {
+  return typeof v === "object" && v !== null && "contexts" in v && Array.isArray(v.contexts);
+}
+
+/** True when a `branches/{b}` response proves the classic required checks: the branch is explicitly
+ * unprotected, protection is explicitly disabled, or its required-checks policy is readable. A
+ * `protection: null` or a protection object without a readable policy is NOT evidence. */
+export function isClassicBranchPolicy(v: unknown): boolean {
+  if (typeof v !== "object" || v === null) return false;
+  if ("protected" in v && v.protected === false) return true;
+  const prot = "protection" in v ? v.protection : null;
+  if (typeof prot !== "object" || prot === null) return false;
+  if ("enabled" in prot && prot.enabled === false) return true;
+  return "required_status_checks" in prot && isClassicChecksPolicy(prot.required_status_checks);
+}
+
 /** Deadline for one policy read (PR #1396): `pollMerges` awaits these, so an unbounded `gh`/fetch
  * would stall the self-scheduling poll loop. A timeout reads as `null` (unreadable). */
 export const GITHUB_POLICY_READ_TIMEOUT_MS = 15_000;
@@ -6290,10 +6308,10 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
     readGithubJson(`repos/${repo}/branches/${b}`, token),
   ]);
-  const classic =
-    typeof protectionChecks === "object" && protectionChecks !== null && "contexts" in protectionChecks
-      ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
-      : classicProtectionRequiredCheckNames(branchInfo);
+  const adminRead = isClassicChecksPolicy(protectionChecks);
+  const classic = adminRead
+    ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
+    : classicProtectionRequiredCheckNames(branchInfo);
   const seen = new Set<string>();
   const names: GithubRequiredCheck[] = [];
   for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
@@ -6303,8 +6321,8 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     names.push(c);
   }
   // Classic protection has two readers: the admin-only endpoint, or the branch response's summary.
-  const readable = (v: unknown, k: string): boolean => typeof v === "object" && v !== null && k in v;
-  const complete = rules !== null && (readable(protectionChecks, "contexts") || readable(branchInfo, "protection"));
+  // Complete only when the selected reader's CONTENTS are a valid policy (or prove protection off).
+  const complete = rules !== null && (adminRead || isClassicBranchPolicy(branchInfo));
   githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete });
   return { names, complete };
 }
