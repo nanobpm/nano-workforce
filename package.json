@@ -105,6 +105,7 @@
   "overrides": {
     "@nanobpm/engine-wasm": "0.30.0",
     "@semantic-release/npm": "^14.0.0",
+    "npm": "^11.12.1",
     "bpmn-auto-layout": "$bpmn-auto-layout"
   }
 }
