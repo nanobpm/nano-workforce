@@ -29,7 +29,7 @@
       "!node_modules/**"
     ],
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "complexity": {
         "noAdjacentSpacesInRegex": "error",
         "noArguments": "error",
@@ -61,6 +61,7 @@
         "useFlatMap": "error",
         "useIndexOf": "error",
         "useLiteralKeys": "error",
+        "useMathMinMax": "off",
         "useNumericLiterals": "error",
         "useOptionalChain": "error",
         "useRegexLiterals": "error",
