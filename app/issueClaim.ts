@@ -194,6 +194,10 @@ export interface ClaimRef {
    *  generation is a relaunch window in which a cancelled caller's delayed job is indistinguishable from
    *  the replacement's, so the canonical fence FAILS such a job (retryable) instead of letting it acquire. */
   requireBound?: boolean;
+  /** Whether the acting claim ATTEMPT is still live (issue #2017): a claim-gate job's own gate instance.
+   *  A step that skips terminates its sibling gates and releases at once, so a sibling's job delayed
+   *  before (or between) its reads must never write after that release; a Retry runs a fresh gate. */
+  attemptLive?: () => Promise<boolean>;
 }
 
 /** The result of one claim evaluation. */
@@ -258,7 +262,8 @@ export class UnboundCallerError extends Error {
   }
 }
 
-async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
+async function isStaleAcquirer(ref: ClaimRef, opts: { launchOnly?: boolean } = {}): Promise<boolean> {
+  if (!opts.launchOnly && ref.attemptLive && !(await ref.attemptLive())) return true;
   let launch: string | null;
   let current: string | null;
   if (ref.ledger.currentRun) {
@@ -346,7 +351,12 @@ async function claimIssueUnlocked(
     // may have straddled a reseed, and a stale job must never re-own the row for a cancelled launch.
     // Only an assignment we own is withdrawn; one we don't own is left untouched.
     if (ref && prior) {
-      const stale = await withdrawIfStale(io, repo, issueNumber, self, ref);
+      // A dead ATTEMPT re-reading an assignment the run already held (PR #2049 review) never withdraws it:
+      // this attempt did not add it, and a shared target's one assignment may back a sibling's work. The
+      // skip's own release (serialised under this lock) hands back a releasable one; the run-ended
+      // reconcile settles the rest. Only a stale LAUNCH withdraws what the run holds.
+      if (ref.attemptLive && !(await ref.attemptLive())) return { outcome: "unknown", holders: [], claimedByUs: prior };
+      const stale = await withdrawIfStale(io, repo, issueNumber, self, ref, { launchOnly: true });
       if (stale) return stale;
     } else if (ref && (await isStaleAcquirer(ref))) return { outcome: "unknown", holders: [], claimedByUs: false };
     if (prior && ref) await ref.ledger.mark(ref.runKey, repo, issueNumber, "held", ref.instance);
@@ -416,12 +426,13 @@ async function withdrawIfStale(
   issueNumber: number,
   self: string,
   ref: ClaimRef | undefined,
+  fence: { launchOnly?: boolean } = {},
 ): Promise<ClaimResult | null> {
   if (!ref) return null;
   // A binding cleared mid-write (PR #1792 review) must not skip cleanup: withdraw and settle, THEN fail.
   let unbound: UnboundCallerError | null = null;
   try {
-    if (!(await isStaleAcquirer(ref))) return null;
+    if (!(await isStaleAcquirer(ref, fence))) return null;
   } catch (err) {
     if (!(err instanceof UnboundCallerError)) throw err;
     unbound = err;

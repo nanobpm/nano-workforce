@@ -2962,8 +2962,9 @@ export function agentClaimNeededFeel(el: string): string {
  * producer-contract gate a skipped agent result takes (PR #1792 review): `skippedContract` is that gate's
  * condition evaluated under the skip, so a skip that would strand a routing split or null a fact a
  * consumer cannot skip parks on the contract escalation instead of ending the node. Every other outcome
- * continues to the lock. Every claim is released by the poller's run-ended reconcile (its run key is the
- * step's lock key). */
+ * continues to the lock. A SKIPPED step (claim cancel or lock-drain abandon) releases its own claims at once
+ * (`<el>_clRel`, issue #2017); every other claim is released by the poller's run-ended reconcile (its run key
+ * is the step's lock key). */
 function agentClaimLines(el: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
   const cancels = nodeControlVar(el, "claimCancels", reservedTargets);
@@ -2972,6 +2973,8 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
   // bare `claimCancelled` — an agent may emit `claimCancelled`, and multi-instance outputs propagate to
   // the enclosing scope, so a bare name could be overwritten and select a branch without running the agent.
   const outcome = nodeControlVar(el, "claimOutcome", reservedTargets);
+  const released = nodeControlVar(el, "claimReleased", reservedTargets);
+  const releasable = `nodeInputs.${el}.claim.releasable`;
   const outcomeFeel = `=if (is defined(${outcome})) then ${outcome} = true else false`;
   const pick = (f: string): string => `=if (is defined(${item}.${f})) then ${item}.${f} else null`;
   const anyCancelled = `if (is defined(${cancels}) and ${cancels} != null) then list contains(${cancels}, true) else false`;
@@ -3034,6 +3037,35 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
     flow(`${el}_clDone`, `${el}_clAgg`, `${el}_clGw`),
     flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
+    // Issue #2017: both skip paths hand back the claims the step added BEFORE the skip contract can park on a
+    // human. The graph stays live while any sibling waits, so the run-ended reconcile would leave the issues
+    // looking held to every other login. One `pr.issue-claim-release` per releasable target (an empty list
+    // completes at once); ownership comes from the ledger alone (`issueClaimedByUs` is seeded false, never a
+    // caller-scope value), so an assignment this step did not add stays. A failed removal is left
+    // `release_pending` for the poller. A Retry re-enters the claim gate, which claims afresh.
+    `      <bpmn:serviceTask id="${el}_clRel" name="Release the skipped step's issue claims">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${ISSUE_CLAIM_RELEASE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    `            <zeebe:input ${attr("source", pick("repo"))} target="repo" />`,
+    `            <zeebe:input ${attr("source", pick("issueNumber"))} target="issueNumber" />`,
+    `            <zeebe:input ${attr("source", `=if (is defined(nodeInputs.${el}.claim.runKey)) then nodeInputs.${el}.claim.runKey else null`)} target="featureKey" />`,
+    '            <zeebe:input source="=false" target="issueClaimedByUs" />',
+    // An explicit, node-unique output keeps the worker's bare `issueClaimedByUs` out of the node's facts.
+    `            <zeebe:output ${attr("source", "=if (is defined(issueClaimedByUs)) then issueClaimedByUs = false else false")} target="${released}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldSkip</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_clRd</bpmn:outgoing>`,
+    "        <bpmn:multiInstanceLoopCharacteristics>",
+    "          <bpmn:extensionElements>",
+    // Re-asserts `nodeInputs` (PR #2019 review): a lost config parks here instead of reading as "no claims".
+    `            <zeebe:loopCharacteristics ${attr("inputCollection", `=if (${nodeInputsAssertExpr(el)} and is defined(${releasable}) and ${releasable} != null) then ${releasable} else []`)} inputElement="${item}" />`,
+    "          </bpmn:extensionElements>",
+    "        </bpmn:multiInstanceLoopCharacteristics>",
+    "      </bpmn:serviceTask>",
+    flow(`${el}_clRd`, `${el}_clRel`, `${el}_clSkipCt`),
     // The skip contract is evaluated HERE, in the caller node's scope after the call returns (PR #1792
     // review): an output mapping on the call activity would see the called gate's own variables (e.g. its
     // `claimTakeover`) shadowing the node's facts of the same name, so a null node fact could pass.
@@ -3043,13 +3075,12 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `            <zeebe:output ${attr("source", `=${skippedContract}`)} target="${contractMetVar}" />`,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
-    `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
-    // Issue #1362: a lock-drain abandon skips the step through the SAME skip-contract evaluation.
-    `        <bpmn:incoming>${el}_ldSkip</bpmn:incoming>`,
+    // Issue #1362: a lock-drain abandon skips the step through the SAME release and skip-contract evaluation.
+    `        <bpmn:incoming>${el}_clRd</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clCt</bpmn:outgoing>`,
     "      </bpmn:intermediateThrowEvent>",
     flow(`${el}_clCt`, `${el}_clSkipCt`, `${el}_gate`),
-    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_clSkipCt"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:sequenceFlow id="${el}_clNo" name="cancelled" sourceRef="${el}_clGw" targetRef="${el}_clRel"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${cancelled} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
     // Retry routing (PR #1792 review): a Retry after a claim cancel holds neither the claim nor the repo
     // lock, so it re-enters the claim (whose outcome re-sets the cancel flag, then takes the lock); any
     // other Retry already holds the lock and re-arms the work SLA.
@@ -3069,6 +3100,8 @@ export const DELIVERY_LOCK_GRANTED_MESSAGE_ID = "Message_lockGranted";
  * runs (one canonical implementation, issue #1348). */
 export const LOCK_ACQUIRE_JOB_TYPE = "lock.acquire";
 export const LOCK_RELEASE_JOB_TYPE = "lock.release";
+/** The canonical issue-claim release worker feature.bpmn and plan-fanout.bpmn run (issue #2017). */
+export const ISSUE_CLAIM_RELEASE_JOB_TYPE = "pr.issue-claim-release";
 /** PR #1788 review: the converge connector's enrollment-aware hand-off on its non-worker exits. */
 export const CONNECTOR_HANDOFF_JOB_TYPE = "pr.delivery-connector-handoff";
 /** How often a parked step re-checks the lock when its `lock-granted` publish was lost (feature.bpmn parity). */
@@ -3206,7 +3239,7 @@ export function agentLockDrainTimeoutFeel(el: string): string {
 /** Issue #1362: the drainTimeout escalation of an agent step's repo-lock wait. An interrupting timer
  * boundary on `<el>_lock` calls {@link LOCK_DRAIN_GATE_PROCESS_ID}; the step keeps its queue row while the
  * human decides. Keep waiting re-enters `<el>_lock` (re-arming the timer); abandon leaves the lock queue
- * and skips the step through the claim-cancel skip contract (`<el>_clSkipCt`), so a Retry re-enters the
+ * and skips the step through the claim-cancel release and skip contract (`<el>_clRel`, `<el>_clSkipCt`), so a Retry re-enters the
  * claim + lock acquisition exactly like a Retry after a claim cancel. */
 function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
@@ -3379,7 +3412,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     // would hide Abandon behind a fresh drain timeout while another run still holds the repo.
     `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_ldWrap" />`,
     flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
-    flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
+    flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clRel`),
   ];
 }
 

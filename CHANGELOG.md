@@ -1,3 +1,15 @@
+## [0.356.7](https://github.com/nanobpm/nano-workforce/compare/v0.356.6...v0.356.7) (2026-12-27)
+
+### Bug Fixes
+
+* **delivery-graph:** release a skipped step's issue claims before its skip contract ([#2049](https://github.com/nanobpm/nano-workforce/issues/2049)) ([67ad759](https://github.com/nanobpm/nano-workforce/commit/67ad7595de427c602cd3ddbff6c7cf2efcb80098))
+
+## [0.356.6](https://github.com/nanobpm/nano-workforce/compare/v0.356.5...v0.356.6) (2026-12-27)
+
+### Bug Fixes
+
+* **deps:** update dependency @camunda8/orchestration-cluster-api to v11.0.0-alpha.78 ([#1846](https://github.com/nanobpm/nano-workforce/issues/1846)) ([0b65cbd](https://github.com/nanobpm/nano-workforce/commit/0b65cbdcf4322589fb8f359080688453dde7458f))
+
 ## [0.356.5](https://github.com/nanobpm/nano-workforce/compare/v0.356.4...v0.356.5) (2026-12-27)
 
 ### Bug Fixes
