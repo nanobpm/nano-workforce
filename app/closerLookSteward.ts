@@ -234,13 +234,14 @@ function isAcceptJson(json: string | null | undefined): boolean {
  *  whose answer is `accept`. The ledger row is written immediately before the engine completion and
  *  rolled back if it fails, so a posted comment whose completion was refused, failed or never ran
  *  authorises nothing. Any read failure yields no grants (fail closed).
- *  ASSESSOR and AUTO-ACCEPT grants bind to a review body (issues #1994, #2045): `current` names the head being gated and its
- *  current Copilot review, and an acceptance of that head grants only when the host recorded it for that
- *  exact body. Without `current` neither is issued (fail closed). */
+ *  ASSESSOR and AUTO-ACCEPT grants bind to a review body (issues #1994, #2045): `current` is the gated head's
+ *  current Copilot review, and an acceptance of ANY head grants only when the host recorded it for that exact
+ *  body. A carry to a merge-only head is therefore bound too: an identical diff does not cover a review the
+ *  decider never saw. Without `current` neither is issued (fail closed). */
 export async function loadStewardGrants(
   data: DataLayer,
   prKey: string,
-  current: { head: string; reviewBody: string } | null = null,
+  current: { reviewBody: string } | null = null,
 ): Promise<StewardGrants> {
   const grants = new Map<string, string>();
   try {
@@ -303,15 +304,12 @@ export async function loadStewardGrants(
   }
   // Host-recorded review-bound acceptances: the row, not the public comment text, is the grant.
   if (current === null) return grants;
-  const currentHead = current.head.trim().toLowerCase();
   const currentHash = reviewBodyHash(current.reviewBody);
   // A read failure grants nothing for that source but keeps the others (fail closed per source).
   const grantReviewBound = (sql: string, keyOf: (prKey: string, head: string) => string): void => {
     try {
       for (const a of data.source().db.all<{ head_sha: string; review_hash: string | null }>(sql, [prKey])) {
-        // Acceptances of OTHER heads only feed the diff-identity carry, which has its own checks.
-        if (a.head_sha.trim().toLowerCase() === currentHead && a.review_hash !== currentHash) continue;
-        grants.set(keyOf(prKey, a.head_sha), a.head_sha);
+        if (a.review_hash === currentHash) grants.set(keyOf(prKey, a.head_sha), a.head_sha);
       }
     } catch {
       // no grants from this source

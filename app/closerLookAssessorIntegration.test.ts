@@ -75,11 +75,14 @@ test("accept → #1370's acceptance reader grants the exact head, and carries it
     const out = await applyAssessment(data, gh, ctx(ACCEPT));
     assertEquals(out.assessorDecision, "accept");
     const posted = asOperator(comments.map((c) => c.body));
-    const grants = await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT });
+    const grants = await loadStewardGrants(data, PR, { reviewBody: VERDICT });
     assertEquals(await acceptanceFor(posted, HEAD, null, grants), { kind: "exact", acceptor: "op", method: "closer-look-assessor" });
-    const carried = await acceptanceFor(posted, MERGE_HEAD, cleanMerge, await loadStewardGrants(data, PR, { head: MERGE_HEAD, reviewBody: "another review" }));
+    const carried = await acceptanceFor(posted, MERGE_HEAD, cleanMerge, grants);
     assertEquals(carried.kind, "carried");
     if (carried.kind === "carried") assertEquals(carried.from, HEAD.slice(0, 7));
+    // A different review on the merge head was never assessed: the identical diff does not cover it (#2045).
+    const other = await loadStewardGrants(data, PR, { reviewBody: "another review" });
+    assertEquals(await acceptanceFor(posted, MERGE_HEAD, cleanMerge, other), { kind: "none" });
     // Without the host-recorded grant, the agent-attributed comment grants nothing (exact or carried).
     assertEquals(await acceptanceFor(posted, HEAD, null), { kind: "none" });
     assertEquals(await acceptanceFor(posted, MERGE_HEAD, cleanMerge), { kind: "none" });
@@ -90,7 +93,7 @@ test("accept → a new PR commit on top of the accepted head is not carried", as
   await withData(async (data) => {
     const { gh, comments } = fakeGithub();
     await applyAssessment(data, gh, ctx(ACCEPT));
-    const grants = await loadStewardGrants(data, PR, { head: MERGE_HEAD, reviewBody: VERDICT });
+    const grants = await loadStewardGrants(data, PR, { reviewBody: VERDICT });
     const newCommit: AssessmentCarryReader = { prSideDiff: cleanMerge.prSideDiff, mergeOnly: async () => false };
     assertEquals(await acceptanceFor(asOperator(comments.map((c) => c.body)), MERGE_HEAD, newCommit, grants), { kind: "none" });
   });
@@ -136,7 +139,7 @@ test("send-back and security escalation: no acceptance for the reader, no deferr
       assert(out.convergeBlocked);
       assertEquals(issues.length, 0);
       assertEquals(comments.length, 0);
-      assertEquals(await acceptanceFor(asOperator([]), HEAD, cleanMerge, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), { kind: "none" });
+      assertEquals(await acceptanceFor(asOperator([]), HEAD, cleanMerge, await loadStewardGrants(data, PR, { reviewBody: VERDICT })), { kind: "none" });
       assertEquals(data.source().db.all("SELECT 1 FROM deferred_followups_open", []).length, 0);
     });
   }

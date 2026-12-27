@@ -783,7 +783,7 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { head: headTrimmed, reviewBody: backstopReview.body }));
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { reviewBody: backstopReview.body }));
     await postCarriedOnce(acceptance, comments, (marker) => carry.post(repo, prNumber, marker));
     const byStewardAcceptance =
       decision === "accept"

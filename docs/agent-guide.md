@@ -356,8 +356,8 @@ the run's issue explicitly scopes in with a line-start `nano-scope-in: <term>` (
 trusted comment). Every decision — accept or escalate, with its category and reason — is recorded
 per PR head in `auto_accept_decisions`, and an escalation's question names the category. An
 accept covers only the exact review it was decided on: a newer, different closer-look review on the
-same head is not cleared by it, at the gate or at merge, and the auto-accept is not repeated for that
-head. Off by default.
+same head, or on a later merge-only head with the same diff, is not cleared by it, at the gate or at
+merge, and the auto-accept is not repeated for that head. Off by default.
 
 ### The closer-look assessor (issue #1398)
 
@@ -380,7 +380,7 @@ applies:
 Security always escalates, whatever decision the agent returns. After 2 closer-look send-backs on a
 PR, the next send-back escalates to a human. A re-reviewed head that was already assessed goes to a
 human. An accept covers only the exact review it assessed: a newer, different closer-look review on the
-same head is not cleared by it, and goes to a human. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
+same head is not cleared by it, and goes to a human. A different one on a later merge-only head is assessed afresh. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
 follow-up URL. `nwf show <pr>` lists them as `closerLookAssessments`. The assessor is **on by
 default**. To turn it off for a repo, set `"closerLookAssessor": false` in its `merge-protocol`
 descriptor. Every such verdict then goes straight to a human again.

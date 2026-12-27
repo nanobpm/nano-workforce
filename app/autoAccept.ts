@@ -493,6 +493,18 @@ export function reconcileAcceptCommentPosted(data: DataLayer, prKey: string, hea
     );
 }
 
+/** A PENDING acceptance whose comment is already on the PR is an APPLIED one (the post landed, its response
+ *  or the stamp was lost): stamp it, so no later delivery re-binds that per-head comment to another review
+ *  (issue #2045). Every writer of a head's decision calls this first, under `autoAcceptLockKey`. Throws when
+ *  the comments cannot be read: the caller must then leave the pending row as it is. */
+export async function settleLandedAcceptance(data: DataLayer, github: Pick<AutoAcceptGithub, "hasCommentWithMarker">, pr: { prKey: string; repo: string; prNumber: number; head: string }): Promise<void> {
+  const row = readAutoAcceptDecision(data, pr.prKey, pr.head);
+  // The comment is posted only after the follow-up is recorded, so without one it cannot exist.
+  if (row?.decision !== "accept" || Number(row.comment_posted) === 1 || row.followup_url === null) return;
+  if (!(await github.hasCommentWithMarker(pr.repo, pr.prNumber, autoAcceptCommentMarker(pr.prKey, pr.head)))) return;
+  await serialSync(() => reconcileAcceptCommentPosted(data, pr.prKey, pr.head));
+}
+
 /** Pages (100 issues each) the follow-up marker scan drains before failing closed. */
 export const MARKER_SCAN_PAGE_CAP = 20;
 
@@ -594,6 +606,7 @@ async function applyAutoAcceptExclusive(
   github: AutoAcceptGithub,
   ctx: AutoAcceptContext,
 ): Promise<AutoAcceptClassification & { followUpUrl: string | null }> {
+  await settleLandedAcceptance(data, github, ctx);
   const existing = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
   const superseded = async () => ctx.stillCurrent !== undefined && !(await ctx.stillCurrent().catch(() => false));
   // A COMPLETED acceptance replay is still an authorisation (PR #1457 review): preserving the stored
@@ -608,7 +621,7 @@ async function applyAutoAcceptExclusive(
   // the same commit escalates (assessor or human), and the recorded acceptance is left untouched.
   if (replay && existing.review_hash !== reviewHash) return { ...UNBOUND_AUTO_ACCEPT, followUpUrl: null };
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
-  // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
+  // PENDING one (recorded, but its comment is provably not on the PR, see above) is re-classified
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
   // security finding on the same head downgrades it to escalate. The follow-up identifiers already on
   // the row are kept, so a later re-accept reuses the same issue rather than filing a second one.

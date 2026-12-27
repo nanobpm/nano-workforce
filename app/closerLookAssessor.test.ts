@@ -101,7 +101,7 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     // Agent-attributed text alone grants nothing; the host-recorded assessment row is the grant.
     const opComment = [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
     assertEquals(assessmentAcceptor(opComment, HEAD), null);
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), "op");
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { reviewBody: VERDICT })), "op");
     assert(isRunOwnComment(body));
     const rec = listAssessments(data, PR);
     assertEquals(rec.length, 1);
@@ -388,15 +388,15 @@ test("accept: an unfinished accept row (follow-up or comment not yet done) is ne
     const failIssue = { ...fakeGithub().gh, createIssue: async () => Promise.reject(new Error("boom")) };
     await rejects(applyAssessment(data, failIssue, ctx(HEAD, raw)));
     assertEquals(readAssessment(data, PR, HEAD)?.decision, "accept");
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), null);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { reviewBody: VERDICT })), null);
     // Follow-up filed but the acceptance comment fails: still no grant.
     const failComment = { ...fakeGithub().gh, comment: async () => Promise.reject(new Error("boom")) };
     await rejects(applyAssessment(data, failComment, ctx(HEAD, raw)));
     assert(readAssessment(data, PR, HEAD)?.followUpUrl);
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), null);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { reviewBody: VERDICT })), null);
     // Completed: the grant is issued.
     await applyAssessment(data, fakeGithub().gh, ctx(HEAD, raw));
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), "op");
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { reviewBody: VERDICT })), "op");
   });
 });
 
@@ -408,16 +408,16 @@ test("#1994: an assessor acceptance binds to the assessed review body — a seco
   await withData(async (data) => {
     const { gh, comments } = fakeGithub();
     await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
-    const kind = async (current: { head: string; reviewBody: string } | null, body = comments[0].body) =>
+    const kind = async (current: { reviewBody: string } | null, body = comments[0].body) =>
       (await acceptanceFor(asOp(body), HEAD, null, await loadStewardGrants(data, PR, current))).kind;
-    assertEquals(await kind({ head: HEAD, reviewBody: VERDICT }), "exact");
-    assertEquals(await kind({ head: HEAD, reviewBody: NEWER }), "none");
+    assertEquals(await kind({ reviewBody: VERDICT }), "exact");
+    assertEquals(await kind({ reviewBody: NEWER }), "none");
     assertEquals(await kind(null), "none", "no current review: fail closed");
     // Copying the assessor's marker with the NEWER review's hash grants nothing: the host row is the binding.
-    assertEquals(await kind({ head: HEAD, reviewBody: NEWER }, `${comments[0].body}\n[review ${reviewBodyHash(NEWER)}]`), "none");
+    assertEquals(await kind({ reviewBody: NEWER }, `${comments[0].body}\n[review ${reviewBodyHash(NEWER)}]`), "none");
     // A pre-#1994 row (no hash) fails closed for the current head.
     data.source().db.run("UPDATE closer_look_assessments SET review_hash = NULL");
-    assertEquals(await kind({ head: HEAD, reviewBody: VERDICT }), "none");
+    assertEquals(await kind({ reviewBody: VERDICT }), "none");
   });
 });
 
@@ -427,7 +427,7 @@ test("#1994: a human acceptance that quotes an older assessor comment still clea
     await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
     const quoted = comments[0].body.split("\n").map((l) => `> ${l}`).join("\n");
     const human = asOp(`nano-assessment: accept ${HEAD.slice(0, 7)}\n\n${quoted}`);
-    const grants = await loadStewardGrants(data, PR, { head: HEAD, reviewBody: NEWER });
+    const grants = await loadStewardGrants(data, PR, { reviewBody: NEWER });
     assertEquals(await acceptanceFor(human, HEAD, null, grants), { kind: "exact", acceptor: "op" });
   });
 });
@@ -461,11 +461,11 @@ test("#1994: an assessor carry comment read back is never an (unbound human) acc
     await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
     const HEAD2 = "1234567890abcdef1234567890abcdef12345678";
     const reader = { prSideDiff: async () => new Map([["a.ts", "@@ -1 +1 @@\n-a\n+b"]]), mergeOnly: async () => true };
-    const carried = await acceptanceFor(asOp(comments[0].body), HEAD2, reader, await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: VERDICT }));
+    const carried = await acceptanceFor(asOp(comments[0].body), HEAD2, reader, await loadStewardGrants(data, PR, { reviewBody: VERDICT }));
     assert(carried.kind === "carried" && carried.method === "closer-look-assessor");
     assertEquals(carried.marker, reviewBoundCarriedAuditLine("closer-look-assessor", HEAD2, HEAD));
     // Read back without the original assessor grant binding, the carry comment grants nothing.
-    const grants = await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: NEWER });
+    const grants = await loadStewardGrants(data, PR, { reviewBody: NEWER });
     assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, reader, grants)).kind, "none");
     assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, null, grants)).kind, "none");
   });
@@ -492,7 +492,7 @@ test("#1994: a delivery on a head whose accept row is unbound (legacy) or bound 
           // A pending row's stored follow-up is still surfaced: the release gate must see it.
           assertEquals([...new Set(labelled)], followUpUrl !== null && !commentPosted ? [55] : [], label);
           assertEquals((await data.table("merges", "id").find({ pr_key: PR })).length, 0, label);
-          assertEquals((await loadStewardGrants(data, PR, { head: HEAD, reviewBody: NEWER })).size, 0, label);
+          assertEquals((await loadStewardGrants(data, PR, { reviewBody: NEWER })).size, 0, label);
         });
       }
     }
