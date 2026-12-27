@@ -296,6 +296,11 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
         const cur = await patiently("read the lease", () => store.current());
         if (cur?.value.holder !== mine.holder) continue;
       }
+      // A contender delayed between its read and its create can recreate an epoch that was already
+      // superseded and pruned: the create succeeds below a higher holder. Only the highest epoch is the
+      // lease, so confirm it before starting anything; otherwise judge the actual holder again.
+      const top = await patiently("confirm the lease", () => store.current());
+      if (top?.epoch !== epoch || top.value.holder !== mine.holder) continue;
       waitOutHolder = expired;
       break;
     }

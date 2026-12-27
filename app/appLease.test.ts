@@ -199,10 +199,17 @@ test("the database remembers its holder ids; a new or freshly restored one may t
 
 test("an engine without cluster variables runs without a lease; one that errors is waited for", async () => {
   const run = (statuses: number[]) => {
-    const fetchImpl: typeof fetch = async (_url, init) => {
+    const vars = new Map<string, unknown>();
+    const fetchImpl: typeof fetch = async (url, init) => {
       const status = statuses.shift() ?? 200;
       if (status !== 200) return new Response("", { status });
-      return Response.json(init?.method === "POST" ? { items: [] } : {});
+      const path = String(url);
+      if (init?.method === "POST" && path.endsWith("/search")) return Response.json({ items: [...vars].map(([name, value]) => ({ name, value })) });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (init?.method === "POST") vars.set(body.name, body.value);
+      const name = path.split("/").pop() ?? "";
+      if (init?.method === "PUT") vars.set(name, body.value);
+      return Response.json(vars.has(name) ? { name, value: vars.get(name) } : {});
     };
     const store = engineLeaseStore({ restAddress: "http://localhost/v2", auth: { strategy: "NONE", headers: async () => ({}) }, fetchImpl });
     return acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async () => {} });
@@ -230,4 +237,26 @@ test("NANO_APP_LEASE_TTL_MS: 0 turns the lease off, nonsense is refused", () => 
     if (saved === undefined) delete process.env.NANO_APP_LEASE_TTL_MS;
     else process.env.NANO_APP_LEASE_TTL_MS = saved;
   }
+});
+
+test("a contender delayed past a takeover never starts on the pruned epoch it recreates", async () => {
+  const { epochs, store } = memoryStore();
+  epochs.set(1, other({ released: true }));
+  const create = store.create;
+  let raced = false;
+  // Between its read of released epoch 1 and its create of 2, another app takes 3 and prunes 2.
+  store.create = async (lease) => {
+    if (!raced) {
+      raced = true;
+      epochs.clear();
+      epochs.set(3, other({ holder: "winner", beat: 1 }));
+    }
+    return await create(lease);
+  };
+  const sleep = async () => void epochs.set(3, other({ holder: "winner", beat: (epochs.get(3)?.beat ?? 0) + 1 }));
+  await assert.rejects(
+    acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep }),
+    (e) => e instanceof LeaseRefusedError && /lease 3/.test(e.message),
+  );
+  assert.equal((await store.current())?.value.holder, "winner");
 });

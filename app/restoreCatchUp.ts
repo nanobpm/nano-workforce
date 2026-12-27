@@ -21,12 +21,13 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { DataLayer, EngineClient, HostContext, ProcessInstanceSnapshot, UserTaskSummary } from "@nanobpm/urban";
 import { createUrbanApp, paginate } from "@nanobpm/urban/runtime";
+import { PR_CLAIM_CANCELLED_OUTCOME, PR_LOCK_ABANDONED_OUTCOME } from "../workers/record-pr-abandoned/worker.ts";
 import { parseCapabilityNeeds } from "./capabilityNeed.ts";
 import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
 import { featureEscalations, featureRuns, recordFeatureEscalation } from "./feature.ts";
 import { classifyPrLiveness, fetchPrState, listBranchPrs } from "./github.ts";
 import { baseStatusFieldFor, engineBackedBindings } from "./instanceTracking.ts";
-import { type PlanTaskStatus, plans, planTaskDeps, planTaskNeeds, planTasks } from "./plan.ts";
+import { foldAbandonedPlan, PLAN_CLAIM_CANCELLED_OUTCOME, PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME, type PlanTaskStatus, plans, planTaskDeps, planTaskNeeds, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
@@ -89,7 +90,8 @@ export function livePrStatus(processId: string, parked: ReadonlySet<string>): st
     return "merging";
   }
   if (parked.has("wait-answer")) return "escalated";
-  if (parked.has("gw-review-wait") || parked.has("wait-review")) return "waiting_review";
+  // A review wait and an assessment wait are both woken by the review poller.
+  if (["gw-review-wait", "wait-review", "gw-assessment-wait", "wait-assessment"].some((e) => parked.has(e))) return "waiting_review";
   return "converging";
 }
 
@@ -237,7 +239,26 @@ class CatchUp {
     });
     const waitKey = text(vars.readinessWaitKey);
     if (status === "waiting_review" && waitKey !== null) await armReadinessWait(this.deps.data, pr.prKey, waitKey);
+    await this.prDependencies(pr.prKey, before === undefined, vars.dependsOn);
     await this.prEscalations(pr.prKey, round, status === "escalated", vars);
+  }
+
+  /** The PRs this one's merge waits on: the declared ones travel with the instance. An edge an agent
+   *  recorded since the backup does not, and a merge must never land ahead of it, so it is reported. */
+  private async prDependencies(prKey: string, recreated: boolean, declared: unknown): Promise<void> {
+    const refs = (Array.isArray(declared) ? declared : typeof declared === "string" ? declared.split(",") : []).map(text).filter((d) => d !== null);
+    const db = this.deps.data.open();
+    for (const ref of refs) {
+      const dep = parsePr(ref);
+      if (!dep || dep.prKey === prKey) continue;
+      const known = await db.query("SELECT 1 FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?", [prKey, dep.prKey]);
+      if (known.length > 0) continue;
+      await db.exec(`INSERT INTO pr_dependencies (pr_key, depends_on_key, created_at, source) VALUES (?, ?, ?, NULL)`, [prKey, dep.prKey, this.at()]);
+      this.note("rebuilt", "pr_dependencies", prKey, `depends on ${dep.prKey}`);
+    }
+    if (recreated) {
+      this.note("notRecoverable", "pr_dependencies", prKey, "dependencies recorded by an agent since the backup: check the PR for prerequisites before it merges");
+    }
   }
 
   /** The question a parked loop asks lives in `escalations`; the answer names it by id. */
@@ -335,11 +356,13 @@ class CatchUp {
     const recorded = int(vars.waveCount) !== null && planned.length > 0;
     const before = await plans(this.deps.data).get(planKey);
     const keep = before?.process_key === key && before.status === "dispatched";
+    // `record-wave` arms the wave-merge barrier with the wave it just recorded while more waves follow.
+    const gate: Vars = recorded && typeof vars.hasMoreWaves === "boolean" ? { gate_wave: vars.hasMoreWaves ? (int(vars.trialMergeWave) ?? null) : null } : {};
     await this.upsert(
       "plans",
       "plan_key",
       planKey,
-      { status: recorded || keep ? "dispatched" : "planning", process_key: key, task_count: recorded ? Math.max(planned.length, before?.task_count ?? 0) : (before?.task_count ?? 0) },
+      { status: recorded || keep ? "dispatched" : "planning", process_key: key, task_count: recorded ? Math.max(planned.length, before?.task_count ?? 0) : (before?.task_count ?? 0), ...gate },
       {
         repo: issue.repo,
         issue_number: issue.number,
@@ -354,12 +377,12 @@ class CatchUp {
   }
 
   /** The epic's tasks, from the plan the instance carries, and the outcome of its current wave. */
-  private async planTasksOf(planKey: string, planned: Vars[], vars: Vars): Promise<void> {
+  private async planTasksOf(planKey: string, planned: Vars[], vars: Vars, allEnded = false): Promise<void> {
     const { data } = this.deps;
     const table = planTasks(data);
     const known = new Map((await table.find({ plan_key: planKey })).map((t) => [t.task_id, t]));
     const at = this.at();
-    if (known.size === 0) {
+    {
       const tasks = planned.map((t, i) => ({
         id: text(t.id) ?? `t${i + 1}`,
         title: text(t.title),
@@ -378,19 +401,30 @@ class CatchUp {
           t.dependsOn = [];
         });
       }
+      // Every task, edge and need is reconciled on its own, so a catch-up cut short is completed by the next
+      // one; an existing task keeps its outcome.
+      const deps = new Set((await planTaskDeps(data).find({ plan_key: planKey })).map((d) => `${d.task_id}\n${d.depends_on_task_id}`));
+      const needs = new Set((await planTaskNeeds(data).find({ plan_key: planKey })).map((n) => `${n.task_id}\n${n.capability_ref}`));
+      let added = 0;
       for (const [i, t] of tasks.entries()) {
-        await table.insert({ plan_key: planKey, task_index: i, task_id: t.id, title: t.title ?? t.id, prompt: t.prompt, status: "pending", wave: waveOf.get(t.id) ?? 0, created_at: at, updated_at: at });
-        for (const d of t.dependsOn) await planTaskDeps(data).insert({ plan_key: planKey, task_id: t.id, depends_on_task_id: d });
+        if (!known.has(t.id)) {
+          await table.insert({ plan_key: planKey, task_index: i, task_id: t.id, title: t.title ?? t.id, prompt: t.prompt, status: "pending", wave: waveOf.get(t.id) ?? 0, created_at: at, updated_at: at });
+          added++;
+        }
+        for (const d of t.dependsOn) {
+          if (!deps.has(`${t.id}\n${d}`)) await planTaskDeps(data).insert({ plan_key: planKey, task_id: t.id, depends_on_task_id: d });
+        }
         for (const n of t.needs) {
+          if (needs.has(`${t.id}\n${n.capabilityRef}`)) continue;
           await planTaskNeeds(data).insert({ plan_key: planKey, task_id: t.id, capability_ref: n.capabilityRef, package: n.package, verify_command: n.verifyCommand ?? null });
         }
       }
-      this.note("rebuilt", "plan_tasks", planKey, `${tasks.length} task(s) recreated from the plan`);
+      if (added > 0) this.note("rebuilt", "plan_tasks", planKey, `${added} task(s) recreated from the plan`);
     }
     // `record-wave` moves `currentWave` on, so a task still pending in an EARLIER wave has ended. (The tasks
     // of the current wave are recorded by the epic itself.) The instance keeps the results of the last
     // recorded wave only until the next one is selected.
-    const wave = int(vars.currentWave) ?? 0;
+    const wave = allEnded ? Number.POSITIVE_INFINITY : (int(vars.currentWave) ?? 0);
     const results = list(vars.waveResults);
     const ended = new Map<string, Vars>();
     list(vars.waveTasks).forEach((t, i) => {
@@ -400,12 +434,15 @@ class CatchUp {
     for (const t of await table.find({ plan_key: planKey })) {
       if (t.status !== "pending" || (t.wave ?? 0) >= wave) continue;
       const res = ended.get(t.task_id);
-      const pr = parsePr(res?.pr) ?? (await this.taskPr(planKey, t.task_id));
+      // The same reading as `record-wave`: only a reported `opened` hands a PR off; any other PR it names is
+      // kept as a draft. Without a result, a PR on the task's branch is the evidence.
+      const pr = res ? parsePr(res.pr) : await this.taskPr(planKey, t.task_id);
       const reported = text(res?.status);
-      const status: PlanTaskStatus = reported === "skipped" ? "skipped" : pr && reported !== "blocked" ? "opened" : "blocked";
+      const status: PlanTaskStatus = reported === "skipped" ? "skipped" : pr && (res ? reported === "opened" : true) ? "opened" : "blocked";
       await table.update(t.id, {
         status,
         pr_key: status === "opened" ? (pr?.prKey ?? null) : null,
+        ...(status !== "opened" && pr ? { draft_pr_key: pr.prKey } : {}),
         summary: text(res?.summary) ?? "ended after the last backup; its result was not recovered",
         updated_at: at,
       });
@@ -439,14 +476,29 @@ class CatchUp {
           : "triaging";
     const triageKey = String(vars.triageKey);
     const before = await this.deps.data.table<Vars>("triage_runs", "triage_key").get(triageKey);
-    // The reply poller reads comments after `info_requested_at`; the backup time can only make it read more.
-    const asked = status === "awaiting_author" && before?.status !== status ? { info_requested_at: this.backupAt } : {};
-    await this.upsert("triage_runs", "triage_key", triageKey, { status, process_key: key, run_id: text(vars.triageRunId), ...asked }, {
+    // Which request the author is answering is not on the instance. Only a comment by the issue's author
+    // posted after the catch-up resumes the run, so an older comment or an earlier answer is never taken
+    // for the reply. Without a known author no comment may resume it: the wait's own timer ends it.
+    const asked: Vars = {};
+    if (status === "awaiting_author") {
+      const author = text(before?.issue_author);
+      Object.assign(asked, { info_requested_at: author === null ? null : this.at(), request_comment_id: null });
+      this.note(
+        "notRecoverable",
+        "triage_runs",
+        triageKey,
+        author === null
+          ? "the request for information and the issue author: a reply cannot resume the run, which ends at its timeout unless restarted"
+          : "the request for information: only a reply posted after the restore resumes the run",
+      );
+    }
+    // A run awaiting review shows the video the engine recorded last.
+    const video: Vars = { video_url: text(vars.videoUrl), video_summary: text(vars.videoSummary) };
+    await this.upsert("triage_runs", "triage_key", triageKey, { status, process_key: key, run_id: text(vars.triageRunId), ...asked, ...(status === "awaiting_review" ? video : {}) }, {
       repo: issue.repo,
       issue_number: issue.number,
       issue_url: text(vars.issueUrl) ?? `https://github.com/${issue.repo}/issues/${issue.number}`,
-      video_url: text(vars.videoUrl),
-      video_summary: text(vars.videoSummary),
+      ...video,
     });
   }
 
@@ -514,6 +566,16 @@ class CatchUp {
     const at = this.at();
     switch (table) {
       case "pull_requests": {
+        // An operator abandon completes the loop and leaves the PR open: it is no convergence.
+        const abandoned = (await this.reached(String(row.process_key), "EndPrClaimCancelled"))
+          ? PR_CLAIM_CANCELLED_OUTCOME
+          : (await this.reached(String(row.process_key), "EndLockAbandoned"))
+            ? PR_LOCK_ABANDONED_OUTCOME
+            : null;
+        if (abandoned !== null) {
+          await this.deps.data.open().exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [row.pr_key]);
+          return await set("abandoned", "its run was abandoned", { outcome: abandoned, updated_at: at });
+        }
         const live = await (this.deps.prLiveness ?? githubLiveness)(String(row.repo), Number(row.number));
         await this.deps.data.open().exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [row.pr_key]);
         if (live === "merged") return await set("merged", "GitHub reports it merged", { merged_at: row.merged_at ?? at, updated_at: at });
@@ -522,9 +584,28 @@ class CatchUp {
         if (live === "unknown") this.note("notRecoverable", table, key, "GitHub could not be read: check whether the PR was merged");
         return;
       }
-      case "plans":
-        // A fan-out only completes after dispatching work or an agreed empty plan; anything else parks it.
+      case "plans": {
+        const pk = String(row.process_key);
+        const abandoned = (await this.reached(pk, "EndPlanClaimCancelled"))
+          ? PLAN_CLAIM_CANCELLED_OUTCOME
+          : (await this.reached(pk, "EndReadinessAbandoned"))
+            ? PLAN_READINESS_ABANDONED_OUTCOME
+            : (await this.reached(pk, "EndLockAbandoned"))
+              ? PLAN_LOCK_ABANDONED_OUTCOME
+              : null;
+        if (abandoned !== null) {
+          await foldAbandonedPlan(this.deps.data, String(row.plan_key), pk, abandoned);
+          return this.note("finished", table, key, `${String(row.status)} -> abandoned: its run was abandoned`);
+        }
+        if (!(await this.reached(pk, "End")) && !(await this.reached(pk, "EndTasklessDone"))) {
+          return this.note("notRecoverable", table, key, "its run completed, but the engine does not tell how: check the epic");
+        }
+        // Every wave has ended: settle the tasks the backup still has pending from the plan's last results.
+        const vars = await this.variables(pk);
+        const planned = list(vars.tasks);
+        if (planned.length > 0) await this.planTasksOf(String(row.plan_key), planned, vars, true);
         return await set("done", "its run completed", { outcome: row.outcome ?? "finished after the last backup", updated_at: at });
+      }
       case "feature_runs": {
         // The poller folds a completed `running` row from its PR; give it both.
         const pr = parsePr((await this.variables(String(row.process_key))).pr);
@@ -556,17 +637,21 @@ class CatchUp {
   /** The outcome of a completed run, from the end event it reached (null: the engine cannot tell). */
   private async endStatus(row: Vars): Promise<string | null> {
     const key = String(row.process_key);
-    const reached = async (elementId: string) => (await this.deps.engine.searchElementInstances({ processInstanceKey: key, elementId })).length > 0;
+    const reached = (elementId: string) => this.reached(key, elementId);
     if (await reached("end-failed")) return "failed";
     if (await reached("end-stale")) return "stale";
     if (await reached("end-posted")) return "posted";
     if (await reached("end-planned")) return row.plan_only === 1 ? "planned" : "staged";
     if (await reached("cleared")) return row.mode === "notes" ? "noted" : "clear";
     if (await reached("decided")) {
-      const decision = (await this.variables(key)).decision;
+      const decision = (await this.variables(key)).releaseDecision;
       return decision === "approve" ? "approved" : decision === "block" ? "blocked" : null;
     }
     return null;
+  }
+
+  private async reached(key: string, elementId: string): Promise<boolean> {
+    return (await this.deps.engine.searchElementInstances({ processInstanceKey: key, elementId })).length > 0;
   }
 
   /** Runs that both started and ended after the backup need no row to go on: only reported. */

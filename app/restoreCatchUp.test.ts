@@ -178,3 +178,89 @@ test("a clipped variable is read in full; what cannot be read stops the start an
   assert.equal(statusOf(raw, 1), "converging");
   assert.equal(owed(raw), 0);
 });
+
+test("an assessment wait is woken by the review poller", () => {
+  for (const element of ["gw-assessment-wait", "wait-assessment"]) {
+    assert.equal(livePrStatus("convergence-loop", new Set([element])), "waiting_review");
+    const model = readFileSync(new URL("../resources/processes/convergence-loop.bpmn", import.meta.url), "utf8");
+    assert.ok(model.includes(`id="${element}"`));
+  }
+});
+
+test("a rebuilt PR gets its declared dependencies back, and unknown discovered ones are reported", async () => {
+  const { data, raw } = restored();
+  const report = await catchUpAfterRestore({
+    data,
+    engine: fakeEngine([{ key: "7", process: "merge-loop", vars: { prKey: "owner/repo#7", dependsOn: ["owner/repo#3"] }, at: ["gw-deps-wait"] }]),
+  });
+  assert.deepEqual(raw.prepare("SELECT pr_key, depends_on_key FROM pr_dependencies").all().map((r) => Object.values(r)), [["owner/repo#7", "owner/repo#3"]]);
+  assert.ok(report?.notRecoverable.some((i) => i.table === "pr_dependencies" && i.key === "owner/repo#7"));
+});
+
+test("an epic's task set cut short by a crash is completed, and an escalated result is a draft, not opened", async () => {
+  const { data, raw } = restored();
+  const task = (id: string, dependsOn: string[] = []) => ({ id, title: id, prompt: id, dependsOn });
+  raw.prepare("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, task_count, created_at, updated_at) VALUES ('owner/repo#14', 'owner/repo', 14, 'https://example.com', 'dispatched', '50', 3, ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  raw.prepare("INSERT INTO plan_tasks (plan_key, task_index, task_id, title, prompt, status, wave, created_at, updated_at) VALUES ('owner/repo#14', 0, 'a', 'a', 'a', 'pending', 0, ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  const engine = fakeEngine([
+    {
+      key: "50",
+      process: "plan-fanout",
+      vars: {
+        planKey: "owner/repo#14",
+        waveCount: 3,
+        currentWave: 1,
+        hasMoreWaves: true,
+        trialMergeWave: 0,
+        tasks: [task("a"), task("b", ["a"]), task("c", ["b"])],
+        waveTasks: [task("a")],
+        waveResults: [{ status: "escalated", pr: "owner/repo#22" }],
+      },
+    },
+  ]);
+  await catchUpAfterRestore({ data, engine, branchPrs: async () => [] });
+  assert.deepEqual(
+    raw.prepare("SELECT task_id, status, pr_key, draft_pr_key FROM plan_tasks ORDER BY task_index").all().map((r) => Object.values(r)),
+    [["a", "blocked", null, "owner/repo#22"], ["b", "pending", null, null], ["c", "pending", null, null]],
+  );
+  assert.equal(raw.prepare("SELECT count(*) AS n FROM plan_task_deps").get()?.n, 2);
+  assert.equal(raw.prepare("SELECT gate_wave FROM plans").get()?.gate_wave, 0, "the wave-merge barrier is armed again");
+});
+
+test("an abandoned run is restored as abandoned; a completed epic settles its pending tasks", async () => {
+  const { data, raw } = restored();
+  seedPr(raw, 1, "converging");
+  raw.prepare("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, task_count, created_at, updated_at) VALUES ('owner/repo#14', 'owner/repo', 14, 'https://example.com', 'dispatched', '50', 1, ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  raw.prepare("INSERT INTO plan_tasks (plan_key, task_index, task_id, title, prompt, status, wave, created_at, updated_at) VALUES ('owner/repo#14', 0, 'a', 'a', 'a', 'pending', 0, ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  const engine = fakeEngine([
+    { key: "1", process: "convergence-loop", state: "COMPLETED", at: ["EndLockAbandoned"] },
+    {
+      key: "50",
+      process: "plan-fanout",
+      state: "COMPLETED",
+      at: ["End"],
+      vars: { planKey: "owner/repo#14", tasks: [{ id: "a", title: "a", prompt: "a" }], waveTasks: [{ id: "a" }], waveResults: [{ status: "opened", pr: "owner/repo#30" }] },
+    },
+  ]);
+  await catchUpAfterRestore({ data, engine, prLiveness: async () => "open" });
+  assert.equal(statusOf(raw, 1), "abandoned");
+  assert.equal(raw.prepare("SELECT status FROM plans").get()?.status, "done");
+  assert.deepEqual({ ...raw.prepare("SELECT status, pr_key FROM plan_tasks").get() }, { status: "opened", pr_key: "owner/repo#30" });
+});
+
+test("a restored triage wait only resumes on a reply after the restore, and shows the newest video", async () => {
+  const { data, raw } = restored();
+  const now = new Date("2026-02-01T00:00:00.000Z");
+  raw.prepare("INSERT INTO triage_runs (triage_key, repo, issue_number, issue_url, status, issue_author, info_requested_at, video_url, created_at, updated_at) VALUES ('owner/repo#5', 'owner/repo', 5, 'https://example.com', 'triaging', 'alice', NULL, 'https://example.com/old', ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  raw.prepare("INSERT INTO triage_runs (triage_key, repo, issue_number, issue_url, status, video_url, created_at, updated_at) VALUES ('owner/repo#6', 'owner/repo', 6, 'https://example.com', 'recording', 'https://example.com/old', ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  await catchUpAfterRestore({
+    data,
+    now: () => now,
+    engine: fakeEngine([
+      { key: "5", process: "issue-triage", vars: { triageKey: "owner/repo#5" }, at: ["wait-reply"] },
+      { key: "6", process: "issue-triage", vars: { triageKey: "owner/repo#6", videoUrl: "https://example.com/new" }, at: ["triage-review"] },
+    ]),
+  });
+  assert.equal(raw.prepare("SELECT info_requested_at FROM triage_runs WHERE issue_number = 5").get()?.info_requested_at, now.toISOString());
+  assert.equal(raw.prepare("SELECT video_url FROM triage_runs WHERE issue_number = 6").get()?.video_url, "https://example.com/new");
+});
