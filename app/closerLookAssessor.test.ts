@@ -472,3 +472,31 @@ test("#1994: an assessor carry comment read back is never an (unbound human) acc
     assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, null, grants)).kind, "none");
   });
 });
+
+test("#1994: a delivery on a head whose accept row is unbound (legacy) or bound to another review goes to a human and never re-binds it", async () => {
+  const url = "https://github.com/o/r/issues/55";
+  const other = reviewBodyHash("### 🔵 Needs a closer look\n\nAn older concern.");
+  const sendBack = { decision: "send-back", category: "correctness", reason: "Stale cache.", instruction: "Invalidate the cache." } as const;
+  for (const reviewHash of [null, other]) {
+    for (const [followUpUrl, commentPosted] of [[null, false], [url, false], [url, true]] as const) {
+      for (const raw of [ACCEPT, sendBack]) {
+        await withData(async (data) => {
+          const label = JSON.stringify({ reviewHash, followUpUrl, commentPosted, decision: raw.decision });
+          const { gh, issues, comments, labelled } = fakeGithub();
+          recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl, commentPosted, reviewHash });
+          const before = readAssessment(data, PR, HEAD);
+          for (let delivery = 0; delivery < 2; delivery++) {
+            const r = await applyAssessment(data, gh, { ...ctx(HEAD, raw), verdict: NEWER });
+            assertEquals([r.assessorDecision, r.convergeBlocked, r.convergeAckOnly], ["escalate", true, false], label);
+          }
+          assertEquals(readAssessment(data, PR, HEAD), before, label);
+          assertEquals([issues.length, comments.length], [0, 0], label);
+          // A pending row's stored follow-up is still surfaced: the release gate must see it.
+          assertEquals([...new Set(labelled)], followUpUrl !== null && !commentPosted ? [55] : [], label);
+          assertEquals((await data.table("merges", "id").find({ pr_key: PR })).length, 0, label);
+          assertEquals((await loadStewardGrants(data, PR, { head: HEAD, reviewBody: NEWER })).size, 0, label);
+        });
+      }
+    }
+  }
+});

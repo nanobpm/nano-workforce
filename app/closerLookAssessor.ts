@@ -133,8 +133,9 @@ export type AssessorOutcome =
   | { action: "escalate"; why: EscalationWhy };
 
 /** Why an assessment escalates to a human. `budget` = a send-back the loop can no longer dispatch
- *  (its ack-retry budget is spent), so it becomes the canonical per-head assessor escalation. */
-export type EscalationWhy = "security" | "cap" | "assessor" | "budget";
+ *  (its ack-retry budget is spent), so it becomes the canonical per-head assessor escalation. `unbound` =
+ *  the head already has an acceptance that is not known to cover the assessed review (issue #1994). */
+export type EscalationWhy = "security" | "cap" | "assessor" | "budget" | "unbound";
 
 /** Pure: the host-side security screen over the verdict AND every piece of assessor-authored text. The
  *  agent's `category` is a label it chose, so it can never be the only check: an `accept` labelled
@@ -222,7 +223,9 @@ export function assessorEscalationReason(args: { repo: string; prNumber: number;
         ? `The assessor already sent this PR back ${CLOSER_LOOK_SEND_BACK_CAP} time(s) for closer-look verdicts (cap ${CLOSER_LOOK_SEND_BACK_CAP}) — escalating to stop the churn.`
         : args.why === "budget"
           ? "The assessor sent this head back for a narrow fix, but the loop's ack-retry budget is exhausted, so no fix round can be dispatched — escalating instead."
-          : "The assessor could not decide this verdict.";
+          : args.why === "unbound"
+            ? "This head already has an assessor acceptance recorded for a different or unknown review, which cannot cover this verdict."
+            : "The assessor could not decide this verdict.";
   const analysis = [args.a.category ? `category: ${args.a.category}` : "", args.a.reason, args.a.instruction ? `suggested fix: ${args.a.instruction}` : ""]
     .filter((s) => s !== "")
     .join(" — ");
@@ -378,6 +381,23 @@ export async function applyAssessment(
   return withKeyLock(assessorLockKey(ctx.prKey, ctx.head), () => applyAssessmentExclusive(data, gh, ctx));
 }
 
+/** A PENDING acceptance may already carry its follow-up URL: reconcile the label and read-model row (as
+ *  autoAccept's pending-reuse path does), or it stays invisible to the Deferred page and the release
+ *  gate. Idempotent. */
+async function surfacePendingFollowUp(data: DataLayer, gh: AssessorGithub, ctx: Parameters<typeof applyAssessment>[2], followUpUrl: string | null, title: string): Promise<void> {
+  const number = followUpUrl ? (parseIssue(followUpUrl)?.number ?? 0) : 0;
+  if (!followUpUrl || number <= 0) return;
+  await gh.labelFollowUp(ctx.repo, number);
+  recordDeferredFollowUp(data.source().db, {
+    repo: ctx.repo,
+    number,
+    url: followUpUrl,
+    title,
+    sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+    sourceSha7: ctx.head.slice(0, 7),
+  });
+}
+
 async function applyAssessmentExclusive(
   data: DataLayer,
   gh: AssessorGithub,
@@ -391,6 +411,21 @@ async function applyAssessmentExclusive(
   // assessor escalation — never as a bare ack-only block the marker resume cannot recognise.
   const outcome: AssessorOutcome = decided.action === "send-back" && ctx.retryBudgetExhausted === true ? { action: "escalate", why: "budget" } : decided;
   const none = { convergeBlockReason: "", convergeAckOnly: false, operatorFeedbackBrief: "", followUpUrl: null };
+  // An accept row belongs to the review it was recorded for (issue #1994): its follow-up tracks THAT
+  // concern, and the follow-up/comment markers are per head. A delivery for a different review, or on a
+  // legacy row whose review is unknown (null), leaves the row as it is and goes to a human.
+  if (prior?.decision === "accept" && prior.reviewHash !== assessedHash) {
+    // Neutral title: this delivery's assessment may describe another concern than the stored follow-up.
+    if (!prior.commentPosted) await surfacePendingFollowUp(data, gh, ctx, prior.followUpUrl, `Follow-up: review concern deferred from ${ctx.prKey}`);
+    const why = outcome.action === "escalate" ? outcome.why : "unbound";
+    writeCloserLook(data, ctx.prKey, { phase: "escalated", head: ctx.head });
+    return {
+      ...none,
+      convergeBlocked: true,
+      convergeBlockReason: assessorEscalationReason({ repo: ctx.repo, prNumber: ctx.prNumber, head: ctx.head, verdict: ctx.verdict, a, why }),
+      assessorDecision: "escalate",
+    };
+  }
   if (outcome.action === "escalate") {
     const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : outcome.why === "budget" ? `ack-retry budget exhausted: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false, reviewHash: assessedHash };
     recordAssessment(data, decision);
@@ -417,11 +452,8 @@ async function applyAssessmentExclusive(
   // accept: file the follow-up first (reused on redelivery), then post the acceptance comment. A write
   // whose response was lost leaves no local trace, so before EITHER write reconcile the remote marker
   // (fail closed: an unreadable lookup throws and the job retries rather than double-posting).
-  // An accept row stays bound to the review it was first recorded for (issue #1994): its follow-up tracks
-  // THAT concern, so a later delivery carrying a different review must not re-bind it to a new one.
-  const reviewHash = (prior?.decision === "accept" ? prior.reviewHash : null) ?? assessedHash;
   const accepted = (followUpUrl: string | null, commentPosted: boolean) =>
-    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted, reviewHash });
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted, reviewHash: assessedHash });
   let followUpUrl = prior?.decision === "accept" ? prior.followUpUrl : null;
   if (!followUpUrl) {
     // Anchor the marker scan: a pending accept row exists BEFORE the issue is created.
@@ -450,24 +482,10 @@ async function applyAssessmentExclusive(
     });
     accepted(followUpUrl, false);
   } else if (!prior?.commentPosted) {
-    // A PENDING pre-upgrade acceptance already carries its follow-up URL: reconcile its label and
-    // read-model row too (as autoAccept's pending-reuse path does), or it stays invisible to the
-    // Deferred page and the release gate.
-    const n = parseIssue(followUpUrl)?.number ?? Number.NaN;
-    if (Number.isInteger(n) && n > 0) {
-      const issue = assessorFollowUpIssue({ prKey: ctx.prKey, prUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`, head: ctx.head, verdict: ctx.verdict, a });
-      await gh.labelFollowUp(ctx.repo, n);
-      recordDeferredFollowUp(data.source().db, {
-        repo: ctx.repo,
-        number: n,
-        url: followUpUrl,
-        title: issue.title,
-        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-        sourceSha7: ctx.head.slice(0, 7),
-      });
-    }
+    const prUrl = `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`;
+    await surfacePendingFollowUp(data, gh, ctx, followUpUrl, assessorFollowUpIssue({ prKey: ctx.prKey, prUrl, head: ctx.head, verdict: ctx.verdict, a }).title);
   }
-  if (!(prior?.decision === "accept" && prior.commentPosted && prior.reviewHash !== null)) {
+  if (!(prior?.decision === "accept" && prior.commentPosted)) {
     if (!(await gh.hasCommentWithMarker(ctx.repo, ctx.prNumber, assessorCommentMarker(ctx.prKey, ctx.head)))) {
       await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
     }
@@ -479,7 +497,7 @@ async function applyAssessmentExclusive(
   const merges = data.table("merges", "id");
   const priorMerges = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
-  const bodyToken = reviewBodyToken(reviewHash);
+  const bodyToken = reviewBodyToken(assessedHash);
   if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token) && String(r.detail ?? "").endsWith(bodyToken))) {
     await merges.insert({
       pr_key: ctx.prKey,
