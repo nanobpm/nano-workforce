@@ -22,6 +22,10 @@
 //     never re-enqueues indefinitely.
 //   • `manual`    — a person removed the PR from the queue (issue #1465): never re-queue behind them —
 //     the waiting_merge pass escalates instead.
+//   • `condition-wait` — the queue dropped the PR for a condition of its own that the mergeable gate also
+//     watches (checks, draft; issue #2058): re-arm, so the gate waits for it, then re-enqueue.
+//   • `unmet-condition` — the gate cannot see the condition, or this head was already dropped for one:
+//     once nothing else holds the PR, escalate naming it.
 // The waiting_merge pass routes a pending `skew`/`cap` decision (one not yet followed by a
 // {@link MERGE_GROUP_ROUTED_OUTCOME} row) to the existing `blocked` → fix-ci arm.
 
@@ -34,7 +38,8 @@ export const MERGE_GROUP_ROUTED_OUTCOME = "merge-group-routed";
 /** Audit outcome: a later-learned alias (`ref`) of an already-recorded removal (`group`). Not counted. */
 export const MERGE_GROUP_ALIAS_OUTCOME = "merge-group-alias";
 /** The `mergeState` the merge loop routes to a human escalation when a person removed the PR from
- *  the merge queue (issue #1465) — matched by `gw-mergeable` in `merge-loop.bpmn`. */
+ *  the merge queue (issue #1465), or the queue dropped it for a condition the loop cannot meet (issue
+ *  #2058; the brief says which) — matched by `gw-mergeable` in `merge-loop.bpmn`. */
 export const MANUAL_DEQUEUE_STATE = "dequeued-manual";
 /** Counted evict→re-enqueue cycles of ONE head after which the loop stops re-enqueueing. */
 export const EVICTION_CYCLE_CAP = 3;
@@ -45,15 +50,21 @@ export const EVICTION_CYCLE_CAP = 3;
 export const INNOCENT_CYCLE_CAP = 3;
 
 export type Attribution = "culprit" | "innocent" | "unattributed";
-export type EvictionDecision = "innocent" | "transient" | "skew" | "cap" | "own-failure" | "manual";
+export type EvictionDecision = "innocent" | "transient" | "skew" | "cap" | "own-failure" | "manual" | "condition-wait" | "unmet-condition";
 
-const DECISIONS: ReadonlySet<string> = new Set(["innocent", "transient", "skew", "cap", "own-failure", "manual"]);
+const DECISIONS: ReadonlySet<string> = new Set(["innocent", "transient", "skew", "cap", "own-failure", "manual", "condition-wait", "unmet-condition"]);
 function isDecision(v: unknown): v is EvictionDecision {
   return typeof v === "string" && DECISIONS.has(v);
 }
 
 /** Decisions that must NOT re-enqueue: the waiting_merge pass routes them (fix round / escalation). */
-const ROUTED_DECISIONS: ReadonlySet<EvictionDecision> = new Set<EvictionDecision>(["skew", "cap", "own-failure", "manual"]);
+const ROUTED_DECISIONS: ReadonlySet<EvictionDecision> = new Set<EvictionDecision>(["skew", "cap", "own-failure", "manual", "unmet-condition"]);
+
+/** Pure: the `mergeState` a routed decision takes at `gw-mergeable`: a human escalation when only a
+ *  person can act, else the fix round. */
+export function routedMergeState(decision: EvictionDecision): typeof MANUAL_DEQUEUE_STATE | "blocked" {
+  return decision === "manual" || decision === "unmet-condition" ? MANUAL_DEQUEUE_STATE : "blocked";
+}
 
 export interface MergeGroupFailure {
   /** Failing check / job name in the merge group run. */
@@ -251,8 +262,8 @@ export function decideEviction(
   // Prior evictions of this PR, newest first, ACROSS retries and head changes (so re-pushing cannot
   // reset the budget and bypass the cap); only a routing marker (a fix round) starts afresh. EVERY
   // re-queue — innocent ones included — spends the retry budget, so repeated unrelated failures can
-  // never re-queue indefinitely; only `manual` rows (never re-queued) are excluded.
-  const prior = unconsumedRecords(rows).filter((rec) => rec.decision !== "manual");
+  // never re-queue indefinitely; only `manual` and `unmet-condition` rows (never re-queued) are excluded.
+  const prior = unconsumedRecords(rows).filter((rec) => rec.decision !== "manual" && rec.decision !== "unmet-condition");
   if (prior.length + 1 >= cap) return "cap";
   if (current.attribution === "innocent") return "innocent";
   // Skew compares against the last eviction charged to THIS PR (a batch-mate's failure is no evidence).
@@ -411,6 +422,9 @@ export function skewFixBrief(rec: EvictionRecord, base: string): string {
   if (rec.decision === "manual") {
     return `A person removed this PR from the merge queue${rec.excerpt !== "" ? ` (${rec.excerpt})` : ""}. The merge loop does not re-queue a PR a person dequeued. Re-queue it yourself, or reply to retry once it may land.`;
   }
+  if (rec.decision === "unmet-condition") {
+    return `The merge queue dropped this PR because a queue condition is not met: ${rec.checks.map((c) => `\`${c}\``).join(", ") || "(the queue did not name it)"}. Nobody removed it, and the merge loop cannot meet this condition itself. Meet the condition (or change the queue rule), then reply to retry.`;
+  }
   const why =
     rec.decision === "skew"
       ? "failed on the merge queue's merge_group commit on two consecutive enqueues while this PR's own head is green — a skew against the base branch"
@@ -435,6 +449,7 @@ export function mergeGroupWaitReason(rows: readonly AuditRow[], head: string | n
     if (rec.decision === "innocent") return `merge_group_batchmate_failed(${checks})`;
     if (rec.decision === "own-failure") return `merge_group_own_failure(${checks})`;
     if (rec.decision === "manual") return "merge_queue_removed_manually";
+    if (rec.decision === "condition-wait" || rec.decision === "unmet-condition") return `merge_queue_condition_unmet(${checks})`;
     return `merge_group_failed(${checks})`;
   }
   return null;
@@ -521,6 +536,37 @@ export function recordManualRemoval(
     };
     await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
     return { decision: "manual", record, fresh: true, failures: [] };
+  });
+}
+
+/** Pure: does the mergeable gate itself wait for (or remedy) this queue condition? Its `ready` verdict
+ *  already rules out a draft and pending or failing required checks; it knows nothing of labels etc. */
+function gateWatches(condition: string): boolean {
+  return /^-?(?:draft$|#?check-)/.test(condition);
+}
+
+/** Record that the queue dropped the PR because `conditions` of its own are unmet (issue #2058):
+ *  `condition-wait` when the mergeable gate waits for all of them, else `unmet-condition`. A second drop
+ *  of the same head is always `unmet-condition`, so waiting can never re-queue it forever. Idempotent
+ *  per removal event; `vetoed` as in {@link recordManualRemoval}. */
+export function recordUnmetCondition(
+  ports: Parameters<typeof recordManualRemoval>[0],
+  head: string | null,
+  removal: { createdAt: string },
+  conditions: readonly string[],
+): Promise<EvictionOutcome | typeof MANUAL_REMOVAL_VETOED | null> {
+  return withEvictionLock(ports.lockKey, async () => {
+    if (head === null || head === "") return null;
+    const group = `removal:${removal.createdAt}`;
+    const rows = await ports.readRows();
+    if (ports.vetoed?.(rows) === true) return MANUAL_REMOVAL_VETOED;
+    const seen = evictionAlreadyRecorded(rows, group);
+    if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: [] };
+    const repeated = unconsumedRecords(rows).some((r) => r.decision === "condition-wait" && r.head === head);
+    const decision = !repeated && conditions.length > 0 && conditions.every(gateWatches) ? "condition-wait" : "unmet-condition";
+    const record: EvictionRecord = { group, head, checks: [...conditions], attribution: "unattributed", decision, excerpt: "" };
+    await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
+    return { decision, record, fresh: true, failures: [] };
   });
 }
 
