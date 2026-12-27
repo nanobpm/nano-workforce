@@ -51,6 +51,7 @@ import {
   resolvedRearmForJob,
   unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
+import { assessorAuditMatchesReview, reviewBodyHash, reviewBodyToken } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
@@ -91,6 +92,7 @@ import {
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
   isAssessmentOnly,
+  postCarriedOnce,
   STEWARD_ACCEPTOR,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
@@ -759,7 +761,10 @@ export function makeHandler(deps: {
       (r) =>
         String(r.outcome ?? "") === "assessment-accepted" &&
         String(r.method ?? "") !== "steward-assessment" &&
-        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed,
+        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
+        // Issue #1994: the assessor's acceptance binds to the exact review body it assessed, so a newer,
+        // different closer-look review on the same commit is not cleared by it.
+        (String(r.method ?? "") !== "closer-look-assessor" || assessorAuditMatchesReview(String(r.detail ?? ""), backstopReview.body)),
     );
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
@@ -777,23 +782,32 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey));
-    if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { head: headTrimmed, reviewBody: backstopReview.body }));
+    await postCarriedOnce(acceptance, comments, (marker) => carry.post(repo, prNumber, marker));
     const byStewardAcceptance =
       decision === "accept"
         ? answeredBySteward
         : (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.acceptor === STEWARD_ACCEPTOR;
+    // An acceptance read from the assessor's comment keeps its provenance and review binding (issue #1994):
+    // cached as a human row it would clear a newer review on a landing retry.
+    const byAssessor = decision !== "accept" && (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.assessor === true;
+    const [method, who] = byStewardAcceptance
+      ? ["steward-assessment", "the escalation steward (agent)"]
+      : byAssessor
+        ? ["closer-look-assessor", "the closer-look assessor (agent)"]
+        : ["human-assessment", "a human"];
+    const binding = `${reviewHeadToken(headTrimmed)}${byAssessor ? ` ${reviewBodyToken(reviewBodyHash(backstopReview.body))}` : ""}`;
     if (acceptedBefore) {
       openFindings = [];
     } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {
       await app.data.table("merges", "id").insert({
         pr_key: prKey,
         outcome: "assessment-accepted",
-        method: byStewardAcceptance ? "steward-assessment" : "human-assessment",
+        method,
         detail:
           acceptance.kind === "carried"
-            ? `${byStewardAcceptance ? "a steward" : "a human"} acceptance of ${acceptance.from.slice(0, 7)} carried to this merge-only head (PR diff unchanged) ${reviewHeadToken(headTrimmed)}`
-            : `${byStewardAcceptance ? "the escalation steward (agent)" : "a human"} accepted the "Needs a closer look" verdict ${reviewHeadToken(headTrimmed)}`,
+            ? `acceptance of ${acceptance.from.slice(0, 7)} by ${who} carried to this merge-only head (PR diff unchanged) ${binding}`
+            : `${who} accepted the "Needs a closer look" verdict ${binding}`,
         at: now,
       });
       openFindings = [];

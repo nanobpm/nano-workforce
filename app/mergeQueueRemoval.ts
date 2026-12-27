@@ -7,10 +7,18 @@
 //     (its own checks fail too, or the logs name its files) or re-queue it against the retry budget
 //     (see `app/mergeGroupSkew.ts`).
 //   • `conflict` / `base_changed` — re-arm: the mergeable gate rebases a conflict and re-queues.
+//   • `unmet_condition` — the queue's own conditions stopped holding (issue #2058): wait for the
+//     condition, or escalate naming it. Nobody removed the PR.
+//   • `unreadable` — the queue gave no readable reason: check the PR's mergeable state first.
 //   • `manual` — a PERSON pulled it out of the queue: stop and escalate, never re-queue behind them.
 // This module is pure (no I/O): `app/github.ts` reads the event, and the service routes on the kind.
 
-export type QueueRemovalKind = "failed_checks" | "conflict" | "base_changed" | "manual" | "other";
+export type QueueRemovalKind = "failed_checks" | "conflict" | "base_changed" | "unmet_condition" | "unreadable" | "manual" | "other";
+
+/** Reason of a removal caused by the queue's own conditions no longer holding (issue #2058). */
+export const UNMET_CONDITION_REASON = "unmet_condition";
+/** Reason of a removal the queue reported without saying why (issue #2058). */
+export const UNREADABLE_REASON = "unreadable";
 
 /** One `RemovedFromMergeQueueEvent`, as read from the PR timeline. */
 export interface QueueRemovalEvent {
@@ -44,6 +52,7 @@ export function isAutomatedActor(login: string, type: string): boolean {
  *  reason (or one GitHub labels manual) is a deliberate human dequeue. */
 export function classifyQueueRemoval(ev: QueueRemovalEvent): QueueRemovalKind {
   const r = normaliseRemovalReason(ev.reason);
+  if (r === UNMET_CONDITION_REASON || r === UNREADABLE_REASON) return r;
   if (/fail|check|timed_out|timeout/.test(r)) return "failed_checks";
   if (/conflict/.test(r)) return "conflict";
   if (/base|branch_(changed|updated|deleted)|retarget/.test(r)) return "base_changed";

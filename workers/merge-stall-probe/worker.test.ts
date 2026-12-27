@@ -340,6 +340,26 @@ test("merge-stall-probe: a CLEAN head with a pending merge-group skew enters fix
   assertEquals(again.mergeState, "ready");
 });
 
+test("merge-stall-probe: an unmet queue condition escalates naming it, never fix-ci or `ready` (#2058)", async () => {
+  const rows: Record<string, unknown>[] = [
+    { id: 1, outcome: "merge-group-failed", detail: JSON.stringify({ head: "abc", checks: ["label=ready-to-land"], attribution: "unattributed", decision: "unmet-condition", excerpt: "" }) },
+  ];
+  const handler = makeHandler({
+    readState: () => Promise.resolve(state({ mergeStateStatus: "CLEAN" })),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL),
+    isUpdatePending: () => false,
+    now: () => 0,
+  });
+  const job: any = { jobKey: "31", variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } };
+  const app: any = {
+    log: noopLog(),
+    data: { table: () => ({ find: async () => rows, insert: async (r: Record<string, unknown>) => void rows.push({ id: rows.length + 1, ...r }) }) },
+  };
+  const out = (await handler(job, app)) as Record<string, unknown>;
+  assertEquals(out.mergeState, "dequeued-manual");
+  assertEquals(String(out.failingChecksList).includes("`label=ready-to-land`"), true);
+});
+
 test("merge-stall-probe: a confirmed own failure routes to fix-ci even when the head reads `waiting` (issue #1465 review)", async () => {
   const rows: Record<string, unknown>[] = [
     { id: 1, outcome: "merge-group-failed", detail: JSON.stringify({ head: "abc", checks: ["build"], attribution: "culprit", decision: "own-failure", excerpt: "" }) },

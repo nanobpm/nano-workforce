@@ -31,7 +31,7 @@ import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, creat
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
-import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
+import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, recordUnmetCondition, routedMergeState, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { DEFAULT_MERGE_PROTOCOL, draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
@@ -1253,9 +1253,9 @@ export async function pollMerges(
             name: "merge-ready",
             correlationKey: prKey,
             variables: {
-              // A person's queue removal escalates (gw-mergeable → merge-esc-conflict); every other
-              // routed decision goes to the fix round (issue #1465).
-              mergeState: route.decision === "manual" ? MANUAL_DEQUEUE_STATE : "blocked",
+              // A person's queue removal or an unmet queue condition escalates (gw-mergeable →
+              // merge-esc-conflict); every other routed decision goes to the fix round (issue #1465).
+              mergeState: routedMergeState(route.decision),
               failingChecks: brief.failingChecks,
               failingChecksList: brief.failingChecksList,
               reviewThreads: st.unresolvedThreads,
@@ -1266,7 +1266,7 @@ export async function pollMerges(
           // or a lost CAS leaves it pending, so the next pass retries the fix route, not a re-enqueue.
           if (!handedOff) continue;
           await data.table("merges", "id").insert({ pr_key: prKey, ...routedRow(st.headRefOid, route), at: now() });
-          console.log(`[poller] merge group ${route.decision} (${route.checks.join(", ")}) -> fix round -> ${prKey}`);
+          console.log(`[poller] merge group ${route.decision} (${route.checks.join(", ")}) -> ${routedMergeState(route.decision) === "blocked" ? "fix round" : "escalate"} -> ${prKey}`);
           continue;
         }
       }
@@ -1743,24 +1743,29 @@ export async function classifyMergeGroupEviction(
   // A re-enqueue landed while the departure was read: the departure belongs to the previous attempt.
   // Defer (never classify or re-arm it); the next pass re-observes against the new enqueue.
   if (departure !== null && (outstandingQueueEntry(fresh)?.since ?? null) !== since) return MERGE_GROUP_PENDING;
-  const removal = latestRemovalSince(events, since);
+  let removal = latestRemovalSince(events, since);
   if (departure !== null && removal === null) return MERGE_GROUP_PENDING;
-  const kind = removal === null ? null : classifyQueueRemoval(removal);
+  let kind = removal === null ? null : classifyQueueRemoval(removal);
+  // Issue #2058: the queue gave no readable reason. The PR's mergeable state decides before a person is
+  // blamed: a conflict explains the drop; a state GitHub is still computing defers to the next pass (the
+  // landing timeout bounds it); otherwise stay safe and treat it as a person's.
+  if (removal !== null && kind === "unreadable" && st.mergeStateStatus !== "DIRTY") {
+    if (st.mergeStateStatus === "UNKNOWN") return MERGE_GROUP_PENDING;
+    removal = { ...removal, actorLogin: "", reason: "the queue gave no readable reason, and the PR has no merge conflict" };
+    kind = "manual";
+  }
+  const ledger = {
+    lockKey: prKey,
+    readRows: () => merges.find({ pr_key: prKey }),
+    vetoed: unpublishedDependencyWithdrawal,
+    insert: async (row: { outcome: string; method: string; detail: string }) => {
+      await merges.insert({ pr_key: prKey, ...row, at: now() });
+    },
+  };
   if (removal !== null && kind === "manual") {
     // A confirmed manual removal whose decision cannot be persisted fails closed too (issue #1465
     // review): with no `manual` record the next ready verdict would re-queue behind the person.
-    const manual = await recordManualRemoval(
-      {
-        lockKey: prKey,
-        readRows: () => merges.find({ pr_key: prKey }),
-        vetoed: (lockedRows) => unpublishedDependencyWithdrawal(lockedRows),
-        insert: async (row) => {
-          await merges.insert({ pr_key: prKey, ...row, at: now() });
-        },
-      },
-      st.headRefOid,
-      removal,
-    ).catch((err: unknown) => {
+    const manual = await recordManualRemoval(ledger, st.headRefOid, removal).catch((err: unknown) => {
       throw new ManualRemovalUnrecordedError(prKey, err);
     });
     if (isManualRemovalVetoed(manual)) return WITHDRAWAL_REPLAY;
@@ -1771,7 +1776,16 @@ export async function classifyMergeGroupEviction(
   // dequeue is caught above) — there is no merge-group failure to read, and the rebase arm handles it.
   // Likewise a KNOWN conflict / base-change removal is not a check failure, whatever the current PR
   // read says: never let an unrelated failed workflow since enqueue turn it into a fix round.
+  // A conflict also outranks an unmet queue condition: the rebase comes first (issue #2058).
+  if (st.mergeStateStatus === "DIRTY" && (kind === "unmet_condition" || kind === "unreadable")) return { decision: null, removal: "conflict" };
   if (st.mergeStateStatus === "DIRTY" || kind === "conflict" || kind === "base_changed") return kind === null ? null : { decision: null, removal: kind };
+  if (removal !== null && kind === "unmet_condition") {
+    // Fails closed like a manual removal: unrecorded, the loop would re-queue without a bound.
+    const unmet = await recordUnmetCondition(ledger, st.headRefOid, removal, departure?.unmet ?? []).catch(() => null);
+    if (isManualRemovalVetoed(unmet)) return WITHDRAWAL_REPLAY;
+    if (unmet === null) throw new RemovalReasonUnreadableError(prKey);
+    return { ...unmet, removal: kind };
+  }
   const outcome = await recordMergeGroupEviction(
     {
       lockKey: prKey,
@@ -1836,7 +1850,7 @@ export async function applyEvictionEffects(
   if (skew === null) return { reason: dirty ? "conflict" : "dropped from queue", dequeuedAs: dirty ? "conflict" : "dropped" };
   if (skew.decision === null) return { reason: `removed from queue (${skew.removal})`, dequeuedAs: skew.removal };
   const dequeuedAs = skew.removal ?? (skew.decision === "manual" ? "manual" : "failed_checks");
-  const reason = skew.decision === "manual" ? `removed by a person (${skew.record.excerpt})` : `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
+  const reason = skew.decision === "manual" ? `removed by a person (${skew.record.excerpt})` : skew.removal === "unmet_condition" ? `queue condition unmet: ${skew.record.checks.join(", ") || "not named"}` : `merge group failed: ${skew.record.checks.join(", ")} — ${skew.decision}`;
   if (skew.fresh && (skew.decision === "transient" || skew.decision === "innocent")) {
     // Best-effort and BOUNDED: a stalled POST must never block the self-scheduling poll loop (and
     // with it the dequeue record + `merge-evicted` handoff), so it races a deadline.

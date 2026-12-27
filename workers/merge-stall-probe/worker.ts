@@ -21,7 +21,7 @@ import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, type Mergeability, outstandingRequiredChecks, type PrState, withoutNonRequiredCancelled } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
-import { MANUAL_DEQUEUE_STATE, replayableSkewRoute, routedRow } from "../../app/mergeGroupSkew.ts";
+import { MANUAL_DEQUEUE_STATE, replayableSkewRoute, routedMergeState, routedRow } from "../../app/mergeGroupSkew.ts";
 import { loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { mergeLaneDecisionForPr, parseTogglePending, trackConflictHotspot } from "../../app/mergeStage.ts";
 import { claimMergeWorkLock, commitMergeWork } from "../../app/repoLockStore.ts";
@@ -307,7 +307,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       // classify a red head `waiting`), and from `blocked` so the decision is consumed rather than
       // replayed after a later green reattempt; the update-pending hold below still defers it (issue #1465 review).
       skewOverride = o;
-      mergeState = "blocked";
+      mergeState = routedMergeState(o.route.decision);
     }
   }
 

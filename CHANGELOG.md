@@ -1,3 +1,9 @@
+## [0.357.1](https://github.com/nanobpm/nano-workforce/compare/v0.357.0...v0.357.1) (2026-12-27)
+
+### Bug Fixes
+
+* **closer-look:** bind assessor acceptance to the review body, not only the commit ([#2050](https://github.com/nanobpm/nano-workforce/issues/2050)) ([3e671b6](https://github.com/nanobpm/nano-workforce/commit/3e671b60399da6c403edb40a43105c5a5a99a07f)), references [#1994](https://github.com/nanobpm/nano-workforce/issues/1994)
+
 ## [0.357.0](https://github.com/nanobpm/nano-workforce/compare/v0.356.7...v0.357.0) (2026-12-27)
 
 ### Features
