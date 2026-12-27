@@ -13,7 +13,7 @@
       "key": "resolution",
       "label": "Resolution",
       "values": [
-        { "label": "Acknowledge — the artifact is ready / proceed", "value": "acknowledge" },
+        { "label": "Acknowledge (effect: see the decision context)", "value": "acknowledge" },
         { "label": "Abandon — give up on this gate", "value": "abandon" }
       ],
       "validate": {

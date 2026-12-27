@@ -11,11 +11,13 @@
 // — a blank/unknown key, or an engine with no AgentHistory channel (the testkit WASM double), yields an
 // empty history (200), never an error. Shared-secret guard mirrors the other agentic reads.
 
-import { type AgentHistoryQuery, readAgentHistory } from "../app/agentic/agent-history.ts";
+import { type AgentHistoryQuery, cachedAgentHistoryReader } from "../app/agentic/agent-history.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+// Shared, single-flight and concurrency-capped across every polling Cockpit tab (issue #1491).
+const readAgentHistory = cachedAgentHistoryReader();
 
 export default defineOperation("getAgentInstanceHistory", async ({ params, query, req }, app) => {
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {

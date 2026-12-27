@@ -1,7 +1,7 @@
 // Issue #1032 — testkit reproduction of the gw-husk converged-head route and the per-round reset of
 // its routing variables.
 //
-// Live evidence (merlin, convergence-loop 105254 round 10): `check-progress` left
+// Live evidence (the engine host, convergence-loop 105254 round 10): `check-progress` left
 // `convergedHead = true` in scope, yet `gw-husk` took its default escalation arm. These tests boot
 // the committed model on the WASM engine and pin two things:
 //
@@ -25,11 +25,16 @@ type Job = { variables: Record<string, unknown> };
 const RESPONSES: Record<string, Output> = {
   "senior:pr-review": { status: "addressed", summary: "replied to every thread" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "no findings" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
+  "pr.scope-rulings-check": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

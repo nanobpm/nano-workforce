@@ -15,6 +15,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
+import { runDeliveryGraph } from "./deliveryRunner.ts";
+import { DELIVERY_HUMAN_ELEMENT, resolveDeliveryHumanTask } from "./deliveryHuman.ts";
+import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const engines: WasmEngineClient[] = [];
 after(async () => {
@@ -220,10 +223,97 @@ test("the delivery-human prompt is a process variable of the task, so the inbox 
   assertEquals(await prefilledKeys(engine, pik, ["note", "value", "resolvedArtifact"]), [], "editable inputs open blank");
 });
 
+test("a compiled delivery-graph human prompt shows in the inbox, per task, for parallel human nodes (#1229)", async () => {
+  // The compiled human node seeds `prompt` on its OWN subprocess (hoisting it to process scope would let
+  // parallel human nodes overwrite each other). The inbox reads the task's scope chain
+  // (nanobpm/nano-ide#704), so each open task shows its own prompt and never a sibling's.
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  const graph: DeliveryGraph = {
+    name: "parallel humans",
+    nodes: [
+      { id: "ack", kind: "human", human: { prompt: "Confirm the changelog reads well." } },
+      { id: "publish", kind: "human", human: { prompt: "Publish @acme/widget@1.2.3 with your OTP." } },
+    ],
+    edges: [],
+  };
+  // Issue #1916: each human node parks in its OWN shared `delivery-human` cell child, so deploy the cell.
+  await engine.deployResources([
+    { name: "delivery-human.bpmn", content: readFileSync(`${PROCESSES}/delivery-human.bpmn`, "utf8"), contentType: "text/xml" },
+  ]);
+  const run = await runDeliveryGraph(engine, graph, { escalationSlaTimeout: "PT1H", repoless: true });
+  assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+  const pik = String(run.handle.processInstanceKey);
+  await engine.drain();
+  const open = (await engine.searchUserTasks({ state: "CREATED" })).filter((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
+  assertEquals(open.length, 2, "both parallel human nodes are open");
+  const seen: string[] = [];
+  for (const t of open) {
+    const taskKey = String(t.userTaskKey);
+    const childKey = String(t.processInstanceKey);
+    const ctx = await inboxContext(engine, childKey, taskKey);
+    // The cell is seeded with its own graph `nodeId`, so the task's scope chain names the node it
+    // belongs to — pair the shown prompt with THAT node's declared prompt.
+    const node = graph.nodes.find((n) => n.id === ctx.nodeId);
+    assert(node !== undefined, `task ${taskKey} carries its human node's id (got ${String(ctx.nodeId)})`);
+    seen.push(node.id);
+    assertEquals(ctx.prompt, node.human?.prompt, `${taskKey} shows its OWN prompt, never a sibling's`);
+    assertEquals(await prefilledKeys(engine, childKey, ["note", "value", "resolvedArtifact"], taskKey), [], `${taskKey} editable inputs open blank`);
+    // …and the ONE lookup routes it to that node under THIS graph instance.
+    const res = await resolveDeliveryHumanTask(engine, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: childKey });
+    assert(res?.ok === true && res.callerInstanceKey === pik && res.nodeId === node.id, `task ${taskKey} resolves to node ${node.id} of ${pik}: ${JSON.stringify(res)}`);
+  }
+  assertEquals(seen.sort(), graph.nodes.map((n) => n.id).sort(), "every human node has exactly one open task");
+  assertEquals((await inboxContext(engine, pik)).prompt, undefined, "the prompt is not hoisted to process scope");
+});
+
 test("the delivery-human forms render the prompt readonly, so prefill shows it but never edits it (#915)", () => {
   for (const formId of ["delivery-human-ack", "delivery-human-publish"]) {
     const form = JSON.parse(readFileSync(`${FORMS}/${formId}.form`, "utf8")) as { components: FormComponent[] };
     const prompt = form.components.find((c) => c.key === "prompt");
     assert(prompt?.readonly === true, `${formId} keeps a readonly prompt`);
   }
+});
+
+test("a timer-boundary repeat visit reopens blank: retro synthesize SLA back to conformance-escalation (#1233)", async () => {
+  // Behavioural counterpart of the boundary-exit class guard: the synthesize agent never completes,
+  // its activation-anchored work-SLA boundary (issue #1161: the `pr.agent-sla-check` verdict, stubbed
+  // here as expired) fires and routes back to conformance-escalation. The note
+  // submitted on the FIRST visit must not prefill the reopened task.
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([
+    { name: "retro.bpmn", content: readFileSync(`${PROCESSES}/retro.bpmn`, "utf8"), contentType: "text/xml" },
+  ]);
+  const acks: unknown[] = [];
+  await engine.registerWorker("pr.retro-gather", () => ({}));
+  await engine.registerWorker("senior:conformance", () => ({ status: "deviations" }));
+  await engine.registerWorker("pr.conformance-record", () => ({ hasDeviations: true }));
+  await engine.registerWorker("pr.conformance-ack", (job) => {
+    acks.push((job as { variables: Record<string, unknown> }).variables.note);
+    return {};
+  });
+  // `senior:retro` (synthesize) deliberately has no worker: its job stays open until the SLA fires.
+  await engine.registerWorker("pr.agent-sla-check", (job) => ({
+    agentSlaExpired: (job as { variables: Record<string, unknown> }).variables.jobType === "senior:retro",
+    agentSlaReason: "",
+  }));
+  await engine.createInstance({
+    processDefinitionId: "retro",
+    awaitCompletion: false,
+    variables: { planKey: "o/r#1", repo: "o/r", issueUrl: "", agentSlaTimeout: "PT1H" },
+  });
+  const openEscalation = async () => {
+    const rows = (await engine.openUserTasks()).filter((t) => t.elementId === "conformance-escalation");
+    assertEquals(rows.length, 1, "exactly one conformance-escalation task is open");
+    return rows[0];
+  };
+  const first = await openEscalation();
+  await engine.completeUserTask(first.userTaskKey, { note: "Accepted: the deviation is intentional." });
+  assertEquals(acks[0], "Accepted: the deviation is intentional.", "the note still reaches the ack worker");
+  await engine.advanceTime(5 * 60_000 + 1); // the first work-SLA check fires
+  const second = await openEscalation();
+  assert(second.userTaskKey !== first.userTaskKey, "the synthesize SLA boundary reopened the escalation");
+  const pik = String(second.processInstanceKey);
+  assertEquals(await prefilledKeys(engine, pik, editableKeys("conformance-escalation")), [], "no stale note prefilled");
 });

@@ -18,10 +18,10 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { trackingTargetFor } from "../app/instanceTracking.ts";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + openapi.yaml
@@ -30,7 +30,7 @@ const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Provision the app's SQLite in a throwaway temp dir so the pilot never touches (or leaks into) the
 // repo's real ./app.db, and every run starts from a freshly-migrated, empty schema.
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-e2e-"));
+const DB_DIR = testTmpDir("nwf-e2e-");
 
 // Derive the reconciler's poll interval from the app manifest (its single source of truth) rather
 // than hard-coding it, so this test tracks nano.app.json instead of duplicating the value: a change
@@ -84,7 +84,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
     // Enable the S4 coverage gate: `app.coverage` is pre-declared with this app's "operations"
     // (from openapi.yaml) and "workers" (from nano.app.json) surfaces, and records each hit
     // automatically as the pilot drives operations / the engine runs jobs.
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV, coverage: true });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV, coverage: true });
     // This app declares an `api` binding, so the spec-driven driver must be present.
     assert.ok(app.api, "app.api driver should be defined (nano.app.json declares an `api` binding)");
     assert.ok(app.coverage, "app.coverage should be defined (booted with { coverage: true })");
@@ -125,7 +125,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
       query: { token },
       body: { author_task: "t1", kind: "note", body: "hello from the pilot" },
     });
-    assert.equal(appended.status, 201, "append returns 201 Created");
+    assertThatResponse(appended).hasStatus(201);
     assert.equal(appended.body.inserted, true, "entry was inserted");
     assert.ok(Number.isFinite(appended.body.id), "append returns a numeric entry id");
 
@@ -134,7 +134,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
       "readBlackboard",
       { query: { token } },
     );
-    assert.equal(read.status, 200, "read returns 200 OK");
+    assertThatResponse(read).hasStatus(200);
     assert.equal(read.body.planKey, planKey, "read is scoped to the seeded plan");
     assert.equal(read.body.items.length, 1, "exactly the one appended entry is returned");
     assert.equal(read.body.items[0].body, "hello from the pilot", "round-tripped body matches");
@@ -142,7 +142,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
 
     // An unknown token is a 404 (never leaks which plans exist).
     const unknown = await api.call("readBlackboard", { query: { token: "nope" } });
-    assert.equal(unknown.status, 404, "an unknown token is a 404, not a leak");
+    assertThatResponse(unknown).hasStatus(404);
   });
 
   test("starts the convergence loop and reconciles its tracking row when terminated", async () => {
@@ -156,7 +156,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
     assert.equal(started.body.prKey, prKey, "the response echoes the parsed PR key");
 
     // The operation registered the PR aggregate (instanceTracking table) and started a real engine
@@ -182,6 +182,10 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
 
     // Terminate the instance out-of-band (the class of event the reconciler exists to catch — a
     // PR merged or cancelled independently of the loop). The row is still `converging` until a poll.
+    // Let the in-flight lock handshake finish first: the `lock-granted` wake is published outside the
+    // per-repo mutex, so the woken `lock.acquire` job queues on it and completes after the start call
+    // returns — cancelling under it would leave that handler completing a job the cancel removed.
+    await app.settle();
     await app.engine.cancelInstance({ processInstanceKey });
     const stillActive = await prs.findOne({ pr_key: prKey });
     assert.equal(stillActive?.status, "converging", "row not yet reconciled before any poll fires");
@@ -217,7 +221,7 @@ describe("nano-workforce e2e (urban-testkit pilot)", () => {
       "checkAbandon",
       { query: { token: abandonToken } },
     );
-    assert.equal(abandonCheck.status, 200, "the abandon check resolves the known token");
+    assertThatResponse(abandonCheck).hasStatus(200);
     assert.equal(abandonCheck.body.abandoned, true, "a servicing agent is told to abort the run");
     assert.equal(abandonCheck.body.status, "abandoned", "the reported status is the derived edge");
   });

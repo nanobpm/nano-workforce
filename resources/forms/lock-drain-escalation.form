@@ -1,0 +1,29 @@
+{
+  "id": "lock-drain-escalation",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "This run (or one delivery-graph step) waited for its repository lock longer than its drain timeout: another run still holds the repo (or is ahead in the queue). It keeps its queue position while you decide. Abandon ends a feature run, but skips only the timed-out step of a delivery graph.",
+      "label": "Repo lock wait timed out"
+    },
+    {
+      "type": "select",
+      "key": "resolution",
+      "label": "Resolution",
+      "values": [
+        { "label": "Keep waiting — re-arm the drain timeout", "value": "wait" },
+        { "label": "Abandon — leave the queue (skips a delivery-graph step)", "value": "abandon" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "answer",
+      "label": "Notes for the operator"
+    }
+  ]
+}

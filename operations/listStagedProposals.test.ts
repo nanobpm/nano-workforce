@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { noopLog } from "../test/log.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -18,8 +19,8 @@ const GITHUB_ENV: Record<string, string> = { NANO_PR_GITHUB_TRANSPORT: "token", 
 const SIDE_EFFECTING = {
   name: "release runbook",
   nodes: [
-    { id: "open-b", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
-    { id: "cut", kind: "agent", agent: { jobType: "senior:demo", prompt: "cut the release" } },
+    { id: "open-b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "cut", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "cut the release" } },
   ],
   edges: [{ from: "open-b", to: "cut" }],
 };
@@ -53,9 +54,9 @@ describe("listStagedProposals — the live staged-proposals list", () => {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-list-staged-"));
+    const d = testTmpDir("nwf-list-staged-");
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };

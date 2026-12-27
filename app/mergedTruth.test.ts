@@ -228,10 +228,15 @@ test("#1222 review: the self-heal selects a feature-only false landing (no PR/au
   seedFalselyMerged(raw, "o/r#1300", "converging");
   raw.prepare(`UPDATE pull_requests SET merged_at = NULL WHERE pr_key = 'o/r#1300'`).run();
   raw.prepare(`UPDATE merges SET outcome = 'merged-retracted' WHERE pr_key = 'o/r#1300'`).run();
+  raw.prepare(`UPDATE pull_requests SET acknowledged_at = '2026-12-01T00:00:00Z', outcome = 'old' WHERE pr_key = 'o/r#1300'`).run();
   const healed = await healFalseMerges(data, async () => "open", { lastChecked: new Map(), nowMs: 1000 });
   assertEquals(healed, ["o/r#1300"]);
   assertEquals(row(raw, `SELECT status FROM feature_runs WHERE pr_key = ?`, "o/r#1300").status, "converging");
-  assertEquals(row(raw, `SELECT status FROM pull_requests WHERE pr_key = ?`, "o/r#1300").status, "converging");
+  const pr = row(raw, `SELECT status, outcome, acknowledged_at FROM pull_requests WHERE pr_key = ?`, "o/r#1300");
+  assertEquals(pr.status, "converging");
+  // #1823 review: the feature-only correction is visible on the PR row, not silent.
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(pr.outcome === "old", false);
 });
 
 test("#1222 review: a stale OPEN repair never retracts a merge the self-heal durably verified", async () => {
@@ -279,4 +284,72 @@ test("#1222 review: isAmbiguousMergeSignal flags partial/contradictory merge rea
   assertEquals(isAmbiguousMergeSignal({ state: "MERGED", mergedAt: "2026-12-01T00:00:00Z" }), false);
   assertEquals(isAmbiguousMergeSignal({ state: "OPEN", mergedAt: null }), false);
   assertEquals(isAmbiguousMergeSignal({ state: "CLOSED", mergedAt: null }), false);
+});
+
+test("#1511 review: retracting a false landing restores the run's issue-settle eligibility", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1511");
+  raw.prepare("UPDATE feature_runs SET process_key = 'p1' WHERE pr_key = ?").run("o/r#1511");
+  // A settle started on the false landing (its check then saw an unmerged PR and ended), plus an
+  // unrelated pre-release sentinel that must survive.
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, 'p1', 'k-settle', 't')").run("o/r#1511-feature");
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES ('o/r#1-feature', 'p0', 'pre-1511', 't')").run();
+  assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE settle_key = 'pre-1511'").n, 1);
+  // Review (#1527): the released instance is recorded as retired, so its delayed job ends quietly.
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'k-settle'").n, 1);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
+});
+
+test("#1527 review: retracting a false landing also releases THAT incarnation's pre-1511 sentinel", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1511");
+  raw.prepare("UPDATE feature_runs SET process_key = 'p1' WHERE pr_key = ?").run("o/r#1511");
+  raw.prepare("INSERT INTO feature_issue_settles (feature_key, run_process_key, settle_key, created_at) VALUES (?, 'p1', 'pre-1511', 't')").run("o/r#1511-feature");
+  assertEquals(await retractFalseMerge(data, "o/r#1511", "heal", "abandoned"), true);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settles WHERE feature_key = ?", "o/r#1511-feature").n, 0);
+  assertEquals(row(raw, "SELECT COUNT(*) AS n FROM feature_issue_settle_retirements WHERE settle_key = 'pre-1511'").n, 0);
+});
+
+test("#1235 red: a failed ground-truth read is retried soon, not parked for the full recheck window", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  const lastChecked = new Map<string, number>();
+  let reads = 0;
+  let answer: "open" | null = null;
+  const read = async () => {
+    reads++;
+    return answer;
+  };
+  assertEquals(await healFalseMerges(data, read, { lastChecked, nowMs: 0 }), []);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "merged");
+  // GitHub recovers: the PR is re-read after the short failure backoff, well inside the 6 h window.
+  answer = "open";
+  assertEquals(await healFalseMerges(data, read, { lastChecked, nowMs: 10 * 60 * 1000 }), ["o/r#1137"]);
+  assertEquals(reads, 2);
+  assertEquals(row(raw, "SELECT status FROM pull_requests WHERE pr_key = ?", "o/r#1137").status, "abandoned");
+});
+
+test("#1235 red: a merge recorded on a PR GitHub reports CLOSED unmerged is retracted and surfaced as closed", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137");
+  assertEquals(await healFalseMerges(data, async () => "closed", { lastChecked: new Map() }), ["o/r#1137"]);
+  const pr = row(raw, "SELECT status, merged_at, acknowledged_at FROM pull_requests WHERE pr_key = ?", "o/r#1137");
+  assertEquals(pr.status, "closed");
+  assertEquals(pr.merged_at, null);
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(row(raw, "SELECT COUNT(*) AS c FROM merges WHERE outcome = 'merged'").c, 0);
+  assertEquals(row(raw, "SELECT status FROM feature_runs WHERE pr_key = ?", "o/r#1137").status, "converging");
+});
+
+test("#1235 red: a merge retracted after recording on a live loop surfaces the correction on the row", async () => {
+  const { data, raw } = freshData();
+  seedFalselyMerged(raw, "o/r#1137", "converging");
+  assertEquals(await healFalseMerges(data, async () => "open", { lastChecked: new Map() }), ["o/r#1137"]);
+  const pr = row(raw, "SELECT status, outcome, acknowledged_at, merged_at FROM pull_requests WHERE pr_key = ?", "o/r#1137");
+  assertEquals(pr.status, "converging");
+  assertEquals(pr.merged_at, null);
+  assertEquals(pr.acknowledged_at, null);
+  assertEquals(String(pr.outcome).includes("OPEN"), true);
 });

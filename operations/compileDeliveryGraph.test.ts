@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { AppApi, DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { noopLog } from "../test/log.ts";
 import handler from "./compileDeliveryGraph.ts";
@@ -19,8 +19,8 @@ const APP_ROOT = resolve(import.meta.dirname, "..");
 
 /** Boot an app purely for its provisioned data layer (migration 075 applied), run `fn`, tear down. */
 async function withApp(fn: (app: AppApi, data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-dgcompile-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-dgcompile-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const edge = { data: app.db, log: noopLog() } as unknown as AppApi;
     await fn(edge, app.db);
@@ -38,7 +38,7 @@ async function call(app: AppApi, body: unknown, headers: Record<string, string> 
 const GOOD = {
   name: "runbook",
   nodes: [
-    { id: "a", kind: "agent", agent: { jobType: "senior:feature" } },
+    { id: "a", kind: "agent", agent: { land: "none", jobType: "senior:feature" } },
     { id: "b", kind: "human", human: { prompt: "do X" } },
   ],
   edges: [{ from: "a", to: "b" }],
@@ -137,7 +137,7 @@ test("compile-delivery-graph: a changed graph with the same name SUPERSEDES the 
 test("compile-delivery-graph: a malformed graph → 400 with path-qualified errors, nothing staged", async () => {
   await withApp(async (app, data) => {
     const res = await call(app, {
-      nodes: [{ id: "a", kind: "agent", agent: { jobType: "j" } }],
+      nodes: [{ id: "a", kind: "agent", agent: { land: "none", jobType: "j" } }],
       edges: [{ from: "a", to: "ghost" }],
     });
     assertEquals(res.status, 400);

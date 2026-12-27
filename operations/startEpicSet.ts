@@ -29,7 +29,10 @@
 // lowering neither double-starts an epic nor re-seeds a gate (`startPlan` short-circuits a running
 // plan) nor duplicates a durable edge.
 
+import { type AutoResolveEscalationsSource, explicitAutoResolveEscalations, resolveAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { fetchDefaultBranch } from "../app/github.ts";
+import { admitSubmitter } from "../app/identity.ts";
 import {
   admitPlan,
   admitPlanErrorResponse,
@@ -53,9 +56,10 @@ interface EpicMember {
   confirmDefaultBase: boolean;
   /** Escalation-steward opt-in for this epic (issue #889) — carried through staging to `startPlan`. */
   autoResolveEscalations: boolean;
+  autoResolveEscalationsSource: AutoResolveEscalationsSource;
 }
 
-export default defineOperation("startEpicSet", async ({ body }, app) => {
+export default defineOperation("startEpicSet", async ({ body, caller, req }, app) => {
   // A directly-invoked delegate (or a missing body) leaves `body` undefined — guard so that is a 400,
   // not a 500 from destructuring. The runtime validates a well-formed body against openapi.yaml.
   if (!body || typeof body !== "object" || !Array.isArray(body.epics)) {
@@ -106,7 +110,12 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
       baseBranch: typeof m.baseBranch === "string" ? m.baseBranch : "",
       allowSharedBase: m.allowSharedBase === true,
       confirmDefaultBase: m.confirmDefaultBase === true,
-      autoResolveEscalations: m.autoResolveEscalations === true,
+      // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357), resolved at
+      // admission since the staged row carries only the resolved 0/1.
+      ...(() => {
+        const r = resolveAutoResolveEscalations(explicitAutoResolveEscalations(m), process.env, parsed.repo);
+        return { autoResolveEscalations: r.value, autoResolveEscalationsSource: r.source };
+      })(),
     });
     planKeys.push(parsed.planKey);
   }
@@ -128,7 +137,22 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
   // persisted. `selfPlanKey` excludes the epic's own active row so an idempotent re-submit does not
   // 409 against itself.
   const token = process.env.GITHUB_TOKEN ?? "";
-  const admitted: { parsed: ParsedIssue; baseBranch: string; autoResolveEscalations: boolean }[] = [];
+  const admitted: {
+    parsed: ParsedIssue;
+    baseBranch: string;
+    autoResolveEscalations: boolean;
+    autoResolveEscalationsSource: AutoResolveEscalationsSource;
+  }[] = [];
+  // Issue #1189: the caller must have write access to every member's repo (auth off → unchanged);
+  // checked BEFORE any admission step (admitPlan may create an `epic/*` branch on GitHub with the
+  // server credentials, so an unauthorized request must be refused first), and the lowering records the submitter only for the epics it actually starts.
+  for (const member of members) {
+    const access = await admitSubmitter(caller, member.parsed.repo);
+    if (!access.ok) {
+      app.log.warn("start-epic-set rejected: repo access", { repo: member.parsed.repo, status: access.status });
+      return { status: access.status, body: access.body };
+    }
+  }
   // Intra-set shared-base guard: admitPlan's rule 4 only inspects DURABLE `plans` rows, and S2
   // materializes none, so two members of THIS set reaching for the same custom integration branch
   // would both slip past it and silently defeat ADR 0003 rule 4. Track each admitted member's
@@ -154,7 +178,7 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
         if (claimed) claimed.add(normalizedBase);
         else claimedBases.set(member.parsed.repo, new Set([normalizedBase]));
       }
-      admitted.push({ parsed: member.parsed, baseBranch: normalizedBase, autoResolveEscalations: member.autoResolveEscalations });
+      admitted.push({ parsed: member.parsed, baseBranch: normalizedBase, autoResolveEscalations: member.autoResolveEscalations, autoResolveEscalationsSource: member.autoResolveEscalationsSource });
     } catch (err) {
       const mapped = admitPlanErrorResponse(err);
       if (mapped) {
@@ -188,7 +212,8 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
       base_branch: a.baseBranch,
       // Carry the per-epic steward opt-in (issue #889) into staging so the lowering forwards it to
       // `startPlan` — without it a batch-admitted epic stayed opted out despite the caller's choice.
-      auto_resolve_escalations: a.autoResolveEscalations ? 1 : 0,
+      autoResolveEscalations: a.autoResolveEscalations === true,
+      auto_resolve_escalations_source: a.autoResolveEscalationsSource,
     });
   }
   for (const edge of edges) {
@@ -205,7 +230,7 @@ export default defineOperation("startEpicSet", async ({ body }, app) => {
   // DEPENDENT behind its leading capability readiness-gate (seeded from its inbound edges), and
   // materialize the durable `plan_deps` edges. Idempotent — a re-submitted set neither double-starts
   // an epic nor re-seeds a gate nor duplicates an edge (see lowerAdmittedSet).
-  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys);
+  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller, declaredAgentOf(req, app.log));
 
   app.log.info("epic set admitted + lowered", {
     epics: admitted.length,

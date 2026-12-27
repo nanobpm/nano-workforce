@@ -17,8 +17,10 @@
 import { readEnv } from "./contracts.ts";
 import { runGh, useGh } from "./github.ts";
 import { githubFetch, githubHttpErrorFrom, throwOnGraphqlErrors } from "./githubTransient.ts";
+import { withRateLimitCost } from "./githubUsage.ts";
 import { watchedRepos } from "./intermittentTests.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import { serialTx } from "./serialTx.ts";
 
 export type PrClassification = "tracked" | "orphaned" | "bot" | "external";
 
@@ -46,6 +48,9 @@ export interface OpenPr {
 export interface TrackedIndex {
   managed: ReadonlySet<string>;
   known: ReadonlySet<string>;
+  /** Issue #1379: keys an operator deliberately removed (a `leave:` release or a committed cancel).
+   *  Never auto-adopted — only an explicit operator Adopt/converge re-enters them. */
+  released?: ReadonlySet<string>;
 }
 
 /** Bot logins: any GitHub App actor (`…[bot]`) or one of the EXACT well-known bot handles. Exact match,
@@ -136,10 +141,11 @@ export function autoAdoptDecision(
 
 // ── GitHub read (ONE call per repo) ──────────────────────────────────────────────────────────────
 
-const OPEN_PRS_QUERY =
+const OPEN_PRS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){" +
   "pageInfo{hasNextPage endCursor} nodes{number title url headRefName body createdAt isDraft mergeable author{__typename login} labels(first:20){nodes{name}} " +
-  "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+  "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}",
+);
 
 const rec = (v: unknown): Record<string, unknown> | null =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)) : null;
@@ -227,14 +233,14 @@ async function fetchOpenPrPage(repo: string, after: string | null): Promise<unkn
   if (await useGh()) {
     const args = ["api", "graphql", "-f", `query=${OPEN_PRS_QUERY}`, "-f", `o=${owner}`, "-f", `r=${name}`];
     if (after !== null) args.push("-f", `after=${after}`);
-    const out = await runGh(args, { timeoutMs: OPEN_PRS_TIMEOUT_MS });
+    const out = await runGh(args, { site: "unmanaged-prs.fetch-open-pr-page", timeoutMs: OPEN_PRS_TIMEOUT_MS });
     const payload: unknown = JSON.parse(out);
     throwOnGraphqlErrors(payload);
     return payload;
   }
   const token = readEnv("GITHUB_TOKEN");
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await githubFetch("https://api.github.com/graphql", {
+  const r = await githubFetch("https://api.github.com/graphql", { site: "unmanaged-prs.fetch-open-pr-page",
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ query: OPEN_PRS_QUERY, variables: { o: owner, r: name, after } }),
@@ -273,6 +279,8 @@ export interface UnmanagedPrRow {
 export interface SqlSource {
   query<T extends object>(sql: string, params?: unknown[]): Promise<T[]>;
   exec(sql: string, params?: unknown[]): Promise<unknown>;
+  /** Run `fn` in ONE transaction: every write commits together or (when `fn` throws) none does. */
+  tx<T>(fn: (t: Pick<SqlSource, "query" | "exec">) => Promise<T>): Promise<T>;
 }
 
 const COLS = ["pr_key", "repo", "number", "title", "url", "author", "classification", "head_ref", "draft", "ci_state", "mergeable", "pr_created_at", "age_days", "scanned_at"] as const;
@@ -287,20 +295,31 @@ export function withUnmanagedRowLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** Replace every row of `repo` with `rows` (the scan's idempotent write: a re-scan converges to the
- *  same rows; a PR that closed or got adopted drops out). */
+ *  same rows; a PR that closed or got adopted drops out). ATOMIC (issue #1234): the DELETE and every
+ *  INSERT run in ONE transaction, so a failure mid-write (a bad row, a full disk, a crash) rolls back
+ *  to the repo's PREVIOUS rows — never a half-written or emptied list that would silently hide
+ *  unmanaged PRs until the next scan — and no reader ever observes the transient empty set. */
 export async function replaceRepoRows(db: SqlSource, repo: string, rows: readonly UnmanagedPrRow[]): Promise<void> {
-  await db.exec("DELETE FROM unmanaged_prs WHERE lower(repo) = lower(?)", [repo]);
-  for (const row of rows) {
-    await db.exec(`INSERT OR REPLACE INTO unmanaged_prs (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`, COLS.map((c) => row[c]));
-  }
+  // Through the process-wide serialTx queue (#1210): a raw `db.tx` here could nest a BEGIN inside
+  // another handler's open transaction on the shared connection.
+  await serialTx(db, async (t) => {
+    await t.exec("DELETE FROM unmanaged_prs WHERE lower(repo) = lower(?)", [repo]);
+    for (const row of rows) {
+      await t.exec(`INSERT OR REPLACE INTO unmanaged_prs (${COLS.join(", ")}) VALUES (${COLS.map(() => "?").join(", ")})`, COLS.map((c) => row[c]));
+    }
+  });
 }
 
 export async function listUnmanagedRows(db: SqlSource): Promise<UnmanagedPrRow[]> {
   return db.query<UnmanagedPrRow>("SELECT * FROM unmanaged_prs ORDER BY pr_created_at ASC, pr_key ASC");
 }
 
-export async function deleteUnmanagedRow(db: SqlSource, prKey: string): Promise<void> {
-  await withUnmanagedRowLock(() => db.exec("DELETE FROM unmanaged_prs WHERE lower(pr_key) = lower(?)", [prKey]));
+/** Drop the rows of `prKeys` (case-insensitive) in ONE statement — atomic, so Adopt dropping both
+ *  the requested and the resolved tracked key variant can never leave one of them behind (#1234). */
+export async function deleteUnmanagedRows(db: SqlSource, prKeys: readonly string[]): Promise<void> {
+  const keys = [...new Set(prKeys.map(identityOf))];
+  if (keys.length === 0) return;
+  await withUnmanagedRowLock(() => db.exec(`DELETE FROM unmanaged_prs WHERE lower(pr_key) IN (${keys.map(() => "?").join(", ")})`, keys));
 }
 
 /** Delete every row whose repo is outside `watched` (case-insensitive); an empty set clears all rows.
@@ -426,7 +445,8 @@ export async function scanUnmanagedPrs(deps: ScanDeps): Promise<void> {
         for (const pr of prs) {
           const cls = classifyOpenPr(repo, pr, idx);
           if (cls === "tracked") continue;
-          const decision = discoveryOnly ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
+          const released = idx.released?.has(identityOf(prKeyOf(repo, pr.number))) === true;
+          const decision = discoveryOnly || released ? null : autoAdoptDecision(cls, pr, policy.get(identityOf(repo)), idx.known.has(identityOf(prKeyOf(repo, pr.number))));
           if (decision) {
             try {
               await deps.adopt(prKeyOf(repo, pr.number), decision.autoMerge);

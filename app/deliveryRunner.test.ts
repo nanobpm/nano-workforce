@@ -15,9 +15,11 @@ import { AGENT_TERMINAL_SUCCESS_STATUSES } from "./deliveryGraphCompiler.ts";
 import { relaunchBranchScope } from "./deliveryGraphDispatch.ts";
 import { freshBranchScope, prepareDeliveryGraph, renderCiWaitContract, renderEmitContract, renderIdempotencyPreamble, renderProducerContract, runDeliveryGraph } from "./deliveryRunner.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
 import { deriveEffectiveSettings } from "./effectiveSettings.ts";
 import { RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, agentNodeRepoEnvelope, runScopedBranch } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const GRAPH: DeliveryGraph = {
@@ -83,12 +85,13 @@ test("nodeInputs seeds the exact per-kind fields each node's subProcess ioMappin
   // Every agent node's appendPrompt is prefixed with the idempotency preflight (#551), then the
   // authored prompt, then the (emit-less) producer completion contract (#760) — this node declares no
   // emits, so the emit contract adds nothing but the status block still applies.
-  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes(), timeout: "PT10M", slaCheckEvery: "PT5M" });
+  assertEquals(agent, { jobType: "senior:feature", appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + "un-draft + merge #B" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: "PT10M", slaCheckEvery: "PT5M", queueWait: "PT3750S", lock: { repo: "owner/repo", runKey: "run-7:n1:lock", holdToEnd: false, drainTimeout: LOCK_DRAIN_TIMEOUT } });
 
   const wait = byField((v) => "gateKey" in v);
   assertEquals(wait?.gateKey, "run-7:n3");
   assertEquals(wait?.probeTimeout, "PT20M");
   assertEquals(wait?.probePollEvery, "PT15S");
+  assertEquals(wait?.probePollEveryDefaulted, true); // no dispatch/per-node cadence: seed records the default (#1080)
   assert(wait?.probe && typeof wait.probe === "object", "the wait node carries its ReadinessProbe descriptor");
 
   const human = byField((v) => "escalationSlaTimeout" in v);
@@ -185,7 +188,7 @@ test("agent node classifier-emit contract (#506): a declared `emits` threads the
 
   // A node that declares NO facts still carries the preflight and the (emit-less) producer contract,
   // then exactly the authored prompt — the emit contract contributes nothing.
-  assertEquals(plain?.appendPrompt, renderIdempotencyPreamble() + renderCiWaitContract() + "just implement it" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes());
+  assertEquals(plain?.appendPrompt, renderIdempotencyPreamble() + renderCiWaitContract() + "just implement it" + renderEmitContract([]) + renderProducerContract([]) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene());
 });
 
 test("agent node producer completion contract (#760): every agent prompt carries the terminal-status vocabulary derived from AGENT_TERMINAL_SUCCESS_STATUSES + required-emit names; a non-agent node never does", async () => {
@@ -490,6 +493,7 @@ test("an invalid per-node poll.timeoutMs/everyMs falls back to the run-level ctx
   const wait = Object.values(p.nodeInputs).find((v) => "gateKey" in v) as { probeTimeout: string; probePollEvery: string } | undefined;
   assertEquals(wait?.probeTimeout, "PT20M"); // run-level override, NOT the built-in PT30M default
   assertEquals(wait?.probePollEvery, "PT42S"); // run-level cadence, NOT DEFAULT_EVERY_MS
+  assertEquals((wait as { probePollEveryDefaulted?: boolean } | undefined)?.probePollEveryDefaulted, false);
 });
 
 test("a malformed graph returns the S1 compile errors and prepares nothing", async () => {
@@ -809,16 +813,16 @@ test("#962 nodeInputs seeds the lowered enrollment config (target + run-unique d
   };
   const p = await prepareOk(graph, { runKey: "run-962" });
   // Element ids are positional by sorted node id: impl → n0, plain → n1, review → n2.
-  assertEquals(p.nodeInputs.n0 && (p.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:n0:enrollment" }, "converge+merge lowers to the unit-level land target");
-  assertEquals(p.nodeInputs.n2 && (p.nodeInputs.n2 as Record<string, unknown>).enrollment, { target: "converge", dedupeKey: "run-962:n2:enrollment" }, "converge-only lowers to the review-only target");
+  assertEquals(p.nodeInputs.n0 && (p.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:n0:enrollment", runKey: "run-962" }, "converge+merge lowers to the unit-level land target");
+  assertEquals(p.nodeInputs.n2 && (p.nodeInputs.n2 as Record<string, unknown>).enrollment, { target: "converge", dedupeKey: "run-962:n2:enrollment", runKey: "run-962" }, "converge-only lowers to the review-only target");
   assertEquals((p.nodeInputs.n1 as Record<string, unknown>).enrollment, undefined, "a policy-less agent seeds no enrollment block");
   // A distinct runKey re-keys the enrollment (a fresh run re-enrolls; the SAME run's redelivery dedupes).
   const rerun = await prepareOk(graph, { runKey: "run-963" });
-  assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment" }, "the dedupe key tracks the run key");
+  assertEquals(rerun.nodeInputs.n0 && (rerun.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-963:n0:enrollment", runKey: "run-963" }, "the dedupe key tracks the run key");
   // A terminal relaunch (fresh branchScope, same runKey) re-keys enrollment too, so the earlier
   // execution's delivered ledger row never skips the new PR's submit (issue #1175 review).
   const relaunch = await prepareOk(graph, { runKey: "run-962", branchScope: "run-962:proc-7" });
-  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment" }, "a terminal relaunch's enrollment follows its execution scope");
+  assertEquals(relaunch.nodeInputs.n0 && (relaunch.nodeInputs.n0 as Record<string, unknown>).enrollment, { target: "converge-merge", dedupeKey: "run-962:proc-7:n0:enrollment", runKey: "run-962" }, "a terminal relaunch's enrollment follows its execution scope");
 });
 
 test("#1175 a terminal relaunch (fresh branchScope) keeps a real wait node's gateKey run-keyed", async () => {
@@ -874,6 +878,45 @@ test("#1059 runDeliveryGraph echoes `effective` derived from the EXACT seeded va
   }
 });
 
+test("issue #1189 review: the staged escalation candidate group is seeded at the run root (absent → not seeded)", async () => {
+  for (const escalationCandidateGroup of [undefined, "acme:api"]) {
+    let captured: Record<string, unknown> | undefined;
+    const engine = {
+      deployResources: async () => [],
+      createInstance: async (args: { variables: Record<string, unknown> }) => {
+        captured = args.variables;
+        return { processInstanceKey: "557" };
+      },
+    };
+    const r = await runDeliveryGraph(engine, GRAPH, { repoless: true, escalationCandidateGroup });
+    assert(r.ok && captured, "launched");
+    assertEquals(captured.escalationCandidateGroup, escalationCandidateGroup);
+  }
+});
+
+test("issue #1189 review: the submitter assignee is seeded at the run root (absent/blank → not seeded)", async () => {
+  for (const [escalationAssignee, expected] of [[undefined, undefined], ["  ", undefined], [" alice ", "alice"]] as const) {
+    let captured: Record<string, unknown> | undefined;
+    const engine = {
+      deployResources: async () => [],
+      createInstance: async (args: { variables: Record<string, unknown> }) => {
+        captured = args.variables;
+        return { processInstanceKey: "558" };
+      },
+    };
+    const r = await runDeliveryGraph(engine, GRAPH, { repoless: true, escalationAssignee });
+    assert(r.ok && captured, "launched");
+    assertEquals(captured.escalationAssignee, expected);
+  }
+});
+
+test("issue #1189 review: EVERY compiled escalation user task binds the canonical submitter assignee", async () => {
+  const { bpmn } = await prepareOk(GRAPH);
+  const defs = bpmn.match(/<zeebe:assignmentDefinition[^>]*>/g) ?? [];
+  assert(defs.length > 0, "the graph compiles at least one escalation user task");
+  for (const d of defs) assert(/\sassignee=['"]/.test(d), `unassigned escalation task: ${d}`);
+});
+
 test("two runs of the same graph get DISTINCT agent branches; a relaunch of one run re-derives the SAME branch (#1175)", async () => {
   const branchOf = (bpmn: string) => agentHeaders(bpmn).find((h) => h.includes("io.nanobpm.agentTask.branch.create"));
   const a = await prepareOk(GRAPH);
@@ -919,4 +962,62 @@ test("runDeliveryGraph serialises deploy+createInstance per definition so a conc
   // Either run may take the lock first, but each create must immediately follow its OWN deploy.
   assertEquals([log[0], log[2]], ["deploy", "deploy"]);
   assertEquals([log[1], log[3]].sort(), ["create:aaaaaaaa", "create:bbbbbbbb"]);
+});
+
+// PR #1302 review (human answer on escalation 3518): a skipped agent opens no PR, so the agent-facing
+// producer contract must allow `pr: null` for a `skipped` outcome EXACTLY where the compiled gate does,
+// and still demand a non-null `pr` for every other outcome.
+test("#1028 the producer contract mirrors the gate's skip exemption for pr", async () => {
+  const graph = (consumer: Record<string, unknown>): DeliveryGraph => ({
+    name: "skip-contract",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" }, emits: [{ name: "pr", type: "pr" }] }, consumer],
+    edges: [{ from: "a.pr", to: String(consumer.id) }],
+  } as unknown as DeliveryGraph);
+  const promptOf = async (consumer: Record<string, unknown>): Promise<string> => {
+    const p = await prepareOk(graph(consumer));
+    const a = Object.values(p.nodeInputs).find((v) => String((v as Record<string, unknown>).appendPrompt ?? "").includes("do it")) as Record<string, unknown> | undefined;
+    return String(a?.appendPrompt);
+  };
+  const pr = [{ name: "pr", type: "pr" as const }];
+  const aware = await promptOf({ id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } });
+  assert(aware.includes(renderProducerContract(pr, pr)), "a skip-aware consumer: the prompt lets a skipped outcome leave pr null");
+  assert(aware.includes("ONLY when your `status` is `skipped`"), "the exception is scoped to the skipped status");
+  const blind = await promptOf({ id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } });
+  assert(blind.includes(renderProducerContract(pr)) && !blind.includes("ONLY when your `status` is `skipped`"), "a skip-blind consumer: pr is required non-null even when skipped");
+});
+
+test("producer contract skip routing (#1402): a skipped producer is told to populate exactly the routing facts the gate requires on a skip", async () => {
+  // The compiled gate requires a no-default split's guard facts non-null even on `status: "skipped"`
+  // (a null guard strands the run). The prompt must name exactly those — derived from the same
+  // `producerGuardFacts` source — or a skipping agent is parked on a producer-contract escalation.
+  const graph: DeliveryGraph = {
+    name: "guarded skip producer",
+    nodes: [
+      { id: "classify", kind: "agent", agent: { jobType: "senior:feature", prompt: "classify it" }, emits: [{ name: "verdict", type: "boolean" }, { name: "note", type: "string" }] },
+      { id: "migrate", kind: "connector", connector: { target: "npm:install", dedupeKey: "m-1" } },
+      { id: "release", kind: "connector", connector: { target: "npm:publish", dedupeKey: "r-1" } },
+    ],
+    edges: [
+      { from: "classify", to: "migrate", when: "classify.verdict", equals: true },
+      { from: "classify", to: "release", when: "classify.verdict", equals: false },
+    ],
+  };
+  const p = await prepareOk(graph);
+  const classify = Object.values(p.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown> | undefined;
+  assert(classify, "the classify agent node is seeded");
+  const prompt = String(classify!.appendPrompt);
+  // Literal assertions, independent of the renderer under test (PR #1438 review).
+  const marker = "When your `status` is `skipped`, you MUST still populate these routing facts non-null";
+  const at = prompt.indexOf(marker);
+  assert(at >= 0, "the skip-routing instruction is rendered");
+  const block = prompt.slice(at).split("\n\n").slice(0, 2).join("\n\n");
+  assert(block.includes("\n- `verdict`"), "the skip-required routing fact is listed in the skip-routing block");
+  assert(!block.includes("`note`"), "a non-routing emit is not listed in the skip-routing block");
+  assert(!prompt.includes("- `note`\n"), "a non-routing optional emit is not demanded on skip");
+
+  // With a default edge the gate leaves the routing fact optional on a skip, so no such block renders.
+  const withDefault: DeliveryGraph = { ...graph, edges: [graph.edges[0]!, { from: "classify", to: "release", default: true }] };
+  const q = await prepareOk(withDefault);
+  const prompt2 = String(Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) !== undefined ? (Object.values(q.nodeInputs).find((v) => "jobType" in v && String((v as Record<string, unknown>).appendPrompt).includes("classify it")) as Record<string, unknown>).appendPrompt : "");
+  assert(!prompt2.includes("you MUST still populate these routing facts") && !prompt2.includes("routing facts non-null"), "no skip-routing block when the split has a default");
 });

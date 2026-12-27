@@ -11,7 +11,10 @@
 // (the typed core that produces it lives app-side in `app/agentic/vocab/demand-report.ts`); this
 // module only renders it.
 
-const DEFAULT_REPORT_URL = "/app/api/agentic/registry";
+// Anchored to THIS MODULE's url (import.meta.url), not the origin root: inside the Studio console the
+// app is served under `/console/app-view/<App>/`, so a root-absolute `/app/api/…` 404s (#1271, the
+// #279/#467 class). `../` steps out of `/board/` onto the app root, where the API lives.
+const DEFAULT_REPORT_URL = new URL("../app/api/agentic/registry", import.meta.url).href;
 const POLL_MS = 5000;
 
 /** Escape untrusted report strings before they touch innerHTML. */

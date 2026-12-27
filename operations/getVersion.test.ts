@@ -40,6 +40,8 @@ test("returns 200 with the app identity", async () => {
   assert(typeof r.body.runtime === "string" && r.body.runtime.length > 0);
   assert(typeof r.body.startedAt === "string");
   assert(typeof r.body.uptimeSeconds === "number");
+  // Issue #1486: the job-worker transport the engine client actually selected (none: no worker yet).
+  assertEquals(r.body.workerTransport, "none");
 });
 
 test("shared-secret guard rejects a missing/wrong secret when configured", async () => {

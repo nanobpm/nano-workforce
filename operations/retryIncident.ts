@@ -3,7 +3,7 @@
 // The app-owned, RECORD-AWARE incident-retry door. A convergence/merge/delivery instance parked on
 // an engine incident used to need a hand-run engine-REST remedy — `PATCH /v2/jobs/<k>
 // {changeset:{retries:1}}` to give the failed job a retry, then `POST /v2/incidents/<k>/resolution`
-// — which is exactly what the two merlin incidents (nano-bpm#1452 loop 576515, nano-workforce#930
+// — which is exactly what the two production incidents (nano-bpm#1452 loop 576515, nano-workforce#930
 // loop 594789) sat waiting on for hours. This delegate wraps that two-call remedy in ONE operator
 // action the UI's per-row "Retry incident" button and an operator/agent can call:
 //
@@ -37,10 +37,12 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
+import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
+import { operatorSubjectOf, recordOperatorAction, requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
-import { fetchActiveIncident, type IncidentSearchItem } from "../app/service.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The engine REST base + auth the remedy calls run against, resolved ONCE at module load exactly as
@@ -60,7 +62,11 @@ const INCIDENT_CLEARED = {
   incident_since: null,
 } as const;
 
-export default defineOperation("retryIncident", async ({ body }, app) => {
+export default defineOperation("retryIncident", async ({ body, caller, req }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (!app.data) {
     app.log.warn("retryIncident: no data source configured — cannot resolve the record");
     return { status: 503, body: { error: "no data source configured" } };
@@ -91,7 +97,9 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   // 502 (unknown, retry the action); `null` = no active incident → 409 (nothing to retry).
   let active: IncidentSearchItem | null | undefined;
   try {
-    active = await fetchActiveIncident(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
+    // PR #1839 review: a delivery run's wait-probe incidents live on its child instances — read them too.
+    const read = record.table === "delivery_graph_runs" ? fetchActiveDeliveryIncident : fetchActiveIncident;
+    active = await read(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
   } catch (err) {
     app.log.warn("retryIncident: incident search failed", { processInstanceKey, error: String(err) });
     return { status: 502, body: { ok: false, processInstanceKey, error: `incident search failed: ${String(err)}` } };
@@ -160,6 +168,8 @@ export default defineOperation("retryIncident", async ({ body }, app) => {
   }
 
   app.log.info("retryIncident: incident resolved and job retried", { processInstanceKey, incidentKey, jobKey });
+  // Issue #2024: who retried, and the agent the request declared.
+  await recordOperatorAction(app.data, { command: "incident-retry", subject: operatorSubjectOf(record.table, record.row, processInstanceKey), caller, declaredAgent: declaredAgentOf(req, app.log) });
   return { status: 200, body: { ok: true, processInstanceKey, incidentKey, jobKey } };
 });
 

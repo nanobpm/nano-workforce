@@ -13,8 +13,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
+  skippedConvergeSources,
   CONVERGE_MERGE_TARGET,
   CONVERGE_TARGET,
   MERGE_MAIN_TARGET,
@@ -68,8 +70,8 @@ function racingLedgerData(
 
 /** Boot an app purely for its provisioned data layer (migration 055 applied), run `fn`, tear down. */
 async function withApp(fn: (app: TestApp) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-connector-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-connector-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);
   } finally {
@@ -240,4 +242,23 @@ test("a dedupe key reused with a DIFFERENT target fails closed (never delivers/r
     assertEquals(replay.connectorOutcome, "deduped");
     assertEquals(replay.connectorDetail, first.connectorDetail);
   });
+});
+
+test("#1028 skippedConvergeSources: a null pr bound only from a SKIPPED producer is a no-op source", () => {
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: null, skipped: true }]), ["a"]);
+  assertEquals(skippedConvergeSources(undefined, [{ from: "a", name: "pr", value: null, skipped: true }]), ["a"]);
+});
+
+test("#1028 skippedConvergeSources: a non-skipped null pr, a bound value, or a literal still runs", () => {
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: null, skipped: false }]), null);
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: "o/r#1", skipped: true }]), null);
+  assertEquals(skippedConvergeSources("o/r#1", [{ from: "a", name: "pr", value: null, skipped: true }]), null);
+  assertEquals(skippedConvergeSources(undefined, []), null);
+});
+
+test("#1028 skippedConvergeSources: a SKIPPED producer's blank/whitespace pr is a no-op source", () => {
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: "", skipped: true }]), ["a"]);
+  assertEquals(skippedConvergeSources(undefined, [{ from: "a", name: "pr", value: "  ", skipped: true }]), ["a"]);
+  // A blank pr from a NON-skipped producer stays on the fail-closed path.
+  assertEquals(skippedConvergeSources("a.pr", [{ from: "a", name: "pr", value: "", skipped: false }]), null);
 });

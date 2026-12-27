@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Delivery pipeline</title>
+    <link rel="stylesheet" href="./velocity.css" />
+    <style>
+      body {
+        margin: 0;
+        background: #0b0f14;
+      }
+      .pipeline header, .pipeline .strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 10px 0;
+      }
+      .pipeline h2 {
+        margin: 0 auto 0 0;
+        font-size: 18px;
+      }
+      .pipeline .strip div {
+        flex: 1 0 90px;
+        padding: 12px;
+        border-radius: 6px;
+        background: #151e28;
+        border-top: 3px solid #4ea1ff;
+        font-size: 13px;
+      }
+      .pipeline .strip b {
+        display: block;
+        font-size: 24px;
+        font-variant-numeric: tabular-nums;
+      }
+      .pipeline .strip .waiting {
+        border-color: #f0b429;
+      }
+      .pipeline .strip .attention {
+        border-color: #ff6b6b;
+      }
+      .pipeline select {
+        padding: 5px;
+        font: inherit;
+      }
+      .pipeline .muted {
+        font-size: 13px;
+        line-height: 1.6;
+      }
+      .pipeline .signal {
+        color: #7ee787;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="pipeline"></main>
+    <script type="module">
+      import { mountPipeline } from "./pipeline.js";
+      const cfg = window.__NANO_APP_VIEW__ ?? {};
+      mountPipeline(cfg.host ?? document.getElementById("pipeline"), cfg);
+    </script>
+  </body>
+</html>

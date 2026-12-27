@@ -120,6 +120,8 @@ async function boot() {
   for (const t of ["pr.arm-merge", "pr.record-dependency", "pr.answer-escalation", "pr.reconverge"]) {
     await engine.registerWorker(t, () => ({}));
   }
+  // Issue #1367: these tests drive the dependency wait explicitly with `deps-cleared`.
+  await engine.registerWorker("pr.deps-check", () => ({ depsPending: true, depsBlockedOn: null }));
   await engine.registerWorker("pr.landed-probe", () => ({ landedVerdict: "waiting" }));
   await engine.registerWorker("pr.request-review", () => ({ reviewRequest: "requested" }));
   await engine.registerWorker("pr.merge-stall-probe", () => ({ mergeState: "ready" }));
@@ -138,7 +140,7 @@ async function withGithub(run: (calls: { url: string; method: string }[]) => Pro
     const url = String(input);
     calls.push({ url, method: (init?.method ?? "GET").toUpperCase() });
     if (/\/pulls\/\d+\/merge$/.test(url)) return new Response(JSON.stringify({ merged: true }), { status: 200 });
-    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, mergeable_state: "clean", head: { sha: HEAD } }));
+    if (/\/pulls\/\d+$/.test(url)) return new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean", head: { sha: HEAD } }));
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
   try {

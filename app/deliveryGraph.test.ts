@@ -7,6 +7,9 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import {
+  HUMAN_CELL_INPUT_VARS,
+  HUMAN_CELL_WRITTEN_VARS,
+  reservedDeliveryFactNames,
   DELIVERY_NODE_KINDS,
   type DeliveryGraphError,
   type DeliveryGraphErrorCode,
@@ -563,7 +566,7 @@ test("invalid-fact-name: an agent emit named `slaCheckEvery` is rejected — it 
   assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", "an agent emitting 'slaCheckEvery' is rejected");
 });
 
-for (const name of ["agentSlaExpired", "agentSlaReason"]) {
+for (const name of ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint", "resumeFromCheckpoint"]) {
   test(`invalid-fact-name: an agent emit named \`${name}\` is rejected — the SLA check's result would satisfy it (issue #1016)`, () => {
     const errs = validateDeliveryGraph({
       nodes: [{ id: "a", kind: "agent", agent: { jobType: "j" }, emits: [{ name, type: "string" }] }],
@@ -590,6 +593,20 @@ test("invalid-fact-name: AGENT emits named `adopted`/`goalMet` are reserved — 
   }
 });
 
+for (const name of ["escalationAssignee", "escalationCandidateGroup"]) {
+  for (const node of [
+    { id: "a", kind: "agent" as const, agent: { jobType: "j" } },
+    { id: "c", kind: "connector" as const, connector: { target: "slack:#a" } },
+  ]) {
+    test(`invalid-fact-name: a ${node.kind} emit named \`${name}\` is reserved — it would decide the escalation assignee (PR #1908)`, () => {
+      const errors = validateDeliveryGraph({ nodes: [{ ...node, emits: [{ name, type: "string" }] }] });
+      const err = hasCode(errors, "invalid-fact-name");
+      assertEquals(err.path, "nodes[0].emits[0].name", `a ${node.kind} emitting '${name}' is rejected`);
+      assert(err.message.includes("reserved"), `emit '${name}' names the reserved collision, got: ${err.message}`);
+    });
+  }
+}
+
 test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config name (`target`), and vice versa (r4181322008)", () => {
   // Regression guard (PR #863 Copilot Medium, thread r4181322008): the reserved set reserves only the
   // node's OWN kind's config. An agent seeds no `target`/`payload`/`dedupeKey` (connector-only), so an
@@ -612,6 +629,19 @@ test("invalid-fact-name is KIND-AWARE: an agent may emit a connector-only config
     nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "target", type: "string" }] }],
   });
   assertEquals(hasCode(connectorTarget, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting its OWN config 'target' is rejected");
+  // PR #1788 review: the compiled connector seeds `handoffLocks`, so an emit by that name would be nulled on Retry.
+  const connectorHandoff = validateDeliveryGraph({
+    nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name: "handoffLocks", type: "string" }] }],
+  });
+  assertEquals(hasCode(connectorHandoff, "invalid-fact-name").path, "nodes[0].emits[0].name", "a connector emitting 'handoffLocks' is rejected");
+  // Issue #1815 review: the shared delivery-connector cell call seeds compiler-generated inputs; an emit of
+  // one would publish the compiler's value as the worker's fact.
+  for (const name of ["connectorMode", "callerElement", "nodeElement"]) {
+    const errs = validateDeliveryGraph({
+      nodes: [{ id: "c", kind: "connector", connector: { target: "slack:#a" }, emits: [{ name, type: "string" }] }],
+    });
+    assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", `a connector emitting '${name}' is rejected`);
+  }
 });
 
 test("invalid-fact-name does NOT apply a config restriction to wait/human emits, whose source is a fixed intermediate (r4181322008)", () => {
@@ -628,11 +658,18 @@ test("invalid-fact-name does NOT apply a config restriction to wait/human emits,
   // deliveryGraphCompiler.ts:1859), which would otherwise mask the reserved-name intent under test here.
   const humanPrompt = validateDeliveryGraph({
     nodes: [
-      { id: "h1", kind: "human", human: { prompt: "do it" }, emits: [{ name: "prompt", type: "string" }] },
       { id: "h2", kind: "human", human: { prompt: "do it" }, emits: [{ name: "emitMode", type: "string" }] },
     ],
   });
-  assertEquals(humanPrompt.length, 0, `a human emitting 'prompt'/'emitMode' validates, got: ${JSON.stringify(humanPrompt)}`);
+  assertEquals(humanPrompt.length, 0, `a human emitting 'emitMode' validates, got: ${JSON.stringify(humanPrompt)}`);
+  // Issue #1916: the shared delivery-human cell's inputs live in the call scope, where the output mapping
+  // prefers a fact-named answer — so an emit of one would publish the compiler's value. Reserved.
+  for (const name of [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]) {
+    const errs = validateDeliveryGraph({
+      nodes: [{ id: "h", kind: "human", human: { prompt: "do it", formKey: "bespoke-approval" }, emits: [{ name, type: "string" }] }],
+    });
+    assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", `a human emitting '${name}' is rejected`);
+  }
   // …but the escalation controls + scaffolding are STILL reserved for wait/human.
   const humanDecision = validateDeliveryGraph({
     nodes: [{ id: "h", kind: "human", human: { prompt: "do it" }, emits: [{ name: "decision", type: "string" }] }],
@@ -3419,8 +3456,8 @@ test("#1000 wait[issue]: a late-bound target must name a declared fact threaded 
   assert(!threaded.some((e) => e.code === "unbound-pr"), JSON.stringify(threaded));
 });
 
-test("#1000 wait emits: a pr-typed reserved fact (mergedSha/prCount) is rejected on every wait shape", () => {
-  for (const name of ["mergedSha", "prCount"]) {
+test("#1000 wait emits: a pr-typed reserved fact (mergedSha/prCount/releasedTag) is rejected on every wait shape", () => {
+  for (const name of ["mergedSha", "prCount", "releasedTag"]) {
     for (const wait of [
       { kind: "pr", target: "o/r#1" },
       { kind: "issue", target: "o/r#1", match: { issueState: "closed-by-pr-merged" } },
@@ -3474,6 +3511,14 @@ test("#1031 an edge from a `merge: true` agent straight to a consumer is rejecte
 
 test("#1031 a `merge: true` agent gated through `wait[pr, merged]` validates", () => {
   assertEquals(validateDeliveryGraph(mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }])), []);
+});
+
+test("#1495 review: a `merge: true` agent gated through `wait[pr, released]` validates (released implies merged)", () => {
+  const g = mergeProducerGraph([{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }]);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" } } };
+  assertEquals(validateDeliveryGraph(g), []);
+  g.nodes[1] = { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match: { prState: "released", package: "p" }, onTimeout: "continue" } };
+  hasCode(validateDeliveryGraph(g), "merge-edge-unguarded");
 });
 
 test("#1031 a `wait[pr]` gate that is NOT a merged match does not satisfy the rule", () => {
@@ -3715,4 +3760,14 @@ test("#1083 still rejected: mixed leaves (a nested-arm tail beside an always-fir
     edges: nested1083Edges,
   });
   assert(errors.some((e) => e.message.includes("terminal nodes mix")), JSON.stringify(errors));
+});
+
+test("issue #1323 review: the compiler-owned pushEvidenceAttempt tag is a reserved agent fact name", () => {
+  assert(reservedDeliveryFactNames("agent").includes("pushEvidenceAttempt"));
+});
+
+test("the #1201 PR-reconcile inputs are reserved agent fact names", () => {
+  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued", "prReconcileAttempt"]) {
+    assert(reservedDeliveryFactNames("agent").includes(n), `${n} is reserved`);
+  }
 });

@@ -105,6 +105,7 @@ export function implementingPhase(current: unknown, total: unknown): string {
  */
 const ELEMENT_PHASE: Readonly<Record<string, string>> = {
   "ensure-base-branch": EPIC_PHASE.PLANNING,
+  "discover-sub-issues": EPIC_PHASE.PLANNING,
   "plan": EPIC_PHASE.PLANNING,
   "record-plan": EPIC_PHASE.REVIEWING,
   "empty-plan-escalation": EPIC_PHASE.PLANNING,

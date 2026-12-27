@@ -139,9 +139,11 @@ export function evaluate(model: DecisionModel, samples: Sample[]): EvalReport {
   const known = new Set(model.labels);
   const unseenLabels = [...new Set(samples.map((s) => s.label))].filter((l) => !known.has(l)).sort();
   const allLabels = [...new Set([...model.labels, ...unseenLabels])].sort();
-  const confusion: Record<string, Record<string, number>> = {};
+  // Null-prototype rows (#1231): a label like `__proto__` on a plain `{}` aliases the prototype and
+  // drops its row, so per-label counts would no longer sum to the totals.
+  const confusion: Record<string, Record<string, number>> = Object.create(null);
   for (const a of allLabels) {
-    confusion[a] = {};
+    confusion[a] = Object.create(null);
     for (const p of allLabels) confusion[a][p] = 0;
   }
   let correct = 0;

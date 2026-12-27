@@ -251,3 +251,26 @@ test("scheduleConvergeShadow swallows a synchronously-throwing insert and a thro
     throw new Error("scheduler down");
   });
 });
+
+test("shadow hash signature is stable across object-key and advisory order (#1231)", () => {
+  const a: ConvergeGateInput = {
+    unresolvedThreadCount: 1,
+    unresolvedAckThreadCount: 0,
+    suppressedAdvisories: [
+      { key: "k1", label: "typo" },
+      { key: "k2", label: "nullcheck" },
+    ],
+    acknowledgedKeys: [],
+  };
+  const b: ConvergeGateInput = {
+    acknowledgedKeys: [],
+    suppressedAdvisories: [
+      { label: "nullcheck", key: "k2" },
+      { label: "typo", key: "k1" },
+    ],
+    unresolvedAckThreadCount: 0,
+    unresolvedThreadCount: 1,
+  };
+  assertEquals(buildShadowText(a), buildShadowText(b));
+  assertEquals(Array.from(featurize(buildShadowText(a), 64, 2)), Array.from(featurize(buildShadowText(b), 64, 2)));
+});

@@ -11,6 +11,8 @@
 // required); this delegate narrows the validated shape and applies the shared-secret guard.
 
 import { completeEscalationAsAgent } from "../app/agentCompletion.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
+import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -18,7 +20,7 @@ const WEBHOOK_SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-export default defineOperation("agentCompleteEscalation", async ({ req, body }, app) => {
+export default defineOperation("agentCompleteEscalation", async ({ req, body, caller }, app) => {
   if (WEBHOOK_SECRET && req.headers.get("x-hook-secret") !== WEBHOOK_SECRET) {
     app.log.warn("agent-complete rejected: missing/invalid shared secret");
     return { status: 401, body: { ok: false, error: "unauthorized" } };
@@ -41,10 +43,20 @@ export default defineOperation("agentCompleteEscalation", async ({ req, body }, 
     userTaskKey,
     agentId,
     variables,
+    // Issue #1479: a task the read model has not projected is located via the paged engine sweep.
+    processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
+    // Issue #1189: the verified caller is gated on task ownership and is the recorded agent id.
+    caller,
+    // Issue #2024: the body's `agentId` stays the recorded id; the header is stored beside it.
+    declaredAgent: declaredAgentOf(req, app.log),
   });
   if (r.ok) {
     app.log.info("agent completed escalation", { userTaskKey, agentId, elementId: r.elementId });
     return { status: 200, body: { ok: true, completionId: r.completionId, elementId: r.elementId } };
+  }
+  if (r.forbidden) {
+    app.log.warn("agent-complete: forbidden", { userTaskKey });
+    return { status: 403, body: { ...r.forbidden.body, ok: false, error: "forbidden: not the assignee, a candidate, or an operator" } };
   }
   // A non-completable / missing-target is a client error; an unknown key is a 404.
   const status = r.reason === "no open completable task" ? 404 : 400;

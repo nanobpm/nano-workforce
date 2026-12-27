@@ -15,13 +15,14 @@ const flows = [...flat.matchAll(/<bpmn:sequenceFlow\b([^>]*?)(\/>|>(.*?)<\/bpmn:
 const taskType = (id: string) =>
   new RegExp(`<bpmn:serviceTask\\b[^>]*\\bid="${id}"[\\s\\S]*?<zeebe:taskDefinition type="([^"]+)"`).exec(flat)?.[1];
 
-for (const agent of ["review-round", "adversarial-review", "classify-scope", "converge-fix-ci"]) {
+for (const agent of ["review-round", "adversarial-review", "classify-scope", "converge-fix-ci", "assess-closer-look"]) {
   test(`every flow into ${agent} comes from a PR-liveness gate`, () => {
     const inbound = flows.filter((f) => f.target === agent);
     assert(inbound.length > 0);
     for (const f of inbound) {
       const gw = f.source ?? "";
-      const gone = flows.find((g) => g.source === gw && g.target === "EndPrGone");
+      // The gone arm ends the loop at EndPrGone through its repo-lock release (issue #1316).
+      const gone = flows.find((g) => g.source === gw && g.target === "lock-release-gone");
       assert(gone, `${f.id} into ${agent} must leave a gateway with an EndPrGone arm (#1023)`);
       assert(gone!.cond.includes('prGone = "merged"') && gone!.cond.includes('prGone = "closed"'));
       const feeder = flows.find((g) => g.target === gw);
@@ -34,5 +35,5 @@ test("the liveness invariant covers every senior:* agent task in the convergence
   const agents = [...flat.matchAll(/<bpmn:serviceTask\b[^>]*\bid="([^"]+)"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="senior:/g)]
     .map((m) => m[1])
     .sort();
-  assertEquals(agents, ["adversarial-review", "classify-scope", "converge-fix-ci", "review-round"]);
+  assertEquals(agents, ["adversarial-review", "assess-closer-look", "classify-scope", "converge-fix-ci", "review-round"]);
 });

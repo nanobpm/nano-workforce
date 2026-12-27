@@ -23,15 +23,26 @@ import { TRANSCRIPT_URL_BASE_VAR } from "./agentic/transcript-url.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isEnvKey } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
-import { isRawConvergeMergeJobType, NODE_COMPLETION_POLICIES } from "./nodePolicy.ts";
+import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
+import { isNodeLandValue, isRawConvergeMergeJobType, missingCompletionPolicyMessage, NODE_COMPLETION_POLICIES, NODE_LAND_VALUES } from "./nodePolicy.ts";
 import { parseIssue } from "./plan.ts";
 import { BACKOFFS, hasEmbeddedCredential, hasEmbeddedUrl, hasSchemeRelativeAuthority, isBackoff, isUrlShaped, redactEmbeddedCredentialUrl, redactEmbeddedSchemeRelativeUrl, redactEmbeddedUrl, redactString } from "./readiness.ts";
 import { isResolvableRepo } from "./repoEnvelope.ts";
+import { PUSH_EVIDENCE_ATTEMPT_VAR } from "./supervisorPushBridge.ts";
 
 /** The CLOSED node-kind allowlist (ADR 0005 Decision 2) — the trust boundary. Extensible only by a
  * deliberate ADR/PR (add the openapi variant + a case here), never by a graph author. Kept as the
  * single source of truth for "which kinds are legal" so the validator and any future compiler agree. */
 export const DELIVERY_NODE_KINDS = ["agent", "wait", "human", "connector"] as const;
+
+/** Wait-emit fact names that `factSourceVar` (deliveryGraphCompiler.ts) sources from their OWN dedicated
+ * probe output ahead of the declared type — the ONE list both the validator and the compiler read, so a
+ * new reserved name cannot be sourced by name yet slip through the `pr`-typed-emit guard (#1887 review). */
+export const WAIT_RESERVED_FACT_NAMES = ["mergedSha", "prCount", "releasedTag"] as const;
+export type WaitReservedFactName = (typeof WAIT_RESERVED_FACT_NAMES)[number];
+export function isWaitReservedFactName(name: string): name is WaitReservedFactName {
+  return WAIT_RESERVED_FACT_NAMES.some((n) => n === name);
+}
 
 /** A node's `kind`, narrowed to the closed allowlist. */
 export type DeliveryNodeKind = (typeof DELIVERY_NODE_KINDS)[number];
@@ -102,6 +113,9 @@ export type DeliveryGraphErrorCode =
   | "merge-requires-converge"
   | "merge-edge-unguarded"
   | "converge-merge-type"
+  | "land-policy-type"
+  | "land-policy-conflict"
+  | "missing-completion-policy"
   | "invalid-node-repository"
   | "invalid-node-base-branch"
   | "invalid-job-type"
@@ -316,7 +330,7 @@ export const AGENT_RESULT_LOCAL_VARS = [
   // would write at the shared ROOT, where a parallel node overwrites it and a retry retains a stale
   // value:
   //   • `dependsOn` — fix-ci.md / rebase.md: the PR(s) that must merge first (`waiting-on-pr`).
-  //   • `adversarialFindings` / `adversarialSummary` — adversarial-review.md.
+  //   • `adversarialFindings` / `adversarialSummary` / `adversarialMinor` — adversarial-review.md.
   //   • `scopeBlocked` / `scopeBlockReason` — scope-classify.md.
   //   • `tasks` — plan.md (the decomposed task list).
   //   • `result` / `conflicts` / `failing` — trial-merge.md.
@@ -328,6 +342,7 @@ export const AGENT_RESULT_LOCAL_VARS = [
   "dependsOn",
   "adversarialFindings",
   "adversarialSummary",
+  "adversarialMinor",
   "scopeBlocked",
   "scopeBlockReason",
   "tasks",
@@ -413,16 +428,24 @@ export const ESCALATION_LOCAL_VARS = [ESCALATION_DECISION_VAR, "value", ESCALATI
  * runner's `nodeInputs.<el>`. These live in the SAME node-local subProcess scope the emit's source
  * variable occupies (a service-node fact's source is the fact's own name), so an emit named after one
  * collides with the node's own configuration. */
-export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", TRANSCRIPT_URL_BASE_VAR] as const;
+export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", "queueWait", TRANSCRIPT_URL_BASE_VAR] as const;
 
 /** Issue #1016: the result variables the agent work-SLA check (`pr.agent-sla-check`, inside the agent
  * node's `<el>_work` scope) returns. The engine propagates worker results verbatim, so they land in the
  * SAME node-local scope as an agent emit's source var — an agent emit with one of these names would be
  * satisfied (and published) by the SLA check's facts instead of the agent's output. Reserved for `agent`. */
-export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason"] as const;
+export const AGENT_SLA_CHECK_RESULT_VARS = ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint"] as const;
+
+/** Issue #891: the compiler-owned task input that hands a retried agent its WIP checkpoint ref. It lives
+ * in the same node-local scope, so an agent emit of that name would be satisfied by checkpoint plumbing. */
+export const AGENT_RESUME_CHECKPOINT_VAR = "resumeFromCheckpoint";
+
+/** Issue #1020: the result variables the same check returns in QUEUE-WAIT mode (`<el>_qChk`), reserved
+ * for `agent` emits for the same reason as {@link AGENT_SLA_CHECK_RESULT_VARS}. */
+export const AGENT_QUEUE_WAIT_RESULT_VARS = ["agentQueueStarved", "agentQueueReason"] as const;
 
 /** The subProcess **config** variables a `connector` node seeds (see {@link AGENT_CONFIG_VARS}). */
-export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "nodeTimeout"] as const;
+export const CONNECTOR_CONFIG_VARS = ["target", "dedupeKey", "payload", "handoffLocks", "nodeTimeout"] as const;
 
 /** The subProcess **config** variables a `wait` node seeds. A `wait` emit's source is NOT the fact's own
  * name ({@link factSourceVar} maps it to `mergedSha`/`prCount`/`resolvedArtifact`/`detail`), so these do
@@ -441,9 +464,36 @@ export const HUMAN_CONFIG_VARS = [
   "emitLabel",
 ] as const;
 
+/** The `<el>_prr` reconcile task's node-local inputs (issue #1201; seeded by `prReconcileLines`). */
+export const PR_RECONCILE_INPUT_VARS = ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued", "prReconcileAttempt"] as const;
+
 /** The shared late-binding/preflight scaffolding variables every node's subProcess occupies. An emit
  * named after one collides with the node's own wiring regardless of kind, so it is reserved for ALL
  * kinds. */
+/** Issue #1815: the compiler-generated inputs a connector node hands the shared `delivery-connector`
+ * cell (`connectorMode`/`callerElement`/`nodeElement`). They live in the call's scope, so a connector
+ * emit of one of these names would publish the compiler's value as the worker's fact — reserved. */
+export const CONNECTOR_CELL_INPUT_VARS = ["connectorMode", "callerElement", "nodeElement"] as const;
+
+/** Issue #1916: the compiler-generated inputs a human node hands the shared `delivery-human` cell. They
+ * live in the call's scope, where the callActivity's output mapping selects a fact-named answer first,
+ * so a human emit of one of these names would publish the compiler's value (and satisfy the
+ * required-fact gate on an empty answer) — reserved. The compiler derives its cell inputs from this. */
+export const HUMAN_CELL_INPUT_VARS = ["nodeId", "nodeElement", "formKey", "prompt", "emits", "escalationAssignee", "escalationCandidateGroup", "escalationSlaTimeout"] as const;
+
+/** Issue #1916: the variables the shared `delivery-human` cell itself WRITES into its child scope
+ * (`mark-completed`/`mark-escalated` set `humanOutcome`). The caller's output mapping reads the child
+ * scope fact-name-first, so a human emit of one of these would publish the cell's own value (e.g.
+ * `"completed"`, satisfying the required-fact gate on an empty answer) — reserved. A test derives this
+ * from every `zeebe:output` target in resources/processes/delivery-human.bpmn so it cannot drift. */
+export const HUMAN_CELL_WRITTEN_VARS = ["humanOutcome"] as const;
+
+/** PR #1908 review: the escalation routing variables (`escalationAssignee`/`escalationCandidateGroup`)
+ * decide WHO an escalation is assigned to. An `agent`/`connector` emit's source IS the fact's own name,
+ * so an emit of one of these would let an agent- or connector-produced value pick the escalation's
+ * assignee — reserved for those kinds (a `human` reserves them via {@link HUMAN_CELL_INPUT_VARS}). */
+export const ESCALATION_ROUTING_VARS = ["escalationAssignee", "escalationCandidateGroup"] as const;
+
 export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
@@ -465,8 +515,9 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  *
  *   • A `wait`/`human` emit's source is a FIXED intermediate (`detail`/`mergedSha`/`prCount`/
  *     `resolvedArtifact`, `humanEmitValue`/`humanEmitArtifact`), never the fact's own name, so its config
- *     vars cannot collide with an emit source — a `wait` emitting `target` or a `human` emitting `prompt`
- *     is fine. (`decision`/`value`/`escalationNote` stay reserved for these kinds via the escalation controls.)
+ *     vars cannot collide with an emit source — a `wait` emitting `target` is fine. (A `human`'s shared-cell inputs ARE in its call scope —
+ *     {@link HUMAN_CELL_INPUT_VARS} — and the cell's own writes, {@link HUMAN_CELL_WRITTEN_VARS} — so those are reserved.)
+ *     (`decision`/`value`/`escalationNote` stay reserved for these kinds via the escalation controls.)
  *
  * The node-local RESULT sets ({@link AGENT_RESULT_LOCAL_VARS} / {@link CONNECTOR_RESULT_LOCAL_VARS})
  * are deliberately NOT reserved — with ONE exception. An agent emitting `pr` (the canonical converge
@@ -486,12 +537,20 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  * the same source-of-truth sets so it can never drift from them. */
 export function reservedDeliveryFactNames(kind: DeliveryNodeKind): readonly string[] {
   const config =
-    kind === "agent" ? AGENT_CONFIG_VARS : kind === "connector" ? CONNECTOR_CONFIG_VARS : [];
+    kind === "agent" ? [...AGENT_CONFIG_VARS, ...ESCALATION_ROUTING_VARS] : kind === "connector"
+        ? [...CONNECTOR_CONFIG_VARS, ...CONNECTOR_CELL_INPUT_VARS, ...ESCALATION_ROUTING_VARS]
+        : kind === "human"
+          ? [...HUMAN_CELL_INPUT_VARS, ...HUMAN_CELL_WRITTEN_VARS]
+          : [];
   // `status` is reserved ONLY for an agent (the producer-gate completion control — see the doc above),
   // as are the #1014 adopt-guard controls `adopted`/`goalMet`/`pushed`: the gate reads those same node-local
   // fields, so a routing emit of either name (`goalMet:false` to pick a branch, `adopted:true`, `pushed:true` faking an update) would
   // escalate instead of routing.
-  const completionControl = kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS] : [];
+  // The #1201 post-push PR-reconcile task's inputs (`prReconcile*`) are node-local too: an emit of one
+  // would be satisfied by the compiler-seeded input while the published fact stays null. So is the #1323
+  // compiler-owned `pushEvidenceAttempt` tag: an emit of it would be satisfied by the attempt id.
+  const completionControl =
+    kind === "agent" ? ["status", "adopted", "goalMet", "pushed", ...AGENT_SLA_CHECK_RESULT_VARS, AGENT_RESUME_CHECKPOINT_VAR, ...AGENT_QUEUE_WAIT_RESULT_VARS, ...PR_RECONCILE_INPUT_VARS, PUSH_EVIDENCE_ATTEMPT_VAR] : [];
   return [...new Set<string>([...ESCALATION_LOCAL_VARS, ...DELIVERY_SCAFFOLDING_VARS, ...config, ...completionControl])];
 }
 
@@ -564,15 +623,10 @@ const ISSUE_REF_TOKEN = /#[0-9]+\b|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+\b|htt
 function issueRefsIn(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(ISSUE_REF_TOKEN)) {
-    const tok = m[0];
-    // Bare `#N` has no repo — key it as the implicit node/run repository (parseIssue rejects a
-    // repo-less ref, so handle it directly rather than through the canonical parser).
-    if (tok.startsWith("#")) {
-      out.push(issueKey(null, tok.slice(1)));
-      continue;
-    }
-    const parsed = parseIssue(tok);
-    if (parsed) out.push(issueKey(parsed.repo, parsed.number));
+    // ONE classifier (`issueRefKey`): it keys a bare `#N` and strips a URL token's trailing prose
+    // punctuation/possessive before the anchored canonical parser (PR #1844 review).
+    const key = issueRefKey(m[0]);
+    if (key) out.push(key);
   }
   return out;
 }
@@ -694,6 +748,37 @@ function issueRefKey(ref: string | undefined): string | null {
   const parsed = parseIssue(cleaned);
   return parsed ? issueKey(parsed.repo, parsed.number) : null;
 }
+/** Issue #1668/#1795: EVERY distinct issue an agent step's instruction CLOSES, resolved to `{repo, number}`
+ * in prompt order — the ONE closing grammar (`closingTargets`), so the claims the compiled step takes can
+ * never drift from the closes the validator reasons about. A bare `#N` resolves against `defaultRepo`; a
+ * pronoun close (`… #12 and close it`) resolves to the prompt's sole referenced issue. Empty when the
+ * prompt closes no numbered issue, or a bare `#N` has no repository to resolve against. */
+export function closingIssuesOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number }[] {
+  const { numbered, pronoun } = closingTargets(prompt);
+  // A pronoun close names no issue itself: resolve it against the SOLE issue the prompt references — the
+  // same resolution the full-scope validator licenses it under (PR #1792 review).
+  const distinct = [...new Set(issueRefsIn(prompt))];
+  const keys = numbered.length > 0 ? numbered : pronoun && distinct.length === 1 ? distinct : [];
+  const out: { repo: string; number: number }[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const cut = key.lastIndexOf("#");
+    const number = Number(key.slice(cut + 1));
+    const repo = key.slice(0, cut) || (defaultRepo ?? "").trim();
+    if (!repo || !Number.isInteger(number) || number <= 0) continue;
+    const id = `${repo.toLowerCase()}#${number}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ repo, number });
+  }
+  return out;
+}
+
+/** The FIRST issue {@link closingIssuesOf} resolves, or null when the prompt closes none. */
+export function closingIssueOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number } | null {
+  return closingIssuesOf(prompt, defaultRepo)[0] ?? null;
+}
+
 function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {
   const numbered: string[] = [];
   let pronoun = false;
@@ -1575,6 +1660,22 @@ function anchoredIssueKey(prompt: string, start: number, end: number): string | 
   return null;
 }
 
+/** The ONE explanation of the partial-scope-close rule, shared by the delivery-graph validator and
+ *  `pr.record-plan` (issue #1951) so the two enforcement points cannot drift. */
+export const PARTIAL_SCOPE_CLOSE_MESSAGE =
+  "`agent.prompt` closes an issue (`Closes/Fixes/Resolves #N`) but carries no full-scope " +
+              "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
+              "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
+              "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
+              "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
+              "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open.";
+
+/** Issue #1951: the canonical partial-scope-close predicate, exported so `pr.record-plan` enforces the
+ *  SAME rule on planner tasks instead of re-implementing it. */
+export function promptClosesPartialScope(prompt: string): boolean {
+  return isPartialScopeClose(prompt);
+}
+
 function isPartialScopeClose(prompt: string): boolean {
   if (!ISSUE_REF_PATTERN.test(prompt)) return false;
 
@@ -2261,6 +2362,28 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
             code: "merge-requires-converge",
           });
         }
+        // Issue #553: `agent.land: "none"` is the explicit opt-out completion policy (the PR is
+        // intentionally left for a human). A present value must be in the closed set, and it is
+        // mutually exclusive with `converge`/`merge` — "leave it for a human" and "drive it" contradict.
+        if (kind === "agent" && config.land !== undefined) {
+          if (!isNodeLandValue(config.land)) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                `\`agent.land\`, when present, must be one of ${NODE_LAND_VALUES.map((v) => JSON.stringify(v)).join(", ")} — ` +
+                `got ${JSON.stringify(config.land)} (issue #553)`,
+              code: "land-policy-type",
+            });
+          } else if (config.converge === true || config.merge === true) {
+            errors.push({
+              path: `${path}.${configKey}.land`,
+              message:
+                "`agent.land: \"none\"` (leave the PR for a human) is mutually exclusive with `agent.converge`/" +
+                "`agent.merge` (drive the PR) — declare exactly one completion policy (issue #553)",
+              code: "land-policy-conflict",
+            });
+          }
+        }
         // #739: an `agent` node may declare its OWN `repository` (`owner/repo`) + `baseBranch`, so a
         // cross-repo graph provisions each cell's isolation envelope from that node's own repo (no
         // uniform run-level repo, no `repoless`). Both are OPTIONAL (absent → the run-level fallback),
@@ -2295,13 +2418,7 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
         if (kind === "agent" && typeof config.prompt === "string" && isPartialScopeClose(config.prompt)) {
           errors.push({
             path: `${path}.${configKey}.prompt`,
-            message:
-              "`agent.prompt` closes an issue (`Closes/Fixes/Resolves #N`) but carries no full-scope " +
-              "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
-              "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
-              "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
-              "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
-              "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open.",
+            message: PARTIAL_SCOPE_CLOSE_MESSAGE,
             code: "partial-scope-close",
           });
         }
@@ -2471,8 +2588,8 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
             // `nodeTimeout` on a connector, `appendPrompt`/`jobType`/… on an agent) is NULLED by the
             // retry reset, so the retried node activates unconfigured. The set is KIND-AWARE
             // (`reservedDeliveryFactNames`): only the kinds whose emit source is the fact's own name
-            // reserve their own config, so a `wait` emitting `target` or a `human` emitting `prompt`
-            // (whose sources are fixed intermediates) is NOT rejected. Reject the whole CLASS at
+            // reserve their own config, so a `wait` emitting `target`
+            // (whose sources are fixed intermediates) is NOT rejected (a `human`'s shared-cell inputs are). Reject the whole CLASS at
             // authoring time rather than patch one name.
             errors.push({
               path: `${path}.emits[${j}].name`,
@@ -2508,15 +2625,16 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       nodeFactTypes.set(id, factTypes);
     }
 
-    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a
+    // A `pr`-typed `wait` emit is sourced from the `closingPr` bind, which ONLY a `wait[pr]` (the observed
+    // or adopted replacement PR, #1887) or a
     // `wait[issue]` with `match.issueState: "closed-by-pr-merged"` produces (#997). On any other wait it
     // would publish null (or, before the dedicated name, a stale enclosing `pr`) — fail closed here.
-    // The reserved names `mergedSha`/`prCount` are sourced from their OWN (non-PR) outputs by
+    // The reserved names (`WAIT_RESERVED_FACT_NAMES`: `mergedSha`/`prCount`/`releasedTag`) are sourced from their OWN (non-PR) outputs by
     // factSourceVar ahead of the declared type, so a `pr`-typed fact under either name would publish
-    // a SHA/count/null as a PR — reject that combination outright, on every wait shape (#1000 review).
+    // a SHA/count/tag/null as a PR — reject that combination outright, on every wait shape (#1000 review).
     const prEmits = kind === "wait" ? [...factTypes.entries()].filter(([, t]) => t === "pr") : [];
     for (const [n] of prEmits) {
-      if (n === "mergedSha" || n === "prCount") {
+      if (isWaitReservedFactName(n)) {
         errors.push({
           path: `${path}.emits`,
           message:
@@ -2530,11 +2648,11 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
       const cfg = isRecord(rawNode.wait) ? rawNode.wait : {};
       const waitKind = typeof cfg.kind === "string" ? cfg.kind.trim() : "";
       const issueState = isRecord(cfg.match) && typeof cfg.match.issueState === "string" ? cfg.match.issueState.trim() : "";
-      if (waitKind !== "issue" || issueState !== "closed-by-pr-merged") {
+      if (waitKind !== "pr" && (waitKind !== "issue" || issueState !== "closed-by-pr-merged")) {
         errors.push({
           path: `${path}.emits`,
           message:
-            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[issue]\` with ` +
+            `wait node "${String(id)}" emits a \`pr\`-typed fact, but only a \`wait[pr]\` or a \`wait[issue]\` with ` +
             "`match.issueState: \"closed-by-pr-merged\"` binds a PR — any other wait would publish null. " +
             "Change the probe to that shape or retype the fact.",
           code: "invalid-fact-type",
@@ -2746,7 +2864,8 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
   return errors;
 }
 
-/** #1031: a `wait` config that gates on a PR having MERGED (`kind: "pr"`, `match.prState: "merged"`).
+/** #1031: a `wait` config that gates on a PR having MERGED (`kind: "pr"`, `match.prState: "merged"` or
+ * the stricter `"released"`, which implies merged).
  * It must fail CLOSED on timeout: `onTimeout: "continue"` routes a not-ready token straight past the
  * gate, releasing downstream work before the merge, so it does not count as a merge gate (#1033). */
 function isMergedPrWait(config: Record<string, unknown>): boolean {
@@ -2756,7 +2875,8 @@ function isMergedPrWait(config: Record<string, unknown>): boolean {
   const match = isRecord(config.match) ? config.match : undefined;
   const prState = match?.prState;
   // A blank/whitespace state normalises to the merged default, exactly as `parsePrCondition` does.
-  return prState === undefined || (typeof prState === "string" && ["", "merged"].includes(prState.trim()));
+  // `released` (#1493) implies merged — it is ready only once the merge commit ships in a release.
+  return prState === undefined || (typeof prState === "string" && ["", "merged", "released"].includes(prState.trim()));
 }
 
 /** Pass 4 (#548) — validate that every converge-connector / pr-wait node can resolve its target PR.
@@ -3300,6 +3420,30 @@ function joinContexts(
   return { kind: "exclusive", context: covered ? base : [...base, { split, arms: union }] };
 }
 
+/** The ONE interpretation of guarded/default convergence topology (issue #553), shared by the compiler's
+ * gateway selection and the completion-policy gate: a node is an exclusive split only when a guarded
+ * (`when`, non-`default`) out-edge exists AND its guarded + `default` edges fan out to >=2 DISTINCT
+ * targets. A lone `default` edge, or guarded + `default` edges all converging on one target, always
+ * fires — no real branch. `fromNode` is the RESOLVED producer node id. */
+export function exclusiveSplitNodes(
+  edges: Iterable<{ fromNode: string; to: string; when?: unknown; default?: unknown }>,
+): Set<string> {
+  const guardedNodes = new Set<string>();
+  const targetsByNode = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    const isDefault = edge.default === true;
+    const guarded = edge.when !== undefined && !isDefault;
+    if (!guarded && !isDefault) continue;
+    if (guarded) guardedNodes.add(edge.fromNode);
+    const targets = targetsByNode.get(edge.fromNode) ?? new Set<string>();
+    targets.add(edge.to);
+    targetsByNode.set(edge.fromNode, targets);
+  }
+  const splits = new Set<string>();
+  for (const node of guardedNodes) if ((targetsByNode.get(node)?.size ?? 0) > 1) splits.add(node);
+  return splits;
+}
+
 export function analyzeExclusiveTopology(
   nodeIds: readonly string[],
   forwardAdj: ReadonlyMap<string, readonly string[]>,
@@ -3433,4 +3577,81 @@ export function canonicalJson(value: unknown): string {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
     .join(",")}}`;
+}
+
+/** Issue #553: the AUTHORING-time completion-policy gate. Every `agent` node opens a PR (each cell is
+ * provisioned with a PR-capable isolation envelope and its deterministic `feat/<node.id>` branch), so
+ * each must say what happens to that PR: `agent.converge` (review only), `agent.merge` (converge then
+ * merge), an explicit `agent.land: "none"` opt-out, or a downstream `connector` whose target is a
+ * converge-enrollment target (`converge`/`converge-merge`/`merge-main`) fed by an edge from the node
+ * (the canonical `agent → connector[converge-merge] → wait[pr, merged]` shape). A node with none of
+ * these opens a PR nobody drives to merge (the #546 failure), so it is rejected LOUDLY rather than
+ * silently defaulted.
+ *
+ * Deliberately NOT part of {@link validateDeliveryGraph}: it runs only at the authoring doors
+ * (compile/stage/preview/library), so a graph that was already staged, compiled or is running before
+ * this rule landed still dispatches and runs unchanged. Call it on a graph that already PASSED
+ * `validateDeliveryGraph` (it relies on a well-formed node/edge set). */
+export function completionPolicyErrors(graph: unknown): DeliveryGraphError[] {
+  if (!isRecord(graph) || !Array.isArray(graph.nodes)) return [];
+  const nodes: unknown[] = graph.nodes;
+  const nodeFacts = deliveryNodeFacts(graph);
+  // A converge connector enrolls exactly ONE PR: the one its effective binding selects. Mirror the
+  // runtime `resolveConvergePr` (one canonical binding rule — explicit `<node>.<fact>` reference, a
+  // literal `payload.pr`, or auto-binding of the single `pr`/sole bound fact) over SYMBOLIC values, so
+  // only the producer actually selected is exempt (a literal PR, or an ambiguous multi-producer feed,
+  // exempts nobody).
+  const convergeConnectors = new Map<string, unknown>();
+  for (const node of nodes) {
+    if (!isRecord(node) || node.kind !== "connector" || typeof node.id !== "string" || !isRecord(node.connector)) continue;
+    const target = node.connector.target;
+    if (typeof target === "string" && isConvergeTarget(target.trim())) {
+      convergeConnectors.set(node.id, isRecord(node.connector.payload) ? node.connector.payload.pr : undefined);
+    }
+  }
+  const edges: unknown[] = Array.isArray(graph.edges) ? graph.edges : [];
+  // An edge is a conditional branch only when it leaves a REAL exclusive split — the ONE
+  // `exclusiveSplitNodes` interpretation the compiler also wires gateways from (a lone `default`, or
+  // guarded + `default` edges converging on one target, always fire).
+  const splitNodes = exclusiveSplitNodes(
+    edges.flatMap((edge) =>
+      isRecord(edge) && typeof edge.from === "string" && typeof edge.to === "string"
+        ? [{ fromNode: resolveDeliveryFrom(edge.from, nodeFacts).nodeId, to: edge.to, when: edge.when, default: edge.default }]
+        : [],
+    ),
+  );
+  const bound = new Map<string, BoundFact[]>();
+  for (const edge of edges) {
+    if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+    if (!convergeConnectors.has(edge.to)) continue;
+    // A CONDITIONAL edge (a `when` guard, or the `default` branch of a guarded split) only enrolls the PR on the branch it
+    // guards; a sibling branch can bypass enrollment and leave the PR unmanaged. Enrollment must be
+    // guaranteed, so only an unconditional edge exempts its producer (fail closed). It still COUNTS
+    // toward the binding (at runtime its fact reaches the connector when its branch fires, making an
+    // auto-bind ambiguous), so it is recorded but tagged and never itself exempts.
+    const { nodeId, fact } = resolveDeliveryFrom(edge.from, nodeFacts);
+    const conditional = (edge.when !== undefined || edge.default === true) && splitNodes.has(nodeId);
+    if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
+    const list = bound.get(edge.to) ?? [];
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId, conditional } });
+    bound.set(edge.to, list);
+  }
+  const enrolledDownstream = new Set<string>();
+  for (const [connectorId, payloadPr] of convergeConnectors) {
+    const facts = bound.get(connectorId) ?? [];
+    const selected = resolveConvergePr(payloadPr, facts);
+    const hit = facts.find((b) => b.value === selected);
+    // Only the agent's CANONICAL `pr` fact is the PR it opened; an alternate PR-valued fact (e.g.
+    // `impl.otherPr`) enrolls some other PR and leaves the agent's own unmanaged (fail closed).
+    if (hit && hit.name === "pr" && isRecord(hit.value) && hit.value.conditional !== true) enrolledDownstream.add(hit.from);
+  }
+  const errors: DeliveryGraphError[] = [];
+  nodes.forEach((node, i) => {
+    if (!isRecord(node) || node.kind !== "agent" || typeof node.id !== "string") return;
+    const agent = isRecord(node.agent) ? node.agent : {};
+    if (agent.converge === true || agent.merge === true || isNodeLandValue(agent.land)) return;
+    if (enrolledDownstream.has(node.id)) return;
+    errors.push({ path: `nodes[${i}].agent`, message: missingCompletionPolicyMessage(node.id), code: "missing-completion-policy" });
+  });
+  return errors;
 }

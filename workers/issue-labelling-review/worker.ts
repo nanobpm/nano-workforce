@@ -6,6 +6,7 @@
 // decision) records the issues as skipped so they are not proposed again.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { addIssueLabels, listRepoLabels } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { applicableLabels, escalatedForInstance, recordTriageDecision } from "../../app/issueLabelling.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -85,4 +86,4 @@ const handler: AppJobHandler<In, Record<string, unknown>> = async (job, app) => 
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

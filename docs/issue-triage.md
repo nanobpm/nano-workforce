@@ -39,7 +39,7 @@ Statuses (`triage_runs.status`): `triaging` → `awaiting_author` → `recording
 | Key | Default | Meaning |
 |---|---|---|
 | `NANO_TRIAGE_REPLY_TIMEOUT` | `P7D` | How long to wait for the author's reply before the run ends `stale` (ISO-8601 duration; declared in `app/contracts.ts`). |
-| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | The SLA of each agent/decision step (shared with the other processes). |
+| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | The ceiling (absolute time limit, from the claim) of each agent/decision step (shared with the other processes). |
 
 The poller (`pollTriageReplies` in `app/triage.ts`, run on every poll pass) watches each
 `awaiting_author` run's comments. It correlates the author's first reply posted after the request
@@ -52,7 +52,7 @@ The poller (`pollTriageReplies` in `app/triage.ts`, run on every poll pass) watc
 | `pr.triage-*` | in-app workers | the app itself |
 | `senior:triage-assess` | **decision task** (`--protocol decide`) | any host with nano-coder ≥ the `--decide` release |
 | `senior:triage` | coding agent (draft the request when the decision was unsure) | any fleet worker |
-| `senior:triage-video` | coding agent (record the video) | **agents-vm** only (needs the tooling below); opted out of `--auto`, so subscribe explicitly with `--job-type senior:triage-video` |
+| `senior:triage-video` | coding agent (record the video) | **the video host** only (needs the tooling below); opted out of `--auto`, so subscribe explicitly with `--job-type senior:triage-video` |
 
 ### The completeness decision (`--protocol decide`)
 
@@ -89,18 +89,18 @@ c8ctl nano work decider --auto     # every decision task on the engine
 `nano-coder --decide` input schema, so a malformed decision prompt fails CI instead of failing
 the job at runtime.
 
-## The video host (agents-vm)
+## The video host
 
 The `senior:triage-video` agent reproduces the bug with **Playwright**, records the screen,
 narrates it with **Kokoro TTS** and muxes both with **ffmpeg** into an H.264/AAC MP4. It
 publishes the MP4 as an asset on the repository's `triage-videos` prerelease. Install the tooling
-on the host that runs the video worker (agents-vm today).
+on the host that runs the video worker.
 
 ### 1. System packages: espeak-ng and ffmpeg
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y espeak-ng ffmpeg      # agents-vm: espeak-ng 1.51, ffmpeg 6.1.1
+sudo apt-get install -y espeak-ng ffmpeg      # e.g. espeak-ng 1.51, ffmpeg 6.1.1
 ```
 
 Kokoro uses `espeak-ng` for grapheme-to-phoneme fallback; `ffmpeg` muxes the narration into the
@@ -109,7 +109,7 @@ recording.
 ### 2. Kokoro TTS (uv venv, CPU-only)
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh                   # uv → ~/.local/bin (agents-vm: 0.13.12)
+curl -LsSf https://astral.sh/uv/install.sh | sh                   # uv → ~/.local/bin (e.g. 0.13.12)
 uv venv --python 3.12 ~/.local/share/kokoro/.venv
 uv pip install --python ~/.local/share/kokoro/.venv \
   --index-url https://download.pytorch.org/whl/cpu torch           # CPU-only torch (no GPU on the VM)

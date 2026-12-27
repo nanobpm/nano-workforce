@@ -228,7 +228,7 @@ capability):
 | `feature` | `senior:feature` | `plan-fanout` | Implement one planned task → open a PR |
 | `trial-merge` | `senior:trial-merge` | `plan-fanout` | Integration gate: trial-merge a wave, catch semantic conflicts CI can't see |
 | `fix-ci` | `senior:fix-ci` | `merge-loop` | Green a `blocked` PR's failing checks |
-| `rebase` | `senior:rebase` | `merge-loop` | Rebase a conflicting PR up to date with its base |
+| `rebase` | `senior:rebase` | `merge-loop` | Bring a conflicting PR up to date with its base (merge or rebase, per the repo's conflict strategy) |
 | `retro` | `senior:retro` | `retro` | Synthesize a finished epic's learnings and promote the recurring ones |
 | `conformance` | `senior:conformance` | `retro` | Examine a finished epic's implementation against its spec; report met/deviations on the issue, and escalate an unmet/undisclosed deviation to the Tasks inbox as a non-blocking ack |
 
@@ -289,10 +289,14 @@ branch before escalating (`NANO_PR_MAX_CI_FIX_ROUNDS`, default 3). Conflicts, an
 exhausted budget, or an agent that can't fix the build escalate to a human; answer in
 the UI and the process re-arms and retries.
 
-Overlapping PRs are serialised automatically (always on). When a PR enrolls, nwf
-compares its changed files with the other in-flight PRs in the same repo. If they
-share files, the PR that is closer to merging goes first and the other waits for it
-(`waiting_deps`). An explicit `Depends-on:` always blocks; an
+Overlapping PRs are **not** detected or ordered by default (issues #1496, #1931). With
+ordering off, enrollment reads only the repo's overlap policy — no file lists, no PR body
+edits — and the merge queue and the rebase agent handle conflicts. A background poll pass
+retires automatic overlap edges left from when ordering was on and removes old
+`nwf-overlap` sections from open PR descriptions once. Only an explicit `Depends-on:` / `dependsOn` makes a PR wait. A repo can opt
+back in with `"overlap": { "serialize": true, "minSharedFiles": 2 }` in its merge-protocol
+descriptor: then, for pairs sharing at least that many files, the PR that is closer to
+merging goes first and the other waits for it (`waiting_deps`). An explicit `Depends-on:` always blocks; an
 automatic overlap edge is waived if its leader stops (closed, cancelled, or converged
 without merge). Overlaps show in `nwf status`
 (`overlaps`) and in a section of each PR's body.
@@ -387,15 +391,22 @@ agent at that URL to author, compile, and submit a graph unaided. See
 | `NANOBPMN_BASE_URL` | `http://localhost:8080` | engine base URL (or set `CAMUNDA_REST_ADDRESS` to the `/v2` REST address directly). See [Engine address & the startup preflight](#engine-address--the-startup-preflight) |
 | `GITHUB_TOKEN` | — | token for the review poller / merge (or use the host `gh` CLI) |
 | `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI, needs gh >= 2.48), `token` (`GITHUB_TOKEN` over HTTP), or `auto` (gh only when present and >= 2.48) |
+| `NANO_PR_GITHUB_HTTP_CLIENT` | `on` | on the gh transport, serve submit-path reads (PR meta, head, files, base rules) from one in-process keep-alive HTTPS client with a 1 s connect timeout; the token comes from `GITHUB_TOKEN` or `gh auth token` and is held in memory only. `off` keeps one `gh` subprocess per read |
 | `NANO_PR_POLL_MS` | `60000` | review-ready poll interval |
 | `NANO_PR_MAX_ROUNDS` | `20` | default cap: escalate after N rounds (per-submit override via the form / the `maxRounds` field on `start/convergence-loop`; clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `GET /app/api/agent`, `/app/api/version`, `/app/api/status`); unset = open |
 | `NANO_PR_AUTO_MERGE` | `1` | after convergence, run the merge stage; `0` = stop at `converged` (review-only). Per-submit override via the positive `autoMerge` field on `start/convergence-loop` |
 | `NANO_PR_MERGE_METHOD` | `squash` | merge method: `squash`, `merge`, or `rebase` |
+| `NANO_CONFLICT_STRATEGY` | — | per-repo conflict strategy, `owner/repo=merge;owner/other=rebase`: how the rebase / fix-ci / review-round agents bring a PR up to date with its base (`merge` = merge the base in, no force-push; `rebase` = rebase in place, `--force-with-lease`). Unset repos: built-in seed (camunda/camunda=`rebase`), else `rebase` when the base branch requires linear history, else `merge`. See docs/agent-guide.md |
 | `NANO_PR_MERGE_ADMIN` | `0` | pass `--admin` to override failing non-required checks (use with care) |
 | `NANO_PR_MAX_CI_FIX_ROUNDS` | `3` | max `senior:fix-ci` attempts to green a `blocked` PR before escalating; `0` disables (escalate immediately), clamped 0–20 |
 | `NANO_PR_MAX_ACK_RETRIES` | `2` | max bounded review-round re-dispatches to recover an ack-only converge block — unacknowledged suppressed advisories and/or unresolved canonical `nano-ack:` threads (`app/convergeGate.ts` `ackOnly`) — before escalating to a human (#796); `0` escalates on the first ack-only block, clamped 0–20 |
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | `PT30M` | ISO-8601 duration the loop waits for a fresh review before escalating a stalled review (timer arm of the `wait-review` gateway) |
+| `NANO_PR_AGENT_QUEUE_LIMIT` | `PT1H` | how long an agent job may wait for a worker before a capacity escalation; the job is never cancelled (SPEC §12.1). Delivery-graph nodes apply it through their own queue-wait timer (offset by half a check tick), which stays their only escalation owner. |
+| `NANO_PR_AGENT_PROGRESS_LIMIT` | `PT30M` | how long a claimed agent job may go without new transcript output or a new WIP checkpoint (or repeat the same tool calls) before it escalates as "no progress" |
+| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | ceiling of an agent job, from the moment a worker claims it, however much progress it makes |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | `PT6H` | the same ceiling for `senior:feature` (implement) jobs, at most `PT8H` |
+| `NANO_PR_AGENT_CEILINGS` | — | ceilings for other job types, e.g. `senior:plan=PT3H,senior:pr-review=PT90M` (each at most `PT8H`) |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | `5` | cooldown between the poller's automatic reviewer re-request nudges for one waiting PR (clamped 1–1440) |
 | `NANO_WORKFORCE_BASE_URL` | `http://localhost:3000` | externally-reachable base URL for the capability hooks (`/app/api/hooks/*`). Must resolve from **wherever the agent runs** — set it to the app's LAN address (or console-proxy URL) for a remote fleet. See [Fleet networking](#fleet-networking-remote-workers) |
 | `NANO_AGENTIC_SECRET` | — | enables **secure mode** for the agentic visibility channel (`/agentic`): every peer must present the **same** `NANO_AGENTIC_SECRET` value (set the identical env var on the server and every worker box — Tab A → Slot A). Unset = on-by-default **LOCAL mode** — the well-known token is honoured from **any origin** (open on the trusted LAN, matching the engine's posture); exposure is governed by the server bind address, not a shared secret. Also accepts `NANO_PR_WEBHOOK_SECRET` |
@@ -724,7 +735,7 @@ becomes impossible:
 ```bash
 copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp
 # guarded instance: add the app secret as a header (never in chat)
-copilot mcp add --transport http workforce-merlin http://merlin.local:3000/app/mcp \
+copilot mcp add --transport http workforce-lan http://engine.example.com:3000/app/mcp \
   --header "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"
 ```
 
@@ -735,7 +746,8 @@ return `401` without it. **Operator-only doors stay operator-only** —
 delivery-graph **dispatch** (and the stage/dismiss lifecycle) is `x-mcp`-excluded, so the
 human clicking Dispatch in the cockpit remains the approval (ADR 0005). MCP is a **third
 door**: `GET /app/api/agent` and `GET /app/api/agent/skill` are unchanged for agents
-without it.
+without it. The primary agent bootstrap is the c8ctl one served at `GET /app/api/agent/skill`
+(see [`skills/README.md`](skills/README.md)).
 
 The full recipe — multiple instances, Basic-Auth-fronted instances, LAN exposure,
 verification and wedged-instance debugging prompts — is the **agent-configuration

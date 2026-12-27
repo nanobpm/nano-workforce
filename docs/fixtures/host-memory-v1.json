@@ -1,0 +1,36 @@
+{
+  "samples": [
+    {
+      "version": 1,
+      "host": "worker-1",
+      "sampledAt": "2026-12-21T07:00:00.000Z",
+      "source": "c8ctl-plugin-nano",
+      "totalBytes": 17179869184,
+      "availableBytes": 4294967296,
+      "workerTreeRssBytes": 6442450944,
+      "workerCount": 3,
+      "missingWorkerCount": 0,
+      "swapUsedBytes": 1073741824,
+      "swapInBytesPerSec": 0,
+      "swapOutBytesPerSec": 524288,
+      "pressure": "warning",
+      "pressureSource": "macos-memory-pressure"
+    },
+    {
+      "version": 1,
+      "host": "worker-1",
+      "sampledAt": "2026-12-21T07:01:00.000Z",
+      "source": "c8ctl-plugin-nano",
+      "totalBytes": 17179869184,
+      "availableBytes": 3221225472,
+      "workerTreeRssBytes": 7516192768,
+      "workerCount": 3,
+      "missingWorkerCount": 1,
+      "swapUsedBytes": 1073741824,
+      "swapInBytesPerSec": null,
+      "swapOutBytesPerSec": null,
+      "pressure": null,
+      "pressureSource": null
+    }
+  ]
+}

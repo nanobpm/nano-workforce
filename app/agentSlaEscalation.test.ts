@@ -6,6 +6,7 @@ import { assertEquals, assertStringIncludes } from "#test-assert";
 import { recordAgentJobObservation } from "./agentActivationLedger.ts";
 import {
   agentSlaEscalationQuestion,
+  buildAgentBudgetReason,
   buildAgentSlaEscalationReason,
   humanizeIsoDuration,
   humanizeMs,
@@ -86,7 +87,7 @@ test("activation unknown: the poller never observed the job → honest ambiguity
 });
 
 test("agentSlaEscalationQuestion reads the ledger and distinguishes never-started", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   // A queued-but-never-activated observation (worker null).
   await recordAgentJobObservation(data, {
     processInstanceKey: "PI-1",
@@ -106,7 +107,7 @@ test("agentSlaEscalationQuestion reads the ledger and distinguishes never-starte
 });
 
 test("agentSlaEscalationQuestion reads an activated observation as started-but-hung", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   await recordAgentJobObservation(data, {
     processInstanceKey: "PI-2",
     jobType: "senior:feature",
@@ -125,7 +126,7 @@ test("agentSlaEscalationQuestion reads an activated observation as started-but-h
 });
 
 test("agentSlaEscalationQuestion with no ledger row reports activation unknown", async () => {
-  const { data } = memDataFor(["119_agent_job_activations.sql"]);
+  const { data } = memDataFor(["119_agent_job_activations.sql", "173_capacity_samples.sql"]);
   const q = await agentSlaEscalationQuestion(data, {
     processInstanceKey: "PI-404",
     jobType: "senior:feature",
@@ -148,4 +149,13 @@ test("agentSlaEscalationQuestion treats a throwing ledger lookup as activation u
     now: "2024-01-01T02:00:00Z",
   });
   assertStringIncludes(q, "no worker-activation was ever recorded");
+});
+
+test("#891 an unchecked WIP checkpoint is said to be unchecked, never reported as absent", () => {
+  const base = {
+    limit: "ceiling" as const, jobType: "senior:feature", budget: "PT2H", activatedAt: "2026-01-01T00:00:00Z", worker: null,
+    progressAt: null, repeatedCall: null, repeatCount: 0, checkpoint: null, now: "2026-01-01T02:01:00Z", recovery: "",
+  };
+  assertStringIncludes(buildAgentBudgetReason({ ...base, checkpointUnchecked: true }), "The WIP checkpoint could not be checked.");
+  assertStringIncludes(buildAgentBudgetReason(base), "No WIP checkpoint was found.");
 });

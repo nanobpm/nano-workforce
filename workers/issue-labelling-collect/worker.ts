@@ -13,6 +13,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { AGENT_SLA_TIMEOUT } from "../../app/agentSla.ts";
 import { isRepoSlug, listOpenIssues, listRepoLabels } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   applicableLabels,
   decidedTriageKeys,
@@ -123,4 +124,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

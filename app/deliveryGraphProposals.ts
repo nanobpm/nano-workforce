@@ -20,6 +20,7 @@ import type {
   DeliverySideEffect,
 } from "../nano-generated/api-io.d.ts";
 import { publicBaseUrl } from "./blackboard.ts";
+import { serialTx } from "./serialTx.ts";
 
 const now = () => new Date().toISOString();
 
@@ -184,6 +185,11 @@ export interface StageOutcome {
    * siblings (e.g. an earlier stage of the same runbook under a different `name`) cluttering the
    * operator's list, so the agent can name them for cleanup. */
   siblingsStaged: number;
+  /** The `stage_seq` THIS write was assigned, read inside the same serialized transaction (issue #1189
+   * review): per-revision state (the staged submitter) binds to it, so a later re-stage of the same digest
+   * — which takes a new seq — never inherits it. Unlike `row.stage_seq` (re-read after the reconcile), a
+   * concurrent re-stage cannot move it. */
+  writtenSeq: number;
 }
 
 /** Persist a compiled graph as a `staged` proposal and SUPERSEDE any prior staged proposal for the
@@ -193,14 +199,20 @@ export interface StageOutcome {
 * upsert, every
  * OTHER `staged` proposal sharing this `logical_key` is flipped to `superseded` — so the cockpit shows
  * exactly one live proposal per logical graph (the latest digest the operator would dispatch). The
- * supersede RECONCILES to the globally-newest staged row (`updated_at`, `digest`-tie-broken) rather than
+ * supersede RECONCILES to the globally-newest staged row (by the monotonic `stage_seq`, issue #795) rather than
  * flipping only rows older than the just-written one, so concurrent stages of two different digests
  * converge to EXACTLY ONE live proposal — never zero, and never two — regardless of arrival order.
  *
  * Returns a {@link StageOutcome} — the written row plus the supersede/sibling summary (issue #740) the
  * stage doors surface so an agent can warn the operator precisely about siblings it did / did not
  * retire. */
-export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal): Promise<StageOutcome> {
+/** Writes committed in the SAME transaction as a stage, through its handle `t`, given the revision's
+ *  assigned `stage_seq`: the revision's submitter attribution (issue #1189), so dispatch can never consume
+ *  it unattributed, or a batch run's outcome (issue #1291). A throw rolls the whole stage back, so the
+ *  companion can also fence it. It must not call `serialTx`/`serialSection` (the queue is already held). */
+export type StageCompanion = (t: ReturnType<DataLayer["open"]>, digest: string, stageSeq: number) => Promise<unknown>;
+
+export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal, companion?: StageCompanion): Promise<StageOutcome> {
   const table = deliveryGraphProposals(data);
   // Capture the same-logical-key staged siblings that exist BEFORE this stage writes (excluding our own
   // digest) — the supersede reconcile below normally flips them all to `superseded`; we re-read them
@@ -224,7 +236,8 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
   const at = now();
   const atExpiry = proposalExpiry(at);
   const nextSeq = `(SELECT COALESCE(MAX("stage_seq"), 0) + 1 FROM "delivery_graph_proposals")`;
-  await data.open().tx(async (t) => {
+  let writtenSeq: number | null = null;
+  await serialTx(data.open(), async (t) => {
     // Single idempotent UPSERT rather than a read-`existing`-then-branch INSERT/UPDATE: reading the row
     // BEFORE the transaction meant two concurrent FIRST stages of the same digest both saw `null` and
     // would both take an INSERT — the second hitting a primary-key conflict that fails the stage and drops
@@ -252,9 +265,22 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
       `INSERT INTO "delivery_graph_proposals" ("digest", "logical_key", "title", "graph", "preview", "node_count", "human_node_count", "side_effect_count", "side_effecting", "status", "created_at", "updated_at", "expires_at", "stage_seq") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${nextSeq}) ON CONFLICT("digest") DO UPDATE SET "logical_key" = excluded."logical_key", "title" = excluded."title", "graph" = excluded."graph", "preview" = excluded."preview", "node_count" = excluded."node_count", "human_node_count" = excluded."human_node_count", "side_effect_count" = excluded."side_effect_count", "side_effecting" = excluded."side_effecting", "status" = excluded."status", "created_at" = CASE WHEN "delivery_graph_proposals"."expires_at" > ? THEN "delivery_graph_proposals"."created_at" ELSE ? END, "updated_at" = ?, "expires_at" = CASE WHEN "delivery_graph_proposals"."expires_at" > ? THEN "delivery_graph_proposals"."expires_at" ELSE ? END, "stage_seq" = excluded."stage_seq"`,
       [row.digest, row.logical_key, row.title, row.graph, row.preview, row.node_count, row.human_node_count, row.side_effect_count, row.side_effecting, row.status, row.created_at, at, row.expires_at, at, at, at, at, atExpiry],
     );
+    // Same connection, inside the serialized transaction: the seq this write was assigned.
+    if (typeof data.source === "function") {
+      const seqRow = data.source().db.all<{ stage_seq: number }>('SELECT "stage_seq" FROM "delivery_graph_proposals" WHERE "digest" = ?', [row.digest])[0];
+      if (seqRow) writtenSeq = Number(seqRow.stage_seq);
+    }
+    // Attribute THIS revision atomically with staging it (issue #1189 review): the revision becomes
+    // dispatchable at commit, so an attribution written after commit races a concurrent dispatch that
+    // would snapshot the launch ownerless.
+    if (companion !== undefined) {
+      if (writtenSeq === null) throw new Error(`stage ${row.digest}: no stage_seq to attribute`);
+      await companion(t, row.digest, writtenSeq);
+    }
     // Reconcile to EXACTLY ONE live proposal per logical graph: supersede every `staged` row for this
-    // `logical_key` that has a strictly-NEWER staged sibling (by `updated_at`, with a deterministic
-    // `stage_seq` tie-breaker), leaving only the globally-newest live. This is ORDER-INDEPENDENT
+    // `logical_key` that has a strictly-NEWER staged sibling (by the monotonic `stage_seq` ALONE — never
+    // the wall-clock `updated_at`, which can step backwards between two stages and invert the order,
+    // issue #795), leaving only the globally-newest live. This is ORDER-INDEPENDENT
     // — it never references the just-written digest, so it converges to a single live row regardless of the
     // interleaving of concurrent stages. A supersede pass keyed to "only flip rows older than the one *I*
     // just wrote" leaves TWO live proposals when an OLDER stage's pass runs AFTER a newer stage already
@@ -262,14 +288,14 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
     // existed) — and an unordered supersede-all leaves ZERO. Anchoring on the newest staged sibling avoids
     // both: the newest row is never superseded (no newer sibling), so it stays staged throughout the
     // statement and every older row's `EXISTS` is satisfied by it. Idempotent: a no-op once one row remains.
-    // The tie-break is the monotonic `stage_seq` (atomically assigned in the write above), NOT the content
+    // The order is the monotonic `stage_seq` (atomically assigned in the write above), NOT the content
     // `digest` NOR the frozen `rowid`: two stages landing in the SAME millisecond tie on `updated_at`, and a
     // `digest`-string tie-break is arbitrary w.r.t. submission order while `rowid` does not advance on a
     // re-stage UPDATE — so either could pick the LATER-submitted graph as the one superseded, inverting
     // "the latest stage wins". `stage_seq` advances on every stage (insert AND re-stage alike), so the
     // most-recently-written row deterministically wins the tie.
     await t.exec(
-      `UPDATE "delivery_graph_proposals" SET "status" = 'superseded', "updated_at" = ? WHERE "logical_key" = ? AND "status" = 'staged' AND EXISTS (SELECT 1 FROM "delivery_graph_proposals" AS "newer" WHERE "newer"."logical_key" = "delivery_graph_proposals"."logical_key" AND "newer"."status" = 'staged' AND ("newer"."updated_at" > "delivery_graph_proposals"."updated_at" OR ("newer"."updated_at" = "delivery_graph_proposals"."updated_at" AND "newer"."stage_seq" > "delivery_graph_proposals"."stage_seq")))`,
+      `UPDATE "delivery_graph_proposals" SET "status" = 'superseded', "updated_at" = ? WHERE "logical_key" = ? AND "status" = 'staged' AND EXISTS (SELECT 1 FROM "delivery_graph_proposals" AS "newer" WHERE "newer"."logical_key" = "delivery_graph_proposals"."logical_key" AND "newer"."status" = 'staged' AND "newer"."stage_seq" > "delivery_graph_proposals"."stage_seq")`,
       [now(), row.logical_key],
     );
   });
@@ -301,7 +327,7 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal)
   // shouldn't — we just wrote it), keeping the return non-null.
   const persisted = (await table.get(row.digest)) ?? row;
 
-  return { row: persisted, superseded, siblingsStaged };
+  return { row: persisted, superseded, siblingsStaged, writtenSeq: writtenSeq ?? persisted.stage_seq };
 }
 
 /** The ONE definition of "a live, dispatchable-RIGHT-NOW staged proposal" (issue #608): the row is

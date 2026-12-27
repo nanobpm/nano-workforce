@@ -104,3 +104,33 @@ test("evaluate reports no unseen labels when the holdout matches training", () =
   const model = trainDecisionModel(samples, { name: "x", epochs: 400 });
   assertEquals(evaluate(model, samples).unseenLabels, []);
 });
+
+test("evaluate: confusion rows sum to per-label totals and the matrix sums to n for every label (#1231)", () => {
+  // Labels include Object.prototype names: a plain `{}` matrix aliases `__proto__` to the prototype,
+  // silently dropping that label's row and breaking the per-label/total invariant.
+  const odd: Sample[] = [
+    { text: "approved lgtm clean", label: "converged" },
+    { text: "approved lgtm ship", label: "converged" },
+    { text: "proto weird token alpha", label: "__proto__" },
+    { text: "proto weird token beta", label: "__proto__" },
+    { text: "ctor odd gamma", label: "constructor" },
+    { text: "ctor odd delta", label: "constructor" },
+  ];
+  const model = trainDecisionModel(odd, { name: "odd", epochs: 50 });
+  const holdout: Sample[] = [...odd, { text: "never seen", label: "toString" }];
+  const report = evaluate(model, holdout);
+  const labels = [...new Set([...model.labels, ...report.unseenLabels])].sort();
+  assertEquals(Object.keys(report.confusion).sort(), labels);
+  let total = 0;
+  for (const actual of labels) {
+    const row = report.confusion[actual];
+    assertEquals(Object.keys(row).sort(), labels);
+    const rowSum = Object.values(row).reduce((x, y) => x + y, 0);
+    assertEquals(rowSum, holdout.filter((s) => s.label === actual).length, `row ${actual}`);
+    total += rowSum;
+  }
+  assertEquals(total, report.n);
+  let colTotal = 0;
+  for (const p of labels) for (const a of labels) colTotal += report.confusion[a][p];
+  assertEquals(colTotal, report.n);
+});

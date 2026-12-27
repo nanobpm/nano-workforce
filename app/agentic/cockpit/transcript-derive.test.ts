@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { FakeDocument, FakeElement } from "../../../test/agentic-cockpit-doubles.ts";
-import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "../transcript-events.ts";
+import { TRANSCRIPT_EVENT_MARKER, TRANSCRIPT_EVENT_VERSION } from "@nanobpm/agentic/transcript";
 import { deriveTranscript, renderDerivedTranscript } from "./transcript-derive.ts";
 import type { TranscriptDataReport } from "./transcript-render.ts";
 

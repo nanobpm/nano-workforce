@@ -14,10 +14,14 @@
 
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
+import { isEligibleEscalation } from "./escalationSteward.ts";
+import { ESCALATION_CONTEXT_UNAVAILABLE_QUESTION } from "./humanAssessment.ts";
 import {
   completeEscalationAsAgent,
   completeEscalationAutoApplied,
   completeEscalationAsHuman,
+  escalationTaskGate,
+  CompletionFenceLostError,
   completeUserTaskAttributed,
   escalationFormId,
   latestCompletion,
@@ -27,6 +31,7 @@ import {
   type TaskCompletion,
   validateEscalationVariables,
 } from "./agentCompletion.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** A minimal in-memory `Table<T>`: AUTOINCREMENT ids on insert, structural `find`, `get`, `update`. */
 function memTable(rows: any[], key: string) {
@@ -139,6 +144,15 @@ function memData(
         }
       }
       return { changed };
+    }
+    // The guarded rollback delete (review r4991208087): a reverted row is the operator's veto and survives.
+    const del = /^DELETE FROM "task_completions" WHERE "id" = \? AND "reverted" = 0$/.exec(sql);
+    if (del) {
+      const store = stores.task_completions;
+      if (!store) return { changed: 0 };
+      const before = store.rows.length;
+      store.rows = store.rows.filter((r) => !(r[store.key] === params[0] && (r.reverted === 0 || r.reverted == null)));
+      return { changed: before - store.rows.length };
     }
     throw new Error(`unexpected exec sql: ${sql}`);
   };
@@ -313,6 +327,105 @@ test("a HUMAN operator completes a feature escalation via the SAME attributed re
   assertEquals(row.actor_kind, "human");
   assertEquals(row.actor_id, "alice");
   assertEquals(row.reversible, 0, "a human completion is the authority (not reversible)");
+});
+
+test("issue #1189: only the assignee, a candidate, or an operator answers; answeredBy is the verified caller", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine, completed } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice", escalationCandidateGroup: "acme:api" } } as any,
+  ]);
+  const bob = { kind: "user" as const, username: "bob", roles: [], groups: [], claims: {} };
+  const refused = await completeEscalationAsHuman(data, engine, {
+    userTaskKey: "ut-1",
+    operatorId: "bob",
+    caller: bob,
+    variables: { resolution: "answer", answer: "x" },
+  });
+  assertEquals(refused.ok, false);
+  assertEquals(refused.forbidden?.status, 403);
+  assertEquals(completed.length, 0, "a stranger never resumes the run");
+  assertEquals(stores.task_completions.rows.length, 0, "nor is attributed");
+
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  const ok = await completeEscalationAsHuman(data, engine, {
+    userTaskKey: "ut-1",
+    operatorId: "alice",
+    caller: alice,
+    variables: { resolution: "answer", answer: "use v2" },
+  });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
+});
+
+test("issue #1189 review: the human completer records the verified caller, never a mismatched operatorId", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine } = fakeEngine([{ userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice" } } as any]);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  // e.g. acceptAssessment passes the GitHub marker author (the posting account) as operatorId.
+  const ok = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-1", operatorId: "app-bot", caller: alice, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "alice");
+});
+
+test("issue #1189: a machine client answering via the human door is recorded as an agent and held to the agent policy", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const ci = { kind: "client" as const, clientId: "ci-bot", roles: ["operator"], groups: [], claims: {} };
+  const { engine } = fakeEngine([{ userTaskKey: "ut-1", elementId: "feature-escalation" }]);
+  const ok = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-1", operatorId: "ci-bot", caller: ci, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  const row = stores.task_completions.rows[0] as TaskCompletion;
+  assertEquals(row.actor_kind, "agent", "never recorded as human");
+  assertEquals(row.reversible, 1, "an agent completion stays reversible");
+
+  // The human-only surface (`feature-blocked`) is refused to a machine client, as to any agent.
+  const blocked = fakeEngine([{ userTaskKey: "ut-b", elementId: "feature-blocked" }]);
+  const refused = await completeEscalationAsHuman(data, blocked.engine, { userTaskKey: "ut-b", operatorId: "ci-bot", caller: ci, variables: { note: "n" } });
+  assertEquals(refused.ok, false);
+  assertEquals(blocked.completed.length, 0);
+});
+
+test("issue #1189: the agent door gates a verified caller on task ownership and records the verified principal", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const { engine, completed } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { escalationAssignee: "alice", escalationCandidateGroup: "acme:api" } } as any,
+  ]);
+  const stranger = { kind: "client" as const, clientId: "other-bot", roles: [], groups: [], claims: {} };
+  const refused = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-1", agentId: "alice", caller: stranger, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(refused.forbidden?.status, 403);
+  assertEquals(completed.length, 0, "no side effect before authorization");
+  assertEquals(stores.task_completions.rows.length, 0);
+
+  const team = { kind: "client" as const, clientId: "team-bot", roles: ["acme:api"], groups: [], claims: {} };
+  const ok = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-1", agentId: "spoofed-name", caller: team, variables: { resolution: "answer", answer: "x" } });
+  assertEquals(ok.ok, true);
+  assertEquals((stores.task_completions.rows[0] as TaskCompletion).actor_id, "team-bot", "the verified principal, never the body's agentId");
+});
+
+test("issue #1189: escalationTaskGate refuses a stranger before any side effect and skips the lookup with auth off", async () => {
+  const data = memData({ task_completions: { rows: [] as any[], key: "id" } });
+  const { engine } = fakeEngine([
+    { userTaskKey: "ut-1", elementId: "wait-answer", variables: { escalationAssignee: "alice" } } as any,
+  ]);
+  const bob = { kind: "user" as const, username: "bob", roles: [], groups: [], claims: {} };
+  assertEquals((await escalationTaskGate(data, engine, "ut-1", bob))?.forbidden?.status, 403);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  assertEquals(await escalationTaskGate(data, engine, "ut-1", alice), null);
+  assertEquals(await escalationTaskGate(data, engine, "ut-1", undefined), null);
+});
+
+test("issue #1189: escalationTaskGate fails closed on an unresolvable engine task only when asked to", async () => {
+  const data = memData({ task_completions: { rows: [] as any[], key: "id" } });
+  const { engine } = fakeEngine([]);
+  const alice = { kind: "user" as const, username: "alice", roles: [], groups: [], claims: {} };
+  assertEquals(await escalationTaskGate(data, engine, "ut-gone", alice), null, "default: the completer refuses later");
+  const closed = await escalationTaskGate(data, engine, "ut-gone", alice, null, { failClosed: true });
+  assertEquals(closed?.ok, false);
+  assertEquals(closed?.forbidden, undefined);
+  assertEquals(await escalationTaskGate(data, engine, "ut-gone", undefined, null, { failClosed: true }), null, "auth off is unchanged");
 });
 
 test("feature-blocked is HUMAN-completable but NOT agent-completable (issue #332)", async () => {
@@ -656,6 +769,66 @@ test("reverting a FIRST-HAND agent completion tombstones the adjudication it pro
   );
 });
 
+test("the ledger insert is queued behind an open serialTx and lands BEFORE the engine resume (#1809 review)", async () => {
+  // A ledger insert issued while another handler's transaction is suspended would join it and be rolled
+  // back with it AFTER the engine already resumed with its id — a record-answer could then attribute an
+  // operator ruling to a completion that no longer exists. Hold the serial queue and prove neither the
+  // insert nor the resume happens until it is released.
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  const order: string[] = [];
+  const engine = {
+    completeUserTask: () => {
+      order.push(`resume rows=${stores.task_completions.rows.length}`);
+      return Promise.resolve();
+    },
+  } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const pendingRows = stores.task_completions.rows.length;
+  const pendingOrder = order.length;
+  release();
+  await held;
+  await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assertEquals(pendingRows, 0, "the insert waits for the held transaction to finish");
+  assertEquals(pendingOrder, 0, "the engine is not resumed while the insert is pending");
+  assertEquals(order, ["resume rows=1"], "the committed ledger row exists before the engine resumes");
+});
+
+test("a fence lost while the ledger insert is queued writes nothing and never resumes the engine (#1809 review)", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  let resumed = false;
+  const engine = { completeUserTask: () => { resumed = true; return Promise.resolve(); } } as any;
+  let release!: () => void;
+  const held = serialSection(() => new Promise<void>((r) => { release = r; }));
+  let alive = true;
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "human", id: "op" },
+    { live: () => alive },
+  ).then(() => "ok", (e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  alive = false;
+  release();
+  await held;
+  const outcome = await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assert(outcome instanceof CompletionFenceLostError, "the queued insert re-checks the fence");
+  assertEquals(stores.task_completions.rows.length, 0);
+  assertEquals(resumed, false);
+});
+
 test("the ledger rolls back when the engine completion fails (never claims a completion that did not happen)", async () => {
   const stores = { task_completions: { rows: [] as any[], key: "id" } };
   const data = memData(stores);
@@ -677,6 +850,35 @@ test("the ledger rolls back when the engine completion fails (never claims a com
   }
   assert(threw instanceof Error && /engine rejected/.test(threw.message), "the engine failure propagates");
   assertEquals(stores.task_completions.rows.length, 0, "the attribution row was rolled back on failure");
+});
+
+test("the rejected-completion cleanup is queued behind an open serialTx, never joining it (#1809 review)", async () => {
+  const stores = { task_completions: { rows: [] as any[], key: "id" } };
+  const data = memData(stores);
+  let release!: () => void;
+  let held!: Promise<void>;
+  const engine = {
+    completeUserTask: () => {
+      // Another handler opens a transaction while the engine call is in flight.
+      held = serialSection(() => new Promise<void>((r) => { release = r; }));
+      return Promise.reject(new Error("engine rejected the completion"));
+    },
+  } as any;
+  const done = completeUserTaskAttributed(
+    data,
+    engine,
+    { userTaskKey: "ut-1", elementId: "feature-escalation", variables: { resolution: "answer", answer: "x" } },
+    { kind: "agent", id: "bot" },
+  ).then(() => "ok", (e) => e);
+  await new Promise((r) => setTimeout(r, 10));
+  const pendingRows = stores.task_completions.rows.length;
+  release();
+  await held;
+  const outcome = await done;
+  await serialSection(() => Promise.resolve()); // drain the queue before asserting
+  assertEquals(pendingRows, 1, "the cleanup waits for the held transaction instead of running inside it");
+  assert(outcome instanceof Error && /engine rejected/.test(outcome.message));
+  assertEquals(stores.task_completions.rows.length, 0, "the rejected row is removed once the queue reaches it");
 });
 
 test("a human completion is NOT reversible (it is already the authority)", async () => {
@@ -795,6 +997,8 @@ test("a completion forging process-owned scope provenance is rejected at the doo
     { answer: "proceed", autoMerge: false },
     { answer: "proceed", convergeOnly: true },
     { answer: "proceed", humanApproval: false },
+    // A completion of another wait-merge-answer must not spoof the parked recovery question (r4999426263).
+    { answer: "checked abcdef1", question: "Dead-end base: spoofed" },
   ];
   for (const variables of forged) {
     for (const kind of ["agent", "human"] as const) {
@@ -1203,6 +1407,28 @@ for (const elementId of ["wait-merge-answer", "wait-answer"]) {
   });
 }
 
+for (const elementId of ["wait-merge-answer", "wait-answer"]) {
+  test(`${elementId}: the steward record path (and only it) may answer a closer-look gate (#1358)`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-s", element_id: elementId, question: ASSESS_Q }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-s", elementId }]);
+    // A non-steward agent asserting the steward flag is still refused.
+    const forged = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "implementer", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(forged.ok, false);
+    // The steward id without the record step's assertion is refused.
+    const bare = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" } });
+    assertEquals(bare.ok, false);
+    assertEquals(completed.length, 0);
+    const steward = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-s", agentId: "escalation-steward:42", variables: { answer: "accept" }, stewardAssessment: true });
+    assertEquals(steward.ok, true);
+    assertEquals(stores.task_completions.rows[0].actor_kind, "agent");
+    assertEquals(stores.task_completions.rows[0].actor_id, "escalation-steward:42");
+  });
+}
+
 test("an ordinary PR escalation stays agent-answerable (#1037 refusal is assessment-scoped)", async () => {
   const stores = {
     task_completions: { rows: [] as any[], key: "id" },
@@ -1226,6 +1452,37 @@ test("a PR escalation whose user_tasks projection is not yet written refuses aut
     assertEquals(completed.length, 0);
   }
 });
+
+// Issue #940 review: an OLD recovered human-assessment task whose owning escalation id is missing or
+// mismatched projects a null (or explicitly unavailable) question. It stays human-only: the steward
+// never claims it, and neither the agent completer nor an auto-applied replay may complete it.
+for (const question of [null, ESCALATION_CONTEXT_UNAVAILABLE_QUESTION]) {
+  test(`an old human-assessment task with question ${question === null ? "null" : "unavailable"} is never claimed or completed by the steward (#940)`, async () => {
+    for (const elementId of ["wait-answer", "wait-merge-answer"]) {
+      const row = {
+        user_task_key: "ut-old", element_id: elementId, kind_label: "PR review", subject_type: "pr", subject_key: "o/r#5",
+        subject_title: null, subject_url: null, question, process_key: "mp-old", form_key: "pr-escalation",
+        created_at: new Date(Date.now() - 3_600_000).toISOString(), updated_at: new Date().toISOString(),
+      };
+      assertEquals(
+        isEligibleEscalation(row, { optedIn: true, minAgeMs: 0, claimedUserTaskKeys: new Set<string>(), at: Date.now() }),
+        false,
+        "the steward must not claim it",
+      );
+      const stores = { task_completions: { rows: [] as any[], key: "id" }, user_tasks: { rows: [row] as any[], key: "user_task_key" } };
+      const data = memData(stores);
+      const { engine, completed } = fakeEngine([{ userTaskKey: "ut-old", elementId }]);
+      const asAgent = await completeEscalationAsAgent(data, engine, { userTaskKey: "ut-old", agentId: "steward", variables: { answer: "accept" } });
+      assertEquals(asAgent.ok, false);
+      const replay = await completeEscalationAutoApplied(data, engine, { userTaskKey: "ut-old", variables: { answer: "accept" }, actor: { kind: "human", id: "h" }, question });
+      assertEquals(replay.ok, false);
+      assertEquals(completed.length, 0);
+      assertEquals(stores.task_completions.rows.length, 0);
+      const asHuman = await completeEscalationAsHuman(data, engine, { userTaskKey: "ut-old", operatorId: "jwulf", variables: { answer: "accept" } });
+      assertEquals(asHuman.ok, true, "a human may still answer it");
+    }
+  });
+}
 
 // Copilot review of #1109: a scope escalation re-raised after a NON-operator answer is operator-only —
 // the replay path must not loop the classifier-rejected agent answer; an operator ruling still replays.
@@ -1272,3 +1529,23 @@ test("issue #1194: a bare-key HUMAN completion finds an escalation beyond the en
   assertEquals(r.ok, true, r.reason);
   assertEquals(completed, ["ut-esc"]);
 });
+
+// Issue #1479 review: the poller's enrichment deadline can expire while the auto-apply's completion
+// lookup is stalled. The liveness fence must stop the ledger write and the engine completion, whether
+// it expires before the insert or between the insert and the engine call (the row is rolled back).
+for (const [label, flipAfter] of [["before the ledger insert", 0], ["between the ledger insert and the engine completion", 1]] as const) {
+  test(`issue #1479: an expired liveness fence ${label} makes no completion and leaves no ledger row`, async () => {
+    const stores = {
+      task_completions: { rows: [] as any[], key: "id" },
+      user_tasks: { rows: [{ user_task_key: "ut-f", element_id: "wait-answer", question: "Should getUser() throw?" }] as any[], key: "user_task_key" },
+    };
+    const data = memData(stores);
+    const { engine, completed } = fakeEngine([{ userTaskKey: "ut-f", elementId: "wait-answer" }]);
+    let checks = 0;
+    const live = () => checks++ < flipAfter;
+    const replay = await completeEscalationAutoApplied(data, engine, { userTaskKey: "ut-f", variables: { answer: "throw" }, actor: { kind: "human", id: "h" }, live });
+    assertEquals(replay.ok, false);
+    assertEquals(completed.length, 0);
+    assertEquals(stores.task_completions.rows.length, 0);
+  });
+}

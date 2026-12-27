@@ -29,7 +29,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { compileDeliveryGraph, compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { getStagedProposal } from "./deliveryGraphProposals.ts";
 import { compileAndStageDeliveryGraph } from "./deliveryGraphStage.ts";
@@ -45,7 +46,7 @@ function denseGraph(n: number, fan: number): { name: string; nodes: unknown[]; e
   const nodes: unknown[] = [];
   const edges: unknown[] = [];
   for (let i = 0; i < n; i++) {
-    nodes.push({ id: `n${i}`, kind: "agent", agent: { jobType: "senior:feature", prompt: `task ${i}` } });
+    nodes.push({ id: `n${i}`, kind: "agent", agent: { land: "none", jobType: "senior:feature", prompt: `task ${i}` } });
   }
   for (let i = 1; i < n; i++) {
     for (let f = 1; f <= fan && i - f >= 0; f++) edges.push({ from: `n${i - f}`, to: `n${i}` });
@@ -97,9 +98,9 @@ describe("compileAndStageDeliveryGraph — the agent-facing hot path does not ru
   const apps: TestApp[] = [];
   let app: TestApp;
   before(async () => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-stage-hotpath-"));
+    const d = testTmpDir("nwf-stage-hotpath-");
     dirs.push(d);
-    app = await bootTestApp(APP_ROOT, {
+    app = await bootPreMigrated(APP_ROOT, {
       env: { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "", NANO_APP_DB_URL: `file:${join(d, "app.db")}` },
     });
     apps.push(app);

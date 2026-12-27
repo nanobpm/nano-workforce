@@ -89,6 +89,13 @@
         <zeebe:linkedResources>
           <zeebe:linkedResource resourceId="prompts/triage-assess.json" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
+          <zeebe:input source="=null" target="decision" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=decision" target="decision" />
+          <zeebe:output source="=friction" target="friction" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_toAssess</bpmn:incoming>
       <bpmn:outgoing>t_toAssessed</bpmn:outgoing>
@@ -113,7 +120,16 @@
           <zeebe:linkedResource resourceId="prompts/triage.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=triageBrief + (if is defined(authorReply) and authorReply != null then &#34;\n\n---\n\nThe author replied to an earlier request for information:\n\n&#34; + authorReply else &#34;&#34;)" target="appendPrompt" />
+          <zeebe:input source="=null" target="complete" />
+          <zeebe:input source="=null" target="missing" />
+          <zeebe:input source="=null" target="summary" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=complete" target="complete" />
+          <zeebe:output source="=missing" target="missing" />
+          <zeebe:output source="=summary" target="summary" />
+          <zeebe:output source="=friction" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_unsure</bpmn:incoming>
@@ -205,7 +221,14 @@
           <zeebe:linkedResource resourceId="prompts/triage-video.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=videoBrief + (if is defined(feedback) and feedback != null then &#34;\n\n---\n\nA reviewer REJECTED your previous video. Redo it, addressing this feedback:\n\n&#34; + feedback else &#34;&#34;)" target="appendPrompt" />
+          <zeebe:input source="=null" target="videoUrl" />
+          <zeebe:input source="=null" target="videoSummary" />
+          <zeebe:input source="=null" target="friction" />
+          <zeebe:output source="=videoUrl" target="videoUrl" />
+          <zeebe:output source="=videoSummary" target="videoSummary" />
+          <zeebe:output source="=friction" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_toVideo</bpmn:incoming>
@@ -235,7 +258,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="triage-review" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
       </bpmn:extensionElements>
       <bpmn:incoming>t_toReview</bpmn:incoming>
       <bpmn:outgoing>t_reviewed</bpmn:outgoing>

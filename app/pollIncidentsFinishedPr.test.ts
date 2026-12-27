@@ -3,10 +3,12 @@
 // instance parked on an INCIDENT. An incident on a loop whose PR is merged/closed is a finished PR,
 // not a fault: the incident pass must retire the loop (merged / abandoned) instead of mirroring a
 // dead-end incident for a human to cancel by hand.
+import { memOpen } from "../test/serviceHarness.ts";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { engineStagePlan, pollIncidentsImpl } from "./service.ts";
+import { pollIncidentsImpl } from "./activationPasses.ts";
+import { engineStagePlan } from "./deliveryPasses.ts";
 
 const REPO = "owner/repo";
 const NUMBER = 226;
@@ -54,6 +56,8 @@ async function run(prState: { merged: boolean; state: string } | null, withFinis
       stores[name] ??= { rows: [], key };
       return memTable(stores[name].rows, stores[name].key);
     }),
+    // closedPrIsGone's terminal claim (issue #1782) writes its tombstone through the raw channel.
+    open: () => memOpen(stores),
   } as any;
   const cancelled: string[] = [];
   const engine = {

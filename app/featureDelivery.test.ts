@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { deriveFeatureCompletion, deriveFeatureDelivery, foldCompletedFeatureRun } from "./feature.ts";
-import { pollFeatureDelivery } from "./service.ts";
+import { deriveFeatureCompletion, deriveFeatureDelivery, failUnauthorizedFeatureEnrollment, foldCompletedFeatureRun } from "./feature.ts";
+import { pollFeatureDelivery } from "./deliveryPasses.ts";
 
 // Pin the GitHub transport to `token` with an EMPTY token so the edge (1) re-enroll tests — which now
 // reach the real `submitPr` for a converging run whose PR row is missing (PR #809 review) — never shell
@@ -71,6 +71,7 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   // CAS predicate (same feature_key + process_key + status = the observed transient, now a bound param).
   (data as any).open = () => ({
     async exec(sql: string, params: any[]) {
+      if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's lock admission (PR #1778 review)
       // The re-enrol edge (1) heals a partially-enrolled PR via `submitPr`, which — on an existing row —
       // atomically wipes that PR's durable adjudication memory (`resetAdjudications` →
       // `DELETE FROM "pr_adjudications" WHERE "pr_key" = ?`, issue #806). Model it against the in-memory
@@ -84,6 +85,15 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             rows.splice(i, 1);
             changed++;
           }
+        }
+        return { changed };
+      }
+      // The unauthorized-enrollment fold (issue #1940): failUnauthorizedFeatureEnrollment.
+      if (sql.startsWith(`UPDATE "feature_runs" SET "status" = 'failed', "delivery_label" = ?`)) {
+        const [label, updated_at, feature_key, process_key, pr_key] = params;
+        let changed = 0;
+        for (const r of stores.feature_runs ?? []) {
+          if (r.feature_key === feature_key && (r.process_key ?? null) === process_key && r.pr_key === pr_key && r.status === "converging") Object.assign(r, { status: "failed", delivery_label: label, updated_at }), changed++;
         }
         return { changed };
       }
@@ -110,6 +120,18 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             (status !== "merged" || landed)
           ) {
             Object.assign(r, { status, delivery_label: label, updated_at });
+            changed++;
+          }
+        }
+        return { changed };
+      }
+      // The engine-completion marker stamp (issue #810 §B): null-safe `process_key IS ?` incarnation pin.
+      if (/UPDATE "feature_runs" SET "engine_completed_at" = \?/.test(sql)) {
+        const [at, feature_key, process_key] = params;
+        let changed = 0;
+        for (const r of stores.feature_runs ?? []) {
+          if (r.feature_key === feature_key && (r.process_key ?? null) === process_key && r.status === "opened" && r.engine_completed_at == null) {
+            r.engine_completed_at = at;
             changed++;
           }
         }
@@ -149,6 +171,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
             (stores.pr_dependencies ??= []).push({ pr_key: params[0], depends_on_key: params[1], created_at: params[2] });
             return { changed: 1 };
           }
+          // submitPr fences lock reconciliation across a reopen (PR #1331); these fakes hold no lock rows.
+          if (/^UPDATE "repo_locks" SET "rev"/.test(sql)) return { changed: 0 };
           throw new Error(`memData mock: unhandled tx sql: ${sql}`);
         },
       });
@@ -418,6 +442,8 @@ test("pollFeatureDelivery: a raise-only running run whose engine instance is COM
   // Red before the fix: it stays wedged at `running` in the Active bucket.
   assertEquals(stores.feature_runs[0].status, "opened");
   assertEquals(stores.feature_runs[0].delivery_label, "PR raised");
+  // Issue #810 §B: the COMPLETED fold also persists the engine-completion marker (dismissable now).
+  assertEquals(typeof stores.feature_runs[0].engine_completed_at, "string");
 });
 
 test("pollFeatureDelivery: a nothing-to-do running run whose instance is COMPLETED folds to skipped (issue #808)", async () => {
@@ -577,36 +603,47 @@ test("pollFeatureDelivery: a mid-handoff opened run whose instance is STILL ACTI
   assertEquals(stores.feature_runs[0].delivery_label, null);
 });
 
-test("pollFeatureDelivery: a FINISHED raise-only opened run (converge=0) is never queried by the handoff edge (PR #809)", async () => {
+// Issue #810 §B: `record-feature` writes `opened` BEFORE the instance runs its gateways to End, so a
+// raise-only / keyless `opened` row is briefly backed by a still-ACTIVE instance. The handoff edge (3)
+// never folds such a row, but the engine-completion edge (4) stamps `engine_completed_at` — the marker
+// the read model gates dismissability on — only once the instance is observed settled.
+for (const [name, shape] of [
+  ["raise-only (converge=0)", { pr_key: "o/r#5", converge: 0 }],
+  ["keyless (pr_key null)", { pr_key: null, converge: 1 }],
+] as const) {
+  test(`RED/GREEN pollFeatureDelivery: a ${name} opened run is NOT marked engine-completed while its instance is ACTIVE (issue #810 §B)`, async () => {
+    const { data, stores } = memData();
+    stores.feature_runs = [{ feature_key: "o/r#23", status: "opened", process_key: "pi-23", ...shape, delivery_label: null }];
+    stores.pull_requests = [];
+    const engine = { searchProcessInstances: async () => [{ processInstanceKey: "pi-23", state: "ACTIVE" }] } as any;
+    await pollFeatureDelivery(data, engine);
+    assertEquals(stores.feature_runs[0].status, "opened", "never folded by the handoff edge");
+    assertEquals(stores.feature_runs[0].engine_completed_at ?? null, null, "still live — not dismissable yet");
+  });
+  test(`pollFeatureDelivery: a ${name} opened run is marked engine-completed once its instance settled (issue #810 §B)`, async () => {
+    for (const snap of [[], [{ processInstanceKey: "pi-23", state: "COMPLETED" }]]) {
+      const { data, stores } = memData();
+      stores.feature_runs = [{ feature_key: "o/r#23", status: "opened", process_key: "pi-23", ...shape, delivery_label: null }];
+      stores.pull_requests = [];
+      const engine = { searchProcessInstances: async () => snap } as any;
+      await pollFeatureDelivery(data, engine);
+      assertEquals(stores.feature_runs[0].status, "opened", "the delivery outcome is unchanged");
+      assertEquals(typeof stores.feature_runs[0].engine_completed_at, "string", "the marker is stamped");
+    }
+  });
+}
+
+test("pollFeatureDelivery: an opened run with an UNKNOWN instance state is spared (no marker), and a keyless-process row is stamped (issue #810 §B)", async () => {
   const { data, stores } = memData();
   stores.feature_runs = [
-    { feature_key: "o/r#23", status: "opened", process_key: "pi-23", pr_key: "o/r#5", converge: 0, delivery_label: null },
+    { feature_key: "o/r#1", status: "opened", process_key: "pi-1", pr_key: "o/r#5", converge: 0 },
+    { feature_key: "o/r#2", status: "opened", process_key: null, pr_key: "o/r#6", converge: 0 },
   ];
   stores.pull_requests = [];
-  let queried = false;
-  const engine = { searchProcessInstances: async () => { queried = true; return []; } } as any;
-
+  const engine = { searchProcessInstances: async () => [{ processInstanceKey: "pi-1", state: "" }] } as any;
   await pollFeatureDelivery(data, engine);
-
-  // A raise-only opened is genuinely terminal + dismissable — the handoff edge must not touch it.
-  assertEquals(queried, false);
-  assertEquals(stores.feature_runs[0].status, "opened");
-});
-
-test("pollFeatureDelivery: a keyless opened run (pr_key null) is never queried by the handoff edge (PR #809)", async () => {
-  const { data, stores } = memData();
-  stores.feature_runs = [
-    { feature_key: "o/r#24", status: "opened", process_key: "pi-24", pr_key: null, converge: 1, delivery_label: null },
-  ];
-  stores.pull_requests = [];
-  let queried = false;
-  const engine = { searchProcessInstances: async () => { queried = true; return []; } } as any;
-
-  await pollFeatureDelivery(data, engine);
-
-  // A keyless opened never satisfied the gateway's prKey!=null and fell through to End — terminal.
-  assertEquals(queried, false);
-  assertEquals(stores.feature_runs[0].status, "opened");
+  assertEquals(stores.feature_runs[0].engine_completed_at ?? null, null);
+  assertEquals(typeof stores.feature_runs[1].engine_completed_at, "string");
 });
 
 test("pollFeatureDelivery: a mid-handoff opened run already folded abandoned out of band is not re-queried (PR #809)", async () => {
@@ -842,4 +879,108 @@ test("#1222 review: the opened handoff still folds onto an unchanged PR snapshot
   stores.pull_requests = [{ pr_key: "o/r#33", status: "merged", process_key: "loop" }];
   await pollFeatureDelivery(data, STUB_ENGINE);
   assertEquals(stores.feature_runs[0].status, "merged");
+});
+
+test("issue #1189 review: a poller-first FIRST enrollment carries the feature's recorded submitter onto the PR loop", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#11", status: "converging", pr_key: "o/r#411", auto_merge: 0, delivery_label: null }];
+  stores.pull_requests = [];
+  const queried: unknown[][] = [];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) => {
+          if (!sql.includes("FROM run_submitters")) return [];
+          queried.push(params);
+          return params[0] === "feature" && params[1] === "o/r#11" ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }] : [];
+        },
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let vars: Record<string, unknown> | undefined;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async (req: { variables?: Record<string, unknown> }) => {
+      vars = req.variables;
+      return { processInstanceKey: "pi-411" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(vars?.escalationAssignee, "alice", "the PR loop is assigned to the feature's submitter, not started unowned");
+  assertEquals(queried.some((p) => p[0] === "feature"), true);
+});
+
+test("issue #1940: a user-submitted feature never enrolls a PR outside the repository it was authorized for", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#12", status: "converging", pr_key: "evil/x#412", auto_merge: 0, delivery_label: null }];
+  stores.pull_requests = [];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) =>
+          sql.includes("FROM run_submitters") && params[0] === "feature" && params[1] === "o/r#12"
+            ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }]
+            : [],
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let created = false;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async () => {
+      created = true;
+      return { processInstanceKey: "pi-412" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(created, false, "no convergence loop is started for a PR in an unauthorized repository");
+  // The refusal is permanent: the run is failed, not left `converging` for the poller to retry forever.
+  assertEquals(stores.feature_runs[0].status, "failed");
+  assertEquals(/outside the repositories/.test(stores.feature_runs[0].delivery_label), true);
+});
+
+test("issue #1940 review: a partial-PR repair is bounded by the originating feature's repository scope", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#13", status: "converging", pr_key: "evil/x#413", auto_merge: 0, delivery_label: null }];
+  // An ownerless, keyless PR row already exists: the repair path passes no feature ownership to submitPr.
+  stores.pull_requests = [{ pr_key: "evil/x#413", status: "open", derived_status: "open", process_key: null }];
+  const owned = Object.assign(Object.create(data), {
+    source: () => ({
+      db: {
+        all: (sql: string, params: unknown[]) =>
+          sql.includes("FROM run_submitters") && params[0] === "feature" && params[1] === "o/r#13"
+            ? [{ submitted_by: "alice", caller_kind: "user", process_key: null, authorized_repos: '["o/r"]' }]
+            : [],
+        run: () => ({ changes: 1 }),
+      },
+    }),
+  });
+  let created = false;
+  const engine = {
+    searchProcessInstances: async () => [],
+    createInstance: async () => {
+      created = true;
+      return { processInstanceKey: "pi-413" };
+    },
+  } as any;
+
+  await pollFeatureDelivery(owned, engine);
+
+  assertEquals(created, false, "the repair never starts a loop for a PR outside the feature's scope");
+  assertEquals(stores.feature_runs[0].status, "failed");
+});
+
+test("issue #1940 review: a delayed refusal for run A never fails replacement run B on the same PR", async () => {
+  const { data, stores } = memData();
+  stores.feature_runs = [{ feature_key: "o/r#14", process_key: "B", status: "converging", pr_key: "o/r#414", auto_merge: 0, delivery_label: null }];
+  assertEquals(await failUnauthorizedFeatureEnrollment(data, "o/r#14", "A", "o/r#414", "refused"), false);
+  assertEquals(stores.feature_runs[0].status, "converging");
+  assertEquals(await failUnauthorizedFeatureEnrollment(data, "o/r#14", "B", "o/r#414", "refused"), true);
+  assertEquals(stores.feature_runs[0].status, "failed");
 });

@@ -1,0 +1,19 @@
+{
+  "name": "Compute Usage",
+  "repository": "nanobpm/nano-workforce",
+  "baseBranch": "main",
+  "issues": [
+    1552,
+    1553,
+    1554,
+    { "issue": 1555, "id": "collector", "after": [1552, 1553, 1554] },
+    { "issue": 1556, "after": [1552] },
+    { "issue": 1557, "id": "read-model", "after": ["collector"] },
+    { "issue": 1558, "after": ["collector"] },
+    { "issue": 1559, "after": ["read-model"] },
+    { "issue": 1560, "after": ["read-model"] },
+    { "issue": 1561, "after": ["read-model"] },
+    { "issue": 1562, "after": [1561] },
+    { "issue": 1563, "after": [1558, 1562] }
+  ]
+}

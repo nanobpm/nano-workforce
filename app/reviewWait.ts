@@ -35,7 +35,20 @@ export function isValidIsoDuration(raw: string): boolean {
  * SLA) derive their env-driven value from it rather than re-implementing the grammar. */
 export function isoDuration(raw: string | undefined, def: string): string {
   const s = (raw ?? "").trim().toUpperCase();
-  return s !== "" && ISO_DURATION.test(s) ? s : def;
+  return s !== "" && ISO_DURATION.test(s) ? foldCalendar(s) : def;
+}
+
+/** Fold a value with a calendar year or month part (Y=365D, M=30D, W=7D, as {@link isoDurationToMs})
+ * into one day count (PR #1981 review): the engine's timer parser does not honour calendar months and
+ * years (a `P1M` timer fires immediately), so such a value must never reach a `<bpmn:timeDuration>`.
+ * Weeks alone are understood by the engine and stay as written. `P1M` → `P30D`, `P1Y2DT1H` →
+ * `P367DT1H`, `P1W` → `P1W`. */
+function foldCalendar(s: string): string {
+  const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T.*)?$/.exec(s);
+  if (!m || (m[1] === undefined && m[2] === undefined)) return s;
+  const days = Number(m[1] ?? 0) * 365 + Number(m[2] ?? 0) * 30 + Number(m[3] ?? 0) * 7 + Number(m[4] ?? 0);
+  const time = m[5] ?? "";
+  return days > 0 || time === "" ? `P${days}D${time}` : `P${time}`;
 }
 
 /** Convert an ISO-8601 duration to whole milliseconds, sharing {@link isoDuration}'s validation and
@@ -148,7 +161,14 @@ export function isReviewMissingOrStale(
 // derives `waitReason: "waiting_review(<sha7>)"` from the PR's newest merge-audit rows.
 
 /** The merge-audit outcomes that mean "the loop is waiting for a head-current review". */
-export const REVIEW_WAIT_OUTCOMES: readonly string[] = ["review-pending", "review-requested"];
+export const REVIEW_WAIT_OUTCOMES: readonly string[] = ["review-pending", "review-requested", "review-recovered"];
+
+/** Issue #1914: merge-audit outcome of a successful withdraw-and-re-request of a stuck Copilot review.
+ *  A replacement review is now pending, so it is a review-wait outcome (in {@link REVIEW_WAIT_OUTCOMES}). */
+export const REVIEW_RECOVERED_OUTCOME = "review-recovered";
+/** Issue #1914: a recovery whose re-request reported Copilot unavailable — counts toward the per-head
+ *  recovery cap but never opens a review wait (no review can arrive). */
+export const REVIEW_RECOVERY_UNAVAILABLE_OUTCOME = "review-recovery-unavailable";
 
 /** The merge-audit outcome `pr.arm-merge` records when it re-arms a loop whose newest audit row is a
  *  review wait: the wait has ENDED (a clean review landed, or the timer fired), so /status must stop
@@ -216,4 +236,20 @@ export function reviewWaitReason(
     if (head) return `waiting_review(${head.slice(0, 7)})`;
   }
   return "waiting_review";
+}
+
+/** Issue #791: how many times the review-wait timeout may re-arm (instead of escalating) while a
+ * Copilot review is demonstrably in flight. Bounded so a review that never submits still escalates. */
+export const REVIEW_WAIT_MAX_EXTENSIONS = 2;
+
+/** Pure routing for the review-wait timeout reconcile (#791): re-arm the wait only when a review is
+ * in flight and the extension budget remains. Returns the next extension count and whether to re-arm. */
+export function reviewTimeoutExtension(
+  reviewPending: boolean,
+  extensions: number | null | undefined,
+  max: number = REVIEW_WAIT_MAX_EXTENSIONS,
+): { reviewExtend: boolean; reviewWaitExtensions: number } {
+  const used = typeof extensions === "number" && extensions > 0 ? extensions : 0;
+  const reviewExtend = reviewPending && used < max;
+  return { reviewExtend, reviewWaitExtensions: reviewExtend ? used + 1 : used };
 }

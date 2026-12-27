@@ -11,15 +11,15 @@
 //   • PREFLIGHT: a node whose runner-seeded `nodeInputs` config is missing (lost root variables) raises
 //     an incident naming the cause instead of running blind; restoring the variables and resolving the
 //     incident lets the node proceed.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { runDeliveryGraph } from "../app/deliveryRunner.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 import { userTasks } from "../app/userTasks.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
@@ -53,9 +53,9 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   async function boot(): Promise<TestApp> {
-    const dir = mkdtempSync(join(tmpdir(), "nwf-node-scope-e2e-"));
+    const dir = testTmpDir("nwf-node-scope-e2e-");
     dirs.push(dir);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
     apps.push(app);
     return app;
   }
@@ -309,14 +309,6 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
   test("preflight: a node whose nodeInputs were lost raises an incident naming the cause, and proceeds once restored", async () => {
     const app = await boot();
     await observeConnectors(app);
-    // `a` simulates the root-variable loss (nano-bpm#1331) while it runs by nulling the root
-    // `nodeInputs` the runner seeded. (A job result can't do it: `a`'s task has output mappings, so
-    // under Zeebe scope semantics its unmapped result variables stay task-local, #1045.)
-    let seed: unknown;
-    await app.engine.registerWorker("senior:a", async (job) => {
-      await app.engine.setVariables({ scopeKey: String(job.processInstanceKey), variables: { nodeInputs: null } });
-      return { status: "done", pr: PR_A };
-    });
     let bRuns = 0;
     const bJobTypes: unknown[] = [];
     await app.engine.registerWorker(
@@ -338,8 +330,17 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     } as DeliveryGraph;
     const run = await runDeliveryGraph(app.engine, graph, { repoless: true });
     assert.ok(run.ok, JSON.stringify(run));
-    seed = run.handle.nodeInputs;
+    const seed = run.handle.nodeInputs;
     const pik = run.handle.processInstanceKey;
+    // `a` simulates the root-variable loss (nano-bpm#1331) while it runs by nulling b's entry in the root
+    // `nodeInputs` the runner seeded. (Losing a's own entry too would park a's repo-lock release gate
+    // first, PR #2019 review; app/deliveryGraphRepoLock.test.ts covers that.) A job result can't do it:
+    // `a`'s task has output mappings, so under Zeebe scope semantics its unmapped result variables stay
+    // task-local (#1045).
+    await app.engine.registerWorker("senior:a", async () => {
+      await app.engine.setVariables({ scopeKey: pik, variables: { nodeInputs: { ...seed, n1: null } } });
+      return { status: "done", pr: PR_A };
+    });
     await app.settle();
 
     assert.equal(bRuns, 0, "b never ran blind");
@@ -352,20 +353,10 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     await app.engine.resolveIncident({ incidentKey: String(inc.incidentKey) });
     await app.settle();
     assert.equal(bRuns, 1, "b ran once its inputs were restored");
-    // Do NOT bless leaf-only resolution as a CONFIGURED recovery (PR #863 Copilot Medium, thread
-    // r4181322055). The KNOWN LIMITATION (nano-workforce#866) is that resolving the leaf incident
-    // re-evaluates ONLY the leaf's inputs — the subProcess-level config mappings ran once at subProcess
-    // entry and are NOT re-mapped on resolve — so this leaf-only path runs b BLIND (`jobType` is null).
-    // Assert that honestly: this scenario proves the preflight incident PREVENTS the blind run up front
-    // (bRuns stayed 0 while the config was missing) and that resolution unblocks the node — NOT that
-    // leaf-resolution restores the config. The correct recovery (re-entering the sub-process so its
-    // input mappings re-evaluate) is a separate operator action the testkit cannot drive via
-    // resolveIncident; SPEC documents it as the required workaround.
-    assert.equal(
-      bJobTypes[0] ?? null,
-      null,
-      "leaf-only resolution re-runs b BLIND (the #866 known limitation) — the preflight's value is blocking the blind run BEFORE a job exists, not restoring config on resolve",
-    );
+    // The preflight runs at node sub-process ENTRY (nano-workforce#866), so resolving the incident
+    // re-enters the sub-process and re-evaluates every entry input mapping against the restored
+    // `nodeInputs` (Camunda parity): b runs CONFIGURED, not blind.
+    assert.equal(bJobTypes[0] ?? null, "senior:b", "resolution re-enters the node sub-process, so b runs with its restored config");
     const flows = (app.snapshot().takenSequenceFlows ?? []) as { to: string }[];
     assert.ok(flows.some((f) => f.to === "End"), "the graph completed");
   });

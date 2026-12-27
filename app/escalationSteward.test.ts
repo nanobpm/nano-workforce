@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { assessmentQuestion } from "./humanAssessment.ts";
 import {
   claimEscalations,
@@ -24,6 +24,7 @@ import {
   isStewardAnswerableElement,
   isStewardAnswerableForm,
   listAutoResolutions,
+  listStewardTicks,
   liveClaimedTaskKeys,
   loopGuardTripped,
   LOOP_GUARD_MAX_RESOLUTIONS,
@@ -31,17 +32,21 @@ import {
   optInBySubjectKey,
   pendingAutoResolutionCount,
   recordResolution,
+  recordStewardTick,
   renewClaim,
+  tallyStewardOutcomes,
   reviewResolution,
   STEWARD_NEVER_RESOLVE_ELEMENTS,
+  parseRepoHomepage,
+  stewardRepoScope,
 } from "./escalationSteward.ts";
 import type { UserTaskRow } from "./userTasks.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-steward-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-steward-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -77,11 +82,20 @@ test("isEligibleEscalation: requires opt-in (non-opted-in work is never touched)
   assertEquals(isEligibleEscalation(row, { ...base, optedIn: false }), false, "not opted in → ineligible");
 });
 
-test("isEligibleEscalation: a human-assessment park (Needs a closer look) is never claimed (#1037)", () => {
+test("isEligibleEscalation: a closer-look assessment is steward-eligible on opted-in work (#1358)", () => {
   const base = { minAgeMs: 300_000, claimedUserTaskKeys: new Set<string>(), at: Date.now(), optedIn: true };
   const q = assessmentQuestion({ repo: "o/r", prNumber: 5, head: "68de21c0", verdict: "v" });
-  assertEquals(isEligibleEscalation(taskRow({ element_id: "wait-merge-answer", question: q }), base), false);
-  assertEquals(isEligibleEscalation(taskRow({ question: q }), base), false);
+  assertEquals(isEligibleEscalation(taskRow({ element_id: "wait-merge-answer", question: q }), base), true);
+  assertEquals(isEligibleEscalation(taskRow({ question: q }), base), true);
+  assertEquals(isEligibleEscalation(taskRow({ question: q }), { ...base, optedIn: false }), false, "not opted in → still human-only");
+});
+
+test("isEligibleEscalation: a closer-look gate in an abstain category is refused up front (#1358)", () => {
+  const base = { minAgeMs: 300_000, claimedUserTaskKeys: new Set<string>(), at: Date.now(), optedIn: true };
+  for (const verdict of ["the token is written to a public log", "this may cause data loss on upgrade", "a breaking change to the wire format", "this is a design question"]) {
+    const q = assessmentQuestion({ repo: "o/r", prNumber: 5, head: "68de21c0", verdict });
+    assertEquals(isEligibleEscalation(taskRow({ question: q }), base), false, verdict);
+  }
 });
 
 test("isEligibleEscalation: enforces the minimum age so a human already answering wins", () => {
@@ -456,5 +470,192 @@ test("read model: projects the steward's process as `process_key` (cockpit link)
     assertEquals(rows[0].process_instance_key, "PI-1", "the subject's engine instance stays distinct");
     assertEquals(rows[0].steward_instance_key, "PI-STEWARD");
     assertEquals(rows[0].selected_option, "retry", "the selected option is projected for the grid");
+  });
+});
+
+test("read model: projects `delivery_run_key` for a delivery subject (link to its run) and NULL for a PR subject (issue #895)", async () => {
+  await withData(async (data) => {
+    await claimEscalations(
+      data,
+      [
+        taskRow({ user_task_key: "UT-D", element_id: "delivery-human-task__x", kind_label: "Delivery", subject_type: "delivery", subject_key: "run-42", subject_url: null, form_key: "no-such-form-key" }),
+        taskRow({ user_task_key: "UT-P" }),
+      ],
+      "PI-STEWARD",
+    );
+    for (const key of ["UT-D", "UT-P"]) {
+      await recordResolution(data, key, { outcome: "abstained", submittedVariables: null, selectedOption: null, rationale: "left", evidence: null });
+    }
+    const rows = (await data.open().query(
+      `SELECT "user_task_key", "delivery_run_key", "subject_url" FROM "escalation_auto_resolutions__read_model" ORDER BY "user_task_key"`,
+    )) as unknown as { user_task_key: string; delivery_run_key: string | null; subject_url: string | null }[];
+    assertEquals(rows.map((r) => [r.user_task_key, r.delivery_run_key]), [["UT-D", "run-42"], ["UT-P", null]]);
+    assertEquals(rows[1].subject_url, "https://github.com/o/r/pull/1", "PR subjects keep linking via subject_url");
+  });
+});
+
+test("stewardRepoScope: distinct repos from subject keys and URLs; empty when none resolve (issue #1660)", () => {
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "o/r#1" },
+      { subject_key: "o/r#2" },
+      { subject_key: "plan-x", subject_url: "https://github.com/a/b/issues/3" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b", "https://github.com/o/r"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_key: "nope", subject_url: null }]), {});
+  // Mixed-case host + `www.` PR/issue URLs resolve via the canonical grammars.
+  assertEquals(
+    stewardRepoScope([
+      { subject_key: "run-1", subject_url: "https://WWW.GitHub.com/c/d/pull/4" },
+      { subject_key: "run-2", subject_url: "https://www.github.com/e/f/issues/5" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d", "https://github.com/e/f"] } } },
+  );
+  // A non-PR/issue GitHub link (an org project) never becomes a bogus repo.
+  assertEquals(stewardRepoScope([{ subject_key: "run-3", subject_url: "https://github.com/orgs/example/projects/1" }]), {});
+});
+
+test("stewardRepoScope: delivery keys are run ids, never repo refs; invalid keyed repo falls back to the URL (issue #1665 review)", () => {
+  // A delivery run id that LOOKS like `owner/repo#N` must not put that repo in the envelope.
+  assertEquals(
+    stewardRepoScope([
+      { subject_type: "delivery", subject_key: "x/y#7", subject_url: "https://github.com/a/b/pull/1" },
+    ]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/a/b"] } } },
+  );
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "x/y#7", subject_url: null }]), {});
+  // A key that parses but fails repo validation does not block a valid subject URL.
+  assertEquals(
+    stewardRepoScope([{ subject_type: "pr", subject_key: "../r#1", subject_url: "https://github.com/c/d/pull/2" }]),
+    { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/c/d"] } } },
+  );
+});
+
+test("readPriorAgentResult: reads the TASK's effective scope chain, never a process-wide search (#1638 review)", async () => {
+  const { readPriorAgentResult } = await import("./escalationSteward.ts");
+  const filters: Record<string, unknown>[] = [];
+  // A process-wide search would return a conflicting root, a retained task-local and a sibling result;
+  // only the userTaskKey-scoped (effective) read must be consulted.
+  const processWide = [
+    { name: "status", value: JSON.stringify("root-stale"), scopeKey: "PI" },
+    { name: "status", value: JSON.stringify("retained-task"), scopeKey: "EI-OLD" },
+    { name: "status", value: JSON.stringify("sibling"), scopeKey: "EI-SIB" },
+  ];
+  const engine = {
+    searchVariables: (f: { userTaskKey?: string; processInstanceKey?: string; name: string }) => {
+      filters.push(f);
+      if (f.userTaskKey === "UT-1") return Promise.resolve(f.name === "status" ? [{ name: "status", value: JSON.stringify("escalated") }] : []);
+      return Promise.resolve(processWide.filter((r) => r.name === f.name));
+    },
+  };
+  const out = await readPriorAgentResult(engine, "UT-1");
+  assertEquals(out, { status: "escalated", summary: null });
+  assert(filters.every((f) => f.userTaskKey === "UT-1" && !("processInstanceKey" in f)), "only the effective per-task read is used");
+  assertEquals(await readPriorAgentResult(engine, null), null);
+});
+
+test("readPriorAgentResult: a clipped (isTruncated) value is replaced by its full value before tail-capping (#1638 review)", async () => {
+  const { readPriorAgentResult } = await import("./escalationSteward.ts");
+  const full = JSON.stringify(`${"x".repeat(6000)} VERDICT: duplicate`);
+  const engine = {
+    searchVariables: (f: { userTaskKey: string; name: string }) =>
+      Promise.resolve(
+        f.name === "summary" ? [{ name: "summary", value: JSON.stringify("x".repeat(100)), variableKey: "VK-S", isTruncated: true }]
+        : f.name === "question" ? [{ name: "question", value: "\"clipped", variableKey: "VK-Q", isTruncated: true }]
+        : [{ name: "status", value: JSON.stringify("escalated") }],
+      ),
+  };
+  const out = await readPriorAgentResult(engine, "UT-1", (k) => Promise.resolve(k === "VK-S" ? full : undefined));
+  assert(out?.summary?.endsWith("VERDICT: duplicate") === true, "the full value's tail reaches the steward");
+  assertEquals(out?.question, undefined, "a clipped value whose full read fails stays unknown, never a preview");
+  const noFetch = await readPriorAgentResult(engine, "UT-1");
+  assertEquals(noFetch, { status: "escalated", summary: null }, "without a full fetch a preview is never decoded");
+});
+
+test("#1359 release approval is human-only: the steward never resolves it", () => {
+  assertEquals(STEWARD_NEVER_RESOLVE_ELEMENTS.has("release-approval"), true);
+  assertEquals(isStewardAnswerableElement("release-approval"), false);
+});
+
+test("stewardRepoScope: a dot-segment keyed repo falls back to the subject URL (issue #1660)", () => {
+  for (const key of ["acme/.#1", "acme/..#1", "./widgets#1"]) {
+    assertEquals(
+      stewardRepoScope([{ subject_type: "pr", subject_key: key, subject_url: "https://github.com/acme/widgets/pull/1" }]),
+      { "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } } },
+      key,
+    );
+  }
+});
+
+test("stewardRepoScope: a repository homepage subject URL supplies the scope; non-repo pages do not (issue #1665 review)", () => {
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/acme/widgets" }]), {
+    "io.nanobpm.agentTask": { task: { repos: ["https://github.com/acme/widgets"] } },
+  });
+  assertEquals(parseRepoHomepage("https://WWW.GitHub.com/acme/widgets/"), "acme/widgets");
+  assertEquals(parseRepoHomepage("https://github.com/acme/widgets.git"), "acme/widgets");
+  for (const bad of [
+    "https://github.com/orgs/acme",
+    "https://github.com/settings/profile",
+    "https://github.com/readme/guides",
+    "https://github.com/events/universe",
+    "https://github.com/resources/articles",
+    "https://github.com/solutions/ci-cd",
+    "https://github.com/acme/widgets/tree/main",
+    "https://github.com/acme/widgets?tab=readme",
+    "https://github.com/acme/..",
+    "https://gitlab.com/acme/widgets",
+    "http://github.com/acme/widgets",
+    null,
+  ]) {
+    assertEquals(parseRepoHomepage(bad), undefined, String(bad));
+  }
+  assertEquals(stewardRepoScope([{ subject_type: "delivery", subject_key: "run-1", subject_url: "https://github.com/readme/guides" }]), {});
+});
+
+// ── Steward tick diagnostics: filters, ordering/limit, retention ────────────────────────────────
+
+function tick(i: number, tasks: Array<{ userTaskKey: string; subjectKey: string }>) {
+  const lines = tasks.map((t) => ({ ...t, subjectType: "pr", elementId: "converge-escalation", outcome: "too_young" as const }));
+  return {
+    tickKey: `tick-${i}`,
+    at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    skippedOverlap: false,
+    open: lines.length,
+    totals: tallyStewardOutcomes(lines),
+    tasks: lines,
+  };
+}
+
+test("listStewardTicks filters task lines by userTaskKey, subjectKey and both", async () => {
+  await withData(async (data) => {
+    await recordStewardTick(
+      data,
+      tick(1, [
+        { userTaskKey: "UT-1", subjectKey: "o/r#1" },
+        { userTaskKey: "UT-2", subjectKey: "o/r#1" },
+        { userTaskKey: "UT-3", subjectKey: "o/r#2" },
+      ]),
+    );
+    const keys = async (f: { userTaskKey?: string; subjectKey?: string }) =>
+      (await listStewardTicks(data, f))[0].tasks.map((t) => t.userTaskKey).sort();
+    assertEquals(await keys({}), ["UT-1", "UT-2", "UT-3"]);
+    assertEquals(await keys({ userTaskKey: "UT-2" }), ["UT-2"]);
+    assertEquals(await keys({ subjectKey: "o/r#1" }), ["UT-1", "UT-2"]);
+    assertEquals(await keys({ userTaskKey: "UT-3", subjectKey: "o/r#2" }), ["UT-3"]);
+    assertEquals(await keys({ userTaskKey: "UT-3", subjectKey: "o/r#1" }), []);
+  });
+});
+
+test("listStewardTicks returns newest first, honours limit, and retention keeps the newest 50", async () => {
+  await withData(async (data) => {
+    for (let i = 1; i <= 55; i++) await recordStewardTick(data, tick(i, [{ userTaskKey: `UT-${i}`, subjectKey: "o/r#1" }]));
+    const top3 = await listStewardTicks(data, { limit: 3 });
+    assertEquals(top3.map((t) => t.tickKey), ["tick-55", "tick-54", "tick-53"]);
+    assertEquals((await listStewardTicks(data)).length, 10);
+    const all = await listStewardTicks(data, { limit: 1000 });
+    assertEquals(all.length, 50);
+    assertEquals(all[0].tickKey, "tick-55");
+    assertEquals(all[49].tickKey, "tick-6");
   });
 });

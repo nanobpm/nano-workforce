@@ -11,11 +11,14 @@
 // narrows the validated variant and keeps the issue-FORMAT parse guard (schema can't express it).
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
+import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
+import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startPlanFanout", async ({ body }, app) => {
+export default defineOperation("startPlanFanout", async ({ body, caller, req }, app) => {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -32,6 +35,12 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
   // fan-out. It composes the four ordered admission rules — required+explicit, create-if-missing
   // (epic/* guard, run synchronously so a typo is a clean edge 400), confirm-default, and
   // shared-base — and returns the normalized base. Errors map to specific HTTP statuses at the edge.
+  // Issue #1189: the caller must have write access to the repo on GitHub (auth off → unchanged).
+  const admitted = await admitSubmitter(caller, parsed.repo);
+  if (!admitted.ok) {
+    app.log.warn("start-plan rejected: repo access", { repo: parsed.repo, status: admitted.status });
+    return { status: admitted.status, body: admitted.body };
+  }
   const rawBase = "baseBranch" in body && typeof body.baseBranch === "string" ? body.baseBranch : null;
   const allowSharedBase = "allowSharedBase" in body && body.allowSharedBase === true;
   const confirmDefaultBase = "confirmDefaultBase" in body && body.confirmDefaultBase === true;
@@ -52,7 +61,8 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
     throw err;
   }
   // Opt-in escalation steward (issue #889): propagate to every child the epic spawns.
-  const autoResolveEscalations = "autoResolveEscalations" in body && body.autoResolveEscalations === true;
+  // Absent ⇒ the project default NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT (issue #1357); explicit false opts out.
+  const autoResolveEscalations = explicitAutoResolveEscalations(body);
   // Slice merge policy (issue #1007): slice PRs auto-merge into the epic base unless explicitly
   // false. A PRESENT-but-non-boolean `autoMerge` (e.g. the string "false") is a 400 (the issue #916
   // guard the sibling startFeature/startConvergenceLoop doors already carry): this flag DEFAULTS TO
@@ -63,7 +73,7 @@ export default defineOperation("startPlanFanout", async ({ body }, app) => {
     return { status: 400, body: { error: "autoMerge must be a boolean (true or false)" } };
   }
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
-  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge });
+  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,

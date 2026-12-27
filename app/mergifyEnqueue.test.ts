@@ -168,3 +168,20 @@ test("mergifyQueueState PR #1137 review: a command refusal is membership-neutral
   assertEquals(mergifyQueueState([queued, m("> rebase\n\n## Command not allowed\nnope", 9, "2026-01-01T00:05:00Z")]).kind, "queued");
   assertEquals(mergifyQueueState([m("Left the queue · `ci` failed")]).kind, "left");
 });
+
+test("awaitMergifyEnqueue aborts a comment read that overruns the bound (issue #1430)", async () => {
+  let seen: AbortSignal | undefined;
+  const v = await awaitMergifyEnqueue({
+    readComments: (signal) => {
+      seen = signal;
+      return new Promise(() => {});
+    },
+    postedAt: new Date().toISOString(),
+    command: "@mergifyio queue",
+    timeoutMs: 30,
+    pollMs: 5,
+  });
+  assertEquals(v.kind, "unconfirmed");
+  // The abandoned read is cancelled, never left running behind the caller's lock release.
+  assertEquals(seen?.aborted, true);
+});

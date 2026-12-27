@@ -2,7 +2,7 @@
 // (the review-loop taxonomy and the implement-cell reconcile).
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { isAuthFaultText, isFalseAuthEscalation, supervisorPush } from "./authFaultEscalation.ts";
+import { isAuthFaultText, isFalseAuthEscalation, runAuthoredHead, supervisorPush } from "./authFaultEscalation.ts";
 import { classifyEscalation } from "./escalationTaxonomy.ts";
 import { reconcileImplement, shouldReconcileImplement } from "./implementReconcile.ts";
 
@@ -227,4 +227,19 @@ test("a foreign credential request before the GitHub auth span pages (review r48
     assert(!isFalseAuthEscalation({ question: q, supervisorPushed: true }), q);
   }
   assert(isFalseAuthEscalation({ question: "Please fix the worker's GitHub credentials.", supervisorPushed: true }));
+});
+
+test("runAuthoredHead: only a pushed head this run authored is ownership evidence (#1198 review)", () => {
+  const env = (e: Record<string, unknown>) => ({ "io.nanobpm.agentResult": e });
+  assertEquals(runAuthoredHead(env({ pushed: true, headSha: "ABC", commits: ["abc", "def"] })), "ABC");
+  // A successful re-push of an unchanged pre-existing head: pushed:true but no new commits.
+  assertEquals(runAuthoredHead(env({ pushed: true, headSha: "abc", commits: [] })), null);
+  // Head not among this run's commits (leftover head re-pushed alongside unrelated work).
+  assertEquals(runAuthoredHead(env({ pushed: true, headSha: "abc", commits: ["def"] })), null);
+  // Missing / malformed commits fail closed.
+  assertEquals(runAuthoredHead(env({ pushed: true, headSha: "abc" })), null);
+  assertEquals(runAuthoredHead(env({ pushed: true, headSha: "abc", commits: "abc" })), null);
+  // Not pushed, or only a top-level (agent-claimed) result, never counts.
+  assertEquals(runAuthoredHead(env({ pushed: false, headSha: "abc", commits: ["abc"] })), null);
+  assertEquals(runAuthoredHead({ pushed: true, headSha: "abc", commits: ["abc"] }), null);
 });

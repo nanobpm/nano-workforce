@@ -9,6 +9,7 @@
 // (`app.data`), never hand-written SQL — matching the other record-* workers.
 import type { AppJobHandler } from "@nanobpm/urban";
 import { featureRuns } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface In extends Record<string, unknown> {
   featureKey: string;
@@ -33,4 +34,4 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

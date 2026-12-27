@@ -92,7 +92,7 @@ test("record + get round-trips full attribution, and byStream decodes the jobKey
     stream: st("job-1"),
     instance: "worker-A",
     identity: "leaf:token",
-    host: "merlin.local",
+    host: "engine.example.com",
     processInstanceKey: "pi-9",
     bpmnProcessId: "pr-flow",
     elementId: "agent",
@@ -104,7 +104,7 @@ test("record + get round-trips full attribution, and byStream decodes the jobKey
   const got = store.get("job-1");
   assertEquals(got?.instance, "worker-A");
   assertEquals(got?.identity, "leaf:token");
-  assertEquals(got?.host, "merlin.local");
+  assertEquals(got?.host, "engine.example.com");
   assertEquals(got?.processInstanceKey, "pi-9");
   assertEquals(got?.planKey, "owner/repo#142");
   assertEquals(got?.completedAt, "2026-08-23T00:05:00.000Z");

@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertThrows } from "#test-assert";
 import { memOpenWithDepsTx } from "#test-open-tx";
-import { PROCESS_ID } from "../../app/service.ts";
+import { PROCESS_ID } from "../../app/serviceConfig.ts";
 import { withTrackingViews } from "../../test/trackingViews.ts";
 import handler, { readConnectorInput, readConvergeInput, safeStringify, setLaunchStampSleep } from "./worker.ts";
 
@@ -337,6 +337,31 @@ test("handler: the escalation-steward opt-in is resolved from the DURABLE delive
     );
     assertEquals(created.length, 1, "the PR was enrolled");
     assertEquals(created[0]?.variables?.autoResolveEscalations, true, "the durable run row's opt-in wins over the clobbered process variable");
+    // The enrolled PR roots on the owning RUN's key (root_request_key = run_key), not the connector's
+    // dedupe key, so run read models / compute evaluation attribute it to its run.
+    assertEquals(created[0]?.variables?.rootRequestKey, "run-1");
+    assertEquals(stores.pull_requests.rows[0]?.root_request_key, "run-1");
+  });
+});
+
+test("handler: an enrollment run in a CALLED converge-cell instance resolves its run by the passed deliveryRunKey, not its own process key (issue #1813)", async () => {
+  await withGithubOff(async () => {
+    const { app, stores, created } = fakeApp();
+    // The graph instance owns the run; the connector job runs in the child `converge-cell` instance,
+    // whose key matches no run row. Keyed on process_key alone it would fail closed to opted-OUT and
+    // root the PR on the dedupe key — the passed run key must win.
+    stores.delivery_graph_runs.rows.push({ run_key: "run-9", process_key: "PI-graph", auto_resolve_escalations: 1, status: "running" });
+    await handler(
+      {
+        variables: { target: "converge-merge", payload: { pr: "owner/repo#23" }, dedupeKey: "run-9:n0:enrollment", deliveryRunKey: "run-9" },
+        processInstanceKey: "PI-converge-cell-child",
+        elementId: "enroll-delivery",
+      } as never,
+      app,
+    );
+    assertEquals(created.length, 1, "the PR was enrolled");
+    assertEquals(created[0]?.variables?.autoResolveEscalations, true, "the run's opt-in is resolved through the passed run key");
+    assertEquals(created[0]?.variables?.rootRequestKey, "run-9", "the PR roots on the owning run");
   });
 });
 
@@ -351,6 +376,7 @@ test("handler: the escalation-steward opt-in FAILS CLOSED when no delivery_graph
     );
     assertEquals(created.length, 1, "the PR was still enrolled");
     assertEquals(created[0]?.variables?.autoResolveEscalations, false, "no durable run row ⇒ fail closed to opted-out, never trust the process variable");
+    assertEquals(created[0]?.variables?.rootRequestKey, "PI-graph:n2", "no owning run ⇒ lineage falls back to the stable dedupe key");
   });
 });
 
@@ -389,5 +415,31 @@ test("handler: a launch-in-flight run row (process_key not yet stamped) is retri
       true,
       "a launch-in-flight run row is retried until its process_key stamp lands — never read as opted-out",
     );
+  });
+});
+
+test("handler: re-entering the shared delivery-connector cell (a NEW child instance) derives the SAME caller-keyed dedupe key and dispatches once (issue #1815)", async () => {
+  await withGithubOff(async () => {
+    const { app, stores, created } = fakeApp();
+    // Two distinct child cell instances (a retry / re-entry) of ONE graph node, both called by graph PI-graph.
+    const parents: Record<string, string> = { "PI-child-1": "PI-graph", "PI-child-2": "PI-graph" };
+    const engine = Object.assign(app.engine, {
+      searchProcessInstances: (q: { processInstanceKeys: string[] }) =>
+        Promise.resolve(q.processInstanceKeys.map((k) => ({ processInstanceKey: k, parentProcessInstanceKey: parents[k] }))),
+    });
+    assert(engine === app.engine);
+    const jobFor = (child: string) =>
+      ({
+        variables: { target: "converge-merge", payload: { pr: "owner/repo#9" }, callerElement: "n2_task" },
+        processInstanceKey: child,
+        elementId: "connector_dispatch",
+      }) as never;
+    const first = await handler(jobFor("PI-child-1"), app);
+    const second = await handler(jobFor("PI-child-2"), app);
+    assertEquals(first.connectorDedupeKey, "PI-graph:n2_task", "first entry keys on the CALLER graph instance");
+    assertEquals(second.connectorDedupeKey, "PI-graph:n2_task", "re-entry derives the same key, not the child's");
+    assertEquals(second.connectorOutcome, "deduped", "the re-entered cell is deduped by the ledger fence");
+    assertEquals(stores.delivery_connector_dispatches.rows.length, 1, "exactly one ledger dispatch row");
+    assertEquals(created.length, 1, "the PR is enrolled exactly once");
   });
 });

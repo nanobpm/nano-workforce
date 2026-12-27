@@ -11,6 +11,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { addIssueLabels, listRepoLabels } from "../../app/github.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   type IssueLabellingProposal,
   parseCandidates,
@@ -100,4 +101,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { appliedCount, escalatedCount, rejectedCount };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

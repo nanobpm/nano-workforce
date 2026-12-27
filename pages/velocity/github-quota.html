@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Velocity — GitHub quota (App View embed)</title>
+    <link rel="stylesheet" href="./velocity.css" />
+    <style>
+      html, body { margin: 0; background: #0b0f14; }
+    </style>
+  </head>
+  <body>
+    <!-- GitHub quota charts (issue #1345): an App View because Urban has no chart page-node (#346). -->
+    <main id="github-quota-root"></main>
+    <script type="module">
+      import { mountGithubQuota } from "./github-quota.js";
+
+      const cfg = window.__NANO_APP_VIEW__ ?? {};
+      mountGithubQuota(cfg.host ?? document.getElementById("github-quota-root"), {
+        dataUrl: cfg.dataUrl,
+        hookSecret: cfg.hookSecret,
+      });
+    </script>
+  </body>
+</html>

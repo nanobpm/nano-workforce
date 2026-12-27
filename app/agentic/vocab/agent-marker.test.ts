@@ -79,7 +79,7 @@ test("DEFECT-CLASS GUARD (compiler output, issue #884): every COMPILED delivery-
   // (`app/deliveryGraphCompiler.ts`) is the other producer of agent service tasks, and it emitted
   // cells with NO `agentDefinition` until #884: every delivery-graph agent run failed AgentInstance
   // creation (`… has no agentDefinition`) and persisted no durable transcript (269 failed creates on
-  // omarchy). Per the resolved "Decide" half of #884 (Option (a), PR #886 review) a compiled cell is
+  // a worker host). Per the resolved "Decide" half of #884 (Option (a), PR #886 review) a compiled cell is
   // prompt-LESS (no base-prompt link), so the prompt-keyed scanner cannot see it — it is the
   // type-keyed half of the union scanner (`missingExternalMarkerAgentTaskTypes`, keyed by the
   // `<rank>:<task>` colon-form type) that sees these cells. Apply the SAME union to the compiler's

@@ -16,6 +16,20 @@
   },
   "instanceTracking": [
     {
+      "table": "feature_prerequisites",
+      "keyField": "process_key",
+      "statusField": "state",
+      "activeStatuses": [
+        "parked"
+      ],
+      "onTerminated": {
+        "set": {
+          "state": "cancelled"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
       "table": "pull_requests",
       "keyField": "process_key",
       "statusField": "status",
@@ -58,7 +72,8 @@
       "activeStatuses": [
         "running",
         "escalated",
-        "awaiting_operator"
+        "awaiting_operator",
+        "waiting_lock"
       ],
       "onTerminated": {
         "set": {
@@ -125,16 +140,61 @@
         }
       },
       "pollMs": 5000
+    },
+    {
+      "table": "batch_runs",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "planning"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
+    },
+    {
+      "table": "release_gates",
+      "keyField": "process_key",
+      "statusField": "status",
+      "activeStatuses": [
+        "collecting",
+        "awaiting_approval"
+      ],
+      "onTerminated": {
+        "set": {
+          "status": "abandoned"
+        }
+      },
+      "pollMs": 5000
     }
   ],
   "workers": [
+    {
+      "taskType": "release.deferred-collect",
+      "handler": "workers/release-deferred-collect/worker.ts"
+    },
+    {
+      "taskType": "release.deferred-record",
+      "handler": "workers/release-deferred-record/worker.ts"
+    },
     {
       "taskType": "pr.ensure-base-branch",
       "handler": "workers/ensure-base-branch/worker.ts"
     },
     {
+      "taskType": "pr.discover-sub-issues",
+      "handler": "workers/discover-sub-issues/worker.ts"
+    },
+    {
       "taskType": "pr.persist-round",
       "handler": "workers/persist-round/worker.ts"
+    },
+    {
+      "taskType": "pr.adversarial-triage",
+      "handler": "workers/adversarial-triage/worker.ts"
     },
     {
       "taskType": "pr.capture-head",
@@ -143,6 +203,22 @@
     {
       "taskType": "pr.liveness-check",
       "handler": "workers/liveness-check/worker.ts"
+    },
+    {
+      "taskType": "pr.scope-rulings",
+      "handler": "workers/scope-rulings/worker.ts"
+    },
+    {
+      "taskType": "pr.scope-rulings-check",
+      "handler": "workers/scope-rulings-check/worker.ts"
+    },
+    {
+      "taskType": "pr.workspace-fault",
+      "handler": "workers/workspace-fault/worker.ts"
+    },
+    {
+      "taskType": "pr.rebase-failure",
+      "handler": "workers/rebase-failure/worker.ts"
     },
     {
       "taskType": "pr.persist-escalation",
@@ -175,7 +251,16 @@
     },
     {
       "taskType": "pr.mark-merged",
-      "handler": "workers/mark-merged/worker.ts"
+      "handler": "workers/mark-merged/worker.ts",
+      "timeoutMs": 300000
+    },
+    {
+      "taskType": "pr.detect-prerequisite",
+      "handler": "workers/detect-prerequisite/worker.ts"
+    },
+    {
+      "taskType": "pr.prerequisite-probe",
+      "handler": "workers/prerequisite-probe/worker.ts"
     },
     {
       "taskType": "pr.landed-probe",
@@ -184,6 +269,10 @@
     {
       "taskType": "pr.merge-stall-probe",
       "handler": "workers/merge-stall-probe/worker.ts"
+    },
+    {
+      "taskType": "pr.deps-timeout",
+      "handler": "workers/deps-timeout/worker.ts"
     },
     {
       "taskType": "pr.record-dependency",
@@ -200,6 +289,14 @@
     {
       "taskType": "pr.select-wave",
       "handler": "workers/select-wave/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim",
+      "handler": "workers/issue-claim/worker.ts"
+    },
+    {
+      "taskType": "pr.issue-claim-release",
+      "handler": "workers/issue-claim-release/worker.ts"
     },
     {
       "taskType": "pr.slice-branch",
@@ -254,6 +351,14 @@
       "handler": "workers/capture-friction/worker.ts"
     },
     {
+      "taskType": "pr.retro-promote-pr",
+      "handler": "workers/retro-promote-pr/worker.ts"
+    },
+    {
+      "taskType": "pr.reconcile-delivery-pr",
+      "handler": "workers/reconcile-delivery-pr/worker.ts"
+    },
+    {
       "taskType": "pr.retro-record",
       "handler": "workers/retro-record/worker.ts"
     },
@@ -264,6 +369,10 @@
     {
       "taskType": "pr.conformance-ack",
       "handler": "workers/conformance-ack/worker.ts"
+    },
+    {
+      "taskType": "pr.review-timeout-reconcile",
+      "handler": "workers/review-timeout-reconcile/worker.ts"
     },
     {
       "taskType": "pr.progress-check",
@@ -282,8 +391,48 @@
       "handler": "workers/agent-sla-check/worker.ts"
     },
     {
+      "taskType": "pr.verify-checkpoint",
+      "handler": "workers/verify-checkpoint/worker.ts"
+    },
+    {
       "taskType": "pr.delivery-connector",
       "handler": "workers/delivery-connector/worker.ts"
+    },
+    {
+      "taskType": "pr.delivery-connector-handoff",
+      "handler": "workers/delivery-connector-handoff/worker.ts"
+    },
+    {
+      "taskType": "pr.delivery-precheck",
+      "handler": "workers/delivery-precheck/worker.ts"
+    },
+    {
+      "taskType": "pr.delivered-issue-check",
+      "handler": "workers/delivered-issue-check/worker.ts"
+    },
+    {
+      "taskType": "pr.delivered-issue-settle",
+      "handler": "workers/delivered-issue-settle/worker.ts"
+    },
+    {
+      "taskType": "pr.record-feature-abandoned",
+      "handler": "workers/record-feature-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-pr-abandoned",
+      "handler": "workers/record-pr-abandoned/worker.ts"
+    },
+    {
+      "taskType": "pr.record-plan-abandoned",
+      "handler": "workers/record-plan-abandoned/worker.ts"
+    },
+    {
+      "taskType": "lock.acquire",
+      "handler": "workers/lock-acquire/worker.ts"
+    },
+    {
+      "taskType": "lock.release",
+      "handler": "workers/lock-release/worker.ts"
     },
     {
       "taskType": "pr.record-feature-implementing",
@@ -318,6 +467,10 @@
       "handler": "workers/friction-file/worker.ts"
     },
     {
+      "taskType": "pr.followups-apply",
+      "handler": "workers/followups-apply/worker.ts"
+    },
+    {
       "taskType": "pr.start-feature-mcp",
       "handler": "workers/start-feature-mcp/worker.ts"
     },
@@ -328,6 +481,10 @@
     {
       "taskType": "pr.start-convergence-mcp",
       "handler": "workers/start-convergence-mcp/worker.ts"
+    },
+    {
+      "taskType": "pr.batch-plan",
+      "handler": "workers/batch-plan/worker.ts"
     },
     {
       "taskType": "pr.triage-fetch",
@@ -364,10 +521,19 @@
     {
       "taskType": "pr.issue-labelling-review",
       "handler": "workers/issue-labelling-review/worker.ts"
+    },
+    {
+      "taskType": "pr.apply-closer-look-assessment",
+      "handler": "workers/apply-closer-look-assessment/worker.ts"
+    },
+    {
+      "taskType": "pr.deps-check",
+      "handler": "workers/deps-check/worker.ts"
     }
   ],
   "externalTaskTypes": [
     "senior:pr-review",
+    "senior:closer-look-assess",
     "senior:fix-ci",
     "senior:rebase",
     "senior:plan",
@@ -380,6 +546,7 @@
     "senior:adversarial-review",
     "senior:escalation-steward",
     "senior:friction-analyst",
+    "senior:footprint",
     "senior:triage",
     "senior:triage-assess",
     "senior:triage-video",
@@ -392,6 +559,7 @@
     "pages": {
       "enabled": true,
       "pagesDir": "pages",
+      "pageWidth": "wide",
       "homePage": "overview",
       "sourceName": "app",
       "gridLayout": "cards"
@@ -403,6 +571,9 @@
     "path": "/",
     "label": "Nano Workforce",
     "icon": "assets/icon.svg"
+  },
+  "agentic": {
+    "mode": "secure"
   },
   "api": {
     "spec": "openapi.yaml",

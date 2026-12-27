@@ -38,7 +38,26 @@ type WireError = CompileDeliveryGraphErrors["errors"][number];
 // app's existing runtime-repo-file reads (`agentGuide.ts`, `agentSkill.ts`, `agentCompletion.ts`).
 const SPEC_URL = new URL("../openapi.yaml", import.meta.url);
 
+let cachedDoc: OpenApiDoc | undefined;
+const cachedSchemas = new Map<string, OpenApiSchema>();
 let cached: { doc: OpenApiDoc; schema: OpenApiSchema } | undefined;
+
+/** Shape-check `value` against a named `#/components/schemas/<name>` in the canonical openapi.yaml with
+ * the runtime's OWN validator — for input that BYPASSES the typed route (e.g. a batch entry dispatched
+ * straight to a delegate, issue #1731). Same `{ path, message }` errors as the graph check. */
+export function validateComponentShape(name: string, value: unknown): WireError[] {
+  cachedDoc ??= parseSpec(readFileSync(SPEC_URL, "utf8"));
+  let schema = cachedSchemas.get(name);
+  if (!schema) {
+    schema = resolveSchema(cachedDoc, { $ref: `#/components/schemas/${name}` });
+    if (!schema) throw new Error(`openapi.yaml is missing the #/components/schemas/${name} schema`);
+    cachedSchemas.set(name, schema);
+  }
+  return validateValue(cachedDoc, schema, value).map((issue) => ({
+    path: issue.path === "" ? "/" : issue.path,
+    message: issue.message,
+  }));
+}
 
 /** Load + parse `openapi.yaml` ONCE and resolve the `DeliveryGraph` component schema (cached — the
  * spec is immutable for a process lifetime, so re-reading per compile would be pure waste). */

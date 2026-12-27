@@ -26,6 +26,9 @@ export interface QueueEvictionDeps {
   loadProtocol: () => Promise<MergeProtocol | null>;
   /** Native `dequeuePullRequest`: true accepted, false refused, null no transport. */
   dequeueNative: () => Promise<boolean | null>;
+  /** Cancel a pending GitHub auto-merge request: true none pending (cancel confirmed), false refused /
+   * still armed, null no transport (PR #1314 review — a queue-less `queued` can be armed auto-merge). */
+  cancelAutoMerge: () => Promise<boolean | null>;
   /** Native queue membership: true enrolled, false authoritatively absent, null indeterminate. */
   nativeMembership: () => Promise<boolean | null>;
   /** PR comments (null = unreadable). */
@@ -83,9 +86,15 @@ export async function evictFromLandingQueue(deps: QueueEvictionDeps): Promise<Qu
     const posted = await deps.postComment(MERGIFY_DEQUEUE_COMMAND);
     return { kind: "pending", detail: posted ? `posted "${MERGIFY_DEQUEUE_COMMAND}"` : "dequeue comment refused" };
   }
+  // Attempt BOTH withdrawals every pass (PR #1314 review): `queued` may mean "auto-merge enabled,
+  // checks pending" with no queue entry yet, OR an entry already in the native queue. A failed
+  // auto-merge lookup/disable must not skip the independent dequeue, yet the PR counts as removed
+  // only once auto-merge is confirmed disarmed AND the queue entry is confirmed gone.
+  const disarmed = await deps.cancelAutoMerge();
   const dequeued = await deps.dequeueNative();
+  if (disarmed === null || dequeued === null) return { kind: "pending", detail: "no GitHub transport" };
+  if (disarmed === false) return { kind: "pending", detail: "pending auto-merge could not be cancelled" };
   if (dequeued === true) return { kind: "removed", detail: "native merge queue accepted the dequeue" };
-  if (dequeued === null) return { kind: "pending", detail: "no GitHub transport" };
   // Refused: only authoritative absence from the queue counts as removed.
   const member = await deps.nativeMembership();
   if (member === false) return { kind: "removed", detail: "dequeue refused; PR is absent from the merge queue" };

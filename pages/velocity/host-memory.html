@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Velocity — host memory (App View embed)</title>
+    <link rel="stylesheet" href="./velocity.css" />
+    <style>
+      html, body { margin: 0; background: #0b0f14; }
+    </style>
+  </head>
+  <body>
+    <!-- Host memory (issue #1824): an App View because Urban has no chart page-node (#346). -->
+    <main id="host-memory-root"></main>
+    <script type="module">
+      import { mountHostMemory } from "./host-memory.js";
+
+      const cfg = window.__NANO_APP_VIEW__ ?? {};
+      mountHostMemory(cfg.host ?? document.getElementById("host-memory-root"), {
+        dataUrl: cfg.dataUrl,
+        hookSecret: cfg.hookSecret,
+      });
+    </script>
+  </body>
+</html>

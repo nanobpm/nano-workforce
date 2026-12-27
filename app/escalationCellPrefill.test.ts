@@ -27,6 +27,7 @@ test("a repeat implement-cell escalation opens blank — the previous resolution
   });
   await engine.registerWorker("pr.slice-branch", () => ({}));
   await engine.registerWorker("pr.capture-friction", () => ({}));
+  await engine.registerWorker("pr.detect-prerequisite", () => ({ prerequisitePr: null }));
   await engine.registerWorker("pr.reconcile-implement", () => ({ reconciled: false, retry: false }));
   await engine.registerWorker("pr.record-feature-escalation", () => ({}));
   await engine.registerWorker("pr.record-feature-implementing", () => ({}));

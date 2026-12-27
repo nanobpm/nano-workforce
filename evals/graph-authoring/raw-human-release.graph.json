@@ -1,0 +1,18 @@
+{
+  "name": "lib-101-release",
+  "nodes": [
+    { "id": "merge-lib", "kind": "wait",
+      "wait": { "kind": "pr", "target": "acme/lib#101", "match": { "prState": "merged" },
+                "poll": { "everyMs": 300000, "timeoutMs": 259200000 }, "onTimeout": "escalate" } },
+    { "id": "manual-publish", "kind": "human",
+      "human": { "prompt": "Run the manual OTP-authenticated npm publish for acme/lib. Record the exact published version." },
+      "emits": [ { "name": "publishedVersion", "type": "version" } ] },
+    { "id": "land-app", "kind": "agent",
+      "agent": { "jobType": "senior:feature", "repository": "acme/app", "converge": true, "merge": true,
+                 "prompt": "Update PR acme/app#303 to depend on the published acme/lib version, converge it and merge it." } }
+  ],
+  "edges": [
+    { "from": "merge-lib", "to": "manual-publish" },
+    { "from": "manual-publish.publishedVersion", "to": "land-app" }
+  ]
+}

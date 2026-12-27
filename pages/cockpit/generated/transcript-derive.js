@@ -4,8 +4,8 @@
 // renders the agentic transcript from ONE source of truth (#660). Regenerate with:
 //   node --experimental-strip-types scripts/build-cockpit-browser.ts
 
-import { createDisplayProjection } from "./transcript-display.js";
 import { deriveViewFromChunks, optionKindAllows, parseTranscriptEvent, utf8ByteLength, } from "./transcript-events.js";
+import { createDisplayProjection } from "./transcript-display.js";
 /**
  * Derive the structured (event-fold) view of a fetched transcript page — the flat message/tool/permission
  * history, per-turn structure and raw-byte accounting. This is the {@link DerivedView} fold, kept for the

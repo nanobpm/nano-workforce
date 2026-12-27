@@ -8,7 +8,7 @@
 //
 // Two layers, both derived from THIS module so they cannot drift apart:
 //   1. Read comments at the start — `issueReadCommand` is the single form every agent-facing issue
-//      read instruction uses (`gh issue view <n> -R <repo> --comments`).
+//      read instruction uses (`gh issue view <n> -R <repo> --json title,body,state,labels,comments`).
 //   2. Treat new trusted feedback as review feedback — `deriveOperatorFeedback` is the single function
 //      the converge gate uses BOTH to block convergence (unacknowledged items) AND to render the brief
 //      injected into the review-round agent's prompt (`renderOperatorFeedbackBrief`).
@@ -27,7 +27,7 @@
 //
 // Epic slices (decision, documented in the PR): only issues the PR CLOSES are scanned. An epic slice
 // links its parent with a non-closing `Part of #N`, so the parent epic's comments are ADVISORY for a
-// slice — every slice still reads them at start (`--comments`), but they do not gate each slice's
+// slice — every slice still reads them at start (`issueReadCommand`), but they do not gate each slice's
 // convergence (a single epic comment cannot sensibly block N unrelated slices; an operator who needs
 // a slice to change comments on its PR, which IS gated).
 
@@ -36,9 +36,11 @@ import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
 
 /** The ONE agent-facing issue-read command: reads the body AND every comment. Plain `gh issue view`
- *  prints only a comment count, which is how operator comments were silently dropped (#985). */
+ *  prints only a comment count, which is how operator comments were silently dropped (#985); and
+ *  `--comments` without a TTY (always the case for an agent job) prints ONLY the comments, dropping
+ *  the title and body (#1464). A `--json` read selects both explicitly, TTY or not. */
 export function issueReadCommand(issueNumber: number | string, repo: string): string {
-  return `gh issue view ${issueNumber} -R ${repo} --comments`;
+  return `gh issue view ${issueNumber} -R ${repo} --json title,body,state,labels,comments`;
 }
 
 /** The claim comment prefix the implement agent posts on a first run (resources/prompts/feature.md).
@@ -137,6 +139,13 @@ const PARAGRAPH_INTERRUPT = new RegExp(
   "i",
 );
 
+/** True when `line` opens a Markdown block (heading, thematic break, any list item, blockquote, code
+ *  fence, HTML block) — a paragraph boundary, so it is never a soft-wrap continuation of the line
+ *  before it. Extends {@link PARAGRAPH_INTERRUPT} with every list ordinal and quotes/fences (issue #1749). */
+export function startsMarkdownBlock(line: string): boolean {
+  return PARAGRAPH_INTERRUPT.test(line) || /^ {0,3}(?:\d{1,9}[.)](?:\s|$)|[-+*](?:\s|$)|>|```|~~~|=+\s*$|-+\s*$)/.test(line);
+}
+
 const QUOTING_TAG = /<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i;
 
 /** Pure: the tag-significant text of one line — complete HTML comments removed and quoted attribute
@@ -174,7 +183,14 @@ const blankAttrs = (text: string): string =>
  *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
  *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
 export function markdownProseLines(body: string): string[] {
-  const out: string[] = [];
+  return markdownProseLinesAt(body).map((p) => p.text);
+}
+
+/** Pure: `markdownProseLines` with each prose line's SOURCE line index (`body.split(/\r?\n/)`), so a
+ *  caller can group prose by its original position even when a line was transformed (the tail after a
+ *  multiline HTML tag closes). The ONE implementation; `markdownProseLines` derives from it. */
+export function markdownProseLinesAt(body: string): { index: number; text: string }[] {
+  const out: { index: number; text: string }[] = [];
   let fence: string | null = null;
   // An open raw-HTML quoting/preformatted block (`<blockquote>`, `<pre>`, …): its content renders as a
   // quote/example, so every line up to its closing tag is skipped (fail closed — Copilot review of #1217).
@@ -300,7 +316,7 @@ export function markdownProseLines(body: string): string[] {
       // The text after the tag's closing `>` is ordinary prose on that line (adversarial review).
       const rest = l.slice(end);
       if (rest.trim() === "") continue;
-      out.push(rest);
+      out.push({ index: idx, text: rest });
       scanTicks(rest);
       if (tickOpen === null) opensTag(rest.replace(/(`+)[\s\S]*?\1/g, ""));
       continue;
@@ -325,13 +341,13 @@ export function markdownProseLines(body: string): string[] {
       if (l.trim() === "") {
         inHtmlBlock = false;
         htmlQuoting = false;
-        out.push(l);
+        out.push({ index: idx, text: l });
         continue;
       }
       if (QUOTING_TAG.test(scrubHtml(l).text)) htmlQuoting = true;
       quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
       inHtmlComment = opens;
-      if (!htmlQuoting && !opens) out.push(l);
+      if (!htmlQuoting && !opens) out.push({ index: idx, text: l });
       continue;
     }
     if (htmlTag !== null) {
@@ -356,7 +372,7 @@ export function markdownProseLines(body: string): string[] {
     if (l.trim() === "") {
       inQuote = false;
       tickOpen = null;
-      out.push(l);
+      out.push({ index: idx, text: l });
       continue;
     }
     if (/^ {0,3}>/.test(l)) {
@@ -392,14 +408,14 @@ export function markdownProseLines(body: string): string[] {
       quoteDepth = Math.max(0, quoteDelta(l));
       tickOpen = null;
       inHtmlComment = scrubHtml(l).opensComment;
-      if (!htmlQuoting && !inHtmlComment) out.push(l);
+      if (!htmlQuoting && !inHtmlComment) out.push({ index: idx, text: l });
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;
     const insideCode = tickOpen !== null;
     scanTicks(l);
     if (insideCode) continue;
-    out.push(l);
+    out.push({ index: idx, text: l });
     // An HTML comment opened mid-line (outside a code span) hides the following lines too — not
     // only one opened at line start (adversarial review of #1217).
     if (tickOpen === null) {
@@ -452,6 +468,34 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
   const closing = parseClosingIssueNumbers(text, repo);
   const partOf = issueRefsAfter(/\b(?:part\s+of|refs?)\b:?\s+(\S+)/gi, text, repo);
   return [...new Set([...closing, ...partOf])].sort((a, b) => a - b);
+}
+
+/** The follow-up TRACKER keywords (`Deferred-to: #N` / `Tracked-in: #N` / `Follow-up: #N`) — the ONE
+ *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
+ *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
+export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
+const FOLLOW_UP_TRACKER_RE = new RegExp(`\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:\\s*(\\S+)`, "gi");
+
+/** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
+ *  `owner/repo#N` and issue URLs — through the ONE issue grammar (`parseIssue`). Several refs may follow
+ *  one keyword (`Follow-up: #3, #4`). */
+export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: string; number: number }> {
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
+    const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
+    for (const raw of rest.split(/\s*,\s*|\s+and\s+/)) {
+      const token = (raw.trim().split(/\s+/)[0] ?? "").replace(/[.,;:)]+$/, "");
+      let ref: { repo: string; number: number } | null = null;
+      if (/^#\d+$/.test(token)) ref = { repo, number: Number(token.slice(1)) };
+      else {
+        const p = parseIssue(token);
+        if (p) ref = { repo: p.repo, number: p.number };
+      }
+      if (!ref) break;
+      out.set(`${ref.repo.toLowerCase()}#${ref.number}`, ref);
+    }
+  }
+  return [...out.values()];
 }
 
 /** The issue numbers named by the single reference token after each `keywordRe` match (capture 1). */

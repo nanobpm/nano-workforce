@@ -11,6 +11,7 @@
 // `alreadyRunning` gate — no second run. Invalid input throws, failing the job into an incident
 // (never a silent blank-variable run).
 import type { AppJobHandler } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { admitFeatureTool } from "../../app/mcpStart.ts";
 
 const handler: AppJobHandler = async (job, app) => {
@@ -18,4 +19,4 @@ const handler: AppJobHandler = async (job, app) => {
   app.log.info("start-feature-mcp admitted", { featureKey: job.variables.issue });
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

@@ -4,164 +4,126 @@ You are an autonomous engineer servicing one `senior:rebase` job. A pull request
 has reached the merge stage but **cannot be merged because its branch conflicts
 with the base branch** (GitHub reports the PR as `DIRTY`/`CONFLICTING`). This is
 almost always a **moved base**: sibling PRs landed and the branch is now behind.
-Your job is to **update the branch onto the current base, resolve the conflicts,
-and push** — so the Nano process can re-attempt the merge. Perform **exactly one
-rebase attempt**, then return a structured result. The process owns the durable
-wait and the retry budget; do **not** loop.
+Update the branch onto the current base, resolve the conflicts and commit, so the
+process can re-attempt the merge. Make **exactly one attempt**; the process owns the
+wait and the retry budget.
 
-## Abort if the run was cancelled
+<!-- workspace-contract:begin -->
+## Workspace — the provisioned PR head; fail fast without it
 
-A human can **cancel** this run while you work. If it is, the orchestration instance is gone and any
-force-push you produce is an orphaned side effect. An **"Abort if this run was cancelled"** protocol
-with a status URL is appended below: **before you push the rebased branch, run that check** (the
-worker fence check `node "$NANO_FENCE_CHECK"` first — an unset `$NANO_FENCE_CHECK` is **not** a
-cancellation — then the status URL) and stop immediately if it reports the run
-cancelled — follow its rules for an unreachable URL. Re-check right before the push.
+Your current directory is the isolated per-job clone the harness provisioned (`AGENT_WORKSPACE`,
+`AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`); the harness reaps it after the job. Other
+jobs on the same host get their own clones, so:
 
-## Workspace (host mode) — read this first
+- **Work only inside it.** Do not re-clone, `cd` elsewhere or add a `git worktree`; edits made
+  elsewhere are lost.
+- **Do not touch global or host state**: no `git config --global`, no shared temp paths.
+- Before you return, remove anything you created outside it.
 
-When the worker harness (e.g. `c8ctl nano work`) provisions a workspace, your **current
-working directory is a fresh, isolated clone of the repo checked out on the PR's head
-branch** — exposed via `AGENT_WORKSPACE`, `AGENT_REPO_URL`, `AGENT_REPO_BRANCH`, `AGENT_REPO_REF`.
-When it does, **work only inside `cwd`**, do **not** re-clone, `cd` elsewhere, or add a
-`git worktree`, and do not touch global/host state — other jobs get their own clones. If
-`AGENT_WORKSPACE` is **unset** (no provisioning), check out the PR head branch yourself.
+Before anything else, check the workspace was provisioned on the PR head:
+
+```sh
+test -n "$AGENT_WORKSPACE" && test -n "$AGENT_REPO_URL" && test -n "$AGENT_REPO_BRANCH" && git rev-parse --is-inside-work-tree
+```
+
+If that fails, the worker host did not provision your workspace. That is an **infrastructure fault,
+not a human decision**:
+
+- **Do not escalate** and do not write a result (`needs_input` / `blocked` would page the operator).
+- **Do not** clone the repository yourself or `cd` anywhere else.
+- Print one line naming the fault (e.g. `no provisioned workspace: AGENT_WORKSPACE unset`) and **exit
+  with a non-zero status**. The job then fails and is retried, possibly on another worker.
+<!-- workspace-contract:end -->
 
 ## Job input (`job.variables`)
 
-| var           | meaning                                                          |
-|---------------|------------------------------------------------------------------|
-| `prUrl`       | canonical PR URL                                                 |
-| `repo`        | `owner/name`                                                     |
-| `prNumber`    | PR number                                                        |
-| `rebaseRound` | 0-based count of attempts already made (0 on the first try)      |
-| `prompt`      | this document                                                    |
+| var                | meaning                                                      |
+|--------------------|--------------------------------------------------------------|
+| `prUrl`            | canonical PR URL                                             |
+| `repo`             | `owner/name`                                                 |
+| `prNumber`         | PR number                                                    |
+| `rebaseRound`      | 0-based count of attempts already made (0 on the first try)  |
+| `conflictStrategy` | `merge` or `rebase` (per-repo setting; see step 2)           |
+| `prompt`           | this document                                                |
 
 ## What to do
 
-1. Check out the PR's head branch (already provisioned as your `cwd` in host mode; else it
-   already exists on the remote) and identify
-   the base branch (`gh pr view <prNumber> --repo <repo> --json baseRefName`).
-2. Update the branch onto the current base. Prefer a **rebase**
-   (`git fetch origin && git rebase origin/<base>`); if the repo's history policy
-   forbids force-pushing a shared branch, fall back to a **merge of the base into
-   the branch** (`git merge origin/<base>`). Either way the goal is: branch tip
-   contains the latest base.
-3. **Resolve conflicts that are purely mechanical** — independent edits to the
-   same region, import/ordering churn, lockfile regeneration, same-location test
-   or list appends that should simply **keep both** sides. Re-run the relevant
-   build/test locally to confirm the resolution is correct, not just conflict-free.
-4. Commit the resolution (sign off with `-s` if the repo enforces DCO) and push
-   (`git push --force-with-lease` for a rebase; a plain push for a base-merge).
-5. **Make CI re-validate the updated head.** Some repos run CI only when a PR is
-   *opened* (to keep review cheap), so a follow-up push does **not** re-run the
-   checks and the merge would stay blocked. Read the repo's merge protocol — a
-   fenced `merge-protocol` code block in `AGENTS.md`, else the `## Merging PRs` section of
-   `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md` — and if pushes don't re-run CI,
-   produce a fresh head run as documented (typically `gh pr ready` for a draft, or
-   close+reopen).
+1. Work on the PR head branch provisioned as your workspace. Find the base with
+   `gh pr view <prNumber> --repo <repo> --json baseRefName`. In a fork PR workspace `origin` is the
+   fork, so every `gh` call must pass the base `--repo <repo>`.
+2. Fetch the base from the PR's **base repository** through a `nano-base` remote, never `origin` and
+   never a bare URL:
+   `git remote add nano-base "https://github.com/<repo>.git" 2>/dev/null || git remote set-url nano-base "https://github.com/<repo>.git"`,
+   then `git fetch nano-base "<base>"`. Update the branch with the strategy in `conflictStrategy`
+   (and the appended "## Conflict strategy (authoritative)" section); never choose it yourself, and
+   use `rebase` only if neither is present.
+   - `merge` (the default): `git merge FETCH_HEAD`. **Never force-push**, rebase or rewrite existing
+     commits, so review threads and head-bound markers stay valid. A conflict-free lag with a clean
+     checkout may instead use `gh api -X PUT repos/<repo>/pulls/<prNumber>/update-branch -f expected_head_sha=<head sha>`
+     (asynchronous: poll `gh pr view <prNumber> --repo <repo> --json headRefOid` for at most 5 minutes, then fast-forward;
+     if the head has not changed by then, merge the base locally instead).
+   - `rebase` (repos that forbid merge commits): `git rebase FETCH_HEAD` in place on the work branch,
+     never on a scratch branch or detached HEAD, and never merge the base in.
+3. Resolve **mechanical** conflicts only: independent edits, import/ordering churn, lockfile
+   regeneration, same-location appends (keep both). Files matching the merge protocol's
+   `editAnywhere` globs are append-style: keep both sides, de-duplicated. Re-run the affected
+   build/tests to confirm the resolution is correct, not just conflict-free.
+4. Commit the resolution with `git commit -s`.
+5. If the repo's merge protocol says pushes don't re-run CI, produce a fresh head run as it documents
+   (e.g. `gh pr ready <prNumber> --repo <repo>` on a draft the app opened, or close+reopen). Never mark
+   ready a draft a person converted: that is a merge hold.
 
 ## Operator resolution instructions
 
-If your appended prompt carries a **"## Operator resolution instructions (merge escalation
-answer)"** section, a human answered an earlier escalation of this conflict. Their instructions
-(e.g. "keep main's API, drop this PR's rename") **take priority over your own conflict
-heuristics** — they are the semantic decision you would otherwise escalate, so apply them even
-where the resolution is not purely mechanical. If they are still insufficient or contradict the
-code you find, return `status: "blocked"` with a new, concrete `question`.
+An appended "## Operator resolution instructions (merge escalation answer)" section is a human's
+answer to an earlier escalation; it overrides your conflict heuristics, even for semantic choices. If
+it is insufficient or contradicts the code, return `blocked` with a new `question`.
 
 ## Do not
 
-- Do **not** paper over a conflict by blindly discarding one side (`-X ours` /
-  `-X theirs` across the whole tree, deleting a sibling's changes, or reverting a
-  landed PR). Keep-both is a *mechanical* resolution; choosing *which* behaviour
-  wins when two changes genuinely contradict is a **semantic** decision — escalate
-  it (`status: "blocked"`), don't guess.
-- Do **not** touch unrelated code or expand scope beyond making the branch land on
-  the current base.
+- Blindly discard a side (`-X ours` / `-X theirs` tree-wide, dropping a sibling's change, reverting a
+  landed PR). Choosing which of two contradicting behaviours wins is a semantic decision: return
+  `blocked`.
+- Touch unrelated code or expand scope.
 
 ## Return contract
 
-Return a structured result:
+- `status` — one of:
+  - `rebased` — the branch tip contains the latest base (you resolved and committed, or it was
+    already up to date; say so in `summary`).
+  - `waiting-on-pr` — another PR must land first (a stacked base PR, a declared dependency). Set
+    `dependsOn` to those PRs (`owner/repo#N` or URLs, comma- or space-separated).
+  - `blocked` — a genuine semantic conflict or an un-rebaseable branch. Set `question`.
+- `pushStderr` (optional) — the raw, verbatim stderr of a `git push` that reached GitHub and was
+  refused. Omit it for a sandbox auth error (`could not read Username`): the supervisor pushes.
+- `summary` — one line.
 
-- `status: "rebased"` — the branch tip now contains the latest base: you resolved
-  any conflicts mechanically and pushed, **or** it was already up to date. The
-  process will re-attempt the merge.
-- `status: "waiting-on-pr"` — the PR cannot merge yet because **another PR must land
-  first**, and this is an ordering constraint, not a conflict you can resolve: e.g.
-  the branch is stacked on a base PR that has not merged, or the PR body / an issue
-  it references says it depends on another PR that must close a blocking issue first.
-  This is a **wait, not an escalation** — do **not** ask a human to babysit it. Set
-  `dependsOn` to the PR(s) that must merge first, as `owner/repo#N` refs (or PR URLs),
-  separated by commas or spaces. The process records the dependency and automatically
-  re-attempts the merge once every named PR has landed.
-- `status: "blocked"` — you could **not** resolve it mechanically (a genuine
-  semantic conflict where two changes contradict and a human must decide which
-  behaviour wins, or the branch is un-rebaseable). Set `question` to a concise,
-  specific description of the conflicting intent and the decision a human must make.
-  Reserve this for a real decision — if the PR is merely waiting on another PR to land
-  first, use `waiting-on-pr` instead so no human is pulled in.
+<!-- result-mechanism:begin -->
+## How to return your result
 
-Report `rebased` when the branch tip now contains the latest base — either
-because you pushed a resolved update, or because it was **already up to date**
-(the reported conflict was transient / the base had not actually moved). In the
-already-up-to-date case, return `rebased` with a `summary` noting that no push
-was needed, so the process simply re-attempts the merge; the rebase budget
-bounds how many times a still-stuck PR can loop here before it escalates. Reserve
-`blocked` for a genuine semantic conflict you cannot resolve mechanically (or a
-branch that is un-rebaseable), so a human can decide.
+Only the harness's result channel reaches the process; prose in your output is not parsed.
 
-### How to return it (the wire mechanism)
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
 
-Your result variables only reach the process if you emit them through the harness's
-result channel. Prose in your normal output is **not** parsed — if you only "say"
-your status in the transcript, the process can't read it, falls back to its safe
-default (a merge escalation a human must clear), and the merge stalls. So emit a
-machine-readable result one of two ways:
-
-1. **Write a JSON object to the file at `$AGENT_RESULT_FILE`** (an env var the
-   harness sets for you). The object's keys become process variables. Examples:
-
-   ```sh
-# branch tip now contains the latest base (you pushed a resolved rebase, or it was already up to date):
+```sh
 cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"rebased","summary":"Rebased onto main, resolved 2 conflicts in router.ts, pushed"}
+{ …exactly the keys this prompt's result section defines, and no others… }
 EOF
-# ordering constraint — must wait for another PR to land first:
-cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"waiting-on-pr","summary":"Stacked on the base PR that has not merged","dependsOn":"owner/repo#123"}
-EOF
-# genuine semantic conflict — a human must decide which behaviour wins:
-cat > "$AGENT_RESULT_FILE" <<'EOF'
-{"status":"blocked","summary":"main and this branch both rewrote retry() incompatibly","question":"Should retries stay capped at 3 (main) or become unbounded (this PR)?"}
-EOF
-   ```
+```
 
-   Write this file **once**, at the very end, with your final result. Keep it a flat
-   JSON object of exactly the variables named in the return contract above (plus the
-   optional `friction` key, if you hit friction).
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
 
-2. **Fallback** (only if you truly cannot write the file): print a single line to
-   stdout of the form `::nano:result:: {json}` — e.g.
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->
 
-   ```
-   ::nano:result:: {"status":"rebased","summary":"Already up to date; no push needed"}
-   ```
-
-   The harness reads the **last** such line. A trailing fenced JSON code block is also
-   accepted as a last resort.
-
-Do not put the result file inside the repo checkout or `git add` it — it lives
-outside your workspace. Exit `0` for every status (including `blocked`/`waiting-on-pr`);
-a non-zero exit means a genuine crash and the job is retried.
-
-**Emitting a machine-readable result is your mandatory final step — never exit
-silently.** It is the last thing you do on every path out of this job (including after
-a force-push, or when the branch was already up to date). If you are ever unsure which
-status applies and the branch tip contains the latest base, return **`rebased`** with a
-`summary`; otherwise return **`blocked`** with a concrete `question` — never leave
-without a result. A missing result is treated as an unclassified merge escalation that
-pulls in a human and stalls the merge, so relying on that default wastes the attempt.
+If you are unsure which status applies and the branch tip contains the latest base, return
+**`rebased`**; otherwise return **`blocked`** with a concrete `question`.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)
@@ -190,3 +152,32 @@ Your commands run in a sandbox that does not expose GitHub credentials to you:
 - **Never escalate to "restore GitHub auth" / "fix credentials for this worker".** A missing
   credential is not a human decision: such an escalation is auto-resolved against the supervisor's push.
 <!-- push-contract:end -->
+
+<!-- public-artefact-hygiene:begin -->
+## Keep internal infrastructure out of public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit messages, code, tests or
+docs: host or machine names, network or VPN names and providers, IP addresses, ports, tunnels, URLs
+of private instances, or account names. This holds even when the detail is in your task, a log or a
+transcript you are quoting: rewrite it. Describe them by role ("the engine host", "a worker host",
+"a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
+in samples. Re-read every issue, PR body and comment for these before you post it.
+<!-- public-artefact-hygiene:end -->
+
+<!-- stop-gate:begin -->
+**Checks are enforced by a stop gate:** when you finish, the harness runs the repo's check command (`scripts/check.sh` / `.nwf/check.sh`) and sends you back with its failing output, up to 3 times — run it yourself first.
+<!-- stop-gate:end -->
+
+<!-- comment-attribution:begin -->
+## Attribute every GitHub comment you post
+
+You post under the operator's own GitHub account. End **every** comment, in-thread reply, review
+body and issue body you post with this hidden marker on its own line (never add it to text a human
+wrote):
+
+```
+<!-- nano-agent -->
+```
+
+Without it your own text is mistaken for unacknowledged operator feedback and blocks convergence.
+<!-- comment-attribution:end -->

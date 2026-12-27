@@ -31,12 +31,17 @@ async function boot(vars: Record<string, unknown>, held: string[] = []) {
       answers.push(v.answer);
       return { status: "converged", summary: "done" };
     },
+    "lock.acquire": () => ({ lockGranted: true }),
+    "lock.release": () => ({}),
+    "pr.issue-claim": () => ({ claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false }),
     "pr.capture-head": () => ({ roundEntryHead: "sha" }),
     "pr.liveness-check": () => ({ prGone: "" }),
     "pr.persist-round": () => ({}),
     "pr.progress-check": () => ({ progressed: true }),
     "pr.converge-gate": () => ({ convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false }),
     "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
+    "pr.scope-rulings": () => ({}),
+    "pr.scope-rulings-check": () => ({}),
     "pr.finalize": () => ({}),
   };
   const register = (type: string) =>

@@ -11,6 +11,7 @@
 import { after, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readFileSync } from "node:fs";
+import { parseScopeRulings, recordScopeRuling, scopeRulingQuestion } from "./scopeRuling.ts";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
@@ -22,12 +23,17 @@ type Responder = Output | Output[] | ((job: Job) => Output);
 const JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
+  "pr.issue-claim",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
   "pr.progress-check",
   "pr.converge-gate",
   "senior:scope-classify",
+  "pr.scope-rulings",
+  "pr.scope-rulings-check",
   "pr.finalize",
   "pr.persist-escalation",
   "pr.answer-escalation",
@@ -36,12 +42,17 @@ const JOB_TYPES = [
 const DEFAULTS: Record<string, Responder> = {
   "senior:pr-review": { status: "converged", summary: "done" },
   "senior:adversarial-review": { adversarialFindings: "" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
   "pr.progress-check": { progressed: true },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
+  "pr.scope-rulings-check": { scopeRulingsChanged: false },
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
@@ -197,7 +208,10 @@ for (const [who, expected] of [["agent", "agent"], ["operator", "operator"]] as 
     assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
     const second = seen["senior:scope-classify"][1];
     assert(second, "the classifier re-runs after the answer");
-    assertEquals(second.scopeAnswer, "MVP scope agreed");
+    assert(typeof second.scopeAnswer === "string" && second.scopeAnswer.startsWith("MVP scope agreed"), "the answer text leads");
+    // The answered ruling keeps its context: the scope question (affected issue + material marker) it decided.
+    assert(second.scopeAnswer.includes("Ruling context"), "the answered ruling carries its question context");
+    assert(second.scopeAnswer.includes("Scope integrity:"), "the decided question rides with the answer");
     assertEquals(second.scopeAnsweredBy, expected);
     assertEquals(second.autoMerge, true, "the classifier sees autoMerge");
   });
@@ -226,7 +240,7 @@ test("#1109: a review agent forging scopeAnsweredBy/scopeAnswer cannot launder a
   assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
   const second = seen["senior:scope-classify"][1];
   assertEquals(second?.scopeAnsweredBy, "agent", "provenance survives intervening agent tasks");
-  assertEquals(second?.scopeAnswer, "MVP scope agreed", "the answer survives intervening agent tasks");
+  assert(second?.scopeAnswer?.startsWith("MVP scope agreed\n\n---\nRuling context"), "the answer and its ruling context survive intervening agent tasks");
 });
 
 for (const forger of ["senior:scope-classify", "senior:pr-review"] as const) {
@@ -269,4 +283,110 @@ test("#1109: a rewordable block followed by a non-rewordable one that OMITS scop
   assertEquals(completions(engine, "persist-escalation-scope"), 1, "the second (non-rewordable) block escalates");
   const esc = seen["pr.persist-escalation"].at(-1);
   assert(String(esc?.question).startsWith("Scope integrity: "), `scope question carries the marker: ${JSON.stringify(esc?.question)}`);
+});
+
+// ── Issue #1704: typed closing-scope requests route through the canonical scope ruling ───────────
+
+for (const [who, expected] of [["operator", "operator"], ["agent", "agent"]] as const) {
+  test(`#1704: a review agent's typed scope request, ${who}-answered, reaches the classifier as a scope answer (scopeAnsweredBy=${expected})`, async () => {
+    const { engine, seen } = await boot({
+      "senior:pr-review": [
+        { status: "needs_input", summary: "scope?", question: "May this keep Closes #1960?", scopeRulingIssue: 1960, scopeRulingRemainder: "three harnesses deferred", scopeRulingEvidence: "harness B\nharness C" },
+        { status: "converged", summary: "done" },
+      ],
+      // Mirrors the real worker's contract: a typed request opens a scope escalation (scopePending).
+      "pr.persist-escalation": (job) => (job.variables.scopeRulingIssue != null ? { escalated: true, scopePending: true, scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null } : { escalated: true }),
+      "pr.answer-escalation": { answeredBy: who },
+    });
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingIssue, 1960, "the typed request reaches persist-escalation");
+    assertEquals(seen["pr.persist-escalation"][0]?.scopeRulingEvidence, "harness B\nharness C");
+    const open = await engine.openUserTasks();
+    assertEquals(open.length, 1);
+    await engine.completeUserTask(open[0].userTaskKey, { answer: "Close it; the rest is a non-goal" });
+    assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+    const cls = seen["senior:scope-classify"][0];
+    assert(cls, "the scope gate evaluates after the ruling");
+    assert(cls.scopeAnswer?.startsWith("Close it; the rest is a non-goal\n\n---\nRuling context"), "the ruling carries its decided question");
+    assertEquals(cls.scopeAnsweredBy, expected, "provenance comes from the completer identity, never text");
+  });
+}
+
+test("#1704: a free-form (untyped) needs_input answer is never promoted to a scope answer", async () => {
+  const { engine, seen } = await boot({
+    "senior:pr-review": [{ status: "needs_input", summary: "?", question: "Can I keep Closes #1960?" }, { status: "converged", summary: "done" }],
+    "pr.answer-escalation": { answeredBy: "operator" },
+  });
+  const open = await engine.openUserTasks();
+  await engine.completeUserTask(open[0].userTaskKey, { answer: "yes" });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["senior:scope-classify"][0]?.scopeAnswer ?? null, null);
+});
+
+// ── Issue #1794: every live ruling reaches the classifier, not just the latest ─────────────────────
+
+test("#1794: sequential operator rulings for two closing issues BOTH reach the classifier (scopeRulings)", async () => {
+  const store: { question: string; answer: string }[] = [];
+  const req = (issue: number) => ({ issue, remainder: `harnesses for #${issue} deferred`, evidence: [`harness for #${issue}`] });
+  const { engine, seen } = await boot({
+    "senior:scope-classify": [
+      { scopeBlocked: true, scopeBlockReason: "1960 partial", scopeRulingIssue: 1960, scopeRulingRemainder: "harnesses for #1960 deferred", scopeRulingEvidence: "harness for #1960" },
+      { scopeBlocked: true, scopeBlockReason: "1961 partial", scopeRulingIssue: 1961, scopeRulingRemainder: "harnesses for #1961 deferred", scopeRulingEvidence: "harness for #1961" },
+      { scopeBlocked: false, scopeBlockReason: "" },
+    ],
+    // Mirrors the real persist-escalation: a typed request renders the canonical marker-carrying question.
+    "pr.persist-escalation": (job) => {
+      const issue = Number(job.variables.scopeRulingIssue);
+      return { escalated: true, scopePending: true, question: scopeRulingQuestion({ repo: "nanobpm/nano-bpm", prNumber: 1984, req: req(issue) }), scopeRulingIssue: null, scopeRulingRemainder: null, scopeRulingEvidence: null };
+    },
+    // Mirrors the real workers: pr.answer-escalation only records the answered escalation (the durable
+    // store); pr.scope-rulings rebuilds the ledger from that store before each classification.
+    "pr.answer-escalation": (job) => {
+      store.push({ question: String(job.variables.question), answer: String(job.variables.answer) });
+      return { answeredBy: "operator" };
+    },
+    "pr.scope-rulings": () => ({ scopeRulings: store.reduce<string | null>((l, r) => recordScopeRuling(l, { ...r, answeredBy: "operator" }) ?? l, null) }),
+  });
+  for (const answer of ["Close #1960, rest is a non-goal", "Close #1961 too"]) {
+    const open = await engine.openUserTasks();
+    assertEquals(open.length, 1, "parks on the scope escalation");
+    await engine.completeUserTask(open[0].userTaskKey, { answer });
+  }
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  const third = seen["senior:scope-classify"][2];
+  assert(third, "the classifier re-runs after the second ruling");
+  const rulings = parseScopeRulings(third.scopeRulings);
+  assertEquals(rulings.map((r) => r.issue), [1960, 1961], "both live rulings, keyed by issue");
+  assertEquals(rulings.map((r) => r.answer), ["Close #1960, rest is a non-goal", "Close #1961 too"]);
+  assert(rulings.every((r) => r.answeredBy === "operator" && r.material !== null), "each keeps its provenance and material fingerprint");
+  assertEquals(completions(engine, "persist-converged"), 1);
+});
+
+test("#1794 review: the classifier reads the LIVE view pr.scope-rulings rebuilds, not the cached process vars", async () => {
+  const { engine, seen } = await boot(
+    { "pr.scope-rulings": { scopeRulings: null, scopeAnswer: null, scopeAnsweredBy: null } },
+    { scopeAnswer: "revoked ruling", scopeAnsweredBy: "operator", scopeRulings: '[{"key":"k","issue":1,"material":"m","answer":"close","answeredBy":"operator","question":"q"}]' },
+  );
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings"][0]?.scopeAnswer, "revoked ruling");
+  const cls = seen["senior:scope-classify"][0];
+  assertEquals(cls?.scopeAnswer ?? null, null);
+  assertEquals(cls?.scopeRulings ?? null, null);
+});
+
+// ── Issue #1821: the ruling set is re-checked at the convergence commit ────────────────────────────
+
+test("#1821: a ruling set that changed after classification re-runs the rebuild + classifier before committing convergence", async () => {
+  const { engine, seen } = await boot({ "pr.scope-rulings-check": [{ scopeRulingsChanged: true }, { scopeRulingsChanged: false }] });
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings-check"].length, 2, "re-checked at each commit attempt");
+  assertEquals(seen["senior:scope-classify"].length, 2, "the classifier re-runs on the changed ruling set");
+  assertEquals(completions(engine, "persist-converged"), 1, "converges once the set is stable");
+});
+
+test("#1821: an unchanged ruling set commits convergence without re-classifying", async () => {
+  const { engine, seen } = await boot({});
+  assertThatInstance(engine, byProcessId("convergence-loop")).hasNoIncident();
+  assertEquals(seen["pr.scope-rulings-check"].length, 1);
+  assertEquals(seen["senior:scope-classify"].length, 1);
+  assertEquals(completions(engine, "persist-converged"), 1);
 });

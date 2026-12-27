@@ -146,3 +146,8 @@
 .nwf-bulk-msg { color:var(--nano-danger, #c0392b); }
 .nwf-bulkbar[hidden] { display:none; }
 input.nwf-select { margin-right:.4rem; vertical-align:middle; }
+
+/* Running version next to the nav title (issue #1719; pages/app.js). */
+.nwf-version { margin-left:.5rem; font-size:.75rem; color:var(--nano-text-muted); text-decoration:none; font-variant-numeric:tabular-nums; }
+.nwf-version:hover { text-decoration:underline; }
+.nwf-version-floating { position:fixed; left:.75rem; bottom:.75rem; z-index:50; }

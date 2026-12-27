@@ -110,7 +110,11 @@ export function featurize(text: string, dim: number, ngram: 1 | 2): Float64Array
   const toks = tokenize(text);
   const add = (feature: string): void => {
     const idx = fnv1a(feature, 0) % dim;
-    const sign = fnv1a(feature, 0x9e3779b1) & 1 ? 1 : -1;
+    // Take the sign from the TOP bit of an independently-seeded hash (#1231). FNV-1a's prime is odd,
+    // so its LOW bit is a pure parity of the input bytes, identical for every seed up to a constant —
+    // `& 1` made the sign a function of `idx & 1` for any even `dim`, so colliding features shared one
+    // sign and the bias cancellation signed hashing exists for never happened.
+    const sign = fnv1a(feature, 0x9e3779b1) >>> 31 ? 1 : -1;
     vec[idx] += sign;
   };
   for (let i = 0; i < toks.length; i++) {

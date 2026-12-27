@@ -17,18 +17,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { EngineClient } from "@nanobpm/urban";
 import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generated/api-io.d.ts";
+import { agentQueueLimit } from "./agentBudgets.ts";
 import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
-import { redactConnectorValue } from "./deliveryGraph.ts";
-import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId } from "./deliveryGraphCompiler.ts";
+import { isConvergeTarget } from "./convergeTargets.ts";
+import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
+import { analyzeExclusiveTopology, closingIssuesOf, deliveryNodeFacts, exclusiveSplitNodes, redactConnectorValue, resolveDeliveryFrom } from "./deliveryGraph.ts";
+import { AGENT_REPO_SPEC_HEADER, AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_TERMINAL_SUCCESS_STATUSES, agentEnrollmentTarget, assertNever, compileDeliveryGraph, DELIVERY_GRAPH_PROCESS_ID, DELIVERY_NODE_DEFAULT_TIMEOUT, PR_RECONCILE_FIELDS, PR_RECONCILE_PLACEHOLDER, producerGuardFacts, redactFreeText, redactProbeTargetForDisplay, requiredEmitsByNodeId, skipNullableEmits } from "./deliveryGraphCompiler.ts";
 import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { parsePr } from "./prParse.ts";
+import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
-import { DEFAULT_EVERY_MS, msToIsoDuration, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
+import { DEFAULT_PROBE_POLL_EVERY, parseProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
 import { agentNodeRepoEnvelope, flattenAgentTaskEnvelope, isResolvableRepo, RepoEnvelopeConflictError, RepoEnvelopeUnresolvedError, runScopedBranch } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
+import { normaliseRepo } from "./repoLockStore.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** The content digest of a compiled graph — `sha256(semanticBpmn)[:12]` — the single source of truth
@@ -59,12 +66,20 @@ export interface DeliveryRunTimeouts {
   escalationSlaTimeout?: string;
   /** `wait` gate retry cadence owned by the engine. */
   probePollEvery?: string;
+  /** Bound on an agent step's repo-lock wait before it raises the lock-drain escalation (issue #1362);
+   *  seeded as the run-root `lockDrainTimeout` (default {@link LOCK_DRAIN_TIMEOUT}, as feature runs). */
+  lockDrainTimeout?: string;
   /** Optional explicit assignee for `human` nodes + escalation tasks (else candidate-group routed). */
   escalationAssignee?: string | null;
+  /** Optional candidate group for the run's escalation tasks (issue #1189), seeded as the run-root
+   *  `escalationCandidateGroup` the canonical candidateGroups FEEL reads (absent → `operators`). */
+  escalationCandidateGroup?: string | null;
   /** Opt-in escalation steward (issue #889): when true, this run's escalations (human nodes, service
    * node escalation twins, and any `converge*` connector's enrolled PR) become eligible for steward
    * auto-resolution. Seeded as a run-root variable and persisted on the `delivery_graph_runs` row. */
   autoResolveEscalations?: boolean;
+  /** Where the resolved opt-in came from (issue #1357); the dispatch door resolves it. */
+  autoResolveEscalationsSource?: "explicit" | "default";
 }
 
 export interface DeliveryRunOptions extends DeliveryRunTimeouts {
@@ -112,12 +127,15 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
    * is not set, every `agent` node must resolve a repository (its own or the run-level fallback) and an
    * unresolved node is a hard launch failure, not a silent no-envelope fallback. */
   repoless?: boolean;
+  /** Opt-in activation guidance (issue #1562): per agent node, the advisory text to append to its
+   * seeded `appendPrompt` ("" for none). Absent (the default) leaves every prompt unchanged. */
+  activationGuidance?: (nodeId: string, repo: string | null, element: string) => { text: string };
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "escalationAssignee" | "autoResolveEscalations">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "lockDrainTimeout" | "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
-  probePollEvery: msToIsoDuration(DEFAULT_EVERY_MS),
+  probePollEvery: DEFAULT_PROBE_POLL_EVERY,
   escalationSlaTimeout: "P1D",
 };
 
@@ -129,10 +147,251 @@ const EMPTY_REQUIRED_EMITS: ReadonlySet<string> = new Set<string>();
  * union mirrored by the compiler's `ioMappingLines` — the two must agree on field names (a drift here
  * silently seeds `null` into a node body), so both derive from the same node kinds. */
 type NodeInput =
-  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; enrollment?: { target: string; dedupeKey: string } }
-  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string }
+  | { jobType: string; appendPrompt: string; timeout: string; slaCheckEvery: string; queueWait: string; lock: AgentStepLock; claim?: AgentStepClaim; enrollment?: { target: string; dedupeKey: string; runKey: string } }
+  | { gateKey: string; probe: unknown; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean }
   | { escalationSlaTimeout: string; escalationAssignee: string | null; prompt: string; nodeId: string; emits: DeliveryFact[] }
-  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string };
+  | { target: string; dedupeKey: string | null; payload: Record<string, unknown> | null; timeout: string; handoffLocks?: HandoffLock[]; targetRepo?: string | null };
+
+/** The ONE rule for the repository a `converge*` connector's PR lives in (issue #1189 review): a literal
+ *  `owner/name#N` / PR URL is its own repository; a late-bound PR bound to the producer's CANONICAL `pr`
+ *  fact (`<node>.pr`) is the producer agent's checkout repository (where it opens the PR — the post-push
+ *  reconcile refuses an agent-reported PR in any other repository); anything else is UNRESOLVED (`null`).
+ *  Shared by the dispatch write-access scope and the seeded `targetRepo` the cancel door checks. */
+export function convergeConnectorRepo(payloadPr: unknown, producerRepo: (nodeId: string) => string | null): string | null {
+  const raw = typeof payloadPr === "string" ? payloadPr.trim() : "";
+  const literal = parsePr(raw)?.repo ?? null;
+  if (literal !== null) return literal;
+  const dot = raw.lastIndexOf(".");
+  return dot > 0 && raw.slice(dot + 1) === "pr" ? producerRepo(raw.slice(0, dot)) : null;
+}
+
+/** A hold-to-end agent step's repo lock a downstream converge connector releases once its PR enrollment
+ * is durable (issue #1372): the enrolled PR run is then the repo's in-flight holder (`implicitHolders`),
+ * so protection transfers to the tracked PR with no gap and the step's hold no longer outlives it. */
+export interface HandoffLock {
+  repo: string;
+  runKey: string;
+}
+
+/** The repo lock an `agent` step takes (issue #1348): the step's resolved repository (null for a
+ * `repoless` run or an unresolvable cell — no lock) and its node-qualified lock run key. The compiled
+ * lock scaffold reads both from `nodeInputs.<el>.lock`. */
+export interface AgentStepLock {
+  repo: string | null;
+  runKey: string;
+  /** Keep the shared hold past the step's own completion (PR #1363 review): the step feeds a downstream
+   * `connector[converge*]` that enrolls its PR, so releasing at the step's end would leave the repo with
+   * no holder until enrollment and let a queued exclusive run in. The connector releases it once the
+   * enrollment is durable (issue #1372 hand-off); the graph's terminal reconciliation
+   * (`pollDeliveryGraphPhase`) or the cancel door is the backstop. */
+  holdToEnd: boolean;
+  /** The `isoDuration`-normalised drain bound on this step's lock wait (issue #1362), read by the compiled
+   *  `<el>_ldBe` timer from here rather than a bare variable an agent emit could shadow. */
+  drainTimeout: string;
+}
+
+/** One issue an `agent` step claims (issue #1668): the repository, the number, and `owner/repo#N`. */
+export interface AgentStepClaimTarget {
+  repo: string;
+  issueNumber: number;
+  issue: string;
+}
+
+/** The issue-assignment claims an `agent` step takes before its first job (issues #1668, #1795): EVERY
+ * distinct issue its instruction CLOSES (via the ONE closing grammar, {@link closingIssuesOf}) — absent
+ * when it closes none, so the compiled `<el>_claim` gate skips. The compiled scaffold runs one
+ * `issue-claim-gate` call per entry of `targets` (a multi-instance call activity), so each held target
+ * raises its own lock-warning escalation. `repo`/`issueNumber`/`issue` mirror the FIRST target.
+ * `runKey` is the claim ledger's run key, the step's node-qualified lock key, so the poller's run-ended
+ * release resolves every target through its graph run. The compiled claim scaffold reads it from
+ * `nodeInputs.<el>.claim`. */
+export interface AgentStepClaim extends AgentStepClaimTarget {
+  targets: AgentStepClaimTarget[];
+  runKey: string;
+}
+
+/** The claim seed for an agent step whose instruction is `prompt` (issues #1668, #1795). A bare `#N`
+ * resolves against the step's repository. */
+export function agentStepClaim(prompt: string, repo: string | null | undefined, runKey: string, element: string): { claim?: AgentStepClaim } {
+  const targets = closingIssuesOf(prompt, repo).map((t) => ({ repo: t.repo, issueNumber: t.number, issue: `${t.repo}#${t.number}` }));
+  const first = targets[0];
+  if (!first) return {};
+  return { claim: { ...first, targets, runKey: agentStepLockRunKey(runKey, element) } };
+}
+
+/** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
+ * steps whose repo lock must be held until the graph ends rather than released at the step's end. */
+export function agentsFeedingConvergeConnector(graph: Pick<DeliveryGraph, "nodes" | "edges">): Set<string> {
+  const converge = new Set(graph.nodes.filter((n) => n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())).map((n) => n.id));
+  const agents = new Set(graph.nodes.filter((n) => n.kind === "agent").map((n) => n.id));
+  const out = new Set<string>();
+  // Resolve `from` with the validator's canonical rule (a node id may contain dots; a fact cannot) —
+  // never split on the first dot, which maps `open.impl.pr` to `open`.
+  const nodeFacts = deliveryNodeFacts(graph);
+  for (const e of graph.edges ?? []) {
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    if (agents.has(from) && converge.has(String(e.to))) out.add(from);
+  }
+  return out;
+}
+
+/** The hold-to-end agent locks each converge connector takes over (issue #1372), keyed by connector node
+ * id. A connector hands off ONLY the hold of the producer whose PR it actually enrolls — its effective
+ * binding under the ONE canonical {@link resolveConvergePr} rule (as `completionPolicyErrors` derives it),
+ * so a connector selecting another producer's PR never frees an unrelated step's hold (PR #1788 review).
+ * A literal or ambiguous binding hands off nothing: that step keeps its hold to the graph's end. */
+export function convergeHandoffLocks(
+  graph: Pick<DeliveryGraph, "nodes" | "edges">,
+  holdToEnd: ReadonlySet<string>,
+  lockRepoByNodeId: ReadonlyMap<string, string | null>,
+  lockRunKeyOf: (nodeId: string) => string,
+): Map<string, HandoffLock[]> {
+  const nodeFacts = deliveryNodeFacts(graph);
+  const converge = new Map<string, unknown>();
+  for (const n of graph.nodes) {
+    if (n.kind === "connector" && isConvergeTarget(String(n.connector?.target ?? "").trim())) {
+      converge.set(n.id, n.connector?.payload?.pr);
+    }
+  }
+  const bound = new Map<string, BoundFact[]>();
+  for (const e of graph.edges ?? []) {
+    const to = String(e.to);
+    if (!converge.has(to)) continue;
+    const { nodeId, fact } = resolveDeliveryFrom(String(e.from), nodeFacts);
+    if (fact === undefined) continue; // an un-faceted edge threads no bound fact at runtime
+    const list = bound.get(to) ?? [];
+    list.push({ from: nodeId, name: fact, value: { producer: nodeId } });
+    bound.set(to, list);
+  }
+  const out = new Map<string, HandoffLock[]>();
+  for (const [connectorId, payloadPr] of converge) {
+    const facts = bound.get(connectorId) ?? [];
+    const selected = resolveConvergePr(payloadPr, facts);
+    const hit = facts.find((b) => b.value === selected);
+    // Only the producer's CANONICAL `pr` fact is the PR it opened (as `completionPolicyErrors` requires);
+    // an alternate PR-valued fact (e.g. `a.otherPr`) enrolls some other PR, so it frees nobody's hold.
+    const producer = hit !== undefined && hit.name === "pr" ? hit.from : undefined;
+    if (producer === undefined || !holdToEnd.has(producer)) continue;
+    const repo = lockRepoByNodeId.get(producer) ?? null;
+    if (repo === null) continue;
+    out.set(connectorId, [{ repo, runKey: lockRunKeyOf(producer) }]);
+  }
+  return out;
+}
+
+/** Narrowed deadlock guard (issue #1372, PR #1788 review): with the connector hand-off a hold-to-end step
+ * A frees its lock when a connector enrolling A's PR runs — so the graph still deadlocks when another
+ * agent B locking the SAME repo must finish before EVERY such releaser (e.g. fan-in `A.pr → C`, `A → B`,
+ * `B → C`): a queued exclusive (writer priority) blocks B while A still holds. A step with no releaser
+ * (an un-bound feed) keeps its hold to the graph's end, so ANY same-repo agent downstream of it
+ * deadlocks the same way. Reject both shapes at submit. Repos compare on the lock store's canonical key. */
+export function holdToEndDeadlocks(
+  graph: Pick<DeliveryGraph, "nodes" | "edges">,
+  holdToEnd: ReadonlySet<string>,
+  lockRepoByNodeId: ReadonlyMap<string, string | null>,
+  releasersOf: ReadonlyMap<string, readonly string[]>,
+): { path: string; message: string }[] {
+  const nodeFacts = deliveryNodeFacts(graph);
+  const next = new Map<string, Set<string>>();
+  const prev = new Map<string, Set<string>>();
+  const resolved: { fromNode: string; to: string; when?: unknown; default?: unknown }[] = [];
+  for (const e of graph.edges ?? []) {
+    const from = resolveDeliveryFrom(String(e.from), nodeFacts).nodeId;
+    const to = String(e.to);
+    resolved.push({ fromNode: from, to, when: e.when, default: e.default });
+    const set = next.get(from) ?? new Set<string>();
+    set.add(to);
+    next.set(from, set);
+    const ps = prev.get(to) ?? new Set<string>();
+    ps.add(from);
+    prev.set(to, ps);
+  }
+  // The compiler's join semantics (PR #1788 review): a fan-in compiles to a PARALLEL AND-join — it runs
+  // only after EVERY producer completes — unless the shared topology marks it an exclusive (first-token)
+  // merge. Derived from the ONE `analyzeExclusiveTopology` the compiler uses, so the two never drift.
+  const nodeIds = (graph.nodes ?? []).map((n) => String(n.id));
+  const forwardAdj = new Map<string, string[]>(nodeIds.map((id) => [id, [...(next.get(id) ?? [])]]));
+  const { mergeNodes } = analyzeExclusiveTopology(nodeIds, forwardAdj, exclusiveSplitNodes(resolved));
+  /** Nodes that can only start after some node of `stop` has completed: `stop` itself, an AND-join with
+   *  ANY such producer, or any other node all of whose producers are such nodes. */
+  const after = (stop: ReadonlySet<string>): Set<string> => {
+    const out = new Set<string>(stop);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const id of nodeIds) {
+        if (out.has(id)) continue;
+        const ps = [...(prev.get(id) ?? [])];
+        if (ps.length === 0) continue;
+        const andJoin = ps.length > 1 && !mergeNodes.has(id);
+        if (andJoin ? ps.some((p) => out.has(p)) : ps.every((p) => out.has(p))) {
+          out.add(id);
+          changed = true;
+        }
+      }
+    }
+    return out;
+  };
+  const reach = (start: string): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...(next.get(start) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id)) continue;
+      seen.add(id);
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+    return seen;
+  };
+  // Every node reachable from `start` along a path that does NOT pass through a node of `stop`: a
+  // same-repo step reachable this way can run while A still holds (a default/parallel branch that
+  // bypasses every releaser), so it can be blocked by a queued exclusive.
+  const reachAvoiding = (start: string, stop: ReadonlySet<string>): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...(next.get(start) ?? [])];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (id === undefined || seen.has(id) || stop.has(id)) continue;
+      seen.add(id);
+      for (const n of next.get(id) ?? []) stack.push(n);
+    }
+    return seen;
+  };
+  const errors: { path: string; message: string }[] = [];
+  for (const a of holdToEnd) {
+    const repo = lockRepoByNodeId.get(a) ?? null;
+    if (repo === null) continue;
+    const lockKey = normaliseRepo(repo);
+    const releasers = releasersOf.get(a) ?? [];
+    // Gated behind a releaser: a node that cannot start until some releaser of A completed (incl. via a
+    // mandatory AND-join) cannot run while A still holds, nor gate that releaser.
+    const gated = after(new Set(releasers));
+    const beforeRelease = reachAvoiding(a, gated);
+    for (const [b, other] of lockRepoByNodeId) {
+      if (b === a || other === null || normaliseRepo(other) !== lockKey) continue;
+      const fromB = reach(b);
+      // Fail closed (PR #1788 review): B (not upstream of A) deadlocks if it can run while A still holds —
+      // reachable from A on a path bypassing every releaser (a default/parallel branch) — or if it can gate
+      // ANY releaser (fan-in, or one of several parallel release paths).
+      const blocking = !fromB.has(a) && !gated.has(b) && (beforeRelease.has(b) || releasers.some((c) => fromB.has(c)));
+      if (!blocking) continue;
+      errors.push({
+        path: `nodes.${b}`,
+        message:
+          releasers.length === 0
+            ? `repo-lock deadlock: agent step "${b}" locks ${repo} downstream of "${a}", which feeds a converge connector that does not enroll its PR, so "${a}" holds its ${repo} lock until the graph ends; a queued exclusive run would block "${b}" forever (issue #1372). Bind the connector to "${a}.pr", split the graph or target a different repository.`
+            : `repo-lock deadlock: agent step "${b}" locks ${repo} and must finish before the converge connector that releases "${a}"'s ${repo} hold; a queued exclusive run would block "${b}" forever (issue #1372). Split the graph or target a different repository.`,
+      });
+    }
+  }
+  return errors;
+}
+
+/** The node-qualified repo-lock run key of a graph `agent` step (issue #1348) — the ONE derivation the
+ * seed and the tests share. Scoped by the run key + element, so two steps of one graph hold separate
+ * (shared) rows and never block each other. */
+export function agentStepLockRunKey(runKey: string, element: string): string {
+  return `${runKey}:${element}:lock`;
+}
 
 /** The result of compiling + preparing a graph for deployment: the content-addressed process id, the
  * deployable BPMN (base id rewritten), and the seeded `nodeInputs` map — everything `runDeliveryGraph`
@@ -201,7 +460,7 @@ export async function prepareDeliveryGraph(
   // relaunch of a finished run. Generated branches AND agent enrollment dedupe keys derive from it, so a
   // finished run's relaunch never collides with the earlier execution's branch or delivered ledger row.
   const executionScope = options.branchScope?.trim() || freshBranchScope(runKey);
-  const bpmn = injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope);
+  const bpmn = injectPrReconcileSpecs(injectAgentRepoEnvelopes(rewriteProcessId(compiled.bpmn, processDefinitionId), graph, options, executionScope), graph, options, executionScope);
   // Normalize the run-level timeouts through isoDuration so a programmatic caller that bypasses the
   // OpenAPI/door validators cannot bake a malformed or lower-case duration into a BPMN timer FEEL —
   // isoDuration canonicalizes case and falls back to the default on a malformed/blank value.
@@ -210,19 +469,64 @@ export async function prepareDeliveryGraph(
     probeTimeout: isoDuration(options.probeTimeout, DEFAULTS.probeTimeout),
     probePollEvery: isoDuration(options.probePollEvery, DEFAULTS.probePollEvery),
     escalationSlaTimeout: isoDuration(options.escalationSlaTimeout, DEFAULTS.escalationSlaTimeout),
+    // Issue #1362: the agent steps' repo-lock drain bound, seeded per step in `nodeInputs.<el>.lock`.
+    lockDrainTimeout: isoDuration(options.lockDrainTimeout, LOCK_DRAIN_TIMEOUT),
     escalationAssignee: options.escalationAssignee ?? null,
   };
+  // Whether the run-level cadence is the built-in default (no valid dispatch override), so progress can
+  // report default provenance from the seed rather than infer it from the duration (issue #1080).
+  const probePollEveryDefaulted = isoDuration(options.probePollEvery, "") === "";
   const elementByNodeId = new Map(compiled.resolved.nodes.map((n) => [n.id, n.element]));
   // Required-emit subset per node (#761), derived from the SAME canonical `resolved.edges` the compiler's
   // `requiredEmitsByElement` gate uses — via the ONE shared {@link requiredEmitsByNodeId} derivation,
   // which also counts the converge/merge enrollment as a required consumer of `pr` (#962), so the
   // prompt can never omit a requirement the compiled gate enforces.
   const requiredByNodeId = requiredEmitsByNodeId(graph.nodes, compiled.resolved.edges);
+  // Issue #1348: each agent step locks its EFFECTIVE repository (the SAME resolution the envelope
+  // injection uses); a `repoless` run, or a cell with no usable repository, takes no lock.
+  const lockRepoByNodeId = new Map<string, string | null>(
+    resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, options.repoless !== true && isResolvableRepo(r.repository) ? r.repository : null]),
+  );
+  // Issue #1668: the repository a bare `#N` close resolves against — the step's EFFECTIVE repository
+  // even on a `repoless` run (which takes no lock, but still claims the issue it closes).
+  const claimRepoByNodeId = new Map<string, string | null>(resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, isResolvableRepo(r.repository) ? r.repository : null]));
+  const holdToEnd = agentsFeedingConvergeConnector(graph);
+  // Issue #1372: a converge connector releases its feeding steps' holds once its enrollment is durable.
+  const lockRunKeyOfNode = (id: string) => agentStepLockRunKey(runKey, elementByNodeId.get(id) ?? id);
+  const handoffLocks = convergeHandoffLocks(graph, holdToEnd, lockRepoByNodeId, lockRunKeyOfNode);
+  const releasersOf = new Map<string, string[]>();
+  for (const id of holdToEnd) {
+    const key = lockRunKeyOfNode(id);
+    releasersOf.set(id, [...handoffLocks].filter(([, ls]) => ls.some((l) => l.runKey === key)).map(([c]) => c));
+  }
+  const holdDeadlocks = holdToEndDeadlocks(graph, holdToEnd, lockRepoByNodeId, releasersOf);
+  if (holdDeadlocks.length > 0) return { ok: false, errors: holdDeadlocks };
+  const nodeFacts = deliveryNodeFacts(graph);
   const nodeInputs: Record<string, NodeInput> = {};
   for (const node of graph.nodes) {
     const element = elementByNodeId.get(node.id);
     if (element === undefined) continue; // unreachable — resolved covers every node — but keep total.
-    nodeInputs[element] = buildNodeInput(node, { runKey, executionScope, element, ...timeouts, requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS });
+    nodeInputs[element] = buildNodeInput(node, {
+      runKey,
+      executionScope,
+      element,
+      ...timeouts,
+      probePollEveryDefaulted,
+      requiredEmits: requiredByNodeId.get(node.id) ?? EMPTY_REQUIRED_EMITS,
+      skipNullable: skipNullableEmits(node, graph.nodes, compiled.resolved.edges, nodeFacts),
+      lockRepo: lockRepoByNodeId.get(node.id) ?? null,
+      lockHoldToEnd: holdToEnd.has(node.id),
+      claimRepo: claimRepoByNodeId.get(node.id) ?? null,
+      handoffLocks: handoffLocks.get(node.id),
+      targetRepo: node.kind === "connector" && isConvergeTarget(String(node.connector?.target ?? "").trim()) ? convergeConnectorRepo(node.connector?.payload?.pr, (id) => lockRepoByNodeId.get(id) ?? null) : undefined,
+      guardFacts: producerGuardFacts(node.id, compiled.resolved.edges, nodeFacts),
+    });
+    const seededInput = nodeInputs[element];
+    if (node.kind === "agent" && options.activationGuidance && seededInput && "appendPrompt" in seededInput) {
+      // Seeded once per delivery into the BASELINE `nodeInputs.<el>.appendPrompt`, so every retry of the
+      // node re-derives the same prompt (stable exposure). Appended last: it never edits a contract.
+      seededInput.appendPrompt += options.activationGuidance(node.id, lockRepoByNodeId.get(node.id) ?? null, element).text;
+    }
   }
   return {
     ok: true,
@@ -310,6 +614,11 @@ async function deployAndStart(
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).
     autoResolveEscalations: options.autoResolveEscalations === true,
+    autoResolveEscalationsSource: options.autoResolveEscalationsSource ?? "explicit",
+    ...(options.escalationCandidateGroup?.trim() ? { escalationCandidateGroup: options.escalationCandidateGroup.trim() } : {}),
+    // Seed the submitter assignee at the run root too (issue #1189) so agent / connector / wait-node
+    // escalations inherit it, not only `human` nodes whose inputs copy it explicitly.
+    ...(options.escalationAssignee?.trim() ? { escalationAssignee: options.escalationAssignee.trim() } : {}),
   };
   const { processInstanceKey } = await engine.createInstance({ processDefinitionId, variables: seeded });
   // The engine can yield a numeric key; `DeliveryRunHandle.processInstanceKey` is typed `string` and
@@ -412,6 +721,32 @@ function xmlAttr(value: string): string {
  *   • On a non-`repoless` run, ANY agent cell that resolves to no repository throws
  *     `RepoEnvelopeUnresolvedError` (never a silent launch-dir share).
  * On a `repoless` run every marker is stripped (no envelope — the conscious checkout-less opt-out). */
+/** The deterministic, run-scoped isolation branch of an agent cell (issues #776/#1175) — the ONE
+ * derivation the harness envelope's `branch.create` AND the post-push PR reconcile (#1201) share. */
+export function agentCellBranch(nodeId: string | null, runKey: string): string | null {
+  const derivedBranch = nodeId ? `feat/${nodeId}` : null;
+  // Validate the node-derived ref, then scope it to this run (issue #1175).
+  const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
+  return scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
+}
+
+/** Issue #1201: resolve each `__prReconcile.<field>:<nodeId>` literal the compiler emits on a cell's
+ * post-push PR reconcile step into the cell's EFFECTIVE repo / base / run-scoped branch — the same
+ * values the cell's harness envelope carries. A repoless run (or an unresolvable value) resolves to
+ * the empty string, on which the reconcile passes the agent's result through unchanged. */
+function injectPrReconcileSpecs(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
+  const repoless = options.repoless === true;
+  const resolved = new Map(resolveAgentNodeRepos(graph, options).map((r) => [r.nodeId, r]));
+  const re = new RegExp(`${PR_RECONCILE_PLACEHOLDER.replace(/[.]/g, "\\.")}\\.(${PR_RECONCILE_FIELDS.join("|")}):([A-Za-z_][A-Za-z0-9_.-]*)`, "g");
+  return bpmn.replace(re, (_m, field: string, nodeId: string) => {
+    const r = resolved.get(nodeId);
+    if (repoless || r === undefined) return "";
+    const value = field === "repo" ? r.repository : field === "base" ? r.baseBranch : agentCellBranch(nodeId, runKey);
+    // Values are `owner/repo` / branch names; refuse anything that could break the FEEL string or XML.
+    return value !== null && /^[A-Za-z0-9_./-]+$/.test(value) ? value : "";
+  });
+}
+
 function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: DeliveryRunOptions, runKey: string): string {
   const repoless = options.repoless === true;
   const runRepo = trimOrNull(options.repository);
@@ -446,7 +781,7 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     const effBase = trimOrNull(declared.baseBranch) ?? runBase;
     // The deterministic per-node isolation branch (issue #776): the harness cuts `feat/<node.id>` itself
     // so a cell can never leave its agent committing on the checked-out base branch (a non-ff push that
-    // strands the run — merlin job 20974). The node id rides the marker so it survives into this
+    // strands the run — job 20974). The node id rides the marker so it survives into this
     // per-block rewrite; delivery-graph agent cells are single-instance, so the static per-node branch
     // never collides across siblings. Omitted when the marker predates the id (a blank id degrades to the
     // pre-#776 agent-cuts-its-own-branch behaviour rather than an ill-formed `feat/`).
@@ -456,11 +791,7 @@ function injectAgentRepoEnvelopes(bpmn: string, graph: DeliveryGraph, options: D
     // launch/checkout failure. Validate the DERIVED branch with the same `isPlausibleBranchName` gate the
     // dispatch doors use and degrade to null (the pre-#776 agent-cuts-its-own-branch behaviour) rather
     // than emit an unusable branch.create.
-    const nodeId = trimOrNull(declared.nodeId);
-    const derivedBranch = nodeId ? `feat/${nodeId}` : null;
-    // Validate the node-derived ref, then scope it to this run (issue #1175).
-    const scoped = derivedBranch !== null && isPlausibleBranchName(derivedBranch) ? runScopedBranch(derivedBranch, runKey) : null;
-    const branchCreate = scoped !== null && isPlausibleBranchName(scoped) ? scoped : null;
+    const branchCreate = agentCellBranch(trimOrNull(declared.nodeId), runKey);
     // The unresolved invariant above guarantees a resolvable repo here on a non-repoless run.
     const envelope = agentNodeRepoEnvelope(effRepo ?? "", effBase, branchCreate);
     const flat = flattenAgentTaskEnvelope(envelope);
@@ -628,7 +959,7 @@ const PRODUCER_STATUS_SEMANTICS: Readonly<Record<string, string>> = {
  * accepted alias silently drops out instead of contradicting the accepted list. */
 const PRODUCER_REJECTED_STATUS_EXAMPLES: readonly string[] = ["in_progress", "failed", "partial", "success"];
 
-export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): string {
+export function renderProducerContract(requiredEmits: readonly DeliveryFact[], skipNullable: readonly DeliveryFact[] = [], skipRequiredRouting: readonly DeliveryFact[] = []): string {
   const list = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => `\`${s}\``).join(", ");
   const semantics = AGENT_TERMINAL_SUCCESS_STATUSES.map((s) => {
     const doc = PRODUCER_STATUS_SEMANTICS[s];
@@ -670,6 +1001,31 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
       "",
       ...requiredEmits.map((f) => `- \`${f.name}\``),
     );
+    // Issue #1028 (PR #1302 review): mirror the gate's skip exemption EXACTLY (same `skipNullableEmits`
+    // source), so the agent is never told to fabricate a value the gate would accept as null.
+    if (skipNullable.length > 0) {
+      lines.push(
+        "",
+        `Exception — ONLY when your \`status\` is \`skipped\` (nothing to do, so no PR was opened), you may`,
+        "return these as `null` (or omit them); every OTHER status must populate them non-null:",
+        "",
+        ...skipNullable.map((f) => `- \`${f.name}\``),
+      );
+    }
+  }
+  // Issue #1402: a routing fact this node's outgoing guards split on is optional on a normal outcome
+  // (omit ⇒ default branch), but the gate REQUIRES it non-null on a `skipped` outcome (a null guard fact
+  // strands a skipped run at the split). Name exactly those facts — derived from the SAME
+  // `producerGuardFacts` source the compiled gate uses — so a skipping agent is never parked on a
+  // producer-contract escalation for a field the prompt never asked for.
+  if (skipRequiredRouting.length > 0) {
+    lines.push(
+      "",
+      `When your \`status\` is \`skipped\`, you MUST still populate these routing facts non-null (a skip`,
+      "does NOT exempt them — the graph cannot route a skipped result without them):",
+      "",
+      ...skipRequiredRouting.map((f) => `- \`${f.name}\``),
+    );
   }
   return lines.join("\n");
 }
@@ -679,7 +1035,7 @@ export function renderProducerContract(requiredEmits: readonly DeliveryFact[]): 
  * subProcess ioMapping pulls. Total over the closed kind set. */
 function buildNodeInput(
   node: DeliveryNode,
-  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; escalationSlaTimeout: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string> },
+  ctx: { runKey: string; executionScope: string; element: string; nodeTimeout: string; probeTimeout: string; probePollEvery: string; probePollEveryDefaulted: boolean; escalationSlaTimeout: string; lockDrainTimeout?: string; escalationAssignee: string | null; requiredEmits: ReadonlySet<string>; skipNullable?: ReadonlySet<string>; lockRepo?: string | null; lockHoldToEnd?: boolean; handoffLocks?: HandoffLock[]; targetRepo?: string | null; guardFacts?: ReadonlySet<string>; claimRepo?: string | null },
 ): NodeInput {
   switch (node.kind) {
     case "agent": {
@@ -711,9 +1067,9 @@ function buildNodeInput(
       // inherits the run's escalation-steward opt-in the same way an authored converge connector does
       // (the worker resolves it from the durable `delivery_graph_runs` row, issue #889).
       const enrollmentTarget = agentEnrollmentTarget(node.agent);
-      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment` } } : {};
+      const enrollment = enrollmentTarget !== null ? { enrollment: { target: enrollmentTarget, dedupeKey: `${ctx.executionScope}:${ctx.element}:enrollment`, runKey: ctx.runKey } } : {};
       const agentTimeout = isoDuration(node.agent.timeout, ctx.nodeTimeout);
-      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits) + renderPushContract() + renderFrictionNotes(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), ...enrollment };
+      return { jobType: node.agent.jobType, appendPrompt: renderIdempotencyPreamble() + renderCiWaitContract() + basePrompt + renderEmitContract(emits) + renderProducerContract(requiredEmits, requiredEmits.filter((f) => ctx.skipNullable?.has(f.name) === true), emits.filter((f) => ctx.guardFacts?.has(f.name) === true && !ctx.requiredEmits.has(f.name))) + renderPushContract() + renderFrictionNotes() + renderPublicArtefactHygiene(), timeout: agentTimeout, slaCheckEvery: agentSlaCheckEvery(agentTimeout), queueWait: agentQueueWait(agentTimeout), lock: { repo: ctx.lockRepo ?? null, runKey: agentStepLockRunKey(ctx.runKey, ctx.element), holdToEnd: ctx.lockHoldToEnd === true, drainTimeout: isoDuration(ctx.lockDrainTimeout, LOCK_DRAIN_TIMEOUT) }, ...agentStepClaim(basePrompt, ctx.claimRepo ?? ctx.lockRepo, ctx.runKey, ctx.element), ...enrollment };
     }
     case "wait": {
       const probe = parseProbe(node.wait, { allowLateBoundTarget: true });
@@ -736,6 +1092,7 @@ function buildNodeInput(
         // `ctx.probeTimeout` (which itself honors the dispatch override / default) when undeclared.
         probeTimeout: declaredTimeout ? readinessTimeout(probe, {}) : ctx.probeTimeout,
         probePollEvery: declaredEvery ? readinessPollEvery(probe, {}) : ctx.probePollEvery,
+        probePollEveryDefaulted: !declaredEvery && ctx.probePollEveryDefaulted,
       };
     }
     case "human":
@@ -763,6 +1120,8 @@ function buildNodeInput(
         dedupeKey: node.connector.dedupeKey ?? null,
         payload: node.connector.payload ?? null,
         timeout: isoDuration(node.connector.timeout, ctx.nodeTimeout),
+        ...(ctx.handoffLocks && ctx.handoffLocks.length > 0 ? { handoffLocks: ctx.handoffLocks } : {}),
+        ...(ctx.targetRepo !== undefined ? { targetRepo: ctx.targetRepo } : {}),
       };
     default:
       return assertNever(node, "buildNodeInput");
@@ -881,11 +1240,32 @@ export function summarizeDeliverySteps(graph: DeliveryGraph): DeliveryStepSummar
   });
 }
 
+/** Issue #1020/#2003: the agent node's queue-wait threshold — the ONE agent queue limit
+ * (`NANO_PR_AGENT_QUEUE_LIMIT`, `agentQueueLimit`), raised to the next HALF-tick of the work-SLA check
+ * cadence (`k·every + every/2`, the first such point at or after the limit). Once a
+ * never-activated job has waited this long, the node raises a non-cancelling capacity alert; the node is
+ * the only escalation owner (the watchdog skips delivery nodes' queue budget).
+ * The half-tick offset keeps the queue-wait timer off every `slaCheckEvery` tick, where the SLA check
+ * whose verdict interrupts `<el>_work` would otherwise cancel the queue check's job mid-flight. An
+ * invalid `timeout` ticks at {@link AGENT_SLA_CHECK_MAX_INTERVAL}. */
+export function agentQueueWait(timeout: string, limit: string = agentQueueLimit()): string {
+  // Whole seconds: the durations parse to whole seconds and the timer is rendered in them.
+  const queue = Math.ceil(isoDurationToMs(limit, "PT0S") / 1000);
+  const every = Math.max(1, Math.round(isoDurationToMs(agentSlaCheckEvery(timeout), AGENT_SLA_CHECK_MAX_INTERVAL) / 1000));
+  // Anchored on the tick grid, not on the (independently configured) limit, so no limit/cadence pair lands on a tick.
+  const half = Math.ceil(every / 2);
+  const k = Math.max(0, Math.ceil((queue - half) / every));
+  return `PT${k * every + half}S`;
+}
+
 /** The agent work-SLA check cadence (issue #1016 review): the node's resolved timeout, capped at
  * {@link AGENT_SLA_CHECK_MAX_INTERVAL}, so an SLA overrun is detected within that interval regardless of
  * when the job activated relative to a check tick. */
 export function agentSlaCheckEvery(timeout: string): string {
   const ms = isoDurationToMs(timeout, AGENT_SLA_CHECK_MAX_INTERVAL);
+  // Below two seconds the whole-second half-tick of `agentQueueWait` would coincide with a tick, so the
+  // cadence has a two-second floor (an overrun is then seen at most one second later).
+  if (ms > 0 && ms < 2000) return "PT2S";
   // A zero (or non-positive) cadence would re-fire immediately — fall back to the positive cap.
   return ms > 0 && ms <= isoDurationToMs(AGENT_SLA_CHECK_MAX_INTERVAL, AGENT_SLA_CHECK_MAX_INTERVAL)
     ? timeout

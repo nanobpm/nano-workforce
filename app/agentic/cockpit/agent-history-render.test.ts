@@ -107,3 +107,28 @@ test("renderAgentHistory renders an empty history state", () => {
   renderAgentHistory(host, doc, { agentInstanceKey: "ai-9", count: 0, turns: [] });
   assert.equal(host.byData("empty", "true").length, 1);
 });
+
+test("renderAgentHistory shows per-command compute and the session compute header (#1556)", () => {
+  const host = new FakeElement("div");
+  renderAgentHistory(host, doc, {
+    agentInstanceKey: "ai-c",
+    count: 1,
+    compute: { measured: 1, eligible: 2, cpu: "2.00s", highestCommandRss: "1.0 KiB", partial: true, filtered: false, summary: "CPU 2.00s \u00b7 highest command RSS 1.0 KiB \u00b7 1/2 commands measured \u00b7 partial history" },
+    turns: [
+      {
+        historyItemKey: "h",
+        loopIteration: 1,
+        role: "TOOL_RESULT",
+        text: "ok",
+        toolCalls: [],
+        compute: { elapsed: "1.00s", cpu: "2.00s CPU", maxRss: "max RSS 1.0 KiB", cores: "2.00 cores" },
+      },
+    ],
+  });
+  const header = host.byData("summary", "agent-instance-compute")[0];
+  assert.match(header?.text() ?? "", /1\/2 commands measured \u00b7 partial history/);
+  assert.equal(header?.getAttribute("data-partial"), "true");
+  assert.equal(header?.getAttribute("data-filtered"), undefined);
+  assert.equal(host.byData("summary", "agent-turn-compute")[0]?.text(), "1.00s \u00b7 2.00s CPU \u00b7 max RSS 1.0 KiB \u00b7 2.00 cores");
+  assert.equal(host.byClass("cockpit-agent-turn-text")[0]?.text(), "ok");
+});

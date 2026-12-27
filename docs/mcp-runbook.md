@@ -15,7 +15,7 @@ runtime's derived **system brief** as an MCP resource plus an orientation prompt
 namespaced per server entry.
 
 This replaces the SKILL.md instance-probing dance for MCP clients: naming the
-instance (`"drive workforce-merlin"`) makes the wrong-instance mistake structurally
+instance (`"drive workforce-lan"`) makes the wrong-instance mistake structurally
 impossible. The named-instance registry (`NANO_WORKFORCE_INSTANCES` /
 `~/.config/nano-workforce/instances.json`) remains the source for the fallback path
 and a handy list of the entries to register here.
@@ -41,9 +41,9 @@ In `~/.copilot/mcp-config.json` (user-wide) or `.mcp.json` (repo-scoped):
       "url": "http://localhost:3000/app/mcp",
       "tools": ["*"]
     },
-    "workforce-merlin": {
+    "workforce-lan": {
       "type": "http",
-      "url": "http://merlin.local:3000/app/mcp",
+      "url": "http://engine.example.com:3000/app/mcp",
       "headers": { "x-hook-secret": "$NANO_PR_WEBHOOK_SECRET" },
       "tools": ["*"]
     },
@@ -62,7 +62,7 @@ Or from the terminal:
 ```bash
 copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp
 # add --header for a guarded instance:
-copilot mcp add --transport http workforce-merlin http://merlin.local:3000/app/mcp \
+copilot mcp add --transport http workforce-lan http://engine.example.com:3000/app/mcp \
   --header "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"
 ```
 
@@ -311,9 +311,11 @@ that a large/dense graph stages fast rather than timing out.
 
 Agents without MCP are unchanged — resolve the instance, then
 `curl -sS $BASE/agent | jq -r .instructions`, or load the
-[`nano-workforce` skill](../skills/nano-workforce/SKILL.md), which fetches the same
-live guide. `GET /app/api/agent` and `GET /app/api/agent/skill` keep working exactly as
-before.
+instance-served bootstrap skill (`curl -sS $BASE/agent/skill`, rendered with this instance's
+spec/API paths and base — the repository template is not runnable as-is), which fetches the same
+live guide through the generated `c8ctl nwf` CLI (the primary path, see
+[`skills/README.md`](../skills/README.md)). `GET /app/api/agent` and `GET /app/api/agent/skill`
+keep working.
 
 ### Addressable guide (MCP) — `getAgentGuide`
 

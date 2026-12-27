@@ -5,6 +5,7 @@
 // running (crashed / cancelled) is taken over — the watermark makes that safe (app/friction.ts).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { acquireLease, frictionConfig, recordSkipped } from "../../app/friction.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 
 interface Out extends Record<string, unknown> {
   leaseAcquired: boolean;
@@ -23,4 +24,4 @@ const handler: AppJobHandler<Record<string, unknown>, Out> = async (job, app) =>
   return { leaseAcquired: res.acquired, leaseHeldBy: res.heldBy ?? "" };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
