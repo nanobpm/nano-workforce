@@ -37,6 +37,10 @@ export interface AwaitedGate {
   otherEventOnly?: boolean;
 }
 
+/** Awaited when the head has no pull-request run at all. It matches no check name, so it counts only for a repo
+ * that names no required checks; a named check with no run already waits as absent. */
+const ANY_PR_RUN: AwaitedGate = { name: "pull-request CI" };
+
 const PR_EVENTS: ReadonlySet<string> = new Set(["pull_request", "pull_request_target"]);
 /** The GitHub App id of GitHub Actions. Its runs always have a triggering event. */
 const GITHUB_ACTIONS_APP_ID = 15368;
@@ -104,7 +108,8 @@ export function splitAtReady<R extends DatedRun>(
     .filter((r) => isOtherEventRun(r) && !own.some((k) => nameOf(k) === nameOf(r) && agree(k.appId, r.appId)))
     .map((r) => ({ ...gateOf(r), otherEventOnly: true }));
   const headRunNames = [...new Set(runs.filter((r) => !isOtherEventRun(r)).map(nameOf))];
-  return { kept, awaited: [...draftEra, ...otherEvent], headRunNames };
+  const noRun = replacements.length === 0 && draftEra.length === 0 ? [ANY_PR_RUN] : [];
+  return { kept, awaited: [...draftEra, ...otherEvent, ...noRun], headRunNames };
 }
 
 /** Pure: the state the merge gate judges. For a repo without the policy, and for a draft, it is `s` itself.
@@ -119,7 +124,8 @@ export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: Merg
 }
 
 /** Pure: the checks whose post-ready pull-request run is still missing. Only the required ones count when the repo (or
- * GitHub) names them; with no such list every check that ran on the draft is expected to run again. */
+ * GitHub) names them; with no such list every check that ran on the draft is expected to run again, and a head
+ * with no pull-request run at all is untested. */
 export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft || !s.postReadyChecks) return [];
   const declared = protocol?.requiredChecks ?? [];

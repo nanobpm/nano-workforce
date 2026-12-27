@@ -256,6 +256,20 @@ test("a new head whose required check only ran for a push waits, and still gets 
   assertEquals(classifyMergeability(await state([{ name: "deploy", event: "push" }, {}]), { ...ON, requiredChecks: [] }), "ready");
 });
 
+test("without a required list, a new head with no pull-request run is untested: it waits and gets its run", async () => {
+  const open: MergeProtocol = { ...ON, requiredChecks: [] };
+  const status: Run = { name: "dco", event: null, appId: 7 };
+  for (const runs of [[], [{ name: "deploy", event: "push" }], [status]] as Run[][]) {
+    const st = await state(runs);
+    assertEquals(classifyMergeability(st, open), "waiting");
+    assertEquals(outstandingRequiredChecks(st, open), ["pull-request CI"]);
+    assertEquals(classifyMergeability(st, { ...open, draftUntilConverged: undefined }), "ready", "unchanged without the key");
+    assertEquals(classifyMergeability(await state([...runs, {}]), open), "ready");
+  }
+  const none = await state([]);
+  assertEquals(freshHeadRunAction(open, "waiting", headRunPresenceCount(open, none), false, { headRefOid: "h2", lastActionHeadRefOid: "h1" }), "toggle");
+});
+
 test("an unexpanded matrix name from the draft is replaced by the expanded post-ready jobs", async () => {
   const open: MergeProtocol = { ...ON, requiredChecks: [] };
   const placeholder = (conclusion: string): Run => ({ name: "test (${{ matrix.os }}, ${{ matrix.node }})", conclusion, createdAt: BEFORE });
