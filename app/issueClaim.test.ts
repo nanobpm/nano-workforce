@@ -905,3 +905,49 @@ test("claimIssue: a binding cleared DURING the write withdraws the assignment an
   assert.deepEqual(io.list, [], "the mid-write assignment is withdrawn");
   assert.equal(await ledger.state("plan:p", "o/r", 1), "released", "the row never stays `claiming`");
 });
+
+test("issue #2017: a skipped step's release sees a sibling claim that wrote while the release waited on the claim lock", async () => {
+  const ledger = memLedger();
+  const io = fakeIo([]);
+  let unpause!: () => void;
+  const paused = new Promise<void>((r) => (unpause = r));
+  const assignees = io.assignees.bind(io);
+  io.assignees = async (repo, n) => {
+    await paused;
+    return await assignees(repo, n);
+  };
+  // The sibling claim is inside the lock, paused on its first GitHub read; no ledger row exists yet.
+  const claim = claimIssue(io, "o/r", 1, { ref: { ledger, runKey: "g:n0:lock", instance: "500" } });
+  const release = runRelease(io, { repo: "o/r", issueNumber: 1, featureKey: "g:n0:lock", issueClaimedByUs: false }, ledger, "500");
+  unpause();
+  assert.equal((await claim).outcome, "claimed");
+  assert.deepEqual(await release, { issueClaimedByUs: false });
+  assert.deepEqual(io.list, []);
+  assert.equal(ledger.rows.get("g:n0:lock|o/r|1"), "released");
+});
+
+test("issue #2017: a claim attempt whose gate was terminated never writes, before or after its reads; a fresh attempt claims", async () => {
+  const ledger = memLedger();
+  // Delayed before acquisition: the attempt is already dead when the job runs.
+  const early = fakeIo([]);
+  const r1 = await claimIssue(early, "o/r", 1, { ref: { ledger, runKey: "g:n0:lock", instance: "500", attemptLive: async () => false } });
+  assert.equal(r1.outcome, "unknown");
+  assert.deepEqual(early.list, []);
+  assert.equal(ledger.rows.get("g:n0:lock|o/r|1"), undefined);
+  // Paused on its reads while the step skipped: the attempt dies between the first fence and the write.
+  let live = true;
+  const late = fakeIo([]);
+  const assignees = late.assignees.bind(late);
+  late.assignees = async (repo, n) => {
+    live = false;
+    return await assignees(repo, n);
+  };
+  const r2 = await claimIssue(late, "o/r", 1, { ref: { ledger, runKey: "g:n0:lock", instance: "500", attemptLive: async () => live } });
+  assert.equal(r2.outcome, "unknown");
+  assert.deepEqual(late.list, []);
+  // A Retry runs a fresh gate (a live attempt) and claims normally.
+  const fresh = fakeIo([]);
+  const r3 = await claimIssue(fresh, "o/r", 1, { ref: { ledger, runKey: "g:n0:lock", instance: "500", attemptLive: async () => true } });
+  assert.equal(r3.outcome, "claimed");
+  assert.deepEqual(fresh.list, ["nwf"]);
+});

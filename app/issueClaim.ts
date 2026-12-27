@@ -194,6 +194,10 @@ export interface ClaimRef {
    *  generation is a relaunch window in which a cancelled caller's delayed job is indistinguishable from
    *  the replacement's, so the canonical fence FAILS such a job (retryable) instead of letting it acquire. */
   requireBound?: boolean;
+  /** Whether the acting claim ATTEMPT is still live (issue #2017): a claim-gate job's own gate instance.
+   *  A step that skips terminates its sibling gates and releases at once, so a sibling's job delayed
+   *  before (or between) its reads must never write after that release; a Retry runs a fresh gate. */
+  attemptLive?: () => Promise<boolean>;
 }
 
 /** The result of one claim evaluation. */
@@ -259,6 +263,7 @@ export class UnboundCallerError extends Error {
 }
 
 async function isStaleAcquirer(ref: ClaimRef): Promise<boolean> {
+  if (ref.attemptLive && !(await ref.attemptLive())) return true;
   let launch: string | null;
   let current: string | null;
   if (ref.ledger.currentRun) {
