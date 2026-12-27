@@ -1,3 +1,10 @@
+## [0.356.5](https://github.com/nanobpm/nano-workforce/compare/v0.356.4...v0.356.5) (2026-12-27)
+
+### Bug Fixes
+
+* **activations:** prune abandoned open activation leases past retention ([#2046](https://github.com/nanobpm/nano-workforce/issues/2046)) ([f212dd0](https://github.com/nanobpm/nano-workforce/commit/f212dd08e07e2b73a89655966c5c7fcf431b08a8))
+* **deps:** update dependency @nanobpm/urban to v1 ([#1900](https://github.com/nanobpm/nano-workforce/issues/1900)) ([3859fd4](https://github.com/nanobpm/nano-workforce/commit/3859fd44dd0c400cfb51e7bd6621d6afb3a0c5f2))
+
 ## [0.356.4](https://github.com/nanobpm/nano-workforce/compare/v0.356.3...v0.356.4) (2026-12-27)
 
 ### Bug Fixes
