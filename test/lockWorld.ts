@@ -4,6 +4,7 @@
 // (app/convergenceLockEngine.test.ts) — one harness, not two divergent copies.
 import type { DatabaseSync } from "node:sqlite";
 import { emptySearchPageInfo, type EngineClient } from "@nanobpm/urban";
+import "./completedElementInstances.ts";
 import { noopLog } from "./log.ts";
 import { freshData } from "./reconcileDb.ts";
 import type { PushEvidenceEngine } from "../app/supervisorPushBridge.ts";

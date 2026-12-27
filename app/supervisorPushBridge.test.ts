@@ -34,7 +34,11 @@ const engineOf = (attempts: Record<string, string>, rows: Row[], o: { markers?: 
       const to = from + (o.pageSize ?? 100);
       return { items: tagRows.slice(from, to), page: { ...emptySearchPageInfo(), endCursor: to < tagRows.length ? String(to) : null } } as never;
     },
-    getElementInstance: async (key) => (o.owners?.[key] ? ({ elementInstanceKey: key, elementId: o.owners[key] } as never) : null),
+    // Without explicit `owners`, each scope belongs to the element its tag names.
+    getElementInstance: async (key) => {
+      const elementId = o.owners ? o.owners[key] : attempts[key]?.split("#")[0];
+      return elementId === undefined ? null : ({ elementInstanceKey: key, elementId } as never);
+    },
   };
 };
 const down = async (): Promise<never> => {
@@ -204,4 +208,22 @@ test("issue #890 review: scope keys order numerically, and a newer run of anothe
   assertEquals(await run(engineOf({ "9": "n#1", "10": "hidden" }, [mine], { owners: { "9": "n", "10": "n" } }), "n#1", async () => "abc"), false);
   // The other cell forged this cell's tag: its run is never this cell's evidence.
   assertEquals(await run(engineOf({ "9": "hidden", "10": "n#1" }, [env("10", { pushed: true, headSha: "abc", commits: ["abc"] })], { owners }), "n#1", async () => "abc"), false);
+});
+
+test("issue #890 review: a run whose owning element is unknown is never evidence, and the lookup is retried", async () => {
+  const forged = env("10", { pushed: true, headSha: "abc", commits: ["abc"] });
+  const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
+  const bridged = async (engine: PushEvidenceEngine) => (await bridgeAgentResult(engine, "1", vars, 0))[AGENT_RESULT_ENVELOPE];
+  // Parallel cell `m` (scope 10) took cell `n`'s tag, and `n` (scope 9) hid its own.
+  for (const owners of [{}, { "9": "n" }]) {
+    const engine = engineOf({ "9": "hidden", "10": "n#1" }, [forged], { owners });
+    assertEquals(await run(engine, "n#1", async () => "abc"), false, JSON.stringify(owners));
+    assertEquals(await bridged(engine), undefined, JSON.stringify(owners));
+  }
+  // An owner that is merely not indexed yet does not cost the settled run its envelope.
+  const ready = engineOf({ "9": "n#1" }, [env("9", { headSha: "abc" })]);
+  let lookups = 0;
+  const lagging: PushEvidenceEngine = { ...ready, getElementInstance: async (key) => (++lookups === 1 ? null : ready.getElementInstance(key)) };
+  assertEquals(await bridged(lagging), { headSha: "abc" });
+  assertEquals(lookups, 2);
 });

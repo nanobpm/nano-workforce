@@ -30,6 +30,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
+import "./completedElementInstances.ts";
 import { bootTestApp, type TestApp, WasmEngineClient } from "@nanobpm/urban-testkit";
 import { registerPullRequestTrackingReadModel } from "../app/prTrackingReadModel.ts";
 import { applyMigrationSet, readMigrationSetFromDisk } from "./migrations.ts";

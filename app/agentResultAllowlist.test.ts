@@ -6,6 +6,7 @@
 import { after, test } from "node:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { assert, assertEquals } from "#test-assert";
+import "../test/completedElementInstances.ts";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, bridgeAgentResult } from "./supervisorPushBridge.ts";
@@ -16,9 +17,10 @@ const unescape = (s: string): string =>
 
 type Mapping = { source: string; target: string };
 const mappings = (kind: "input" | "output", body: string): Mapping[] =>
-  [...body.matchAll(new RegExp(`<zeebe:${kind} source="([^"]*)" target="([^"]*)"`, "g"))].map((m) => ({
-    source: unescape(m[1] ?? "").replace(/^=/, ""),
-    target: m[2] ?? "",
+  // The delivery-graph compiler single-quotes an attribute whose value contains double quotes.
+  [...body.matchAll(new RegExp(`<zeebe:${kind} source=(?:"([^"]*)"|'([^']*)') target="([^"]*)"`, "g"))].map((m) => ({
+    source: unescape(m[1] ?? m[2] ?? "").replace(/^=/, ""),
+    target: m[3] ?? "",
   }));
 
 const processes = readdirSync(DIR).filter((f) => f.endsWith(".bpmn")).map((file) => ({ file, xml: readFileSync(new URL(file, DIR), "utf8") }));
@@ -42,6 +44,9 @@ function seededVariables(xml: string): Set<string> {
 const reads = (source: string, name: string): boolean => new RegExp(`(?<![\\w.])${name}(?!\\w)`).test(source.replace(/"[^"]*"/g, '""'));
 const isLiteral = (source: string): boolean => /^(null|true|false|-?\d+|"[^"]*")$/.test(source.trim());
 
+/** The element an attempt-tag expression (`"<element>#" + string(<n>)`) names. */
+const taggedElement = (source = ""): string | undefined => /^"([^"]+)#" \+ /.exec(source)?.[1];
+
 test("every external-agent task declares explicit outputs, so its raw completion stays task-local", () => {
   assert(agentTasks.length >= 20, `found the agent tasks; saw ${agentTasks.length}`);
   assertEquals(agentTasks.filter((t) => t.outputs.length === 0).map((t) => t.at), []);
@@ -57,9 +62,10 @@ test("every COMPILED delivery-graph agent cell declares explicit outputs too", a
     edges: [{ from: "impl", to: "review" }],
   });
   assert(r.ok, `expected the graph to compile, got ${JSON.stringify(r)}`);
-  const cells = [...r.bpmn.matchAll(/<bpmn:serviceTask\b[^>]*>([\s\S]*?)<\/bpmn:serviceTask>/g)].map((m) => m[1] ?? "").filter((b) => b.includes('agentType="external"'));
+  const cells = [...r.bpmn.matchAll(/<bpmn:serviceTask\b[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/bpmn:serviceTask>/g)].map((m) => ({ id: m[1] ?? "", body: m[2] ?? "" })).filter((c) => c.body.includes('agentType="external"'));
   assertEquals(cells.length, 2);
-  for (const body of cells) {
+  for (const { id, body } of cells) {
+    assertEquals(taggedElement(mappings("input", body).find((i) => i.target === "pushEvidenceAttempt")?.source), id, "the tag names the task's own element");
     const targets = mappings("output", body).map((o) => o.target);
     assert(targets.includes("status"), `the cell maps its result out: ${targets.join(", ")}`);
     assertEquals(targets.filter((x) => x.startsWith("io.nanobpm")), []);
@@ -123,6 +129,8 @@ test("each SLA path past a tagged agent advances the attempt and clears the stal
 test("every attempt tag follows the engine-owned sequence, and every consumer names a real agent's tag", () => {
   const tagged = agentTasks.flatMap((t) => t.inputs.filter((i) => i.target === "pushEvidenceAttempt").map((i) => ({ at: t.at, source: i.source })));
   assertEquals(tagged.length, 10);
+  // The bridge matches the tag's element against the run's owning element; a mismatch is never evidence.
+  assertEquals(tagged.filter((t) => taggedElement(t.source) !== t.at.split("#")[1]).map((t) => t.at), []);
   // A bridge trusts a marker only outside every agent's own scope, and it knows those scopes by their tag.
   const bridgedProcesses = new Set(tagged.map((t) => t.at.split("#")[0]));
   assertEquals(agentTasks.filter((t) => bridgedProcesses.has(t.at.split("#")[0]) && !tagged.some((x) => x.at === t.at)).map((t) => t.at), []);

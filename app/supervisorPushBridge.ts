@@ -7,7 +7,7 @@
 // (scoped to the completed task), so the `pr.reconcile-delivery-pr` worker reads it back from there.
 //
 // The read is scoped to the CURRENT attempt of this cell's agent task. The compiler numbers every entry
-// into the cell's work (`<el>#<n>`), tags the task scope with it (`pushEvidenceAttempt`) and hands the
+// into the cell's work (`<el>_task#<n>`), tags the task scope with it (`pushEvidenceAttempt`) and hands the
 // same tag to `<el>_prr` as a job variable (the MARKER). The tag on the agent's own scope is only a hint:
 // a completion is merged into that scope, so an agent can overwrite the tag's VALUE. It cannot remove the
 // row, forge its scope key, or write outside its scope. So the evidence is the newest run of that element,
@@ -23,7 +23,8 @@ import { runAuthoredHead } from "./authFaultEscalation.ts";
 import { fetchFullVariableValue } from "./engineVariable.ts";
 
 export const AGENT_RESULT_ENVELOPE = "io.nanobpm.agentResult";
-/** Task-local tag naming the attempt (`<el>#<n>`) on the scope of a compiled cell's agent task. */
+/** Task-local tag naming the attempt (`<element>#<n>`) on the scope of an agent task. `<element>` is the
+ *  task's own element id, which the bridge matches against the engine's owner of that scope. */
 export const PUSH_EVIDENCE_ATTEMPT_VAR = "pushEvidenceAttempt";
 /** The same tag on the `<el>_prr` reconcile job of that cell. */
 export const PR_RECONCILE_ATTEMPT_VAR = "prReconcileAttempt";
@@ -42,7 +43,8 @@ const FAILED_READ_RETRY_BUDGET_MS = 5_000;
 type AttemptRef = { processInstanceKey: string; attempt: string; markerVar: string };
 
 /** The scope of the settled agent run `attempt` names. `caughtUp` is false while the read model has not
- *  indexed the marker yet; the scope is unknown until then. */
+ *  indexed the marker yet; the scope is unknown until then. Throws when a run's owning element can't be
+ *  determined: that is a failed read, which the caller retries and then treats as no evidence. */
 async function settledScope(engine: PushEvidenceEngine, ref: AttemptRef): Promise<{ caughtUp: boolean; scopeKey?: string }> {
   const { processInstanceKey, attempt, markerVar } = ref;
   const value = JSON.stringify(attempt);
@@ -62,9 +64,11 @@ async function settledScope(engine: PushEvidenceEngine, ref: AttemptRef): Promis
   const elementId = attempt.slice(0, attempt.lastIndexOf("#"));
   runs.sort((a, b) => (BigInt(a.scopeKey) < BigInt(b.scopeKey) ? 1 : -1));
   for (const run of runs) {
-    // Another element's run (a parallel cell) says nothing about this one. An unknown owner is not skipped.
+    // Another element's run (a parallel cell) says nothing about this one. An unknown owner proves neither:
+    // accepting it could take a parallel cell's forged tag, skipping it could pass over this cell's newest run.
     const owner = (await engine.getElementInstance(run.scopeKey))?.elementId;
-    if (owner !== undefined && owner !== elementId) continue;
+    if (!owner) throw new Error(`the owning element of scope ${run.scopeKey} is unknown`);
+    if (owner !== elementId) continue;
     return run.intact ? { caughtUp: true, scopeKey: run.scopeKey } : { caughtUp: true };
   }
   return { caughtUp: true };
@@ -117,7 +121,7 @@ export function pushEvidenceMatchesHead(envelopes: readonly unknown[], remoteHea
 export async function bridgedSupervisorPushed(input: {
   engine: PushEvidenceEngine;
   processInstanceKey: string;
-  /** The `<el>#<n>` tag the `_prr` job carries (`prReconcileAttempt`); anything else is no evidence. */
+  /** The `<el>_task#<n>` tag the `_prr` job carries (`prReconcileAttempt`); anything else is no evidence. */
   attempt: unknown;
   remoteHead: () => Promise<string | null>;
   fetchFull?: FullVariableReader;
