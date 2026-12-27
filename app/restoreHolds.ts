@@ -13,12 +13,13 @@ import { paginate } from "@nanobpm/urban/runtime";
 import { engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { baseStatusFieldFor, engineBackedBindings, trackingBindingFor } from "./instanceTracking.ts";
-import { liveRepoLockRows, recoverRepoLock } from "./repoLockStore.ts";
+import { resumeRepoLock } from "./repoLockStore.ts";
 
 export const HELD_STATUS = "held";
 
 export type SuspensionAction = "suspension" | "resumption";
-/** Suspend or resume one instance. False when the engine has no live instance with this key. */
+/** Bring one instance into this state; no error when it is in it already. False when the engine has no live
+ *  instance with this key. */
 export type SetSuspension = (processInstanceKey: string, action: SuspensionAction) => Promise<boolean>;
 export type HoldEngine = Pick<EngineClient, "searchProcessInstancesPage">;
 
@@ -49,6 +50,9 @@ export const engineSuspension: SetSuspension = async (key, action) => {
   const base = resolveEngineAddress().restAddress.replace(/\/+$/, "");
   const res = await engineFetch(`${base}/process-instances/${encodeURIComponent(key)}/${action}`, { method: "POST", signal: AbortSignal.timeout(10_000) });
   if (res.status === 404) return false;
+  // Refused because of the state it is in: already suspended, or already running. Our own reads of that state
+  // can be out of date, so this answer is what counts.
+  if (res.status === 409) return true;
   if (!res.ok) throw new Error(`the engine refused the ${action} of process instance ${key}: HTTP ${res.status}`);
   return true;
 };
@@ -156,21 +160,23 @@ export async function maintainRestoreHolds(data: DataLayer, engine: HoldEngine, 
   const holds = (await openHolds(data)).filter((h) => h.live === 1);
   if (holds.length === 0) return;
   const live = await liveInstances(engine);
-  const stillHeld = new Set<string>();
   for (const root of new Set(holds.map((h) => h.root_key))) {
-    if (!live.has(root)) await settle(data, root, "ended", null, new Date().toISOString());
-    else if (holds.every((h) => h.root_key !== root || h.state === "open")) stillHeld.add(root);
+    // In turn with the operator's decision: a suspension sent beside a resume could land after it, and nothing
+    // would ever end it.
+    await withHold(root, async () => {
+      const now = (await openHolds(data, root)).filter((h) => h.live === 1);
+      if (now.length === 0) return;
+      if (!live.has(root)) return await settle(data, root, "ended", null, new Date().toISOString());
+      if (now.some((h) => h.state !== "open")) return; // a resume cut short: the operator completes it
+      for (const i of treeOf(live, root)) if (i.state === "ACTIVE") await setSuspension(i.processInstanceKey, "suspension");
+    });
   }
-  // Read again: the operator may have resumed a run since. A resume that starts later resumes its tree itself.
-  const open = new Set((await openHolds(data)).filter((h) => h.state === "open").map((h) => h.root_key));
-  const running = [...live.values()].filter((i) => i.state === "ACTIVE" && stillHeld.has(rootOf(live, i.processInstanceKey)) && open.has(rootOf(live, i.processInstanceKey)));
-  for (const i of running) await setSuspension(i.processInstanceKey, "suspension");
 }
 
 export type ResolveResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
 
 const inTurn = new Map<string, Promise<unknown>>();
-/** One resolution of a run at a time. */
+/** One resolution or maintenance pass of a run at a time. */
 export async function withHold<T>(rootKey: string, fn: () => Promise<T>): Promise<T> {
   const before = inTurn.get(rootKey) ?? Promise.resolve();
   const mine = before.then(fn, fn);
@@ -183,7 +189,8 @@ export async function withHold<T>(rootKey: string, fn: () => Promise<T>): Promis
 }
 
 /** Let a held run go on. Its lock and its row's status come first, then the engine: a run is never active
- *  without them. A resume cut short is completed by the next one. */
+ *  without them. A resume cut short is completed by the next one, which asks for every instance again: one that
+ *  already runs is no error (see {@link SetSuspension}). Call it in {@link withHold}. */
 export async function resumeHeld(
   data: DataLayer,
   engine: HoldEngine,
@@ -198,9 +205,8 @@ export async function resumeHeld(
   for (const h of holds) {
     if (h.lock_run_key === null || h.repo === null) continue;
     const mode = input.exclusive === true || h.exclusive === 1 ? "exclusive" : "shared";
-    const other = (await liveRepoLockRows(data, h.repo)).find((l) => l.state === "held" && l.runKey !== h.lock_run_key && (l.mode === "exclusive" || mode === "exclusive"));
-    if (other) return { ok: false, status: 409, error: `${other.runKey} holds a lock on ${h.repo} that excludes this run: resume it when that one has ended` };
-    await recoverRepoLock(data, { repo: h.repo, runKey: h.lock_run_key, mode, state: "held", processKey: h.process_key, now });
+    const other = await resumeRepoLock(data, { repo: h.repo, runKey: h.lock_run_key, mode, processKey: h.process_key, now });
+    if (other !== null) return { ok: false, status: 409, error: `${other} holds a lock on ${h.repo} that excludes this run: resume it when that one has ended` };
   }
   await data.open().exec("UPDATE restore_holds SET state = 'resuming' WHERE root_key = ? AND state = 'open'", [input.rootKey]);
   for (const h of holds) {

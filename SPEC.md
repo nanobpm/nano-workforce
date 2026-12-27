@@ -883,8 +883,10 @@ Operator steps: `docs/recovery.md`.
   the engine, its rows say `held`, a trigger ignores any non-terminal status written over that, and
   `restore_holds` has the reason. That includes every run that may merge, or whose lock, dependencies,
   assessment or readiness records may be missing. While a live run is held, no new repo lock is granted in its
-  repository. Only an operator ends a hold (`resolveRestoreHold`): resume takes the missing lock, then restores
-  the status, then resumes the engine; cancel uses the one cancel implementation.
+  repository, or in any repository when the run does not name one. Only an operator ends a hold
+  (`resolveRestoreHold`): resume checks for and takes the missing lock in one step, then restores the status,
+  then resumes the engine; cancel uses the one cancel implementation. A resume that stopped half-way can be
+  repeated. The poll pass that keeps held runs suspended takes turns with these decisions.
 
 ## 11. Merge stage (`merge-loop.bpmn`)
 

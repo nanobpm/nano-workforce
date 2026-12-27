@@ -102,7 +102,8 @@ These runs are held:
 | A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself |
 | A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
 | A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
-| Every epic, batch, delivery-graph, triage and release-gate run | Their tasks, steps and requests are recorded only in the app |
+| Every epic, batch, delivery-graph, triage, release-gate and retrospective run | Their tasks, steps and requests are recorded only in the app |
+| Every run of any other kind | What it did since the backup may be missing. One that started after the backup can only be cancelled |
 | A run that was already suspended on the engine | Somebody stopped it |
 
 List them with their reasons, then resume or cancel each one:
@@ -116,12 +117,14 @@ nwf holds resolve <processInstanceKey> cancel
 - **Resume** once you have checked the reason. For a PR that may merge, look for prerequisites that were added
   since the backup and wait until they have merged. The run takes its repo lock if that was missing, and goes on
   from where it stood. Add `--exclusive=true` if it had the repo to itself. If another run holds a lock that excludes
-  it, the resume is refused: try again when that run has ended.
+  it, the resume is refused: try again when that run has ended. If a resume fails half-way, for example because the
+  engine cannot be reached, the run stays on the list: resume it again to finish.
 - **Cancel** ends the run and marks it abandoned. Submit it again if you still want it.
 - Some runs are listed as not resumable: they have already ended, or need records that are gone. Cancel those.
 
 While a run is held, **no other run gets a new lock in its repository**, because the held run may be the one that
-had it. For a held delivery-graph run that applies to every repository. So decide about the held runs soon.
+had it. For a held delivery-graph run, and for a run that does not say which repository it works on (a batch, for
+example), that applies to every repository. So decide about the held runs soon.
 
 ## One app per engine
 

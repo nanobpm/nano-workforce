@@ -6,26 +6,30 @@
 //
 // The lease is a series of global cluster variables `nwf_app_lease_<epoch>`. The highest epoch is the
 // lease. Creating a variable is atomic on the engine (409 when it exists), so exactly one contender wins
-// each epoch, and an old holder can only ever write its own, lower epoch.
+// each epoch.
 //
 // The epochs are NEVER deleted, and a contender only ever creates the one after an epoch it has read. So a
 // create that succeeds proves that no higher epoch exists, however old the contender's read was. That matters
 // because the engine's reads (search and get) are eventually consistent: no read could prove it. The cost is
 // one small variable per start of the app.
 //
-//   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists. That only
-//     confirms a lease that has not run out: a contender watches it for longer than that, so it cannot have been
-//     replaced. Once it has run out, neither the write nor the (possibly outdated) read proves anything: the
-//     holder stops, and starts over like any contender.
-//   - A contender takes over only a released lease, or one it has itself watched for a full TTL without a
-//     change. Clocks are never compared between machines.
+// Reads cannot prove that a holder is dead either, so a takeover FENCES it. The heartbeat is a variable of its
+// own, `nwf_app_beat_<holder>`, created once, before the holder's epoch. A contender deletes it before it creates
+// the next epoch. An update of a deleted variable fails (404) and never recreates it, so from then on the
+// engine itself refuses every renewal of the old holder, whatever either app reads:
+//
+//     epoch n+1 exists  =>  the heartbeat of epoch n is gone  =>  holder n can no longer confirm its lease
+//
+//   - The holder updates its heartbeat every third of the TTL. That is the only thing that confirms its lease. If
+//     it is refused, or not confirmed for a TTL, the holder stops, and starts over like any contender.
+//   - A contender takes over only a released lease, or one whose heartbeat it has itself seen unchanged for a full
+//     TTL. After the fence it waits another full TTL before it works: by then the old holder has stopped, even if
+//     it was alive all along and only the reads were old. Clocks are never compared between machines.
 //     The exception is a restart on the same machine and database whose old process is gone.
 //   - A database that was not the last one to hold the lease is refused (`LeaseRefusedError`) unless it is
 //     new or freshly restored: it is out of date, and it would pick up the runs where it left off.
 //
-// If two apps overlap anyway (the holder was frozen or cut off for longer than a TTL), the old one pauses
-// its pollers once its lease is unconfirmed for two thirds of the TTL, and stops as soon as it sees the higher
-// epoch or the full TTL has passed. The new one waits before it starts. See docs/recovery.md.
+// A holder also pauses its pollers once its lease is unconfirmed for two thirds of the TTL. See docs/recovery.md.
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -35,6 +39,7 @@ import { readEnvOr } from "./contracts.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 
 const PREFIX = "nwf_app_lease_";
+const beatName = (holder: string): string => `nwf_app_beat_${holder.replace(/[^A-Za-z0-9]/g, "")}`;
 const REQUEST_TIMEOUT_MS = 5_000;
 const HOLDERS_DDL = "CREATE TABLE IF NOT EXISTS app_lease_holders (holder TEXT PRIMARY KEY, created_at TEXT NOT NULL)";
 
@@ -49,14 +54,12 @@ export function appLeaseTtlMs(): number {
 }
 
 export interface LeaseValue {
-  /** Unique per boot. */
+  /** Unique per attempt to take the lease; names its heartbeat variable. */
   holder: string;
   /** The machine and process that hold it, for the operator and for `processIsGone`. */
   host: string;
   pid: number;
   ttlMs: number;
-  /** Changes on every renewal. */
-  beat: number;
   released: boolean;
 }
 
@@ -85,8 +88,16 @@ export interface LeaseStore {
   current(known?: number): Promise<Lease | null>;
   /** Atomic. False when the epoch already exists. */
   create(lease: Lease): Promise<boolean>;
-  /** False when the epoch is gone. */
-  update(lease: Lease): Promise<boolean>;
+  /** Mark the holder's own epoch as released. */
+  release(lease: Lease): Promise<void>;
+  /** Create a holder's heartbeat. Only ever tried once per holder: a retry that lands late could undo a fence. */
+  startBeat(holder: string): Promise<void>;
+  /** Atomic. False when the heartbeat was fenced: this holder can never renew again. */
+  renew(holder: string, beat: number): Promise<boolean>;
+  /** The last visible heartbeat, possibly out of date. Null when there is none, or none visible yet. */
+  beat(holder: string): Promise<string | null>;
+  /** Atomic: delete the heartbeat, so the engine refuses every later renewal. Repeatable. */
+  fence(holder: string): Promise<void>;
 }
 
 function parseValue(raw: unknown): LeaseValue | null {
@@ -95,9 +106,9 @@ function parseValue(raw: unknown): LeaseValue | null {
     // The engine returns a variable's value as JSON text, and ours is itself a JSON string.
     for (let i = 0; i < 2 && typeof v === "string"; i++) v = JSON.parse(v);
     if (typeof v !== "object" || v === null) return null;
-    const { holder, host, pid, ttlMs, beat, released } = Object.fromEntries(Object.entries(v));
-    if (typeof holder !== "string" || typeof ttlMs !== "number" || typeof beat !== "number") return null;
-    return { holder, host: typeof host === "string" ? host : "", pid: typeof pid === "number" ? pid : 0, ttlMs, beat, released: released === true };
+    const { holder, host, pid, ttlMs, released } = Object.fromEntries(Object.entries(v));
+    if (typeof holder !== "string" || typeof ttlMs !== "number") return null;
+    return { holder, host: typeof host === "string" ? host : "", pid: typeof pid === "number" ? pid : 0, ttlMs, released: released === true };
   } catch {
     return null;
   }
@@ -166,11 +177,30 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
       if (!res.ok) throw new LeaseHttpError("the lease create", res.status);
       return true;
     },
-    async update({ epoch, value }) {
-      const res = await call("PUT", `/cluster-variables/global/${PREFIX}${epoch}`, { value: JSON.stringify(value) });
+    async release({ epoch, value }) {
+      const res = await call("PUT", `/cluster-variables/global/${PREFIX}${epoch}`, { value: JSON.stringify({ ...value, released: true }) });
+      if (!res.ok) throw new LeaseHttpError("the lease release", res.status);
+    },
+    async startBeat(holder) {
+      const res = await call("POST", "/cluster-variables/global", { name: beatName(holder), value: "0" });
+      if (!res.ok) throw new LeaseHttpError("the first heartbeat", res.status);
+    },
+    async renew(holder, beat) {
+      const res = await call("PUT", `/cluster-variables/global/${beatName(holder)}`, { value: String(beat) });
       if (res.status === 404) return false;
       if (!res.ok) throw new LeaseHttpError("the lease renewal", res.status);
       return true;
+    },
+    async beat(holder) {
+      const res = await call("GET", `/cluster-variables/global/${beatName(holder)}`);
+      if (res.status === 404) return null;
+      if (!res.ok) throw new LeaseHttpError("the heartbeat read", res.status);
+      const body: unknown = await res.json();
+      return typeof body === "object" && body !== null && "value" in body ? JSON.stringify(body.value) : null;
+    },
+    async fence(holder) {
+      const res = await call("DELETE", `/cluster-variables/global/${beatName(holder)}`);
+      if (!res.ok && res.status !== 404) throw new LeaseHttpError("the takeover", res.status);
     },
   };
 }
@@ -275,7 +305,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const step = Math.max(10, Math.floor(ttlMs / 6));
-  const mine: LeaseValue = { holder: randomUUID(), host: hostname(), pid: process.pid, ttlMs, beat: 0, released: false };
+  let mine: LeaseValue = { holder: "", host: hostname(), pid: process.pid, ttlMs, released: false };
 
   /** Retry what the engine may recover from; a refusal or missing feature is final. */
   const patiently = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
@@ -294,7 +324,8 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   /** An epoch known to exist, so a stale search cannot send the contender back to an older one. */
   let known = 0;
   let confirmedAt = 0;
-  let waitOutHolder = false;
+  /** How long a holder that was fenced without having released may still believe in its lease. */
+  let waitOutHolder = 0;
   try {
     for (;;) {
       const seen = await patiently("read the lease", () => store.current(known));
@@ -305,22 +336,26 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
             "Keep this app stopped. To make this database the active one anyway, stop the other app, then back this one up and restore it (docs/recovery.md).",
         );
       }
-      let expired = false;
+      let window = 0;
       // A restart after a crash or a hard stop: same database, same machine, and the process is gone.
       const ownCrash = seen !== null && history.held(seen.value.holder) && processIsGone(seen.value);
       if (seen && !seen.value.released && !ownCrash) {
         log.info(`app lease: held by ${describe(seen)}; checking whether it is alive`);
-        const window = Math.max(ttlMs, seen.value.ttlMs);
+        window = Math.max(ttlMs, seen.value.ttlMs);
         let last = seen;
+        let beat = await patiently("read the lease", () => store.beat(last.value.holder));
         // Counted in observed steps, not wall time, so a suspended machine never counts its sleep.
         let still = 0;
         let watched = 0;
         while (still < window && !last.value.released) {
           await sleep(step);
           const cur = await patiently("read the lease", () => store.current(last.epoch));
+          const holder = (cur ?? last).value.holder;
+          const nextBeat = await patiently("read the lease", () => store.beat(holder));
           watched += step;
-          still = cur && cur.epoch === last.epoch && cur.value.beat === last.value.beat ? still + step : 0;
+          still = cur && cur.epoch === last.epoch && nextBeat === beat ? still + step : 0;
           if (cur) last = cur;
+          beat = nextBeat;
           if (still === 0 && !last.value.released && watched >= window) {
             throw new LeaseRefusedError(
               `another app is active on this engine: ${describe(last)}. Two apps must not share an engine; stop that one first (docs/recovery.md).`,
@@ -332,10 +367,15 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
           known = last.epoch;
           continue;
         }
-        expired = true;
       }
       epoch = (seen?.epoch ?? 0) + 1;
-      history.record(mine.holder);
+      await patiently("start a heartbeat", async () => {
+        mine = { ...mine, holder: randomUUID() };
+        history.record(mine.holder);
+        await store.startBeat(mine.holder);
+      });
+      // Before the create, so that no epoch ever exists beside a predecessor that can still renew.
+      if (seen) await patiently("fence the previous app", () => store.fence(seen.value.holder));
       const firstTry = now();
       let lastTry = firstTry;
       const created = await patiently("take the lease", () => {
@@ -346,13 +386,16 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
       if (!created) {
         // Lost the race, or an earlier attempt's answer was lost and the lease is ours after all.
         const cur = await patiently("read the lease", () => store.current(known));
-        if (cur?.epoch !== epoch || cur.value.holder !== mine.holder) continue;
+        if (cur?.epoch !== epoch || cur.value.holder !== mine.holder) {
+          await store.fence(mine.holder).catch(() => {}); // only tidies up: this holder never got an epoch
+          continue;
+        }
       }
       // The lease counts from before the create. If the answer took so long (a suspended machine) that
       // another app may have taken it over since, judge it again as if it were somebody else's.
       confirmedAt = created ? lastTry : firstTry;
       if (now() - confirmedAt >= (ttlMs * 2) / 3) continue;
-      waitOutHolder = expired;
+      waitOutHolder = window;
       break;
     }
   } catch (err) {
@@ -372,8 +415,8 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     lost = true;
     opts.onLost(reason);
   };
-  /** The lease ran out: another app may have replaced it unseen, and no write to this epoch or read of a later
-   *  one could prove that none has. So this app never holds it again; it stops and starts over. */
+  /** The lease ran out: another app may have replaced it. So this app never holds it again; it stops and starts
+   *  over. */
   const lapse = (): void => {
     if (lost || released) return;
     lost = true;
@@ -387,14 +430,13 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   };
   /** After a failed renewal the next try comes sooner: at the normal pace it would come too late. */
   let failing = false;
+  let beats = 0;
   const renew = async (): Promise<void> => {
     if (lapsed()) return lapse();
     const startedAt = now();
     try {
-      const kept = await store.update({ epoch, value: { ...mine, beat: ++mine.beat } });
-      const top = kept ? await store.current(epoch) : null;
-      if (top && top.epoch > epoch) lose(`${describe(top)} has taken over`);
-      else if (!kept) lose("the lease was removed from the engine");
+      const kept = await store.renew(mine.holder, ++beats);
+      if (!kept) lose("another app is taking over, and the engine refuses this one's renewals");
       // A write that landed only after the lease ran out proves nothing.
       else if (lapsed()) lapse();
       else {
@@ -415,9 +457,9 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     timer.unref?.();
   };
   schedule();
-  if (waitOutHolder) {
-    log.info("app lease: the previous app stopped without releasing it; waiting for it to notice in case it is only cut off");
-    await sleep(Math.ceil((ttlMs * 2) / 3));
+  if (waitOutHolder > 0) {
+    log.info("app lease: the previous app stopped without releasing it; waiting until it must have noticed, in case it is only cut off");
+    await sleep(waitOutHolder);
   }
   log.info(`app lease: this app is active (lease ${epoch})`);
   return {
@@ -428,7 +470,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
       if (timer) clearTimeout(timer);
       await renewing;
       if (lost) return;
-      await store.update({ epoch, value: { ...mine, beat: ++mine.beat, released: true } }).catch((err) => log.warn(`app lease: release failed (${message(err)})`));
+      await store.release({ epoch, value: mine }).catch((err) => log.warn(`app lease: release failed (${message(err)})`));
     },
   };
 }

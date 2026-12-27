@@ -946,36 +946,37 @@ export async function admitRepoLock(data: DataLayer, input: { repo: string; runK
   }, "admit");
 }
 
-/** What the engine says about one run's lock after a database restore (issue #2041). */
-export interface RecoveredRepoLock {
+/** The lock a run held after a restore must have before it goes on (issue #2041). */
+export interface ResumedRepoLock {
   repo: string;
   runKey: string;
   mode: LockMode;
-  state: "held" | "queued" | "parked" | "released";
   processKey: string;
   now: string;
 }
 
-/** Write a lock row as the engine knows it, before any worker or poller runs. The grant already happened, so
- *  this never decides one; a waiter is granted by its own re-check. True when the row was changed. The park
- *  fence of a recovered park is unknown and stays empty: the run's own resume must be able to pass it.
- *  A row the backup has as released is final for its instance, as in {@link acquireRepoLock}: an operator's
- *  release does not reach the engine, which would still say "held". */
-export async function recoverRepoLock(data: DataLayer, lock: RecoveredRepoLock): Promise<boolean> {
+/** Give a held run its lock back, unless another run holds one that excludes it. The check and the grant are one
+ *  step under the repo mutex, so of two runs resumed together only one can get past it. Returns the run in the
+ *  way, or null when this run is protected: by its own lock, or by that of the run that handed it its PR. */
+export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Promise<string | null> {
   const repo = normaliseRepo(lock.repo);
-  return await withRepoLock(repo, async () => {
-    const res = await data.open().exec(
-      `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,?,?,?,?)
-       ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = excluded."state",
-         -- A request the backup already knew keeps its place in the queue.
-         "requested_at" = CASE WHEN "repo_locks"."process_key" IS excluded."process_key" THEN "repo_locks"."requested_at" ELSE excluded."requested_at" END,
-         "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "park_fence" = NULL, "rev" = "repo_locks"."rev" + 1
-       WHERE ("repo_locks"."mode" != excluded."mode" OR "repo_locks"."state" != excluded."state" OR "repo_locks"."process_key" IS NOT excluded."process_key")
-         AND NOT ("repo_locks"."state" = '${RELEASED}' AND "repo_locks"."process_key" IS excluded."process_key")`,
-      [repo, lock.runKey, lock.mode, lock.state, lock.now, lock.state === "held" ? lock.now : null, lock.processKey],
-    );
-    return res.changed > 0;
-  }, "recover");
+  return await withRepoLockCommitted(
+    repo,
+    async () => {
+      const cover = await coveringLockFor(data, repo, lock.runKey);
+      if (cover?.held && (lock.mode === "shared" || cover.mode === "exclusive")) return null;
+      const other = (await rowsFor(data, repo)).find((l) => l.state === "held" && l.run_key !== lock.runKey && (l.mode === "exclusive" || lock.mode === "exclusive"));
+      if (other) return other.run_key;
+      await data.open().exec(
+        `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'held',?,?,?)
+         ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'held', "requested_at" = excluded."requested_at",
+           "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "park_fence" = NULL, "rev" = COALESCE("repo_locks"."rev", 0) + 1`,
+        [repo, lock.runKey, lock.mode, lock.now, lock.now, lock.processKey],
+      );
+      return null;
+    },
+    "resume",
+  );
 }
 
 export interface AcquireResult {

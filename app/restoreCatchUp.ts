@@ -74,6 +74,7 @@ interface NeededLock {
 
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
 const int = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) ? v : null);
+const repoOf = (v: unknown): string | null => (text(v)?.match(/^[^/\s#]+\/[^/\s#]+$/) ? text(v) : null);
 const flag = (v: unknown): number => (v === true ? 1 : 0);
 const record = (v: unknown): Vars => (typeof v === "object" && v !== null && !Array.isArray(v) ? { ...v } : {});
 /** The PR a feature run delivered. `record-feature` returns a PR it recovered itself as `prKey`. */
@@ -125,6 +126,8 @@ class CatchUp {
   /** Live instances by key, child processes included. */
   private live = new Map<string, ProcessInstanceSnapshot>();
   private readonly heldRoots = new Set<string>();
+  /** The live instances the backup cannot know. */
+  private startedSince = new Set<string>();
 
   private readonly deps: CatchUpDeps;
   private readonly backupAt: string;
@@ -139,9 +142,15 @@ class CatchUp {
     return (this.deps.now?.() ?? new Date()).toISOString();
   }
 
+  /** The backup time is this app's clock, a start date the engine's: look back a little further. */
+  private since(): string {
+    return new Date(Date.parse(this.backupAt) - CLOCK_SKEW_MS).toISOString();
+  }
+
   async run(): Promise<CatchUpReport> {
     await supersedeHolds(this.deps.data, this.at());
     this.live = await liveInstances(this.deps.engine);
+    for (const state of ["ACTIVE", "SUSPENDED"]) for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } })) this.startedSince.add(i.processInstanceKey);
     // Merge loops last: a PR whose convergence loop is only just ending belongs to its merge loop.
     const roots = [...this.live.values()]
       .filter((i) => rootOf(this.live, i.processInstanceKey) === i.processInstanceKey)
@@ -451,19 +460,21 @@ class CatchUp {
     if (!(await this.freeze(key))) return;
     const vars = await this.variables(key);
     const table = tableOf(processId);
-    const graph = table === "delivery_graph_runs";
-    const repo = graph ? "*" : table === "plans" ? (parsePr(vars.planKey)?.repo ?? "*") : null;
+    // Nothing new starts beside it in its repository; when that is not known, or there are several, anywhere.
+    const repo = table === "delivery_graph_runs" ? "*" : (repoOf(vars.repo) ?? parsePr(vars.planKey)?.repo ?? "*");
     if (table === undefined) {
-      return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["what it did since the backup may be missing from the app"], resumeStatus: "" });
+      const since = this.startedSince.has(key);
+      const reasons = [since ? "it was started after the backup and what it recorded existed only in the app, so it can only be cancelled" : "what it did since the backup may be missing from the app"];
+      return await this.hold(key, { table: "", rowKey: null, repo, reasons, resumeStatus: since ? null : "" });
     }
     const [row] = await this.deps.data.table<Vars>(table, keyColumn(table)).find({ [keyFieldFor(table)]: key });
     if (!row) {
-      return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["it was started after the backup and its record existed only in the app, so it can only be cancelled"], resumeStatus: null });
+      return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["the app has no record of it, so it can only be cancelled"], resumeStatus: null });
     }
     const reasons = ["what it recorded in the app since the backup is lost"];
     const resumeStatus = await this.otherStatus(table, row, vars, await this.parked(key));
     if (resumeStatus === null) reasons.push("it needs those records to go on, so it can only be cancelled");
-    const lock = table === "plans" && repo !== null ? await this.missingLock(processId, key, vars, repo) : null;
+    const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, repo) : null;
     if (lock !== null) reasons.push(LOCK_REASON);
     await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumeStatus, lock });
   }
@@ -486,6 +497,9 @@ class CatchUp {
         return ["record-video", "video", "mark-recording"].some((e) => parked.has(e)) ? "recording" : "triaging";
       case "release_gates":
         return parked.has("release-approval") ? "awaiting_approval" : "collecting";
+      case "plan_conformance":
+        // The record of an audit nobody has to answer for (any more) is already settled.
+        return parked.has("conformance-escalation") || parked.has("record-conformance-ack") ? "reviewing" : "reviewed";
       default:
         return activeStatusesFor(table)[0];
     }
@@ -582,9 +596,8 @@ class CatchUp {
 
   /** Runs that both started and ended after the backup need no row to go on: only reported. */
   private async endedSinceBackup(): Promise<void> {
-    // The backup time is this app's clock, the start date the engine's. Looking back further costs nothing:
-    // a run from before the backup has its row and is skipped.
-    const since = new Date(Date.parse(this.backupAt) - CLOCK_SKEW_MS).toISOString();
+    // Looking back further costs nothing here: a run from before the backup has its row and is skipped.
+    const since = this.since();
     for (const state of ["COMPLETED", "TERMINATED"] as const) {
       for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: since } })) {
         const table = tableOf(i.processDefinitionId ?? "");
@@ -623,6 +636,7 @@ const TABLE_OF: Record<string, string> = {
   "issue-triage": "triage_runs",
   "release-gate": "release_gates",
   "batch-plan": "batch_runs",
+  retro: "plan_conformance",
 };
 
 const tableOf = (processId: string): string | undefined => (processId.startsWith("delivery-graph-") ? "delivery_graph_runs" : TABLE_OF[processId]);

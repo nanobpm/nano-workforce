@@ -7,9 +7,9 @@ import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
-import { acquireRepoLock, recoverRepoLock, releaseRepoLock } from "./repoLockStore.ts";
+import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
-import { closeCancelledHold, type HoldEngine, heldRuns, maintainRestoreHolds, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
+import { closeCancelledHold, engineSuspension, type HoldEngine, heldRuns, maintainRestoreHolds, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
 
@@ -159,7 +159,7 @@ const loop = (more: Partial<FakeInstance> = {}): FakeInstance => ({ key: "1", pr
 const feature = (more: Partial<FakeInstance> = {}): FakeInstance => ({ key: "10", process: "feature", ...more, vars: { featureKey: "owner/repo#5", lockMode: "shared", ...more.vars } });
 const PAST_LOCK: FakeInstance["steps"] = [[300, "lock-wait"]];
 const lock = (data: DataLayer, runKey: string, processKey: string, mode: "shared" | "exclusive" = "shared") =>
-  recoverRepoLock(data, { repo: "owner/repo", runKey, mode, state: "held", processKey, now: BACKUP_AT });
+  resumeRepoLock(data, { repo: "owner/repo", runKey, mode, processKey, now: BACKUP_AT });
 const rows = (raw: DatabaseSync, sql: string) => raw.prepare(sql).all().map((r) => Object.values(r));
 function seedRow(raw: DatabaseSync, table: string, values: Record<string, string | number>): void {
   const all = { created_at: BACKUP_AT, updated_at: BACKUP_AT, ...values };
@@ -313,8 +313,9 @@ test("held: epics, batches, delivery graphs, triage and release gates, with thei
     ["plan-fanout", "plans", (raw) => seedPlan(raw, "1"), { planKey: "owner/repo#14" }],
     ["batch-plan", "batch_runs", () => {}, {}],
     ["delivery-graph-abc", "delivery_graph_runs", () => {}, {}],
-    ["issue-triage", "triage_runs", (raw) => seedRow(raw, "triage_runs", { triage_key: "owner/repo#5", repo: "owner/repo", issue_number: 5, issue_url: "https://example.com", status: "triaging", process_key: "1" }), {}],
-    ["release-gate", "release_gates", () => {}, {}],
+    ["retro", "plan_conformance", () => {}, { planKey: "owner/repo#14", repo: "owner/repo" }],
+    ["issue-triage", "triage_runs", (raw) => seedRow(raw, "triage_runs", { triage_key: "owner/repo#5", repo: "owner/repo", issue_number: 5, issue_url: "https://example.com", status: "triaging", process_key: "1" }), { repo: "owner/repo" }],
+    ["release-gate", "release_gates", () => {}, { repo: "owner/repo" }],
   ];
   for (const [process, table, seed, vars] of cases) {
     const at = restored();
@@ -327,6 +328,34 @@ test("held: epics, batches, delivery graphs, triage and release gates, with thei
     const report = await catchUp(at.data, instances);
     await assertHeld(at, instances, report, "1", known ? /recorded in the app since the backup is lost/ : /only be cancelled/, known ? table : undefined);
     if (!known) assert.equal((await heldRuns(at.data))[0].resumable, false, "nothing to go on with");
+    trackingViews(at.raw);
+    const grant = async (repo: string) => (await acquireRepoLock(at.data, null, { repo, runKey: `${repo}#4`, mode: "shared", processKey: "40", jobKey: "400" })).granted;
+    assert.equal(await grant("Owner/Repo"), false, `${process}: nothing new starts in its repository`);
+    // Elsewhere only when the run says which repository is its own.
+    assert.equal(await grant("other/repo"), "planKey" in vars || "repo" in vars, process);
+  }
+});
+
+test("held: a retrospective with its conformance record, whose question can be answered once it is resumed", async () => {
+  for (const [element, status] of [["conformance-escalation", "reviewing"], ["synthesize", "reviewed"]]) {
+    const { data, raw } = restored();
+    seedPlan(raw, "90", "done");
+    raw.prepare("INSERT INTO plan_conformance (plan_key, created_at, updated_at, status, review_status, process_key) VALUES ('owner/repo#14', ?, ?, 'filed', ?, '1')").run(BACKUP_AT, BACKUP_AT, status);
+    const run: FakeInstance = { key: "1", process: "retro", vars: { planKey: "owner/repo#14", repo: "owner/repo" }, at: [element] };
+    await catchUp(data, [run]);
+    const now = () => raw.prepare("SELECT review_status AS s FROM plan_conformance").get()?.s;
+    assert.deepEqual([run.state, now()], ["SUSPENDED", "held"]);
+    assert.deepEqual(await resumeHeld(data, fakeEngine([run]) as HoldEngine, { rootKey: "1", by: "op" }, suspender([run])), { ok: true });
+    assert.deepEqual([run.state, now()], ["ACTIVE", status]);
+  }
+});
+
+test("held: a run of a kind the app does not track; one started after the backup can only be cancelled", async () => {
+  for (const [startDate, resumable] of [["2025-12-01T00:00:00.000Z", true], ["2026-01-02T00:00:00.000Z", false]] as const) {
+    const at = restored();
+    const instances: FakeInstance[] = [{ key: "1", process: "friction-sweep", startDate }];
+    await assertHeld(at, instances, await catchUp(at.data, instances), "1", resumable ? /may be missing/ : /only be cancelled/);
+    assert.equal((await heldRuns(at.data))[0].resumable, resumable);
   }
 });
 
@@ -431,4 +460,75 @@ test("a second restore works the holds out again", async () => {
   const report = await catchUp(data, [run]);
   assert.equal(report.held.length, 1);
   assert.match((await heldRuns(data))[0].reason, /dependency/);
+});
+
+test("a poll pass and a resume take turns, so no suspension lands after the resume", async () => {
+  const { data } = restored();
+  const run = loop({ vars: { autoMerge: true } });
+  await catchUp(data, [run]);
+  run.state = "ACTIVE"; // somebody set it going: the pass wants to suspend it
+  const set = suspender([run]);
+  let reached = () => {};
+  const suspending = new Promise<void>((r) => (reached = r));
+  let land = () => {};
+  const landed = new Promise<void>((r) => (land = r));
+  const slow: SetSuspension = async (key, action) => {
+    reached();
+    await landed;
+    return await set(key, action);
+  };
+  const pass = maintainRestoreHolds(data, fakeEngine([run]) as HoldEngine, slow);
+  await suspending;
+  const resume = withHold("1", () => resumeHeld(data, fakeEngine([run]) as HoldEngine, { rootKey: "1", by: "op" }, set));
+  await new Promise((r) => setImmediate(r));
+  land();
+  assert.deepEqual([(await resume).ok, await pass, run.state], [true, undefined, "ACTIVE"]);
+});
+
+test("of two runs resumed together, the exclusive one never runs beside the other", async () => {
+  const { data, raw } = restored();
+  const a = feature({ steps: PAST_LOCK, vars: { lockMode: "exclusive" } });
+  const b = feature({ key: "20", steps: PAST_LOCK, vars: { featureKey: "owner/repo#6" } });
+  await catchUp(data, [a, b]);
+  const resume = (key: string) => withHold(key, () => resumeHeld(data, fakeEngine([a, b]) as HoldEngine, { rootKey: key, by: "op" }, suspender([a, b])));
+  const done = await Promise.all([resume("10"), resume("20")]);
+  assert.deepEqual(done.map((d) => d.ok).sort(), [false, true]);
+  assert.deepEqual([a, b].map((i) => i.state).sort(), ["ACTIVE", "SUSPENDED"]);
+  assert.equal(rows(raw, "SELECT run_key FROM repo_locks WHERE state = 'held'").length, 1);
+});
+
+test("a PR run is resumed under the exclusive lock of the feature run that handed it over", async () => {
+  const { data, raw } = restored();
+  const parent = feature({ steps: PAST_LOCK, vars: { lockMode: "exclusive", prKey: "owner/repo#1", converge: true } });
+  const pr = loop({ steps: PAST_LOCK, vars: { lockMode: "exclusive" } });
+  await catchUp(data, [parent, pr]);
+  for (const key of ["10", "1"]) {
+    assert.deepEqual(await resumeHeld(data, fakeEngine([parent, pr]) as HoldEngine, { rootKey: key, by: "op" }, suspender([parent, pr])), { ok: true });
+  }
+  assert.deepEqual(rows(raw, "SELECT run_key, mode FROM repo_locks WHERE state = 'held'"), [["owner/repo#5", "exclusive"]]);
+});
+
+test("a resume that stopped half-way is completed although the engine refuses the instances that already run", async (t) => {
+  const { data } = restored();
+  const instances: FakeInstance[] = [loop({ vars: { autoMerge: true } }), { key: "2", parent: "1", process: "human-escalation" }];
+  await catchUp(data, instances);
+  // The engine's REST answers: 409 when the instance is already in that state.
+  let broken = true;
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    const [, key, action] = String(url).match(/process-instances\/(\w+)\/(\w+)$/) ?? [];
+    const i = instances.find((x) => x.key === key);
+    const want = action === "suspension" ? "SUSPENDED" : "ACTIVE";
+    if (!i) return new Response("", { status: 404 });
+    if (key === "2" && broken) return new Response("", { status: 503 });
+    if (i.state === want) return new Response("", { status: 409 });
+    i.state = want;
+    return new Response(null, { status: 204 });
+  });
+  const resume = () => resumeHeld(data, fakeEngine(instances) as HoldEngine, { rootKey: "1", by: "op" });
+  await assert.rejects(resume(), /refused the resumption of process instance 2: HTTP 503/);
+  assert.deepEqual(instances.map((i) => i.state), ["ACTIVE", "SUSPENDED"]);
+  broken = false;
+  assert.deepEqual(await resume(), { ok: true });
+  assert.deepEqual(instances.map((i) => i.state), ["ACTIVE", "ACTIVE"]);
+  assert.equal(await engineSuspension("404", "suspension"), false);
 });
