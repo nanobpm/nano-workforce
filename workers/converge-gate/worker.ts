@@ -104,6 +104,7 @@ import {
   assessmentQuestion,
   isAssessmentOnly,
   postCarriedOnce,
+  reviewBodyHash,
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -1037,6 +1038,7 @@ export async function autoAcceptWithPolicy(
         round: args.round,
         afterRounds: optedInAfter ?? 0,
         baseBranch: meta?.baseRef ?? null,
+        reviewHash: reviewBodyHash(args.reviewBody),
         ...failClosed,
       });
       return { ...failClosed, followUpUrl: null, protocolUnreadable: ctx.protocolUnreadable === true && ctx.looseReadable !== true };

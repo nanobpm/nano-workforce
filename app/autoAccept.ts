@@ -26,10 +26,10 @@ import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadin
 import { type FollowUpDispatchDeps, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
-import { assessmentAcceptMarker } from "./humanAssessment.ts";
+import { assessmentAcceptMarker, autoAcceptCommentMarker, reviewBodyHash, reviewBodyToken } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
-import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
+import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor, NANO_AGENT_COMMENT_MARKER } from "./operatorFeedback.ts";
 import { inboundPlanDeps, plans, plansTracking } from "./plan.ts";
 import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
@@ -46,12 +46,6 @@ export { AUTO_ACCEPT_NOTE_MARKER };
 /** The hidden marker on a filed follow-up issue, keyed by PR and head (dedupe + provenance). */
 export function followUpMarker(prKey: string, head: string): string {
   return `<!-- nwf:auto-accept-followup ${prKey}@${head} -->`;
-}
-
-/** The hidden per-(PR, head) marker on the app-owned acceptance PR comment: the comment-side dedupe
- *  key, so a redelivery whose earlier comment landed (response lost) never posts a second one. */
-export function autoAcceptCommentMarker(prKey: string, head: string): string {
-  return `<!-- nwf:auto-accept-comment ${prKey}@${head} -->`;
 }
 
 /** Pure: validate a per-run `autoAcceptAfterRounds` request value. `undefined` = not supplied;
@@ -71,7 +65,7 @@ export function resolveAutoAcceptAfterRounds(run: number | null | undefined, rep
   return pick !== null && Number.isInteger(pick) && pick > 0 ? pick : null;
 }
 
-export type EscalationCategory = "security" | "divergence" | "failing-check" | "scoped-in" | "below-threshold" | "superseded";
+export type EscalationCategory = "security" | "divergence" | "failing-check" | "scoped-in" | "below-threshold" | "superseded" | "other-review";
 
 export interface AutoAcceptClassification {
   decision: "accept" | "escalate";
@@ -225,14 +219,17 @@ export function followUpIssue(args: { prKey: string; prUrl: string; head: string
   };
 }
 
-/** Pure: the PR comment recording the acceptance. Line 1 is the canonical `nano-assessment: accept <sha7>`. */
+/** Pure: the PR comment recording the acceptance. Line 1 is the canonical `nano-assessment: accept <sha7>`. The
+ *  text grants nothing on its own: readers honour it only through the host's decision row, bound to the
+ *  current review body (issue #2045), so it is attributed to the agent, never to the posting human. */
 export function autoAcceptComment(args: { prKey: string; head: string; followUpUrl: string; round: number; afterRounds: number }): string {
   return (
     `${assessmentAcceptMarker(args.head.slice(0, 7))}\n` +
     `${AUTO_ACCEPT_NOTE_MARKER}\n` +
     `${autoAcceptCommentMarker(args.prKey, args.head)}\n` +
     `Auto-accepted after ${args.round} assessment round(s) (threshold ${args.afterRounds}). ` +
-    `The residual findings are tracked in ${args.followUpUrl}, which is dispatched after this PR merges.`
+    `The residual findings are tracked in ${args.followUpUrl}, which is dispatched after this PR merges.\n` +
+    NANO_AGENT_COMMENT_MARKER
   );
 }
 
@@ -409,6 +406,8 @@ export interface AutoAcceptDecisionRow {
   followup_issue: string | null;
   followup_url: string | null;
   comment_posted: number;
+  /** Hash of the review body the decision was made on; null on a pre-#2045 row. */
+  review_hash: string | null;
   dispatched_at: string | null;
   created_at: string;
 }
@@ -427,18 +426,18 @@ export function readAutoAcceptDecision(data: DataLayer, prKey: string, head: str
  *  identifiers are never overwritten (dedupe across a downgrade + re-accept). */
 export function recordAutoAcceptDecision(
   data: DataLayer,
-  row: { prKey: string; head: string; round: number | null; afterRounds: number; baseBranch: string | null } & AutoAcceptClassification,
+  row: { prKey: string; head: string; round: number | null; afterRounds: number; baseBranch: string | null; reviewHash: string } & AutoAcceptClassification,
 ): void {
   data
     .source()
     .db.run(
-      "INSERT INTO auto_accept_decisions (pr_key, head_sha, round, after_rounds, decision, category, reason, base_branch, created_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, head_sha) DO UPDATE SET round = excluded.round, " +
-        "after_rounds = excluded.after_rounds, decision = excluded.decision, category = excluded.category, reason = excluded.reason, " +
+      "INSERT INTO auto_accept_decisions (pr_key, head_sha, round, after_rounds, decision, category, reason, base_branch, review_hash, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pr_key, head_sha) DO UPDATE SET round = excluded.round, " +
+        "after_rounds = excluded.after_rounds, decision = excluded.decision, category = excluded.category, reason = excluded.reason, review_hash = excluded.review_hash, " +
         "base_branch = COALESCE(excluded.base_branch, auto_accept_decisions.base_branch) " +
         // A fully applied acceptance (comment posted) is final; a pending one may be downgraded.
         "WHERE auto_accept_decisions.decision != 'accept' OR auto_accept_decisions.comment_posted != 1",
-      [row.prKey, row.head, row.round, row.afterRounds, row.decision, row.category, row.reason, row.baseBranch, new Date().toISOString()],
+      [row.prKey, row.head, row.round, row.afterRounds, row.decision, row.category, row.reason, row.baseBranch, row.reviewHash, new Date().toISOString()],
     );
 }
 
@@ -568,6 +567,14 @@ export const SUPERSEDED_AUTO_ACCEPT: AutoAcceptClassification = {
   reason: "the job was superseded (the run's owner or the PR head changed) — a superseded job never authorises an auto-accept",
 };
 
+/** The result for a head whose completed acceptance was decided on a different (or, before issue #2045,
+ *  unrecorded) review: it cannot cover the current one, and its row is never re-bound. */
+export const UNBOUND_AUTO_ACCEPT: AutoAcceptClassification = {
+  decision: "escalate",
+  category: "other-review",
+  reason: "this head was already auto-accepted for a different or unknown review, which cannot cover the current one",
+};
+
 /** Classify, record, and — on accept — file the follow-up, post the acceptance comment, and stamp the
  *  `assessment-accepted` merge-audit row the merge backstop honours. Idempotent per (PR, head): a
  *  redelivered job reuses the recorded follow-up instead of filing a second one. */
@@ -596,6 +603,10 @@ async function applyAutoAcceptExclusive(
   if (replay && (await superseded())) {
     return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   }
+  const reviewHash = reviewBodyHash(ctx.findings);
+  // The acceptance covers only the review it was decided on (issue #2045): a newer, different review on
+  // the same commit escalates (assessor or human), and the recorded acceptance is left untouched.
+  if (replay && existing.review_hash !== reviewHash) return { ...UNBOUND_AUTO_ACCEPT, followUpUrl: null };
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
   // PENDING one (recorded, but a crash/failure interrupted the follow-up or the comment) is re-classified
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
@@ -621,6 +632,7 @@ async function applyAutoAcceptExclusive(
       round: typeof ctx.round === "number" ? ctx.round : null,
       afterRounds: ctx.afterRounds,
       baseBranch: ctx.baseBranch,
+      reviewHash,
       ...cls,
     }),
   );
@@ -713,21 +725,23 @@ async function applyAutoAcceptExclusive(
       ctx.head,
     ]);
   }
-  // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head, so
-  // the accepted verdict does not re-park at merge time.
+  // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head and
+  // the exact review it covers (the trailing body token, issue #2045), so the accepted verdict does not
+  // re-park at merge time.
   const merges = data.table("merges", "id");
   const prior = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
+  const bodyToken = reviewBodyToken(reviewHash);
   // THE authorisation fence, for every path (pending, comment already posted, completed replay): it runs
   // after the last queued write and read above, any of which can wait behind another transaction while
   // the owner or head moves. Add no wait between it and the record/return below (PR #2022 review).
   if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
-  if (!prior.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
+  if (!prior.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token) && String(r.detail ?? "").endsWith(bodyToken))) {
     await merges.insert({
       pr_key: ctx.prKey,
       outcome: "assessment-accepted",
       method: "auto-accept",
-      detail: `auto-accepted the "Needs a closer look" verdict after ${row?.round ?? ctx.round} round(s); follow-up ${followUpUrl} ${token}`,
+      detail: `auto-accepted the "Needs a closer look" verdict after ${row?.round ?? ctx.round} round(s); follow-up ${followUpUrl} ${token} ${bodyToken}`,
       at: new Date().toISOString(),
     });
   }

@@ -354,8 +354,10 @@ concern (leak, credential, injection, auth bypass, …), a **replica-divergence 
 when the head has a **failing (or unreadable) required check**, or when the findings match a term
 the run's issue explicitly scopes in with a line-start `nano-scope-in: <term>` (issue body or a
 trusted comment). Every decision — accept or escalate, with its category and reason — is recorded
-per PR head in `auto_accept_decisions`, and an escalation's question names the category. Off by
-default.
+per PR head in `auto_accept_decisions`, and an escalation's question names the category. An
+accept covers only the exact review it was decided on: a newer, different closer-look review on the
+same head is not cleared by it, at the gate or at merge, and the auto-accept is not repeated for that
+head. Off by default.
 
 ### The closer-look assessor (issue #1398)
 

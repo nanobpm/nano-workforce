@@ -10,7 +10,6 @@ import { serialTx } from "./serialTx.ts";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
-  autoAcceptCommentMarker,
   type AutoAcceptGithub,
   applyAutoAccept,
   autoAcceptComment,
@@ -31,7 +30,8 @@ import {
   isAdoptableFollowUp,
   reconcileAcceptCommentPosted,
 } from "./autoAccept.ts";
-import { isAssessmentAccepted } from "./humanAssessment.ts";
+import { acceptanceFor, autoAcceptCommentMarker, autoAcceptGrantKey, isAssessmentAccepted } from "./humanAssessment.ts";
+import { loadStewardGrants } from "./closerLookSteward.ts";
 import { loadMergeProtocolStrict, parseMergeProtocol } from "./mergeProtocol.ts";
 import { autoAcceptWithPolicy } from "../workers/converge-gate/worker.ts";
 import { isRunOwnComment } from "./operatorFeedback.ts";
@@ -133,8 +133,11 @@ test("#1133 follow-up issue quotes the findings verbatim and the head sha; the P
   const comment = autoAcceptComment({ prKey: "o/r#7", head: HEAD, followUpUrl: "https://github.com/o/r/issues/9", round: 3, afterRounds: 3 });
   assert(comment.startsWith("nano-assessment: accept 68de21c\n"));
   assertStringIncludes(comment, "https://github.com/o/r/issues/9");
-  // The marker line is recognised by the canonical assessment reader, and the note is the run's own.
-  assert(isAssessmentAccepted([{ id: 1, body: comment, login: "jwulf", association: "MEMBER", createdAt: "" }], HEAD));
+  // The canonical assessment reader recognises it only through the host's decision grant (issue #2045),
+  // and the note is the run's own.
+  const posted = [{ id: 1, body: comment, login: "op", association: "MEMBER", createdAt: "" }];
+  assert(isAssessmentAccepted(posted, HEAD, new Map([[autoAcceptGrantKey("o/r#7", HEAD), HEAD]])));
+  assert(!isAssessmentAccepted(posted, HEAD));
   assert(isRunOwnComment(comment));
   assertStringIncludes(comment, AUTO_ACCEPT_NOTE_MARKER);
 });
@@ -950,4 +953,95 @@ test("autoAcceptPolicyLockKey: case-variant subjects share one lock (matches NOC
   release();
   await Promise.all([a, b]);
   assertEquals(order, ["a-start", "a-end", "b"]);
+});
+
+// ── Issue #2045: an auto-accept covers only the review body it was decided on ─────────────────────
+const SECOND = "### 🔵 Needs a closer look\n\nHuman assessment is needed: the retry loop may double-write on redelivery.";
+
+/** The posted acceptance comments as the gates read them (posted under the operator's own account). */
+const asOperator = (comments: { body: string }[]) =>
+  comments.map((c, i) => ({ id: i + 1, login: "op", association: "OWNER", body: c.body, createdAt: "2026-01-01T00:00:00Z" }));
+
+/** Drive the REAL converge-gate and merge handlers on `reviewBody`, with only GitHub stubbed. */
+async function gateAndMerge(data: DataLayer, comments: { body: string }[], reviewBody: string): Promise<{ blocked: unknown; mergeStatus: unknown; landed: boolean }> {
+  const deps = {
+    readReview: async () => ({ body: reviewBody, commitId: HEAD }),
+    readHeadSha: async () => HEAD,
+    readThreads: async () => [],
+    readComments: async () => asOperator(comments),
+  };
+  const job = { variables: { prKey: "o/r#7", repo: "o/r", prNumber: 7 } };
+  const saved = { fetch: globalThis.fetch, transport: process.env["NANO_PR_GITHUB_TRANSPORT"], token: process.env["GITHUB_TOKEN"] };
+  let landed = false;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  process.env["GITHUB_TOKEN"] = "test-token";
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (/\/pulls\/7\/merge$/.test(url) && init?.method === "PUT") {
+      landed = true;
+      return Response.json({ merged: true });
+    }
+    if (/\/pulls\/7$/.test(url)) return Response.json({ number: 7, state: "open", merged: false, draft: false, mergeable: true, mergeable_state: "clean", head: { sha: HEAD, ref: "f" }, base: { ref: "main" } });
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  try {
+    const { makeHandler: makeGate } = await import("../workers/converge-gate/worker.ts");
+    const { makeHandler: makeMerge } = await import("../workers/merge/worker.ts");
+    // biome-ignore lint/plugin: minimal job/app stubs over the real data layer
+    const gate = await makeGate(deps)(job as never, { data } as never);
+    // biome-ignore lint/plugin: minimal job/app stubs over the real data layer
+    const merge = (await makeMerge(deps)(job as never, { data } as never)) as Record<string, unknown>;
+    return { blocked: gate.convergeBlocked, mergeStatus: merge.mergeStatus, landed };
+  } finally {
+    globalThis.fetch = saved.fetch;
+    if (saved.transport === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = saved.transport;
+    if (saved.token === undefined) delete process.env["GITHUB_TOKEN"];
+    else process.env["GITHUB_TOKEN"] = saved.token;
+  }
+}
+
+test("#2045: two different closer-look reviews on one commit — the auto-accept of the first clears neither the gate nor the merge for the second", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    assertEquals((await applyAutoAccept(data, gh, ctx)).decision, "accept");
+    const second = await gateAndMerge(data, calls.comments, SECOND);
+    assertEquals(second, { blocked: true, mergeStatus: "blocked", landed: false });
+    // The review it covers still converges and lands.
+    assertEquals(await gateAndMerge(data, calls.comments, BENIGN), { blocked: false, mergeStatus: "merged", landed: true });
+  });
+});
+
+test("#2045: the comment alone (no audit row) stays bound to its review, and a legacy unattributed comment is never a human acceptance", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    await applyAutoAccept(data, gh, ctx);
+    const kind = async (reviewBody: string, bodies = calls.comments) =>
+      (await acceptanceFor(asOperator(bodies), HEAD, null, await loadStewardGrants(data, "o/r#7", { head: HEAD, reviewBody }))).kind;
+    assertEquals([await kind(BENIGN), await kind(SECOND)], ["exact", "none"]);
+    // As posted before the fix: no agent attribution.
+    const legacy = calls.comments.map((c) => ({ body: c.body.replace("\n<!-- nano-agent -->", "") }));
+    assert(legacy[0]?.body !== calls.comments[0]?.body);
+    assertEquals([await kind(BENIGN, legacy), await kind(SECOND, legacy)], ["exact", "none"]);
+    // A row recorded before the hash existed proves nothing about the current review.
+    data.source().db.run("UPDATE auto_accept_decisions SET review_hash = NULL", []);
+    assertEquals([await kind(BENIGN), await kind(BENIGN, legacy)], ["none", "none"]);
+  });
+});
+
+test("#2045 applyAutoAccept: a completed acceptance is not replayed for, or re-bound to, a different review", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh, calls } = fakeGithub();
+    await applyAutoAccept(data, gh, ctx);
+    const before = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    const out = await applyAutoAccept(data, gh, { ...ctx, findings: SECOND });
+    assertEquals([out.decision, out.category], ["escalate", "other-review"]);
+    assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD), before);
+    assertEquals([calls.issues.length, calls.comments.length], [1, 1]);
+    const rows = (await data.table("merges", "id").find({ pr_key: "o/r#7" })).filter((r) => r.outcome === "assessment-accepted");
+    assertEquals(rows.length, 1);
+  });
 });

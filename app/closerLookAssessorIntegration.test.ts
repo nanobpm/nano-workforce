@@ -76,7 +76,7 @@ test("accept → #1370's acceptance reader grants the exact head, and carries it
     assertEquals(out.assessorDecision, "accept");
     const posted = asOperator(comments.map((c) => c.body));
     const grants = await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT });
-    assertEquals(await acceptanceFor(posted, HEAD, null, grants), { kind: "exact", acceptor: "op", assessor: true });
+    assertEquals(await acceptanceFor(posted, HEAD, null, grants), { kind: "exact", acceptor: "op", method: "closer-look-assessor" });
     const carried = await acceptanceFor(posted, MERGE_HEAD, cleanMerge, await loadStewardGrants(data, PR, { head: MERGE_HEAD, reviewBody: "another review" }));
     assertEquals(carried.kind, "carried");
     if (carried.kind === "carried") assertEquals(carried.from, HEAD.slice(0, 7));
