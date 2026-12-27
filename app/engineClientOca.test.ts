@@ -122,15 +122,18 @@ const EXPECTED_AUTHORIZATION: Record<string, string | undefined> = {
   BEARER: "Bearer tkn",
 };
 
-/** Run `fn` with every auth variable of the host's environment replaced by `env`'s (absent = unset). */
+/** Run `fn` with every SDK setting of the host's environment (all `CAMUNDA_*` / `ZEEBE_*` keys, not
+ *  only auth: e.g. CAMUNDA_OAUTH_SCOPE changes the token body, CAMUNDA_OAUTH_CACHE_DIR persists a
+ *  token across cases) replaced by `env`'s (absent = unset). */
 async function withAmbientAuth(env: Record<string, string>, fn: () => Promise<void>): Promise<void> {
-  const saved = AUTH_KEYS.map((k) => ({ k, v: process.env[k] }));
+  const keys = [...new Set([...AUTH_KEYS, ...Object.keys(env), ...Object.keys(process.env).filter((k) => /^(CAMUNDA|ZEEBE)_/.test(k))])];
+  const saved = keys.map((k) => ({ k, v: process.env[k] }));
   const set = (k: string, v: string | undefined) => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   };
   try {
-    for (const k of AUTH_KEYS) set(k, env[k]);
+    for (const k of keys) set(k, env[k]);
     await fn();
   } finally {
     for (const { k, v } of saved) set(k, v);
