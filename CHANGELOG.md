@@ -1,3 +1,9 @@
+## [0.356.4](https://github.com/nanobpm/nano-workforce/compare/v0.356.3...v0.356.4) (2026-12-27)
+
+### Bug Fixes
+
+* run the stop gate on checkouts without node_modules ([#2043](https://github.com/nanobpm/nano-workforce/issues/2043)) ([918f537](https://github.com/nanobpm/nano-workforce/commit/918f5379af3f1fc91c7235d09c8606e48edc4ef2)), references [#2042](https://github.com/nanobpm/nano-workforce/issues/2042)
+
 ## [0.356.3](https://github.com/nanobpm/nano-workforce/compare/v0.356.2...v0.356.3) (2026-12-27)
 
 ### Bug Fixes
