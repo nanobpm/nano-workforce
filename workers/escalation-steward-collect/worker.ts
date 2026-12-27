@@ -16,7 +16,7 @@ import type { AppJobHandler, DataLayer } from "@nanobpm/urban";
 import { prAdjudications } from "../../app/adjudications.ts";
 import { type CapReconcileDeps, confirmCapPublish, reconcileCapTasks } from "../../app/capReconcile.ts";
 import { closerLookMaxRounds, countCloserLookRounds, isCloserLookRow } from "../../app/closerLookSteward.ts";
-import { fetchFullVariableValue } from "../../app/deliveryGraphProgress.ts";
+import { fetchFullVariableValue } from "../../app/engineVariable.ts";
 import { fullVariableReader } from "../../app/escalationPasses.ts";
 import {
   claimEscalations,
