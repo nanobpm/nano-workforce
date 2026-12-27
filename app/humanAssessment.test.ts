@@ -6,6 +6,9 @@ import {
   assessmentFixCompletionToken,
   assessmentHeadFromQuestion,
   assessmentQuestion,
+  auditRowCoversReview,
+  HUMAN_DECISION_TOKEN,
+  latestAcceptance,
   classifyAssessmentAnswer,
   isAssessmentAccepted,
   isAssessmentOnly,
@@ -134,4 +137,32 @@ test("issue #1205: the #917 review (🔵 verdict + 1 open issue, every thread re
   assertEquals(findings, [NEEDS_CLOSER_LOOK, "1 open issue"]);
   assertEquals(isAssessmentOnly(findings, threads), true);
   assertEquals(isAssessmentAccepted([c("nano-assessment: accept 68de21c")], HEAD), true);
+});
+
+// ── Issue #2045 upgrade regressions (review r5068250021, r5068250035) ───────────────────────────
+const A = "aaaaaaa1111111111111111111111111111111111";
+const B = "bbbbbbb2222222222222222222222222222222222";
+const LEGACY_AUTO = `nano-assessment: accept ${A}\n\n<!-- nwf:auto-accept -->`;
+const LEGACY_CARRY = `nano-assessment: carried ${B.slice(0, 7)} from ${A.slice(0, 7)} by @alice (merge-only head; PR diff unchanged)`;
+
+test("#2045: a pre-upgrade carried line whose source was an auto-accept grants nothing", () => {
+  assertEquals(isAssessmentAccepted([c(LEGACY_AUTO), c(LEGACY_CARRY, "MEMBER", "alice")], B), false);
+  assertEquals(latestAcceptance([c(LEGACY_AUTO), c(LEGACY_CARRY)]), null);
+});
+
+test("#2045: a carry from an auto-accepted head by a first-hand human acceptance (or a backed carry chain) still counts", () => {
+  const C = "ccccccc3333333333333333333333333333333333";
+  const human = c(`nano-assessment: accept ${A}`);
+  const chain = c(`nano-assessment: carried ${C.slice(0, 7)} from ${B.slice(0, 7)} by @alice`);
+  assertEquals(isAssessmentAccepted([c(LEGACY_AUTO), human, c(LEGACY_CARRY)], B), true);
+  assertEquals(isAssessmentAccepted([c(LEGACY_AUTO), chain, human, c(LEGACY_CARRY)], C), true);
+  assertEquals(isAssessmentAccepted([c(LEGACY_AUTO), c(`nano-assessment: accept ${A}`, "MEMBER", "bob"), c(LEGACY_CARRY)], B), false);
+  assertEquals(isAssessmentAccepted([c(LEGACY_AUTO), chain, c(LEGACY_CARRY)], C), false);
+});
+
+test("#2045: an unstamped (legacy) human-assessment audit row needs a live human acceptance; a stamped one counts", () => {
+  const legacy = `a human accepted the "Needs a closer look" verdict ${reviewHeadToken(A)}`;
+  assertEquals(auditRowCoversReview("human-assessment", legacy, "any review"), false);
+  assertEquals(auditRowCoversReview("human-assessment", legacy, "any review", true), true);
+  assertEquals(auditRowCoversReview("human-assessment", `${legacy} ${HUMAN_DECISION_TOKEN}`, "any review"), true);
 });

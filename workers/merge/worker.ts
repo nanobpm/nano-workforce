@@ -90,6 +90,8 @@ import {
   auditRowCoversReview,
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
+  HUMAN_DECISION_TOKEN,
+  isAssessmentAccepted,
   isAssessmentOnly,
   postCarriedOnce,
   reviewBodyHash,
@@ -765,7 +767,7 @@ export function makeHandler(deps: {
         parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
         // Issues #1994, #2045: an assessor / auto-accept acceptance binds to the exact review body it was
         // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
-        auditRowCoversReview(String(r.method ?? ""), String(r.detail ?? ""), backstopReview.body),
+        auditRowCoversReview(String(r.method ?? ""), String(r.detail ?? ""), backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed)),
     );
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
@@ -797,7 +799,7 @@ export function makeHandler(deps: {
       : boundMethod !== undefined
         ? [boundMethod, boundMethod === "auto-accept" ? "the opt-in auto-accept" : "the closer-look assessor (agent)"]
         : ["human-assessment", "a human"];
-    const binding = `${reviewHeadToken(headTrimmed)}${boundMethod !== undefined ? ` ${reviewBodyToken(reviewBodyHash(backstopReview.body))}` : ""}`;
+    const binding = `${reviewHeadToken(headTrimmed)}${boundMethod !== undefined ? ` ${reviewBodyToken(reviewBodyHash(backstopReview.body))}` : method === "human-assessment" ? ` ${HUMAN_DECISION_TOKEN}` : ""}`;
     if (acceptedBefore) {
       openFindings = [];
     } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {

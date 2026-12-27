@@ -44,10 +44,21 @@ export function reviewBodyToken(reviewHash: string): string {
 /** Pure: may this `assessment-accepted` audit row clear `reviewBody`? A row of a review-bound method must
  *  END with that body's token (earlier text may be agent-supplied, so a token inside it proves nothing); a
  *  missing one fails CLOSED. Any other method (a human's decision) is bound to its head only. */
-export function auditRowCoversReview(method: string, detail: string, reviewBody: string): boolean {
+export function auditRowCoversReview(method: string, detail: string, reviewBody: string, legacyHumanConfirmed = false): boolean {
+  if (method === "human-assessment") {
+    // A `human-assessment` row written before issue #2045 may cache an auto-accept comment misread as a human
+    // acceptance (its review was never bound). Only a row stamped with HUMAN_DECISION_TOKEN proves a genuine
+    // human decision; an unstamped (legacy) one counts only when a first-hand human acceptance of the head is
+    // still on the PR (`legacyHumanConfirmed`), otherwise the acceptance is re-derived (fail closed).
+    return detail.trimEnd().endsWith(HUMAN_DECISION_TOKEN) || legacyHumanConfirmed;
+  }
   if (!Object.hasOwn(REVIEW_BOUND_LABEL, method)) return true;
   return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
 }
+
+/** The token ending every `human-assessment` acceptance row written since issue #2045: the row records a
+ *  genuine human decision (a verified answer or an unbound human comment), never an auto-accept. */
+export const HUMAN_DECISION_TOKEN = "[human-decision]";
 
 // ── Steward-assessed closer-look gates (issue #1358) ────────────────────────────────────────────
 // The escalation steward may assess a closer-look gate on OPTED-IN work (app/closerLookSteward.ts owns
@@ -304,20 +315,49 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   return exactAcceptance(comments, head, grants)?.login ?? null;
 }
 
-function exactAcceptance(comments: readonly IssueComment[], head: string, grants: StewardGrants): Accepted | null {
-  const h = head.trim().toLowerCase();
-  if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
+/** Pure: every counted acceptance on the PR, in comment/line order, with its comment time. A human CARRIED line
+ *  whose source head was accepted by an app-posted (assessor / auto-accept / steward) comment counts only when
+ *  that source is ALSO backed by a counted, unbound acceptance by the same acceptor (a first-hand human accept,
+ *  or a backed carry): before issue #2045 a carry of an auto-accept was written as a human
+ *  `carried B from A by @op` line, and its source auto-accept no longer grants it anything. */
+function countedAcceptances(comments: readonly IssueComment[], grants: StewardGrants): (Accepted & { at: string; from?: string })[] {
+  const all: (Accepted & { at: string; from?: string })[] = [];
+  const appAccepted: string[] = [];
   for (const c of comments) {
     const who = acceptanceAuthor(c, grants);
     if (who === undefined) continue;
+    const at = String(c.createdAt ?? "");
     for (const line of markdownProseLines(c.body ?? "")) {
+      const raw = markedAcceptance(line, who.author ?? "");
+      if (raw !== null && raw.from === undefined && (who.author === null || who.method !== undefined)) appAccepted.push(raw.sha);
       const m = lineAcceptance(line, who);
-      if (m === null) continue;
-      const marked = m.sha;
-      // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
-      // head, and a full-sha marker accepts the short head an escalation question names.
-      if (h.startsWith(marked) || marked.startsWith(h)) return m;
+      if (m !== null) all.push({ ...m, at, ...(raw?.from !== undefined ? { from: raw.from } : {}) });
     }
+  }
+  const carries = all.filter((a) => a.from !== undefined);
+  // A carry counts when its source has a human first-hand accept by the same acceptor, a counted carry by
+  // the same acceptor, or (a standalone legacy line whose source comment is gone) no app acceptance and
+  // no carry at all. A cycle of carries backs nothing.
+  const valid = (a: (typeof all)[number], seen: ReadonlySet<(typeof all)[number]>): boolean => {
+    if (a.from === undefined) return true;
+    const from = a.from;
+    const same = (x: (typeof all)[number]) => x.method === undefined && x.login.toLowerCase() === a.login.toLowerCase() && shaCompatible(x.sha, from);
+    if (all.some((x) => x.from === undefined && same(x))) return true;
+    const into = carries.filter((x) => shaCompatible(x.sha, from));
+    if (into.some((x) => same(x) && !seen.has(x) && valid(x, new Set([...seen, a])))) return true;
+    return into.length === 0 && !appAccepted.some((s) => shaCompatible(s, from));
+  };
+  const backed = new Set(all.filter((a) => valid(a, new Set([a]))));
+  return all.filter((a) => backed.has(a));
+}
+
+function exactAcceptance(comments: readonly IssueComment[], head: string, grants: StewardGrants): Accepted | null {
+  const h = head.trim().toLowerCase();
+  if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
+  for (const a of countedAcceptances(comments, grants)) {
+    // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
+    // head, and a full-sha marker accepts the short head an escalation question names.
+    if (h.startsWith(a.sha) || a.sha.startsWith(h)) return { sha: a.sha, login: a.login, ...(a.method ? { method: a.method } : {}) };
   }
   return null;
 }
@@ -435,14 +475,8 @@ function markedAcceptance(line: string, author: string | null): { sha: string; l
  * `createdAt` (ties: later in the list, then later line in the body). Quoted markers never count. */
 export function latestAcceptance(comments: readonly IssueComment[], grants: StewardGrants = NO_GRANTS): Accepted | null {
   let best: (Accepted & { at: string }) | null = null;
-  for (const c of comments) {
-    const who = acceptanceAuthor(c, grants);
-    if (who === undefined) continue;
-    const at = String(c.createdAt ?? "");
-    for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who);
-      if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
-    }
+  for (const a of countedAcceptances(comments, grants)) {
+    if (best === null || a.at >= best.at) best = { sha: a.sha, login: a.login, at: a.at, ...(a.method ? { method: a.method } : {}) };
   }
   return best ? { sha: best.sha, login: best.login, ...(best.method ? { method: best.method } : {}) } : null;
 }
