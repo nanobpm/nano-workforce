@@ -4,6 +4,7 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
+import { assessorAcceptComment, reviewBodyHash } from "../../app/closerLookAssessor.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
@@ -1349,6 +1350,66 @@ test("pr.merge #1358: a cached STEWARD acceptance is re-validated on retry — w
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+test("pr.merge #1994: an assessor acceptance cached after an unreadable audit read keeps its review binding", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const prKey = "acme/widgets#40";
+    app.data.source = () => ({ db: { all: () => [{ head_sha: AHEAD, review_hash: reviewBodyHash(CLOSER_LOOK_BODY) }] } });
+    const body = assessorAcceptComment({ prKey, head: AHEAD, reason: "Bounded.", followUpUrl: "https://github.com/acme/widgets/issues/9" });
+    const run = (reviewBody: string) =>
+      makeHandler({
+        readReview: async () => ({ body: reviewBody, commitId: AHEAD }),
+        readHeadSha: async () => AHEAD,
+        readThreads: async () => [],
+        readComments: async () => [{ id: 9, body, login: "op", association: "MEMBER", createdAt: "" }],
+      })(vars(), app) as Promise<Record<string, unknown>>;
+    // The audit history is unreadable, so the acceptance comes from the assessor's PR comment.
+    const table = app.data.table;
+    app.data.table = (name: string, key: string) =>
+      name === "merges" ? { ...table(name, key), find: () => Promise.reject(new Error("db busy")) } : table(name, key);
+    await run(CLOSER_LOOK_BODY);
+    app.data.table = table;
+    const cached = stores.merges.filter((m) => m.outcome === "assessment-accepted");
+    assertEquals(cached.map((m) => m.method), ["closer-look-assessor"]);
+    // A landing retry honours it for the same review, never for a newer one on the same head.
+    assertEquals((await run(CLOSER_LOOK_BODY.replace("probe exhaustion", "a different concern"))).mergeStatus, "blocked");
+    assertEquals((await run(CLOSER_LOOK_BODY)).mergeStatus, "merged");
+  });
+});
+
+test("pr.merge #1994: an assessor carry the gate already audited is not posted again by the backstop or a gate redelivery", async () => {
+  await withGithub(landRoutes, async () => {
+    const prKey = "acme/widgets#40";
+    const prior = "1f098ba0000000000000000000000000000000aa";
+    const comments = [
+      { id: 9, body: assessorAcceptComment({ prKey, head: prior, reason: "Bounded.", followUpUrl: "https://github.com/acme/widgets/issues/9" }), login: "op", association: "MEMBER", createdAt: "" },
+    ];
+    const posted: string[] = [];
+    const diff = new Map([["a.ts", "@@ -1 +1 @@\n+y"]]);
+    const deps = {
+      readReview: async () => ({ body: CLOSER_LOOK_BODY, commitId: AHEAD }),
+      readHeadSha: async () => AHEAD,
+      readThreads: async () => [],
+      readComments: async () => comments,
+      carry: {
+        reader: () => ({ prSideDiff: async () => diff, mergeOnly: async () => true }),
+        post: async (_r: string, _n: number, m: string) => {
+          posted.push(m);
+          comments.push({ id: 10, body: `${m}\n\n<!-- nano-agent -->`, login: "op", association: "MEMBER", createdAt: "" });
+        },
+      },
+    };
+    const { app } = fakeApp();
+    app.data.source = () => ({ db: { all: () => [{ head_sha: prior, review_hash: reviewBodyHash(CLOSER_LOOK_BODY) }] } });
+    const { makeHandler: makeGate } = await import("../converge-gate/worker.ts");
+    const gate = makeGate(deps);
+    assertEquals((await gate(vars(), app)).convergeBlocked, false);
+    assertEquals((await gate(vars(), app)).convergeBlocked, false);
+    assertEquals(((await makeHandler(deps)(vars(), app)) as Record<string, unknown>).mergeStatus, "merged");
+    assertEquals(posted.length, 1);
   });
 });
 

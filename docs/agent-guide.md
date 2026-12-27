@@ -377,7 +377,8 @@ applies:
 
 Security always escalates, whatever decision the agent returns. After 2 closer-look send-backs on a
 PR, the next send-back escalates to a human. A re-reviewed head that was already assessed goes to a
-human. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
+human. An accept covers only the exact review it assessed: a newer, different closer-look review on the
+same head is not cleared by it, and goes to a human. Each decision is recorded per PR head in `closer_look_assessments`, with its reason and
 follow-up URL. `nwf show <pr>` lists them as `closerLookAssessments`. The assessor is **on by
 default**. To turn it off for a repo, set `"closerLookAssessor": false` in its `merge-protocol`
 descriptor. Every such verdict then goes straight to a human again.
