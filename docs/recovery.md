@@ -16,6 +16,7 @@ npm run backup -- /backups/nano-workforce.db
   is **not** safe.
 - The copy is written to a temporary file, checked, and only then renamed. If a backup fails, the previous
   one stays in place and the command exits non-zero.
+- Taking a backup needs Node 22.16 or later (23.8 or later on Node 23). Running the app and restoring do not.
 - It backs up the database in `NANO_APP_DB_URL` (default `file:./app.db`). Run it in the app's directory with
   the app's environment.
 
@@ -70,6 +71,7 @@ worker or poller runs.
 | Run still active on the engine | Active again, at the point it has reached, even if it started after the backup. It is never marked orphaned |
 | Open question | Open again with its text, and can be answered |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
+| Repo lock held or waited for | Restored from the engine: an exclusive run stays alone in its repo, a waiting run stays queued |
 | Run that ended since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
 | Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
 | PR waiting for a review or a merge | The poller reads GitHub again and carries on |

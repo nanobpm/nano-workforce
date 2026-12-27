@@ -45,3 +45,23 @@ export function parsePr(input: unknown): ParsedPr | null {
   }
   return null;
 }
+
+/** Normalize the agent's `dependsOn` into a de-duplicated list of `owner/repo#N` keys.
+ * Accepts a string (split on commas/whitespace/newlines) or an array of such tokens; unparseable
+ * tokens are ignored, mirroring the tolerance for the `Depends-on:` PR-body line. */
+export function parseDependsOn(raw: unknown): string[] {
+  const tokens: string[] = [];
+  if (typeof raw === "string") {
+    tokens.push(...raw.split(/[,\s]+/));
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") tokens.push(...item.split(/[,\s]+/));
+    }
+  }
+  const out = new Set<string>();
+  for (const tok of tokens) {
+    const parsed = parsePr(tok);
+    if (parsed) out.add(parsed.prKey);
+  }
+  return [...out];
+}

@@ -260,3 +260,28 @@ test("a contender delayed past a takeover never starts on the pruned epoch it re
   );
   assert.equal((await store.current())?.value.holder, "winner");
 });
+
+test("the engine store reads every page, and never answers from a search result whose lease is gone", async () => {
+  const live = new Map<number, LeaseValue>();
+  for (let e = 1; e <= 150; e++) live.set(e, other({ beat: e }));
+  const stale = new Map(live);
+  const deleted: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const name = String(url).split("/").pop() ?? "";
+    if (name === "search") {
+      const { page } = JSON.parse(String(init?.body));
+      const from = Number(page.after ?? 0);
+      const items = [...stale].slice(from, from + page.limit).map(([e, v]) => ({ name: `nwf_app_lease_${e}`, value: JSON.stringify(v) }));
+      return Response.json({ items, page: { endCursor: items.length > 0 ? String(from + items.length) : null } });
+    }
+    if (init?.method === "DELETE") deleted.push(name);
+    const value = live.get(Number(name.replace("nwf_app_lease_", "")));
+    return value ? Response.json({ name, value: JSON.stringify(value) }) : new Response("", { status: 404 });
+  };
+  const store = engineLeaseStore({ restAddress: "http://localhost/v2", auth: { strategy: "NONE", headers: async () => ({}) }, fetchImpl });
+  assert.equal((await store.current())?.epoch, 150);
+  await store.prune(150);
+  assert.equal(deleted.length, 149);
+  live.delete(150);
+  await assert.rejects(store.current(), /superseded/);
+});

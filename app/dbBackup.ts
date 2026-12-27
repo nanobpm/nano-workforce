@@ -11,14 +11,18 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import * as sqlite from "node:sqlite";
+
+const { DatabaseSync } = sqlite;
+type DatabaseSync = sqlite.DatabaseSync;
 
 export const DEFAULT_APP_DB_URL = "file:./app.db";
 /** urban's migration ledger: present in every booted app database. */
 const LEDGER = "_urban_migrations";
 const MIGRATIONS_DIR = new URL("../db/migrations/", import.meta.url);
 const RESTORES_DDL = new URL("302_app_restores.sql", MIGRATIONS_DIR);
-const SIDECARS = ["-wal", "-shm"] as const;
+/** What SQLite may replay into, or read beside, the main file: a hot rollback journal counts too. */
+const SIDECARS = ["-journal", "-wal", "-shm"] as const;
 /** Every page in one step: a multi-step backup restarts whenever the running app commits. */
 const ALL_PAGES = 0x7fff_ffff;
 const BUSY_TIMEOUT_MS = 30_000;
@@ -65,7 +69,7 @@ function fsyncDir(dir: string): void {
 }
 
 function removeDbFiles(path: string): void {
-  for (const suffix of ["", "-journal", ...SIDECARS]) rmSync(path + suffix, { force: true });
+  for (const suffix of ["", ...SIDECARS]) rmSync(path + suffix, { force: true });
 }
 
 function tableExists(db: DatabaseSync, name: string): boolean {
@@ -121,9 +125,17 @@ export interface BackupResult {
   backupAt: string;
 }
 
+/** SQLite's online backup. Node has it from 22.16 / 23.8, but the app supports older versions and `main.ts`
+ *  loads this module, so it must never be a named import: only taking a backup needs the newer Node. */
+export function onlineBackup(from: { backup?: typeof sqlite.backup } = sqlite): typeof sqlite.backup {
+  if (from.backup === undefined) throw new Error(`a backup needs Node 22.16 or later (this is ${process.version}); the app itself and a restore do not`);
+  return from.backup;
+}
+
 /** Take a verified, consistent backup of the (possibly running) app database `source` at `dest`.
  *  An existing file at `dest` is replaced atomically, and only by a verified backup. */
 export async function backupDatabase(source: string, dest: string, now: Date = new Date()): Promise<BackupResult> {
+  const backup = onlineBackup();
   if (!existsSync(source)) throw new Error(`no app database at ${source}`);
   const target = resolve(dest);
   if (existsSync(target)) {
@@ -163,8 +175,8 @@ export interface RestoreResult {
   unknownMigrations: string[];
 }
 
-/** Put `backupPath` in place as the app database `dest`. Refuses when a database (or a leftover WAL,
- *  which SQLite would replay into the restored file) exists, unless `force`; the old files are then
+/** Put `backupPath` in place as the app database `dest`. Refuses when a database (or a leftover WAL
+ *  or rollback journal, which SQLite would replay into the restored file) exists, unless `force`; the old files are then
  *  moved aside, never deleted. The app must not be running. */
 export function restoreDatabase(backupPath: string, dest: string, opts: { force?: boolean; now?: Date } = {}): RestoreResult {
   const info = verifyDatabase(backupPath);

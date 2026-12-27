@@ -166,11 +166,13 @@ describe("a restored database catches up with the engine (#2041)", () => {
   });
 
   // A run that also ENDED since the backup is covered by e2e/gateway/app-recovery.gateway.ts: finding it
-  // needs start dates, which the WASM engine does not report.
+  // needs start dates, which the WASM engine does not report. So are the repo locks: that engine lists only
+  // the active elements of a run, not the lock steps it has completed.
   test("the catch-up is recorded and runs once", async () => {
     assert.ok(report);
-    assert.deepEqual(report.notRecoverable, []);
-    assert.match(describeCatchUp(report).summary, /0 not recoverable/);
+    // A PR whose row is new may have had dependencies that only an agent recorded, so the operator is told.
+    assert.deepEqual(report.notRecoverable.map((i) => `${i.table} ${i.key}`).sort(), ["pr_dependencies owner/repo#4", "pr_dependencies owner/repo#5"]);
+    assert.match(describeCatchUp(report).summary, /2 not recoverable/);
     assert.equal(row(db, "app_restores", "id", "1")?.report, JSON.stringify(report));
     assert.equal(await catchUpBeforeStart({ host: selectHost({ cwd: APP_ROOT }), engine: app.engine, dbPath: restored, root: APP_ROOT }), null);
   });

@@ -286,6 +286,12 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
       { pr_key: "owner/repo#1", status: "open", question: "Which retry cap?" },
     ]);
 
+    // PR 3 took its repo lock after the backup; the engine still knows that it holds it.
+    const locks = (db: string) =>
+      query(db, "SELECT run_key, mode, state, process_key FROM repo_locks WHERE run_key IN ('owner/repo#1', 'owner/repo#3') ORDER BY run_key").map((r) => ({ ...r }));
+    assert.deepEqual(locks(join(dir, "found.db")).map((l) => l.state), ["held", "held"]);
+    assert.deepEqual(locks(newDb), locks(join(dir, "found.db")));
+
     // The question can be answered, and the run goes on to its end.
     const task = await waitFor("the open user task", async () => {
       const res = await engine("POST", "/user-tasks/search", { filter: { elementId: "wait-answer", state: "CREATED" } });

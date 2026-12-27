@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
-import { backupDatabase, fileUrlToDbPath, restoreDatabase, verifyDatabase } from "./dbBackup.ts";
+import { backupDatabase, fileUrlToDbPath, onlineBackup, restoreDatabase, verifyDatabase } from "./dbBackup.ts";
 import { catchUpOwed } from "./restoreCatchUp.ts";
 
 let dir = "";
@@ -86,8 +86,13 @@ test("a restore refuses to overwrite a database, or a leftover WAL, unless force
   assert.throws(() => restoreDatabase(at("backup.db"), at("app.db")), /refusing to overwrite/);
   assert.deepEqual(values(at("app.db")), [1, 2, 9]);
 
-  writeFileSync(at("other.db-wal"), "leftover");
-  assert.throws(() => restoreDatabase(at("backup.db"), at("other.db")), /refusing to overwrite/);
+  for (const [name, sidecar] of [["other.db", "-wal"], ["third.db", "-journal"]]) {
+    writeFileSync(at(name + sidecar), "leftover");
+    assert.throws(() => restoreDatabase(at("backup.db"), at(name)), /refusing to overwrite/);
+    restoreDatabase(at("backup.db"), at(name), { force: true });
+    assert.equal(existsSync(at(name + sidecar)), false, `${sidecar} cannot be replayed into the restored file`);
+    assert.deepEqual(values(at(name)), [1, 2]);
+  }
 
   live.close();
   live = new DatabaseSync(":memory:");
@@ -123,4 +128,10 @@ test("datasource URLs: file: only, decoded, never a remote host", () => {
   assert.throws(() => fileUrlToDbPath("postgres://localhost/x"), /only file:/);
   assert.throws(() => fileUrlToDbPath("file://elsewhere/app.db"), /remote file hosts/);
   assert.throws(() => fileUrlToDbPath("file:./%zz.db"), /could not decode/);
+});
+
+test("a Node without the online backup can still load the module; only a backup is refused", () => {
+  assert.throws(() => onlineBackup({}), /needs Node 22\.16/);
+  const source = readFileSync(new URL("./dbBackup.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /import \{[^}]*\} from "node:sqlite"/, "a named import fails to link where the export is missing");
 });

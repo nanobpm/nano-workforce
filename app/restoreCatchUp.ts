@@ -10,7 +10,9 @@
 //   2. open escalations get their question back, answered ones are retired;
 //   3. rows still active whose instance has COMPLETED are finished (instance tracking and the poller only
 //      reconcile TERMINATED instances and some of the tables);
-//   4. whatever the engine no longer knows is reported, never guessed.
+//   4. the per-repo locks are set to what each run's lock steps on the engine say, so work that was running
+//      exclusively still is;
+//   5. whatever the engine no longer knows is reported, never guessed.
 //
 // Rows are only ever inserted or corrected here; nothing is marked orphaned (that stays in
 // `app/reconcile.ts`, which runs afterwards and checks engine truth itself).
@@ -21,17 +23,18 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { DataLayer, EngineClient, HostContext, ProcessInstanceSnapshot, UserTaskSummary } from "@nanobpm/urban";
 import { createUrbanApp, paginate } from "@nanobpm/urban/runtime";
-import { PR_CLAIM_CANCELLED_OUTCOME, PR_LOCK_ABANDONED_OUTCOME } from "../workers/record-pr-abandoned/worker.ts";
+import { PR_CLAIM_CANCELLED_OUTCOME, PR_LOCK_ABANDONED_OUTCOME, recordPrAbandoned } from "../workers/record-pr-abandoned/worker.ts";
 import { parseCapabilityNeeds } from "./capabilityNeed.ts";
-import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
+import { fetchFullVariableValue } from "./engineVariable.ts";
 import { featureEscalations, featureRuns, recordFeatureEscalation } from "./feature.ts";
 import { classifyPrLiveness, fetchPrState, listBranchPrs } from "./github.ts";
 import { baseStatusFieldFor, engineBackedBindings } from "./instanceTracking.ts";
 import { foldAbandonedPlan, PLAN_CLAIM_CANCELLED_OUTCOME, PLAN_LOCK_ABANDONED_OUTCOME, PLAN_READINESS_ABANDONED_OUTCOME, type PlanTaskStatus, plans, planTaskDeps, planTaskNeeds, planTasks } from "./plan.ts";
-import { parsePr } from "./prParse.ts";
+import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
 import { sliceBranchCreate } from "./repoEnvelope.ts";
+import { coveringRunFor, lockModeOf, lockRunKeyOf, prInRepo, type RecoveredRepoLock, recoverRepoLock } from "./repoLockStore.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 import { computeWaves, WaveError } from "./waves.ts";
 
@@ -71,6 +74,11 @@ const int = (v: unknown): number | null => (typeof v === "number" && Number.isIn
 const flag = (v: unknown): number => (v === true ? 1 : 0);
 const record = (v: unknown): Vars => (typeof v === "object" && v !== null && !Array.isArray(v) ? { ...v } : {});
 const list = (v: unknown): Vars[] => (Array.isArray(v) ? v.map(record) : []);
+
+/** The PR a feature run delivered. `record-feature` returns a PR it recovered itself as `prKey`. */
+const deliveredPr = (vars: Vars): ReturnType<typeof parsePr> => parsePr(vars.prKey) ?? parsePr(vars.pr);
+/** A need's identity, as in the table's unique key (migration 049). */
+const needKey = (taskId: string, capabilityRef: string, pkg: string | null | undefined): string => JSON.stringify([taskId, capabilityRef, pkg ?? null]);
 
 /** The capability token in one of the URLs an agent was handed, so the rebuilt row keeps honouring it. */
 function urlToken(v: unknown): string | null {
@@ -139,6 +147,7 @@ class CatchUp {
     for (const i of ordered) await this.rebuild(i);
     await this.taskEscalations();
     await this.finishEndedRows();
+    await this.repoLocks();
     await this.endedSinceBackup();
     return this.report;
   }
@@ -198,7 +207,8 @@ class CatchUp {
     if (id === "plan-fanout") return await this.rebuildPlan(key);
     if (id === "issue-triage") return await this.rebuildTriage(key);
     if (id === "release-gate") return await this.rebuildReleaseGate(key);
-    if (id === "batch-plan" || id.startsWith("delivery-graph-")) await this.requireRow(id === "batch-plan" ? "batch_runs" : "delivery_graph_runs", key);
+    const table = tableOf(id);
+    if (table !== undefined) await this.requireRow(table, key);
   }
 
   /** Runs whose defining inputs live only in the app: a missing row cannot be rebuilt, only reported. */
@@ -246,15 +256,19 @@ class CatchUp {
   /** The PRs this one's merge waits on: the declared ones travel with the instance. An edge an agent
    *  recorded since the backup does not, and a merge must never land ahead of it, so it is reported. */
   private async prDependencies(prKey: string, recreated: boolean, declared: unknown): Promise<void> {
-    const refs = (Array.isArray(declared) ? declared : typeof declared === "string" ? declared.split(",") : []).map(text).filter((d) => d !== null);
     const db = this.deps.data.open();
-    for (const ref of refs) {
-      const dep = parsePr(ref);
-      if (!dep || dep.prKey === prKey) continue;
-      const known = await db.query("SELECT 1 FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?", [prKey, dep.prKey]);
-      if (known.length > 0) continue;
-      await db.exec(`INSERT INTO pr_dependencies (pr_key, depends_on_key, created_at, source) VALUES (?, ?, ?, NULL)`, [prKey, dep.prKey, this.at()]);
-      this.note("rebuilt", "pr_dependencies", prKey, `depends on ${dep.prKey}`);
+    for (const dep of parseDependsOn(declared)) {
+      if (dep === prKey) continue;
+      const [known] = await db.query<{ source: string | null }>("SELECT source FROM pr_dependencies WHERE pr_key = ? AND depends_on_key = ?", [prKey, dep]);
+      if (known && known.source === null) continue;
+      // As in `unionDependencies`: a declared dependency is never left on an automatic edge, which the app
+      // may release before the prerequisite merges.
+      await db.exec(
+        `INSERT INTO pr_dependencies (pr_key, depends_on_key, created_at, source) VALUES (?, ?, ?, NULL)
+         ON CONFLICT (pr_key, depends_on_key) DO UPDATE SET source = NULL`,
+        [prKey, dep, this.at()],
+      );
+      this.note("rebuilt", "pr_dependencies", prKey, `depends on ${dep}`);
     }
     if (recreated) {
       this.note("notRecoverable", "pr_dependencies", prKey, "dependencies recorded by an agent since the backup: check the PR for prerequisites before it merges");
@@ -323,7 +337,7 @@ class CatchUp {
         : parked.has("gw-wait-lock") || parked.has("lock-drain-escalation")
           ? "waiting_lock"
           : "running";
-    const pr = parsePr(vars.pr);
+    const pr = deliveredPr(vars);
     // The run hands its PR over and stays on that status while its own instance winds down.
     const before = await featureRuns(this.deps.data).get(issue.prKey);
     const handedOver = pr !== null && status === "running";
@@ -404,7 +418,7 @@ class CatchUp {
       // Every task, edge and need is reconciled on its own, so a catch-up cut short is completed by the next
       // one; an existing task keeps its outcome.
       const deps = new Set((await planTaskDeps(data).find({ plan_key: planKey })).map((d) => `${d.task_id}\n${d.depends_on_task_id}`));
-      const needs = new Set((await planTaskNeeds(data).find({ plan_key: planKey })).map((n) => `${n.task_id}\n${n.capability_ref}`));
+      const needs = new Set((await planTaskNeeds(data).find({ plan_key: planKey })).map((n) => needKey(n.task_id, n.capability_ref, n.package)));
       let added = 0;
       for (const [i, t] of tasks.entries()) {
         if (!known.has(t.id)) {
@@ -415,7 +429,7 @@ class CatchUp {
           if (!deps.has(`${t.id}\n${d}`)) await planTaskDeps(data).insert({ plan_key: planKey, task_id: t.id, depends_on_task_id: d });
         }
         for (const n of t.needs) {
-          if (needs.has(`${t.id}\n${n.capabilityRef}`)) continue;
+          if (needs.has(needKey(t.id, n.capabilityRef, n.package))) continue;
           await planTaskNeeds(data).insert({ plan_key: planKey, task_id: t.id, capability_ref: n.capabilityRef, package: n.package, verify_command: n.verifyCommand ?? null });
         }
       }
@@ -574,7 +588,8 @@ class CatchUp {
             : null;
         if (abandoned !== null) {
           await this.deps.data.open().exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [row.pr_key]);
-          return await set("abandoned", "its run was abandoned", { outcome: abandoned, updated_at: at });
+          await recordPrAbandoned(this.deps.data, { prKey: String(row.pr_key), processKey: String(row.process_key), claim: abandoned === PR_CLAIM_CANCELLED_OUTCOME, at });
+          return this.note("finished", table, key, `${String(row.status)} -> abandoned: its run was abandoned`);
         }
         const live = await (this.deps.prLiveness ?? githubLiveness)(String(row.repo), Number(row.number));
         await this.deps.data.open().exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [row.pr_key]);
@@ -608,7 +623,7 @@ class CatchUp {
       }
       case "feature_runs": {
         // The poller folds a completed `running` row from its PR; give it both.
-        const pr = parsePr((await this.variables(String(row.process_key))).pr);
+        const pr = deliveredPr(await this.variables(String(row.process_key)));
         if (row.status !== "running" || (pr && !row.pr_key)) await set("running", "its run completed; the delivery poller settles it", { pr_key: pr?.prKey ?? row.pr_key ?? null, updated_at: at });
         if (!pr && !row.pr_key) this.note("notRecoverable", table, key, "whether the completed run opened a PR");
         return;
@@ -654,6 +669,129 @@ class CatchUp {
     return (await this.deps.engine.searchElementInstances({ processInstanceKey: key, elementId })).length > 0;
   }
 
+  /** Where a run stands with a lock: its newest lock element instance decides (engine keys only grow). */
+  private async lockStage(key: string, elements: LockElements): Promise<LockStage | null> {
+    let newest: LockStage | null = null;
+    for (const [elementId, stage] of Object.entries(elements)) {
+      for (const e of await this.deps.engine.searchElementInstances({ processInstanceKey: key, elementId })) {
+        const state = e.state === "COMPLETED" ? stage.completed : stage.open;
+        const seq = BigInt(e.elementInstanceKey);
+        if (state !== undefined && (newest === null || seq > newest.seq)) newest = { state, seq, elementId };
+      }
+    }
+    return newest;
+  }
+
+  /** Give every live run its repo lock back. Without its row an exclusive run would count as a shared one, and
+   *  other work could start beside it. */
+  private async repoLocks(): Promise<void> {
+    const found: (Omit<RecoveredRepoLock, "now"> & { seq: bigint; prKey?: string; ownerLost?: boolean })[] = [];
+    for (const i of this.live.values()) {
+      const id = i.processDefinitionId ?? "";
+      const processKey = i.processInstanceKey;
+      const graph = tableOf(id) === "delivery_graph_runs";
+      if (!graph && LOCK_ELEMENTS[id] === undefined && id !== MERGE_PROCESS_ID) continue;
+      const vars = await this.variables(processKey);
+      if (graph) {
+        const ownerLost = (await this.deps.data.table<Vars>("delivery_graph_runs", "run_key").find({ process_key: processKey })).length === 0;
+        for (const lock of await this.graphLocks(processKey, vars)) found.push({ ...lock, ownerLost });
+        continue;
+      }
+      const runKey = lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
+      const repo = text(vars.repo) ?? parsePr(vars.featureKey ?? vars.planKey ?? vars.prKey)?.repo;
+      // An unreadable run key was reported when its row was rebuilt.
+      if (runKey === null || !repo) continue;
+      const mode = lockModeOf(vars.lockMode);
+      if (id === MERGE_PROCESS_ID) {
+        // The hold follows the PR from its convergence loop; the poller parks it again when the PR waits.
+        found.push({ repo, runKey, mode, state: "held", processKey, seq: 0n, prKey: runKey });
+        continue;
+      }
+      const stage = await this.lockStage(processKey, LOCK_ELEMENTS[id]);
+      // Not at the lock yet (or an older model without one): it will ask for it itself.
+      if (stage === null) continue;
+      if (id === "feature" && stage.elementId === RETAINING_RELEASE && (await this.liveChildPr(repo, vars)) !== null) stage.state = "held";
+      found.push({ repo, runKey, mode, state: stage.state, processKey, seq: stage.seq, ...(id === PROCESS_ID ? { prKey: runKey } : {}) });
+    }
+    for (const lock of await this.retainedLocks()) found.push({ ...lock, seq: 0n });
+
+    // A PR runs under the lock of the feature or epic that opened it, so those come first; waiters keep the
+    // order in which they asked.
+    found.sort((a, b) => Number(a.prKey !== undefined) - Number(b.prKey !== undefined) || (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
+    const base = Date.parse(this.at());
+    const written = new Set<string>();
+    for (const [n, { seq: _seq, prKey, ownerLost, ...lock }] of found.entries()) {
+      if (prKey !== undefined && (written.has(prKey) || (await coveringRunFor(this.deps.data, lock.repo, prKey)) !== null)) continue;
+      written.add(lock.runKey);
+      if (!(await recoverRepoLock(this.deps.data, { ...lock, now: new Date(base + n).toISOString() }))) continue;
+      this.note("rebuilt", "repo_locks", lock.runKey, `${lock.mode} lock on ${lock.repo}: ${lock.state}`);
+      if (ownerLost && lock.state === "held") this.note("notRecoverable", "repo_locks", lock.runKey, `who releases the lock on ${lock.repo}: if it is still held after the graph has ended, release it by hand`);
+    }
+  }
+
+  /** The step locks of a delivery graph, from the config its instance carries. */
+  private async graphLocks(processKey: string, vars: Vars): Promise<(Omit<RecoveredRepoLock, "now"> & { seq: bigint })[]> {
+    const inputs = Object.entries(record(vars.nodeInputs));
+    const out: (Omit<RecoveredRepoLock, "now"> & { seq: bigint })[] = [];
+    for (const [el, input] of inputs) {
+      const lock = record(record(input).lock);
+      const runKey = text(lock.runKey);
+      const repo = text(lock.repo);
+      if (runKey === null || repo === null) continue;
+      const elements: LockElements = {
+        [`${el}_lock`]: { open: "queued", completed: "held" },
+        [`${el}_ldWrap`]: { open: "queued", completed: "queued" },
+        [`${el}_ldReAcq`]: { completed: "held" },
+        [`${el}_ldUnlock`]: { completed: "parked" },
+        [`${el}_unlock`]: { completed: "released" },
+      };
+      // A connector that enrolled the step's PR handed the step's lock over to it.
+      for (const [connector, c] of inputs) {
+        if (list(record(c).handoffLocks).some((h) => text(h.runKey) === runKey)) elements[connector] = { completed: "released" };
+      }
+      const stage = await this.lockStage(processKey, elements);
+      if (stage !== null) out.push({ repo, runKey, mode: "shared", state: stage.state, processKey, seq: stage.seq });
+    }
+    return out;
+  }
+
+  /** A feature keeps its lock until the PR it opened has settled, although its own run has ended. */
+  private async retainedLocks(): Promise<(Omit<RecoveredRepoLock, "now"> & { prKey?: string })[]> {
+    const { data } = this.deps;
+    const since = new Date(Date.parse(this.backupAt) - CLOCK_SKEW_MS).toISOString();
+    const keys = new Set((await this.instances({ state: "COMPLETED", startDate: { $gte: since } })).filter((i) => i.processDefinitionId === "feature").map((i) => i.processInstanceKey));
+    const known = await data.open().query<{ process_key: string }>(
+      "SELECT f.process_key FROM feature_runs f JOIN pull_requests p ON p.pr_key = f.pr_key WHERE f.process_key IS NOT NULL AND p.process_key IS NOT NULL",
+    );
+    const ended = known.map((r) => String(r.process_key)).filter((k) => !this.live.has(k));
+    for (const k of ended) keys.add(k);
+    const out: (Omit<RecoveredRepoLock, "now"> & { prKey?: string })[] = [];
+    for (const processKey of keys) {
+      const stage = await this.lockStage(processKey, LOCK_ELEMENTS.feature);
+      if (stage?.elementId !== RETAINING_RELEASE) continue;
+      const vars = await this.variables(processKey);
+      const runKey = text(vars.featureKey);
+      const repo = text(vars.repo) ?? parsePr(vars.featureKey)?.repo;
+      if (runKey === null || !repo) continue;
+      const child = await this.liveChildPr(repo, vars);
+      if (child === null) continue;
+      const mode = lockModeOf(vars.lockMode);
+      const row = await featureRuns(data).get(runKey);
+      if (row?.process_key === processKey) out.push({ repo, runKey, mode, state: "held", processKey });
+      // The feature's row is lost with its history, so the PR itself carries the lock. A shared one it has anyway.
+      else if (mode === "exclusive") out.push({ repo, runKey: child.prKey, mode, state: "held", processKey: child.processKey, prKey: child.prKey });
+    }
+    return out;
+  }
+
+  /** The PR a feature delivered to `repo`, while a run of it is live. */
+  private async liveChildPr(repo: string, vars: Vars): Promise<{ prKey: string; processKey: string } | null> {
+    const pr = deliveredPr(vars);
+    if (pr === null || !prInRepo(pr.prKey, repo)) return null;
+    const processKey = (await prs(this.deps.data).get(pr.prKey))?.process_key;
+    return processKey && this.live.has(processKey) ? { prKey: pr.prKey, processKey } : null;
+  }
+
   /** Runs that both started and ended after the backup need no row to go on: only reported. */
   private async endedSinceBackup(): Promise<void> {
     // The backup time is this app's clock, the start date the engine's. Looking back further costs nothing:
@@ -661,7 +799,7 @@ class CatchUp {
     const since = new Date(Date.parse(this.backupAt) - CLOCK_SKEW_MS).toISOString();
     for (const state of ["COMPLETED", "TERMINATED"] as const) {
       for (const i of await this.instances({ state, startDate: { $gte: since } })) {
-        const table = TABLE_OF[i.processDefinitionId ?? ""];
+        const table = tableOf(i.processDefinitionId ?? "");
         if (!table) continue;
         const key = i.processInstanceKey;
         if ((await this.deps.data.table<Vars>(table, keyColumn(table)).find({ process_key: key })).length > 0) continue;
@@ -675,6 +813,32 @@ class CatchUp {
   }
 }
 
+interface LockStage {
+  state: RecoveredRepoLock["state"];
+  seq: bigint;
+  elementId: string;
+}
+/** What an instance of a lock element says: `completed` when it completed, `open` otherwise (still active, or
+ *  cut off by the drain timeout, which leaves the request in the queue). */
+type LockElements = Record<string, { open?: LockStage["state"]; completed: LockStage["state"] }>;
+
+/** The release that keeps the lock while the feature's PR is live (`workers/lock-release/worker.ts`). */
+const RETAINING_RELEASE = "lock-release";
+const LOCK_WAIT: LockElements = { "lock-wait": { open: "queued", completed: "held" } };
+const RELEASE = { completed: "released" } as const;
+/** Every element that takes or gives up a run's repo lock, by process (a test holds it to the models). */
+export const LOCK_ELEMENTS: Record<string, LockElements> = {
+  feature: {
+    ...LOCK_WAIT,
+    [RETAINING_RELEASE]: RELEASE,
+    "lock-release-parked": { completed: "parked" },
+    "lock-release-blocked": RELEASE,
+    "lock-release-abandoned": RELEASE,
+  },
+  "plan-fanout": { ...LOCK_WAIT, "lock-release": RELEASE, "lock-release-taskless": RELEASE, "lock-release-abandoned": RELEASE },
+  [PROCESS_ID]: { ...LOCK_WAIT, "lock-release-converged": RELEASE, "lock-release-gone": RELEASE, "lock-release-abandoned": RELEASE },
+};
+
 const CLOCK_SKEW_MS = 5 * 60_000;
 
 /** Process definition -> the table that tracks its runs. */
@@ -687,6 +851,8 @@ const TABLE_OF: Record<string, string> = {
   "release-gate": "release_gates",
   "batch-plan": "batch_runs",
 };
+
+const tableOf = (processId: string): string | undefined => (processId.startsWith("delivery-graph-") ? "delivery_graph_runs" : TABLE_OF[processId]);
 
 const KEY_COLUMN: Record<string, string> = {
   pull_requests: "pr_key",

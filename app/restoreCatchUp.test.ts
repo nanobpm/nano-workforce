@@ -6,7 +6,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { freshData } from "../test/reconcileDb.ts";
-import { type CatchUpDeps, catchUpAfterRestore, livePrStatus } from "./restoreCatchUp.ts";
+import { acquireRepoLock } from "./repoLockStore.ts";
+import { type CatchUpDeps, catchUpAfterRestore, livePrStatus, LOCK_ELEMENTS } from "./restoreCatchUp.ts";
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
 
@@ -17,6 +18,8 @@ interface FakeInstance {
   startDate?: string;
   vars?: Record<string, unknown>;
   at?: string[];
+  /** Element instances with their engine keys: [key, element id, state]. */
+  steps?: [number, string, ("ACTIVE" | "COMPLETED" | "TERMINATED")?][];
 }
 
 function fakeEngine(instances: FakeInstance[], clipped: string[] = []): CatchUpDeps["engine"] {
@@ -39,8 +42,13 @@ function fakeEngine(instances: FakeInstance[], clipped: string[] = []): CatchUpD
           isTruncated: clipped.includes(name),
         })),
       ),
-    searchElementInstances: async (f: Record<string, any>) =>
-      (instances.find((i) => i.key === f.processInstanceKey)?.at ?? []).filter((e) => f.elementId === undefined || e === f.elementId).map((elementId) => ({ elementId })),
+    searchElementInstances: async (f: Record<string, any>) => {
+      const i = instances.find((x) => x.key === f.processInstanceKey);
+      return [
+        ...(i?.at ?? []).map((elementId) => ({ elementId, elementInstanceKey: "0", state: "ACTIVE" })),
+        ...(i?.steps ?? []).map(([key, elementId, state]) => ({ elementId, elementInstanceKey: String(key), state: state ?? "COMPLETED" })),
+      ].filter((e) => f.elementId === undefined || e.elementId === f.elementId);
+    },
     openUserTasks: async () => [],
   };
   return engine as unknown as CatchUpDeps["engine"];
@@ -263,4 +271,133 @@ test("a restored triage wait only resumes on a reply after the restore, and show
   });
   assert.equal(raw.prepare("SELECT info_requested_at FROM triage_runs WHERE issue_number = 5").get()?.info_requested_at, now.toISOString());
   assert.equal(raw.prepare("SELECT video_url FROM triage_runs WHERE issue_number = 6").get()?.video_url, "https://example.com/new");
+});
+
+const locks = (raw: DatabaseSync) =>
+  raw.prepare("SELECT run_key, mode, state, process_key FROM repo_locks ORDER BY requested_at, run_key").all().map((r) => Object.values(r).join(" "));
+const feature = (key: string, n: number, lockMode: string, steps: FakeInstance["steps"], more: Partial<FakeInstance> = {}): FakeInstance => ({
+  key,
+  process: "feature",
+  steps,
+  ...more,
+  vars: { featureKey: `owner/repo#${n}`, repo: "owner/repo", lockMode, ...more.vars },
+});
+
+test("every element that takes or releases a repo lock is known to the catch-up", () => {
+  for (const [process, known] of Object.entries(LOCK_ELEMENTS)) {
+    const model = readFileSync(new URL(`../resources/processes/${process}.bpmn`, import.meta.url), "utf8");
+    const releases = [...model.matchAll(/<bpmn:serviceTask id="([^"]+)"(?:(?!<\/bpmn:serviceTask>)[\s\S])*?type="lock\.release"/g)].map((m) => m[1]);
+    assert.ok(releases.length > 0);
+    assert.deepEqual(Object.keys(known).sort(), ["lock-wait", ...releases].sort(), process);
+    assert.match(model, /<bpmn:subProcess id="lock-wait"/);
+  }
+});
+
+test("an exclusive feature started since the backup holds its lock, and the runs behind it stay queued in order", async () => {
+  const { data, raw } = restored();
+  const engine = fakeEngine([
+    feature("30", 3, "shared", [[320, "lock-wait", "ACTIVE"]]),
+    feature("20", 2, "shared", [[310, "lock-wait", "ACTIVE"]]),
+    feature("10", 1, "exclusive", [[300, "lock-wait"]]),
+    feature("40", 4, "shared", []),
+  ]);
+  await catchUpAfterRestore({ data, engine });
+  assert.deepEqual(locks(raw), ["owner/repo#1 exclusive held 10", "owner/repo#2 shared queued 20", "owner/repo#3 shared queued 30"]);
+  // The derived views the runtime creates at boot, after the catch-up.
+  for (const t of ["feature_runs", "plans", "pull_requests"]) raw.exec(`CREATE VIEW ${t}__tracking AS SELECT *, NULL AS owner_terminated, status AS derived_status FROM ${t}`);
+  const shared = await acquireRepoLock(data, engine as never, { repo: "owner/repo", runKey: "owner/repo#4", mode: "shared", processKey: "40", jobKey: "400" });
+  assert.equal(shared.granted, false, "nothing starts beside the exclusive run");
+});
+
+test("the newest lock step decides: parked, taken again, drained, released", async () => {
+  const { data, raw } = restored();
+  const engine = fakeEngine([
+    feature("1", 1, "shared", [[10, "lock-wait"], [11, "lock-release-parked"]]),
+    feature("2", 2, "shared", [[20, "lock-wait"], [21, "lock-release-parked"], [22, "lock-wait"]]),
+    feature("3", 3, "shared", [[30, "lock-wait", "TERMINATED"]]),
+    feature("4", 4, "shared", [[40, "lock-wait"], [41, "lock-release-blocked"]]),
+    { key: "5", process: "plan-fanout", steps: [[50, "lock-wait"]], vars: { planKey: "owner/repo#5", lockMode: "exclusive", tasks: [] } },
+  ]);
+  await catchUpAfterRestore({ data, engine });
+  assert.deepEqual(locks(raw).sort(), [
+    "owner/repo#1 shared parked 1",
+    "owner/repo#2 shared held 2",
+    "owner/repo#3 shared queued 3",
+    "owner/repo#4 shared released 4",
+    "plan:owner/repo#5 exclusive held 5",
+  ]);
+});
+
+test("an ended exclusive feature still protects its live PR", async () => {
+  const { data, raw } = restored();
+  const engine = fakeEngine([
+    feature("1", 1, "exclusive", [[10, "lock-wait"], [11, "lock-release"]], { state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z", vars: { pr: "owner/repo#7" } }),
+    { key: "7", process: "convergence-loop", steps: [[70, "lock-wait"]], vars: { prKey: "owner/repo#7", repo: "owner/repo" } },
+  ]);
+  await catchUpAfterRestore({ data, engine });
+  assert.equal(locks(raw).filter((l) => l.includes("exclusive held")).length, 1, locks(raw).join("; "));
+});
+
+test("a delivery graph's step locks come from its own config and steps", async () => {
+  const { data, raw } = restored();
+  const lock = (el: string) => ({ lock: { repo: "owner/repo", runKey: `run:${el}:lock` } });
+  const engine = fakeEngine([
+    {
+      key: "9",
+      process: "delivery-graph-abc",
+      vars: { nodeInputs: { n1: lock("n1"), n2: lock("n2"), n3: lock("n3"), c: { handoffLocks: [{ repo: "owner/repo", runKey: "run:n3:lock" }] } } },
+      steps: [[90, "n1_lock"], [91, "n2_lock"], [92, "n2_unlock"], [93, "n3_lock"], [94, "c"]],
+    },
+  ]);
+  const report = await catchUpAfterRestore({ data, engine });
+  assert.deepEqual(locks(raw).sort(), ["run:n1:lock shared held 9", "run:n2:lock shared released 9", "run:n3:lock shared released 9"]);
+  assert.ok(report?.notRecoverable.some((i) => i.key === "run:n1:lock"), "its owner row is lost, so the operator is told");
+});
+
+test("declared dependencies: any separator the worker accepts, and an automatic edge becomes a declared one", async () => {
+  const { data, raw } = restored();
+  raw.prepare("INSERT INTO pr_dependencies (pr_key, depends_on_key, created_at, source) VALUES ('owner/repo#7', 'owner/repo#3', ?, 'overlap')").run(BACKUP_AT);
+  await catchUpAfterRestore({
+    data,
+    engine: fakeEngine([{ key: "7", process: "merge-loop", vars: { prKey: "owner/repo#7", dependsOn: "owner/repo#3 owner/repo#4\nowner/repo#5" }, at: ["gw-deps-wait"] }]),
+  });
+  assert.deepEqual(raw.prepare("SELECT depends_on_key, source FROM pr_dependencies ORDER BY depends_on_key").all().map((r) => Object.values(r)), [
+    ["owner/repo#3", null],
+    ["owner/repo#4", null],
+    ["owner/repo#5", null],
+  ]);
+});
+
+test("an interrupted catch-up still adds the second package needed from one capability", async () => {
+  const { data, raw } = restored();
+  const need = (pkg: string) => ({ capabilityRef: "owner/up#1", package: pkg });
+  raw.prepare("INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, task_count, created_at, updated_at) VALUES ('owner/repo#14', 'owner/repo', 14, 'https://example.com', 'dispatched', '50', 1, ?, ?)").run(BACKUP_AT, BACKUP_AT);
+  raw.prepare("INSERT INTO plan_task_needs (plan_key, task_id, capability_ref, package) VALUES ('owner/repo#14', 'a', 'owner/up#1', '@x/one')").run();
+  await catchUpAfterRestore({
+    data,
+    engine: fakeEngine([{ key: "50", process: "plan-fanout", vars: { planKey: "owner/repo#14", waveCount: 1, currentWave: 0, tasks: [{ id: "a", title: "a", prompt: "a", dependsOn: [], needs: [need("@x/one"), need("@x/two")] }] } }]),
+  });
+  assert.deepEqual(raw.prepare("SELECT package FROM plan_task_needs ORDER BY package").all().map((r) => r.package), ["@x/one", "@x/two"]);
+});
+
+test("a PR that record-feature recovered itself (prKey) is linked to its live feature", async () => {
+  const { data, raw } = restored();
+  await catchUpAfterRestore({ data, engine: fakeEngine([feature("1", 1, "shared", [[10, "lock-wait"]], { vars: { prKey: "owner/repo#8" } })]) });
+  assert.equal(raw.prepare("SELECT pr_key FROM feature_runs").get()?.pr_key, "owner/repo#8");
+});
+
+test("an operator abandon keeps its release mark, so the open PR is not raised as an orphan", async () => {
+  for (const [end, source] of [["EndLockAbandoned", "lock-abandon:1"], ["EndPrClaimCancelled", "claim-cancel:1"]]) {
+    const { data, raw } = restored();
+    seedPr(raw, 1, "converging");
+    await catchUpAfterRestore({ data, engine: fakeEngine([{ key: "1", process: "convergence-loop", state: "COMPLETED", at: [end] }]), prLiveness: async () => "open" });
+    assert.equal(statusOf(raw, 1), "abandoned");
+    assert.deepEqual(raw.prepare("SELECT pr_key, source, cleared_at FROM pr_releases").all().map((r) => Object.values(r)), [["owner/repo#1", source, null]]);
+  }
+});
+
+test("a delivery graph that began and ended since the backup is reported", async () => {
+  const { data } = restored();
+  const report = await catchUpAfterRestore({ data, engine: fakeEngine([{ key: "9", process: "delivery-graph-abc", state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z" }]) });
+  assert.deepEqual(report?.notRecoverable.map((i) => i.table), ["delivery_graph_runs"]);
 });

@@ -109,27 +109,40 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
       },
       { auth: rest.auth, fetchImpl: rest.fetchImpl },
     );
-  const list = async (): Promise<{ epoch: number; raw: unknown }[]> => {
-    const res = await call("POST", "/cluster-variables/search", { filter: { name: { $like: `${PREFIX}*` } }, page: { limit: 100 } });
-    if (!res.ok) throw new LeaseHttpError("the lease search", res.status);
-    const body: unknown = await res.json();
-    const items = typeof body === "object" && body !== null && "items" in body && Array.isArray(body.items) ? body.items : [];
-    return items.flatMap((it: { name?: unknown; value?: unknown }) => {
-      const m = /^nwf_app_lease_(\d+)$/.exec(String(it.name ?? ""));
-      return m ? [{ epoch: Number(m[1]), raw: it.value }] : [];
-    });
+  const list = async (): Promise<number[]> => {
+    const epochs: number[] = [];
+    // Every page: failed prunes can leave more epochs than one page holds, and the newest one is the lease.
+    const seen = new Set<string>();
+    for (let after: string | undefined; ; ) {
+      const res = await call("POST", "/cluster-variables/search", { filter: { name: { $like: `${PREFIX}*` } }, page: { limit: 100, ...(after ? { after } : {}) } });
+      if (!res.ok) throw new LeaseHttpError("the lease search", res.status);
+      const body: { items?: unknown; page?: { endCursor?: unknown } } | null = await res.json();
+      const items: { name?: unknown }[] = Array.isArray(body?.items) ? body.items : [];
+      for (const it of items) {
+        const m = /^nwf_app_lease_(\d+)$/.exec(String(it.name ?? ""));
+        if (m) epochs.push(Number(m[1]));
+      }
+      const next = body?.page?.endCursor;
+      if (items.length === 0 || typeof next !== "string" || next === "") return epochs;
+      if (seen.has(next)) throw new Error("the lease search repeats a page");
+      seen.add(next);
+      after = next;
+    }
   };
   return {
     async current() {
-      const top = (await list()).sort((a, b) => b.epoch - a.epoch)[0];
-      if (!top) return null;
-      // A search may truncate a value, so read the winner by name.
-      const res = await call("GET", `/cluster-variables/global/${PREFIX}${top.epoch}`);
-      if (res.status !== 404 && !res.ok) throw new LeaseHttpError("the lease read", res.status);
-      const body: unknown = res.ok ? await res.json() : null;
-      const value = parseValue(typeof body === "object" && body !== null && "value" in body ? body.value : top.raw);
-      if (!value) throw new Error(`the engine's app lease ${PREFIX}${top.epoch} is not readable`);
-      return { epoch: top.epoch, value };
+      const epoch = (await list()).reduce((a, b) => Math.max(a, b), 0);
+      if (epoch === 0) return null;
+      // The search is eventually consistent (and may truncate a value), so the winner is read by name. One
+      // that is gone was pruned below a newer epoch the search does not show yet: never answer from the
+      // stale search result. Not a `LeaseHttpError`, so callers read again instead of giving up.
+      const res = await call("GET", `/cluster-variables/global/${PREFIX}${epoch}`);
+      if (res.status === 404) throw new Error(`the app lease ${PREFIX}${epoch} was superseded while it was read`);
+      if (!res.ok) throw new LeaseHttpError("the lease read", res.status);
+      const body: unknown = await res.json();
+      const value = parseValue(typeof body === "object" && body !== null && "value" in body ? body.value : null);
+      if (!value) throw new Error(`the engine's app lease ${PREFIX}${epoch} is not readable`);
+      return { epoch, value };
     },
     async create({ epoch, value }) {
       const res = await call("POST", "/cluster-variables/global", { name: `${PREFIX}${epoch}`, value: JSON.stringify(value) });
@@ -145,7 +158,7 @@ export function engineLeaseStore(rest: { restAddress: string; auth?: EngineAuth;
     },
     async prune(epoch) {
       for (const old of await list()) {
-        if (old.epoch < epoch) await call("DELETE", `/cluster-variables/global/${PREFIX}${old.epoch}`);
+        if (old < epoch) await call("DELETE", `/cluster-variables/global/${PREFIX}${old}`);
       }
     },
   };
