@@ -27,8 +27,7 @@ import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVER
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
 import { DELIVERY_HUMAN_PROCESS_ID, deliveryHumanNodeTaskId } from "./deliveryHuman.ts";
-import { type EngineAuth, engineFetch } from "./engineAuth.ts";
-import { resolveEngineAddress } from "./enginePreflight.ts";
+import { fetchFullVariableValue } from "./engineVariable.ts";
 import { parsePr } from "./prParse.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
@@ -561,36 +560,6 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
   };
   /** Calls issued so far (a refused read is not counted), for budget-aware callers. */
   return Object.assign(limited, { used: (): number => calls });
-}
-
-/**
- * Fetch a variable's FULL value from the engine (`GET /variables/{variableKey}`), for a row the search
- * clipped (`isTruncated`). The urban `EngineClient` exposes no single-variable read, so this goes to the
- * canonical engine REST address directly. Answers `undefined` on any failure or a still-clipped answer —
- * the caller then flags the view `truncated` and leaves the fact unknown.
- */
-export async function fetchFullVariableValue(
-  variableKey: string,
-  /** `auth` defaults to the ONE engine auth provider (`app/engineAuth.ts`, issue #1122); `fetchImpl` is a test seam. */
-  /** `restAddress` overrides the canonical engine address (a poll's explicit `EngineRest` context). */
-  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch; restAddress?: string } = {},
-): Promise<string | undefined> {
-  try {
-    const base = (opts.restAddress ?? resolveEngineAddress().restAddress).replace(/\/+$/, "");
-    const res = await engineFetch(
-      `${base}/variables/${encodeURIComponent(variableKey)}`,
-      { signal: AbortSignal.timeout(10_000) },
-      { auth: opts.auth, fetchImpl: opts.fetchImpl },
-    );
-    if (!res.ok) return undefined;
-    const body: unknown = await res.json();
-    if (typeof body !== "object" || body === null || !("value" in body)) return undefined;
-    if ("isTruncated" in body && body.isTruncated === true) return undefined;
-    const { value } = body;
-    return typeof value === "string" ? value : JSON.stringify(value);
-  } catch {
-    return undefined;
-  }
 }
 
 /** The engine reads {@link loadDeliveryGraphProgress} folds, gathered by narrow (page-bounded) queries. */
