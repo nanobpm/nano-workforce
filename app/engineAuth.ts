@@ -41,8 +41,8 @@ export interface EngineAuth {
 /** The SDK client shape this module needs (the full client is returned to callers untouched). */
 type SdkClient = ReturnType<typeof createCamundaClient>;
 
-/** The SDK auth keys this module forwards from the environment into the SDK config. */
-const SDK_AUTH_KEYS = [
+/** The SDK auth keys this module forwards from the environment into the SDK config (exported for tests). */
+export const SDK_AUTH_KEYS = [
   "CAMUNDA_AUTH_STRATEGY",
   "CAMUNDA_BASIC_AUTH_USERNAME",
   "CAMUNDA_BASIC_AUTH_PASSWORD",
