@@ -63,7 +63,7 @@ import {
   withKeyLock,
 } from "../../app/autoAccept.ts";
 import { type CloserLookState, type CloserLookStore, dbCloserLookStore, demoteAssessmentWaitIn, endAssessmentWait, nextCloserLookStep, recordedReadinessWaitKey, replayCloserLook, writeCloserLookIn } from "../../app/closerLook.ts";
-import { assessorGateStep, readAssessment } from "../../app/closerLookAssessor.ts";
+import { assessorGateStep, dropStaleAssessorAcceptances, readAssessment } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
@@ -523,7 +523,7 @@ export function makeHandler(deps: {
         const acceptance: AssessmentAcceptance =
           comments === null
             ? { kind: "none" }
-            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`));
+            : await acceptanceFor(dropStaleAssessorAcceptances(comments, headSha, review.body), headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`));
         if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it

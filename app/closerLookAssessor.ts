@@ -21,6 +21,7 @@
 // Every decision is recorded per (PR, head) in `closer_look_assessments` (migration 180), shown by
 // `nwf show`. A repo turns the assessor off with `closerLookAssessor: false` in its merge-protocol
 // descriptor, which restores the #1176 human assessment.
+import { createHash } from "node:crypto";
 import type { DataLayer } from "@nanobpm/urban";
 import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
@@ -43,6 +44,44 @@ export function assessorCommentMarker(prKey: string, head: string): string {
 /** Hidden marker on the assessor's follow-up issue body (provenance). */
 export function assessorFollowUpMarker(prKey: string, head: string): string {
   return `<!-- nwf:closer-look-followup ${prKey}@${head} -->`;
+}
+
+/** Pure: a stable hash of the exact review body the assessor assessed (issue #1994). An acceptance is
+ *  bound to (head, review body): a newer, different "Needs a closer look" review on the SAME commit is
+ *  a new verdict the earlier acceptance never saw. CRLF is normalised and outer whitespace trimmed. */
+export function reviewBodyHash(body: string): string {
+  return createHash("sha256").update(body.replace(/\r\n/g, "\n").trim()).digest("hex").slice(0, 16);
+}
+
+/** The audit/comment token binding an assessor acceptance to the assessed review body. */
+export function reviewBodyToken(body: string): string {
+  return `[review ${reviewBodyHash(body)}]`;
+}
+
+/** Pure: the review-body hash a {@link reviewBodyToken} carries in `text`, or null. */
+export function parseReviewBodyHash(text: string | null | undefined): string | null {
+  return /\[review ([0-9a-f]{16})\]/.exec(text ?? "")?.[1] ?? null;
+}
+
+/** Pure: does this assessor acceptance (a PR comment or a `closer-look-assessor` audit detail) bind to
+ *  `reviewBody`? A missing token fails CLOSED (a pre-#1994 acceptance cannot prove which review it saw). */
+export function assessorAcceptanceMatchesReview(text: string, reviewBody: string): boolean {
+  return parseReviewBodyHash(text) === reviewBodyHash(reviewBody);
+}
+
+const ASSESSOR_MARKER_RE = /<!-- nwf:closer-look-assessor (\S+)@([0-9a-fA-F]{7,64})(?: [^>]*)? -->/;
+
+/** Pure: drop the assessor's acceptance comments for `head` that were made for a DIFFERENT review body
+ *  than `reviewBody` (issue #1994), so the gate's and merge backstop's acceptance reader never lets an
+ *  earlier assessment clear a newer closer-look review on the same commit. Human acceptances and the
+ *  assessor's acceptances of other heads (the diff-identity carry) are untouched. */
+export function dropStaleAssessorAcceptances<T extends { body: string }>(comments: readonly T[], head: string, reviewBody: string): T[] {
+  const h = head.trim().toLowerCase();
+  return comments.filter((c) => {
+    const m = ASSESSOR_MARKER_RE.exec(c.body);
+    if (!m || m[2].toLowerCase() !== h) return true;
+    return assessorAcceptanceMatchesReview(c.body, reviewBody);
+  });
 }
 
 export type AssessorDecision = "accept" | "send-back" | "escalate";
@@ -184,12 +223,13 @@ export function assessorFollowUpIssue(args: { prKey: string; prUrl: string; head
 
 /** Pure: the acceptance PR comment. Line 1 is the canonical `nano-assessment: accept <sha7> — …`, which
  *  the converge-gate's acceptance reader matches. */
-export function assessorAcceptComment(args: { prKey: string; head: string; reason: string; followUpUrl: string }): string {
+export function assessorAcceptComment(args: { prKey: string; head: string; reason: string; followUpUrl: string; verdict: string }): string {
   const reason = args.reason.replace(/\s+/g, " ").trim();
   return (
     `${assessmentAcceptMarker(args.head.slice(0, 7))} — ${reason} Follow-up: ${args.followUpUrl}\n` +
     `${AUTO_ACCEPT_NOTE_MARKER}\n` +
     `${assessorCommentMarker(args.prKey, args.head)}\n` +
+    `<!-- nwf:closer-look-assessed ${reviewBodyToken(args.verdict)} -->\n` +
     "<!-- nano-agent -->"
   );
 }
@@ -442,7 +482,7 @@ async function applyAssessmentExclusive(
   }
   if (!(prior?.decision === "accept" && prior.commentPosted)) {
     if (!(await gh.hasCommentWithMarker(ctx.repo, ctx.prNumber, assessorCommentMarker(ctx.prKey, ctx.head)))) {
-      await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
+      await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl, verdict: ctx.verdict }));
     }
     accepted(followUpUrl, true);
   }
@@ -452,12 +492,13 @@ async function applyAssessmentExclusive(
   const merges = data.table("merges", "id");
   const priorMerges = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
-  if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
+  const bodyToken = reviewBodyToken(ctx.verdict);
+  if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token) && String(r.detail ?? "").includes(bodyToken))) {
     await merges.insert({
       pr_key: ctx.prKey,
       outcome: "assessment-accepted",
       method: "closer-look-assessor",
-      detail: `the closer-look assessor accepted the "Needs a closer look" verdict (${a.category}); follow-up ${followUpUrl} ${token}`,
+      detail: `the closer-look assessor accepted the "Needs a closer look" verdict (${a.category}); follow-up ${followUpUrl} ${token} ${bodyToken}`,
       at: new Date().toISOString(),
     });
   }

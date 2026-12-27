@@ -51,6 +51,7 @@ import {
   resolvedRearmForJob,
   unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
+import { assessorAcceptanceMatchesReview, dropStaleAssessorAcceptances } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
@@ -758,7 +759,10 @@ export function makeHandler(deps: {
       (r) =>
         String(r.outcome ?? "") === "assessment-accepted" &&
         String(r.method ?? "") !== "steward-assessment" &&
-        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed,
+        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
+        // Issue #1994: the assessor's acceptance binds to the exact review body it assessed, so a newer,
+        // different closer-look review on the same commit is not cleared by it.
+        (String(r.method ?? "") !== "closer-look-assessor" || assessorAcceptanceMatchesReview(String(r.detail ?? ""), backstopReview.body)),
     );
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
@@ -776,7 +780,7 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey));
+        : await acceptanceFor(dropStaleAssessorAcceptances(comments, headTrimmed, backstopReview.body), headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey));
     if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
     const byStewardAcceptance =
       decision === "accept"

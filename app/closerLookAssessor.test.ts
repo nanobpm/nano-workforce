@@ -15,17 +15,19 @@ import { parseReviewHead } from "./reviewWait.ts";
 import {
   type AssessorGithub,
   applyAssessment,
+  assessorAcceptanceMatchesReview,
   assessorAcceptComment,
   assessorGateStep,
   CLOSER_LOOK_SEND_BACK_CAP,
   countSendBacks,
   decideOutcome,
+  dropStaleAssessorAcceptances,
   listAssessments,
   normaliseAssessment,
   readAssessment,
   recordAssessment,
 } from "./closerLookAssessor.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { acceptanceFor, assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
 import { isRunOwnComment } from "./operatorFeedback.ts";
 
@@ -382,7 +384,7 @@ test("accept: a pending pre-upgrade acceptance with a stored follow-up URL is la
 test("accept: an unfinished accept row (follow-up or comment not yet done) is never honoured as a grant (#1524)", async () => {
   await withData(async (data) => {
     const raw = { decision: "accept", category: "performance", reason: "Bounded cost." } as const;
-    const body = assessorAcceptComment({ prKey: PR, head: HEAD, reason: "ok", followUpUrl: "https://github.com/o/r/issues/1" });
+    const body = assessorAcceptComment({ prKey: PR, head: HEAD, reason: "ok", followUpUrl: "https://github.com/o/r/issues/1", verdict: VERDICT });
     const opComment = [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
     // Filing the follow-up fails: the pending accept row must not grant.
     const failIssue = { ...fakeGithub().gh, createIssue: async () => Promise.reject(new Error("boom")) };
@@ -397,5 +399,30 @@ test("accept: an unfinished accept row (follow-up or comment not yet done) is ne
     // Completed: the grant is issued.
     await applyAssessment(data, fakeGithub().gh, ctx(HEAD, raw));
     assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), "op");
+  });
+});
+
+test("#1994: an assessor acceptance binds to the assessed review body — a second closer-look review on the same commit is not cleared", async () => {
+  await withData(async (data) => {
+    const { gh, comments } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost." }));
+    const grants = await loadStewardGrants(data, PR);
+    const onPr = comments.map((c, i) => ({ id: i + 1, login: "op", association: "OWNER", body: c.body, createdAt: "2026-01-01T00:00:00Z" }));
+    const NEWER = "### 🔵 Needs a closer look\n\nA different concern: the cache is never invalidated.";
+    // The reviewed body: the acceptance still clears it (gate and merge backstop read the same filter).
+    assertEquals((await acceptanceFor(dropStaleAssessorAcceptances(onPr, HEAD, VERDICT), HEAD, null, grants)).kind, "exact");
+    // A newer, different closer-look review on the SAME commit: the earlier acceptance no longer clears it.
+    assertEquals((await acceptanceFor(dropStaleAssessorAcceptances(onPr, HEAD, NEWER), HEAD, null, grants)).kind, "none");
+    // A human acceptance is untouched by the filter.
+    const human = [{ id: 9, login: "op", association: "OWNER", body: `nano-assessment: accept ${HEAD.slice(0, 7)}`, createdAt: "2026-01-02T00:00:00Z" }];
+    assertEquals(dropStaleAssessorAcceptances(human, HEAD, NEWER).length, 1);
+    // The merge-audit row the merge backstop honours carries the same binding.
+    const rows = await data.table("merges", "id").find({ pr_key: PR });
+    const row = rows.find((r) => String(r.method ?? "") === "closer-look-assessor");
+    assert(row);
+    assert(assessorAcceptanceMatchesReview(String(row.detail), VERDICT));
+    assertEquals(assessorAcceptanceMatchesReview(String(row.detail), NEWER), false);
+    // A pre-#1994 row without the token fails closed.
+    assertEquals(assessorAcceptanceMatchesReview(`accepted ${HEAD}`, VERDICT), false);
   });
 });
