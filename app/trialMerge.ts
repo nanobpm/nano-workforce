@@ -54,7 +54,7 @@ export interface TrialBaseline {
   inheritedHeads?: readonly unknown[] | null;
 }
 
-const nonBlank = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+export const nonBlank = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 
 /** True when a `suite-failed` trial is fully explained by inherited failures: the agent reported
  *  `regressed: []`, a non-empty `failing` list of check names, and for EVERY failing check an
