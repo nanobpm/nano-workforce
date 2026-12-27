@@ -10358,7 +10358,7 @@ paths:
       operationId: sequenceIssues
       x-cli:
         command: [sequence]
-        positional: [issues]
+        positional: [issues...]
       summary: "Generate + STAGE the canonical \"implement issue → converge → merge\" delivery graph from a high-level intent (never dispatches). (epic #605 / S4)"
       description: >-
         An INTENT-SHAPED door (epic nano-workforce#605, S4). ADR 0005's delivery graph is a closed
@@ -12286,7 +12286,7 @@ paths:
       operationId: startBatch
       x-cli:
         command: [start, batch]
-        positional: [issues]
+        positional: [issues...]
       summary: Plan a set of issues into parallel waves and stage the delivery graph (issue 1291).
       description: >-
         Batch dispatch for one repository. An agent predicts the files each issue will touch; issues
@@ -12301,7 +12301,7 @@ paths:
               type: object
               additionalProperties: false
               properties:
-                issues: { type: string, description: "owner/repo#123 references or issue URLs, separated by spaces or commas (quote them as one CLI argument)." }
+                issues: { type: array, items: { type: string }, description: "owner/repo#123 references or issue URLs." }
                 repo: { type: string, description: "owner/repo for the selectors; optional when issues are given." }
                 label: { type: string, description: Add the open issues with this label. }
                 milestone: { type: string, description: Add the open issues in this milestone (title or number). }

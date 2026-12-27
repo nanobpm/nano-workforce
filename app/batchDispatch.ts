@@ -209,8 +209,8 @@ export const currentBatchGithub = (token: string = process.env.GITHUB_TOKEN ?? "
 // ── Start ────────────────────────────────────────────────────────────────────────────────────────
 
 export interface BatchRequest {
-  /** `owner/repo#N` references separated by spaces or commas (one string, so the CLI can bind it). */
-  issues?: string;
+  /** `owner/repo#N` references or issue URLs. One entry may name several, separated by spaces or commas. */
+  issues?: string[];
   /** The repository for `label` / `milestone`; optional when `issues` names it. */
   repo?: string;
   label?: string;
@@ -235,7 +235,7 @@ const text = (v: string | undefined): string | undefined => (v?.trim() ? v.trim(
 
 /** Resolve the request to one repository and a non-empty set of open issues. */
 async function resolveBatch(github: BatchGithub, req: BatchRequest): Promise<{ repo: string; issues: BatchIssueInfo[] }> {
-  const refs = (req.issues ?? "").split(/[\s,]+/).filter((r) => r !== "");
+  const refs = (req.issues ?? []).flatMap((entry) => entry.split(/[\s,]+/)).filter((r) => r !== "");
   const parsed = refs.map((r) => {
     const p = parseIssue(r);
     if (!p) throw new BatchInputError(`could not parse issue "${r}" (use owner/repo#123 or an issue URL)`);
