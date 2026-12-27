@@ -6,8 +6,9 @@
 // path (a fix round) or back to the merge attempt spins forever. This module is the ONE canonical
 // place that decides "this verdict needs a human", records/reads the human's acceptance for a head,
 // and words the escalation — shared by the merge backstop (`pr.merge`) and the converge-gate.
+import { createHash } from "node:crypto";
 import type { IssueComment } from "./issuePrLink.ts";
-import { ASSESSMENT_ACCEPT_LINE_RE, hasAgentAttributionLine, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
+import { ASSESSMENT_ACCEPT_LINE_RE, AUTO_ACCEPT_NOTE_MARKER, hasAgentAttributionLine, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
 import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "./userTasks.ts";
 
@@ -16,6 +17,48 @@ export const NEEDS_CLOSER_LOOK = "needs a closer look";
 
 /** The merge-audit outcome the backstop records when it parks a head on a human assessment. */
 export const HUMAN_ASSESSMENT_OUTCOME = HUMAN_ASSESSMENT_WAIT_OUTCOME;
+
+// ── Review-bound host acceptances (issues #1994, #2045) ─────────────────────────────────────────
+// The closer-look assessor and the opt-in auto-accept each decide on ONE review body. Their acceptance
+// is bound to (head, review body): a newer, different "Needs a closer look" review on the SAME commit is
+// a new verdict the earlier acceptance never saw.
+
+/** The host deciders whose acceptance is bound to a review body; also their merge-audit `method`. */
+export type ReviewBoundMethod = "closer-look-assessor" | "auto-accept";
+
+const REVIEW_BOUND_LABEL: Record<ReviewBoundMethod, string> = {
+  "closer-look-assessor": "closer-look assessor",
+  "auto-accept": "auto-accept",
+};
+
+/** Pure: a stable hash of an exact review body. CRLF is normalised and outer whitespace trimmed. */
+export function reviewBodyHash(body: string): string {
+  return createHash("sha256").update(body.replace(/\r\n/g, "\n").trim()).digest("hex").slice(0, 16);
+}
+
+/** The merge-audit token binding an acceptance to the decided review body's hash. */
+export function reviewBodyToken(reviewHash: string): string {
+  return `[review ${reviewHash}]`;
+}
+
+/** Pure: may this `assessment-accepted` audit row clear `reviewBody`? A row of a review-bound method must
+ *  END with that body's token (earlier text may be agent-supplied, so a token inside it proves nothing); a
+ *  missing one fails CLOSED. Any other method (a human's decision) is bound to its head only. */
+export function auditRowCoversReview(method: string, detail: string, reviewBody: string, legacyHumanConfirmed = false): boolean {
+  if (method === "human-assessment") {
+    // A `human-assessment` row written before issue #2045 may cache an auto-accept comment misread as a human
+    // acceptance (its review was never bound). Only a row stamped with HUMAN_DECISION_TOKEN proves a genuine
+    // human decision; an unstamped (legacy) one counts only when a first-hand human acceptance of the head is
+    // still on the PR (`legacyHumanConfirmed`), otherwise the acceptance is re-derived (fail closed).
+    return detail.trimEnd().endsWith(HUMAN_DECISION_TOKEN) || legacyHumanConfirmed;
+  }
+  if (!Object.hasOwn(REVIEW_BOUND_LABEL, method)) return true;
+  return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
+}
+
+/** The token ending every `human-assessment` acceptance row written since issue #2045: the row records a
+ *  genuine human decision (a verified answer or an unbound human comment), never an auto-accept. */
+export const HUMAN_DECISION_TOKEN = "[human-decision]";
 
 // ── Steward-assessed closer-look gates (issue #1358) ────────────────────────────────────────────
 // The escalation steward may assess a closer-look gate on OPTED-IN work (app/closerLookSteward.ts owns
@@ -53,6 +96,21 @@ const NO_GRANTS: StewardGrants = new Map();
 export function assessorGrantKey(prKey: string, head: string): string {
   return `closer-look-assessor:${prKey}@${head.trim().toLowerCase()}`;
 }
+
+/** The grant key for a host-recorded AUTO-ACCEPT of `head` on `prKey` (app/autoAccept.ts, issue #2045): its
+ *  comment counts only when `loadStewardGrants` found the `auto_accept_decisions` accept row, bound to the
+ *  current review body. */
+export function autoAcceptGrantKey(prKey: string, head: string): string {
+  return `auto-accept:${prKey}@${head.trim().toLowerCase()}`;
+}
+
+/** The hidden per-(PR, head) marker on the app-owned auto-accept PR comment: the comment-side dedupe
+ *  key, so a redelivery whose earlier comment landed (response lost) never posts a second one. */
+export function autoAcceptCommentMarker(prKey: string, head: string): string {
+  return `<!-- nwf:auto-accept-comment ${prKey}@${head} -->`;
+}
+
+const AUTO_ACCEPT_MARKER_LINE_RE = /^<!-- nwf:auto-accept-comment (\S+)@([0-9a-fA-F]{7,64}) -->$/;
 
 const ASSESSOR_MARKER_RE = /<!-- nwf:closer-look-assessor (\S+)@([0-9a-fA-F]{7,64}) -->/;
 
@@ -94,18 +152,32 @@ function shaCompatible(a: string, b: string): boolean {
  *  counts) for any other agent-attributed comment, else the human comment author. `undefined` = an
  *  untrusted author (no marker in it counts at all). A carried line embeds its original acceptor, so it
  *  is read from an agent-posted audit comment too. */
-type AcceptanceAuthor = { author: string | null; grantHead?: string; assessor?: boolean };
+type AcceptanceAuthor = { author: string | null; grantHead?: string; method?: ReviewBoundMethod };
+
+/** Pure: the review-bound host decision an app-posted acceptance comment claims, with its grant key; null
+ *  when it names none. Auto-accept markers must be a whole prose line, so a human quoting one is unaffected. */
+function reviewBoundClaim(body: string): { method: ReviewBoundMethod; key: string } | null {
+  const am = ASSESSOR_MARKER_RE.exec(body);
+  if (am !== null) return { method: "closer-look-assessor", key: assessorGrantKey(am[1], am[2]) };
+  for (const l of markdownProseLines(body)) {
+    const m = AUTO_ACCEPT_MARKER_LINE_RE.exec(l.trim());
+    if (m) return { method: "auto-accept", key: autoAcceptGrantKey(m[1], m[2]) };
+  }
+  return null;
+}
 
 function acceptanceAuthor(c: IssueComment, grants: StewardGrants): AcceptanceAuthor | undefined {
   if (!isTrustedAuthor(c.association, c.login)) return undefined;
   const body = c.body ?? "";
-  if (hasAgentAttributionLine(body)) {
+  // An auto-accept comment posted before issue #2045 has no agent attribution: its note marker line is what
+  // tells it from a human acceptance by the same (operator) account.
+  if (hasAgentAttributionLine(body) || markdownProseLines(body).some((l) => l.trim() === AUTO_ACCEPT_NOTE_MARKER)) {
     const task = stewardAcceptanceTask(body);
     if (task === null) {
-      // A host-recorded assessor acceptance: the posting (trusted) account is the acceptor, bound to the head.
-      const am = ASSESSOR_MARKER_RE.exec(body);
-      const grantHead = am === null ? undefined : grants.get(assessorGrantKey(am[1], am[2]));
-      return grantHead === undefined ? { author: null } : { author: c.login, grantHead, assessor: true };
+      // A host-recorded assessor / auto-accept acceptance: the posting (trusted) account is the acceptor, bound to the head.
+      const claim = reviewBoundClaim(body);
+      const grantHead = claim === null ? undefined : grants.get(claim.key);
+      return claim === null || grantHead === undefined ? { author: null } : { author: c.login, grantHead, method: claim.method };
     }
     const grantHead = grants.get(task);
     return grantHead === undefined ? { author: null } : { author: STEWARD_ACCEPTOR, grantHead };
@@ -113,9 +185,9 @@ function acceptanceAuthor(c: IssueComment, grants: StewardGrants): AcceptanceAut
   return { author: c.login };
 }
 
-/** One counted acceptance. `assessor` marks a host-granted closer-look ASSESSOR acceptance: `login` is then
- *  only the posting account, so callers must never record it as that human's decision (issue #1994). */
-type Accepted = { sha: string; login: string; assessor?: true };
+/** One counted acceptance. `method` marks a host-granted, review-bound acceptance: `login` is then only the
+ *  posting account, so callers must never record it as that human's decision (issues #1994, #2045). */
+type Accepted = { sha: string; login: string; method?: ReviewBoundMethod };
 
 /** Pure: the accepted sha + acceptor of one line under `who`, enforcing a steward grant's head. */
 function lineAcceptance(line: string, who: AcceptanceAuthor): Accepted | null {
@@ -129,8 +201,8 @@ function lineAcceptance(line: string, who: AcceptanceAuthor): Accepted | null {
   if (m.from !== undefined && m.login === STEWARD_ACCEPTOR) return null;
   // A granted steward comment authorises ONLY the head its completed task assessed — never a carried
   // line or an accept for another head smuggled into the same body.
-  // A granted assessor comment likewise authorises only its recorded head, first-hand (never a carry).
-  if (who.assessor === true) return who.grantHead !== undefined && m.from === undefined && shaCompatible(m.sha, who.grantHead) ? { ...m, assessor: true } : null;
+  // A granted assessor / auto-accept comment likewise authorises only its recorded head, first-hand (never a carry).
+  if (who.method !== undefined) return who.grantHead !== undefined && m.from === undefined && shaCompatible(m.sha, who.grantHead) ? { ...m, method: who.method } : null;
   if (who.grantHead !== undefined && (m.login !== STEWARD_ACCEPTOR || !shaCompatible(m.sha, who.grantHead))) return null;
   return m;
 }
@@ -243,22 +315,92 @@ export function assessmentAcceptor(comments: readonly IssueComment[], head: stri
   return exactAcceptance(comments, head, grants)?.login ?? null;
 }
 
-function exactAcceptance(comments: readonly IssueComment[], head: string, grants: StewardGrants): Accepted | null {
-  const h = head.trim().toLowerCase();
-  if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
+/** Pure: every counted acceptance on the PR, in comment/line order, with its comment time. A human CARRIED line
+ *  whose source head was accepted by an app-posted (assessor / auto-accept / steward) comment counts only when
+ *  that source is ALSO backed by a counted, unbound acceptance by the same acceptor (a first-hand human accept,
+ *  or a backed carry): before issue #2045 a carry of an auto-accept was written as a human
+ *  `carried B from A by @op` line, and its source auto-accept no longer grants it anything. */
+function countedAcceptances(comments: readonly IssueComment[], grants: StewardGrants): (Accepted & { at: string; from?: string })[] {
+  const all: (Accepted & { at: string; from?: string })[] = [];
+  const appAccepted: string[] = [];
   for (const c of comments) {
     const who = acceptanceAuthor(c, grants);
     if (who === undefined) continue;
+    const at = String(c.createdAt ?? "");
     for (const line of markdownProseLines(c.body ?? "")) {
+      const raw = markedAcceptance(line, who.author ?? "");
+      if (raw !== null && raw.from === undefined && (who.author === null || who.method !== undefined)) appAccepted.push(raw.sha);
       const m = lineAcceptance(line, who);
-      if (m === null) continue;
-      const marked = m.sha;
-      // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
-      // head, and a full-sha marker accepts the short head an escalation question names.
-      if (h.startsWith(marked) || marked.startsWith(h)) return m;
+      if (m !== null) all.push({ ...m, at, ...(raw?.from !== undefined ? { from: raw.from } : {}) });
     }
   }
+  const carries = all.filter((a) => a.from !== undefined);
+  // A carry counts when its source has a human first-hand accept by the same acceptor, a counted carry by
+  // the same acceptor, or (a standalone legacy line whose source comment is gone) no app acceptance and
+  // no carry at all. A cycle of carries backs nothing.
+  // Least fixed point (review r5068340685): a recursive walk re-validated every path through duplicated
+  // carry chains (exponential); iterating to a fixed point validates each line O(n) times, and a cycle of
+  // carries is never seeded, so it backs nothing.
+  type Row = (typeof all)[number];
+  const same = (a: Row, from: string) => (x: Row) => x.method === undefined && x.login.toLowerCase() === a.login.toLowerCase() && shaCompatible(x.sha, from);
+  const backed = new Set<Row>();
+  for (const a of all) {
+    if (a.from === undefined) {
+      backed.add(a);
+      continue;
+    }
+    const from = a.from;
+    if (all.some((x) => x.from === undefined && same(a, from)(x))) backed.add(a);
+    else if (!carries.some((x) => shaCompatible(x.sha, from)) && !appAccepted.some((s) => shaCompatible(s, from))) backed.add(a);
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const a of carries) {
+      const from = a.from;
+      if (backed.has(a) || from === undefined) continue;
+      if (carries.some((x) => x !== a && backed.has(x) && shaCompatible(x.sha, from) && same(a, from)(x))) {
+        backed.add(a);
+        changed = true;
+      }
+    }
+  }
+  return all.filter((a) => backed.has(a));
+}
+
+function exactAcceptance(comments: readonly IssueComment[], head: string, grants: StewardGrants): Accepted | null {
+  const h = head.trim().toLowerCase();
+  if (!/^[0-9a-f]{7,64}$/.test(h)) return null;
+  for (const a of countedAcceptances(comments, grants)) {
+    // Either side may be the abbreviated sha (both are ≥ 7 hex chars): a short marker accepts the full
+    // head, and a full-sha marker accepts the short head an escalation question names.
+    if (h.startsWith(a.sha) || a.sha.startsWith(h)) return { sha: a.sha, login: a.login, ...(a.method ? { method: a.method } : {}) };
+  }
   return null;
+}
+
+/** Pure: does a recorded completion still stand as a HUMAN acceptance of `head`? A poller marker-resume
+ * completion (its variables carry `assessmentHead`) was attributed to whoever the marker reader named;
+ * before issue #2045 that reader counted an app-posted auto-accept / assessor comment as a human one, so a
+ * completion recorded then is revalidated against the LIVE comments: it stands only while a first-hand,
+ * non-review-bound acceptance of `head` is counted (review r5068340666). Any other completion (a direct
+ * escalation reply) stands as recorded. Unreadable comments fail closed. */
+export function completionStillHumanAccepted(
+  variablesJson: string | null | undefined,
+  comments: readonly IssueComment[] | null,
+  head: string,
+  grants: StewardGrants = NO_GRANTS,
+): boolean {
+  let v: unknown;
+  try {
+    v = JSON.parse(variablesJson ?? "null");
+  } catch {
+    return false;
+  }
+  const markerResume = v !== null && typeof v === "object" && "assessmentHead" in v;
+  if (!markerResume) return true;
+  if (comments === null) return false;
+  const a = exactAcceptance(comments, head, grants);
+  return a !== null && a.method === undefined && a.login !== STEWARD_ACCEPTOR;
 }
 
 /** Pure: is this escalation question a human-assessment park, and for which head (the sha prefix it
@@ -350,12 +492,12 @@ export function assessmentCarriedMarker(head: string, from: string, acceptor: st
   return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} by @${acceptor} (merge-only head; PR diff unchanged)`;
 }
 
-/** Pure: the NON-authoritative audit line for an assessor acceptance carried to a merge-only head (issue
- * #1994). It never parses as an acceptance (neither `accept` nor `carried`), so a reread cannot turn the
- * assessor's review-bound grant into an unbound human one: each read re-derives the carry from the
- * original host-granted assessor comment and the PR-side diff instead. */
-export function assessorCarriedAuditLine(head: string, from: string): string {
-  return `nano-assessment-audit: closer-look assessor acceptance of ${from.slice(0, 7)} applies to ${head.slice(0, 7)} (merge-only head; PR diff unchanged; non-authoritative)`;
+/** Pure: the NON-authoritative audit line for a review-bound acceptance carried to a merge-only head (issues
+ * #1994, #2045). It never parses as an acceptance (neither `accept` nor `carried`), so a reread cannot turn the
+ * review-bound grant into an unbound human one: each read re-derives the carry from the original
+ * host-granted comment and the PR-side diff instead. */
+export function reviewBoundCarriedAuditLine(method: ReviewBoundMethod, head: string, from: string): string {
+  return `nano-assessment-audit: ${REVIEW_BOUND_LABEL[method]} acceptance of ${from.slice(0, 7)} applies to ${head.slice(0, 7)} (merge-only head; PR diff unchanged; non-authoritative)`;
 }
 
 /** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
@@ -374,16 +516,10 @@ function markedAcceptance(line: string, author: string | null): { sha: string; l
  * `createdAt` (ties: later in the list, then later line in the body). Quoted markers never count. */
 export function latestAcceptance(comments: readonly IssueComment[], grants: StewardGrants = NO_GRANTS): Accepted | null {
   let best: (Accepted & { at: string }) | null = null;
-  for (const c of comments) {
-    const who = acceptanceAuthor(c, grants);
-    if (who === undefined) continue;
-    const at = String(c.createdAt ?? "");
-    for (const line of markdownProseLines(c.body ?? "")) {
-      const m = lineAcceptance(line, who);
-      if (m !== null && (best === null || at >= best.at)) best = { ...m, at };
-    }
+  for (const a of countedAcceptances(comments, grants)) {
+    if (best === null || a.at >= best.at) best = { sha: a.sha, login: a.login, at: a.at, ...(a.method ? { method: a.method } : {}) };
   }
-  return best ? { sha: best.sha, login: best.login, ...(best.assessor ? { assessor: true } : {}) } : null;
+  return best ? { sha: best.sha, login: best.login, ...(best.method ? { method: best.method } : {}) } : null;
 }
 
 /** Pure: the comparison form of one file patch — the bytes verbatim. Hunk ranges, whitespace and
@@ -423,8 +559,8 @@ export interface AssessmentCarryReader {
 }
 
 export type AssessmentAcceptance =
-  | { kind: "exact"; acceptor: string; assessor?: true }
-  | { kind: "carried"; acceptor: string; from: string; marker: string; assessor?: true }
+  | { kind: "exact"; acceptor: string; method?: ReviewBoundMethod }
+  | { kind: "carried"; acceptor: string; from: string; marker: string; method?: ReviewBoundMethod }
   | { kind: "conflicts"; from: string; files: string[] }
   | { kind: "none" };
 
@@ -440,16 +576,16 @@ export async function acceptanceFor(
   grants: StewardGrants = NO_GRANTS,
 ): Promise<AssessmentAcceptance> {
   const exact = exactAcceptance(comments, head, grants);
-  if (exact !== null) return { kind: "exact", acceptor: exact.login, ...(exact.assessor ? { assessor: true } : {}) };
+  if (exact !== null) return { kind: "exact", acceptor: exact.login, ...(exact.method ? { method: exact.method } : {}) };
   const prior = latestAcceptance(comments, grants);
   if (prior === null || !reader) return { kind: "none" };
   const d = await headDiffCarry(prior.sha, head.trim(), reader);
-  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: prior.assessor ? assessorCarriedAuditLine(head.trim(), prior.sha) : assessmentCarriedMarker(head.trim(), prior.sha, prior.login), ...(prior.assessor ? { assessor: true } : {}) };
+  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: prior.method ? reviewBoundCarriedAuditLine(prior.method, head.trim(), prior.sha) : assessmentCarriedMarker(head.trim(), prior.sha, prior.login), ...(prior.method ? { method: prior.method } : {}) };
   return d.kind === "changed" && d.mergeOnly ? { kind: "conflicts", from: prior.sha, files: d.files } : { kind: "none" };
 }
 
-/** Post a carried acceptance's audit line unless a trusted comment on the PR already records it. An assessor
- * or steward carry is re-derived on EVERY read (its line is never an acceptance), so the gate, the merge
+/** Post a carried acceptance's audit line unless a trusted comment on the PR already records it. An assessor,
+ * auto-accept or steward carry is re-derived on EVERY read (its line is never an acceptance), so the gate, the merge
  * backstop and their redeliveries would otherwise each repeat it. The line names the source and target
  * heads, so it is its own dedupe key; a hit only skips the post and never grants anything. */
 export async function postCarriedOnce(
