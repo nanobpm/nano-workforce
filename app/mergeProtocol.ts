@@ -121,6 +121,11 @@ function strArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x): x is string => typeof x === "string");
 }
+/** Protocols whose `requiredChecks` may not be the repo's full current declaration (issue #2055
+ * review): served from an expired cache entry after a failed refresh, or parsed from a list holding
+ * an entry the lenient parser dropped. They still gate, but never prove a check is optional. */
+const unprovenProtocols = new WeakSet<MergeProtocol>();
+
 /** Parse `requiredChecks`, tolerating both the rich object shape (`{ name, acceptedConclusions }`)
  * and a bare list of check names (each → `{ name, acceptedConclusions: ["success"] }`). Entries
  * without a usable `name` are dropped. Total — never throws. */
@@ -178,18 +183,22 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
   const landRaw = isRecord(raw.land) ? raw.land : {};
   const method = oneOf<LandMethod>(landRaw.method, LAND_METHODS) ?? DEFAULT_MERGE_PROTOCOL.land.method;
   const comment = str(landRaw.comment);
-  return {
+  const requiredChecks = requiredCheckArray(raw.requiredChecks);
+  const protocol: MergeProtocol = {
     autoMerge: bool(raw.autoMerge) ?? DEFAULT_MERGE_PROTOCOL.autoMerge,
     freshHeadRun: oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) ?? DEFAULT_MERGE_PROTOCOL.freshHeadRun,
     waitForChecks: bool(raw.waitForChecks) ?? DEFAULT_MERGE_PROTOCOL.waitForChecks,
     land: comment !== undefined ? { method, comment } : { method },
-    requiredChecks: requiredCheckArray(raw.requiredChecks),
+    requiredChecks,
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
     ...followUpsField(raw.followUps),
   };
+  const declared = raw.requiredChecks;
+  if (declared !== undefined && !(Array.isArray(declared) && declared.length === requiredChecks.length)) unprovenProtocols.add(protocol);
+  return protocol;
 }
 
 /** Pure: is the closer-look assessor on for a repo with this descriptor? On unless explicitly disabled. */
@@ -315,9 +324,6 @@ export async function refreshMergeProtocolDiagnostics(
   }
 }
 
-/** Protocols returned from an expired cache entry after a failed refresh (issue #2055 review). */
-const staleProtocols = new WeakSet<MergeProtocol>();
-
 /** Load a repo's merge protocol (AGENTS.md block first, then `.github/merge-protocol.json`).
  * Best-effort: any fetch/parse failure yields DEFAULT_MERGE_PROTOCOL, so a merge never wedges on
  * a missing or malformed descriptor. Results are cached per repo for a few minutes. */
@@ -364,7 +370,7 @@ export async function loadMergeProtocolChecked(
     // Marked stale: still gates, but never proves the CURRENT requirements (issue #2055).
     if (!hit) return null;
     const stale = { ...hit.protocol };
-    staleProtocols.add(stale);
+    unprovenProtocols.add(stale);
     return stale;
   }
   if (malformed) {
@@ -392,10 +398,10 @@ export async function withGithubRequiredChecks(
   const read = await fetchRequired(repo, token).catch((): GithubRequiredChecksRead => ({ names: [], complete: false }));
   const { names, complete, branch } = Array.isArray(read) ? { names: read, complete: false, branch: undefined } : read;
   const declared = protocol?.requiredChecks ?? [];
-  // `null` is a failed descriptor read and a stale one a failed refresh, so the declared checks are
-  // unknown too; without the branch the read covers, completeness proves nothing about a PR.
+  // `null` is a failed descriptor read and an unproven one a failed refresh or a partly
+  // unparseable `requiredChecks`, so the declared checks are unknown too; without the branch the read covers, completeness proves nothing about a PR.
   const known =
-    protocol !== null && !staleProtocols.has(protocol) && complete && branch
+    protocol !== null && !unprovenProtocols.has(protocol) && complete && branch
       ? { knownRequiredChecks: [...new Set([...declared, ...names].map((c) => c.name))], knownRequiredChecksBranch: branch }
       : {};
   if (protocol && (declared.length > 0 || names.length === 0)) return { ...protocol, ...known };

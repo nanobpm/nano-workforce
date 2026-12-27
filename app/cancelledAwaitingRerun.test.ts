@@ -2,7 +2,7 @@
 // the same head is queued or running; a cancelled non-required check never blocks or escalates.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, type PrState, isClassicChecksPolicy, isRulesetChecksReadable, pendingCheckNames, withoutNonRequiredCancelled } from "./github.ts";
+import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, type PrState, isClassicChecksPolicy, isRulesetChecksReadable, pendingCheckNames, requiredChecksFromPolicies, withoutNonRequiredCancelled } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, expireMergeProtocolCacheForTest, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 
 type Rollup = Parameters<typeof failingCheckNames>[0];
@@ -44,6 +44,7 @@ function check(name: string, run: number, result: string, over: Partial<Entry> =
   return {
     name,
     workflowName: "CI",
+    workflowId: 9,
     event: "pull_request",
     appId: 1,
     runNumber: run,
@@ -72,7 +73,7 @@ const table: { name: string; rollup: Entry[]; build: string[]; verdict: string }
   { name: "newest settled without the gate: an older failure does not vanish", rollup: [check("build", 1, "FAILURE"), check("setup", 2, "SUCCESS")], build: ["FAILURE"], verdict: "blocked" },
   { name: "only one run", rollup: [check("build", 1, "CANCELLED"), check("setup", 1, "SUCCESS")], build: ["CANCELLED"], verdict: "blocked" },
   { name: "the running run is older", rollup: [check("deploy", 1, "IN_PROGRESS"), check("build", 2, "CANCELLED")], build: ["CANCELLED"], verdict: "blocked" },
-  { name: "the running run is another workflow", rollup: [check("build", 1, "CANCELLED"), check("lint", 2, "QUEUED", { workflowName: "Lint" })], build: ["CANCELLED"], verdict: "blocked" },
+  { name: "the running run is another workflow", rollup: [check("build", 1, "CANCELLED"), check("lint", 2, "QUEUED", { workflowName: "Lint", workflowId: 10 })], build: ["CANCELLED"], verdict: "blocked" },
   { name: "the running run has another event", rollup: [check("build", 1, "CANCELLED"), check("setup", 2, "QUEUED", { event: "push" })], build: ["CANCELLED"], verdict: "blocked" },
   { name: "the running run is another app's", rollup: [check("build", 1, "CANCELLED"), check("setup", 2, "QUEUED", { appId: 2 })], build: ["CANCELLED"], verdict: "blocked" },
 ];
@@ -86,8 +87,8 @@ for (const row of table) {
   });
 }
 
-test("#2055: an unknown run number or attempt anywhere in the workflow leaves it as it was", () => {
-  for (const unknown of [{ runNumber: undefined }, { runAttempt: undefined }]) {
+test("#2055: an unknown workflow id, run number or attempt anywhere in the workflow leaves it as it was", () => {
+  for (const unknown of [{ workflowId: undefined }, { runNumber: undefined }, { runAttempt: undefined }]) {
     const rollup = [check("build", 1, "CANCELLED"), check("setup", 2, "QUEUED"), check("docs", 2, "SUCCESS", unknown)];
     for (const o of orderings(rollup)) assertEquals(failingCheckNames(o), ["build"]);
   }
@@ -102,8 +103,8 @@ test("#2055: a GitHub-required cancelled check awaiting its replacement waits, e
 
 test("#2055: the gh rollup is stamped with run number, attempt and run status", () => {
   const rollup: Rollup = [{ name: "build", workflowName: "CI", status: "COMPLETED", conclusion: "CANCELLED", detailsUrl: "https://example.com/1" }];
-  applyRollupEvents(rollup, [{ __typename: "CheckRun", name: "build", detailsUrl: "https://example.com/1", checkSuite: { status: "IN_PROGRESS", workflowRun: { event: "push", runNumber: 7, runAttempt: 2 } } }]);
-  assertEquals([rollup[0].runNumber, rollup[0].runAttempt, rollup[0].runStatus], [7, 2, "IN_PROGRESS"]);
+  applyRollupEvents(rollup, [{ __typename: "CheckRun", name: "build", detailsUrl: "https://example.com/1", checkSuite: { status: "IN_PROGRESS", workflowRun: { event: "push", runNumber: 7, runAttempt: 2, workflow: { databaseId: 9 } } } }]);
+  assertEquals([rollup[0].workflowId, rollup[0].runNumber, rollup[0].runAttempt, rollup[0].runStatus], [9, 7, 2, "IN_PROGRESS"]);
 });
 
 const known = (names: string[], over: Partial<MergeProtocol> = {}): MergeProtocol => ({ ...DEFAULT_MERGE_PROTOCOL, knownRequiredChecks: names, knownRequiredChecksBranch: "main", ...over });
@@ -163,6 +164,8 @@ test("#2055: a policy source with any element the parser would skip is not a com
   assertEquals(isRulesetChecksReadable([{ type: "required_status_checks" }]), false);
   assertEquals(isRulesetChecksReadable([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: 3 }] } }]), false);
   assertEquals(isRulesetChecksReadable([null]), false);
+  // Only a recognized rule type proves the rule requires no check.
+  for (const type of [null, 3, "", "a_future_rule", "workflows", "code_scanning", "required_deployments"]) assertEquals(isRulesetChecksReadable([{ type }]), false);
 });
 
 test("#2055: a stale descriptor served after a failed refresh never proves the requirements", async () => {
@@ -181,4 +184,64 @@ test("#2055: a stale descriptor served after a failed refresh never proves the r
   const stale = await loadMergeProtocolChecked(repo, "", fetchFile);
   assertEquals(stale?.requiredChecks.map((c) => c.name), ["build"]);
   assertEquals((await withGithubRequiredChecks(stale, repo, "", read))?.knownRequiredChecks, undefined);
+});
+
+// PR #2056 review: a decided gate keeps its workflow's identity through the final collapse.
+test("#2055: another workflow's same-named check never erases a decided gate, whatever its job times", () => {
+  const at = (minute: string) => ({ startedAt: `2026-12-27T14:${minute}:00Z`, completedAt: `2026-12-27T14:${minute}:00Z` });
+  const other = { workflowName: "Other", workflowId: 10 };
+  const sorted = (rollup: Rollup) => [...checkGateConclusions(rollup).build].sort();
+  for (const minute of ["01", "03", "05"]) {
+    const rerun = [check("build", 1, "CANCELLED", at("02")), check("build", 2, "CANCELLED", at("04")), check("setup", 3, "QUEUED"), check("build", 1, "SUCCESS", { ...other, ...at(minute) })];
+    for (const o of orderings(rerun)) {
+      assertEquals(sorted(o), ["", "SUCCESS"]);
+      const st = stateOf(o, "UNSTABLE");
+      assertEquals(classifyMergeability(st, buildRequired), "waiting");
+      for (const pin of [{}, { appId: 1 }, { appUnknown: true }]) {
+        assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: [{ name: "build", ...pin }] }), "waiting");
+      }
+    }
+    // The other direction: a green newest run never hides another workflow's failure.
+    const green = [check("build", 1, "CANCELLED", at("04")), check("build", 2, "SUCCESS", at("04")), check("build", 1, "FAILURE", { ...other, ...at(minute) })];
+    for (const o of orderings(green)) assertEquals(sorted(o), ["FAILURE", "SUCCESS"]);
+  }
+});
+
+test("#2055: two workflows sharing a display name are never ordered against each other", () => {
+  const rollup = [check("build", 1, "FAILURE", { workflowId: 10 }), check("build", 500, "SUCCESS", { completedAt: "2026-12-27T14:01:00Z" })];
+  for (const o of orderings(rollup)) assertEquals(failingCheckNames(o), ["build"]);
+});
+
+test("#2055: a malformed policy element keeps its readable siblings gating but clears completeness", () => {
+  const names = (...reads: Parameters<typeof requiredChecksFromPolicies>) => {
+    const r = requiredChecksFromPolicies(...reads);
+    return [r.names.map((c) => c.name), r.complete];
+  };
+  const branch = { protection: { required_status_checks: { contexts: ["build", "lint"] } } };
+  assertEquals(names([], { contexts: ["build", null] }, null), [["build"], false]);
+  assertEquals(names([], { contexts: ["build", null] }, branch), [["build", "lint"], false]);
+  assertEquals(names([], { contexts: ["build"] }, null), [["build"], true]);
+  assertEquals(names([], null, branch), [["build", "lint"], true]);
+  assertEquals(names([], null, null), [[], false]);
+  assertEquals(names(null, { contexts: ["build"] }, branch), [["build"], false]);
+  assertEquals(names([{ type: null }], { contexts: ["build"] }, branch), [["build"], false]);
+  // A name both sources give keeps the admin source's app identity.
+  assertEquals(requiredChecksFromPolicies([], { contexts: [null], checks: [{ context: "build", app_id: 7 }] }, branch).names, [{ name: "build", appId: 7 }, { name: "lint", appUnknown: true }]);
+  // A red `build` still blocks when only a sibling element is malformed.
+  const st = stateOf([check("build", 1, "FAILURE")], "UNSTABLE");
+  assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: requiredChecksFromPolicies([], { contexts: ["build", null] }, null).names }), "blocked");
+});
+
+test("#2055: a descriptor entry the parser drops keeps the rest gating but never proves the requirements", async () => {
+  const read = async () => ({ names: [{ name: "build" }], complete: true, branch: "main" });
+  const knownOf = async (requiredChecks: unknown) => {
+    const json = JSON.stringify({ requiredChecks });
+    const repo = `o/dropped-${json}`;
+    const p = await loadMergeProtocolChecked(repo, "", async (_r, path) => (path === "AGENTS.md" ? null : json));
+    return [p?.requiredChecks.map((c) => c.name), (await withGithubRequiredChecks(p, repo, "", read))?.knownRequiredChecks];
+  };
+  assertEquals(await knownOf(["build", "test"]), [["build", "test"], ["build", "test"]]);
+  assertEquals(await knownOf(undefined), [[], ["build"]]);
+  for (const bad of [{ context: "test" }, "", null, 3]) assertEquals(await knownOf(["build", bad]), [["build"], undefined]);
+  for (const bad of ["build", null, { build: true }]) assertEquals(await knownOf(bad), [[], undefined]);
 });

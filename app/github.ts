@@ -1861,6 +1861,9 @@ interface RollupEntry {
    * `runAttempt`), the ONLY order between runs of one workflow; absent = unknown order. */
   runNumber?: number;
   runAttempt?: number;
+  /** The workflow's own id (GraphQL `Workflow.databaseId`). Run numbers count per workflow, so two
+   * workflows sharing a display name must never be ordered against each other. */
+  workflowId?: number;
   /** The workflow run's status (GraphQL `CheckSuite.status`): a run between two dependent jobs is
    * still in progress although every job it has reported so far is completed. */
   runStatus?: string;
@@ -1936,14 +1939,12 @@ function isCancelled(c: RollupEntry): boolean {
  * cancelled-rerun collapse is preserved verbatim. */
 export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   const newest = new Map<string, RollupEntry>();
-  // Issue #2055: gates the newest workflow run decides are settled first; the rest reads as before.
+  // Issue #2055: a gate the newest workflow run decides is final. It is retained as its own gate and
+  // never enters the time-based collapse, so no other workflow's same-named check can erase it (or be
+  // erased by it). Everything undecided reads as before.
   const decided = decideByNewestRun(rollup);
-  const kept = new Set(dropCancelledDuplicateRuns(rollup));
-  const entries = rollup.flatMap((c) => {
-    const verdict = decided.get(c);
-    if (verdict !== undefined) return verdict === null ? [] : [verdict];
-    return kept.has(c) ? [c] : [];
-  });
+  const settled = [...decided.values()].filter((c) => c !== null);
+  const entries = dropCancelledDuplicateRuns(rollup).filter((c) => !decided.has(c));
   // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
   // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
   for (const c of entries) {
@@ -1961,7 +1962,7 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
       newest.set(key, c);
     }
   }
-  return [...newest.values()];
+  return [...settled, ...newest.values()];
 }
 
 /** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
@@ -2055,7 +2056,7 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
   });
 }
 
-/** Issue #2055: the ONE rule for several runs of a workflow (same workflow name, event and app) on one
+/** Issue #2055: the ONE rule for several runs of a workflow (same workflow, event and app) on one
  * head. Runs are ordered only by GitHub's run number and attempt, never by job times.
  *
  * - Newest run queued or in progress: a gate CANCELLED in an older run reads as PENDING. A failure the
@@ -2063,7 +2064,7 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
  *   than the cancellation. No older result is promoted.
  * - Newest run settled: for every gate it reported, only its own results count, cancellations included.
  *   A gate it never reported is not decided here, so an older failure can't vanish into a pass.
- * - Run number or attempt unknown for any entry of the workflow: nothing is decided.
+ * - Workflow id, run number or attempt unknown for any entry of the workflow: nothing is decided.
  *
  * Returns the decided entries only: `null` drops the entry, otherwise the entry to read in its place. */
 function decideByNewestRun(rollup: RollupEntry[]): Map<RollupEntry, RollupEntry | null> {
@@ -2073,8 +2074,8 @@ function decideByNewestRun(rollup: RollupEntry[]): Map<RollupEntry, RollupEntry 
   const unordered = new Set<string>();
   for (const c of rollup) {
     if (!c.workflowName) continue;
-    if (c.runNumber === undefined || c.runAttempt === undefined) unordered.add(c.workflowName);
-    const key = JSON.stringify([c.workflowName, (c.event || "").trim().toLowerCase(), c.appId ?? null]);
+    if (c.workflowId === undefined || c.runNumber === undefined || c.runAttempt === undefined) unordered.add(c.workflowName);
+    const key = JSON.stringify([c.workflowId ?? null, c.workflowName, (c.event || "").trim().toLowerCase(), c.appId ?? null]);
     groups.set(key, [...(groups.get(key) ?? []), c]);
   }
   const compareRuns = (a: RollupEntry, b: RollupEntry): number => (a.runNumber ?? 0) - (b.runNumber ?? 0) || (a.runAttempt ?? 0) - (b.runAttempt ?? 0);
@@ -2667,7 +2668,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = Pick<RollupEntry, "event" | "databaseId" | "appId" | "runNumber" | "runAttempt" | "runStatus">;
+  type Stamp = Pick<RollupEntry, "event" | "databaseId" | "appId" | "workflowId" | "runNumber" | "runAttempt" | "runStatus">;
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2679,7 +2680,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { status?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null; runNumber?: number | null; runAttempt?: number | null } | null } | null;
+      checkSuite?: { status?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null; runNumber?: number | null; runAttempt?: number | null; workflow?: { databaseId?: number | null } | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
     const run = n.checkSuite?.workflowRun;
@@ -2692,6 +2693,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       ...(event !== undefined ? { event } : {}),
       ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
       ...(typeof appId === "number" ? { appId } : {}),
+      ...(typeof run?.workflow?.databaseId === "number" ? { workflowId: run.workflow.databaseId } : {}),
       ...(typeof run?.runNumber === "number" ? { runNumber: run.runNumber } : {}),
       ...(typeof run?.runAttempt === "number" ? { runAttempt: run.runAttempt } : {}),
       ...(typeof n.checkSuite?.status === "string" ? { runStatus: n.checkSuite.status } : {}),
@@ -2751,7 +2753,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
 export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{status app{databaseId} workflowRun{event runNumber runAttempt}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId}}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -3800,7 +3802,8 @@ export function githubRequiredChecksVerdict(
     if (appUnknown && appId === undefined) {
       const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
       if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
-      if (awaiting && settled.length === 0) waiting = true;
+      // A same-named green run doesn't answer for the gate whose cancelled run is being replaced.
+      if (awaiting && gates.includes("")) waiting = true;
       continue;
     }
     for (let i = 0; i < gates.length; i++) {
@@ -6214,14 +6217,24 @@ export function isClassicChecksPolicy(v: unknown): v is { contexts: unknown[] } 
   return Array.isArray(v.checks) && v.checks.every(isCheckEntry);
 }
 
-/** True when a `rules/branches/{b}` list is fully readable: every `required_status_checks` rule has a
+/** Ruleset rule types known to require no status check. Any other type (an unknown one, or
+ * `workflows` / `code_scanning` / `required_deployments`, whose checks the rule does not name) may
+ * require a check {@link rulesetRequiredCheckNames} can't see. */
+const RULE_TYPES_WITHOUT_CHECKS: ReadonlySet<unknown> = new Set([
+  "creation", "update", "deletion", "non_fast_forward", "required_linear_history", "required_signatures",
+  "pull_request", "merge_queue", "copilot_code_review",
+  "commit_message_pattern", "commit_author_email_pattern", "committer_email_pattern", "branch_name_pattern", "tag_name_pattern",
+  "file_path_restriction", "max_file_path_length", "file_extension_restriction", "max_file_size",
+]);
+
+/** True when a `rules/branches/{b}` list is fully readable: every rule is of a recognized type, and every `required_status_checks` rule has a
  * `parameters.required_status_checks` array of well-formed entries. A rule {@link rulesetRequiredCheckNames}
  * would skip is an unknown requirement, so the read is not complete. */
 export function isRulesetChecksReadable(rules: unknown): boolean {
   if (!Array.isArray(rules)) return false;
   return rules.every((rule) => {
     if (typeof rule !== "object" || rule === null || !("type" in rule)) return false;
-    if (rule.type !== "required_status_checks") return true;
+    if (rule.type !== "required_status_checks") return RULE_TYPES_WITHOUT_CHECKS.has(rule.type);
     const params = "parameters" in rule ? rule.parameters : null;
     if (typeof params !== "object" || params === null || !("required_status_checks" in params)) return false;
     const checks = params.required_status_checks;
@@ -6342,10 +6355,22 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
     readGithubJson(`repos/${repo}/branches/${b}`, token),
   ]);
+  const { names, complete } = requiredChecksFromPolicies(rules, protectionChecks, branchInfo);
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete, branch });
+  return { names, complete, branch };
+}
+
+/** Pure: the required checks the three policy reads (ruleset rules, the admin-only classic endpoint,
+ * the branch response; `null` = unreadable) declare. Two separate questions: `names` is every
+ * requirement ANY element yields, so a malformed sibling never drops a readable one from gating;
+ * `complete` is whether nothing could have been missed, so one unreadable element clears it. */
+export function requiredChecksFromPolicies(rules: unknown, protectionChecks: unknown, branchInfo: unknown): Pick<GithubRequiredChecksRead, "names" | "complete"> {
+  const admin = classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } });
   const adminRead = isClassicChecksPolicy(protectionChecks);
-  const classic = adminRead
-    ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
-    : classicProtectionRequiredCheckNames(branchInfo);
+  // The branch response supplements an unreadable admin policy; a name the admin source already gave
+  // keeps that source's app identity.
+  const adminNames = new Set(admin.map((c) => c.name));
+  const classic = adminRead ? admin : [...admin, ...classicProtectionRequiredCheckNames(branchInfo).filter((c) => !adminNames.has(c.name))];
   const seen = new Set<string>();
   const names: GithubRequiredCheck[] = [];
   for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
@@ -6354,11 +6379,10 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     seen.add(key);
     names.push(c);
   }
-  // Classic protection has two readers: the admin-only endpoint, or the branch response's summary.
-  // Complete only when the selected reader's CONTENTS are a valid policy (or prove protection off).
-  const complete = rules !== null && isRulesetChecksReadable(rules) && (adminRead || isClassicBranchPolicy(branchInfo));
-  githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete, branch });
-  return { names, complete, branch };
+  // The branch response proves the classic policy only when the admin endpoint gave no answer at all: an
+  // answer it can't parse is an unknown requirement.
+  const complete = isRulesetChecksReadable(rules) && (adminRead || (protectionChecks === null && isClassicBranchPolicy(branchInfo)));
+  return { names, complete };
 }
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */

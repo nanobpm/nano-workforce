@@ -447,7 +447,7 @@ test("#1352 two contexts swapping SUCCESS/FAILURE change the fingerprint (counts
 test("#2055 the snapshot path carries run number, attempt and run status, and a run settling changes the fingerprint", async () => {
   prSnapshots.clear();
   const run = (databaseId: number, name: string, conclusion: string, runNumber: number, status: string) =>
-    ({ __typename: "CheckRun", databaseId, name, status: "COMPLETED", conclusion, checkSuite: { status, workflowRun: { event: "push", runNumber, runAttempt: 1, workflow: { name: "CI" } } } });
+    ({ __typename: "CheckRun", databaseId, name, status: "COMPLETED", conclusion, checkSuite: { status, workflowRun: { event: "push", runNumber, runAttempt: 1, workflow: { databaseId: 9, name: "CI" } } } });
   // The newer run is between two jobs: only its suite status says it is still running.
   const pr = (status: string) => prNode(6, { rollup: [run(1, "build", "CANCELLED", 1, "COMPLETED"), run(2, "setup", "SUCCESS", 2, status)] });
   const st = await fetchPrState("o/r", 6, "", { post: fakeTransport(new Map([[6, pr("IN_PROGRESS")]])).post });
