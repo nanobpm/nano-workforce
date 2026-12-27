@@ -1065,8 +1065,9 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   promoted by `pr.finalize` before it commits `converged`, only on the head the converge gate approved
   (`convergeGateHead`); a moved head goes back to the gate (`head_moved`). For the ready PR, `classifyMergeability` judges only the runs whose
   check suite was created strictly after the last `ReadyForReviewEvent` (a tie proves nothing): a draft-era run counts as not yet
-  run until the same gate (name, event and app) runs again, a check run of unknown origin counts as
-  draft-era, and an unreadable transition is `waiting`. A required check that ran only for another event (push)
+  run until the same gate (name, event and app) runs again, a check run whose triggering
+  event can't be read never counts, and an unreadable transition is `waiting`. `pr.merge` judges the same gate again
+  on the exact head it lands (`headCiGreen`), and takes the bounded merge retry when it is not green. A required check that ran only for another event (push)
   on the head is also not yet run. Until the app starts a converged head's run, the converge gate leaves absent
   checks to the merge gate. A post-ready head gets a fresh CI run only
   once its review has converged, and only from the app (never from the fix-ci or rebase agent). The stall-probe defers such a draft as an ordinary stall round.

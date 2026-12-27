@@ -135,6 +135,21 @@ test("a run triggered in the same second as the ready transition is not proven t
   assertEquals(classifyMergeability(await state([tied]), OFF), "ready");
 });
 
+test("a run with an unreadable event never proves post-ready CI, whatever its time", async () => {
+  for (const appId of [15368, undefined]) {
+    const unknown: Run = { conclusion: "SKIPPED", event: null, ...(appId === undefined ? {} : { appId }) };
+    const known: Run = appId === undefined ? {} : { appId };
+    for (const protocol of [ON, { ...ON, requiredChecks: [] }]) {
+      for (const readyAt of [READY_AT, null]) {
+        assertEquals(classifyMergeability(await state([unknown], { readyAt }), protocol), "waiting");
+        assertEquals(classifyMergeability(await state([{ ...known, createdAt: BEFORE }, unknown]), protocol), "waiting");
+        assertEquals(classifyMergeability(await state([unknown, known], { readyAt }), protocol), "ready");
+      }
+    }
+    assertEquals(classifyMergeability(await state([unknown]), OFF), "ready");
+  }
+});
+
 test("without declared checks, every check that ran on the draft must run again", async () => {
   const open: MergeProtocol = { ...ON, requiredChecks: [] };
   assertEquals(classifyMergeability(await state([{ createdAt: BEFORE }]), open), "waiting");

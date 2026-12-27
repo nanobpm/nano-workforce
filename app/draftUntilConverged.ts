@@ -76,17 +76,20 @@ function replacesName(run: DatedRun, runName: string, by: DatedRun, name: string
   return new RegExp(`^${literals.join(".+")}$`).test(name);
 }
 
-/** Pure: may this run date from BEFORE the PR was last marked ready? Only runs that depend on the draft flag
- * qualify. One with no readable trigger time, or triggered in the same second as the transition (GitHub's
- * timestamps have no finer order), counts as pre-ready (fail closed). */
-export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
+/** Pure: is this run NOT proven to be pull-request CI that saw the PR as ready (`null` = never marked ready)?
+ * Only runs that depend on the draft flag qualify. One with an unreadable event is unproven whatever its
+ * time, since it may not be the pull request's CI. One with no readable trigger time, or triggered in the same
+ * second as the transition (GitHub's timestamps have no finer order), counts as pre-ready (fail closed). */
+export function isPreReadyRun(run: DatedRun, lastReadyAt: string | null): boolean {
   if (!dependsOnDraft(run)) return false;
+  if (eventOf(run) === "") return true;
+  if (lastReadyAt === null) return false;
   const triggered = Date.parse(run.suiteCreatedAt ?? "");
   const ready = Date.parse(lastReadyAt);
   return Number.isNaN(triggered) || Number.isNaN(ready) || triggered <= ready;
 }
 
-/** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run counts). `awaited`
+/** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run of a known event counts). `awaited`
  * are the draft-era gates with no post-ready run of the same name, event and app, plus the gates that ran only
  * for another event (push), which never stands in for the pull-request run. The latter also covers a new head,
  * which has no draft-era run to remember the gate by. `headRunNames` are the checks the pull request's own CI
@@ -96,7 +99,7 @@ export function splitAtReady<R extends DatedRun>(
   lastReadyAt: string | null,
   nameOf: (run: R) => string,
 ): { kept: R[]; awaited: AwaitedGate[]; headRunNames: string[] } {
-  const preReady = (r: R): boolean => lastReadyAt !== null && isPreReadyRun(r, lastReadyAt);
+  const preReady = (r: R): boolean => isPreReadyRun(r, lastReadyAt);
   const gateOf = (r: R): AwaitedGate => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) });
   const kept = runs.filter((r) => !preReady(r));
   const replacements = kept.filter(dependsOnDraft);

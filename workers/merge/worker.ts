@@ -53,6 +53,7 @@ import {
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { keepsDraftUntilConverged } from "../../app/draftUntilConverged.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
@@ -102,7 +103,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
-import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
@@ -1111,6 +1112,19 @@ export function makeHandler(deps: {
       const detail = `could not read the repo merge protocol within ${lockIoMs} ms; retrying`;
       await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "protocol", detail, at: now });
       return { mergeStatus: "retry", mergeCooldown: false };
+    }
+    // Issue #2051: `merge-ready` carries no SHA, so in an opted-in repo the post-ready CI verdict is judged again
+    // on the head this job lands. A reviewed head pushed since that verdict may have draft-era runs only.
+    if (keepsDraftUntilConverged(protocol)) {
+      const [state, gate] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => (deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }))), lockIoMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), lockIoMs),
+      ]);
+      if (!headCiGreen(state, verifiedHead ?? "", gate)) {
+        const detail = `CI started after the PR was marked ready is not verified green on this head; re-checking before landing ${reviewHeadToken(verifiedHead ?? "")}`;
+        await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "post-ready-ci", detail, at: now });
+        return { mergeStatus: "retry", mergeCooldown: false };
+      }
     }
     const method = protocol.land.method;
 
