@@ -1,3 +1,9 @@
+## [0.357.0](https://github.com/nanobpm/nano-workforce/compare/v0.356.7...v0.357.0) (2026-12-27)
+
+### Features
+
+* auto-fix diagnosable trial-merge failures before asking a human ([#2054](https://github.com/nanobpm/nano-workforce/issues/2054)) ([0d8c2be](https://github.com/nanobpm/nano-workforce/commit/0d8c2beb479b1731d5c32a0b265eaac63d8f59af)), references [#1998](https://github.com/nanobpm/nano-workforce/issues/1998)
+
 ## [0.356.7](https://github.com/nanobpm/nano-workforce/compare/v0.356.6...v0.356.7) (2026-12-27)
 
 ### Bug Fixes
