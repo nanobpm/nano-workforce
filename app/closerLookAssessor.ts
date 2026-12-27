@@ -286,29 +286,37 @@ function toRecord(r: Row): AssessmentRecord {
   };
 }
 
-/** Every assessment recorded for a PR, oldest first ([] when none or unreadable). */
+/** Every assessment recorded for a PR, oldest first. Throws on a read failure: the assessor's
+ *  decisions (re-bind guard, send-back cap) must never mistake an unreadable table for "no rows". */
+function queryAssessments(data: DataLayer, prKey: string): AssessmentRecord[] {
+  return data
+    .source()
+    .db.all<Row>(
+      "SELECT pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, review_hash, created_at FROM closer_look_assessments WHERE pr_key = ? ORDER BY created_at, head_sha",
+      [prKey],
+    )
+    .map(toRecord);
+}
+
+/** Every assessment recorded for a PR, oldest first ([] when none or unreadable). Display only: never
+ *  base a decision on it, because an unreadable table reads as empty. */
 export function listAssessments(data: DataLayer, prKey: string): AssessmentRecord[] {
   try {
-    return data
-      .source()
-      .db.all<Row>(
-        "SELECT pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, review_hash, created_at FROM closer_look_assessments WHERE pr_key = ? ORDER BY created_at, head_sha",
-        [prKey],
-      )
-      .map(toRecord);
+    return queryAssessments(data, prKey);
   } catch {
     return [];
   }
 }
 
-/** The assessment for (PR, head), or null. */
+/** The assessment for (PR, head), or null. Throws on a read failure (fail closed). */
 export function readAssessment(data: DataLayer, prKey: string, head: string): AssessmentRecord | null {
-  return listAssessments(data, prKey).find((r) => r.head === head) ?? null;
+  return queryAssessments(data, prKey).find((r) => r.head === head) ?? null;
 }
 
-/** How many send-backs the PR has had (excluding `exceptHead`, so a redelivery does not count itself). */
+/** How many send-backs the PR has had (excluding `exceptHead`, so a redelivery does not count itself).
+ *  Throws on a read failure (fail closed). */
 export function countSendBacks(data: DataLayer, prKey: string, exceptHead?: string): number {
-  return listAssessments(data, prKey).filter((r) => r.decision === "send-back" && r.head !== exceptHead).length;
+  return queryAssessments(data, prKey).filter((r) => r.decision === "send-back" && r.head !== exceptHead).length;
 }
 
 /** Upsert the (PR, head) assessment row. */

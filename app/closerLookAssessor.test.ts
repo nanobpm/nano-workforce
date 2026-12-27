@@ -500,3 +500,27 @@ test("#1994: a delivery on a head whose accept row is unbound (legacy) or bound 
     }
   }
 });
+
+test("#1994: an unreadable assessment table fails the delivery before any effect (never reads as 'no prior row')", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments, labelled } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const before = readAssessment(data, PR, HEAD);
+    const db = data.source().db;
+    const all = db.all.bind(db);
+    db.all = ((sql: string, params?: unknown[]) => {
+      if (sql.includes("FROM closer_look_assessments")) throw new Error("database is locked");
+      return all(sql, params as never);
+    }) as typeof db.all;
+    const issuesBefore = issues.length;
+    const commentsBefore = comments.length;
+    try {
+      await rejects(applyAssessment(data, gh, { ...ctx(HEAD, ACCEPT), verdict: NEWER }), /database is locked/);
+      assertEquals(listAssessments(data, PR), []);
+    } finally {
+      db.all = all as typeof db.all;
+    }
+    assertEquals(readAssessment(data, PR, HEAD), before);
+    assertEquals([issues.length, comments.length, labelled.length], [issuesBefore, commentsBefore, 0]);
+  });
+});
