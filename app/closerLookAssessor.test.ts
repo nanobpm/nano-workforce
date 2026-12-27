@@ -16,6 +16,7 @@ import {
   type AssessorGithub,
   applyAssessment,
   assessorAcceptComment,
+  assessorAuditMatchesReview,
   assessorGateStep,
   CLOSER_LOOK_SEND_BACK_CAP,
   countSendBacks,
@@ -24,8 +25,9 @@ import {
   normaliseAssessment,
   readAssessment,
   recordAssessment,
+  reviewBodyHash,
 } from "./closerLookAssessor.ts";
-import { assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { acceptanceFor, assessmentAcceptor, assessorCarriedAuditLine, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
 import { isRunOwnComment } from "./operatorFeedback.ts";
 
@@ -101,7 +103,7 @@ test("accept: files a deferred-from-review follow-up and posts a gate-readable a
     // Agent-attributed text alone grants nothing; the host-recorded assessment row is the grant.
     const opComment = [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
     assertEquals(assessmentAcceptor(opComment, HEAD), null);
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), "op");
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), "op");
     assert(isRunOwnComment(body));
     const rec = listAssessments(data, PR);
     assertEquals(rec.length, 1);
@@ -370,7 +372,7 @@ test("sandbox escape / host command execution is a security concern for accept a
 test("accept: a pending pre-upgrade acceptance with a stored follow-up URL is labelled and surfaced on redelivery", async () => {
   await withData(async (data) => {
     const { gh, issues, labelled } = fakeGithub();
-    recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl: "https://github.com/o/r/issues/55", commentPosted: false });
+    recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl: "https://github.com/o/r/issues/55", commentPosted: false, reviewHash: null });
     await applyAssessment(data, gh, ctx(HEAD, { decision: "accept", category: "performance", reason: "Bounded cost.", followUpTitle: "perf: cache lookup" }));
     assertEquals(issues.length, 0);
     assertEquals(labelled, [55]);
@@ -388,14 +390,137 @@ test("accept: an unfinished accept row (follow-up or comment not yet done) is ne
     const failIssue = { ...fakeGithub().gh, createIssue: async () => Promise.reject(new Error("boom")) };
     await rejects(applyAssessment(data, failIssue, ctx(HEAD, raw)));
     assertEquals(readAssessment(data, PR, HEAD)?.decision, "accept");
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), null);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), null);
     // Follow-up filed but the acceptance comment fails: still no grant.
     const failComment = { ...fakeGithub().gh, comment: async () => Promise.reject(new Error("boom")) };
     await rejects(applyAssessment(data, failComment, ctx(HEAD, raw)));
     assert(readAssessment(data, PR, HEAD)?.followUpUrl);
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), null);
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), null);
     // Completed: the grant is issued.
     await applyAssessment(data, fakeGithub().gh, ctx(HEAD, raw));
-    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR)), "op");
+    assertEquals(assessmentAcceptor(opComment, HEAD, await loadStewardGrants(data, PR, { head: HEAD, reviewBody: VERDICT })), "op");
+  });
+});
+
+const NEWER = "### 🔵 Needs a closer look\n\nA different concern: the cache is never invalidated.";
+const ACCEPT = { decision: "accept", category: "performance", reason: "Bounded cost." } as const;
+const asOp = (body: string) => [{ id: 1, login: "op", association: "OWNER", body, createdAt: "2026-01-01T00:00:00Z" }];
+
+test("#1994: an assessor acceptance binds to the assessed review body — a second closer-look review on the same commit is not cleared", async () => {
+  await withData(async (data) => {
+    const { gh, comments } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const kind = async (current: { head: string; reviewBody: string } | null, body = comments[0].body) =>
+      (await acceptanceFor(asOp(body), HEAD, null, await loadStewardGrants(data, PR, current))).kind;
+    assertEquals(await kind({ head: HEAD, reviewBody: VERDICT }), "exact");
+    assertEquals(await kind({ head: HEAD, reviewBody: NEWER }), "none");
+    assertEquals(await kind(null), "none", "no current review: fail closed");
+    // Copying the assessor's marker with the NEWER review's hash grants nothing: the host row is the binding.
+    assertEquals(await kind({ head: HEAD, reviewBody: NEWER }, `${comments[0].body}\n[review ${reviewBodyHash(NEWER)}]`), "none");
+    // A pre-#1994 row (no hash) fails closed for the current head.
+    data.source().db.run("UPDATE closer_look_assessments SET review_hash = NULL");
+    assertEquals(await kind({ head: HEAD, reviewBody: VERDICT }), "none");
+  });
+});
+
+test("#1994: a human acceptance that quotes an older assessor comment still clears the gate", async () => {
+  await withData(async (data) => {
+    const { gh, comments } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const quoted = comments[0].body.split("\n").map((l) => `> ${l}`).join("\n");
+    const human = asOp(`nano-assessment: accept ${HEAD.slice(0, 7)}\n\n${quoted}`);
+    const grants = await loadStewardGrants(data, PR, { head: HEAD, reviewBody: NEWER });
+    assertEquals(await acceptanceFor(human, HEAD, null, grants), { kind: "exact", acceptor: "op" });
+  });
+});
+
+test("#1994: the merge-audit row carries the review binding as its trailing token", async () => {
+  await withData(async (data) => {
+    // Agent-supplied text ahead of the token cannot spoof a binding.
+    await applyAssessment(data, fakeGithub().gh, ctx(HEAD, { ...ACCEPT, category: `perf [review ${reviewBodyHash(NEWER)}]` }));
+    const row = (await data.table("merges", "id").find({ pr_key: PR })).find((r) => r.method === "closer-look-assessor");
+    assert(row);
+    assertEquals(assessorAuditMatchesReview(String(row.detail), VERDICT), true);
+    assertEquals(assessorAuditMatchesReview(String(row.detail), NEWER), false);
+    assertEquals(assessorAuditMatchesReview(`accepted ${HEAD}`, VERDICT), false);
+  });
+});
+
+test("#1994: a later delivery for a different review never re-binds a recorded acceptance", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    await applyAssessment(data, gh, { ...ctx(HEAD, ACCEPT), verdict: NEWER });
+    assertEquals(readAssessment(data, PR, HEAD)?.reviewHash, reviewBodyHash(VERDICT));
+    const rows = (await data.table("merges", "id").find({ pr_key: PR })).filter((r) => r.method === "closer-look-assessor");
+    assertEquals(rows.map((r) => assessorAuditMatchesReview(String(r.detail), NEWER)), [false]);
+  });
+});
+
+test("#1994: an assessor carry comment read back is never an (unbound human) acceptance", async () => {
+  await withData(async (data) => {
+    const { gh, comments } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const HEAD2 = "1234567890abcdef1234567890abcdef12345678";
+    const reader = { prSideDiff: async () => new Map([["a.ts", "@@ -1 +1 @@\n-a\n+b"]]), mergeOnly: async () => true };
+    const carried = await acceptanceFor(asOp(comments[0].body), HEAD2, reader, await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: VERDICT }));
+    assert(carried.kind === "carried" && carried.assessor === true);
+    assertEquals(carried.marker, assessorCarriedAuditLine(HEAD2, HEAD));
+    // Read back without the original assessor grant binding, the carry comment grants nothing.
+    const grants = await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: NEWER });
+    assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, reader, grants)).kind, "none");
+    assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, null, grants)).kind, "none");
+  });
+});
+
+test("#1994: a delivery on a head whose accept row is unbound (legacy) or bound to another review goes to a human and never re-binds it", async () => {
+  const url = "https://github.com/o/r/issues/55";
+  const other = reviewBodyHash("### 🔵 Needs a closer look\n\nAn older concern.");
+  const sendBack = { decision: "send-back", category: "correctness", reason: "Stale cache.", instruction: "Invalidate the cache." } as const;
+  for (const reviewHash of [null, other]) {
+    for (const [followUpUrl, commentPosted] of [[null, false], [url, false], [url, true]] as const) {
+      for (const raw of [ACCEPT, sendBack]) {
+        await withData(async (data) => {
+          const label = JSON.stringify({ reviewHash, followUpUrl, commentPosted, decision: raw.decision });
+          const { gh, issues, comments, labelled } = fakeGithub();
+          recordAssessment(data, { prKey: PR, head: HEAD, decision: "accept", category: "performance", reason: "Bounded cost.", instruction: null, followUpUrl, commentPosted, reviewHash });
+          const before = readAssessment(data, PR, HEAD);
+          for (let delivery = 0; delivery < 2; delivery++) {
+            const r = await applyAssessment(data, gh, { ...ctx(HEAD, raw), verdict: NEWER });
+            assertEquals([r.assessorDecision, r.convergeBlocked, r.convergeAckOnly], ["escalate", true, false], label);
+          }
+          assertEquals(readAssessment(data, PR, HEAD), before, label);
+          assertEquals([issues.length, comments.length], [0, 0], label);
+          // A pending row's stored follow-up is still surfaced: the release gate must see it.
+          assertEquals([...new Set(labelled)], followUpUrl !== null && !commentPosted ? [55] : [], label);
+          assertEquals((await data.table("merges", "id").find({ pr_key: PR })).length, 0, label);
+          assertEquals((await loadStewardGrants(data, PR, { head: HEAD, reviewBody: NEWER })).size, 0, label);
+        });
+      }
+    }
+  }
+});
+
+test("#1994: an unreadable assessment table fails the delivery before any effect (never reads as 'no prior row')", async () => {
+  await withData(async (data) => {
+    const { gh, issues, comments, labelled } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const before = readAssessment(data, PR, HEAD);
+    const db = data.source().db;
+    const all = db.all.bind(db);
+    db.all = ((sql: string, params?: unknown[]) => {
+      if (sql.includes("FROM closer_look_assessments")) throw new Error("database is locked");
+      return all(sql, params as never);
+    }) as typeof db.all;
+    const issuesBefore = issues.length;
+    const commentsBefore = comments.length;
+    try {
+      await rejects(applyAssessment(data, gh, { ...ctx(HEAD, ACCEPT), verdict: NEWER }), /database is locked/);
+      assertEquals(listAssessments(data, PR), []);
+    } finally {
+      db.all = all as typeof db.all;
+    }
+    assertEquals(readAssessment(data, PR, HEAD), before);
+    assertEquals([issues.length, comments.length, labelled.length], [issuesBefore, commentsBefore, 0]);
   });
 });
