@@ -12,7 +12,7 @@ import { agentLockReleaseFeel, compileDeliveryGraphSemantic, connectorHandoffRel
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
-import { agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph } from "./deliveryRunner.ts";
+import { type AgentStepClaim, agentStepLockRunKey, agentsFeedingConvergeConnector, convergeHandoffLocks, holdToEndDeadlocks, prepareDeliveryGraph, runDeliveryGraph, seedReleasableClaims } from "./deliveryRunner.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { acquireRepoLock, LOCK_GRANTED_MESSAGE, releaseGraphRunLocksConfirmed, releaseRepoLock, releaseRepoLocksConfirmed } from "./repoLockStore.ts";
 
@@ -207,7 +207,8 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   // cancelled issue claim (issue #1668) routes through the producer-contract gate (PR #1792 review).
   const intoEnd = [...bpmn.matchAll(/sourceRef="(\w+)" targetRef="n0_end"/g)].map((m) => m[1]);
   assertEquals(intoEnd.sort(), ["n0_unlock", "n0_unlockGw"]);
-  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_clSkipCt"/.test(bpmn), "a cancelled claim evaluates the skip contract");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clNo" name="cancelled" sourceRef="\1_clGw" targetRef="\1_clRel"/.test(bpmn), "a cancelled claim releases the step's claims (issue #2017)");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clRd" sourceRef="\1_clRel" targetRef="\1_clSkipCt"/.test(bpmn), "then evaluates the skip contract");
   assert(/<bpmn:sequenceFlow id="(\w+)_clCt" sourceRef="\1_clSkipCt" targetRef="\1_gate"/.test(bpmn), "then takes the contract gate in the caller scope");
   // PR #1792 review: Retry funnels through `_rtGw` — after a claim cancel it re-enters the claim (and so
   // the repo lock); otherwise it keeps the held lock and re-arms the SLA. No retry bypasses both.
@@ -759,7 +760,7 @@ test("issue #1362: abandoning a graph step's drain escalation leaves the lock qu
     // ends through its normal release, which finalises the park.
     assertEquals(rowOf(app, stepKey)?.state, "released", "the abandoned step left the lock queue");
     const flows = (app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] }).takenSequenceFlows ?? [];
-    assert(flows.some((f) => f.from === "n0_ldMark" && f.to === "n0_clSkipCt"), "the abandon skips the step through the skip contract");
+    assert(flows.some((f) => f.from === "n0_ldMark" && f.to === "n0_clRel") && flows.some((f) => f.from === "n0_clRel" && f.to === "n0_clSkipCt"), "the abandon skips the step through the claim release and the skip contract");
     // Free the repo: the abandoned step must never start its agent job.
     await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "holder" });
     await releaseRepoLock(app.db, app.engine, { repo: REPO, runKey: "excl" });
@@ -971,4 +972,14 @@ test("issue #1362: every compiled agent step's lock wait carries the drain bound
   assert(!/is defined\(lockDrainTimeout\)/.test(xml), "no bare lockDrainTimeout read");
   // The abandon leaves the queue with a fenced park, so a contract Retry can re-acquire.
   assert(/<bpmn:serviceTask id="n0_ldUnlock"[\s\S]*?target="park"[\s\S]*?<\/bpmn:serviceTask>/.test(xml), "abandon parks the lock row");
+});
+
+test("seedReleasableClaims leaves out a target another step also closes, whatever its case (issue #2017)", () => {
+  const target = (n: number, issue = `owner/repo#${n}`) => ({ repo: "owner/repo", issueNumber: n, issue });
+  const claim = (el: string, ...targets: ReturnType<typeof target>[]): AgentStepClaim => ({ ...targets[0], targets, runKey: `g:${el}:lock` });
+  const a = claim("n0", target(7), target(8));
+  const b = claim("n1", target(7, "Owner/Repo#7"));
+  seedReleasableClaims([a, b]);
+  assertEquals(a.releasable?.map((t) => t.issueNumber), [8]);
+  assertEquals(b.releasable, []);
 });
