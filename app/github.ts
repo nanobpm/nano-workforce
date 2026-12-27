@@ -1924,7 +1924,8 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   const newest = new Map<string, RollupEntry>();
   // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
   // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
-  for (const c of dropCancelledDuplicateRuns(rollup)) {
+  // Issue #2055: a cancelled gate whose replacement run is still queued/running reads as pending.
+  for (const c of pendCancelledAwaitingNewerRun(dropCancelledDuplicateRuns(rollup))) {
     const key = gateKey(c);
     const prev = newest.get(key);
     if (prev === undefined) {
@@ -2031,6 +2032,76 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
     if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
     return true;
   });
+}
+
+/** The workflow identity of a check run (workflow name, event and app); `null` when unknown. */
+function workflowIdentity(c: RollupEntry): string | null {
+  return c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
+}
+
+/** True when a CheckRun has not completed yet (queued, waiting, in progress). */
+function isInFlightRun(c: RollupEntry): boolean {
+  const status = (c.status || "").toUpperCase();
+  return status !== "" && status !== "COMPLETED";
+}
+
+/** Issue #2055: a CANCELLED gate is PENDING, not failing, while a DIFFERENT known run of the same
+ * workflow (same workflow name, event and app) on the same head is still queued or in progress and
+ * started no earlier than the cancelled run. The replacement's own results decide the gate once it
+ * settles: a same-named gate is then superseded by the newest-run collapse, and an unexpanded
+ * (matrix) cancellation is dropped by {@link dropCancelledDuplicateRuns}. A cancelled gate with no
+ * other run of its workflow on the head is untouched, so it still reads as failing. */
+function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
+  // Earliest start per (workflow, run), and the runs still in flight.
+  const runStart = new Map<string, number>();
+  const inFlight = new Map<string, Set<string>>();
+  const startOf = (c: RollupEntry): number => {
+    const t = c.startedAt || c.createdAt;
+    const ms = t ? Date.parse(t) : Number.NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  for (const c of rollup) {
+    const k = workflowIdentity(c);
+    const run = workflowRunId(c);
+    if (k === null || run === null) continue;
+    const ek = `${k}\u0000${run}`;
+    const st = startOf(c);
+    if (st > 0) runStart.set(ek, Math.min(runStart.get(ek) ?? st, st));
+    if (isInFlightRun(c)) {
+      const runs = inFlight.get(k) ?? new Set<string>();
+      runs.add(run);
+      inFlight.set(k, runs);
+    }
+  }
+  return rollup.map((c) => {
+    if (!isCancelled(c)) return c;
+    const k = workflowIdentity(c);
+    const run = workflowRunId(c);
+    if (k === null || run === null) return c;
+    const start = runStart.get(`${k}\u0000${run}`) ?? startOf(c);
+    const replacement = [...(inFlight.get(k) ?? [])].some((g) => {
+      if (g === run) return false;
+      const gs = runStart.get(`${k}\u0000${g}`) ?? 0;
+      // A queued run may carry no start yet; it was created for this head, so it can only be newer.
+      return gs === 0 || start === 0 || gs >= start;
+    });
+    return replacement ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c;
+  });
+}
+
+/** Issue #2055: drop a settled-CANCELLED failure that is provably NOT required. Only when the repo
+ * declares its required checks (protocol `requiredChecks` or GitHub `githubRequiredChecks`): a check
+ * name outside that set whose every failing gate is `CANCELLED` neither blocks nor is listed. Unknown
+ * requirements keep today's behaviour, and a real (non-cancelled) failure is always kept. */
+export function withoutNonRequiredCancelled(s: PrState, protocol?: MergeProtocol | null): PrState {
+  const required = new Set<string>([...(protocol?.requiredChecks ?? []).map((r) => r.name), ...(protocol?.githubRequiredChecks ?? []).map((r) => r.name)]);
+  if (required.size === 0 || s.failingChecks <= 0) return s;
+  const names = s.failingCheckNames.filter((name) => {
+    if (required.has(name)) return true;
+    const bad = (s.checkGateConclusions[name] ?? []).map((g) => g.toUpperCase()).filter((g) => HARD_FAILURE_CONCLUSIONS.has(g));
+    return !(bad.length > 0 && bad.every((g) => g === "CANCELLED"));
+  });
+  return names.length === s.failingCheckNames.length ? s : { ...s, failingChecks: names.length, failingCheckNames: names };
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
