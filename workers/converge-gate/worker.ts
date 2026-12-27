@@ -53,6 +53,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { githubAssessmentCarryReader, postAssessmentCarried } from "../../app/assessmentCarry.ts";
 import {
+  type AutoAcceptGithub,
   applyAutoAccept,
   autoAcceptLockKey,
   defaultAutoAcceptGithub,
@@ -60,6 +61,7 @@ import {
   reconcileAcceptCommentPosted,
   recordAutoAcceptDecision,
   resolveAutoAcceptAfterRounds,
+  settleLandedAcceptance,
   withKeyLock,
 } from "../../app/autoAccept.ts";
 import { type CloserLookState, type CloserLookStore, dbCloserLookStore, demoteAssessmentWaitIn, endAssessmentWait, nextCloserLookStep, recordedReadinessWaitKey, replayCloserLook, writeCloserLookIn } from "../../app/closerLook.ts";
@@ -104,6 +106,7 @@ import {
   assessmentQuestion,
   isAssessmentOnly,
   postCarriedOnce,
+  reviewBodyHash,
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -524,7 +527,7 @@ export function makeHandler(deps: {
         const acceptance: AssessmentAcceptance =
           comments === null
             ? { kind: "none" }
-            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`, { head: headSha, reviewBody: review.body }));
+            : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`, { reviewBody: review.body }));
         const carry = deps.carry;
         if (carry) await postCarriedOnce(acceptance, comments, (marker) => carry.post(ghRepo, ghNumber, marker));
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
@@ -1011,6 +1014,7 @@ export async function autoAcceptWithPolicy(
     looseReadable?: boolean;
   },
   fetchState: typeof fetchPrState = fetchPrState,
+  github: AutoAcceptGithub = defaultAutoAcceptGithub(ctx.token),
 ): ReturnType<AutoAcceptRunner> {
   const { token, meta, issueKeys, runPolicy, protocol } = ctx;
   if (protocol === null) {
@@ -1031,12 +1035,16 @@ export async function autoAcceptWithPolicy(
     // lock applyAutoAccept holds, so an overlapping delivery mid-acceptance can never be overwritten
     // (recordAutoAcceptDecision itself keeps a completed acceptance final).
     return withKeyLock(autoAcceptLockKey(args.prKey, args.head), async () => {
-      recordAutoAcceptDecision(app.data, {
+      // A pending acceptance whose comment landed keeps its own review binding (issue #2045). When the
+      // comments are unreadable that is unknown, so the row is left as it is; the result escalates anyway.
+      const settled = await settleLandedAcceptance(app.data, github, args).then(() => true, () => false);
+      if (settled) recordAutoAcceptDecision(app.data, {
         prKey: args.prKey,
         head: args.head,
         round: args.round,
         afterRounds: optedInAfter ?? 0,
         baseBranch: meta?.baseRef ?? null,
+        reviewHash: reviewBodyHash(args.reviewBody),
         ...failClosed,
       });
       return { ...failClosed, followUpUrl: null, protocolUnreadable: ctx.protocolUnreadable === true && ctx.looseReadable !== true };
@@ -1060,7 +1068,7 @@ export async function autoAcceptWithPolicy(
     if (comments === null) issueTextsUnreadable = true;
     for (const c of comments ?? []) if (isTrustedAuthor(c.association, c.login)) issueTexts.push(c.body);
   }
-  return applyAutoAccept(app.data, defaultAutoAcceptGithub(token), {
+  return applyAutoAccept(app.data, github, {
     prKey: args.prKey,
     repo: args.repo,
     prNumber: args.prNumber,

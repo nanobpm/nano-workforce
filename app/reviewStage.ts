@@ -416,7 +416,7 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
         // waking a gate that rejects it. No readable review ⇒ no assessor grant.
         readGrants: async () => {
           const review = await fetchLatestCopilotReview(repo, number, token).catch(() => null);
-          return loadStewardGrants(data, prKey, review === null ? null : { head: assessment.head, reviewBody: review.body });
+          return loadStewardGrants(data, prKey, review === null ? null : { reviewBody: review.body });
         },
       });
       // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also

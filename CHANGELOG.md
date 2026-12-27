@@ -1,3 +1,13 @@
+## [0.358.0](https://github.com/nanobpm/nano-workforce/compare/v0.357.1...v0.358.0) (2026-12-27)
+
+### Features
+
+* accept unquoted issue references in nwf start batch and sequence ([#2060](https://github.com/nanobpm/nano-workforce/issues/2060)) ([6d58baa](https://github.com/nanobpm/nano-workforce/commit/6d58baa8946bd052ae8a37ffe767836cc04299ae))
+
+### Bug Fixes
+
+* **merge:** rebase a PR Mergify drops for a conflict instead of blaming a person ([#2059](https://github.com/nanobpm/nano-workforce/issues/2059)) ([cf22af5](https://github.com/nanobpm/nano-workforce/commit/cf22af5d79e24212eb34d97ffde775933f74c290))
+
 ## [0.357.1](https://github.com/nanobpm/nano-workforce/compare/v0.357.0...v0.357.1) (2026-12-27)
 
 ### Bug Fixes
