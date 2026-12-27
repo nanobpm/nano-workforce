@@ -36,11 +36,11 @@ export const STOP_GATE_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** The agent task kinds (the `<task>` of a `<rank>:<task>` job type) that get the gate: the ones that
  * change code. Read-only roles (adversarial-review, closer-look, triage, plan, …) never do. */
-export const STOP_GATED_TASKS: readonly string[] = ["feature", "pr-review", "fix-ci", "rebase"];
+export const STOP_GATED_TASKS: readonly string[] = ["feature", "pr-review", "fix-ci", "rebase", "integration-fix"];
 
 /** The prompt files (`resources/prompts/<name>.md`) of those gated job types — the review round's job
  * type is `senior:pr-review` but its prompt is `review-round.md`, so the two lists are distinct. */
-export const STOP_GATED_PROMPTS: readonly string[] = ["feature", "review-round", "fix-ci", "rebase"];
+export const STOP_GATED_PROMPTS: readonly string[] = ["feature", "review-round", "fix-ci", "rebase", "integration-fix"];
 
 /** Repo-owned check scripts, in precedence order (repo paths relative to the workspace root). */
 export const REPO_CHECK_SCRIPTS: readonly string[] = ["scripts/check.sh", ".nwf/check.sh"];

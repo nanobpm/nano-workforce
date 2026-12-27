@@ -120,6 +120,7 @@ const ELEMENT_PHASE: Readonly<Record<string, string>> = {
   "wait-wave-merged": EPIC_PHASE.IMPLEMENTING,
   "trial-merge": EPIC_PHASE.TRIAL_MERGING,
   "record-trial-merge": EPIC_PHASE.TRIAL_MERGING,
+  "integration-fix-call": EPIC_PHASE.TRIAL_MERGING,
   "trial-merge-decision": EPIC_PHASE.TRIAL_MERGING,
   "resolve-trial-attention": EPIC_PHASE.TRIAL_MERGING,
   "record-results": EPIC_PHASE.FINALIZING,

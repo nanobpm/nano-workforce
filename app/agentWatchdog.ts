@@ -33,6 +33,7 @@ const PROGRESS_RETENTION_MS = 86_400_000;
 export const BUDGET_CHECKED_TASKS: ReadonlySet<string> = new Set([
   "implement-cell:implement-task",
   "merge-cell:trial-merge",
+  "integration-fix:integration-fix-agent",
   "merge-loop:fix-ci",
   "merge-loop:rebase",
   "retro:conformance",

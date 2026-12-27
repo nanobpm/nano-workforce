@@ -2,7 +2,9 @@
 // Only `suite-failed` escalates. `clean` and textual `merge-conflict` proceed; D2/D6 own textual
 // conflict ordering, while D3 owns clean-merge/combined-suite-red semantic conflicts. A `suite-failed`
 // whose baseline shows every failing check was already red on a head alone (`inherited`, no
-// `regressed`) proceeds too: the owning head's convergence loop fixes it (issue #129).
+// `regressed`) proceeds too: the owning head's convergence loop fixes it (issue #129). A red trial the
+// agent diagnosed as mechanical sets `trialMergeAutoFix`, once per wave: the model runs the
+// `integration-fix` process before it asks a human (issue #1998).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -13,6 +15,7 @@ import {
   trialInheritedOnly,
   trialMergeDecision,
   trialMergeTaskId,
+  trialRemediation,
 } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -23,6 +26,7 @@ import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 type In = WorkerInputs["pr.record-trial-merge"];
 interface Out extends Record<string, unknown> {
   trialMergeRed: boolean;
+  trialMergeAutoFix: boolean;
   question?: string;
   task?: { id: string; title: string };
   summary?: string;
@@ -96,6 +100,19 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     : null;
   const inheritedOnly = trialInheritedOnly(result, baseline);
   const trialMergeRed = trialMergeDecision(result, baseline) === "escalate";
+  const attemptedWave = job.variables.trialFixWave ?? null;
+  const fix = trialMergeRed && baseline
+    ? trialRemediation({
+        remediation: job.variables.remediation,
+        target: job.variables.remediationTarget,
+        heads: job.variables.waveOpenHeads ?? [],
+        repo: job.variables.repo,
+        baseBranch: job.variables.baseBranch,
+        wave,
+        attemptedWave,
+      })
+    : null;
+  const priorFix = attemptedWave === wave ? str(job.variables.trialFixSummary) : undefined;
   const legacyJobKey = Reflect.get(job, "key");
   const jobKey = job.jobKey ?? (legacyJobKey == null ? null : String(legacyJobKey));
 
@@ -118,7 +135,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     const inherited = inheritedIn.length > 0
       ? ` Inherited (already red on a head alone; not an integration conflict): ${cappedList(inheritedIn.map((c: unknown, i: number) => ({ check: c, heads: Array.isArray(job.variables.inheritedHeads) ? job.variables.inheritedHeads[i] ?? null : null })), 500)}`
       : "";
-    auditSummary = `${summary}${failing}${unclassified}${inherited}`;
+    auditSummary = `${summary}${failing}${unclassified}${inherited}${priorFix ? `\n\n${priorFix}` : ""}`;
     question = `${auditSummary}\n\nD3 needs a human decision: either the PR heads merged cleanly and the combined suite failed, or the trial-merge agent did not return a valid machine-readable result. Decide the design/infrastructure fix, update the PR heads if needed, then answer to rerun the trial merge; answer exactly "proceed" only to override and continue without rerunning.`;
   }
 
@@ -140,10 +157,14 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
 
   // Clear every per-attempt agent output (verdict, coverage and baseline) in process scope so a
   // later attempt that omits one never reuses this attempt's value and skips escalation.
-  const reset = { result: null, failing: null, regressed: null, inherited: null, inheritedHeads: null };
-  if (!trialMergeRed) return { trialMergeRed, summary, ...reset };
+  const reset = { result: null, failing: null, regressed: null, inherited: null, inheritedHeads: null, remediation: null, remediationTarget: null };
+  if (!trialMergeRed) return { trialMergeRed, trialMergeAutoFix: false, summary, ...reset };
   return {
     trialMergeRed,
+    trialMergeAutoFix: fix !== null,
+    ...(fix
+      ? { trialFixWave: wave, trialFixRepo: fix.repo, trialFixClass: fix.class, trialFixTarget: fix.target, trialFixFindings: auditSummary, trialFixSummary: null }
+      : {}),
     summary,
     ...reset,
     task: { id: trialMergeTaskId(wave), title: `Trial merge gate for wave ${wave}` },

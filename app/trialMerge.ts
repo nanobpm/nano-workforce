@@ -4,7 +4,9 @@
 // target repo's combined suite fails, a human/agent design decision is required. Textual merge
 // conflicts are explicitly pass-through because D2/D6 own merge-exclusion and merge-train ordering.
 import type { DataLayer } from "@nanobpm/urban";
+import { isEpicBranch } from "./github.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
+import { parsePr } from "./prParse.ts";
 
 const now = () => new Date().toISOString();
 
@@ -84,6 +86,48 @@ export function trialInheritedOnly(result: TrialMergeResult, baseline?: TrialBas
 export function trialMergeDecision(result: TrialMergeResult, baseline?: TrialBaseline | null): TrialMergeDecision {
   if (result !== "suite-failed") return "proceed";
   return trialInheritedOnly(result, baseline) ? "proceed" : "escalate";
+}
+
+/** The deterministic failure classes an agent may fix without a human (issue #1998). */
+export const TRIAL_REMEDIATION_CLASSES = ["build-order", "lockfile-drift", "missing-script"] as const;
+export type TrialRemediationClass = (typeof TRIAL_REMEDIATION_CLASSES)[number];
+
+/** The `remediationTarget` that names the wave's epic base branch instead of an owning PR. */
+export const EPIC_BASE_TARGET = "epic-base";
+
+export interface TrialRemediation {
+  class: TrialRemediationClass;
+  /** {@link EPIC_BASE_TARGET}, or the owning PR as `owner/repo#N`. */
+  target: string;
+  repo: string;
+}
+
+/** Whether a red trial gets an automatic fix attempt before a human is asked (issue #1998), or `null`
+ *  to escalate. The class must be a known one, the target must be a head of THIS trial or an `epic/*`
+ *  base, and the wave must not have had its one attempt: a fix that did not turn the trial green goes
+ *  to a human instead of looping. The caller passes only a result the agent itself reported. */
+export function trialRemediation(input: {
+  remediation: unknown;
+  target: unknown;
+  heads: readonly TrialMergeHead[];
+  repo?: string | null;
+  baseBranch?: string | null;
+  wave: number;
+  attemptedWave?: number | null;
+}): TrialRemediation | null {
+  if (input.attemptedWave === input.wave) return null;
+  const cls = TRIAL_REMEDIATION_CLASSES.find((c) => c === input.remediation);
+  if (cls === undefined || !nonBlank(input.target)) return null;
+  const target = input.target.trim();
+  if (target === EPIC_BASE_TARGET) {
+    const repo = input.repo || input.heads[0]?.repo;
+    if (!repo || !input.baseBranch || !isEpicBranch(input.baseBranch)) return null;
+    return { class: cls, target, repo };
+  }
+  const pr = parsePr(target);
+  if (pr === null) return null;
+  const head = input.heads.find((h) => h.repo.toLowerCase() === pr.repo.toLowerCase() && Number(h.prNumber) === pr.number);
+  return head ? { class: cls, target: `${head.repo}#${pr.number}`, repo: head.repo } : null;
 }
 
 export function shouldRunTrialMerge(headCount: number, protocol: Pick<MergeProtocol, "land">): boolean {
@@ -187,6 +231,15 @@ export async function recordTrialMergeAudit(
     if (prior.id !== id && prior.resolved !== 1) await table.update(prior.id, { resolved: 1, updated_at: ts });
   }
   return id;
+}
+
+/** Append the outcome of a failed automatic fix to the wave's open red row, so the question the Tasks
+ *  inbox shows (the newest unresolved row's summary) says what was tried (issue #1998). Idempotent. */
+export async function noteTrialFixOutcome(data: DataLayer, planKey: string, wave: number, note: string): Promise<void> {
+  const table = auditTable(data);
+  const open = (await table.find({ plan_key: planKey, wave })).filter((r) => r.resolved !== 1).sort((a, b) => b.id - a.id)[0];
+  if (!open || (open.summary ?? "").includes(note)) return;
+  await table.update(open.id, { summary: [open.summary, note].filter(Boolean).join("\n\n"), updated_at: now() });
 }
 
 /** Mark every trial-merge audit row for `(planKey, wave)` resolved, so the epic
