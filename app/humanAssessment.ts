@@ -338,16 +338,32 @@ function countedAcceptances(comments: readonly IssueComment[], grants: StewardGr
   // A carry counts when its source has a human first-hand accept by the same acceptor, a counted carry by
   // the same acceptor, or (a standalone legacy line whose source comment is gone) no app acceptance and
   // no carry at all. A cycle of carries backs nothing.
-  const valid = (a: (typeof all)[number], seen: ReadonlySet<(typeof all)[number]>): boolean => {
-    if (a.from === undefined) return true;
+  // Least fixed point (review r5068340685): a recursive walk re-validated every path through duplicated
+  // carry chains (exponential); iterating to a fixed point validates each line O(n) times, and a cycle of
+  // carries is never seeded, so it backs nothing.
+  type Row = (typeof all)[number];
+  const same = (a: Row, from: string) => (x: Row) => x.method === undefined && x.login.toLowerCase() === a.login.toLowerCase() && shaCompatible(x.sha, from);
+  const backed = new Set<Row>();
+  for (const a of all) {
+    if (a.from === undefined) {
+      backed.add(a);
+      continue;
+    }
     const from = a.from;
-    const same = (x: (typeof all)[number]) => x.method === undefined && x.login.toLowerCase() === a.login.toLowerCase() && shaCompatible(x.sha, from);
-    if (all.some((x) => x.from === undefined && same(x))) return true;
-    const into = carries.filter((x) => shaCompatible(x.sha, from));
-    if (into.some((x) => same(x) && !seen.has(x) && valid(x, new Set([...seen, a])))) return true;
-    return into.length === 0 && !appAccepted.some((s) => shaCompatible(s, from));
-  };
-  const backed = new Set(all.filter((a) => valid(a, new Set([a]))));
+    if (all.some((x) => x.from === undefined && same(a, from)(x))) backed.add(a);
+    else if (!carries.some((x) => shaCompatible(x.sha, from)) && !appAccepted.some((s) => shaCompatible(s, from))) backed.add(a);
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const a of carries) {
+      const from = a.from;
+      if (backed.has(a) || from === undefined) continue;
+      if (carries.some((x) => x !== a && backed.has(x) && shaCompatible(x.sha, from) && same(a, from)(x))) {
+        backed.add(a);
+        changed = true;
+      }
+    }
+  }
   return all.filter((a) => backed.has(a));
 }
 
@@ -360,6 +376,31 @@ function exactAcceptance(comments: readonly IssueComment[], head: string, grants
     if (h.startsWith(a.sha) || a.sha.startsWith(h)) return { sha: a.sha, login: a.login, ...(a.method ? { method: a.method } : {}) };
   }
   return null;
+}
+
+/** Pure: does a recorded completion still stand as a HUMAN acceptance of `head`? A poller marker-resume
+ * completion (its variables carry `assessmentHead`) was attributed to whoever the marker reader named;
+ * before issue #2045 that reader counted an app-posted auto-accept / assessor comment as a human one, so a
+ * completion recorded then is revalidated against the LIVE comments: it stands only while a first-hand,
+ * non-review-bound acceptance of `head` is counted (review r5068340666). Any other completion (a direct
+ * escalation reply) stands as recorded. Unreadable comments fail closed. */
+export function completionStillHumanAccepted(
+  variablesJson: string | null | undefined,
+  comments: readonly IssueComment[] | null,
+  head: string,
+  grants: StewardGrants = NO_GRANTS,
+): boolean {
+  let v: unknown;
+  try {
+    v = JSON.parse(variablesJson ?? "null");
+  } catch {
+    return false;
+  }
+  const markerResume = v !== null && typeof v === "object" && "assessmentHead" in v;
+  if (!markerResume) return true;
+  if (comments === null) return false;
+  const a = exactAcceptance(comments, head, grants);
+  return a !== null && a.method === undefined && a.login !== STEWARD_ACCEPTOR;
 }
 
 /** Pure: is this escalation question a human-assessment park, and for which head (the sha prefix it

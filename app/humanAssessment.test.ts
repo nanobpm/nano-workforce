@@ -10,6 +10,7 @@ import {
   HUMAN_DECISION_TOKEN,
   latestAcceptance,
   classifyAssessmentAnswer,
+  completionStillHumanAccepted,
   isAssessmentAccepted,
   isAssessmentOnly,
   NEEDS_CLOSER_LOOK,
@@ -165,4 +166,25 @@ test("#2045: an unstamped (legacy) human-assessment audit row needs a live human
   assertEquals(auditRowCoversReview("human-assessment", legacy, "any review"), false);
   assertEquals(auditRowCoversReview("human-assessment", legacy, "any review", true), true);
   assertEquals(auditRowCoversReview("human-assessment", `${legacy} ${HUMAN_DECISION_TOKEN}`, "any review"), true);
+});
+
+test("#2045: a legacy marker-resume completion stands only while a live first-hand human acceptance backs it", () => {
+  const resumed = JSON.stringify({ answer: "accept", assessmentHead: A, assessmentPrKey: "o/r#1" });
+  assertEquals(completionStillHumanAccepted(resumed, [c(LEGACY_AUTO)], A), false);
+  assertEquals(completionStillHumanAccepted(resumed, null, A), false);
+  assertEquals(completionStillHumanAccepted(resumed, [c(`nano-assessment: accept ${A}`)], A), true);
+  assertEquals(completionStillHumanAccepted(JSON.stringify({ answer: "accept" }), null, A), true);
+});
+
+test("#2045: a long duplicated legacy carry chain validates in polynomial time", () => {
+  const heads = Array.from({ length: 40 }, (_, i) => i.toString(16).padStart(7, "0") + "f".repeat(33));
+  const comments = [c(`nano-assessment: accept ${heads[0]}\n\n<!-- nwf:auto-accept -->`)];
+  for (let i = 1; i < heads.length; i++) {
+    const line = `nano-assessment: carried ${heads[i].slice(0, 7)} from ${heads[i - 1].slice(0, 7)} by @alice`;
+    comments.push(c(line), c(line));
+  }
+  const t = Date.now();
+  assertEquals(isAssessmentAccepted(comments, heads[39]), false);
+  assertEquals(isAssessmentAccepted([c(`nano-assessment: accept ${heads[0]}`), ...comments], heads[39]), true);
+  assertEquals(Date.now() - t < 2000, true);
 });

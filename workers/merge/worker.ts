@@ -89,6 +89,7 @@ import {
   assessmentQuestion,
   auditRowCoversReview,
   classifyAssessmentAnswer,
+  completionStillHumanAccepted,
   HUMAN_ASSESSMENT_OUTCOME,
   HUMAN_DECISION_TOKEN,
   isAssessmentAccepted,
@@ -753,6 +754,8 @@ export function makeHandler(deps: {
         parkedAt: String(newest.at ?? ""),
       });
       answeredBySteward = answer !== null && row?.actor_kind === "agent";
+      // A marker-resume completion is revalidated against the live comments (review r5068340666).
+      if (answer !== null && !answeredBySteward && !completionStillHumanAccepted(row?.variables_json, comments, headTrimmed)) answer = null;
     }
     const decision = classifyAssessmentAnswer(answer);
     // A verified acceptance already recorded for THIS head survives landing retries: once an
