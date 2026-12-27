@@ -8,7 +8,8 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
-import { assessorAcceptComment, reviewBodyHash, reviewBodyToken } from "./closerLookAssessor.ts";
+import { assessorAcceptComment } from "./closerLookAssessor.ts";
+import { HUMAN_DECISION_TOKEN, reviewBodyHash, reviewBodyToken } from "./humanAssessment.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 import { headReviewConvergence } from "./prTermination.ts";
@@ -443,6 +444,8 @@ test("#2051: a head-current review converges only without open findings or with 
   stores["merges"] = [row("steward-assessment", NEW_HEAD)];
   assertEquals(await read(LOOK), "findings", "a steward's grant is re-read, not cached");
   stores["merges"] = [row("human-assessment", NEW_HEAD)];
+  assertEquals(await read(LOOK), "findings", "an unstamped row may cache an auto-accept (#2045)");
+  stores["merges"] = [{ ...row("human-assessment", NEW_HEAD), detail: `accepted [head ${NEW_HEAD}] ${HUMAN_DECISION_TOKEN}` }];
   assertEquals(await read(LOOK), "converged");
 });
 
@@ -467,8 +470,9 @@ test("#2051: an assessor acceptance clears only the review body it assessed, and
   carried.stores["closer_look_assessments"] = [{ head_sha: OLD_HEAD, review_hash: reviewBodyHash(LOOK) }];
   const same = "@@ -1 +1 @@\n-x\n+y";
   const from = OLD_HEAD.slice(0, 7); // the acceptance line names the short sha
-  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "converged");
-  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: `${same}2` } }), "findings");
+  assertEquals(await read(carried.data, LOOK, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "converged");
+  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "findings", "a carry is bound to the assessed review too (#2045)");
+  assertEquals(await read(carried.data, LOOK, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: `${same}2` } }), "findings");
 });
 
 test("#2051: summary-only findings on a kept draft go back to convergence, never to promotion", async () => {

@@ -126,6 +126,15 @@ test("a draft-era skipped run does not satisfy the merge gate; the post-ready ru
   assertEquals(classifyMergeability(red, ON), "blocked");
 });
 
+test("a run triggered in the same second as the ready transition is not proven to follow it", async () => {
+  const tied: Run = { conclusion: "SKIPPED", createdAt: READY_AT };
+  for (const protocol of [ON, { ...ON, requiredChecks: [] }]) {
+    assertEquals(classifyMergeability(await state([tied]), protocol), "waiting");
+    assertEquals(classifyMergeability(await state([tied, {}]), protocol), "ready");
+  }
+  assertEquals(classifyMergeability(await state([tied]), OFF), "ready");
+});
+
 test("without declared checks, every check that ran on the draft must run again", async () => {
   const open: MergeProtocol = { ...ON, requiredChecks: [] };
   assertEquals(classifyMergeability(await state([{ createdAt: BEFORE }]), open), "waiting");

@@ -77,12 +77,13 @@ function replacesName(run: DatedRun, runName: string, by: DatedRun, name: string
 }
 
 /** Pure: may this run date from BEFORE the PR was last marked ready? Only runs that depend on the draft flag
- * qualify, and one with no readable trigger time counts as pre-ready (fail closed). */
+ * qualify. One with no readable trigger time, or triggered in the same second as the transition (GitHub's
+ * timestamps have no finer order), counts as pre-ready (fail closed). */
 export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
   if (!dependsOnDraft(run)) return false;
   const triggered = Date.parse(run.suiteCreatedAt ?? "");
   const ready = Date.parse(lastReadyAt);
-  return Number.isNaN(triggered) || Number.isNaN(ready) || triggered < ready;
+  return Number.isNaN(triggered) || Number.isNaN(ready) || triggered <= ready;
 }
 
 /** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run counts). `awaited`

@@ -18,13 +18,14 @@
 //     acceptance is ignored, so no other agent can launder a merge through the marker.
 import type { DataLayer } from "@nanobpm/urban";
 import { securityTermIn } from "./autoAccept.ts";
-import { reviewBodyHash } from "./closerLookAssessor.ts";
 import { readEnv } from "./contracts.ts";
 import {
   assessmentHeadFromQuestion,
   assessorGrantKey,
+  autoAcceptGrantKey,
   isStewardAcceptanceComment,
   isStewardAgentId,
+  reviewBodyHash,
   STEWARD_ACCEPTOR,
   STEWARD_AGENT_ID_PREFIX,
   STEWARD_ASSESSMENT_MARKER,
@@ -233,13 +234,14 @@ function isAcceptJson(json: string | null | undefined): boolean {
  *  whose answer is `accept`. The ledger row is written immediately before the engine completion and
  *  rolled back if it fails, so a posted comment whose completion was refused, failed or never ran
  *  authorises nothing. Any read failure yields no grants (fail closed).
- *  ASSESSOR grants bind to a review body (issue #1994): `current` names the head being gated and its
- *  current Copilot review, and an acceptance of that head grants only when the host recorded it for that
- *  exact body. Without `current` no assessor grant is issued (fail closed). */
+ *  ASSESSOR and AUTO-ACCEPT grants bind to a review body (issues #1994, #2045): `current` is the gated head's
+ *  current Copilot review, and an acceptance of ANY head grants only when the host recorded it for that exact
+ *  body. A carry to a merge-only head is therefore bound too: an identical diff does not cover a review the
+ *  decider never saw. Without `current` neither is issued (fail closed). */
 export async function loadStewardGrants(
   data: DataLayer,
   prKey: string,
-  current: { head: string; reviewBody: string } | null = null,
+  current: { reviewBody: string } | null = null,
 ): Promise<StewardGrants> {
   const grants = new Map<string, string>();
   try {
@@ -300,24 +302,30 @@ export async function loadStewardGrants(
   } catch {
     return new Map();
   }
-  // Host-recorded closer-look ASSESSOR acceptances: the row, not the public comment text, is the grant.
-  // app/closerLookAssessor.ts writes a pending accept row BEFORE it files the follow-up and posts the
-  // acceptance comment, so only a FINISHED row (follow-up recorded + comment finalized) grants (#1524). A
-  // read failure here grants no assessor acceptance but keeps the steward grants (fail closed per source).
+  // Host-recorded review-bound acceptances: the row, not the public comment text, is the grant.
   if (current === null) return grants;
-  const currentHead = current.head.trim().toLowerCase();
   const currentHash = reviewBodyHash(current.reviewBody);
-  try {
-    const accepted = data
-      .source()
-      .db.all<{ head_sha: string; review_hash: string | null }>("SELECT head_sha, review_hash FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1", [prKey]);
-    for (const a of accepted) {
-      // Acceptances of OTHER heads only feed the diff-identity carry, which has its own checks.
-      if (a.head_sha.trim().toLowerCase() === currentHead && a.review_hash !== currentHash) continue;
-      grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
+  // A read failure grants nothing for that source but keeps the others (fail closed per source).
+  const grantReviewBound = (sql: string, keyOf: (prKey: string, head: string) => string): void => {
+    try {
+      for (const a of data.source().db.all<{ head_sha: string; review_hash: string | null }>(sql, [prKey])) {
+        if (a.review_hash === currentHash) grants.set(keyOf(prKey, a.head_sha), a.head_sha);
+      }
+    } catch {
+      // no grants from this source
     }
-  } catch {
-    // no assessor grants
-  }
+  };
+  // app/closerLookAssessor.ts writes a pending accept row BEFORE it files the follow-up and posts the
+  // acceptance comment, so only a FINISHED row (follow-up recorded + comment finalized) grants (#1524).
+  grantReviewBound(
+    "SELECT head_sha, review_hash FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1",
+    assessorGrantKey,
+  );
+  // The auto-accept row does not need `comment_posted`: a comment that landed with its response lost must
+  // still count, so the gate can reconcile the row (`reconcileAcceptCommentPosted`).
+  grantReviewBound(
+    "SELECT head_sha, review_hash FROM auto_accept_decisions WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> ''",
+    autoAcceptGrantKey,
+  );
   return grants;
 }

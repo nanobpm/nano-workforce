@@ -1064,7 +1064,7 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   policy leaves the draft alone and holds a `ready` verdict, in the poller and in the stall-probe. A review-only run is
   promoted by `pr.finalize` before it commits `converged`, only on the head the converge gate approved
   (`convergeGateHead`); a moved head goes back to the gate (`head_moved`). For the ready PR, `classifyMergeability` judges only the runs whose
-  check suite was created after the last `ReadyForReviewEvent`: a draft-era run counts as not yet
+  check suite was created strictly after the last `ReadyForReviewEvent` (a tie proves nothing): a draft-era run counts as not yet
   run until the same gate (name, event and app) runs again, a check run of unknown origin counts as
   draft-era, and an unreadable transition is `waiting`. A required check that ran only for another event (push)
   on the head is also not yet run. Until the app starts a converged head's run, the converge gate leaves absent

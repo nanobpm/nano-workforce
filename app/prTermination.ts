@@ -8,13 +8,12 @@ import { ABANDONED_STATUS } from "./abandon.ts";
 import { githubAssessmentCarryReader } from "./assessmentCarry.ts";
 import { classifyClosedObservation, closedPrIsGone, readCloseIntent } from "./closeIntent.ts";
 import { retireAssessmentWait } from "./closerLook.ts";
-import { auditRecordsAcceptance } from "./closerLookAssessor.ts";
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { CREATE_TAG_SETTLE_MS, findTaggedInstances } from "./engineCreate.ts";
 import { classifyPrLiveness, fetchLatestCopilotReview, fetchPrState, fetchReviewThreads, isNotAPullRequestError, parseReviewOpenFindings, reconcileReviewOpenFindings } from "./github.ts";
-import { acceptanceFor, isAssessmentOnly } from "./humanAssessment.ts";
+import { acceptanceFor, auditRecordsAcceptance, isAssessmentOnly } from "./humanAssessment.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { retireHandedOffMergeLoop } from "./mergeStage.ts";
 import { isAgentAttributedThread } from "./operatorFeedback.ts";
@@ -565,7 +564,7 @@ export async function headReviewConvergence(
     if (auditRecordsAcceptance(await data.table("merges", "id").find({ pr_key: prKey }), state.head, reviewBody)) return "converged";
     const comments = await listIssueComments(repo, number, token);
     if (comments === null) return "unknown";
-    const accepted = await acceptanceFor(comments, state.head, githubAssessmentCarryReader(repo, number, token), await loadStewardGrants(data, prKey, { head: state.head, reviewBody }));
+    const accepted = await acceptanceFor(comments, state.head, githubAssessmentCarryReader(repo, number, token), await loadStewardGrants(data, prKey, { reviewBody }));
     return accepted.kind === "exact" || accepted.kind === "carried" ? "converged" : "findings";
   } catch {
     return "unknown";

@@ -51,7 +51,6 @@ import {
   resolvedRearmForJob,
   unprovenLandingQuestion,
 } from "../../app/baseGuard.ts";
-import { auditRecordsAcceptance, reviewBodyHash, reviewBodyToken } from "../../app/closerLookAssessor.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
@@ -88,10 +87,16 @@ import {
   assessmentFixCompletionId,
   assessmentFixCompletionToken,
   assessmentQuestion,
+  auditRecordsAcceptance,
   classifyAssessmentAnswer,
+  completionStillHumanAccepted,
   HUMAN_ASSESSMENT_OUTCOME,
+  HUMAN_DECISION_TOKEN,
+  isAssessmentAccepted,
   isAssessmentOnly,
   postCarriedOnce,
+  reviewBodyHash,
+  reviewBodyToken,
   STEWARD_ACCEPTOR,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
@@ -749,6 +754,8 @@ export function makeHandler(deps: {
         parkedAt: String(newest.at ?? ""),
       });
       answeredBySteward = answer !== null && row?.actor_kind === "agent";
+      // A marker-resume completion is revalidated against the live comments (review r5068340666).
+      if (answer !== null && !answeredBySteward && !completionStillHumanAccepted(row?.variables_json, comments, headTrimmed)) answer = null;
     }
     const decision = classifyAssessmentAnswer(answer);
     // A verified acceptance already recorded for THIS head survives landing retries: once an
@@ -756,8 +763,9 @@ export function makeHandler(deps: {
     // assessment (it is no longer the newest row). A new head needs a new decision.
     // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
     // retry re-derives it below against `loadStewardGrants` (review r4958641250).
-    // Issue #1994: an assessor acceptance also binds to the exact review body it assessed.
-    const acceptedBefore = auditRecordsAcceptance(prior, headTrimmed, backstopReview.body);
+    // Issues #1994, #2045: an assessor / auto-accept acceptance also binds to the exact review body it was
+    // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
+    const acceptedBefore = auditRecordsAcceptance(prior, headTrimmed, backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed));
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }
@@ -774,21 +782,21 @@ export function makeHandler(deps: {
     const acceptance: AssessmentAcceptance =
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
-        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { head: headTrimmed, reviewBody: backstopReview.body }));
+        : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { reviewBody: backstopReview.body }));
     await postCarriedOnce(acceptance, comments, (marker) => carry.post(repo, prNumber, marker));
     const byStewardAcceptance =
       decision === "accept"
         ? answeredBySteward
         : (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.acceptor === STEWARD_ACCEPTOR;
-    // An acceptance read from the assessor's comment keeps its provenance and review binding (issue #1994):
+    // An acceptance read from an assessor / auto-accept comment keeps its provenance and review binding (issues #1994, #2045):
     // cached as a human row it would clear a newer review on a landing retry.
-    const byAssessor = decision !== "accept" && (acceptance.kind === "exact" || acceptance.kind === "carried") && acceptance.assessor === true;
+    const boundMethod = decision !== "accept" && (acceptance.kind === "exact" || acceptance.kind === "carried") ? acceptance.method : undefined;
     const [method, who] = byStewardAcceptance
       ? ["steward-assessment", "the escalation steward (agent)"]
-      : byAssessor
-        ? ["closer-look-assessor", "the closer-look assessor (agent)"]
+      : boundMethod !== undefined
+        ? [boundMethod, boundMethod === "auto-accept" ? "the opt-in auto-accept" : "the closer-look assessor (agent)"]
         : ["human-assessment", "a human"];
-    const binding = `${reviewHeadToken(headTrimmed)}${byAssessor ? ` ${reviewBodyToken(reviewBodyHash(backstopReview.body))}` : ""}`;
+    const binding = `${reviewHeadToken(headTrimmed)}${boundMethod !== undefined ? ` ${reviewBodyToken(reviewBodyHash(backstopReview.body))}` : method === "human-assessment" ? ` ${HUMAN_DECISION_TOKEN}` : ""}`;
     if (acceptedBefore) {
       openFindings = [];
     } else if (decision === "accept" || acceptance.kind === "exact" || acceptance.kind === "carried") {

@@ -21,15 +21,14 @@
 // Every decision is recorded per (PR, head) in `closer_look_assessments` (migration 180), shown by
 // `nwf show`. A repo turns the assessor off with `closerLookAssessor: false` in its merge-protocol
 // descriptor, which restores the #1176 human assessment.
-import { createHash } from "node:crypto";
 import type { DataLayer } from "@nanobpm/urban";
 import { markerScanSince, securityTermIn, withKeyLock } from "./autoAccept.ts";
 import { writeCloserLook } from "./closerLook.ts";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, recordDeferredFollowUp } from "./deferredFollowUp.ts";
-import { assessmentAcceptMarker, assessmentQuestion } from "./humanAssessment.ts";
+import { assessmentAcceptMarker, assessmentQuestion, reviewBodyHash, reviewBodyToken } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { AUTO_ACCEPT_NOTE_MARKER } from "./operatorFeedback.ts";
-import { parseReviewHead, reviewHeadToken } from "./reviewWait.ts";
+import { reviewHeadToken } from "./reviewWait.ts";
 
 /** A PR may be sent back by the assessor at most this many times; the next send-back escalates. */
 export const CLOSER_LOOK_SEND_BACK_CAP = 2;
@@ -44,40 +43,6 @@ export function assessorCommentMarker(prKey: string, head: string): string {
 /** Hidden marker on the assessor's follow-up issue body (provenance). */
 export function assessorFollowUpMarker(prKey: string, head: string): string {
   return `<!-- nwf:closer-look-followup ${prKey}@${head} -->`;
-}
-
-/** Pure: a stable hash of the exact review body the assessor assessed (issue #1994). An acceptance is
- *  bound to (head, review body): a newer, different "Needs a closer look" review on the SAME commit is
- *  a new verdict the earlier acceptance never saw. CRLF is normalised and outer whitespace trimmed. */
-export function reviewBodyHash(body: string): string {
-  return createHash("sha256").update(body.replace(/\r\n/g, "\n").trim()).digest("hex").slice(0, 16);
-}
-
-/** The merge-audit token binding an assessor acceptance to the assessed review body's hash. */
-export function reviewBodyToken(reviewHash: string): string {
-  return `[review ${reviewHash}]`;
-}
-
-/** Pure: does this assessor `assessment-accepted` audit detail bind to `reviewBody`? The token must END the
- *  detail (earlier text is agent-supplied, so a token inside it proves nothing); a missing one fails CLOSED. */
-export function assessorAuditMatchesReview(detail: string, reviewBody: string): boolean {
-  return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
-}
-
-/** Pure: does a merge-audit row already record an acceptance of `reviewBody` on `head`? THE one rule for the
- *  merge backstop and the draft-promotion check (issue #2051). A steward's row never counts: its grant is live
- *  and must be re-read (`loadStewardGrants`). An assessor's row counts only for the review body it assessed. */
-export function auditRecordsAcceptance(rows: readonly Record<string, unknown>[], head: string, reviewBody: string): boolean {
-  return rows.some((r) => {
-    const method = String(r.method ?? "");
-    const detail = typeof r.detail === "string" ? r.detail : null;
-    return (
-      String(r.outcome ?? "") === "assessment-accepted" &&
-      method !== "steward-assessment" &&
-      parseReviewHead(detail) === head &&
-      (method !== "closer-look-assessor" || assessorAuditMatchesReview(detail ?? "", reviewBody))
-    );
-  });
 }
 
 export type AssessorDecision = "accept" | "send-back" | "escalate";
