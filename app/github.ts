@@ -2053,6 +2053,8 @@ function isInFlightRun(c: RollupEntry): boolean {
  * it when reported; else the gate is PENDING while the replacement still runs. A settled replacement
  * that never reported the gate leaves the cancellation untouched: a same-named gate then reads as
  * failing, and an unexpanded (matrix) cancellation is dropped by {@link dropCancelledDuplicateRuns}.
+ * So does a replacement whose own result is a cancellation: {@link dropCancelledDuplicateRuns} then
+ * judges every cancellation against all the real runs, exactly as if the older one were not there.
  * A cancelled gate with no newer run of its workflow is untouched, so it still reads as failing.
  *
  * "Newer" needs positive evidence: a higher workflow-run id (GitHub allocates them in creation order,
@@ -2111,6 +2113,9 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     for (const e of replacement.entries) {
       if (gateKey(e) === key && (result === null || runOrder(e) > runOrder(result))) result = e;
     }
+    // A replacement that was itself cancelled decides nothing: evicting the other runs on its behalf
+    // would leave the gate absent once that cancellation is dropped as a duplicate (PR #2056 review).
+    if (result !== null && isCancelled(result)) return c;
     const sub: RollupEntry = result === null ? (replacement.inFlight ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c) : result;
     if (sub === c) return c;
     const dk = `${workflowIdentity(c)}\u0000${key}`;

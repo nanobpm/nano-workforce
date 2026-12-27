@@ -228,3 +228,38 @@ test("#2056 review: an older run finishing last never hides the selected replace
   assertEquals(failingCheckNames([cancelled, run200, run300]), ["build"]);
   assertEquals(failingCheckNames([run300, run200, cancelled]), ["build"]);
 });
+
+/** Every ordering of a rollup: a verdict must never depend on the order GitHub lists the runs in. */
+function orderings<T>(xs: T[]): T[][] {
+  return xs.length < 2 ? [xs] : xs.flatMap((x, i) => orderings([...xs.slice(0, i), ...xs.slice(i + 1)]).map((rest) => [x, ...rest]));
+}
+
+const buildRun = (detailsUrl: string, conclusion: string, start: string, end: string) => ({
+  name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion, startedAt: `2026-12-27T${start}:00Z`, completedAt: `2026-12-27T${end}:00Z`, detailsUrl,
+});
+
+test("#2056 review: a replacement that was itself cancelled decides nothing, so the gate never vanishes", () => {
+  const run100 = buildRun(OLD, "CANCELLED", "14:00", "14:08");
+  const run200 = buildRun(NEW, "SUCCESS", "14:01", "14:10");
+  const run300 = buildRun(NEWEST, "CANCELLED", "14:02", "14:09");
+  // Same verdict as without run 100: run 300 is a cancelled duplicate of the overlapping green run (#1985).
+  assertEquals(checkGateConclusions([run200, run300]).build, ["SUCCESS"]);
+  for (const rollup of orderings([run100, run200, run300])) {
+    assertEquals(checkGateConclusions(rollup).build, ["SUCCESS"]);
+    assertEquals(classifyMergeability(stateOf(rollup, "CLEAN"), { ...required, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] }), "ready");
+  }
+});
+
+test("#2056 review: a cancelled replacement with no green run of the workflow still reads as failing", () => {
+  const run100 = buildRun(OLD, "CANCELLED", "14:00", "14:08");
+  const run300 = buildRun(NEWEST, "CANCELLED", "14:02", "14:09");
+  for (const rollup of orderings([run100, run300])) assertEquals(failingCheckNames(rollup), ["build"]);
+  for (const rollup of orderings([run100, buildRun(NEW, "FAILURE", "14:01", "14:10"), run300])) assertEquals(checkGateConclusions(rollup).build, ["FAILURE"]);
+});
+
+test("#2056 review: a later re-run decides the gate when the highest run id was cancelled", () => {
+  const run100 = buildRun(OLD, "CANCELLED", "14:00", "14:20");
+  const rerun200 = buildRun(NEW, "FAILURE", "14:10", "14:12");
+  const run300 = buildRun(NEWEST, "CANCELLED", "14:02", "14:09");
+  for (const rollup of orderings([run100, rerun200, run300])) assertEquals(checkGateConclusions(rollup).build, ["FAILURE"]);
+});
