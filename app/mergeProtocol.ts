@@ -68,6 +68,9 @@ export interface MergeProtocol {
    * {@link withGithubRequiredChecks} only when EVERY one of those policy reads succeeded. A check
    * outside this list is provably optional; absent means that can't be proven. */
   knownRequiredChecks?: string[];
+  /** The branch {@link knownRequiredChecks} was read for; a PR targeting any other base gets no
+   * optional-cancellation filtering. */
+  knownRequiredChecksBranch?: string;
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -253,6 +256,12 @@ function parseJsonLoose(text: string): unknown {
 const CACHE_TTL_MS = 5 * 60_000;
 const cache = new Map<string, { at: number; protocol: MergeProtocol }>();
 
+/** Test hook: age a repo's cached descriptor past its TTL so the next read refreshes. */
+export function expireMergeProtocolCacheForTest(repo: string): void {
+  const hit = cache.get(repo);
+  if (hit) cache.set(repo, { ...hit, at: 0 });
+}
+
 /** Clear the in-memory descriptor cache (tests). */
 export function _clearMergeProtocolCache(): void {
   cache.clear();
@@ -306,6 +315,9 @@ export async function refreshMergeProtocolDiagnostics(
   }
 }
 
+/** Protocols returned from an expired cache entry after a failed refresh (issue #2055 review). */
+const staleProtocols = new WeakSet<MergeProtocol>();
+
 /** Load a repo's merge protocol (AGENTS.md block first, then `.github/merge-protocol.json`).
  * Best-effort: any fetch/parse failure yields DEFAULT_MERGE_PROTOCOL, so a merge never wedges on
  * a missing or malformed descriptor. Results are cached per repo for a few minutes. */
@@ -349,7 +361,11 @@ export async function loadMergeProtocolChecked(
     }
   } catch {
     // Unreadable: keep the last good policy (don't refresh its timestamp, so the next call retries).
-    return hit ? hit.protocol : null;
+    // Marked stale: still gates, but never proves the CURRENT requirements (issue #2055).
+    if (!hit) return null;
+    const stale = { ...hit.protocol };
+    staleProtocols.add(stale);
+    return stale;
   }
   if (malformed) {
     cache.delete(repo);
@@ -374,10 +390,14 @@ export async function withGithubRequiredChecks(
   fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[] | GithubRequiredChecksRead> = fetchGithubRequiredChecks,
 ): Promise<MergeProtocol | null> {
   const read = await fetchRequired(repo, token).catch((): GithubRequiredChecksRead => ({ names: [], complete: false }));
-  const { names, complete } = Array.isArray(read) ? { names: read, complete: true } : read;
+  const { names, complete, branch } = Array.isArray(read) ? { names: read, complete: false, branch: undefined } : read;
   const declared = protocol?.requiredChecks ?? [];
-  // `null` is a failed descriptor read, so its declared checks are unknown too.
-  const known = protocol !== null && complete ? { knownRequiredChecks: [...new Set([...declared, ...names].map((c) => c.name))] } : {};
+  // `null` is a failed descriptor read and a stale one a failed refresh, so the declared checks are
+  // unknown too; without the branch the read covers, completeness proves nothing about a PR.
+  const known =
+    protocol !== null && !staleProtocols.has(protocol) && complete && branch
+      ? { knownRequiredChecks: [...new Set([...declared, ...names].map((c) => c.name))], knownRequiredChecksBranch: branch }
+      : {};
   if (protocol && (declared.length > 0 || names.length === 0)) return { ...protocol, ...known };
   if (names.length === 0) return protocol;
   return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names, ...known };

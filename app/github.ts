@@ -1776,6 +1776,9 @@ export interface PrState {
   checkGateApps?: Record<string, (number | null)[]>;
   /** Issue #2055: pending checks whose latest result is a cancellation a newer run is replacing. */
   awaitingRerunCheckNames?: string[];
+  /** The PR's base branch (`null`/absent when unread): optional-cancellation filtering applies only
+   * when it equals the branch whose policy was read ({@link MergeProtocol.knownRequiredChecksBranch}). */
+  baseRefName?: string | null;
   /** Whether the PR is a draft (a fresh head run is produced by marking it ready, not reopen). */
   isDraft: boolean;
   /** Current head commit. Used to scope one-shot merge-protocol nudges to a landing attempt. */
@@ -2124,12 +2127,15 @@ export function awaitingRerunCheckNames(rollup: RollupEntry[]): string[] {
  * per-gate reader still sees them. Otherwise requirements are unknown, which keeps today's behaviour, and a real
  * (non-cancelled) failure is always kept. Idempotent. The verdict functions apply it themselves; a
  * caller that also PUBLISHES `failingChecks` / `failingCheckNames` normalises its state first. */
-export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps">>(
+export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps" | "baseRefName">>(
   s: T,
   protocol?: MergeProtocol | null,
 ): T {
   const required = new Set(protocol?.knownRequiredChecks ?? []);
   if (required.size === 0 || s.failingChecks <= 0) return s;
+  // The policy was read for ONE branch; it proves nothing about a PR targeting another (or unread) base.
+  const policyBranch = protocol?.knownRequiredChecksBranch;
+  if (!policyBranch || s.baseRefName !== policyBranch) return s;
   const cancelled = (g: string): boolean => g.toUpperCase() === "CANCELLED";
   const ignored = new Set(
     s.failingCheckNames.filter((name) => {
@@ -2931,6 +2937,7 @@ export async function prStateFromSnapshot(
     checkGateConclusions: checkGateConclusions(rollup),
     checkGateApps: checkGateApps(rollup),
     awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+    baseRefName: snap.baseRefName ?? null,
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,
@@ -3020,6 +3027,7 @@ async function fetchPrStateGhPaged(
       checkGateConclusions: checkGateConclusions(rollup),
       checkGateApps: checkGateApps(rollup),
       awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+      baseRefName: j.baseRefName ?? null,
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
       mergeQueueEntry,
@@ -6191,10 +6199,34 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   return out;
 }
 
-/** True when `v` is a readable classic `required_status_checks` policy: its `contexts` is an array
- * (an absent/`null` list carries no requirements and proves nothing). */
+/** One well-formed required-check entry: an object with a non-empty string `context`. */
+function isCheckEntry(c: unknown): boolean {
+  return typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "";
+}
+
+/** True when `v` is a readable classic `required_status_checks` policy: `contexts` is an array of
+ * non-empty strings and any `checks` list holds only well-formed entries. ANY element the parser
+ * would skip makes the whole policy unreadable, because a skipped element is an unknown requirement. */
 export function isClassicChecksPolicy(v: unknown): v is { contexts: unknown[] } {
-  return typeof v === "object" && v !== null && "contexts" in v && Array.isArray(v.contexts);
+  if (typeof v !== "object" || v === null || !("contexts" in v) || !Array.isArray(v.contexts)) return false;
+  if (!v.contexts.every((c) => typeof c === "string" && c !== "")) return false;
+  if (!("checks" in v) || v.checks === undefined || v.checks === null) return true;
+  return Array.isArray(v.checks) && v.checks.every(isCheckEntry);
+}
+
+/** True when a `rules/branches/{b}` list is fully readable: every `required_status_checks` rule has a
+ * `parameters.required_status_checks` array of well-formed entries. A rule {@link rulesetRequiredCheckNames}
+ * would skip is an unknown requirement, so the read is not complete. */
+export function isRulesetChecksReadable(rules: unknown): boolean {
+  if (!Array.isArray(rules)) return false;
+  return rules.every((rule) => {
+    if (typeof rule !== "object" || rule === null || !("type" in rule)) return false;
+    if (rule.type !== "required_status_checks") return true;
+    const params = "parameters" in rule ? rule.parameters : null;
+    if (typeof params !== "object" || params === null || !("required_status_checks" in params)) return false;
+    const checks = params.required_status_checks;
+    return Array.isArray(checks) && checks.every(isCheckEntry);
+  });
 }
 
 /** True when a `branches/{b}` response proves the classic required checks: the branch is explicitly
@@ -6284,18 +6316,20 @@ export async function collectGithubPages(
  * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
  * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
  * Deduplicated, order-preserving. */
-const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[]; complete: boolean }>();
+const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[]; complete: boolean; branch: string }>();
 
 /** The required checks read from GitHub, and whether every policy source answered
  * (only then is a check missing from `names` provably optional). */
 export interface GithubRequiredChecksRead {
   names: GithubRequiredCheck[];
   complete: boolean;
+  /** The branch whose policy was read (the default branch); `complete` covers only that branch. */
+  branch?: string;
 }
 
 export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredChecksRead> {
   const hit = githubRequiredChecksCache.get(repo);
-  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return { names: hit.names, complete: hit.complete };
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return { names: hit.names, complete: hit.complete, branch: hit.branch };
   // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
   // default-branch lookup would stall the self-scheduling poll loop.
   const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
@@ -6322,9 +6356,9 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
   }
   // Classic protection has two readers: the admin-only endpoint, or the branch response's summary.
   // Complete only when the selected reader's CONTENTS are a valid policy (or prove protection off).
-  const complete = rules !== null && (adminRead || isClassicBranchPolicy(branchInfo));
-  githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete });
-  return { names, complete };
+  const complete = rules !== null && isRulesetChecksReadable(rules) && (adminRead || isClassicBranchPolicy(branchInfo));
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete, branch });
+  return { names, complete, branch };
 }
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */

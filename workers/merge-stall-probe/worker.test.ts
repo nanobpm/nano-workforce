@@ -12,6 +12,7 @@ import { accountStall, makeHandler, readStallProtocol } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
+    baseRefName: "main",
     merged: false,
     state: "open",
     mergeStateStatus: "BLOCKED",
@@ -522,7 +523,7 @@ test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506
 
 test("merge-stall-probe: a cancelled non-required check never dispatches fix-ci nor is published as failing (#2055)", async () => {
   const cancelled = { checkGateConclusions: { build: ["SUCCESS"], upgrade: ["CANCELLED"] }, presentCheckNames: ["build", "upgrade"], failingChecks: 1, failingCheckNames: ["upgrade"] };
-  const ghMerge: MergeProtocol = { ...MERGIFY, land: { method: "gh-merge" }, knownRequiredChecks: ["build"] };
+  const ghMerge: MergeProtocol = { ...MERGIFY, land: { method: "gh-merge" }, knownRequiredChecks: ["build"], knownRequiredChecksBranch: "main" };
   const out = await run(state(cancelled), ghMerge);
   assertEquals(out.mergeState, "waiting");
   assertEquals(out.failingChecks, 0);

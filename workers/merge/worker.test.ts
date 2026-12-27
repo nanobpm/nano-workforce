@@ -2284,7 +2284,7 @@ test("#2055: a refused merge whose only failing check is a cancelled non-require
         readHeadSha: async () => "reviewedhead",
         loadProtocol: async () => ({ ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] }),
         readPrState: async () =>
-          ({ failingChecks: 1, failingCheckNames: ["upgrade"], checkGateConclusions: { build: ["SUCCESS"], upgrade: [upgrade] }, headRefOid: "reviewedhead" }) as any,
+          ({ failingChecks: 1, failingCheckNames: ["upgrade"], checkGateConclusions: { build: ["SUCCESS"], upgrade: [upgrade] }, headRefOid: "reviewedhead", baseRefName: "main" }) as any,
       });
       const job = { variables: { prKey: `${repo}#9`, repo, prNumber: 9 } } as any;
       blocked = ((await h(job, app)) as Record<string, unknown>).blockedByChecks;

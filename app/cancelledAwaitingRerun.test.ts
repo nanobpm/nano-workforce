@@ -2,8 +2,8 @@
 // the same head is queued or running; a cancelled non-required check never blocks or escalates.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, type PrState, pendingCheckNames, withoutNonRequiredCancelled } from "./github.ts";
-import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
+import { allCheckNames, applyRollupEvents, awaitingRerunCheckNames, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, type PrState, isClassicChecksPolicy, isRulesetChecksReadable, pendingCheckNames, withoutNonRequiredCancelled } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL, expireMergeProtocolCacheForTest, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 
 type Rollup = Parameters<typeof failingCheckNames>[0];
 type Entry = Rollup[number];
@@ -11,6 +11,7 @@ type Entry = Rollup[number];
 function stateOf(rollup: Rollup, mergeStateStatus = "BLOCKED"): PrState {
   const names = failingCheckNames(rollup);
   return {
+    baseRefName: "main",
     merged: false,
     state: "open",
     mergeStateStatus,
@@ -105,7 +106,7 @@ test("#2055: the gh rollup is stamped with run number, attempt and run status", 
   assertEquals([rollup[0].runNumber, rollup[0].runAttempt, rollup[0].runStatus], [7, 2, "IN_PROGRESS"]);
 });
 
-const known = (names: string[], over: Partial<MergeProtocol> = {}): MergeProtocol => ({ ...DEFAULT_MERGE_PROTOCOL, knownRequiredChecks: names, ...over });
+const known = (names: string[], over: Partial<MergeProtocol> = {}): MergeProtocol => ({ ...DEFAULT_MERGE_PROTOCOL, knownRequiredChecks: names, knownRequiredChecksBranch: "main", ...over });
 
 test("#2055: a cancelled non-required check neither blocks nor is listed", () => {
   const upgrade = (conclusion: string) => [check("build", 1, "SUCCESS"), check("upgrade", 1, conclusion, { workflowName: "Upgrade", event: "schedule" })];
@@ -116,11 +117,18 @@ test("#2055: a cancelled non-required check neither blocks nor is listed", () =>
   assertEquals(withoutNonRequiredCancelled(stateOf(upgrade("FAILURE")), known(["build"])).failingCheckNames, ["upgrade"]);
   assertEquals(withoutNonRequiredCancelled(st, known(["build", "upgrade"])).failingCheckNames, ["upgrade"]);
   assertEquals(withoutNonRequiredCancelled(st, buildRequired).failingCheckNames, ["upgrade"]);
+  // The policy was read for `main`: a PR targeting another (or an unread) base keeps today's behaviour.
+  assertEquals(withoutNonRequiredCancelled({ ...st, baseRefName: "release" }, known(["build"])).failingCheckNames, ["upgrade"]);
+  assertEquals(withoutNonRequiredCancelled({ ...st, baseRefName: null }, known(["build"])).failingCheckNames, ["upgrade"]);
+  assertEquals(withoutNonRequiredCancelled(st, known(["build"], { knownRequiredChecksBranch: undefined })).failingCheckNames, ["upgrade"]);
 });
 
 test("#2055: requirements are known only when the descriptor AND GitHub's policy were read", async () => {
-  const read = (complete: boolean) => async () => ({ names: [{ name: "rustfmt" }], complete });
-  assertEquals((await withGithubRequiredChecks(buildRequired, "o/r", "", read(true)))?.knownRequiredChecks, ["build", "rustfmt"]);
+  const read = (complete: boolean, branch: string | undefined = "main") => async () => ({ names: [{ name: "rustfmt" }], complete, ...(branch ? { branch } : {}) });
+  const ok = await withGithubRequiredChecks(buildRequired, "o/r", "", read(true));
+  assertEquals([ok?.knownRequiredChecks, ok?.knownRequiredChecksBranch], [["build", "rustfmt"], "main"]);
+  assertEquals((await withGithubRequiredChecks(buildRequired, "o/r", "", read(true, "")))?.knownRequiredChecks, undefined);
+  assertEquals((await withGithubRequiredChecks(buildRequired, "o/r", "", async () => [{ name: "rustfmt" }]))?.knownRequiredChecks, undefined);
   assertEquals((await withGithubRequiredChecks(buildRequired, "o/r", "", read(false)))?.knownRequiredChecks, undefined);
   assertEquals((await withGithubRequiredChecks(null, "o/r", "", read(true)))?.knownRequiredChecks, undefined);
   const failed = await withGithubRequiredChecks(buildRequired, "o/r", "", async () => {
@@ -140,4 +148,37 @@ test("#2055: an ignored cancellation leaves the gate conclusions and apps, so a 
   // The verdict functions normalise a raw state themselves.
   assertEquals(classifyMergeability(raw, mergify), "ready");
   assertEquals(headHasRedRequiredChecks(raw, mergify), false);
+});
+
+test("#2055: a policy source with any element the parser would skip is not a complete read", () => {
+  assertEquals(isClassicChecksPolicy({ contexts: ["build"] }), true);
+  assertEquals(isClassicChecksPolicy({ contexts: ["build"], checks: [{ context: "build", app_id: 1 }] }), true);
+  assertEquals(isClassicChecksPolicy({ contexts: [null] }), false);
+  assertEquals(isClassicChecksPolicy({ contexts: [""] }), false);
+  assertEquals(isClassicChecksPolicy({ contexts: [], checks: [{ app_id: 1 }] }), false);
+  assertEquals(isClassicChecksPolicy({ contexts: [], checks: "x" }), false);
+  assertEquals(isRulesetChecksReadable([]), true);
+  assertEquals(isRulesetChecksReadable([{ type: "deletion" }, { type: "required_status_checks", parameters: { required_status_checks: [{ context: "build" }] } }]), true);
+  assertEquals(isRulesetChecksReadable([{ type: "required_status_checks", parameters: { required_status_checks: null } }]), false);
+  assertEquals(isRulesetChecksReadable([{ type: "required_status_checks" }]), false);
+  assertEquals(isRulesetChecksReadable([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: 3 }] } }]), false);
+  assertEquals(isRulesetChecksReadable([null]), false);
+});
+
+test("#2055: a stale descriptor served after a failed refresh never proves the requirements", async () => {
+  const files: Record<string, string | null> = { "AGENTS.md": null, ".github/merge-protocol.json": JSON.stringify({ requiredChecks: [{ name: "build" }] }) };
+  let fail = false;
+  const fetchFile = async (_r: string, path: string) => {
+    if (fail) throw new Error("rate limited");
+    return files[path] ?? null;
+  };
+  const repo = `o/stale-${Date.now()}`;
+  const read = async () => ({ names: [], complete: true, branch: "main" });
+  const fresh = await loadMergeProtocolChecked(repo, "", fetchFile);
+  assertEquals((await withGithubRequiredChecks(fresh, repo, "", read))?.knownRequiredChecks, ["build"]);
+  expireMergeProtocolCacheForTest(repo);
+  fail = true;
+  const stale = await loadMergeProtocolChecked(repo, "", fetchFile);
+  assertEquals(stale?.requiredChecks.map((c) => c.name), ["build"]);
+  assertEquals((await withGithubRequiredChecks(stale, repo, "", read))?.knownRequiredChecks, undefined);
 });

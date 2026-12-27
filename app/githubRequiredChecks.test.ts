@@ -93,8 +93,8 @@ test("token mode (checks unenumerable) keeps today's behaviour", () => {
 
 test("a declared protocol is authoritative: GitHub's required checks never gate, they only say what is required", async () => {
   const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "ci", acceptedConclusions: ["SUCCESS"] }] };
-  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => [{ name: "rustfmt" }]);
-  assertEquals(out, { ...declared, knownRequiredChecks: ["ci", "rustfmt"] });
+  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => ({ names: [{ name: "rustfmt" }], complete: true, branch: "main" }));
+  assertEquals(out, { ...declared, knownRequiredChecks: ["ci", "rustfmt"], knownRequiredChecksBranch: "main" });
 });
 
 test("an unreadable GitHub policy adds nothing", async () => {
