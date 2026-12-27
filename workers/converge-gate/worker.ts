@@ -108,7 +108,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, headRunPresenceCount, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -902,12 +902,15 @@ export function checkStateForHead<T extends { headRefOid: string | null }>(state
  *  required checks are not all satisfied (e.g. a SKIPPED/NEUTRAL `build` under a success-only protocol,
  *  or an absent/pending required check) is treated as failing; an unreadable protocol is treated as
  *  unreadable checks (fail closed). Issue #2051: a draft that the repo keeps until review converges has no
- *  full CI yet, so skipped, absent or pending checks are left to the merge gate; a red one still fails. */
-export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] } & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>>(state: T | null, protocol: MergeProtocol | null): T | null {
+ *  full CI yet, so skipped, absent or pending checks are left to the merge gate; a red one still fails. The same
+ *  holds for a ready head of such a repo with no CI run yet, when the app starts that run after convergence. */
+export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] } & Pick<PrState, "totalChecks"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>>(state: T | null, protocol: MergeProtocol | null): T | null {
   if (state === null || protocol === null) return null;
   if (state.failingChecks !== 0) return state;
   if (keepsDraftUntilConverged(protocol) && state.isDraft === true) return state;
   const gated = mergeGateState(state, protocol);
+  const awaitsAppRun = keepsDraftUntilConverged(protocol) && protocol.freshHeadRun !== "none" && headRunPresenceCount(protocol, state) === 0;
+  if (awaitsAppRun && requiredChecksVerdict(gated ?? state, protocol) !== "blocked") return state;
   if (gated === null) return null;
   const missing = missingPostReadyChecks(state, protocol);
   if (missing.length === 0 && requiredChecksVerdict(gated, protocol) === "pass") return state;

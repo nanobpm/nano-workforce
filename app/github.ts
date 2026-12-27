@@ -1811,9 +1811,9 @@ export interface PrState {
    * problem (issue #921). */
   unresolvedThreads: number;
   /** Issue #2051: the same check fields derived from the runs triggered since the PR was last marked ready,
-   * plus the draft-era gates that have not run again since. Consumed only through `mergeGateState`, for a repo that
+   * plus the gates still awaiting such a run and the checks its own CI has reported on this head. Consumed only through `mergeGateState`, for a repo that
    * opted in to `draftUntilConverged`. Absent = the ready transition is unread (always so in token mode). */
-  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[] };
+  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[]; headRunNames: string[] };
 }
 
 /** The per-check fields {@link headCheckFields} derives from one rollup. */
@@ -1885,8 +1885,8 @@ function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
 /** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
 function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
   if (lastReadyAt === undefined) return {};
-  const { kept, awaited } = splitAtReady(rollup, lastReadyAt, checkKey);
-  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited } };
+  const { kept, awaited, headRunNames } = splitAtReady(rollup, lastReadyAt, checkKey);
+  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited, headRunNames } };
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context

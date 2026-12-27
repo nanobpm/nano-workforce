@@ -465,9 +465,16 @@ export function presentRequiredCheckCount(protocol: MergeProtocol, presentCheckN
  * never reopens blind. */
 export function headRunPresenceCount(
   protocol: MergeProtocol,
-  state: { totalChecks: number; presentCheckNames: string[] },
+  state: { totalChecks: number; presentCheckNames: string[]; postReadyChecks?: { headRunNames: string[] } },
 ): number {
   if (state.totalChecks < 0) return -1; // token mode → unknown → conservative
+  // Issue #2051: an opted-in repo needs the pull request's own CI, so a same-named push run is not a head run.
+  if (protocol.draftUntilConverged === true && state.postReadyChecks) {
+    const names = state.postReadyChecks.headRunNames;
+    if (protocol.requiredChecks.length > 0) return presentRequiredCheckCount(protocol, names);
+    const github = protocol.githubRequiredChecks ?? [];
+    return github.length > 0 ? github.filter((c) => names.includes(c.name)).length : names.length;
+  }
   if (protocol.requiredChecks.length === 0) return state.totalChecks;
   return presentRequiredCheckCount(protocol, state.presentCheckNames);
 }

@@ -512,7 +512,7 @@ export async function headReviewState(
 ): Promise<
   | { kind: "stale"; head: string; scoped?: Extract<RebaseReviewDecision, { kind: "scoped" }> }
   | { kind: "current"; head: string; body: string | null }
-  | { kind: "carried" }
+  | { kind: "carried"; head: string }
   | { kind: "unknown" }
 > {
   const [review, head] = await Promise.all([
@@ -530,23 +530,26 @@ export async function headReviewState(
     reviewClean: await reviewVerdictClean(review.body, () => fetchReviewThreads(repo, number, token)),
     reader: githubAssessmentCarryReader(repo, number, token),
   }).catch((): RebaseReviewDecision => ({ kind: "none" }));
-  if (decision.kind === "carried") return { kind: "carried" };
+  if (decision.kind === "carried") return { kind: "carried", head };
   return decision.kind === "scoped" ? { kind: "stale", head, scoped: decision } : { kind: "stale", head };
 }
 
 /** Issue #2051: has review CONVERGED on the PR's current head? Stricter than {@link headReviewState}: a
  * head-current review must also have no open finding, judged by the same rules as the converge gate and the
  * merge backstop (findings reconciled with live threads; a "Needs a closer look" verdict cleared by an
- * acceptance for this head). `findings` belongs back in convergence; `unknown` (a failed read) must wait. */
+ * acceptance for this head). `findings` belongs back in convergence; `unknown` (a failed read) must wait. The
+ * verdict is about `expectedHead`, the head the caller acts on: if the PR has moved off it, it is `unknown`. */
 export async function headReviewConvergence(
   data: DataLayer,
   prKey: string,
   repo: string,
   number: number,
   token: string,
+  expectedHead: string | null,
 ): Promise<"converged" | "findings" | "stale" | "unknown"> {
   try {
     const state = await headReviewState(repo, number, token);
+    if (state.kind === "unknown" || state.head !== expectedHead) return "unknown";
     if (state.kind === "carried") return "converged";
     if (state.kind !== "current") return state.kind;
     if (parseReviewOpenFindings(state.body).length === 0) return "converged";

@@ -332,8 +332,10 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   }
 
   // Issue #2051: in a repo that keeps drafts until review converges, the poller promotes (or routes) this
-  // draft. Defer to it as an ordinary stall round, so a draft that never moves still escalates.
-  if (mergeState === "draft" && keepsDraftUntilConverged(protocol)) {
+  // draft. Defer to it as an ordinary stall round, so a draft that never moves still escalates. An unreadable
+  // policy may be an opted-in one: hold a `ready` verdict too, as the poller does, because the checks behind it
+  // may be draft-era and `pr.merge` does not judge them again.
+  if ((mergeState === "draft" && keepsDraftUntilConverged(protocol)) || (protocol === null && (mergeState === "draft" || mergeState === "ready"))) {
     mergeState = "waiting";
     toggleDeferred = true;
   }

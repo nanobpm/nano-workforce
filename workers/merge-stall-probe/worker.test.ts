@@ -505,3 +505,12 @@ test("merge-stall-probe: a draft kept until review converges defers to the polle
   assertEquals((await run(draft, MERGIFY)).mergeState, "draft");
   assertEquals((await run(draft, { ...MERGIFY, draftUntilConverged: true })).mergeState, "waiting");
 });
+
+test("merge-stall-probe: an unreadable policy holds `ready` and `draft` on the bounded stall budget (issue #2051)", async () => {
+  const clean = state({ mergeStateStatus: "CLEAN" });
+  for (const st of [clean, state({ isDraft: true })]) {
+    const out = await run(st, null);
+    assertEquals([out.mergeState, out.stallRoundsNext, out.pendingHold], ["waiting", 1, false]);
+  }
+  assertEquals((await run(clean, DEFAULT_MERGE_PROTOCOL)).mergeState, "ready");
+});

@@ -22,15 +22,19 @@ export interface DatedRun {
   context?: string;
   event?: string;
   appId?: number;
+  workflowName?: string;
   /** `checkSuite.createdAt`: when the workflow run was TRIGGERED. A rerun keeps its suite, and with it
    * the draft-era event payload, so this (not `startedAt`) tells which PR state the run saw. */
   suiteCreatedAt?: string;
 }
 
-/** A check gate whose draft-era run has no post-ready replacement yet. */
+/** A check gate with no pull-request run that counts yet. */
 export interface AwaitedGate {
   name: string;
   appId?: number;
+  /** The gate only ran for another event (push). It is awaited only where the check is required by name: with
+   * no such list, a push-only check is not expected to run for the pull request. */
+  otherEventOnly?: boolean;
 }
 
 const PR_EVENTS: ReadonlySet<string> = new Set(["pull_request", "pull_request_target"]);
@@ -49,6 +53,25 @@ function dependsOnDraft(run: DatedRun): boolean {
   return run.appId === undefined || run.appId === GITHUB_ACTIONS_APP_ID;
 }
 
+/** Pure: a run of a KNOWN other event (push, workflow_dispatch). It is not the pull request's CI, so it can't
+ * prove a required check on its own. `dynamic` runs (GitHub-managed, such as CodeQL default setup) can. */
+function isOtherEventRun(run: DatedRun): boolean {
+  const event = eventOf(run);
+  return event !== "" && !PR_EVENTS.has(event) && event !== "dynamic";
+}
+
+const agree = <T>(a: T | undefined, b: T | undefined): boolean => a === undefined || b === undefined || a === b;
+
+/** Pure: does `name` replace the gate `run`? An unexpanded matrix name (`test (${{ matrix.os }})`, left by a job
+ * skipped or cancelled before it expanded) never runs again under that name, so an expanded name of the same
+ * workflow replaces it. */
+function replacesName(run: DatedRun, runName: string, by: DatedRun, name: string): boolean {
+  if (name === runName) return true;
+  if (!runName.includes("${{") || !agree(run.workflowName, by.workflowName)) return false;
+  const literals = runName.split(/\$\{\{.*?\}\}/).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${literals.join(".+")}$`).test(name);
+}
+
 /** Pure: may this run date from BEFORE the PR was last marked ready? Only runs that depend on the draft flag
  * qualify, and one with no readable trigger time counts as pre-ready (fail closed). */
 export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
@@ -59,18 +82,29 @@ export function isPreReadyRun(run: DatedRun, lastReadyAt: string): boolean {
 }
 
 /** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run counts). `awaited`
- * are the draft-era gates with no post-ready run of the same name, event and app. A same-named run of another
- * event (push) is a different gate and never replaces one. */
-export function splitAtReady<R extends DatedRun>(runs: R[], lastReadyAt: string | null, nameOf: (run: R) => string): { kept: R[]; awaited: AwaitedGate[] } {
-  if (lastReadyAt === null) return { kept: runs, awaited: [] };
-  const kept = runs.filter((r) => !isPreReadyRun(r, lastReadyAt));
+ * are the draft-era gates with no post-ready run of the same name, event and app, plus the gates that ran only
+ * for another event (push), which never stands in for the pull-request run. The latter also covers a new head,
+ * which has no draft-era run to remember the gate by. `headRunNames` are the checks the pull request's own CI
+ * has reported on this head, before or after the transition. */
+export function splitAtReady<R extends DatedRun>(
+  runs: R[],
+  lastReadyAt: string | null,
+  nameOf: (run: R) => string,
+): { kept: R[]; awaited: AwaitedGate[]; headRunNames: string[] } {
+  const preReady = (r: R): boolean => lastReadyAt !== null && isPreReadyRun(r, lastReadyAt);
+  const gateOf = (r: R): AwaitedGate => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) });
+  const kept = runs.filter((r) => !preReady(r));
   const replacements = kept.filter(dependsOnDraft);
-  const agree = <T>(a: T | undefined, b: T | undefined) => a === undefined || b === undefined || a === b;
-  const awaited = runs
-    .filter((r) => isPreReadyRun(r, lastReadyAt))
-    .filter((r) => !replacements.some((k) => nameOf(k) === nameOf(r) && agree(eventOf(k) || undefined, eventOf(r) || undefined) && agree(k.appId, r.appId)))
-    .map((r) => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) }));
-  return { kept, awaited };
+  const draftEra = runs
+    .filter(preReady)
+    .filter((r) => !replacements.some((k) => replacesName(r, nameOf(r), k, nameOf(k)) && agree(eventOf(k) || undefined, eventOf(r) || undefined) && agree(k.appId, r.appId)))
+    .map(gateOf);
+  const own = kept.filter((r) => !isOtherEventRun(r));
+  const otherEvent = kept
+    .filter((r) => isOtherEventRun(r) && !own.some((k) => nameOf(k) === nameOf(r) && agree(k.appId, r.appId)))
+    .map((r) => ({ ...gateOf(r), otherEventOnly: true }));
+  const headRunNames = [...new Set(runs.filter((r) => !isOtherEventRun(r)).map(nameOf))];
+  return { kept, awaited: [...draftEra, ...otherEvent], headRunNames };
 }
 
 /** Pure: the state the merge gate judges. For a repo without the policy, and for a draft, it is `s` itself.
@@ -80,11 +114,11 @@ export function splitAtReady<R extends DatedRun>(runs: R[], lastReadyAt: string 
 export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: MergeProtocol): S | null {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft) return s;
   if (!s.postReadyChecks) return null;
-  const { awaitedGates: _awaited, ...checks } = s.postReadyChecks;
+  const { awaitedGates: _awaited, headRunNames: _names, ...checks } = s.postReadyChecks;
   return { ...s, ...checks };
 }
 
-/** Pure: the checks whose post-ready run is still missing. Only the required ones count when the repo (or
+/** Pure: the checks whose post-ready pull-request run is still missing. Only the required ones count when the repo (or
  * GitHub) names them; with no such list every check that ran on the draft is expected to run again. */
 export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft || !s.postReadyChecks) return [];
@@ -92,7 +126,8 @@ export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProt
   const github = protocol?.githubRequiredChecks ?? [];
   const counts = (g: AwaitedGate): boolean => {
     if (declared.length > 0) return declared.some((c) => c.name === g.name);
-    return github.length === 0 || github.some((c) => c.name === g.name && appCanMeetRequirement(c, g.appId));
+    if (github.length === 0) return g.otherEventOnly !== true;
+    return github.some((c) => c.name === g.name && appCanMeetRequirement(c, g.appId));
   };
   return [...new Set(s.postReadyChecks.awaitedGates.filter(counts).map((g) => g.name))];
 }

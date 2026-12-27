@@ -395,7 +395,7 @@ later review round pays for a full CI run. Set `"draftUntilConverged": true` in 
 - The PR merges only on checks that were triggered **after** it was last marked ready. A check that only
   ran, or was skipped, on the draft counts as not yet run, even if the descriptor accepts `skipped`.
 
-The repo's CI must run on `ready_for_review`, and its heavy jobs should skip drafts. List the checks that
+The repo's CI must run on `ready_for_review` (a required check that runs only on `push` never counts), and its heavy jobs should skip drafts. List the checks that
 must run in `requiredChecks`; without a list, every check that ran on the draft must run again. The app
 needs the `gh` transport to read when a check was triggered; without it an opted-in PR waits and then
 escalates. The key is off by default, and repos without it behave as before.

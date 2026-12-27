@@ -164,14 +164,16 @@ test("the draft verdict ignores skipped, absent and pending checks but routes re
 
 test("the merge stage promotes a converged draft once, and never past a hold or a stale review", async () => {
   const st = await state([], { isDraft: true, readyAt: null, merge: "BLOCKED" });
-  const run = async (o: { hold?: boolean | null; review?: "converged" | "findings" | "stale" | "unknown"; ok?: boolean; st?: PrState }) => {
+  const run = async (o: { hold?: boolean | null; review?: "converged" | "findings" | "stale" | "unknown"; ok?: boolean; st?: PrState; current?: boolean[]; owned?: boolean }) => {
     const calls: string[] = [];
+    const current = [...(o.current ?? [])];
     const out = await routeConvergedDraft("o/r", 1, o.st ?? st, ON, {
       readDraftHold: async () => (o.hold === undefined ? false : o.hold),
       review: async () => o.review ?? "converged",
       askReview: async () => calls.push("ask"),
-      markReady: async () => (calls.push("ready"), o.ok ?? true),
-      recordPromotion: async () => calls.push("record"),
+      stillCurrent: async () => current.shift() ?? true,
+      markReady: async (_r, _n, beforeMutate) => (await beforeMutate()) && (calls.push("ready"), o.ok ?? true),
+      recordPromotion: async () => (calls.push("record"), o.owned ?? true),
     });
     return [out, ...calls];
   };
@@ -183,6 +185,10 @@ test("the merge stage promotes a converged draft once, and never past a hold or 
   assertEquals(await run({ review: "findings" }), ["review-findings"]);
   assertEquals(await run({ ok: false }), ["draft", "record", "ready"]);
   assertEquals(await run({ st: { ...st, unresolvedThreads: 2 } }), ["review-threads"]);
+  // A superseded pass, or one whose head moved, re-polls without the mutation.
+  assertEquals(await run({ current: [false] }), ["repoll"]);
+  assertEquals(await run({ owned: false }), ["repoll", "record"]);
+  assertEquals(await run({ current: [true, false] }), ["repoll", "record"]);
 
   // The recorded head stops a second ready transition while the new CI run is still registering.
   const promoted = await state([]);
@@ -199,4 +205,43 @@ test("auto-accept leaves a kept draft's CI to the merge gate, and still refuses 
   assertEquals(requiredChecksGate(red, ON)?.failingChecks, 1);
   const stale = await state([{ createdAt: BEFORE }]);
   assertEquals(requiredChecksGate(stale, ON)?.failingChecks, 1);
+});
+
+test("a new head whose required check only ran for a push waits, and still gets its fresh pull-request run", async () => {
+  const byGithub: MergeProtocol = { ...ON, requiredChecks: [], githubRequiredChecks: [{ name: "build", appId: null }] };
+  for (const event of ["push", "workflow_dispatch"]) {
+    const st = await state([{ event }]);
+    for (const protocol of [ON, byGithub]) {
+      assertEquals(classifyMergeability(st, protocol), "waiting", event);
+      assertEquals(headRunPresenceCount(protocol, st), 0, event);
+      assertEquals(freshHeadRunAction(protocol, "waiting", headRunPresenceCount(protocol, st), false, { headRefOid: "h2", lastActionHeadRefOid: "h1" }), "toggle", event);
+      assertEquals(classifyMergeability(await state([{ event }, {}]), protocol), "ready", event);
+    }
+    assertEquals(classifyMergeability(st, OFF), "ready");
+    assertEquals(headRunPresenceCount(OFF, st), 1);
+  }
+  // With no required list, a push-only check is not expected to run for the pull request.
+  assertEquals(classifyMergeability(await state([{ name: "deploy", event: "push" }, {}]), { ...ON, requiredChecks: [] }), "ready");
+});
+
+test("an unexpanded matrix name from the draft is replaced by the expanded post-ready jobs", async () => {
+  const open: MergeProtocol = { ...ON, requiredChecks: [] };
+  const placeholder = (conclusion: string): Run => ({ name: "test (${{ matrix.os }}, ${{ matrix.node }})", conclusion, createdAt: BEFORE });
+  for (const conclusion of ["CANCELLED", "SKIPPED"]) {
+    assertEquals(classifyMergeability(await state([placeholder(conclusion), { name: "test (linux, 26)" }]), open), "ready", conclusion);
+    assertEquals(classifyMergeability(await state([placeholder(conclusion), { name: "lint" }]), open), "waiting", conclusion);
+    assertEquals(classifyMergeability(await state([placeholder(conclusion), { name: "test (linux, 26)", event: "push" }]), open), "waiting", conclusion);
+  }
+});
+
+test("auto-accept leaves a ready head with no pull-request run to the merge gate only when the app starts that run", async () => {
+  const strict: MergeProtocol = { ...ON, requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] };
+  for (const runs of [[], [{ event: "push" }]] as Run[][]) {
+    const st = await state(runs);
+    assertEquals(requiredChecksGate(st, strict)?.failingChecks, 0);
+    assertEquals(requiredChecksGate(st, { ...strict, freshHeadRun: "none" })?.failingChecks, 1);
+  }
+  assertEquals(requiredChecksGate(await state([]), { ...strict, draftUntilConverged: undefined })?.failingChecks, 1);
+  assertEquals(requiredChecksGate(await state([{ conclusion: null }]), strict)?.failingChecks, 1);
+  assertEquals(requiredChecksGate(await state([{ event: "push", conclusion: "FAILURE" }]), strict)?.failingChecks, 1);
 });
