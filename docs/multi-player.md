@@ -124,6 +124,20 @@ How this model differs from Camunda 8 identity and authorization is listed in
 
 Workers should run as OIDC clients holding a worker role, not as an operator.
 
+### Bearer tokens need an API audience
+
+Machine callers (workers, scripts, MCP clients) that send an OIDC bearer token need Urban's API
+audience configured. Since `@nanobpm/urban` 1.0 there is no default: without it every bearer request
+is a `401`, while browser sign-in keeps working. When auth is enabled, before upgrading:
+
+1. Register an API audience at the issuer that is **not** the app's own client id. In Dex, add a
+   client such as `nwf-api` whose `trustedPeers` lists the machine clients.
+2. Have the machine clients request it (Dex: the scope `audience:server:client_id:nwf-api`).
+3. Set `URBAN_OIDC_AUDIENCE=nwf-api` (or `security.providers[].audience`), and remove the client id
+   from any existing audience list: a list containing it also disables bearer access.
+
+With auth disabled (the default) nothing changes.
+
 ## The GitHub login claim
 
 The write-access check needs the caller's **GitHub login**, which Urban reads from the token's
