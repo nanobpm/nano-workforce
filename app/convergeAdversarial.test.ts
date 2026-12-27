@@ -498,17 +498,10 @@ test("#956: a null/absent customInstructions leaves every agent prompt byte-iden
   }
 });
 
-// Issue #956 review (Copilot "previously missed" advisory on convergence-loop.bpmn): the engine
-// merges EVERY variable an external agent's completion returns into process scope UNFILTERED — the
-// `io.nanobpm.dataEnvelope.out` shape is typing-only (SPEC §4, issue #887). A completion that
-// returns `customInstructions: null` (or a colliding string) therefore CLEARS the operator steering
-// for every subsequent round, while the durable row — and so `/status` — still reports it enabled.
-// The categorical fix is the same snapshot/restore guard every other engine-owned variable already
-// carries on the loop's external-agent tasks: snapshot `customInstructions` into a task-local
-// `guardCustomInstructions` input before the agent runs and restore it from that snapshot on the
-// output mapping, so the unfiltered merge can never alter it. These tests drive colliding
-// completion values through each of the three agent tasks and assert the steering survives into
-// the NEXT agent prompt.
+// Issue #956 review: a completion that returns `customInstructions: null` (or a colliding string) must not
+// clear the operator steering for later rounds while `/status` still reports it enabled. No agent task maps
+// it out (issue #890). These tests drive colliding values through each of the three agent tasks and assert
+// the steering survives into the NEXT agent prompt.
 test("#956 review: a review-round completion echoing customInstructions:null cannot clear the steering", async () => {
   const INSTRUCTIONS = "commit as josh.wulf@camunda.com";
   const BLOCK = `## Operator custom instructions\n\nThe operator supplied these instructions for this run — follow them:\n\n${INSTRUCTIONS}`;

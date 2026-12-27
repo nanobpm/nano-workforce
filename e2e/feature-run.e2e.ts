@@ -615,7 +615,7 @@ describe("single-issue feature run (#172 — feature.bpmn)", () => {
       await withApp(
         // The fake agent result says "blocked" while the remote branch exists — exactly the
         // regression case the issue demands. The agent's self-reported headSha rides the reserved
-        // `io.nanobpm.agentResult` envelope (context only; the remote is the authority).
+        // `io.nanobpm.agentResult` envelope, which this path ignores: the remote is the authority.
         {
           "senior:feature": () => ({
             status: "blocked",

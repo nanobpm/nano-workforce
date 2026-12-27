@@ -63,13 +63,22 @@ function isPackEntry(v: unknown): v is PackEntry {
   return "files" in v && Array.isArray(v.files);
 }
 
+/**
+ * The single packed entry of an `npm pack --json` output, or null for an unknown shape. npm <= 11 prints
+ * an array; npm 12 prints an object keyed by package name.
+ */
+export function packEntry(out: unknown): PackEntry | null {
+  if (typeof out !== "object" || out === null) return null;
+  const entry: unknown = Object.values(out)[0];
+  return isPackEntry(entry) ? entry : null;
+}
+
 /** Pack the project and verify the tarball ships a shrinkwrap identical to the lock. */
 export function packShrinkwrapProblem(root = REPO_ROOT): string | null {
   const dir = mkdtempSync(join(tmpdir(), "nwf-pack-"));
   try {
-    const out: unknown = JSON.parse(npm(["pack", "--json", "--pack-destination", dir], root));
-    const entry: unknown = Array.isArray(out) ? out[0] : undefined;
-    if (!isPackEntry(entry)) return "npm pack --json returned an unexpected shape";
+    const entry = packEntry(JSON.parse(npm(["pack", "--json", "--pack-destination", dir], root)));
+    if (!entry) return "npm pack --json returned an unexpected shape";
     if (!entry.files.some((f) => f.path === SHRINKWRAP)) return `the packed tarball does not list ${SHRINKWRAP}`;
     execFileSync("tar", ["-xzf", join(dir, entry.filename), "-C", dir, `package/${SHRINKWRAP}`]);
     const packed = readFileSync(join(dir, "package", SHRINKWRAP), "utf8");

@@ -118,6 +118,18 @@ const ConformanceRecordIn = envelope("ConformanceRecordIn", {
   summary: { type: "string", optional: true },
 });
 
+/** The tag of the current entry into an agent's work; the golden's SLA-arm step advances the sequence. */
+const attemptTag = (id: string) =>
+  `="${id}#" + string(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0)`;
+/** An agent task's allowlisted result (issue #890): null-seeded locals plus explicit outputs, tagged with
+ *  the attempt its consumers bridge the reserved result envelope from. */
+const agentIo = (id: string, fields: readonly string[]) => ({
+  // Issue #2039: `resumeFromCheckpoint` is task-local, never an earlier run's process-scoped checkpoint.
+  input: [{ source: "=null", target: "resumeFromCheckpoint" }, { source: attemptTag(id), target: "pushEvidenceAttempt" }, ...fields.map((f) => ({ source: "=null", target: f }))],
+  output: fields.map((f) => ({ source: `=${f}`, target: f })),
+});
+const bridged = (id: string) => ({ source: attemptTag(id), target: "agentResultAttempt" });
+
 /** The code-first port of `resources/processes/retro.bpmn` — complete but for the
  *  class-3 agent-task marker, so it is exported for the parity diagnostic that
  *  pins the divergence to exactly that marker (and parked in PORTS below). */
@@ -133,8 +145,10 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("conformance", {
       jobType: "senior:conformance",
       prompt: { resourceId: "prompts/conformance.md", bindingType: "latest", append: "=conformanceDigest" },
-      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
-      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
+      io: agentIo("conformance", [
+        "status", "commentUrl", "slicesMet", "slicesReduced", "slicesNotVerified", "deviationsRaised",
+        "deviationsUnraised", "hasDeviations", "summary", "friction",
+      ]),
     });
     w.task("record-conformance", {
       jobType: "pr.conformance-record",
@@ -149,6 +163,7 @@ export const retroFlow: DeclarativeFlow = defineFlow(
           { source: "=false", target: "agentSlaElapsed" },
           { source: "=false", target: "preserveConformance" },
           { source: "=null", target: "agentSlaJobType" },
+          bridged("conformance"),
         ],
       },
     });
@@ -174,11 +189,10 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("synthesize", {
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
-      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
-      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
+      io: agentIo("synthesize", ["status", "summary", "pr", "branch", "processObservations", "friction"]),
     });
-    w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
-    w.task("record", { jobType: "pr.retro-record" });
+    w.task("promote-pr", { jobType: "pr.retro-promote-pr", io: { input: [bridged("synthesize")] } });
+    w.task("record", { jobType: "pr.retro-record", io: { input: [bridged("synthesize")] } });
   },
 );
 

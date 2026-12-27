@@ -101,6 +101,13 @@ Background and history: `docs/data-envelopes.md`.
   nested object the harness never reads. Derive branch names from `sliceBranchCreate`
   (`app/repoEnvelope.ts`).
 
+- Every external-agent task declares explicit `zeebe:output` mappings for its prompt's result
+  fields only: with none, the engine hoists the agent's whole completion into process scope.
+  Never read an engine-owned variable in those outputs (the agent's local value wins); do
+  counters in the `<agent>-settle` event after the task. A worker that needs
+  `io.nanobpm.agentResult` wraps itself in `withAgentResult`, because FEEL can't name it.
+  Boundary events ignore `ioMapping` outputs. See `SPEC.md` §4.
+
 ## Urban page runtime quirks
 
 - `badge` columns render for any non-empty string, so `0` shows a badge. Store `NULL`
@@ -144,7 +151,7 @@ Node is the only runtime (`node --experimental-strip-types`, `node:test`). The g
 list is `.github/workflows/ci.yml` (plus `invariants.yml` and `pr-title-lint.yml`);
 run the same `npm run …` steps locally before pushing.
 
-- Fresh clone: run `npm ci` first. Keep `.npmrc` (`allow-remote=root`), because the
+- Fresh clone: run `npm ci` first (`scripts/check.sh` does it itself when the tools are missing). Keep `.npmrc` (`allow-remote=root`), because the
   remote-tarball dependency `bpmn-auto-layout` fails with `EALLOWREMOTE` without it.
 - `nano-generated/*` is gitignored output of `urban gen`. Never commit it. Run
   `npm run gen` before running a single test file directly, because only the `npm`

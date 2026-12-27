@@ -23,10 +23,9 @@
 //   • no commit to deliver (no branch on the remote, or the branch carries nothing over base) →
 //     escalate as today (`blocked`), the only case a human is pulled in.
 //
-// The agent's self-reported `headSha` is carried for context but never GATES delivery: the
-// observable remote state is the authority in both directions — a stale/mismatched self-report
-// cannot re-block a deliverable branch, and a self-report alone (no observable branch) cannot
-// deliver anything. All GitHub I/O is injected (the canonical `fetchBranchHead` / `compareCommits` /
+// The agent's self-reported head is not an input: the observable remote state is the only authority,
+// so a stale self-report cannot re-block a deliverable branch, and a self-report alone (no observable
+// branch) cannot deliver anything. All GitHub I/O is injected (the canonical `fetchBranchHead` / `compareCommits` /
 // `listPrsForHead` / `createPullRequest`), so this stays a pure, exhaustively testable mirror of the
 // worker's pre-`blocked` reconcile — no second GitHub reconciler. Best-effort throughout: any
 // missing input, unusable transport, or lookup/create failure falls through to `blocked` — never
@@ -42,14 +41,12 @@ import { sliceBranchCreate } from "./repoEnvelope.ts";
  *  to reconcile in. `taskId` is `task.id`, which fixes the deterministic implement branch
  *  `feat/<task.id>`. `baseBranch` is the run's pinned base: only a PR targeting it is adoptable,
  *  and a reconcile-opened PR targets it. `status` is the agent's reported outcome (this module only
- *  ever acts on `blocked`). `headSha` is the agent's self-reported tip — context only, never a gate
- *  (see the module doc). */
+ *  ever acts on `blocked`). */
 export interface ReconcileBlockedFeatureInput {
   status: unknown;
   subjectKey: unknown;
   taskId: unknown;
   baseBranch?: unknown;
-  headSha?: unknown;
 }
 
 /** The reconcile resolution the worker routes on: the `featureStatus` to persist (and hand the
