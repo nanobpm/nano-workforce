@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { readDemand } from "./agentic/vocab/demand-report.ts";
-import { fetchFullVariableValue } from "./deliveryGraphProgress.ts";
+import { fetchFullVariableValue } from "./engineVariable.ts";
 import {
   createAuthenticatedEngineClient,
   engineClientConfig,

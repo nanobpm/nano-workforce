@@ -25,7 +25,7 @@
 // `feature-blocked` operator inbox via `gw-blocked`), the worker RECONCILES with the remote
 // (app/featureReconcile.ts): the agent's `feat/<task.id>` branch may be pushed and ahead of base
 // with only the PR step missing — a machine-observable, recoverable outcome the process can check
-// for itself (`agentResult` carries `branch`/`headSha`, but the remote is the authority). A
+// for itself (the remote is the only authority; the agent's self-report is not consulted). A
 // delivered branch resolves to `opened` + a PR key (adopting an existing open PR, or opening a
 // draft one from the branch) and continues to the converge path; only a run with NO commit to
 // deliver parks for a human.
@@ -121,8 +121,7 @@ const handle = async (
   let deliveredPr = str(job.variables.pr);
   let reconciled = false;
   // Issue #967: a self-reported `blocked` is reconciled against the remote BEFORE it is persisted
-  // (and routed to `feature-blocked`). The branch/headSha the agent reported ride the reserved
-  // `io.nanobpm.agentResult` envelope; the remote lookup is the authority. Only a `blocked` report
+  // (and routed to `feature-blocked`). The remote lookup is the only authority. Only a `blocked` report
   // triggers the reconcile — every other status routes untouched (no GitHub I/O).
   // Issue #1011 review: a `blocked` that is really a keyless `opened` the implement-cell could NOT
   // reconcile (stamped with KEYLESS_OPENED_SUMMARY by `reconcileImplement`) reaches here only via an
@@ -135,13 +134,6 @@ const handle = async (
   const abandonedEscalation = str(job.variables.cellResolution) === "abandon";
   const abandonedKeyless = (str(job.variables.summary) ?? "").startsWith(KEYLESS_OPENED_SUMMARY);
   if (!abandonedEscalation && !abandonedKeyless && shouldReconcileBlockedFeature(rawStatus)) {
-    // Framework-injected (`io.nanobpm.agentResult`) — read through the Record-typed seam, like the
-    // other agent-result consumers (workers/persist-escalation et al.); it is not an envelope field.
-    // biome-ignore lint/plugin: runtime/framework contract boundary for the reserved agent-result envelope
-    const vars = job.variables as Record<string, unknown>;
-    const agentResult = vars["io.nanobpm.agentResult"];
-    const headSha =
-      agentResult !== null && typeof agentResult === "object" && "headSha" in agentResult ? agentResult.headSha : undefined;
     const taskId = job.variables.task?.id;
     const res = await reconcileBlockedFeature(
       {
@@ -149,7 +141,6 @@ const handle = async (
         subjectKey: featureKey,
         taskId,
         baseBranch: job.variables.baseBranch,
-        headSha,
       },
       {
         branch: fetchBranchHead,

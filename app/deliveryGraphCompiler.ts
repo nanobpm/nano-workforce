@@ -2596,9 +2596,10 @@ function serviceBodyLines(
   const contractMetVar = nodeControlVar(el, "contractMet", reservedFlagTargets);
   const slaCheckpointVar = nodeControlVar(el, "slaCheckpoint", reservedFlagTargets);
   // Issue #1323: `<el>_slaArm` (the only way into `<el>_work`) increments this on every entry, so
-  // `<el>#<n>` names one agent-task attempt, including one cancelled by the work SLA.
+  // `<el>_task#<n>` names one agent-task attempt, including one cancelled by the work SLA. The prefix is the
+  // task's real element id: the bridge matches it against the run's owning element (issue #890).
   const workAttemptVar = nodeControlVar(el, "workAttempt", reservedFlagTargets);
-  const attemptTag = `=${feelStr(`${el}#`)} + string(${workAttemptVar})`;
+  const attemptTag = `=${feelStr(`${el}_task#`)} + string(${workAttemptVar})`;
   const taskExt = [
     "        <bpmn:extensionElements>",
     `          <zeebe:taskDefinition ${taskDefAttr} />`,

@@ -83,27 +83,6 @@ test("blocked + branch pushed and AHEAD of base + NO open PR → OPEN the PR fro
   assertEquals(created[0].draft, true, "a reconcile-opened PR is a DRAFT (the agent never vouched for it)");
 });
 
-test("the agent's self-reported headSha is NOT trusted to gate delivery: a mismatch still opens the PR from the observable branch", async () => {
-  // The observable remote state (branch exists, ahead of base) is the authority — the process checks
-  // for itself rather than trusting the agent's word in EITHER direction. A stale/mismatched
-  // self-report must never re-block a deliverable branch.
-  const res = await reconcileBlockedFeature(
-    { ...BASE, status: "blocked", headSha: "sha-stale-other" },
-    { branch: branchPushed, compare: ahead, listPrs: noPrs, createPr: createOk },
-  );
-  assertEquals(res.featureStatus, "opened");
-  assertEquals(res.prKey, "owner/repo#901");
-});
-
-test("a matching self-reported headSha also opens the PR (the reported case: branch at headSha, exitCode 0)", async () => {
-  const res = await reconcileBlockedFeature(
-    { ...BASE, status: "blocked", headSha: "sha-feature" },
-    { branch: branchPushed, compare: ahead, listPrs: noPrs, createPr: createOk },
-  );
-  assertEquals(res.featureStatus, "opened");
-  assertEquals(res.prKey, "owner/repo#901");
-});
-
 test("blocked + branch NOT pushed → escalate (no commit to deliver)", async () => {
   const res = await reconcileBlockedFeature(
     { ...BASE, status: "blocked" },

@@ -27,6 +27,7 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { compareCommits, createPullRequest, fetchBranchHead, listPrsForHead } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ReconcileImplementResult, reconcileImplement } from "../../app/implementReconcile.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 
 interface In extends Record<string, unknown> {
   subjectKey?: unknown;
@@ -105,4 +106,4 @@ const handler: AppJobHandler<In, ReconcileImplementResult> = async (job, app) =>
   return res;
 };
 
-export default retryingGithubWorker(handler);
+export default retryingGithubWorker(withAgentResult(handler));
