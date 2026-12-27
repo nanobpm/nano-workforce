@@ -46,6 +46,7 @@ export type ComputeStage = (typeof COMPUTE_STAGES)[number];
 
 const STAGE_BY_PROCESS: Record<string, ComputeStage> = {
   "plan-fanout": "plan",
+  "batch-plan": "plan",
   feature: "implement",
   "implement-cell": "implement",
   "convergence-loop": "review",

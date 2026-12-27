@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import { BaseBranchMustExistError, fetchPrCommitShas,
   prBaseRewritten,
-  prHeadRewritten, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
+  prHeadRewritten, cancelPendingAutoMerge, nativeMergeArmed, fetchDraftHold, fetchIsDraft, fetchIsDraftOrThrow, outstandingRequiredChecks, checkConclusions, fetchDefaultBranch, HARD_FAILURE_CONCLUSIONS, resetDefaultBranchCache, checkGateConclusions, hasCopilotWorkStarted, classifyBlockedCause, copilotWorkStartedSince, classifyMergeability, classifyPrLiveness, coalesceTitle, compareCommits, createPullRequest, ensureBaseBranch, ensurePromotionPr, failingCheckNames, allCheckNames, pendingCheckNames, fetchBranchHead, fetchIssueLabels, fetchIssueTitle, fetchPrFiles, fetchPrHead, fetchPrReviews, readGithubJson, isNotAPullRequestError, listOpenIssues, logExcerpt, annotationExcerpt, fetchMergeGroupFailures, fetchTrialMergeAlone, isMergeGroupFailureConclusion, restMergeView, listPrsForHead, markPullRequestReady, resolveReviewThread, THREAD_PROBE_FAILED, updateBranchRef, type GhReview, type Mergeability, type PrState } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol, type RequiredCheck } from "./mergeProtocol.ts";
 
@@ -2659,4 +2659,25 @@ test("#1777 prBaseRewritten / prHeadRewritten: unreadable timeline fails closed"
   }
   await assertRejects(() => withTokenFetch(timelineFetch(() => ({ errors: [{ message: "boom" }] })) as typeof fetch, () => prBaseRewritten("o/r", 1, "t")));
   assertEquals(await withTokenFetch(timelineFetch(() => timeline(1)) as typeof fetch, () => prBaseRewritten("o/r", 1, "")), null);
+});
+
+test("#1985: a cancelled duplicate CI run (unexpanded matrix name) does not block the merge loop", () => {
+  const rollup = [
+    { name: "test (${{ matrix.os }})", workflowName: "CI", status: "COMPLETED", conclusion: "CANCELLED", detailsUrl: "https://github.com/o/r/actions/runs/1/job/1" },
+    { name: "test (ubuntu-latest)", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://github.com/o/r/actions/runs/2/job/2" },
+  ];
+  // Derive the PrState check fields with the same helpers `fetchPrState` uses.
+  const failing = failingCheckNames(rollup);
+  const s = mergePrState({
+    mergeStateStatus: "UNSTABLE",
+    failingChecks: failing.length,
+    failingCheckNames: failing,
+    totalChecks: allCheckNames(rollup).length,
+    presentCheckNames: allCheckNames(rollup),
+    pendingCheckNames: pendingCheckNames(rollup),
+    checkGateConclusions: checkGateConclusions(rollup),
+  });
+  assertEquals(failing, [], "no failing check for fix-ci to chase");
+  assertEquals(classifyMergeability(s, protocolWith({ requiredChecks: reqChecks("test (ubuntu-latest)") })), "ready");
+  assertEquals(classifyMergeability(s), "ready");
 });

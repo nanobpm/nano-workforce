@@ -5,7 +5,7 @@
   "components": [
     {
       "type": "text",
-      "text": "This run waited for its repository lock longer than its drain timeout: another run still holds the repo (or is ahead in the queue). The run keeps its queue position while you decide.",
+      "text": "This run (or one delivery-graph step) waited for its repository lock longer than its drain timeout: another run still holds the repo (or is ahead in the queue). It keeps its queue position while you decide. Abandon ends a feature run, but skips only the timed-out step of a delivery graph.",
       "label": "Repo lock wait timed out"
     },
     {
@@ -14,7 +14,7 @@
       "label": "Resolution",
       "values": [
         { "label": "Keep waiting — re-arm the drain timeout", "value": "wait" },
-        { "label": "Abandon — leave the queue and end this run", "value": "abandon" }
+        { "label": "Abandon — leave the queue (skips a delivery-graph step)", "value": "abandon" }
       ],
       "validate": {
         "required": true

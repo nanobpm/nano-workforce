@@ -119,6 +119,9 @@ const START_DOOR_EXEMPT: Record<string, string> = {
 	// Content-addressed staging (re-submit re-stages the same digest, never dispatches): a blind
 	// retry is already safe, and the digest is server-derived so no request field carries it.
 	sequenceIssues: "stage-only, content-addressed by a server-derived digest",
+	// Never dispatches: each request plans afresh against the current issues and code, and an identical
+	// plan re-stages the same digest (issue #1291).
+	startBatch: "stage-only; each request is a fresh plan, content-addressed by a server-derived digest",
 	// Set-idempotent admission (re-submitting the identical set is a no-op) with no single key.
 	startEpicSet: "set-idempotent admission with no single request key",
 	// Operator-only release gate (#1359): each start deliberately opens a fresh gate run over the

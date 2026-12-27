@@ -464,6 +464,9 @@ export interface EvictionPorts {
    *  failing workflow (matching evidence must come from it); `head` is the head the eviction is
    *  recorded against — a runner seeing a different PR head must answer null (no verdict). */
   trialMergeAlone?(checks: readonly TrialCheck[], head: string): Promise<TrialMergeResult | null>;
+  /** Issue #2006: the queue itself already ran the trial merge (Mergify re-tested this PR alone on the
+   *  base and it failed), so its result is used as-is: the failure is ours, never a batch-mate's. */
+  failedAlone?: boolean;
   /** Append an audit row. */
   insert(row: { outcome: string; method: string; detail: string }): Promise<void>;
 }
@@ -688,7 +691,9 @@ async function evaluateEviction(
   let attribution = attributeFailure({ failures, prFiles, otherPrFiles });
   // #1472: a trial merge of this PR alone with the base disambiguates an unattributed shared-group failure.
   const real = failures.filter((f) => f.name !== EVIDENCE_FREE_CHECK);
-  if (attribution === "unattributed" && otherPrFiles.length > 0 && real.length > 0 && ports.trialMergeAlone !== undefined) {
+  if (ports.failedAlone === true && real.length > 0) {
+    attribution = disambiguateByTrialMerge("unattributed", "suite-failed");
+  } else if (attribution === "unattributed" && otherPrFiles.length > 0 && real.length > 0 && ports.trialMergeAlone !== undefined) {
     const trial = await ports.trialMergeAlone(
       real.map((f) => ({ name: f.name, workflowId: f.workflowId ?? null })),
       head,

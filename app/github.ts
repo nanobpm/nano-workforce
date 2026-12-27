@@ -13,6 +13,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
@@ -1787,7 +1788,8 @@ export interface PrState {
    *     eviction: CI failed on the speculative `merge_group` commit, the base moved, or a manual
    *     dequeue). `queuedVerdict` turns this into `evicted` → `arm-merge` re-drives the mergeable gate.
    *   • `null`  — indeterminate: not probed, no usable transport, a transport error, OR the base
-   *     branch has no native merge queue at all (a Mergify/plain-merge repo — see #556). A
+   *     branch has no native merge queue at all (a Mergify/plain-merge repo — see #556; on a Mergify
+   *     repo `app/mergifyDeparture.ts` turns an observed eviction into `false`, #2006). A
    *     perpetually-null entry on such a repo must NOT read as an eviction, so the classifier stays
    *     conservative and leaves the `landedWaitTimeout` human backstop to cover a never-lands wedge. */
   mergeQueueEntry: boolean | null;
@@ -1920,7 +1922,9 @@ function isCancelled(c: RollupEntry): boolean {
  * cancelled-rerun collapse is preserved verbatim. */
 export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   const newest = new Map<string, RollupEntry>();
-  for (const c of rollup) {
+  // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
+  // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
+  for (const c of dropCancelledDuplicateRuns(rollup)) {
     const key = gateKey(c);
     const prev = newest.get(key);
     if (prev === undefined) {
@@ -1936,6 +1940,97 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
     }
   }
   return [...newest.values()];
+}
+
+/** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
+ * (`…/actions/runs/<runId>/job/<jobId>`); `null` when unknown. */
+function workflowRunId(c: RollupEntry): string | null {
+  const m = /\/actions\/runs\/(\d+)(?:\/|$|\?)/.exec(c.detailsUrl || "");
+  return m ? m[1] : null;
+}
+
+/** True when a check name still carries an unexpanded GitHub expression (e.g.
+ * `test (${{ matrix.os }})`): the run was cancelled before its matrix expanded, so no later run can
+ * ever report under that name. */
+function isUnexpandedName(c: RollupEntry): boolean {
+  return checkKey(c).includes("${{");
+}
+
+/** Issue #1985: a CANCELLED gate left by a duplicate run of a workflow — CI started twice on one
+ * head and the concurrency group cancelled one — is not a failing check when a DIFFERENT run of the
+ * same workflow (same workflow name, event and app) on the same head succeeded. Same-name supersession
+ * is handled by the gate collapse; this covers the cancelled run whose gate name no later run reuses
+ * (a matrix cancelled before expansion). A cancelled gate is dropped only when the duplicate is
+ * provable: a DIFFERENT known run of the workflow (run id parsed from `detailsUrl`) succeeded as a
+ * whole (every job passed), or, when a compared run id is unknown, its name is an unexpanded
+ * expression. A cancelled run with no fully successful sibling run is kept, so it still reads as
+ * failing. Whole-run success is judged on the ORIGINAL rollup, not the collapsed gates, so a failed
+ * job superseded in the collapse by a newer run's job of the same name still marks its run red.
+ * The green sibling must be newer or overlapping: a run that finished before the cancelled job
+ * started cannot have superseded it, so it clears nothing (timeless shapes stay eligible). */
+function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
+  const workflowKey = (c: RollupEntry): string | null =>
+    c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
+  const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
+  // A workflow run is green only when EVERY one of its jobs passed: one job's SUCCESS proves nothing
+  // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
+  // which an unexpanded-name cancellation is the duplicate under test and so not counted against it.
+  const groups = new Map<string, Map<string | null, boolean>>();
+  // Latest completion per (workflow, run): a sibling that ended before the cancellation began is older.
+  const runEnd = new Map<string, number>();
+  const endKey = (k: string, run: string | null) => `${k}\u0000${run ?? ""}`;
+  // Earliest job start per known run: the WORKFLOW run's start, since a delayed dependent/matrix
+  // job starts long after its run began and would otherwise reject an overlapping sibling.
+  const runStart = new Map<string, number>();
+  // Gate names each run reported: an expanded cancelled gate is only replaced by the same gate.
+  const runNames = new Map<string, Set<string>>();
+  const startOf = (c: RollupEntry): number => {
+    const t = c.startedAt || c.createdAt;
+    const ms = t ? Date.parse(t) : Number.NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  for (const c of rollup) {
+    const k = workflowKey(c);
+    if (k === null) continue;
+    const byRun = groups.get(k) ?? new Map<string | null, boolean>();
+    byRun.set(workflowRunId(c), false);
+    groups.set(k, byRun);
+    const ek = endKey(k, workflowRunId(c));
+    runEnd.set(ek, Math.max(runEnd.get(ek) ?? 0, runOrder(c)));
+    const st = startOf(c);
+    if (st > 0) runStart.set(ek, Math.min(runStart.get(ek) ?? st, st));
+    const names = runNames.get(ek) ?? new Set<string>();
+    names.add(checkKey(c));
+    runNames.set(ek, names);
+  }
+  // A group is green iff it has at least one counted job and all counted jobs passed.
+  for (const [k, byRun] of groups) {
+    for (const run of byRun.keys()) {
+      const counted = rollup.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      byRun.set(run, counted.length > 0 && counted.every(passed));
+    }
+  }
+  return rollup.filter((c) => {
+    if (!isCancelled(c)) return true;
+    const k = workflowKey(c);
+    const groupRuns = k === null ? undefined : groups.get(k);
+    if (!groupRuns || k === null) return true;
+    const run = workflowRunId(c);
+    const start = run === null ? startOf(c) : (runStart.get(endKey(k, run)) ?? startOf(c));
+    // Only a sibling that was still running (or finished) at/after c started can be its duplicate.
+    const byRun = new Map([...groupRuns].filter(([g]) => {
+      const end = runEnd.get(endKey(k, g)) ?? 0;
+      return start === 0 || end === 0 || end >= start;
+    }));
+    // A different KNOWN run of the workflow fully succeeded: c is the cancelled duplicate. An expanded
+    // gate needs that run to report the SAME gate; only an unexpanded name has no possible replacement.
+    const name = checkKey(c);
+    const replaces = (g: string | null) => isUnexpandedName(c) || (runNames.get(endKey(k, g))?.has(name) ?? false);
+    if (run !== null && [...byRun].some(([g, green]) => green && g !== null && g !== run && replaces(g))) return false;
+    // Unexpanded-name fallback, only when a compared run id is unknown (known equal ids are one run).
+    if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
+    return true;
+  });
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
@@ -3617,6 +3712,17 @@ export function isMergifyQueueCheck(name: string): boolean {
 
 const SETTLED_OK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED"]);
 
+/** Issue #1997 (tier 1 of #129, shift-left): does this head carry a red REQUIRED check? Derived from
+ *  the same verdicts `classifyMergeability` gates a merge on — a red declared/GitHub-required check
+ *  (`requiredChecksVerdict` → `blocked`) or a GitHub `BLOCKED` whose cause is a failing check — but
+ *  evaluated ahead of the draft verdict, because a wave's slice PRs are still first-push drafts when
+ *  the trial runs. Such a head is a per-PR defect its own convergence loop fixes (`senior:fix-ci`),
+ *  so it stays out of the D3 trial merge, which then only sees individually-green heads. */
+export function headHasRedRequiredChecks(state: PrState, protocol?: MergeProtocol): boolean {
+  if (requiredChecksVerdict(state, protocol) === "blocked") return true;
+  return state.mergeStateStatus === "BLOCKED" && classifyBlockedCause(state) === "checks";
+}
+
 /** Issue #951: is this BLOCKED PR merely waiting for the repo's declared `mergify-queue` land step?
  * True only when the protocol lands via `mergify-queue`, checks are enumerable and settled (none
  * failing, none pending), and every non-SUCCESS/SKIPPED check is a Mergify queue check at NEUTRAL —
@@ -4595,14 +4701,20 @@ function isEpicBranch(branch: string): boolean {
 /** Resolve the head commit SHA of `branch` on `repo`, or `null` when the branch does not exist
  * (a 404 from the git-ref endpoint). Throws on a transport failure OR a malformed 2xx body (no
  * `object.sha`) — only an explicit 404 proves absence. */
-async function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
+function branchHeadSha(repo: string, branch: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
+  return fetchRefSha(repo, `heads/${branch}`, token, timeoutMs, signal);
+}
+
+/** The SHA a git ref (without its `refs/` prefix) points at, or `null` on a confirmed 404. Throws on a
+ * missing transport, a transport failure or a malformed body. */
+export async function fetchRefSha(repo: string, ref: string, token: string, timeoutMs?: number, signal?: AbortSignal): Promise<string | null> {
   // Percent-encode each ref SEGMENT (git permits `#`, `?`, spaces, etc. in a branch name) while
   // preserving the `/` separators that git uses for hierarchical refs (`feat/x`). Interpolating the
   // raw name would, in the direct `fetch` URL, let a `#` start a fragment (and `?` a query) — the
   // path is truncated, the wrong ref (or a 404) is read, and the no-progress guard fails open. gh
   // api receives the same already-encoded path.
-  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
-  const apiPath = `repos/${repo}/git/ref/heads/${encodedBranch}`;
+  const encodedRef = ref.split("/").map(encodeURIComponent).join("/");
+  const apiPath = `repos/${repo}/git/ref/${encodedRef}`;
   if (await useGh()) {
     try {
       // A bounded caller's `timeoutMs` kills a hung gh child; a kill is a non-404 failure → throws.
@@ -6066,6 +6178,104 @@ export function isMergeGroupFailureConclusion(conclusion: string | null | undefi
   return conclusion === "failure" || conclusion === "timed_out";
 }
 
+type QueueFailureReader = (path: string, raw?: boolean) => Promise<string | null>;
+
+/** The ONE transport for merge-queue failure evidence (native merge groups and Mergify batches). */
+function queueFailureReader(token: string): QueueFailureReader {
+  return async (path, raw = false) => {
+    if (await useGh()) {
+      const opts = { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 };
+      try {
+        return await runGh(["api", path], opts);
+      } catch (err) {
+        // Newer `gh` refuses to print a response holding ANSI escapes (every Actions job log) without
+        // this flag, which older versions reject as unknown — so opt in only when gh asks for it.
+        if (!(err instanceof Error) || !err.message.includes("--allow-escape-sequences")) throw err;
+        return await runGh(["api", "--allow-escape-sequences", path], opts);
+      }
+    }
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.fetch-merge-group-failures",
+      headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    return await r.text();
+  };
+}
+
+/** One failed job's evidence: its failure annotations plus the error-bearing part of its log ("" when
+ *  neither is readable). */
+async function jobFailureEvidence(get: QueueFailureReader, repo: string, jobId: number | string | undefined): Promise<string> {
+  // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
+  // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
+  // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
+  const parts: string[] = [];
+  // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
+  // the evidence already read from earlier pages.
+  const all: unknown[] = [];
+  for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
+    let batch: unknown;
+    try {
+      const text = await get(`repos/${repo}/check-runs/${jobId}/annotations?per_page=100&page=${page}`);
+      if (text === null) break;
+      batch = JSON.parse(text);
+    } catch {
+      break;
+    }
+    if (!Array.isArray(batch)) break;
+    all.push(...batch);
+    if (batch.length < 100) break;
+  }
+  // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
+  // display limit must not be dropped (display clipping happens at the audit/prompt layer).
+  const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
+  if (ann !== "") parts.push(ann);
+  try {
+    const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${jobId}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
+    if (log !== "") parts.push(log);
+  } catch {
+    // best-effort: the check name alone still drives the decision
+  }
+  return parts.join("\n");
+}
+
+/** Issue #2006: the evidence behind a MERGIFY eviction. The failing checks ran on Mergify's draft batch
+ * PR, so they are read by the job links Mergify reports — never from this PR's head. A check without a
+ * readable Actions job of THIS repo keeps its name with an empty excerpt: it still counts. */
+export async function fetchLinkedCheckFailures(
+  repo: string,
+  checks: readonly { name: string; url?: string }[],
+  token: string,
+): Promise<{ name: string; excerpt: string; url?: string; workflowId?: string }[]> {
+  const get = queueFailureReader(token);
+  const workflows = new Map<string, string | null>();
+  const workflowOf = async (runId: string): Promise<string | null> => {
+    const known = workflows.get(runId);
+    if (known !== undefined) return known;
+    let id: string | null = null;
+    try {
+      const run: unknown = JSON.parse((await get(`repos/${repo}/actions/runs/${runId}`)) ?? "null");
+      const wf = typeof run === "object" && run !== null ? Reflect.get(run, "workflow_id") : null;
+      if (typeof wf === "number") id = String(wf);
+    } catch {
+      // best-effort: without it only the trial-merge refinement is unavailable
+    }
+    workflows.set(runId, id);
+    return id;
+  };
+  const out: { name: string; excerpt: string; url?: string; workflowId?: string }[] = [];
+  for (const { name, url } of checks) {
+    const m = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)(?:[?#].*)?$/.exec(url ?? "");
+    const own = m !== null && m[1].toLowerCase() === repo.toLowerCase() ? m : null;
+    const excerpt = own === null ? "" : await jobFailureEvidence(get, repo, own[3]);
+    const workflowId = own === null ? null : await workflowOf(own[2]);
+    if (excerpt === "") console.warn(`[merge-group] ${repo} Mergify check ${name}: failure evidence unavailable`);
+    out.push({ name, excerpt, ...(url !== undefined ? { url } : {}), ...(workflowId !== null ? { workflowId } : {}) });
+  }
+  return out;
+}
+
 /** The failing checks of the newest failed merge group run since `since` that is THIS PR's own
  * group (`gh-readonly-queue/<base>/pr-<N>-…`, issue #1391). A failure that cannot be associated with
  * this PR's enqueue answers `null` (unknown) — never a repository-wide fallback: an unrelated group's
@@ -6077,16 +6287,7 @@ export async function fetchMergeGroupFailures(
   since: string | null,
   token: string,
 ): Promise<{ failures: { name: string; excerpt: string; url?: string; workflowId?: string }[]; group: string; complete: boolean } | null> {
-  const get = async (path: string, raw = false): Promise<string | null> => {
-    if (await useGh()) return await runGh(["api", path], { site: "github.fetch-merge-group-failures", timeoutMs: 30_000 });
-    if (!token) return null;
-    const r = await githubFetch(`https://api.github.com/${path}`, { site: "github.fetch-merge-group-failures",
-      headers: { authorization: `Bearer ${token}`, accept: raw ? "application/vnd.github.raw" : "application/vnd.github+json" },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!r.ok) throw await githubHttpErrorFrom(r);
-    return await r.text();
-  };
+  const get = queueFailureReader(token);
   // Page through EVERY merge-group run since the enqueue (a fixed repository-wide page could hide
   // this PR's group behind newer unrelated failures), keeping the failed ones — `failure` AND
   // `timed_out`: a group whose required check keeps timing out is an eviction too — AND the still
@@ -6132,37 +6333,7 @@ export async function fetchMergeGroupFailures(
     for (const job of jobs) {
       if (job.conclusion === null || job.conclusion === undefined) complete = false;
       if (!isMergeGroupFailureConclusion(job.conclusion) || !job.name) continue;
-      // Evidence (issue #1433): the job's check-run annotations (readable as soon as THAT job
-      // completes — a job id is its check-run id) plus its own log. An empty result is "evidence
-      // unavailable", never "names nobody": attribution then stays `unattributed` (counted).
-      const parts: string[] = [];
-      // Per-page best-effort: a later page that fails or is malformed stops pagination but keeps
-      // the evidence already read from earlier pages.
-      const all: unknown[] = [];
-      for (let page = 1; page <= MERGE_GROUP_ANNOTATION_MAX_PAGES; page++) {
-        let batch: unknown;
-        try {
-          const text = await get(`repos/${repo}/check-runs/${job.id}/annotations?per_page=100&page=${page}`);
-          if (text === null) break;
-          batch = JSON.parse(text);
-        } catch {
-          break;
-        }
-        if (!Array.isArray(batch)) break;
-        all.push(...batch);
-        if (batch.length < 100) break;
-      }
-      // Attribution reads EVERY fetched failure annotation (no line cap): a culprit line past the
-      // display limit must not be dropped (display clipping happens at the audit/prompt layer).
-      const ann = annotationExcerpt(JSON.stringify(all), Number.POSITIVE_INFINITY);
-      if (ann !== "") parts.push(ann);
-      try {
-        const log = logExcerpt((await get(`repos/${repo}/actions/jobs/${job.id}/logs`, true)) ?? "", Number.POSITIVE_INFINITY);
-        if (log !== "") parts.push(log);
-      } catch {
-        // best-effort: the check name alone still drives the decision
-      }
-      const excerpt = parts.join("\n");
+      const excerpt = await jobFailureEvidence(get, repo, job.id);
       if (excerpt === "") console.warn(`[merge-group] ${repo} ${group} job ${job.name}: failure evidence unavailable (no annotations, empty log)`);
       failures.push({
         name: job.name,
@@ -6402,7 +6573,8 @@ function dropPassingSubtestHeadings(lines: string[]): string[] {
  * error-bearing line keeps `context` following lines, so a multiline diagnostic (e.g.
  * check-migrations' header line followed by `prefix … is used by …: <files>`) keeps its evidence. */
 export function logExcerpt(log: string, max = 25, context = 3): string {
-  const raw = log
+  // ANSI colours would split the file names attribution matches on.
+  const raw = stripVTControlCharacters(log)
     .split(/\r?\n/)
     .map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""))
     .filter((l) => l.trim() !== "" && !l.startsWith("##[group]") && !l.startsWith("##[endgroup]"));

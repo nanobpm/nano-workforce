@@ -100,7 +100,7 @@ test("BASIC: the Falcon WebSocket upgrade carries the Authorization header", asy
   const stub = await falconStub();
   let client: ReturnType<typeof createAuthenticatedEngineClient>["client"] | undefined;
   try {
-    // Built inside the try: a constructor throw must still close the stub, or the file hangs to its timeout.
+    // Created inside the try: a throwing constructor must still close the stub, or the file hangs.
     client = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: STRATEGY_ENVS.BASIC }).client;
     client.createJobWorker({ jobType: "falcon-auth-probe", jobHandler: (job) => job.complete() });
     const deadline = Date.now() + 10_000;
@@ -113,22 +113,41 @@ test("BASIC: the Falcon WebSocket upgrade carries the Authorization header", asy
   }
 });
 
+const AUTH_KEYS = [...Object.values(STRATEGY_ENVS).flatMap((e) => Object.keys(e)), "CAMUNDA_BEARER_TOKEN"];
+const BLANK_AUTH = Object.fromEntries(AUTH_KEYS.map((k) => [k, ""]));
+
+/** Run `fn` with every auth variable of the host's environment replaced by `env`'s (absent = unset). */
+function withAmbientAuth(env: Record<string, string>, fn: () => void): void {
+  const saved = AUTH_KEYS.map((k) => ({ k, v: process.env[k] }));
+  const set = (k: string, v: string | undefined) => {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  };
+  try {
+    for (const k of AUTH_KEYS) set(k, env[k]);
+    fn();
+  } finally {
+    for (const { k, v } of saved) set(k, v);
+  }
+}
+
 for (const [strategy, env] of Object.entries(STRATEGY_ENVS)) {
-  test(`${strategy}: a blank ambient auth variable never shadows the explicitly resolved config`, () => {
-    const keys = [...Object.values(STRATEGY_ENVS).flatMap((e) => Object.keys(e)), "CAMUNDA_BEARER_TOKEN"];
-    const saved = new Map(keys.map((k) => [k, process.env[k]]));
-    try {
-      for (const k of keys) process.env[k] = "";
-      const { client, auth } = createAuthenticatedEngineClient({ restAddress: REST, env });
-      assertEquals(auth.strategy, strategy);
-      assertEquals(client.getConfig().auth.strategy, strategy);
-    } finally {
-      for (const [k, v] of saved) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    }
-  });
+  // The blank can sit in the ambient environment, in an explicit `env`, or in the ambient
+  // environment that IS the source (production: no `env` option).
+  const sources = {
+    "ambient, beside an explicit env": { ambient: BLANK_AUTH, opts: { env } },
+    "in the explicit env": { ambient: {}, opts: { env: { ...BLANK_AUTH, ...env } } },
+    "in the ambient env the config derives from": { ambient: { ...BLANK_AUTH, ...env }, opts: {} },
+  };
+  for (const [where, { ambient, opts }] of Object.entries(sources)) {
+    test(`${strategy}: a blank auth variable (${where}) never shadows the resolved config`, () => {
+      withAmbientAuth(ambient, () => {
+        const { client, auth } = createAuthenticatedEngineClient({ restAddress: REST, ...opts });
+        assertEquals(auth.strategy, strategy);
+        assertEquals(client.getConfig().auth.strategy, strategy);
+      });
+    });
+  }
 }
 
 test("the selected worker transport is summarised, logged on change, and reported on /app/api/version", () => {

@@ -177,6 +177,12 @@ function admitFetch(state: AdmitGithubState) {
         return Promise.resolve(json({ id: list.length }, 201));
       }
     }
+    // GET /repos/{repo}/issues/{n}/sub_issues → the native sub-issue listing (issue #1954: the
+    // pre-plan discovery worker). Hermetic suites model an undecomposed epic → `[]`; a 404 here would
+    // (correctly) fail discovery closed, since an unreadable listing is never "no children".
+    if (method === "GET" && /^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/sub_issues$/.test(path)) {
+      return Promise.resolve(json([]));
+    }
     // GET /user → the viewer login (issue #1349).
     if (method === "GET" && path === "/user") {
       if (state.viewerLogin === undefined) return Promise.resolve(new Response("Not Found", { status: 404 }));

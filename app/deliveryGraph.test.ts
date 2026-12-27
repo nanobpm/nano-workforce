@@ -566,7 +566,7 @@ test("invalid-fact-name: an agent emit named `slaCheckEvery` is rejected — it 
   assertEquals(hasCode(errs, "invalid-fact-name").path, "nodes[0].emits[0].name", "an agent emitting 'slaCheckEvery' is rejected");
 });
 
-for (const name of ["agentSlaExpired", "agentSlaReason"]) {
+for (const name of ["agentSlaExpired", "agentSlaReason", "agentSlaCheckpoint", "resumeFromCheckpoint"]) {
   test(`invalid-fact-name: an agent emit named \`${name}\` is rejected — the SLA check's result would satisfy it (issue #1016)`, () => {
     const errs = validateDeliveryGraph({
       nodes: [{ id: "a", kind: "agent", agent: { jobType: "j" }, emits: [{ name, type: "string" }] }],
@@ -3762,8 +3762,12 @@ test("#1083 still rejected: mixed leaves (a nested-arm tail beside an always-fir
   assert(errors.some((e) => e.message.includes("terminal nodes mix")), JSON.stringify(errors));
 });
 
+test("issue #1323 review: the compiler-owned pushEvidenceAttempt tag is a reserved agent fact name", () => {
+  assert(reservedDeliveryFactNames("agent").includes("pushEvidenceAttempt"));
+});
+
 test("the #1201 PR-reconcile inputs are reserved agent fact names", () => {
-  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued"]) {
+  for (const n of ["prReconcileRepo", "prReconcileBase", "prReconcileBranch", "prReconcileNode", "prReconcileContinued", "prReconcileAttempt"]) {
     assert(reservedDeliveryFactNames("agent").includes(n), `${n} is reserved`);
   }
 });

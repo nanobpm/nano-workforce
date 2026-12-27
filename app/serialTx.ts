@@ -12,10 +12,45 @@ interface TxCapable<H> {
   tx<T>(fn: (t: H) => Promise<T>): Promise<T>;
 }
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
 let tail: Promise<unknown> = Promise.resolve();
+/** Marks the async context of a {@link serialSection} body (PR #1981 review). */
+const inSection = new AsyncLocalStorage<boolean>();
+/** Whether the current async context runs inside a {@link serialSection} body, i.e. HOLDS the
+ *  process-wide queue: such a body must never wait for work that itself needs the queue. */
+export function holdsSerialQueue(): boolean {
+  return inSection.getStore() === true;
+}
+
+/** Open `serialTx` transactions and a counter bumped whenever one opens or closes (PR #1981 review). */
+let txOpen = 0;
+let txGen = 0;
+/** A stamp of the shared connection's transaction window: a read is COMMITTED-only when no `serialTx`
+ *  was open at its start and none opened or closed before it ended ({@link readWasCommitted}). */
+export interface TxStamp {
+  open: number;
+  gen: number;
+}
+export function txStamp(): TxStamp {
+  return { open: txOpen, gen: txGen };
+}
+/** Whether a read that started at `start` and ends now can only have seen committed state. */
+export function readWasCommitted(start: TxStamp): boolean {
+  return start.open === 0 && txOpen === 0 && txGen === start.gen;
+}
 
 export function serialTx<H, T>(src: TxCapable<H>, fn: (t: H) => Promise<T>): Promise<T> {
-  const run = tail.then(() => src.tx(fn));
+  const run = tail.then(async () => {
+    txOpen++;
+    txGen++;
+    try {
+      return await src.tx(fn);
+    } finally {
+      txOpen--;
+      txGen++;
+    }
+  });
   // Keep the queue alive past a failed transaction (its error is surfaced to its own caller only).
   tail = run.catch(() => undefined);
   return run;
@@ -36,7 +71,7 @@ export function serialSync<T>(fn: () => T): Promise<T> {
  *  handler's suspended transaction (issue #1139 review). Must not call `serialTx`/`serialSync`
  *  inside (deadlock), and must not perform slow external I/O (it blocks every writer). */
 export function serialSection<T>(fn: () => Promise<T>): Promise<T> {
-  const run = tail.then(() => fn());
+  const run = tail.then(() => inSection.run(true, fn));
   tail = run.catch(() => undefined);
   return run;
 }

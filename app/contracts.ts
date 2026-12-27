@@ -185,8 +185,8 @@ export const ENV_CONTRACTS = {
     name: "NANO_PR_MAX_ADVERSARIAL_PASSES",
     owner: "app/serviceConfig.ts",
     semantics:
-      "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. 0 disables the stage.",
-    default: "1",
+      "Maximum local adversarial-review agent passes per convergence round before the round parks for a Copilot review (#844); non-blank findings re-dispatch review-round. Off by default (0, #883); set it to 1 or more to opt in.",
+    default: "0",
   },
   NANO_PR_ADVERSARIAL_ROUNDS: {
     category: "env",
@@ -309,6 +309,14 @@ export const ENV_CONTRACTS = {
     semantics:
       "How often the poller starts a friction sweep when `NANO_FRICTION_REPO` is set (ISO-8601 duration, or an `R/P…` cycle whose period is used), parsed with the canonical `isoDurationToMs` (issue #1100). A malformed or zero value falls back to the default.",
     default: "PT12H",
+  },
+  NANO_FRICTION_MAX_LAG: {
+    category: "env",
+    name: "NANO_FRICTION_MAX_LAG",
+    owner: "app/friction.ts",
+    semantics:
+      "Bounded friction-sweep lag (issue #2030, ISO-8601 duration): when the sweep watermark lags `now` by more than this, the next sweep advances it to `now − NANO_FRICTION_INTERVAL` before collecting, records the skipped range on its sweep row and surfaces it in `nwf status` and the sweep summary. A malformed or zero value falls back to the default.",
+    default: "PT48H",
   },
   NANO_FRICTION_MIN_OCCURRENCES: {
     category: "env",
@@ -561,7 +569,31 @@ export const ENV_CONTRACTS = {
     owner: "app/agentSla.ts",
     semantics:
       "Per-job-type agent SLA default for `senior:feature` (implement-cell) jobs (issue #1336, ISO-8601 duration, capped at PT8H). Beats the global NANO_PR_AGENT_SLA_TIMEOUT for the implement job only; an explicit per-run `agentSlaTimeout` or a size label still wins. Seeded as `implementAgentSlaTimeout` (feature.ts, plan.ts) and mapped into the implement-cell's `agentSlaTimeout`. A malformed value falls back to the default.",
-    default: "PT3H",
+    default: "PT6H",
+  },
+  NANO_PR_AGENT_CEILINGS: {
+    category: "env",
+    name: "NANO_PR_AGENT_CEILINGS",
+    owner: "app/agentSla.ts",
+    semantics:
+      "Per-job-type agent ceilings (issue #891): comma/space separated `<job type>=<ISO-8601 duration>` entries (e.g. `senior:plan=PT3H,senior:pr-review=PT90M`), each capped at PT8H. A listed type uses its entry instead of the global NANO_PR_AGENT_SLA_TIMEOUT (and, for `senior:feature`, instead of NANO_PR_AGENT_SLA_TIMEOUT_FEATURE); an explicit per-run `agentSlaTimeout` still wins. A malformed entry is ignored.",
+    default: "",
+  },
+  NANO_PR_AGENT_QUEUE_LIMIT: {
+    category: "env",
+    name: "NANO_PR_AGENT_QUEUE_LIMIT",
+    owner: "app/agentBudgets.ts",
+    semantics:
+      "Queue budget for an agent job (issue #891, ISO-8601 duration): how long it may wait for a worker before the app raises a capacity escalation. The job is never cancelled. Read on every sweep, so a restart applies it to jobs already waiting. A malformed or zero value falls back to the default.",
+    default: "PT1H",
+  },
+  NANO_PR_AGENT_PROGRESS_LIMIT: {
+    category: "env",
+    name: "NANO_PR_AGENT_PROGRESS_LIMIT",
+    owner: "app/agentBudgets.ts",
+    semantics:
+      "Progress budget for a claimed agent job (issue #891, ISO-8601 duration): how long it may go without transcript activity or a new WIP checkpoint, or repeat the same tool calls with the same results, before it escalates as no progress. Lease renewals are not progress. A malformed or zero value falls back to the default.",
+    default: "PT30M",
   },
   NANO_CAPS_WAIT_TIMEOUT: {
     category: "env",
@@ -687,6 +719,13 @@ export const ENV_CONTRACTS = {
     owner: "app/engineAuth.ts",
     semantics:
       "Audience claim requested for the minted access token; the SDK default applies when unset.",
+  },
+  CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS: {
+    category: "env",
+    name: "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS",
+    owner: "app/engineAuth.ts",
+    semantics:
+      "oca-js HTTP retry budget, read by the SDK itself (nwf never sets it). Named only by app/engineAuth.test.ts as an ambient key that must NOT reach a client built with an explicit env.",
   },
   CAMUNDA_TRANSPORT: {
     category: "env",
@@ -831,6 +870,14 @@ export const WIRE_CONTRACTS = {
       "Set/batch admission payload POSTed to /actions/start/epic-set (issue #292, slice S2). Submits a whole set of epics plus the inter-epic dependency edges between them in one all-or-nothing call. Each `epics[]` member carries the same per-epic admission inputs as PlanStart (issue|url + baseBranch + allowSharedBase/confirmDefaultBase); each `deps[]` edge declares `consumer` waits for `producer`'s published { package, capabilityRef } capability, both endpoints naming epics in the set. Declared in openapi.yaml as EpicSetStart. S2 admits + STAGES the set into its own FK-free `admitted_epics` / `admitted_plan_deps` (043) — it writes NEITHER `plans` NOR `plan_deps`; slice S3 (lowering) reads that staging to materialize the durable graph, and S4 (visibility) builds on it — consume this ONE shape, do not re-declare a synonym.",
     shape:
       '{ epics: Array<{ issue|url: string, baseBranch: string, allowSharedBase?: boolean, confirmDefaultBase?: boolean }>, deps?: Array<{ consumer: string, producer: string, package: string, capabilityRef: string }> }',
+  },
+  "X-Nano-Agent-Id": {
+    category: "wire",
+    name: "X-Nano-Agent-Id",
+    owner: "app/declaredAgent.ts (parseDeclaredAgent, consumer); nanobpm/nano-coder (producer)",
+    semantics:
+      "The OPTIONAL declared agent id request header (issue #2024), e.g. `nano-coder:release-steward`. A self-declared CLAIM, never a credential: recorded as its own `declaredAgent` field on submits (run_submitters.declared_agent), escalation answers (task_completions.declared_agent) and operator commands (operator_actions), shown as 'agent (declared)', and named on GitHub comments nwf posts because of the request. It never fills or overrides `submittedBy`/`answeredBy` and never affects authorization, operator checks, escalation ownership or whether an acceptance counts. An invalid value is ignored with a log warning and never fails the request. Consume this ONE header — do not re-declare a synonym.",
+    shape: "X-Nano-Agent-Id: <1-128 chars of [A-Za-z0-9._:/@-]>",
   },
   "world.checkpoint": {
     category: "wire",

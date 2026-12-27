@@ -1,6 +1,6 @@
 {
   "name": "@nanobpm/nano-workforce",
-  "version": "0.345.0",
+  "version": "0.356.2",
   "description": "Nano Workforce — an Agent Graph Orchestration application for Agentic SDLC: durable BPMN processes that coordinate a graph of AI agents across the software delivery lifecycle.",
   "type": "module",
   "main": "main.ts",
@@ -34,6 +34,8 @@
     "prestart": "urban gen",
     "start": "node --experimental-strip-types main.ts",
     "purge": "node --experimental-strip-types scripts/purge-db.ts",
+    "prepack": "node --experimental-strip-types scripts/pack-deps.ts --write-shrinkwrap",
+    "postpack": "node --experimental-strip-types scripts/pack-deps.ts --clean-shrinkwrap",
     "upgrade": "node --experimental-strip-types scripts/upgrade-from-pack.ts",
     "check": "urban check",
     "typecheck": "tsc --noEmit",
@@ -61,6 +63,7 @@
     "sync:nav:check": "node --experimental-strip-types scripts/sync-nav.ts --check",
     "gen:mcp-bodies": "node --experimental-strip-types scripts/inline-mcp-bodies.ts",
     "check:mcp-bodies": "node --experimental-strip-types scripts/inline-mcp-bodies.ts --check",
+    "check:pack-deps": "node --experimental-strip-types scripts/pack-deps.ts --check",
     "sync:mcp-curated": "node --experimental-strip-types scripts/sync-mcp-curated.ts",
     "sync:mcp-curated:check": "node --experimental-strip-types scripts/sync-mcp-curated.ts --check",
     "gen:cockpit-browser": "node --experimental-strip-types scripts/build-cockpit-browser.ts",
@@ -80,12 +83,13 @@
     "@camunda8/orchestration-cluster-api": "11.0.0-alpha.78",
     "@nanobpm/agentic": "^0.16.1",
     "@nanobpm/urban": "^0.113.2",
-    "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz"
+    "bpmn-auto-layout": "https://github.com/jwulf/bpmn-auto-layout/releases/download/nano-uncapped-routing-25251a2/bpmn-auto-layout-2.0.0-alpha.2.tgz",
+    "marked": "^18.4.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.11",
-    "@nanobpm/engine-wasm": "0.29.0",
-    "@nanobpm/urban-testkit": "^1.14.5",
+    "@nanobpm/engine-wasm": "0.30.0",
+    "@nanobpm/urban-testkit": "1.14.5",
     "@nanobpm/workflow": "^0.20.0",
     "@semantic-release/changelog": "^7.0.0",
     "@semantic-release/exec": "^7.1.0",
@@ -99,7 +103,7 @@
     "yaml": "^2.9.0"
   },
   "overrides": {
-    "@nanobpm/engine-wasm": "0.29.0",
+    "@nanobpm/engine-wasm": "0.30.0",
     "@semantic-release/npm": "^13.1.5",
     "bpmn-auto-layout": "$bpmn-auto-layout"
   }

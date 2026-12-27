@@ -149,6 +149,7 @@ test("record-wave retries the same wave when a task is still pending", async () 
     runTrialMerge: false,
     trialMergeWave: 1,
     trialMergeSkipReason: "wave-still-pending",
+    trialMergeRedHeads: [],
     openedPrs: [],
   });
   assertEquals((planUpdates[0].patch as Record<string, unknown>).gate_wave, 1);
@@ -670,4 +671,60 @@ test("record-wave retains a replanned slice's draft PR and delta without handing
   assertEquals(out.openedPrs, []);
   const deltas = await app.data.table("plan_task_deltas", "id").find({ plan_key: "o/r#1419d" });
   assertEquals(deltas.length, 1);
+});
+
+// Issue #1997: a head with a red required check never enters the D3 trial merge; it still converges.
+import { makeHandler } from "./worker.ts";
+import type { PrState } from "../../app/github.ts";
+
+function headState(red: boolean): PrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: red ? "BLOCKED" : "CLEAN",
+    failingChecks: red ? 1 : 0,
+    failingCheckNames: red ? ["build"] : [],
+    totalChecks: 1,
+    presentCheckNames: ["build"],
+    pendingCheckNames: [],
+    checkGateConclusions: { build: [red ? "FAILURE" : "SUCCESS"] },
+    isDraft: true,
+    headRefOid: "h",
+  };
+}
+
+async function runWave(redPrs: number[], prs: number[]) {
+  const restore = installGithubStub("gh-merge");
+  try {
+    const rows: Row[] = prs.map((n, i) => ({ id: i + 1, plan_key: "owner/repo#1997", task_id: `t${n}`, status: "pending", wave: 0 }));
+    const { app } = fakeApp(rows);
+    const h = makeHandler({ fetchHeadState: (_repo, n) => Promise.resolve(headState(redPrs.includes(Number(n)))) });
+    return await h({
+      variables: {
+        planKey: "owner/repo#1997",
+        currentWave: 0,
+        waveCount: 1,
+        waveTasks: prs.map((n) => ({ id: `t${n}` })),
+        waveResults: prs.map((n) => ({ status: "opened", pr: `owner/repo#${n}` })),
+      },
+    } as any, app as any) as Record<string, unknown>;
+  } finally {
+    restore();
+  }
+}
+
+test("record-wave keeps red-required-check heads out of the trial merge (issue #1997)", async () => {
+  const out = await runWave([2], [1, 2, 3]);
+  assertEquals(out.runTrialMerge, true);
+  assertEquals((out.waveOpenHeads as { prNumber: number }[]).map((h) => h.prNumber), [1, 3]);
+  assertEquals((out.trialMergeRedHeads as { prNumber: number }[]).map((h) => h.prNumber), [2]);
+  // The red head still converges, where its own loop routes it to fix-ci.
+  assertEquals((out.openedPrs as { prKey: string }[]).length, 3);
+});
+
+test("record-wave skips the trial when fewer than two green heads remain (issue #1997)", async () => {
+  const out = await runWave([2], [1, 2]);
+  assertEquals(out.runTrialMerge, false);
+  assertEquals(out.trialMergeSkipReason, "red-required-checks");
+  assertEquals((out.waveOpenHeads as { prNumber: number }[]).map((h) => h.prNumber), [1]);
 });

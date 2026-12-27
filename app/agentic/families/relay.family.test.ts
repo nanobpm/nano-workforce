@@ -1706,3 +1706,24 @@ test("#1874 an unscoped reconcile rejection is debug inside the grace window and
   assertEquals(correlation.count(), 1, "a rejection never releases the stream");
   service.teardown();
 });
+
+test("#891: relayed output is recorded as progress of the job, under the worker instance that relayed it", () => {
+  const registry = new ConnectionRegistry();
+  const hub = capturingHub();
+  const seen: unknown[][] = [];
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: undefined,
+    log: noopLog(),
+    correlation: () => new CorrelationRegistry(),
+    instanceForConnection: () => "worker-1",
+    progress: { observe: (...args) => void seen.push(args) },
+    now: () => "2026-01-01T00:00:00.000Z",
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-1", "4811"), 1, "hello"), p.conn);
+  hub.handler?.(produce("not-a-job", 1, "hello"), p.conn);
+  assertEquals(seen, [["worker-1", "4811", "hello", "2026-01-01T00:00:00.000Z"]]);
+  service.teardown();
+});

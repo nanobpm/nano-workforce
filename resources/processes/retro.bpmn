@@ -87,6 +87,7 @@
             <zeebe:linkedResource resourceId="prompts/conformance.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
           </zeebe:linkedResources>
           <zeebe:ioMapping>
+            <zeebe:input source="=null" target="resumeFromCheckpoint" />
             <zeebe:input source="=conformanceDigest" target="appendPrompt" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
@@ -265,6 +266,7 @@
             <zeebe:linkedResource resourceId="prompts/retro.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
           </zeebe:linkedResources>
           <zeebe:ioMapping>
+            <zeebe:input source="=null" target="resumeFromCheckpoint" />
             <zeebe:input source="=retroDigest" target="appendPrompt" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>

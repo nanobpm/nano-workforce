@@ -11,9 +11,9 @@
 // `feature_runs` row in the terminal `converging` status (NOT an active status), so the
 // instanceTracking reconciler does not mark it `abandoned` when feature.bpmn completes.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { featureRuns } from "../../app/feature.ts";
+import { failUnauthorizedFeatureEnrollment, featureRuns } from "../../app/feature.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { recordedOwnership } from "../../app/identity.ts";
+import { EnrollmentUnauthorizedError, recordedOwnership } from "../../app/identity.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { submitPr } from "../../app/prSubmit.ts";
 import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
@@ -68,7 +68,17 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
   // Issue #1189 review: the convergence loop continues the feature's submission — carry its recorded
   // submitter/team ownership onto the enrolled PR (unrecorded → unassigned, the repo's group).
   const ownership = recordedOwnership(app.data, { kind: "feature", subjectKey: featureKey }, parsed.repo);
-  await submitPr(app.data, app.engine, parsed, [], MAX_ROUNDS, false, featureKey, humanApproval, autoResolve, autoMerge, null, null, customInstructions, null, false, true, ownership);
+  try {
+    await submitPr(app.data, app.engine, parsed, [], MAX_ROUNDS, false, featureKey, humanApproval, autoResolve, autoMerge, null, null, customInstructions, null, false, true, ownership);
+  } catch (err) {
+    // Issue #1940: a repository-authorization refusal is permanent — fail the run, never retry it.
+    if (!(err instanceof EnrollmentUnauthorizedError)) throw err;
+    // Guarded on THIS feature instance, so a delayed refusal never fails a replacement run.
+    const originKey = job.processInstanceKey != null ? String(job.processInstanceKey) : (featureRow?.process_key ?? null);
+    await failUnauthorizedFeatureEnrollment(app.data, featureKey, originKey, parsed.prKey, err.message);
+    app.log.warn("converge-feature: PR enrollment refused by repository authorization", { featureKey, prKey: parsed.prKey });
+    return {};
+  }
   app.log.info("converge-feature: enrolled PR into convergence loop", {
     featureKey,
     prKey: parsed.prKey,

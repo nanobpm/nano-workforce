@@ -9,6 +9,7 @@ import {
   BACKLOG_LAG_MS,
   BACKLOG_PAGE_MULTIPLIER,
   frictionIntervalMs,
+  HISTORY_SWEEP_BYTE_CAP,
   listWindowAgentInstances,
   newRegionBudget,
   newRegionMaxPages,
@@ -80,6 +81,11 @@ test("newRegionBudget scales the byte cap with the page budget while backlogged 
   assertEquals(newRegionBudget(behind(72 * HOUR), now, PT12H), {
     maxPages: AGENT_INSTANCE_MAX_PAGES * BACKLOG_PAGE_MULTIPLIER,
     maxBytes: AGENT_INSTANCE_BYTE_CAP * BACKLOG_PAGE_MULTIPLIER,
+    historyBytes: HISTORY_SWEEP_BYTE_CAP * BACKLOG_PAGE_MULTIPLIER, // #2030
   });
-  assertEquals(newRegionBudget(behind(PT12H), now, PT12H), { maxPages: AGENT_INSTANCE_MAX_PAGES, maxBytes: AGENT_INSTANCE_BYTE_CAP });
+  assertEquals(newRegionBudget(behind(PT12H), now, PT12H), {
+    maxPages: AGENT_INSTANCE_MAX_PAGES,
+    maxBytes: AGENT_INSTANCE_BYTE_CAP,
+    historyBytes: HISTORY_SWEEP_BYTE_CAP,
+  });
 });

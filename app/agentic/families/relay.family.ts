@@ -38,6 +38,7 @@ import {
   type TranscriptVocab,
 } from "@nanobpm/agentic/transcript";
 import type { Logger } from "@nanobpm/urban";
+import { type AgentProgressTracker, agentProgressTracker } from "../../agentProgress.ts";
 import { currentCorrelation, type JobContext, type JobCorrelation, type JobPlacementContext } from "../correlation.ts";
 import { AgenticCorrelationStore } from "../correlation-store.ts";
 import { type ElementInstanceResolver, type JobPlacement, UnscopedJobLookupError } from "../element-instance.ts";
@@ -340,6 +341,8 @@ export interface RelayTranscriptServiceOptions {
    * wires it to the channel's {@link AgenticContext.resolveElementInstance}; omitted → no enrichment.
    */
   readonly resolveElementInstance?: ElementInstanceResolver;
+  /** Where the progress of a relayed job is recorded (#891); default: the process-wide tracker. */
+  readonly progress?: Pick<AgentProgressTracker, "observe">;
   /** "Now" as an ISO-8601 instant, injectable for deterministic completion timestamps. */
   readonly now?: () => string;
 }
@@ -386,6 +389,8 @@ export class RelayTranscriptService {
   readonly #instanceForConnection: (connectionId: string) => string | undefined;
   /** Whether a worker instance is still live on any connection (#689) — gates disconnect completion. */
   readonly #isInstanceLive: (instance: string) => boolean;
+  /** Where observed agent progress is recorded (#891). */
+  readonly #progress: Pick<AgentProgressTracker, "observe">;
   /** Resolve a worker instance's durable identity attributes for attribution (#485). */
   readonly #attributionForInstance: (instance: string) => WorkerAttribution | undefined;
   /** The durable worker-attribution store, or undefined when unpersisted (#485). */
@@ -401,6 +406,7 @@ export class RelayTranscriptService {
     this.#correlation = options.correlation ?? currentCorrelation;
     this.#instanceForConnection = options.instanceForConnection ?? (() => undefined);
     this.#isInstanceLive = options.isInstanceLive ?? (() => false);
+    this.#progress = options.progress ?? agentProgressTracker;
     this.#attributionForInstance = options.attributionForInstance ?? (() => undefined);
     this.#resolveElementInstance = options.resolveElementInstance;
     this.#now = options.now ?? (() => new Date().toISOString());
@@ -631,6 +637,14 @@ export class RelayTranscriptService {
       if (typeof pik === "string" && pik.trim() !== "") state.processInstanceKey = pik.trim();
     }
     this.#link(stream, conn.id, state);
+    const job = parseStreamId(stream);
+    const chunk = readProp(frame.payload, "chunk");
+    if (job === undefined || typeof chunk !== "string") return;
+    try {
+      this.#progress.observe(this.#instanceForConnection(conn.id) || job.instance, job.stream, chunk, this.#now());
+    } catch (err) {
+      this.#log.warn("agent progress not recorded", { stream, err: String(err) });
+    }
   }
 
   /**

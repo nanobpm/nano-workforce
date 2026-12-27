@@ -129,11 +129,11 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
   return config;
 }
 
-/** The ambient environment the SDK reads for every NON-auth setting, without BLANK auth keys: its
+/** The environment the SDK hydrates its remaining settings from, without BLANK auth keys: its
  *  required-key check reads `env[k] ?? config[k]`, so an exported-but-empty credential would shadow
  *  the one we resolved and fail the client with CONFIG_MISSING_REQUIRED. */
-function ambientSdkEnv(): Env {
-  const env: Record<string, string | undefined> = { ...process.env };
+function sdkEnv(source: Env): Env {
+  const env: Record<string, string | undefined> = { ...source };
   for (const k of [...SDK_AUTH_KEYS, "CAMUNDA_BEARER_TOKEN"]) {
     if (nonBlank(env[k]) === undefined) delete env[k];
   }
@@ -143,8 +143,14 @@ function ambientSdkEnv(): Env {
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
+  // An explicit `opts.env` is the WHOLE environment: hand it to oca-js too, or it hydrates from
+  // process.env and a host's ambient CAMUNDA_* values leak into (and break) the derived config.
   const client = decrementRetriesOnFail(
-    createCamundaClient({ config: engineClientConfig(opts), env: ambientSdkEnv(), ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
+    createCamundaClient({
+      config: engineClientConfig(opts),
+      env: sdkEnv(opts.env ?? process.env),
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    }),
   );
   const auth: EngineAuth = {
     strategy,

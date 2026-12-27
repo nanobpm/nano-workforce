@@ -290,7 +290,7 @@ test("pollPromotion: a joined follow-up merged AFTER the promotion PR re-promote
     { pr_key: "o/r#400", status: "merged", merged_at: "2026-01-02T00:00:00Z" },
     { pr_key: "o/r#450", status: "merged", merged_at: "2026-01-03T00:00:00Z" },
   ];
-  stores.feature_runs = [{ feature_key: "f1", status: "merged", pr_key: "o/r#450" }];
+  stores.feature_runs = [{ feature_key: "f1", repo: "o/r", status: "merged", base_branch: "epic/test-dsl", pr_key: "o/r#450" }];
   stores.epic_member_runs = [{ feature_key: "f1", epic_key: "o/r#295", joined_at: "2026-01-02T12:00:00Z" }];
   const state = freshRepo();
   await withGithub(state, () => pollPromotion(data, engine, "tok"));
@@ -311,7 +311,7 @@ test("pollPromotion: a joined follow-up merged BEFORE the promotion PR does not 
     { pr_key: "o/r#450", status: "merged", merged_at: "2026-01-01T12:00:00Z" },
     { pr_key: "o/r#400", status: "merged", merged_at: "2026-01-02T00:00:00Z" },
   ];
-  stores.feature_runs = [{ feature_key: "f1", status: "merged", pr_key: "o/r#450" }];
+  stores.feature_runs = [{ feature_key: "f1", repo: "o/r", status: "merged", base_branch: "epic/test-dsl", pr_key: "o/r#450" }];
   stores.epic_member_runs = [{ feature_key: "f1", epic_key: "o/r#295", joined_at: "2026-01-01T06:00:00Z" }];
   const state = freshRepo();
   await withGithub(state, () => pollPromotion(data, engine, "tok"));

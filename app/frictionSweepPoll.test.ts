@@ -27,8 +27,20 @@ function stubEngine(opts: { active?: string[]; failStart?: boolean } = {}) {
 }
 
 /** A DataLayer whose `friction_sweeps` table holds the given sweep_key → status rows. */
-function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | null = null): DataLayer {
+function stubData(rows: Record<string, string> = {}, lastCreatedAt: string | null = null, opts: { watermark?: string; holder?: string; expiresAt?: string } = {}): DataLayer {
   const data = {
+    source: () => ({
+      db: {
+        all: (sql: string) =>
+          sql.includes("friction_watermark")
+            ? opts.watermark
+              ? [{ watermark: opts.watermark }]
+              : []
+            : sql.includes("friction_sweep_lock")
+              ? [{ holder: opts.holder ?? null, expires_at: opts.expiresAt ?? new Date(Date.now() + 60 * 60 * 1000).toISOString() }]
+              : [],
+      },
+    }),
     open: () => ({ query: () => Promise.resolve([{ last: lastCreatedAt }]) }),
     table: () => ({
       get: (key: string) => Promise.resolve(rows[key] === undefined ? undefined : { sweep_key: key, status: rows[key] }),
@@ -140,4 +152,38 @@ test("pollFrictionSweep: a fresh process starts a sweep once the durable last sw
   const longAgo = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
   await withEnv(ON, () => poll(stubData({}, longAgo), engine));
   assertEquals(created.length, 1, "interval elapsed since the durable sweep → start");
+});
+
+// Issue #2030: a backlogged sweep schedules a prompt follow-up; a current one waits the interval.
+test("pollFrictionSweep: still backlogged after a sweep → the next one starts within BACKLOG_RESWEEP_MS (#2030)", async () => {
+  const { BACKLOG_RESWEEP_MS } = await import("./friction.ts");
+  const now = Date.now();
+  const lastSweep = new Date(now - BACKLOG_RESWEEP_MS).toISOString();
+  const backlogged = new Date(now - 5 * 24 * 60 * 60 * 1000).toISOString();
+  const current = new Date(now - 60 * 60 * 1000).toISOString();
+  {
+    const poll = await freshPoller();
+    const { engine, created } = stubEngine();
+    await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: backlogged }), engine));
+    assertEquals(created.length, 1, "backlogged → prompt re-sweep");
+  }
+  {
+    const poll = await freshPoller();
+    const { engine, created } = stubEngine();
+    await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: current }), engine));
+    assertEquals(created.length, 0, "current → waits the full interval");
+  }
+  {
+    const poll = await freshPoller();
+    const { engine, created } = stubEngine();
+    await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: backlogged, holder: "PI-RUNNING" }), engine));
+    assertEquals(created.length, 0, "backlogged but a sweep still holds the lease → wait for it to complete");
+  }
+  {
+    const poll = await freshPoller();
+    const { engine, created } = stubEngine();
+    const expired = new Date(now - 60 * 1000).toISOString();
+    await withEnv(ON, () => poll(stubData({}, lastSweep, { watermark: backlogged, holder: "PI-CRASHED", expiresAt: expired }), engine));
+    assertEquals(created.length, 1, "an expired (crashed) holder's lease never blocks the prompt re-sweep");
+  }
 });

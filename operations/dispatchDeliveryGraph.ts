@@ -17,12 +17,12 @@ import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/deliveryGraph.ts";
-import { digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
+import { agentEnrollmentTarget, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
 import { dispatchDeliveryGraphRun } from "../app/deliveryGraphDispatch.ts";
 import { getStagedProposal, markProposalDispatched, markProposalExpired, markProposalUndispatched } from "../app/deliveryGraphProposals.ts";
 import { convergeConnectorRepo, resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { type EscalationOwnership, ownerlessOwnership, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
+import { type EscalationOwnership, ownerlessOwnership, persistSubmitterBeforeLaunch, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
 import { isResolvableRepo } from "../app/repoEnvelope.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
@@ -137,6 +137,10 @@ export function deliveryGraphRepoScope(graph: DeliveryGraph, options: { reposito
         if (n.kind !== "agent") break;
         const stepRepo = agentRepo.get(n.id) ?? null;
         if (stepRepo !== null) repos.add(stepRepo);
+        // Issue #1940: an implicit `converge`/`merge` enrollment enrolls the PR the agent reports, which is
+        // pinned only by the agent's checkout. A repoless run (no checkout) or an unresolvable step repository
+        // leaves that PR unpinned, so its repository cannot be authorized.
+        if (n.agent !== undefined && agentEnrollmentTarget(n.agent) !== null && (options.repoless === true || stepRepo === null)) unresolved.push(n.id);
         for (const t of closingIssuesOf(n.agent?.prompt ?? "", stepRepo)) repos.add(t.repo);
         break;
       }
@@ -461,8 +465,20 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     ...timeouts,
     escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
     beforeLaunch: async (runKey) => {
-      launchedOwner = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
-      await recordSubmitter(app.data, { kind: "delivery", subjectKey: runKey, processKey: null }, launchedOwner);
+      const staged = consumedSeq === null ? ownerlessOwnership(routingRepo) : recordedOwnership(app.data, stagedRun(digest, consumedSeq), routingRepo);
+      // Issue #1940: a verified user's dispatch bounds the run's PR enrollments by the repositories
+      // authorized at THIS dispatch, independently of the staged revision's escalation ownership (a stage
+      // through compile-and-dispatch records none). Anonymous and machine dispatches stay unscoped.
+      // A verified MACHINE dispatch is exempt from repository authorization even when it launches a
+      // revision a user staged (whose assignee it keeps), so the exemption is recorded explicitly.
+      launchedOwner = requiresRepoAuthorization(caller)
+        ? { ...staged, authorizedRepos: [...effectiveRepos], repoScopeExempt: false }
+        : caller?.kind === "client"
+          ? { ...staged, authorizedRepos: null, repoScopeExempt: true }
+          : staged;
+      // Mandatory, not best-effort: a launch whose scope was not persisted would enroll PRs ownerless,
+      // so a failed write fails the claim (and returns the approval) instead of launching.
+      await persistSubmitterBeforeLaunch(app.data, { kind: "delivery", subjectKey: runKey }, launchedOwner, routingRepo);
       return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
     },
   });

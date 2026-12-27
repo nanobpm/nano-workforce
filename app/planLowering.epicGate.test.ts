@@ -35,5 +35,5 @@ test("#1409 withEpicGate: compares week/month/year bounds through the canonical 
   assertEquals(gateTimeout, "P1W");
   assertEquals(mixed.probeTimeout, "P1W");
   const own1Y = withEpicGate({ probes: [], probeTimeout: "P1Y", probePollEvery: null }, "o/r#50", [edge], { NANO_READINESS_POLL_TIMEOUT: "P1W" });
-  assertEquals(own1Y.probeTimeout, "P1Y");
+  assertEquals(own1Y.probeTimeout, "P365D");
 });

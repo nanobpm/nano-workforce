@@ -19,16 +19,18 @@
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { DEFERRED_LABEL, DEFERRED_LABEL_COLOR, DEFERRED_LABEL_DESCRIPTION, defaultDeferredGithub, deferredFollowUpBody, recordDeferredFollowUp } from "./deferredFollowUp.ts";
+import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { startFeature } from "./feature.ts";
+import { withFeatureLaunchLock } from "./featureLaunchLock.ts";
 import { type FeatureReadiness, issueDependencyReadiness } from "./featureReadiness.ts";
-import { type FollowUpDispatchDeps, runFollowUpDispatches } from "./followUpDispatch.ts";
+import { type FollowUpDispatchDeps, persistFollowUp, runFollowUpDispatches } from "./followUpDispatch.ts";
 import { clearFollowUpPolicy, followUpParent } from "./followUps.ts";
 import { frictionGithub } from "./friction.ts";
 import { assessmentAcceptMarker } from "./humanAssessment.ts";
 import { parseIssue } from "./issueParse.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { AUTO_ACCEPT_NOTE_MARKER, isTrustedAuthor } from "./operatorFeedback.ts";
-import { inboundPlanDeps } from "./plan.ts";
+import { inboundPlanDeps, plans, plansTracking } from "./plan.ts";
 import { withEpicGate } from "./planLowering.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewHeadToken } from "./reviewWait.ts";
@@ -590,7 +592,8 @@ async function applyAutoAcceptExclusive(
   // A COMPLETED acceptance replay is still an authorisation (PR #1457 review): preserving the stored
   // decision must never let a delivery that has lost run ownership (or whose head moved) clear the
   // review block. Fence it exactly like the pending path below.
-  if (existing?.decision === "accept" && Number(existing.comment_posted) === 1 && (await superseded())) {
+  const replay = existing?.decision === "accept" && Number(existing.comment_posted) === 1;
+  if (replay && (await superseded())) {
     return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   }
   // Only a FULLY APPLIED acceptance (the `nano-assessment: accept` comment is on the PR) is final. A
@@ -598,8 +601,7 @@ async function applyAutoAcceptExclusive(
   // against the CURRENT inputs on redelivery: a check that went red, a new scope-in line, or a new
   // security finding on the same head downgrades it to escalate. The follow-up identifiers already on
   // the row are kept, so a later re-accept reuses the same issue rather than filing a second one.
-  const cls: AutoAcceptClassification =
-    existing?.decision === "accept" && Number(existing.comment_posted) === 1
+  const cls: AutoAcceptClassification = replay
       ? { decision: "accept", category: null, reason: existing.reason }
       : classifyResidualFindings({
           findings: ctx.findings,
@@ -610,14 +612,18 @@ async function applyAutoAcceptExclusive(
           issueTexts: ctx.issueTexts,
           issueTextsUnreadable: ctx.issueTextsUnreadable,
         });
-  recordAutoAcceptDecision(data, {
-    prKey: ctx.prKey,
-    head: ctx.head,
-    round: typeof ctx.round === "number" ? ctx.round : null,
-    afterRounds: ctx.afterRounds,
-    baseBranch: ctx.baseBranch,
-    ...cls,
-  });
+  // Every auto-accept ledger write goes through the serial queue, so none can join (and roll back
+  // with) another handler's open transaction while a later queued stamp survives.
+  await serialSync(() =>
+    recordAutoAcceptDecision(data, {
+      prKey: ctx.prKey,
+      head: ctx.head,
+      round: typeof ctx.round === "number" ? ctx.round : null,
+      afterRounds: ctx.afterRounds,
+      baseBranch: ctx.baseBranch,
+      ...cls,
+    }),
+  );
   if (cls.decision !== "accept") return { ...cls, followUpUrl: null };
 
   let row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
@@ -630,7 +636,8 @@ async function applyAutoAcceptExclusive(
     round,
     findings: ctx.findings,
   });
-  if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+  // The queued write above can wait behind another transaction: re-fence before any external effect.
+  if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (followUpUrl === null) {
     // Crash-idempotent: an issue filed by an earlier delivery whose DB update never landed carries the
     // (PR, head) marker — reuse it rather than filing a duplicate. A failed lookup throws (fail closed:
@@ -639,28 +646,31 @@ async function applyAutoAcceptExclusive(
     // A reused issue may quote an earlier delivery's findings — bring it up to date (below).
     // Re-check the fence AFTER the (possibly paginated) marker lookup: a job superseded during it must
     // not file — or adopt — a follow-up for the superseded head.
-    if (row !== null && Number(row.comment_posted) !== 1 && (await superseded())) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
+    if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
     const made = found ?? (await github.createIssue(ctx.repo, issue));
     // An adopted issue may predate the label (or a crashed create) — reconcile it before recording.
     if (found !== null) await github.labelFollowUp(ctx.repo, found.number);
     followUpUrl = made.url || `https://github.com/${ctx.repo}/issues/${made.number}`;
-    data
-      .source()
-      .db.run("UPDATE auto_accept_decisions SET followup_issue = ?, followup_url = ? WHERE pr_key = ? AND head_sha = ?", [
-        `${ctx.repo}#${made.number}`,
-        followUpUrl,
-        ctx.prKey,
-        ctx.head,
-      ]);
-    recordDeferredFollowUp(data.source().db, {
-      repo: ctx.repo,
-      number: made.number,
-      url: followUpUrl,
-      title: issue.title,
-      sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-      sourceSha7: ctx.head.slice(0, 7),
+    const url = followUpUrl;
+    row = await serialSync(() => {
+      data
+        .source()
+        .db.run("UPDATE auto_accept_decisions SET followup_issue = ?, followup_url = ? WHERE pr_key = ? AND head_sha = ?", [
+          `${ctx.repo}#${made.number}`,
+          url,
+          ctx.prKey,
+          ctx.head,
+        ]);
+      recordDeferredFollowUp(data.source().db, {
+        repo: ctx.repo,
+        number: made.number,
+        url,
+        title: issue.title,
+        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+        sourceSha7: ctx.head.slice(0, 7),
+      });
+      return readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     });
-    row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
     if (found !== null && row !== null && Number(row.comment_posted) !== 1) await github.updateIssueBody(ctx.repo, found.number, issue.body);
   } else if (row !== null && Number(row.comment_posted) !== 1) {
     // A PENDING acceptance re-classified on redelivery may be accepting a DIFFERENT review body on the
@@ -670,14 +680,17 @@ async function applyAutoAcceptExclusive(
       await github.updateIssueBody(ctx.repo, n, issue.body);
       await github.labelFollowUp(ctx.repo, n);
       // A pre-upgrade acceptance has a follow-up but no read-model row: surface it on the Deferred page.
-      recordDeferredFollowUp(data.source().db, {
-        repo: ctx.repo,
-        number: n,
-        url: followUpUrl,
-        title: issue.title,
-        sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
-        sourceSha7: ctx.head.slice(0, 7),
-      });
+      const url = followUpUrl;
+      await serialSync(() =>
+        recordDeferredFollowUp(data.source().db, {
+          repo: ctx.repo,
+          number: n,
+          url,
+          title: issue.title,
+          sourcePrUrl: `https://github.com/${ctx.repo}/pull/${ctx.prNumber}`,
+          sourceSha7: ctx.head.slice(0, 7),
+        }),
+      );
     }
   }
   if (row !== null && Number(row.comment_posted) !== 1) {
@@ -694,18 +707,21 @@ async function applyAutoAcceptExclusive(
         autoAcceptComment({ prKey: ctx.prKey, head: ctx.head, followUpUrl, round: row.round ?? ctx.afterRounds, afterRounds: ctx.afterRounds }),
       );
     }
-    data
-      .source()
-      .db.run("UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
-        ctx.prKey,
-        ctx.head,
-      ]);
+    // Through the serial queue, so the stamp never joins (and rolls back with) another handler's open tx.
+    await persistFollowUp(data, "UPDATE auto_accept_decisions SET comment_posted = 1 WHERE pr_key = ? AND head_sha = ? AND decision = 'accept'", [
+      ctx.prKey,
+      ctx.head,
+    ]);
   }
   // The merge backstop (workers/merge/worker.ts) honours an `assessment-accepted` row for the head, so
   // the accepted verdict does not re-park at merge time.
   const merges = data.table("merges", "id");
   const prior = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
+  // THE authorisation fence, for every path (pending, comment already posted, completed replay): it runs
+  // after the last queued write and read above, any of which can wait behind another transaction while
+  // the owner or head moves. Add no wait between it and the record/return below (PR #2022 review).
+  if (await superseded()) return { ...SUPERSEDED_AUTO_ACCEPT, followUpUrl: null };
   if (!prior.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token))) {
     await merges.insert({
       pr_key: ctx.prKey,
@@ -728,9 +744,10 @@ export { followUpBackoffMs, MAX_FOLLOWUP_BACKOFF_MS } from "./followUpDispatch.t
 /** Poller pass: dispatch every auto-accept follow-up whose PR has MERGED and that has not been
  *  dispatched yet. Best-effort per row; a failing start is retried with backoff on a later pass. */
 export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDispatchDeps, now: Date = new Date()): Promise<number> {
-  const rows = data
-    .source()
-    .db.all<{
+  // Read the candidates through the serial queue: a bare read can see another handler's UNCOMMITTED
+  // write (e.g. a `comment_posted = 1` that later rolls back) and dispatch an ineligible row.
+  const rows = await serialSync(() =>
+    data.source().db.all<{
       pr_key: string;
       head_sha: string;
       followup_issue: string;
@@ -745,7 +762,8 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
         "d.dispatch_claimed_at, p.merge_requested, p.status AS pr_status FROM auto_accept_decisions d " +
         "JOIN pull_requests p ON p.pr_key = d.pr_key WHERE d.decision = 'accept' AND d.comment_posted = 1 " +
         "AND d.followup_issue IS NOT NULL AND d.dispatched_at IS NULL",
-    );
+    ),
+  );
   const at = now.toISOString();
   const where = "WHERE pr_key = ? AND head_sha = ?";
   // Issue #1259: the ONE replay-safe follow-up dispatch loop (shared with the harvested follow-ups).
@@ -777,20 +795,17 @@ export async function pollAutoAcceptFollowUps(data: DataLayer, deps: FollowUpDis
       // Durably retire an already-handled candidate WITHOUT starting it: stamp it dispatched (it was —
       // by the other run) and keep the reason visible, so no later pass reconsiders it.
       skipped: (c, reason) =>
-        data
-          .source()
-          .db.run(`UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
-      claim: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
-      done: (c) => data.source().db.run(`UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
+        persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatched_at = ?, dispatch_error = ? ${where}`, [at, `not started: ${reason}`, c.row.pr_key, c.row.head_sha]),
+      claim: (c) => persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatch_claimed_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
+      done: (c) => persistFollowUp(data, `UPDATE auto_accept_decisions SET dispatched_at = ? ${where}`, [at, c.row.pr_key, c.row.head_sha]),
       // Never parked: retried with exponential backoff; the last error stays visible on the row.
       failed: (c, msg) =>
-        data
-          .source()
-          .db.run(
-            "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
-              `dispatch_last_attempt_at = ? ${where}`,
-            [msg, at, c.row.pr_key, c.row.head_sha],
-          ),
+        persistFollowUp(
+          data,
+          "UPDATE auto_accept_decisions SET dispatch_attempts = COALESCE(dispatch_attempts, 0) + 1, dispatch_error = ?, " +
+            `dispatch_last_attempt_at = ? ${where}`,
+          [msg, at, c.row.pr_key, c.row.head_sha],
+        ),
     },
   );
 }
@@ -837,6 +852,19 @@ export function followUpLaunchedSince(data: DataLayer, issueRef: string, sinceIs
   return Number.isFinite(since) && Number.isFinite(at) && at >= since;
 }
 
+/** Issue #1298: the epic a dispatched follow-up JOINS — its parent's epic only when that epic is
+ *  finished: dispatched (`done`) AND delivered (`landed` — every slice PR and every previously joined
+ *  follow-up merged; `done` alone is stamped at dispatch, while PRs still converge), so the follow-up lands as a new wave after the epic's last one. A running (or
+ *  failed/abandoned, or unknown) epic is never joined: the follow-up runs standalone and stays linked
+ *  to it through its ledger row. */
+export async function followUpJoinsEpic(data: DataLayer, epicKey: string | null | undefined): Promise<string | null> {
+  if (!epicKey) return null;
+  const epic = await plansTracking(data).get(epicKey);
+  if (epic?.derived_status !== "done") return null;
+  const plan = await plans(data).get(epicKey);
+  return plan && (await derivePlanDelivery(data, plan)) === "landed" ? epicKey : null;
+}
+
 /** The production follow-up starter: the canonical admission + `startFeature` (converge on). */
 export function defaultFollowUpStarter(
   data: DataLayer,
@@ -851,10 +879,24 @@ export function defaultFollowUpStarter(
     async start(issueRef, baseBranch, autoMerge, converge = true, epicKey = null) {
       const parsed = parseIssue(issueRef);
       if (!parsed) throw new Error(`auto-accept follow-up: unparseable issue ${issueRef}`);
+      // Issue #1298 review: a member run may nominate its own epic's issue as a follow-up. The epic
+      // cannot join itself, and holding its launch lock around `startFeature` (which takes the same
+      // non-reentrant lock for that key) would deadlock, so a self-epic target is rejected outright.
+      if (epicKey && parsed.planKey.toLowerCase() === epicKey.toLowerCase()) {
+        throw new Error(`auto-accept follow-up ${issueRef}: is its own epic ${epicKey}`);
+      }
       const own = await readinessFor(parsed);
-      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
-      const readiness = epicKey ? withEpicGate(own, epicKey, await inboundPlanDeps(data, epicKey)) : own;
+      // Issue #1298 (operator ruling): a follow-up JOINS its epic only once the epic is finished, as a
+      // new wave after the last one; it never joins a running epic's current wave. While the epic runs,
+      // the follow-up runs standalone, linked to it through its ledger row (`followups.epic_key`).
       const base = await admit(parsed.repo, baseBranch);
+      // The final join verdict and the membership write run under the epic's launch lock — the lock an
+      // epic restart (`startPlan`) holds while it resets the epic to `planning` — so a restart can never
+      // interleave between the verdict and the join and leave the follow-up in a running epic.
+      const launch = async (): Promise<void> => {
+      const joinEpic = await followUpJoinsEpic(data, epicKey);
+      // Issue #1409: a follow-up joining an epic waits behind the epic's dependency gates too.
+      const readiness = joinEpic ? withEpicGate(own, joinEpic, await inboundPlanDeps(data, joinEpic)) : own;
       // Admission + override cleanup are serialized under the SAME subject-keyed policy lock the
       // HTTP/MCP door holds, and the follow-up (a NEW run) admits through the ONE policy resolver
       // (issue #1139), so it never inherits a stale per-run threshold left on its issue key.
@@ -868,7 +910,7 @@ export function defaultFollowUpStarter(
             probes: readiness.probes,
             probeTimeout: readiness.probeTimeout,
             probePollEvery: readiness.probePollEvery,
-          }, false, undefined, null, false, { epicKey }),
+          }, false, undefined, null, false, { epicKey: joinEpic }),
         (r) => r.outcome === "started",
       );
       if (result.outcome === "noop-terminal") throw new Error(`auto-accept follow-up ${issueRef}: no instance dispatched`);
@@ -878,6 +920,9 @@ export function defaultFollowUpStarter(
         await clearFollowUpPolicy(data, parsed.planKey);
       }
       });
+      };
+      if (epicKey) await withFeatureLaunchLock(epicKey.toLowerCase(), launch);
+      else await launch();
     },
     async launchedSince(issueRef, sinceIso) {
       const parsed = parseIssue(issueRef);

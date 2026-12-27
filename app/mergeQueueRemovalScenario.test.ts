@@ -8,6 +8,7 @@
 //   3. a person's removal is not re-queued and the escalation names the actor;
 //   4. throughout, conflict / base-change re-arms, replayed timeline events and redeliveries never
 //      consume the `mergeRetryMax` budget.
+import "./mergeQueueRemovalScenario.pin.ts";
 import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { assertThatInstance, assertThatUserTask, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
@@ -17,11 +18,14 @@ import { outstandingQueueEntry, unpublishedDependencyWithdrawal } from "./mergeA
 import { decideEviction, MANUAL_DEQUEUE_STATE, MERGE_GROUP_FAILED_OUTCOME, type MergeGroupFailure, pendingSkewRoute, recordMergeGroupEviction, skewRouteOverride } from "./mergeGroupSkew.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, type QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { applyEvictionEffects, classifyMergeGroupEviction, isWithdrawalReplay } from "./mergeStage.ts";
+import { MAX_MERGE_RETRIES } from "./serviceConfig.ts";
 
 const HEAD = "c".repeat(40);
 const PR = { repo: "acme/app", number: 7, pr_key: "acme/app#7" };
-/** `mergeRetryMax` re-queues, then the next counted eviction caps (mirrors `MAX_MERGE_RETRIES + 1`). */
-const MERGE_RETRY_MAX = 2;
+/** `mergeRetryMax` re-queues, then the next counted eviction caps. Derived from the production budget
+ *  (pinned to 2 by `mergeQueueRemovalScenario.pin.ts`) so the recorder, `decideEviction` and the
+ *  canonical `classifyMergeGroupEviction` all cap at the same `MAX_MERGE_RETRIES + 1` (issue #1941). */
+const MERGE_RETRY_MAX = MAX_MERGE_RETRIES;
 const CAP = MERGE_RETRY_MAX + 1;
 
 type Row = { id: number; pr_key: string; outcome: string; method?: string; detail: string; at: string };
@@ -262,4 +266,16 @@ test("#1883: failed_checks → new-group eviction past a stale withdrawal → ma
   const oneFewer = l.rows.filter((_, i) => i !== lastRequeue);
   assertEquals(retriesUsed(oneFewer), MERGE_RETRY_MAX - 1);
   assertEquals(decideEviction(oneFewer, probe, CAP), "transient");
+
+  // ── 5. issue #1941: the cap boundary through the CANONICAL classifier too. A third infra eviction
+  // in a new merge group (generation 4), with the budget spent, is classified `cap` by
+  // `classifyMergeGroupEviction` — the same cap the recorder and `decideEviction` used above.
+  l.add("queued", "enqueued");
+  const rm4: QueueRemovalEvent = { reason: "failed_checks", actorLogin: "github-merge-queue", actorType: "Bot", createdAt: l.at() };
+  const third = await withGithubRuns("gh-readonly-queue/main/pr-7-g4", { name: "lint", log: "registry timeout", url: "https://example.com/runs/4/job/1" }, () =>
+    classifyMergeGroupEviction(l.data, PR, st(), "t", async () => [rm4]),
+  );
+  assert(third !== null && !isWithdrawalReplay(third) && "record" in third, "the third eviction is classified");
+  assertEquals([third.decision, third.removal, third.fresh], ["cap", "failed_checks", true]);
+  assertEquals(retriesUsed(l.rows), MERGE_RETRY_MAX, "a capped eviction consumes no further retry");
 });

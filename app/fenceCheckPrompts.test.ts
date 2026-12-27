@@ -22,8 +22,8 @@ test("no prompt names a bare fence-check command (issue #1170)", () => {
 });
 
 test("prompts that mention $NANO_FENCE_CHECK use the one exact command and say unset is not a cancel (issue #1170)", () => {
+  // Issue #1950: the cancel protocol is appended at runtime (renderAbandonBrief), so prompts may carry none.
   const files = promptFiles(PROMPTS_DIR).filter((f) => readFileSync(f, "utf8").includes("NANO_FENCE_CHECK"));
-  assertEquals(files.length > 0, true);
   for (const f of files) {
     const text = readFileSync(f, "utf8");
     assertEquals(text.includes(`\`${FENCE_CHECK_COMMAND}\``), true, `${f} uses FENCE_CHECK_COMMAND`);
@@ -37,4 +37,11 @@ test("the cancel brief gives one exact fence command and never a bare fence-chec
   assertEquals(BARE.test(brief), false);
   assertEquals(brief.includes("c8 nano"), false);
   assertEquals(/unset[\s\S]{0,80}\*\*unavailable\*\*, which\s+is \*\*not\*\* a cancellation/.test(brief), true);
+});
+
+// Issue #1950: the cancel protocol is appended at runtime by renderAbandonBrief; a hand-copied section in a
+// linked prompt drifts from it (and claimed a brief that some rounds never receive).
+test("no prompt hand-copies the runtime-appended cancel protocol (issue #1950)", () => {
+  const offenders = promptFiles(PROMPTS_DIR).filter((f) => readFileSync(f, "utf8").includes("## Abort if the run was cancelled"));
+  assertEquals(offenders, []);
 });

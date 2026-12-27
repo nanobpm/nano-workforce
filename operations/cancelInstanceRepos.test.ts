@@ -68,3 +68,10 @@ test("issue #1189 review: a node-local repo variable never short-circuits a deli
   // An unreadable graph fails closed even when a scalar repo variable is present.
   assert.equal(await runRepos(fakeApp({ repo: "acme/api" }), "1", delivery()), undefined);
 });
+
+test("issue #1940: an implicit agent converge/merge enrollment with no checkout repository fails closed", async () => {
+  const pinned = fakeApp({ nodeInputs: { a: { lock: { repo: "acme/api" }, enrollment: { target: "converge", dedupeKey: "k", runKey: "r" } } } });
+  assert.deepEqual(await runRepos(pinned, "1", delivery()), ["acme/api"]);
+  const unpinned = fakeApp({ nodeInputs: { a: { lock: { repo: null }, enrollment: { target: "converge-merge", dedupeKey: "k", runKey: "r" } } } });
+  assert.equal(await runRepos(unpinned, "1", delivery()), undefined);
+});

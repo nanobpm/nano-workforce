@@ -102,6 +102,13 @@ jobs:
 
       # Runs the full *.test.ts suite under Node's built-in test runner (node:test), which strips
       # TypeScript types on the fly (Node >= 22.6) — no build step.
+      # Pack-dependency gate (issue #2009): npm never packs package-lock.json, so an install from the
+      # pack resolves the declared ranges from scratch. Fail if those ranges don't resolve without the
+      # lock (e.g. a peer mismatch `npm ci` hides), or if the tarball lacks an npm-shrinkwrap.json
+      # identical to the lock.
+      - name: Check pack dependencies (fresh resolve + shrinkwrap)
+        run: npm run check:pack-deps
+
       - name: Test (Node)
         run: npm test
 

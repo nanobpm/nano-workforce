@@ -19,6 +19,38 @@ test("trialMergeDecision only escalates clean-merge suite failures", () => {
   assertEquals(trialMergeDecision("suite-failed"), "escalate");
 });
 
+test("trialMergeDecision proceeds only on an inherited-only baseline (issue #129)", () => {
+  const d = (failing: unknown[] | undefined, regressed: unknown[] | null, inherited: unknown[], inheritedHeads?: unknown[]) =>
+    trialMergeDecision("suite-failed", { failing, regressed, inherited, inheritedHeads });
+  assertEquals(d(["build"], [], ["build"], ["o/r#1"]), "proceed");
+  assertEquals(d(["build", "test"], ["test"], ["build"], ["o/r#1"]), "escalate");
+  // Incomplete coverage: `test` has no baseline.
+  assertEquals(d(["build", "test"], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build", "test"], [], ["build", "test"], ["o/r#1", "o/r#2"]), "proceed");
+  // Check names containing colons (and the old `: ` separator) are matched whole and exactly.
+  assertEquals(d(["test:conformance"], [], ["test:conformance"], ["o/r#1"]), "proceed");
+  assertEquals(d(["test"], [], ["test:conformance"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test", "test: integration"], [], ["test: integration"], ["o/r#1"]), "escalate");
+  assertEquals(d(["test: integration"], [], ["test: integration"], ["o/r#1"]), "proceed");
+  // The legacy `<check>: <heads>` string is not an exact check name, so it never covers.
+  assertEquals(d(["test"], [], ["test: integration: red on o/r#1 alone"], ["o/r#1"]), "escalate");
+  // Malformed or misaligned attribution: missing, blank, wrong length, not a string.
+  assertEquals(d(["build"], [], ["build"]), "escalate");
+  assertEquals(d(["build"], [], ["build"], [""]), "escalate");
+  assertEquals(d(["build"], [], ["build"], []), "escalate");
+  assertEquals(d(["build"], [], ["build"], [7]), "escalate");
+  assertEquals(d(["build"], [], [""], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [42], ["o/r#1"]), "escalate");
+  // Missing or empty failing list, or absent regressed.
+  assertEquals(d([], [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(undefined, [], ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], null, ["build"], ["o/r#1"]), "escalate");
+  assertEquals(d(["build"], [], [], []), "escalate");
+  assertEquals(trialMergeDecision("suite-failed", null), "escalate");
+  assertEquals(trialMergeDecision("clean", { regressed: ["x"] }), "proceed");
+});
+
 test("shouldRunTrialMerge skips lone heads and mergify queues", () => {
   assertEquals(shouldRunTrialMerge(0, { land: { method: "gh-merge" } }), false);
   assertEquals(shouldRunTrialMerge(1, { land: { method: "gh-merge" } }), false);
@@ -186,4 +218,63 @@ test("runsForChecks: an unrelated unfinished workflow never withholds the verdic
   const kept = runsForChecks([r("1", "ci", "completed"), r("2", "other", "queued")], [{ name: "test", workflowId: "ci" }]);
   assertEquals(kept.map((x) => x.id), ["1"]);
   assertEquals(runsForChecks([r("1", "ci", "queued")], [{ name: "test", workflowId: null }]), []);
+});
+
+test("trial-merge prompt: the per-head baseline is pinned to the trial's exact base SHA, never stale CI", async () => {
+  const { readFileSync } = await import("node:fs");
+  const prompt = readFileSync(new URL("../resources/prompts/trial-merge.md", import.meta.url), "utf8");
+  assertEquals(prompt.includes("**exact base SHA of this trial**"), true);
+  assertEquals(prompt.includes("PR CI from an older base is **stale** and is never a baseline"), true);
+  assertEquals(prompt.includes("on the trial's exact base SHA (stale or missing\n   evidence and no isolated run), put it in `regressed`"), true);
+});
+
+// Issue #1997: heads with a red required check stay out of the D3 trial merge.
+import type { PrState as RedPrState } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL as RED_DEFAULT_PROTOCOL } from "./mergeProtocol.ts";
+import { headHasRedRequiredChecks } from "./github.ts";
+import { partitionTrialHeads } from "./trialMerge.ts";
+
+function redHeadState(over: Partial<RedPrState> = {}): RedPrState {
+  return {
+    merged: false,
+    state: "open",
+    mergeStateStatus: "CLEAN",
+    failingChecks: 0,
+    failingCheckNames: [],
+    totalChecks: 1,
+    presentCheckNames: ["build"],
+    pendingCheckNames: [],
+    checkGateConclusions: { build: ["SUCCESS"] },
+    isDraft: false,
+    headRefOid: "h1",
+    ...over,
+  };
+}
+
+const buildRequired = { ...RED_DEFAULT_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
+
+test("headHasRedRequiredChecks: a red declared-required check is red, even on a draft", () => {
+  const red = redHeadState({ isDraft: true, mergeStateStatus: "UNSTABLE", failingChecks: 1, failingCheckNames: ["build"], checkGateConclusions: { build: ["FAILURE"] } });
+  assertEquals(headHasRedRequiredChecks(red, buildRequired), true);
+});
+
+test("headHasRedRequiredChecks: a GitHub BLOCKED caused by a failing check is red", () => {
+  assertEquals(headHasRedRequiredChecks(redHeadState({ mergeStateStatus: "BLOCKED", failingChecks: 1, failingCheckNames: ["lint"] })), true);
+});
+
+test("headHasRedRequiredChecks: green, pending and non-required red heads are not red", () => {
+  assertEquals(headHasRedRequiredChecks(redHeadState(), buildRequired), false);
+  assertEquals(headHasRedRequiredChecks(redHeadState({ pendingCheckNames: ["build"], checkGateConclusions: { build: [""] } }), buildRequired), false);
+  assertEquals(headHasRedRequiredChecks(redHeadState({ mergeStateStatus: "UNSTABLE", failingChecks: 1, failingCheckNames: ["optional"] }), buildRequired), false);
+});
+
+test("partitionTrialHeads: red heads are excluded; unreadable heads stay in the trial", async () => {
+  const heads = [1, 2, 3, 4].map((n) => ({ repo: "o/r", prNumber: n }));
+  const verdict: Record<number, boolean | null | "throw"> = { 1: false, 2: true, 3: null, 4: "throw" };
+  const { trial, red } = await partitionTrialHeads(heads, (h) => {
+    const v = verdict[Number(h.prNumber)];
+    return v === "throw" ? Promise.reject(new Error("boom")) : Promise.resolve(v ?? null);
+  });
+  assertEquals(trial.map((h) => h.prNumber), [1, 3, 4]);
+  assertEquals(red.map((h) => h.prNumber), [2]);
 });

@@ -53,10 +53,12 @@ type Stores = Record<string, { rows: any[]; key: string }>;
 
 function memData(stores: Stores) {
   return {
-    // Models only the re-plan slice-link purge (issue #1624); any other SQL fails loudly.
+    // Models only the re-plan slice-link purge (issue #1624) and the pre-launch attribution write
+    // (issue #1940); any other SQL fails loudly.
     source: () => ({
       db: {
         run: (sql: string) => {
+          if (/^(INSERT INTO|UPDATE) run_submitters /.test(sql)) return { changes: 1 };
           if (!/^DELETE FROM plan_task_processes WHERE plan_key = \?$/.test(sql)) throw new Error(`source stub: unexpected SQL ${sql}`);
           return Promise.resolve({ changes: 0 });
         },

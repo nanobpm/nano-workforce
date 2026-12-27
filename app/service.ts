@@ -13,6 +13,8 @@ import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
+import { currentBatchGithub, pollFootprintActuals, recoverUnlinkedBatches } from "./batchDispatch.ts";
+import { pollDeferredRefresh } from "./deferredRefresh.ts";
 import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
@@ -45,6 +47,7 @@ import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewWaiterRefs, trackedPrRefs, workforceOwnedProcessKeys } from "./prProjection.ts";
 import { prsTracking } from "./prSubmit.ts";
+import { currentReleaseGateGithub } from "./releaseGate.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
 import { pollReviews } from "./reviewStage.ts";
@@ -140,14 +143,14 @@ async function pollGithubFollowUps(data: DataLayer, engine: EngineClient, token:
     const followUpGithub = defaultFollowUpGithub(token, async () => false);
     const settled = await pollSplitParents({
       listRuns: async (select) => listMergedSplitRuns(data.source().db, select),
-      issueClosure: defaultIssueClosure(token),
+      issueClosure: defaultIssueClosure(token, undefined, data.source().db),
       reopenedAt: defaultIssueReopenedAt(token),
       prMergedAt: defaultPrMergedAt(token),
       liveOwner: issueLiveOwner(data, token),
       openSubIssues: (repo, n) => fetchSubIssueKeys(githubRest("service.split-parent-sub-issues", token), repo, n),
       stillCurrent: (run) => isSplitRunCurrent(data.source().db, run),
       deliverySettle: (run) => deliverySettleState(data.source().db, run),
-      closeIssue: defaultCloseCompleted(token),
+      closeIssue: defaultCloseCompleted(token, undefined, data.source().db),
       commentIssue: (repo, n, body) => followUpGithub.commentIssue(repo, n, body),
       hasComment: async (repo, n, marker) => {
         const comments = await listIssueComments(repo, n, token);
@@ -357,6 +360,14 @@ async function pollOncePass(
     }
   }
   if (github) await pollGithubFollowUps(data, engine, token);
+  // Issue #2025: reconcile the Deferred page with GitHub on a slow cadence, independent of release gates.
+  if (github) {
+    try {
+      await withGithubStage("deferred-refresh", () => pollDeferredRefresh(data.source().db, currentReleaseGateGithub()));
+    } catch (err) {
+      console.error(`[poller] deferred refresh: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   // Issue #1223: the hourly orphan scan of watched repos' open PRs (one GitHub list call per repo).
   if (github) await pollUnmanagedPrs(data, engine);
   await pollLineage(data);
@@ -391,6 +402,12 @@ async function pollOncePass(
   } catch (err) {
     console.error(`[poller] friction-sweep tick: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Issue #2036: settle batch runs whose start was interrupted before their process key was recorded.
+  try {
+    await recoverUnlinkedBatches(data, engine);
+  } catch (err) {
+    console.error(`[poller] unlinked batch runs: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Issue #1182: refresh the open intermittent-test issue cache in the background (best-effort,
   // never throws; in-flight reads are shared) so a slow or rate-limited GitHub never stalls the poll.
   void refreshIntermittentTests();
@@ -400,6 +417,12 @@ async function pollOncePass(
       await pollTriageReplies(data, engine, currentTriageGithub());
     } catch (err) {
       console.error(`[poller] triage replies: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Batch dispatch (issue #1291): compare predicted footprints with what the merged PRs changed.
+    try {
+      await pollFootprintActuals(data, currentBatchGithub());
+    } catch (err) {
+      console.error(`[poller] footprint actuals: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   await pollEpicPhase(data, engine, engineRest);

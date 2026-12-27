@@ -6,24 +6,41 @@ You are the **trial-merge integration gate** for one implementation wave. You ca
 
 The job payload (stdin JSON) carries:
 
-- `variables.repo` — the base repository when present, e.g. `owner/repo`; otherwise derive it from `waveOpenHeads[0].repo`.
+- `variables.repo` — the base repository `owner/repo`; if absent, use `waveOpenHeads[0].repo`.
 - `variables.waveOpenHeads` — the wave's open PR heads: `{ repo, prNumber, headRef?, headSha? }[]`.
 - `variables.answer` — present only after a human escalation answer. Treat `proceed` as an explicit override only when the process uses it; otherwise re-run the gate against current heads.
 
 ## What to do
 
-1. Clone or check out `variables.repo` at its default branch in scratch local state.
-2. Fetch each current PR head from `waveOpenHeads`. Resolve the PR/head ref again on every run or rerun; use any provided `headSha` only as an initial identity hint, not as proof the head is still current.
-3. Trial-merge the heads into a throwaway local branch/ref. **Never push. Never open a PR.**
-4. If the heads do not merge textually, stop and report `merge-conflict` with the conflicting PR pair(s)/files you can identify. Textual conflicts are D2/D6's job; do not escalate them as semantic failures.
-5. If the heads merge cleanly, infer the repository's normal combined test command from CI workflows, package manifests, Makefile, or equivalent project docs. The app does not provide a test command.
-6. Run the combined suite on the trial-merged tree.
-7. Report `clean` when green, or `suite-failed` when the clean merge is red. Include failing test/check names and a short diagnostic for red suites.
-8. Clean up any scratch clone/worktree/ref you created.
+1. Clone (if your directory has no checkout of it) or check out `variables.repo` (falling back to
+   `waveOpenHeads[0].repo`) at its default branch in scratch local state.
+2. Fetch each PR's **current** head (re-resolve it on every run; `headSha` is only a hint).
+3. Trial-merge the heads into a throwaway local branch. **Never push. Never open a PR.**
+4. On a textual conflict, stop and report `merge-conflict` with the PR pairs and files (do not
+   escalate it as a semantic failure).
+5. Otherwise infer the repo's combined test command (CI workflows, manifests, Makefile, docs; the
+   app provides none) and run it on the merged tree.
+6. Report `clean` when green, or `suite-failed` with the failing tests and a short diagnostic.
+7. On `suite-failed`, establish a **per-head baseline** for every failing check against the
+   **exact base SHA of this trial** (record it after step 1: `git rev-parse HEAD`). For each head,
+   the baseline is that check on the head's fetched SHA merged **alone** onto that base SHA. Accept
+   evidence only from that exact pair: run the same command on the isolated merge
+   (head + trial base SHA), or use PR CI only when its run tested that head SHA merged onto that
+   same base SHA. PR CI from an older base is **stale** and is never a baseline: an older-base red
+   can hide a combination that is green alone on the current base. Classify each failing check
+   into exactly one of:
+   - `regressed` — green on every head alone, red only in combination (an emergent integration
+     conflict: the only thing D3 escalates to a human);
+   - `inherited` — red on at least one head merged alone onto the trial's base SHA (a per-PR
+     defect; the owning head's own convergence loop fixes it, so it is never escalated). Name the
+     head(s) it is red on.
+   If you cannot determine a check's baseline on the trial's exact base SHA (stale or missing
+   evidence and no isolated run), put it in `regressed` (fail safe).
+8. Clean up any scratch clone, worktree or ref you created.
 
 ## Output contract
 
-Write a JSON object of result variables to the file named by `AGENT_RESULT_FILE`:
+Result variables (returned as described in "How to return your result"):
 
 ```json
 {
@@ -32,14 +49,32 @@ Write a JSON object of result variables to the file named by `AGENT_RESULT_FILE`
 }
 ```
 
-Rules:
+A `suite-failed` example whose only failure was already red on both heads alone:
 
-- `result` — exactly one of:
-  - `clean` — all heads merged cleanly and the combined suite passed.
-  - `merge-conflict` — the heads had a textual merge conflict. Set `conflicts`.
-  - `suite-failed` — the heads merged cleanly but the combined suite failed. Set `failing`.
-- `conflicts` — for textual conflicts, an array of objects naming the involved PRs/refs and files when known.
-- `failing` — for red suites, an array of failing test/check names or concise failure objects.
+```json
+{
+  "result": "suite-failed",
+  "failing": ["build"],
+  "regressed": [],
+  "inherited": ["build"],
+  "inheritedHeads": ["owner/repo#1 and owner/repo#2"],
+  "summary": "Combined build red, but it is red on each head alone; no combination regression"
+}
+```
+
+- `result` — exactly one of `clean`, `merge-conflict` (set `conflicts`) or `suite-failed` (set `failing`).
+- `conflicts` — array of objects naming the PRs/refs and files involved.
+- `failing` — array of failing check names as bare strings (no objects; the gate rejects any
+  non-string entry and escalates). Put diagnostics in `summary`.
+- `regressed` — with `suite-failed`: array of failing checks green on every head alone (always an
+  array; `[]` when none regressed). The gate escalates when it is non-empty **or absent**.
+- `inherited` — with `suite-failed`: array of failing checks red on a head merged alone onto the
+  trial's exact base SHA (never stale older-base CI), each
+  spelled exactly as in `failing` (the bare check name, nothing appended).
+- `inheritedHeads` — parallel to `inherited`, same length: `inheritedHeads[i]` names the head(s)
+  `inherited[i]` is red on alone (e.g. `"owner/repo#1"`). The wave proceeds without a human only
+  when `regressed` is `[]` and every `failing` check is in `inherited` with a non-blank
+  `inheritedHeads` entry; anything else escalates.
 - `summary` — short human-readable result.
 
 <!-- friction-notes:begin -->
@@ -77,3 +112,27 @@ transcript you are quoting: rewrite it. Describe them by role ("the engine host"
 "a production engine", "a reverse proxy in front of the engine"). Use `example.com` / `localhost`
 in samples. Re-read every issue, PR body and comment for these before you post it.
 <!-- public-artefact-hygiene:end -->
+
+<!-- result-mechanism:begin -->
+## How to return your result
+
+Only the harness's result channel reaches the process; prose in your output is not parsed.
+
+1. Write ONE top-level JSON object of the result variables described in this prompt to
+   `$AGENT_RESULT_FILE`, once, as your last step, keeping each field's type (arrays stay arrays,
+   objects stay objects; never stringify one), with a **quoted heredoc** (a single-quoted
+   `printf '…'` breaks on the first apostrophe in your free text). The keys are those of this
+   prompt's own result section only; this block deliberately names none:
+
+```sh
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{ …exactly the keys this prompt's result section defines, and no others… }
+EOF
+```
+
+2. Only if you cannot write the file, print one last stdout line `::nano:result:: {json}`.
+
+Never put the result file in the repo checkout or `git add` it. Writing a result is mandatory on
+every path out of the job, and you exit `0` whatever its status; a non-zero exit means a crash and
+the job is retried.
+<!-- result-mechanism:end -->

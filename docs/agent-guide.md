@@ -88,8 +88,10 @@ curl -sS -X POST __BASE__/actions/start/convergence-loop \
 | `dependsOn` | string[] | `prKey`s that must land before this one merges. |
 | `autoResolveEscalations` | boolean | opt in to the escalation steward (§3). Absent ⇒ the project default `NANO_AUTO_RESOLVE_ESCALATIONS_DEFAULT` (itself `false` unless set); an explicit `false` always opts out. |
 | `autoAcceptAfterRounds` | integer | OPT-IN auto-accept of residual "Needs a closer look" findings after N rounds (§3, *Auto-accept residual findings*). 0–100; `0` = off; omitted = the repo default. Also accepted by the feature start door. |
-| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT3H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`); every other agent job keeps `PT2H`. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
+| `agentSlaTimeout` | string | OPTIONAL per-run agent SLA (issue #1160): an ISO-8601 duration (e.g. `"PT4H"`) bounding this run's agent steps instead of the global `NANO_PR_AGENT_SLA_TIMEOUT` (default `PT2H`). It is the ceiling: the absolute limit from when a worker claims the job, however much progress it makes; waiting for a worker never counts. A claimed job also escalates after `PT30M` without progress (`NANO_PR_AGENT_PROGRESS_LIMIT`), and an unclaimed one raises a capacity escalation after `PT1H` (`NANO_PR_AGENT_QUEUE_LIMIT`) without being cancelled (issue #891). Capped at `PT8H`; a malformed, zero or larger value is a `400` (`nwf start feature\|pr --agentSlaTimeout=PT4H`). Omitted ⇒ a `size:large` label on the issue/PR selects `PT4H`, else the global default (precedence: explicit > label > per-job-type default > global default). The implement (`senior:feature`) job alone has a per-type default of `PT6H` (`NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`, issue #1336; source `type:senior:feature`), which a size label never shortens; every other agent job keeps `PT2H` unless `NANO_PR_AGENT_CEILINGS` lists its type. A feature's PR (convergence + merge loops) inherits the run's SLA. Echoed as `effective.agentSla` `{timeout, source}`, shown as **Agent SLA** on the feature page, and named in the SLA escalation question. Also accepted by the feature start door. |
 | `customInstructions` | string | OPTIONAL free-text steering appended to **every** converge round's agent prompt (review-round and adversarial-review) under a `## Operator custom instructions` block — e.g. `"commit as josh.wulf@camunda.com"`, `"don't touch file X"`, `"keep the diff small"`. Blank/whitespace is treated as absent (the prompt stays byte-identical to no-instructions); a non-string is a `400`. Persists across reconverge re-dispatches. Read it back as `hasCustomInstructions` on the PR's `/status` row. |
+
+The local adversarial-review stage (a `senior:adversarial-review` pass before each Copilot review) is **off by default** (#883): `NANO_PR_MAX_ADVERSARIAL_PASSES` defaults to `0`. Set it to `1` or more in the deployment env to opt in.
 
 Overlapping PRs (shared changed files) are **not** ordered automatically (issue #1496): overlaps
 are not detected (issue #1931) and the merge queue and rebase agent handle conflicts. To
@@ -976,6 +978,7 @@ with individual runs:
 |---|---|---|
 | One issue → one PR | `startFeature` | `c8ctl nwf start feature` |
 | Issues one after another, or all in parallel, optionally behind PR/issue/epic gates | `sequenceIssues` (`parallel`, `after`, `behind`) | `c8ctl nwf sequence` |
+| A set of independent issues in ONE repository: run in parallel what does not touch the same files | `startBatch` (§9.8) | `c8ctl nwf start batch` |
 | Issues in ONE repository with explicit "X needs Y" dependencies (fan-out, fan-in, diamonds, several roots) | `planDeliveryIntent` then `stageDeliveryIntent` | `c8ctl nwf graph plan`, then `c8ctl nwf graph stage-intent` |
 | Anything else: humans, probes, connectors, several repositories | a raw `DeliveryGraph` (§9.1–9.2) | `c8ctl nwf graph compile` |
 
@@ -993,7 +996,7 @@ and nwf never infers a dependency you did not write. The tested example is
 2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
    `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
    show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
-   issue). For the example it returns digest `3654b479b4cb`, depth groups
+   issue). For the example it returns digest `4558546049b0`, depth groups
    `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
    `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
 3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input
@@ -1009,6 +1012,44 @@ and nwf never infers a dependency you did not write. The tested example is
 
 The offline eval in `evals/graph-authoring/` (see `docs/graph-authoring-eval.md`) scores an agent
 transcript against these rules.
+
+### 9.8 Batch dispatch: plan a set of issues into waves (`start batch`)
+
+Use `startBatch` when the operator hands you a set of issues and the only question is which can run at
+the same time. An agent predicts the files each issue will touch; nwf then builds the waves.
+
+```sh
+d8ctl nwf start batch "owner/repo#101 owner/repo#102 owner/repo#107"
+d8ctl nwf start batch --repo=owner/repo --label=ready --maxParallel=4
+d8ctl nwf start batch --repo=owner/repo --milestone="v2" --planOnly=true
+d8ctl nwf batch status <runId>
+```
+
+- **Quote the issues as one argument.** The CLI binds one value per field, so unquoted references after
+  the first are rejected. Spaces and commas both separate.
+- **`--planOnly=true` shows the waves without staging.** The CLI's own `--dry-run` is different: it
+  prints the HTTP request and sends nothing, so no plan is made.
+- `label` and `milestone` select open issues; given together, both must match. Issues you name are added
+  to the selection. A batch covers one repository.
+- Planning is asynchronous. Poll `batch status <runId>` until `status` leaves `planning`. It is then
+  `staged` (with `digest` and `reviewUrl`), `planned` (plan only), `failed` (see `error`) or `abandoned`.
+- `waves` lists the issues per wave, and every entry of `edges` has a `why`.
+
+**Which issues wait.** Two issues conflict when their predicted footprints share a file or a declared
+area. It is the footprint model of the overlap detection, so the repository's `overlap.ignore`,
+`overlap.areas` and `overlap.editAnywhere` apply: edit-anywhere files never serialise. An issue without a
+usable prediction is assumed to conflict with all others. Conflicting issues run in this order: priority
+label (`priority:high`, `P1`), size label (`size:small` first), fewer predicted files, then the older
+issue. `maxParallel` (default 10) caps the issues in flight for this batch; it does not count other runs.
+
+**Hand off.** Give the operator the `digest` and `reviewUrl`, then stop: dispatch is one confirmation in
+the cockpit. Check for in-flight work first, as in §9.7 step 1.
+
+**Hit rate.** Once an issue's PR merges, nwf compares its real files with the prediction. `nwf status`
+reports `footprints`: `compared` (issues measured), `hitRate` (share of the changed files and areas that
+were predicted) and `precision` (share of the predicted ones that changed). A low `hitRate` means missed
+conflicts and a low `precision` means needless waiting; tune `resources/prompts/footprint.md`. Runtime
+overlap detection still catches what the prediction missed.
 
 ---
 
