@@ -3,7 +3,7 @@
 // the branch head BEFORE the fix, which `pr.record-integration-fix` compares against. Anything it
 // cannot resolve safely is a refusal with a reason, never a failed job: the human decision is next.
 import type { AppJobHandler } from "@nanobpm/urban";
-import { fetchBranchHead, fetchPrHead, isEpicBranch } from "../../app/github.ts";
+import { fetchBranchHead, fetchDefaultBranch, fetchPrHead, isEpicBranch } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { repoEnvelopeVars } from "../../app/repoEnvelope.ts";
@@ -15,6 +15,7 @@ type In = WorkerInputs["pr.prepare-integration-fix"];
 export interface PrepareDeps {
   readonly prHead: typeof fetchPrHead;
   readonly branchHead: typeof fetchBranchHead;
+  readonly defaultBranch: typeof fetchDefaultBranch;
 }
 
 class Refusal extends Error {}
@@ -25,7 +26,14 @@ async function resolveBranch(vars: In, deps: PrepareDeps, token: string): Promis
   let baseRef: string | null = null;
   if (vars.trialFixTarget === EPIC_BASE_TARGET) {
     if (!vars.baseBranch || !isEpicBranch(vars.baseBranch)) throw new Refusal("the wave's base is not an epic/* branch");
+    // An epic branch may be the repo default (`confirmDefaultBase`): never repair the default branch.
+    // The default is also the workspace's distinct upstream base, so the provisioner pushes the fix
+    // to the epic branch itself instead of redirecting a create that names its own base.
+    const def = await deps.defaultBranch(repo, token);
+    if (!def) throw new Refusal(`the default branch of ${repo} could not be read`);
+    if (def === vars.baseBranch) throw new Refusal(`the wave's base ${vars.baseBranch} is the default branch`);
     branch = vars.baseBranch;
+    baseRef = def;
   } else {
     const pr = parsePr(vars.trialFixTarget);
     if (pr === null) throw new Refusal(`"${vars.trialFixTarget}" is not a pull request`);
@@ -71,4 +79,4 @@ export function makeHandler(deps: PrepareDeps): AppJobHandler<In, Record<string,
   };
 }
 
-export default retryingGithubWorker(makeHandler({ prHead: fetchPrHead, branchHead: fetchBranchHead }));
+export default retryingGithubWorker(makeHandler({ prHead: fetchPrHead, branchHead: fetchBranchHead, defaultBranch: fetchDefaultBranch }));

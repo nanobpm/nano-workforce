@@ -5,6 +5,7 @@
 // conflicts are explicitly pass-through because D2/D6 own merge-exclusion and merge-train ordering.
 import type { DataLayer } from "@nanobpm/urban";
 import type { MergeProtocol } from "./mergeProtocol.ts";
+import { serialSection } from "./serialTx.ts";
 
 const now = () => new Date().toISOString();
 
@@ -192,10 +193,13 @@ export async function recordTrialMergeAudit(
 /** Append the outcome of a failed automatic fix to the wave's open red row, so the question the Tasks
  *  inbox shows (the newest unresolved row's summary) says what was tried (issue #1998). Idempotent. */
 export async function noteTrialFixOutcome(data: DataLayer, planKey: string, wave: number, note: string): Promise<void> {
-  const table = auditTable(data);
-  const open = (await table.find({ plan_key: planKey, wave })).filter((r) => r.resolved !== 1).sort((a, b) => b.id - a.id)[0];
-  if (!open || (open.summary ?? "").includes(note)) return;
-  await table.update(open.id, { summary: [open.summary, note].filter(Boolean).join("\n\n"), updated_at: now() });
+  // Serialized so the note commits on its own, never inside another handler's rolled-back serialTx.
+  await serialSection(async () => {
+    const table = auditTable(data);
+    const open = (await table.find({ plan_key: planKey, wave })).filter((r) => r.resolved !== 1).sort((a, b) => b.id - a.id)[0];
+    if (!open || (open.summary ?? "").includes(note)) return;
+    await table.update(open.id, { summary: [open.summary, note].filter(Boolean).join("\n\n"), updated_at: now() });
+  });
 }
 
 /** Mark every trial-merge audit row for `(planKey, wave)` resolved, so the epic

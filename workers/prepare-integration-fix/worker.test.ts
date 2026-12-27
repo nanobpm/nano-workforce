@@ -7,7 +7,7 @@ const SHA = "a".repeat(40);
 const head = { headRef: "feat/t1", headSha: SHA, baseRef: "epic/x", headRepo: "o/r", headDefaultBranch: "main" };
 
 async function run(vars: Record<string, unknown>, deps: Partial<PrepareDeps> = {}) {
-  const handler = makeHandler({ prHead: async () => head, branchHead: async () => SHA, ...deps });
+  const handler = makeHandler({ prHead: async () => head, branchHead: async () => SHA, defaultBranch: async () => "main", ...deps });
   const out: any = await handler({
     variables: { trialFixRepo: "o/r", trialFixClass: "build-order", trialFixTarget: "o/r#1", baseBranch: "epic/x", ...vars },
   } as any, { log: noopLog() } as any);
@@ -24,11 +24,14 @@ test("an owning PR resolves to its head branch, checked out and pushed in place"
 
 test("the epic base resolves to the epic branch", async () => {
   const out = await run({ trialFixTarget: "epic-base" });
-  assertEquals([out.trialFixBranch, out["io.nanobpm.agentTask"].branch.create], ["epic/x", "epic/x"]);
+  const env = out["io.nanobpm.agentTask"];
+  assertEquals([out.trialFixBranch, env.repository.ref, env.repository.baseRef, env.branch.create], ["epic/x", "epic/x", "main", "epic/x"]);
 });
 
 for (const [name, vars, deps] of [
   ["a shared base branch", { trialFixTarget: "epic-base", baseBranch: "main" }, {}],
+  ["an epic base that is the repo default", { trialFixTarget: "epic-base", baseBranch: "epic/main" }, { defaultBranch: async () => "epic/main" }],
+  ["an epic base whose repo default is unreadable", { trialFixTarget: "epic-base" }, { defaultBranch: async () => null }],
   ["a fork PR", {}, { prHead: async () => ({ ...head, headRepo: "fork/r" }) }],
   ["a PR opened from the default branch", {}, { prHead: async () => ({ ...head, headRef: "main" }) }],
   ["a missing branch", {}, { branchHead: async () => null }],
