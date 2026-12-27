@@ -41,8 +41,8 @@ export interface EngineAuth {
 /** The SDK client shape this module needs (the full client is returned to callers untouched). */
 type SdkClient = ReturnType<typeof createCamundaClient>;
 
-/** The SDK auth keys this module forwards from the environment into the SDK config. */
-const SDK_AUTH_KEYS = [
+/** The SDK auth keys this module forwards from the environment into the SDK config (exported for tests). */
+export const SDK_AUTH_KEYS = [
   "CAMUNDA_AUTH_STRATEGY",
   "CAMUNDA_BASIC_AUTH_USERNAME",
   "CAMUNDA_BASIC_AUTH_PASSWORD",
@@ -129,6 +129,17 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
   return config;
 }
 
+/** The environment the SDK hydrates its remaining settings from, without BLANK auth keys: its
+ *  required-key check reads `env[k] ?? config[k]`, so an exported-but-empty credential would shadow
+ *  the one we resolved and fail the client with CONFIG_MISSING_REQUIRED. */
+function sdkEnv(source: Env): Env {
+  const env: Record<string, string | undefined> = { ...source };
+  for (const k of [...SDK_AUTH_KEYS, "CAMUNDA_BEARER_TOKEN"]) {
+    if (nonBlank(env[k]) === undefined) delete env[k];
+  }
+  return env;
+}
+
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
@@ -137,7 +148,7 @@ export function createAuthenticatedEngineClient(opts: EngineClientOptions): { cl
   const client = decrementRetriesOnFail(
     createCamundaClient({
       config: engineClientConfig(opts),
-      ...(opts.env ? { env: opts.env } : {}),
+      env: sdkEnv(opts.env ?? process.env),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
     }),
   );
