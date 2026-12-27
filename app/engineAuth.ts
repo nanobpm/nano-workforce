@@ -129,11 +129,22 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
   return config;
 }
 
+/** The ambient environment the SDK reads for every NON-auth setting, without BLANK auth keys: its
+ *  required-key check reads `env[k] ?? config[k]`, so an exported-but-empty credential would shadow
+ *  the one we resolved and fail the client with CONFIG_MISSING_REQUIRED. */
+function ambientSdkEnv(): Env {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of [...SDK_AUTH_KEYS, "CAMUNDA_BEARER_TOKEN"]) {
+    if (nonBlank(env[k]) === undefined) delete env[k];
+  }
+  return env;
+}
+
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
   const client = decrementRetriesOnFail(
-    createCamundaClient(opts.fetch ? { config: engineClientConfig(opts), fetch: opts.fetch } : { config: engineClientConfig(opts) }),
+    createCamundaClient({ config: engineClientConfig(opts), env: ambientSdkEnv(), ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
   );
   const auth: EngineAuth = {
     strategy,

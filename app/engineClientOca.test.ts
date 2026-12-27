@@ -98,18 +98,38 @@ async function falconStub(): Promise<{ rest: string; upgrades: (string | undefin
 
 test("BASIC: the Falcon WebSocket upgrade carries the Authorization header", async () => {
   const stub = await falconStub();
-  const { client } = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: STRATEGY_ENVS.BASIC });
+  let client: ReturnType<typeof createAuthenticatedEngineClient>["client"] | undefined;
   try {
+    // Built inside the try: a constructor throw must still close the stub, or the file hangs to its timeout.
+    client = createAuthenticatedEngineClient({ restAddress: stub.rest, transport: "auto", env: STRATEGY_ENVS.BASIC }).client;
     client.createJobWorker({ jobType: "falcon-auth-probe", jobHandler: (job) => job.complete() });
     const deadline = Date.now() + 10_000;
     while (stub.upgrades.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     assert(stub.upgrades.length > 0, "the worker attempted a Falcon upgrade");
     assertEquals(stub.upgrades[0], `Basic ${Buffer.from("demo:pw").toString("base64")}`);
   } finally {
-    client.stopAllWorkers();
+    client?.stopAllWorkers();
     stub.close();
   }
 });
+
+for (const [strategy, env] of Object.entries(STRATEGY_ENVS)) {
+  test(`${strategy}: a blank ambient auth variable never shadows the explicitly resolved config`, () => {
+    const keys = [...Object.values(STRATEGY_ENVS).flatMap((e) => Object.keys(e)), "CAMUNDA_BEARER_TOKEN"];
+    const saved = new Map(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) process.env[k] = "";
+      const { client, auth } = createAuthenticatedEngineClient({ restAddress: REST, env });
+      assertEquals(auth.strategy, strategy);
+      assertEquals(client.getConfig().auth.strategy, strategy);
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+}
 
 test("the selected worker transport is summarised, logged on change, and reported on /app/api/version", () => {
   resetWorkerTransportsForTest();
