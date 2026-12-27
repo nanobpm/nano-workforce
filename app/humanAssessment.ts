@@ -350,6 +350,14 @@ export function assessmentCarriedMarker(head: string, from: string, acceptor: st
   return `${ASSESSMENT_CARRIED_PREFIX} ${head.slice(0, 7)} from ${from.slice(0, 7)} by @${acceptor} (merge-only head; PR diff unchanged)`;
 }
 
+/** Pure: the NON-authoritative audit line for an assessor acceptance carried to a merge-only head (issue
+ * #1994). It never parses as an acceptance (neither `accept` nor `carried`), so a reread cannot turn the
+ * assessor's review-bound grant into an unbound human one: each read re-derives the carry from the
+ * original host-granted assessor comment and the PR-side diff instead. */
+export function assessorCarriedAuditLine(head: string, from: string): string {
+  return `nano-assessment-audit: closer-look assessor acceptance of ${from.slice(0, 7)} applies to ${head.slice(0, 7)} (merge-only head; PR diff unchanged; non-authoritative)`;
+}
+
 /** Pure: the sha a line-start acceptance marker names and the human it is attributed to — the comment
  * author for a first-hand accept, the embedded original acceptor for a carried line — or null. */
 function markedAcceptance(line: string, author: string | null): { sha: string; login: string; from?: string } | null {
@@ -436,7 +444,7 @@ export async function acceptanceFor(
   const prior = latestAcceptance(comments, grants);
   if (prior === null || !reader) return { kind: "none" };
   const d = await headDiffCarry(prior.sha, head.trim(), reader);
-  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: assessmentCarriedMarker(head.trim(), prior.sha, prior.login), ...(prior.assessor ? { assessor: true } : {}) };
+  if (d.kind === "carried") return { kind: "carried", acceptor: prior.login, from: prior.sha, marker: prior.assessor ? assessorCarriedAuditLine(head.trim(), prior.sha) : assessmentCarriedMarker(head.trim(), prior.sha, prior.login), ...(prior.assessor ? { assessor: true } : {}) };
   return d.kind === "changed" && d.mergeOnly ? { kind: "conflicts", from: prior.sha, files: d.files } : { kind: "none" };
 }
 

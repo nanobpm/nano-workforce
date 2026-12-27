@@ -27,7 +27,7 @@ import {
   recordAssessment,
   reviewBodyHash,
 } from "./closerLookAssessor.ts";
-import { acceptanceFor, assessmentAcceptor, assessmentHeadFromQuestion } from "./humanAssessment.ts";
+import { acceptanceFor, assessmentAcceptor, assessorCarriedAuditLine, assessmentHeadFromQuestion } from "./humanAssessment.ts";
 import { closerLookAssessorEnabled, parseMergeProtocol } from "./mergeProtocol.ts";
 import { isRunOwnComment } from "./operatorFeedback.ts";
 
@@ -454,5 +454,21 @@ test("#1994: a later delivery for a different review never re-binds a recorded a
     assertEquals(readAssessment(data, PR, HEAD)?.reviewHash, reviewBodyHash(VERDICT));
     const rows = (await data.table("merges", "id").find({ pr_key: PR })).filter((r) => r.method === "closer-look-assessor");
     assertEquals(rows.map((r) => assessorAuditMatchesReview(String(r.detail), NEWER)), [false]);
+  });
+});
+
+test("#1994: an assessor carry comment read back is never an (unbound human) acceptance", async () => {
+  await withData(async (data) => {
+    const { gh, comments } = fakeGithub();
+    await applyAssessment(data, gh, ctx(HEAD, ACCEPT));
+    const HEAD2 = "1234567890abcdef1234567890abcdef12345678";
+    const reader = { prSideDiff: async () => new Map([["a.ts", "@@ -1 +1 @@\n-a\n+b"]]), mergeOnly: async () => true };
+    const carried = await acceptanceFor(asOp(comments[0].body), HEAD2, reader, await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: VERDICT }));
+    assert(carried.kind === "carried" && carried.assessor === true);
+    assertEquals(carried.marker, assessorCarriedAuditLine(HEAD2, HEAD));
+    // Read back without the original assessor grant binding, the carry comment grants nothing.
+    const grants = await loadStewardGrants(data, PR, { head: HEAD2, reviewBody: NEWER });
+    assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, reader, grants)).kind, "none");
+    assertEquals((await acceptanceFor(asOp(carried.marker), HEAD2, null, grants)).kind, "none");
   });
 });
