@@ -2086,8 +2086,16 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     run.entries.push(c);
     at.siblings.set(at.id, run);
   }
+  // A candidate must be newer than the cancelled run (a higher id, or a re-run of an older id with a
+  // known later start), but among candidates the replacement is the HIGHEST run id: one total order,
+  // so the choice never depends on rollup order (PR #2056 review).
   const isNewer = (a: WorkflowRun, b: WorkflowRun): boolean => a.id > b.id || (a.start > 0 && b.start > 0 && a.start > b.start);
-  return rollup.map((c) => {
+  // Per workflow and gate, the replacement run whose result decides it; every other run's entry for
+  // that gate is superseded and leaves the rollup, so the completion-time collapse cannot pick an
+  // older run that merely finished last (PR #2056 review).
+  const decided = new Map<string, number>();
+  const substitutes = new Set<RollupEntry>();
+  const mapped = rollup.map((c) => {
     if (!isCancelled(c)) return c;
     const at = runOf(c);
     const own = at?.siblings.get(at.id);
@@ -2095,7 +2103,7 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     let replacement: WorkflowRun | null = null;
     for (const r of at.siblings.values()) {
       if (r.id === own.id || !isNewer(r, own)) continue;
-      if (replacement === null || isNewer(r, replacement)) replacement = r;
+      if (replacement === null || r.id > replacement.id) replacement = r;
     }
     if (replacement === null) return c;
     const key = gateKey(c);
@@ -2103,10 +2111,22 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     for (const e of replacement.entries) {
       if (gateKey(e) === key && (result === null || runOrder(e) > runOrder(result))) result = e;
     }
-    if (result === null) return replacement.inFlight ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c;
+    const sub: RollupEntry = result === null ? (replacement.inFlight ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c) : result;
+    if (sub === c) return c;
+    const dk = `${workflowIdentity(c)}\u0000${key}`;
+    decided.set(dk, Math.max(decided.get(dk) ?? replacement.id, replacement.id));
     // Keep the cancellation's slot in the newest-run order when it ended later than the replacement's
     // job, so neither it nor a still older run of the gate outranks the replacement's result.
-    return runOrder(result) >= runOrder(c) ? result : { ...result, completedAt: c.completedAt, startedAt: c.startedAt, createdAt: c.createdAt };
+    const out = result === null || runOrder(result) >= runOrder(c) ? sub : { ...sub, completedAt: c.completedAt, startedAt: c.startedAt, createdAt: c.createdAt };
+    substitutes.add(out);
+    return out;
+  });
+  if (decided.size === 0) return mapped;
+  return mapped.filter((e) => {
+    if (substitutes.has(e)) return true;
+    const id = workflowRunId(e);
+    const winner = decided.get(`${workflowIdentity(e)}\u0000${gateKey(e)}`);
+    return winner === undefined || id === null || Number(id) === winner;
   });
 }
 

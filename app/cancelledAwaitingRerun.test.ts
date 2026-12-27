@@ -212,3 +212,19 @@ test("#2056 review: an incomplete GitHub required-check read keeps every cancell
   assertEquals(withoutNonRequiredCancelled(stateOf(rollup), partial).failingCheckNames, ["test"]);
   assertEquals(withoutNonRequiredCancelled(stateOf(rollup), { ...partial, githubRequiredChecksComplete: true }).failingCheckNames, []);
 });
+
+test("#2056 review: the replacement choice is rollup-order independent (highest run id wins)", () => {
+  const cancelled = { ...cancelledOld[0], completedAt: "2026-12-27T14:20:00Z" };
+  const run200 = { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T14:10:00Z", completedAt: "2026-12-27T14:12:00Z", detailsUrl: NEW };
+  const run300 = { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-12-27T14:02:00Z", completedAt: "2026-12-27T14:04:00Z", detailsUrl: NEWEST };
+  assertEquals(failingCheckNames([cancelled, run300, run200]), ["build"]);
+  assertEquals(failingCheckNames([cancelled, run200, run300]), ["build"]);
+});
+
+test("#2056 review: an older run finishing last never hides the selected replacement's failure", () => {
+  const cancelled = { ...cancelledOld[0], completedAt: "2026-12-27T14:08:00Z" };
+  const run200 = { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T14:01:00Z", completedAt: "2026-12-27T14:10:00Z", detailsUrl: NEW };
+  const run300 = { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-12-27T14:02:00Z", completedAt: "2026-12-27T14:09:00Z", detailsUrl: NEWEST };
+  assertEquals(failingCheckNames([cancelled, run200, run300]), ["build"]);
+  assertEquals(failingCheckNames([run300, run200, cancelled]), ["build"]);
+});
