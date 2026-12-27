@@ -174,3 +174,41 @@ test("#2055: an ignored cancellation leaves the gate conclusions and apps, so a 
   assertEquals(classifyMergeability(raw, mergify), "ready");
   assertEquals(headHasRedRequiredChecks(raw, mergify), false);
 });
+
+const NEWEST = "https://github.com/o/r/actions/runs/300/job/4";
+
+test("#2056 review: an older green run never drops a cancellation whose newer replacement is queued", () => {
+  const rollup = [
+    { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T13:55:00Z", completedAt: "2026-12-27T14:05:00Z", detailsUrl: OLDER },
+    cancelledOld[0],
+    { name: "setup", workflowName: "CI", event: "pull_request", status: "QUEUED", detailsUrl: NEW },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+  assertEquals(pendingCheckNames(rollup), ["build", "setup"]);
+});
+
+test("#2056 review: the newest replacement decides even when it has settled and an older one still runs", () => {
+  const rollup = [
+    { ...cancelledOld[0], completedAt: "2026-12-27T14:20:00Z" },
+    { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T14:01:00Z", completedAt: "2026-12-27T14:03:00Z", detailsUrl: NEW },
+    { name: "deploy", workflowName: "CI", event: "pull_request", status: "IN_PROGRESS", startedAt: "2026-12-27T14:01:00Z", detailsUrl: NEW },
+    { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-12-27T14:02:00Z", completedAt: "2026-12-27T14:04:00Z", detailsUrl: NEWEST },
+    { name: "deploy", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T14:02:00Z", completedAt: "2026-12-27T14:05:00Z", detailsUrl: NEWEST },
+  ];
+  assertEquals(failingCheckNames(rollup), ["build"]);
+});
+
+test("#2056 review: a settled replacement's green result supersedes a cancellation that finished later", () => {
+  const rollup = [
+    { ...cancelledOld[0], completedAt: "2026-12-27T14:20:00Z" },
+    { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T14:01:00Z", completedAt: "2026-12-27T14:03:00Z", detailsUrl: NEW },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+});
+
+test("#2056 review: an incomplete GitHub required-check read keeps every cancellation", () => {
+  const rollup = [{ name: "test", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "CANCELLED", completedAt: "2026-12-27T14:08:00Z", detailsUrl: OLD }];
+  const partial: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: [{ name: "build" }], githubRequiredChecksComplete: false };
+  assertEquals(withoutNonRequiredCancelled(stateOf(rollup), partial).failingCheckNames, ["test"]);
+  assertEquals(withoutNonRequiredCancelled(stateOf(rollup), { ...partial, githubRequiredChecksComplete: true }).failingCheckNames, []);
+});

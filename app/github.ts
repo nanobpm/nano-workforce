@@ -1925,7 +1925,10 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
   // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
   // Issue #2055: a cancelled gate whose replacement run is still queued/running reads as pending.
-  for (const c of pendCancelledAwaitingNewerRun(dropCancelledDuplicateRuns(rollup))) {
+  // Replacement evidence is resolved FIRST (PR #2056 review), so a cancellation superseded by a newer
+  // run is never dropped against an older green sibling; whole-run success is still judged on the
+  // original rollup.
+  for (const c of dropCancelledDuplicateRuns(pendCancelledAwaitingNewerRun(rollup), rollup)) {
     const key = gateKey(c);
     const prev = newest.get(key);
     if (prev === undefined) {
@@ -1969,7 +1972,7 @@ function isUnexpandedName(c: RollupEntry): boolean {
  * job superseded in the collapse by a newer run's job of the same name still marks its run red.
  * The green sibling must be newer or overlapping: a run that finished before the cancelled job
  * started cannot have superseded it, so it clears nothing (timeless shapes stay eligible). */
-function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
+function dropCancelledDuplicateRuns(rollup: RollupEntry[], original: RollupEntry[] = rollup): RollupEntry[] {
   const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
   // A workflow run is green only when EVERY one of its jobs passed: one job's SUCCESS proves nothing
   // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
@@ -1988,7 +1991,7 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
     const ms = t ? Date.parse(t) : Number.NaN;
     return Number.isNaN(ms) ? 0 : ms;
   };
-  for (const c of rollup) {
+  for (const c of original) {
     const k = workflowIdentity(c);
     if (k === null) continue;
     const byRun = groups.get(k) ?? new Map<string | null, boolean>();
@@ -2005,7 +2008,7 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
   // A group is green iff it has at least one counted job and all counted jobs passed.
   for (const [k, byRun] of groups) {
     for (const run of byRun.keys()) {
-      const counted = rollup.filter((c) => workflowIdentity(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      const counted = original.filter((c) => workflowIdentity(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
       byRun.set(run, counted.length > 0 && counted.every(passed));
     }
   }
@@ -2043,12 +2046,14 @@ function isInFlightRun(c: RollupEntry): boolean {
   return status !== "" && status !== "COMPLETED";
 }
 
-/** Issue #2055: a CANCELLED gate is decided by its REPLACEMENT, a newer known run of the same workflow
- * (same workflow name, event and app) on the same head that is still queued or in progress: by the
- * replacement's own result for that gate when it has reported one, else it is PENDING. Once the
- * replacement settles, a same-named gate is superseded by the newest-run collapse and an unexpanded
- * (matrix) cancellation is dropped by {@link dropCancelledDuplicateRuns}. A cancelled gate with no
- * newer in-flight run of its workflow is untouched, so it still reads as failing.
+/** Issue #2055: a CANCELLED gate is decided by its REPLACEMENT, the NEWEST known run of the same
+ * workflow (same workflow name, event and app) on the same head that is newer than the cancelled run,
+ * whether it is still running or has settled (PR #2056 review: skipping a settled newest run let an
+ * older running sibling's green hide its failure). The replacement's own result for that gate decides
+ * it when reported; else the gate is PENDING while the replacement still runs. A settled replacement
+ * that never reported the gate leaves the cancellation untouched: a same-named gate then reads as
+ * failing, and an unexpanded (matrix) cancellation is dropped by {@link dropCancelledDuplicateRuns}.
+ * A cancelled gate with no newer run of its workflow is untouched, so it still reads as failing.
  *
  * "Newer" needs positive evidence: a higher workflow-run id (GitHub allocates them in creation order,
  * and they exist before any job starts), or, for a re-run of an older run id, a known later start. A
@@ -2089,7 +2094,7 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     if (!at || !own) return c;
     let replacement: WorkflowRun | null = null;
     for (const r of at.siblings.values()) {
-      if (r.id === own.id || !r.inFlight || !isNewer(r, own)) continue;
+      if (r.id === own.id || !isNewer(r, own)) continue;
       if (replacement === null || isNewer(r, replacement)) replacement = r;
     }
     if (replacement === null) return c;
@@ -2098,7 +2103,7 @@ function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
     for (const e of replacement.entries) {
       if (gateKey(e) === key && (result === null || runOrder(e) > runOrder(result))) result = e;
     }
-    if (result === null) return { ...c, status: "QUEUED", conclusion: "", state: "" };
+    if (result === null) return replacement.inFlight ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c;
     // Keep the cancellation's slot in the newest-run order when it ended later than the replacement's
     // job, so neither it nor a still older run of the gate outranks the replacement's result.
     return runOrder(result) >= runOrder(c) ? result : { ...result, completedAt: c.completedAt, startedAt: c.startedAt, createdAt: c.createdAt };
@@ -2118,6 +2123,8 @@ export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChec
 ): T {
   const required = new Set<string>([...(protocol?.requiredChecks ?? []).map((r) => r.name), ...(protocol?.githubRequiredChecks ?? []).map((r) => r.name)]);
   if (required.size === 0 || s.failingChecks <= 0) return s;
+  // A GitHub-derived list read from only some policy sources cannot prove a check optional.
+  if (!protocol?.requiredChecks?.length && protocol?.githubRequiredChecksComplete === false) return s;
   const cancelled = (g: string): boolean => g.toUpperCase() === "CANCELLED";
   const ignored = new Set(
     s.failingCheckNames.filter((name) => {
@@ -6245,15 +6252,27 @@ export async function collectGithubPages(
  * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
  * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
  * Deduplicated, order-preserving. */
-const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[] }>();
+const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[]; complete: boolean }>();
+
+/** The required checks read from GitHub, and whether every policy source answered. */
+export interface GithubRequiredChecksRead {
+  names: GithubRequiredCheck[];
+  complete: boolean;
+}
 
 export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
+  return (await fetchGithubRequiredChecksRead(repo, token)).names;
+}
+
+/** {@link fetchGithubRequiredChecks} plus whether EVERY policy source was read (PR #2056 review): a
+ * list combined from only the sources that answered does not prove an omitted check optional. */
+export async function fetchGithubRequiredChecksRead(repo: string, token: string): Promise<GithubRequiredChecksRead> {
   const hit = githubRequiredChecksCache.get(repo);
-  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return { names: hit.names, complete: hit.complete };
   // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
   // default-branch lookup would stall the self-scheduling poll loop.
   const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
-  if (!branch) return [];
+  if (!branch) return { names: [], complete: false };
   const b = encodeURIComponent(branch);
   const [rules, protectionChecks, branchInfo] = await Promise.all([
     collectGithubPages((page) => readGithubJson(`repos/${repo}/rules/branches/${b}?per_page=100&page=${page}`, token)),
@@ -6274,8 +6293,11 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     seen.add(key);
     names.push(c);
   }
-  githubRequiredChecksCache.set(repo, { at: Date.now(), names });
-  return names;
+  // The ruleset list and the branch summary are both always readable on a reachable repo; the
+  // admin-only protection read is optional because the branch response backs it up.
+  const complete = rules !== null && branchInfo !== null;
+  githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete });
+  return { names, complete };
 }
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */

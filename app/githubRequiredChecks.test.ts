@@ -194,3 +194,8 @@ test("an app-pinned required check: every failing run of the pinned app counts; 
   const ownGreenOtherGreen = prState({ checkGateConclusions: { rustfmt: ["SUCCESS", "SUCCESS"] }, checkGateApps: { rustfmt: [999, 15368] } });
   assertEquals(githubRequiredChecksVerdict(ownGreenOtherGreen, required), "pass");
 });
+
+test("#2056 review: a partial policy read marks the GitHub required checks incomplete", async () => {
+  const out = await withGithubRequiredChecks(DEFAULT_MERGE_PROTOCOL, "o/r", "", async () => ({ names: [{ name: "build" }], complete: false }));
+  assertEquals(out?.githubRequiredChecksComplete, false);
+});

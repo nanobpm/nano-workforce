@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecksRead, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -64,6 +64,9 @@ export interface MergeProtocol {
    * protection), filled by {@link withGithubRequiredChecks} ONLY when the repo declares no
    * `requiredChecks`. Consulted solely by `requiredChecksVerdict` to block on a settled red one. */
   githubRequiredChecks?: GithubRequiredCheck[];
+  /** PR #2056 review: `false` when {@link githubRequiredChecks} came from only SOME policy sources, so
+   * a check missing from it is not provably optional. */
+  githubRequiredChecksComplete?: boolean;
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -366,12 +369,13 @@ export async function withGithubRequiredChecks(
   protocol: MergeProtocol | null,
   repo: string,
   token: string,
-  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[]> = fetchGithubRequiredChecks,
+  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[] | GithubRequiredChecksRead> = fetchGithubRequiredChecksRead,
 ): Promise<MergeProtocol | null> {
   if (protocol && protocol.requiredChecks.length > 0) return protocol;
-  const names = await fetchRequired(repo, token).catch(() => []);
+  const read = await fetchRequired(repo, token).catch((): GithubRequiredChecksRead => ({ names: [], complete: false }));
+  const { names, complete } = Array.isArray(read) ? { names: read, complete: true } : read;
   if (names.length === 0) return protocol;
-  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names };
+  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names, githubRequiredChecksComplete: complete };
 }
 
 /** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the
