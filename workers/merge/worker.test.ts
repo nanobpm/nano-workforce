@@ -2206,8 +2206,17 @@ test("#901: a refused merge re-reads checks AFTER the refusal and reports the at
 });
 
 test("#2055: a refused merge whose only failing check is a cancelled non-required one is not a CI refusal", async () => {
-  await withGithub(refusingRoutes, async () => {
-    const attempt = async (upgrade: string) => {
+  const attempt = async (repo: string, upgrade: string, rulesStatus: number): Promise<unknown> => {
+    // One repo per case: the GitHub policy read is cached per repo.
+    const routes = (url: string): Response | null => {
+      if (url.includes(`/repos/${repo}/rules/branches/`)) return new Response("[]", { status: rulesStatus });
+      if (url.endsWith(`/repos/${repo}/branches/main`)) return new Response(JSON.stringify({ protection: { enabled: false } }));
+      if (url.endsWith(`/repos/${repo}/branches/main/protection/required_status_checks`)) return new Response("{}", { status: 404 });
+      if (url.endsWith(`/repos/${repo}`)) return new Response(JSON.stringify({ default_branch: "main" }));
+      return refusingRoutes(url);
+    };
+    let blocked: unknown;
+    await withGithub(routes, async () => {
       const { app } = fakeApp();
       const h = makeHandler({
         readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
@@ -2216,11 +2225,15 @@ test("#2055: a refused merge whose only failing check is a cancelled non-require
         readPrState: async () =>
           ({ failingChecks: 1, failingCheckNames: ["upgrade"], checkGateConclusions: { build: ["SUCCESS"], upgrade: [upgrade] }, headRefOid: "reviewedhead" }) as any,
       });
-      return (await h(job901, app)) as Record<string, unknown>;
-    };
-    assertEquals((await attempt("CANCELLED")).blockedByChecks, false);
-    assertEquals((await attempt("FAILURE")).blockedByChecks, true);
-  });
+      const job = { variables: { prKey: `${repo}#9`, repo, prNumber: 9 } } as any;
+      blocked = ((await h(job, app)) as Record<string, unknown>).blockedByChecks;
+    });
+    return blocked;
+  };
+  assertEquals(await attempt("acme/policy-read", "CANCELLED", 200), false);
+  assertEquals(await attempt("acme/policy-failed", "FAILURE", 200), true);
+  // The ruleset read failed, so the cancelled check may be required: it still counts.
+  assertEquals(await attempt("acme/policy-partial", "CANCELLED", 403), true);
 });
 
 test("#901: a timed-out post-refusal check read is CANCELLED, not left running past the lock", async () => {

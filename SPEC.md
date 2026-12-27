@@ -912,6 +912,12 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     rollup to the **newest run per `(headSha, checkName)`** (`latestRunPerCheck`) before
     classifying, so a `CANCELLED` run superseded by a newer green run is **not** counted
     as a failing gate. The phantom `blocked` never arises, so `fix-ci` is not even armed.
+    When a workflow (same name, event and app) has several runs on the head (issue #2055), runs
+    are ordered only by GitHub's run number and attempt: while the newest is queued or in
+    progress, a check cancelled in an older run reads as **pending**; once it settles, only its
+    own results count for the checks it reported. An unknown run number or attempt leaves the
+    workflow to the collapse above. A cancelled check that no policy requires is ignored, but
+    only when the descriptor and every GitHub required-check policy were read.
   - **Agent verdict** — when `fix-ci` pushes nothing because the failing checks are
     stale/transient (head already green), it returns `status: "reattempt"` (with
     `pushed: false`). That routes to `arm-merge` — the merge is simply re-queued from

@@ -91,15 +91,10 @@ test("token mode (checks unenumerable) keeps today's behaviour", () => {
   assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: [{ name: "rustfmt" }] }), "ready");
 });
 
-test("a declared protocol is authoritative: GitHub's required checks are not fetched", async () => {
-  let fetched = false;
-  const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
-  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => {
-    fetched = true;
-    return [{ name: "rustfmt" }];
-  });
-  assertEquals(fetched, false);
-  assertEquals(out, declared);
+test("a declared protocol is authoritative: GitHub's required checks never gate, they only say what is required", async () => {
+  const declared: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "ci", acceptedConclusions: ["SUCCESS"] }] };
+  const out = await withGithubRequiredChecks(declared, "o/r", "", async () => [{ name: "rustfmt" }]);
+  assertEquals(out, { ...declared, knownRequiredChecks: ["ci", "rustfmt"] });
 });
 
 test("an unreadable GitHub policy adds nothing", async () => {
@@ -193,9 +188,4 @@ test("an app-pinned required check: every failing run of the pinned app counts; 
   assertEquals(githubRequiredChecksVerdict(st, required), "blocked");
   const ownGreenOtherGreen = prState({ checkGateConclusions: { rustfmt: ["SUCCESS", "SUCCESS"] }, checkGateApps: { rustfmt: [999, 15368] } });
   assertEquals(githubRequiredChecksVerdict(ownGreenOtherGreen, required), "pass");
-});
-
-test("#2056 review: a partial policy read marks the GitHub required checks incomplete", async () => {
-  const out = await withGithubRequiredChecks(DEFAULT_MERGE_PROTOCOL, "o/r", "", async () => ({ names: [{ name: "build" }], complete: false }));
-  assertEquals(out?.githubRequiredChecksComplete, false);
 });
