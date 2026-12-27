@@ -78,6 +78,7 @@ import {
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
   updatePrBase,
+  withoutNonRequiredCancelled,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -95,7 +96,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
-import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
@@ -1601,6 +1602,15 @@ export function makeHandler(deps: {
     // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
     // than silently falling through to the "blocked" branch.
     const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
+    // Issue #2055: a cancelled check that is not required must not turn the refusal into a CI-fix round.
+    // The two reads share one budget; unreadable requirements keep every failing check.
+    const readLandTimeChecks = async (): Promise<PrState | null> => {
+      const [st, completed] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), holdBudgetMs),
+      ]);
+      return st === null ? null : withoutNonRequiredCancelled(st, completed ?? protocol);
+    };
     return await matchTags(tag(outcome, { detail }), {
       queued: async () => {
         await app.data.table("pull_requests", "pr_key").update(prKey, {
@@ -1622,9 +1632,7 @@ export function makeHandler(deps: {
         // pre-post or enqueue retry) is a read failure, never an operator hold or a Mergify block.
         mergeBlockMethod: o.detail.startsWith(READ_FAILURE_PREFIX) ? "read-failure" : blockMethod,
         ...landTimeFailingChecks(
-          checksRefusal
-            ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
-            : null,
+          checksRefusal ? await readLandTimeChecks() : null,
           verifiedHead,
         ),
         question:

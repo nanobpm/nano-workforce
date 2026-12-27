@@ -1970,8 +1970,6 @@ function isUnexpandedName(c: RollupEntry): boolean {
  * The green sibling must be newer or overlapping: a run that finished before the cancelled job
  * started cannot have superseded it, so it clears nothing (timeless shapes stay eligible). */
 function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
-  const workflowKey = (c: RollupEntry): string | null =>
-    c.workflowName ? `${c.workflowName}\u0000${(c.event || "").trim().toLowerCase()}\u0000${typeof c.appId === "number" ? c.appId : ""}` : null;
   const passed = (c: RollupEntry): boolean => ["SUCCESS", "NEUTRAL", "SKIPPED"].includes((c.conclusion || c.state || "").toUpperCase());
   // A workflow run is green only when EVERY one of its jobs passed: one job's SUCCESS proves nothing
   // about its run. Runs are grouped by (workflow, run id); checks with no run id share one group, in
@@ -1991,7 +1989,7 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
     return Number.isNaN(ms) ? 0 : ms;
   };
   for (const c of rollup) {
-    const k = workflowKey(c);
+    const k = workflowIdentity(c);
     if (k === null) continue;
     const byRun = groups.get(k) ?? new Map<string | null, boolean>();
     byRun.set(workflowRunId(c), false);
@@ -2007,13 +2005,13 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
   // A group is green iff it has at least one counted job and all counted jobs passed.
   for (const [k, byRun] of groups) {
     for (const run of byRun.keys()) {
-      const counted = rollup.filter((c) => workflowKey(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
+      const counted = rollup.filter((c) => workflowIdentity(c) === k && workflowRunId(c) === run && !(run === null && isCancelled(c) && isUnexpandedName(c)));
       byRun.set(run, counted.length > 0 && counted.every(passed));
     }
   }
   return rollup.filter((c) => {
     if (!isCancelled(c)) return true;
-    const k = workflowKey(c);
+    const k = workflowIdentity(c);
     const groupRuns = k === null ? undefined : groups.get(k);
     if (!groupRuns || k === null) return true;
     const run = workflowRunId(c);
@@ -2045,63 +2043,102 @@ function isInFlightRun(c: RollupEntry): boolean {
   return status !== "" && status !== "COMPLETED";
 }
 
-/** Issue #2055: a CANCELLED gate is PENDING, not failing, while a DIFFERENT known run of the same
- * workflow (same workflow name, event and app) on the same head is still queued or in progress and
- * started no earlier than the cancelled run. The replacement's own results decide the gate once it
- * settles: a same-named gate is then superseded by the newest-run collapse, and an unexpanded
+/** Issue #2055: a CANCELLED gate is decided by its REPLACEMENT, a newer known run of the same workflow
+ * (same workflow name, event and app) on the same head that is still queued or in progress: by the
+ * replacement's own result for that gate when it has reported one, else it is PENDING. Once the
+ * replacement settles, a same-named gate is superseded by the newest-run collapse and an unexpanded
  * (matrix) cancellation is dropped by {@link dropCancelledDuplicateRuns}. A cancelled gate with no
- * other run of its workflow on the head is untouched, so it still reads as failing. */
+ * newer in-flight run of its workflow is untouched, so it still reads as failing.
+ *
+ * "Newer" needs positive evidence: a higher workflow-run id (GitHub allocates them in creation order,
+ * and they exist before any job starts), or, for a re-run of an older run id, a known later start. A
+ * missing timestamp proves nothing. */
 function pendCancelledAwaitingNewerRun(rollup: RollupEntry[]): RollupEntry[] {
-  // Earliest start per (workflow, run), and the runs still in flight.
-  const runStart = new Map<string, number>();
-  const inFlight = new Map<string, Set<string>>();
-  const startOf = (c: RollupEntry): number => {
-    const t = c.startedAt || c.createdAt;
-    const ms = t ? Date.parse(t) : Number.NaN;
-    return Number.isNaN(ms) ? 0 : ms;
+  interface WorkflowRun {
+    id: number;
+    /** Earliest known job start in ms; `0` when unknown. */
+    start: number;
+    inFlight: boolean;
+    entries: RollupEntry[];
+  }
+  const workflows = new Map<string, Map<number, WorkflowRun>>();
+  const runOf = (c: RollupEntry): { siblings: Map<number, WorkflowRun>; id: number } | null => {
+    const k = workflowIdentity(c);
+    const id = workflowRunId(c);
+    if (k === null || id === null) return null;
+    const siblings = workflows.get(k) ?? new Map<number, WorkflowRun>();
+    workflows.set(k, siblings);
+    return { siblings, id: Number(id) };
   };
   for (const c of rollup) {
-    const k = workflowIdentity(c);
-    const run = workflowRunId(c);
-    if (k === null || run === null) continue;
-    const ek = `${k}\u0000${run}`;
-    const st = startOf(c);
-    if (st > 0) runStart.set(ek, Math.min(runStart.get(ek) ?? st, st));
-    if (isInFlightRun(c)) {
-      const runs = inFlight.get(k) ?? new Set<string>();
-      runs.add(run);
-      inFlight.set(k, runs);
-    }
+    const at = runOf(c);
+    if (at === null) continue;
+    const run = at.siblings.get(at.id) ?? { id: at.id, start: 0, inFlight: false, entries: [] };
+    const ms = Date.parse(c.startedAt || c.createdAt || "");
+    // `gh` renders an unset time as year 1 (a negative epoch): unknown, like an absent one.
+    if (ms > 0) run.start = run.start === 0 ? ms : Math.min(run.start, ms);
+    run.inFlight ||= isInFlightRun(c);
+    run.entries.push(c);
+    at.siblings.set(at.id, run);
   }
+  const isNewer = (a: WorkflowRun, b: WorkflowRun): boolean => a.id > b.id || (a.start > 0 && b.start > 0 && a.start > b.start);
   return rollup.map((c) => {
     if (!isCancelled(c)) return c;
-    const k = workflowIdentity(c);
-    const run = workflowRunId(c);
-    if (k === null || run === null) return c;
-    const start = runStart.get(`${k}\u0000${run}`) ?? startOf(c);
-    const replacement = [...(inFlight.get(k) ?? [])].some((g) => {
-      if (g === run) return false;
-      const gs = runStart.get(`${k}\u0000${g}`) ?? 0;
-      // A queued run may carry no start yet; it was created for this head, so it can only be newer.
-      return gs === 0 || start === 0 || gs >= start;
-    });
-    return replacement ? { ...c, status: "QUEUED", conclusion: "", state: "" } : c;
+    const at = runOf(c);
+    const own = at?.siblings.get(at.id);
+    if (!at || !own) return c;
+    let replacement: WorkflowRun | null = null;
+    for (const r of at.siblings.values()) {
+      if (r.id === own.id || !r.inFlight || !isNewer(r, own)) continue;
+      if (replacement === null || isNewer(r, replacement)) replacement = r;
+    }
+    if (replacement === null) return c;
+    const key = gateKey(c);
+    let result: RollupEntry | null = null;
+    for (const e of replacement.entries) {
+      if (gateKey(e) === key && (result === null || runOrder(e) > runOrder(result))) result = e;
+    }
+    if (result === null) return { ...c, status: "QUEUED", conclusion: "", state: "" };
+    // Keep the cancellation's slot in the newest-run order when it ended later than the replacement's
+    // job, so neither it nor a still older run of the gate outranks the replacement's result.
+    return runOrder(result) >= runOrder(c) ? result : { ...result, completedAt: c.completedAt, startedAt: c.startedAt, createdAt: c.createdAt };
   });
 }
 
-/** Issue #2055: drop a settled-CANCELLED failure that is provably NOT required. Only when the repo
+/** Issue #2055: drop every settled-CANCELLED gate that is provably NOT required. Only when the repo
  * declares its required checks (protocol `requiredChecks` or GitHub `githubRequiredChecks`): a check
- * name outside that set whose every failing gate is `CANCELLED` neither blocks nor is listed. Unknown
- * requirements keep today's behaviour, and a real (non-cancelled) failure is always kept. */
-export function withoutNonRequiredCancelled(s: PrState, protocol?: MergeProtocol | null): PrState {
+ * name outside that set whose every failing gate is `CANCELLED` neither blocks nor is listed, and its
+ * cancelled gates leave `checkGateConclusions` and the index-aligned `checkGateApps` too, so no
+ * per-gate reader still sees them. Unknown requirements keep today's behaviour, and a real
+ * (non-cancelled) failure is always kept. Idempotent. The verdict functions apply it themselves; a
+ * caller that also PUBLISHES `failingChecks` / `failingCheckNames` normalises its state first. */
+export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps">>(
+  s: T,
+  protocol?: MergeProtocol | null,
+): T {
   const required = new Set<string>([...(protocol?.requiredChecks ?? []).map((r) => r.name), ...(protocol?.githubRequiredChecks ?? []).map((r) => r.name)]);
   if (required.size === 0 || s.failingChecks <= 0) return s;
-  const names = s.failingCheckNames.filter((name) => {
-    if (required.has(name)) return true;
-    const bad = (s.checkGateConclusions[name] ?? []).map((g) => g.toUpperCase()).filter((g) => HARD_FAILURE_CONCLUSIONS.has(g));
-    return !(bad.length > 0 && bad.every((g) => g === "CANCELLED"));
-  });
-  return names.length === s.failingCheckNames.length ? s : { ...s, failingChecks: names.length, failingCheckNames: names };
+  const cancelled = (g: string): boolean => g.toUpperCase() === "CANCELLED";
+  const ignored = new Set(
+    s.failingCheckNames.filter((name) => {
+      if (required.has(name)) return false;
+      const bad = (s.checkGateConclusions[name] ?? []).filter((g) => HARD_FAILURE_CONCLUSIONS.has(g.toUpperCase()));
+      return bad.length > 0 && bad.every(cancelled);
+    }),
+  );
+  if (ignored.size === 0) return s;
+  // Prototype-free like `checkGateConclusions()`: a check may be named `constructor` or `__proto__`.
+  const gates: Record<string, string[]> = Object.create(null);
+  const apps: Record<string, (number | null)[]> = Object.create(null);
+  for (const [name, all] of Object.entries(s.checkGateConclusions)) {
+    const keep = all.map((g) => !(ignored.has(name) && cancelled(g)));
+    if (!keep.includes(true)) continue;
+    gates[name] = all.filter((_, i) => keep[i]);
+    const nameApps = s.checkGateApps?.[name];
+    if (nameApps) apps[name] = nameApps.filter((_, i) => keep[i] ?? true);
+  }
+  const names = s.failingCheckNames.filter((name) => !ignored.has(name));
+  return { ...s, failingChecks: names.length, failingCheckNames: names, checkGateConclusions: gates, ...(s.checkGateApps ? { checkGateApps: apps } : {}) };
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
@@ -3789,7 +3826,8 @@ const SETTLED_OK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED"]);
  *  evaluated ahead of the draft verdict, because a wave's slice PRs are still first-push drafts when
  *  the trial runs. Such a head is a per-PR defect its own convergence loop fixes (`senior:fix-ci`),
  *  so it stays out of the D3 trial merge, which then only sees individually-green heads. */
-export function headHasRedRequiredChecks(state: PrState, protocol?: MergeProtocol): boolean {
+export function headHasRedRequiredChecks(raw: PrState, protocol?: MergeProtocol): boolean {
+  const state = withoutNonRequiredCancelled(raw, protocol);
   if (requiredChecksVerdict(state, protocol) === "blocked") return true;
   return state.mergeStateStatus === "BLOCKED" && classifyBlockedCause(state) === "checks";
 }
@@ -3820,7 +3858,9 @@ export function awaitingMergifyEnqueue(s: PrState, protocol?: MergeProtocol): bo
   return sawMergifyNeutral;
 }
 
-export function classifyMergeability(s: PrState, protocol?: MergeProtocol): Mergeability {
+export function classifyMergeability(raw: PrState, protocol?: MergeProtocol): Mergeability {
+  // Issue #2055: applied here so no caller can reach a verdict off an ignorable cancellation.
+  const s = withoutNonRequiredCancelled(raw, protocol);
   // A draft PR is NEVER landable — GitHub refuses the merge outright, whatever its checks say — so
   // draft outranks every other signal (issue #454). Surface it as a first-class verdict rather than
   // letting a green draft read as `CLEAN` → `"ready"` → an attempted merge that GitHub blocks with an

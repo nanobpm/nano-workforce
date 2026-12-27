@@ -2,10 +2,11 @@
 // the same head is queued or running; a cancelled non-required check never blocks or escalates.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { checkGateConclusions, classifyMergeability, failingCheckNames, pendingCheckNames, allCheckNames, type PrState, withoutNonRequiredCancelled } from "./github.ts";
+import { checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, headHasRedRequiredChecks, pendingCheckNames, allCheckNames, type PrState, withoutNonRequiredCancelled } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL, type MergeProtocol } from "./mergeProtocol.ts";
 
 const OLD = "https://github.com/o/r/actions/runs/100/job/1";
+const OLDER = "https://github.com/o/r/actions/runs/50/job/3";
 const NEW = "https://github.com/o/r/actions/runs/200/job/2";
 
 const cancelledOld = [
@@ -85,7 +86,7 @@ test("#2055: an in-flight run of a DIFFERENT workflow does not hold a cancellati
 test("#2055: an in-flight run that started BEFORE the cancelled run does not hold it pending", () => {
   const rollup = [
     { ...cancelledOld[0], startedAt: "2026-12-27T14:05:00Z" },
-    { name: "deploy", workflowName: "CI", event: "pull_request", status: "IN_PROGRESS", startedAt: "2026-12-27T13:00:00Z", detailsUrl: NEW },
+    { name: "deploy", workflowName: "CI", event: "pull_request", status: "IN_PROGRESS", startedAt: "2026-12-27T13:00:00Z", detailsUrl: OLDER },
   ];
   assertEquals(failingCheckNames(rollup), ["build"]);
 });
@@ -104,4 +105,72 @@ test("#2055: a cancelled non-required check neither blocks nor is listed", () =>
   const failed = [...rollup.slice(0, 2), { ...rollup[2], conclusion: "FAILURE" }];
   assertEquals(withoutNonRequiredCancelled(stateOf(failed), required).failingCheckNames, ["upgrade"]);
   assertEquals(withoutNonRequiredCancelled(stateOf(rollup), DEFAULT_MERGE_PROTOCOL).failingCheckNames, ["upgrade"]);
+});
+
+test("#2055: an OLDER queued run with no timestamps is not a replacement", () => {
+  // `gh` renders an unset time as year 1; it proves nothing, exactly like an absent one.
+  for (const startedAt of [undefined, "0001-01-01T00:00:00Z"]) {
+    const rollup = [...cancelledOld, { name: "deploy", workflowName: "CI", event: "pull_request", status: "QUEUED", startedAt, detailsUrl: OLDER }];
+    assertEquals(failingCheckNames(rollup), ["build", "test"]);
+    assertEquals(classifyMergeability(stateOf(rollup), required), "blocked");
+  }
+});
+
+test("#2055: a re-run of an older run id that started later is a replacement", () => {
+  const rollup = [...cancelledOld, { name: "setup", workflowName: "CI", event: "pull_request", status: "IN_PROGRESS", startedAt: "2026-12-27T14:09:00Z", detailsUrl: OLDER }];
+  assertEquals(failingCheckNames(rollup), []);
+});
+
+test("#2055: a run cancelled while queued (stamped started at its cancellation) still waits for the newer run", () => {
+  const rollup = [
+    { ...cancelledOld[0], startedAt: "2026-12-27T14:08:00Z" },
+    { name: "setup", workflowName: "CI", event: "pull_request", status: "QUEUED", startedAt: "2026-12-27T14:07:58Z", detailsUrl: NEW },
+  ];
+  assertEquals(failingCheckNames(rollup), []);
+  assertEquals(pendingCheckNames(rollup), ["build", "setup"]);
+});
+
+test("#2055: a running replacement's own result beats the cancellation that finished after it", () => {
+  const replacement = (conclusion: string) => [
+    ...cancelledOld,
+    { name: "test", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion, startedAt: "2026-12-27T14:01:00Z", completedAt: "2026-12-27T14:03:00Z", detailsUrl: NEW },
+    { name: "deploy", workflowName: "CI", event: "pull_request", status: "IN_PROGRESS", startedAt: "2026-12-27T14:03:00Z", detailsUrl: NEW },
+  ];
+  for (const rollup of [replacement("FAILURE"), replacement("FAILURE").reverse()]) {
+    assertEquals(failingCheckNames(rollup), ["test"]);
+    assertEquals(classifyMergeability(stateOf(rollup), required), "blocked");
+  }
+  assertEquals(checkGateConclusions(replacement("SUCCESS")).test, ["SUCCESS"]);
+  assertEquals([...pendingCheckNames(replacement("SUCCESS"))].sort(), ["build", "deploy"]);
+});
+
+test("#2055: an even older green run never outranks the queued replacement", () => {
+  const rollup = [
+    { name: "test", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-27T13:00:00Z", completedAt: "2026-12-27T13:10:00Z", detailsUrl: OLDER },
+    cancelledOld[1],
+    { name: "test", workflowName: "CI", event: "pull_request", status: "QUEUED", detailsUrl: NEW },
+  ];
+  // The older run is red elsewhere, so it is no proof the cancellation is a duplicate.
+  const red = { name: "build", workflowName: "CI", event: "pull_request", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-12-27T13:00:00Z", completedAt: "2026-12-27T13:10:00Z", detailsUrl: OLDER };
+  assertEquals(pendingCheckNames([...rollup, red]), ["test"]);
+});
+
+test("#2055: an ignored cancellation leaves the gate conclusions and apps, so a Mergify PR still enqueues", () => {
+  const check = (name: string, conclusion: string, appId: number, event = "pull_request") => ({ name, workflowName: name, event, status: "COMPLETED", conclusion, appId });
+  const rollup = [
+    check("build", "SUCCESS", 1),
+    check("Mergify Merge Queue", "NEUTRAL", 2),
+    check("upgrade", "CANCELLED", 3, "schedule"),
+    check("upgrade", "SUCCESS", 4, "push"),
+    check("parity", "CANCELLED", 5, "schedule"),
+  ];
+  const mergify: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, land: { method: "mergify-queue", comment: "@mergifyio queue" }, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] };
+  const raw = { ...stateOf(rollup), checkGateApps: checkGateApps(rollup) };
+  const st = withoutNonRequiredCancelled(raw, mergify);
+  assertEquals({ ...st.checkGateConclusions }, { build: ["SUCCESS"], "Mergify Merge Queue": ["NEUTRAL"], upgrade: ["SUCCESS"] });
+  assertEquals({ ...st.checkGateApps }, { build: [1], "Mergify Merge Queue": [2], upgrade: [4] });
+  assertEquals(classifyMergeability(st, mergify), "ready");
+  // The verdict functions normalise a raw state themselves.
+  assertEquals(classifyMergeability(raw, mergify), "ready");
+  assertEquals(headHasRedRequiredChecks(raw, mergify), false);
 });

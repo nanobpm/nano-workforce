@@ -1052,7 +1052,7 @@ export async function pollMerges(
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
-      // Issue #2055: a cancelled check that is provably not required neither blocks nor is listed.
+      // Issue #2055: the `merge-ready` payload must not list a cancelled check that is not required.
       st = withoutNonRequiredCancelled(st, protocol);
       const verdict = classifyMergeability(st, protocol ?? undefined);
       // Issue #1465: a person's pending queue removal takes precedence over EVERY mergeability-specific

@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
+import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
@@ -2202,6 +2202,24 @@ test("#901: a refused merge re-reads checks AFTER the refusal and reports the at
     assertEquals(out.blockedByChecks, true);
     assertEquals(out.attemptFailingChecks, 2);
     assertEquals(out.attemptFailingChecksList, "rustfmt\nlint");
+  });
+});
+
+test("#2055: a refused merge whose only failing check is a cancelled non-required one is not a CI refusal", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const attempt = async (upgrade: string) => {
+      const { app } = fakeApp();
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        loadProtocol: async () => ({ ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [{ name: "build", acceptedConclusions: ["SUCCESS"] }] }),
+        readPrState: async () =>
+          ({ failingChecks: 1, failingCheckNames: ["upgrade"], checkGateConclusions: { build: ["SUCCESS"], upgrade: [upgrade] }, headRefOid: "reviewedhead" }) as any,
+      });
+      return (await h(job901, app)) as Record<string, unknown>;
+    };
+    assertEquals((await attempt("CANCELLED")).blockedByChecks, false);
+    assertEquals((await attempt("FAILURE")).blockedByChecks, true);
   });
 });
 
