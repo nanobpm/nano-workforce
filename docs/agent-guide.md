@@ -380,6 +380,24 @@ follow-up URL. `nwf show <pr>` lists them as `closerLookAssessments`. The assess
 default**. To turn it off for a repo, set `"closerLookAssessor": false` in its `merge-protocol`
 descriptor. Every such verdict then goes straight to a human again.
 
+### Keep the PR a draft until review converges (opt-in)
+
+By default the app marks an implement agent's first-push draft ready at the first review wait, so every
+later review round pays for a full CI run. Set `"draftUntilConverged": true` in the repo's
+`merge-protocol` descriptor to keep the draft until review converges:
+
+- Review rounds run on the draft. Copilot reviews are requested on the draft as usual.
+- When the review is current and no thread is open, the app marks the PR ready once. A review-only run
+  does this when it converges; otherwise the merge stage does it. A conflict, a red required check or an
+  open thread is handled first, still as a draft. A draft a person converted is never marked ready.
+- The PR merges only on checks that were triggered **after** it was last marked ready. A check that only
+  ran, or was skipped, on the draft counts as not yet run, even if the descriptor accepts `skipped`.
+
+The repo's CI must run on `ready_for_review`, and its heavy jobs should skip drafts. List the checks that
+must run in `requiredChecks`; without a list, every check that ran on the draft must run again. The app
+needs the `gh` transport to read when a check was triggered; without it an opted-in PR waits and then
+escalates. The key is off by default, and repos without it behave as before.
+
 ### The friction sweep (opt-in)
 
 The friction sweep reviews what agents did since the last sweep and files deduplicated,

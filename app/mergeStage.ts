@@ -24,6 +24,7 @@ import {
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
+import { convergedDraftVerdict, keepsDraftUntilConverged } from "./draftUntilConverged.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
@@ -41,7 +42,7 @@ import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, r
 import { planTaskDeps, planTasks } from "./plan.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";
 import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
-import { retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
+import { headReviewState, retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
 import { evictFromLandingQueue } from "./queueEviction.ts";
 import { transitionWithReadinessWait } from "./readinessWait.ts";
 import { parkPrRunSharedHold, reacquireParkedPrRunLock } from "./repoLockStore.ts";
@@ -268,6 +269,38 @@ export async function promoteDraftUnlessHeld(
   if ((await deps.readDraftHold(repo, number)) !== false) return "held";
   if (!draftPromotionReady(st, protocol)) return "unpromoted";
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
+}
+
+/** Issue #2051: the merge poller's step for a draft in a repo that keeps drafts until review converges.
+ * `"repoll"`: nothing to do or publish this pass. `"draft"`: the mark-ready was refused, so take the ordinary
+ * draft arm (which escalates). Anything else is the verdict to route while the PR stays a draft.
+ * The human hold is read first and fails closed. The promotion is the ONE ready transition: it needs a
+ * review of the current head, and `recordPromotion` stops the fresh-head-run nudge from toggling the PR
+ * again while the CI run it started is still registering. Deps are injectable for tests. */
+export async function routeConvergedDraft(
+  repo: string,
+  number: number,
+  st: PrState,
+  protocol: MergeProtocol,
+  deps: {
+    readDraftHold: DraftHoldReader;
+    reviewCurrent: () => Promise<boolean>;
+    askReview: () => Promise<unknown>;
+    markReady: (repo: string, number: number) => Promise<boolean>;
+    recordPromotion: () => Promise<unknown>;
+  },
+): Promise<"repoll" | "draft" | "conflict" | "blocked" | "review-threads"> {
+  if ((await deps.readDraftHold(repo, number)) !== false) return "repoll";
+  const next = convergedDraftVerdict(st, protocol);
+  if (next === "waiting") return "repoll";
+  if (next !== "promote") return next;
+  if (!(await deps.reviewCurrent())) {
+    await deps.askReview();
+    return "repoll";
+  }
+  if (!(await deps.markReady(repo, number).catch(() => false))) return "draft";
+  await deps.recordPromotion();
+  return "repoll";
 }
 
 /** Frugal-CI fresh-head-run self-heal, shared by the `"waiting"` and `"draft"` merge verdicts
@@ -1052,7 +1085,7 @@ export async function pollMerges(
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
-      const verdict = classifyMergeability(st, protocol ?? undefined);
+      let verdict = classifyMergeability(st, protocol ?? undefined);
       // Issue #1465: a person's pending queue removal takes precedence over EVERY mergeability-specific
       // remedy (branch update, fix-ci, rebase, waiting) — escalate, never act behind them. Check-failure
       // routes stay `ready`-only (below).
@@ -1086,6 +1119,30 @@ export async function pollMerges(
           }
         }
       }
+      // Issue #2051: a repo that keeps drafts until review converges promotes on review state, not on the
+      // draft-era checks. A pending app-owned toggle keeps the ordinary arm, which proves and restores it.
+      const draftPolicy = protocol !== null && keepsDraftUntilConverged(protocol) ? protocol : null;
+      const headReviewCurrent = async (): Promise<boolean> => {
+        const kind = (await headReviewState(repo, Number(number), token)).kind;
+        return kind === "current" || kind === "carried";
+      };
+      if (draftPolicy && verdict === "draft" && !hasPendingToggle(draftPolicy, pr.fresh_head_run_head)) {
+        const routed = await routeConvergedDraft(repo, Number(number), st, draftPolicy, {
+          readDraftHold: (r, n) => fetchDraftHold(r, n, token),
+          reviewCurrent: headReviewCurrent,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+          markReady: (r, n) => markPullRequestReady(r, n, token),
+          // A `reopen` repo starts CI by close+reopen only, so its nudge must stay available.
+          recordPromotion: async () => {
+            if (draftPolicy.freshHeadRun !== "reopen") await prs(data).update(prKey, { fresh_head_run_head: st.headRefOid, updated_at: now() });
+          },
+        });
+        console.log(`[poller] draft until converged -> ${routed} -> ${prKey}`);
+        if (routed === "repoll") continue;
+        verdict = routed;
+      }
+      // Open threads mean another push, so don't wait for (or start) a CI run on this head first.
+      if (draftPolicy && verdict === "waiting" && st.unresolvedThreads > 0) verdict = "review-threads";
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
         // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every
@@ -1178,7 +1235,8 @@ export async function pollMerges(
         // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
         // request must never starve the head run that the required checks are waiting on.
         await runWaitingRemedies(prKey, {
-          nudgeCi: protocol
+          // Issue #2051: an opted-in repo starts CI only on a head whose review is current.
+          nudgeCi: protocol && (!draftPolicy || (await headReviewCurrent()))
             ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
             : null,
           askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),

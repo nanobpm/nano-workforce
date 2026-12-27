@@ -18,6 +18,7 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
+import { keepsDraftUntilConverged } from "../../app/draftUntilConverged.ts";
 import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, type Mergeability, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
@@ -328,6 +329,13 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       mergeState = "waiting";
       toggleDeferred = true;
     }
+  }
+
+  // Issue #2051: in a repo that keeps drafts until review converges, the poller promotes (or routes) this
+  // draft. Defer to it as an ordinary stall round, so a draft that never moves still escalates.
+  if (mergeState === "draft" && keepsDraftUntilConverged(protocol)) {
+    mergeState = "waiting";
+    toggleDeferred = true;
   }
 
   let updatePending = false;

@@ -69,6 +69,7 @@ import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { TERMINAL_STATUSES } from "../../app/delivery.ts";
+import { keepsDraftUntilConverged, mergeGateState } from "../../app/draftUntilConverged.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -83,6 +84,7 @@ import {
   fetchReviewThreads,
   isAckThread,
   isSummaryThreadBacked,
+  type PrState,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
@@ -899,11 +901,15 @@ export function checkStateForHead<T extends { headRefOid: string | null }>(state
  *  check's accepted conclusions) into the failing-check count the classifier gates on. A rollup whose
  *  required checks are not all satisfied (e.g. a SKIPPED/NEUTRAL `build` under a success-only protocol,
  *  or an absent/pending required check) is treated as failing; an unreadable protocol is treated as
- *  unreadable checks (fail closed). */
-export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] }>(state: T | null, protocol: MergeProtocol | null): T | null {
+ *  unreadable checks (fail closed). Issue #2051: a draft that the repo keeps until review converges has no
+ *  full CI yet, so skipped, absent or pending checks are left to the merge gate; a red one still fails. */
+export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] } & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>>(state: T | null, protocol: MergeProtocol | null): T | null {
   if (state === null || protocol === null) return null;
   if (state.failingChecks !== 0) return state;
-  if (requiredChecksVerdict(state, protocol) === "pass") return state;
+  if (keepsDraftUntilConverged(protocol) && state.isDraft === true) return state;
+  const gated = mergeGateState(state, protocol);
+  if (gated === null) return null;
+  if (requiredChecksVerdict(gated, protocol) === "pass") return state;
   const names = protocol.requiredChecks.map((c) => c.name);
   return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
 }

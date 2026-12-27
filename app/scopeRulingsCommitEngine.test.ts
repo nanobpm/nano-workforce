@@ -16,10 +16,14 @@ import acquire from "../workers/lock-acquire/worker.ts";
 import release from "../workers/lock-release/worker.ts";
 import scopeRulings from "../workers/scope-rulings/worker.ts";
 import scopeRulingsCheck from "../workers/scope-rulings-check/worker.ts";
-import finalize from "../workers/finalize/worker.ts";
+import { makeHandler as makeFinalize } from "../workers/finalize/worker.ts";
 import { adjudicationFingerprint } from "./adjudications.ts";
 import { wakeLockWaiter } from "./repoLockStore.ts";
 import { scopeRulingQuestion } from "./scopeRuling.ts";
+import { withAgentResult } from "./supervisorPushBridge.ts";
+
+// The converged-draft promotion (issue #2051) is stubbed: never reach GitHub.
+const finalize = withAgentResult(makeFinalize(async () => "not-applicable"));
 
 // Retro is a side effect of a terminal review-only finalize; keep it out of the lock/ruling paths.
 process.env.NANO_AUTO_RETRO = "0";

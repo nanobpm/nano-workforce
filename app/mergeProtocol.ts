@@ -77,6 +77,9 @@ export interface MergeProtocol {
   /** Repo default for merged-PR follow-ups (issue #1259, app/followUps.ts): `task` (one review task per
    * merged PR — the default when absent), `dispatch` (auto-start, depth/cap guarded) or `off` (listed). */
   followUps?: "task" | "dispatch" | "off";
+  /** Issue #2051 (app/draftUntilConverged.ts): keep the first-push draft a draft until review converges,
+   * mark it ready once, and require the CI run that transition starts. Absent/false = off. */
+  draftUntilConverged?: boolean;
 }
 
 /** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
@@ -182,6 +185,7 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
     ...followUpsField(raw.followUps),
+    ...(raw.draftUntilConverged === true ? { draftUntilConverged: true } : {}),
   };
 }
 

@@ -9,13 +9,17 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { EngineBackpressureError } from "../../app/engineCreate.ts";
 import { noopLog } from "../../test/log.ts";
-import handler from "./worker.ts";
+import { type ConvergedDraftPromoter, makeHandler } from "./worker.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
 import { MERGE_PROCESS_ID } from "../../app/serviceConfig.ts";
 import { tryRepoLock, withRepoLock } from "../../app/repoLockStore.ts";
 import { withCancelKeyLock } from "../../app/runTerminal.ts";
 import { adjudicationFingerprint } from "../../app/adjudications.ts";
+import { withAgentResult } from "../../app/supervisorPushBridge.ts";
 import { scopeRulingQuestion } from "../../app/scopeRuling.ts";
+
+// Never reach GitHub: the converged-draft promotion (issue #2051) is stubbed.
+const handler = withAgentResult(makeHandler(async () => "not-applicable"));
 
 function fakeApp() {
   const stores: Record<string, Record<string, unknown>[]> = {
@@ -743,5 +747,23 @@ test("a merge-loop start refused under engine BACKPRESSURE fails the job for ret
     assertEquals(pr.process_key, "LOOP-1");
     assertEquals(pr.converged_at, undefined);
     assertEquals(cancelled.length, 0);
+  });
+});
+
+test("issue #2051: a run that ends at `converged` promotes the kept draft; a merge handoff leaves it to the merge stage", async () => {
+  await withRetroOff(async () => {
+    const run = async (vars: Record<string, unknown>) => {
+      const { app } = fakeApp();
+      const owned: boolean[] = [];
+      const promote: ConvergedDraftPromoter = async (_repo, _n, stillOwns) => {
+        owned.push(await stillOwns());
+        return "promoted";
+      };
+      // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+      await makeHandler(promote)({ variables: { ...BASE_VARS, ...vars } } as never, app as never);
+      return owned;
+    };
+    assertEquals(await run({ autoMerge: false }), [true]);
+    assertEquals(await run({ autoMerge: true }), []);
   });
 });

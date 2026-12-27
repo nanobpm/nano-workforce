@@ -1,0 +1,171 @@
+// Issue #2051: an opted-in repo keeps the first-push draft until review converges, promotes it once, and
+// merges only on the CI run that promotion started. Repos without the key are unchanged.
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { promoteConvergedDraft, promoteUnlessKeptDraft } from "./firstPushPromotion.ts";
+import { requiredChecksGate } from "../workers/converge-gate/worker.ts";
+import { convergedDraftVerdict, isPreReadyRun } from "./draftUntilConverged.ts";
+import { classifyMergeability, outstandingRequiredChecks, type PrState, prStateFromSnapshot } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL, freshHeadRunAction, headRunPresenceCount, type MergeProtocol, parseMergeProtocol } from "./mergeProtocol.ts";
+import { routeConvergedDraft } from "./mergeStage.ts";
+import { parseSnapshot } from "./prSnapshot.ts";
+
+const BUILD = { name: "build", acceptedConclusions: ["success", "skipped"] };
+const OFF: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [BUILD], freshHeadRun: "ready" };
+const ON: MergeProtocol = { ...OFF, draftUntilConverged: true };
+const READY_AT = "2026-01-01T12:00:00Z";
+const BEFORE = "2026-01-01T11:00:00Z";
+const AFTER = "2026-01-01T12:00:03Z";
+
+interface Run {
+  name?: string;
+  conclusion?: string | null;
+  createdAt?: string;
+  event?: string;
+}
+
+/** Drive the real snapshot parser and view, so the GraphQL shape is covered too. */
+async function state(runs: Run[], over: { isDraft?: boolean; readyAt?: string | null; merge?: string; threads?: number; noTimeline?: boolean } = {}): Promise<PrState> {
+  const node = {
+    number: 1,
+    state: "OPEN",
+    mergedAt: null,
+    isDraft: over.isDraft ?? false,
+    mergeStateStatus: over.merge ?? "CLEAN",
+    headRefOid: "h1",
+    updatedAt: AFTER,
+    ...(over.noTimeline ? {} : { lastReady: { nodes: over.readyAt === null ? [] : [{ createdAt: over.readyAt ?? READY_AT }] } }),
+    commits: {
+      nodes: [{ commit: { oid: "h1", statusCheckRollup: { contexts: {
+        pageInfo: { hasNextPage: false },
+        nodes: runs.map((r, i) => ({
+          __typename: "CheckRun",
+          databaseId: i + 1,
+          name: r.name ?? "build",
+          status: r.conclusion === null ? "IN_PROGRESS" : "COMPLETED",
+          conclusion: r.conclusion === undefined ? "SUCCESS" : r.conclusion,
+          startedAt: r.createdAt ?? AFTER,
+          detailsUrl: `https://example.com/${i}`,
+          checkSuite: { createdAt: r.createdAt ?? AFTER, workflowRun: { event: r.event ?? "pull_request", workflow: { name: "CI" } } },
+        })),
+      } } } }],
+    },
+    reviewThreads: { pageInfo: { hasNextPage: false }, nodes: Array.from({ length: over.threads ?? 0 }, () => ({ isResolved: false })) },
+  };
+  const snap = parseSnapshot("o/r", 1, node, Date.parse(AFTER));
+  const st = await prStateFromSnapshot(snap, "", { withReviewThreads: true });
+  assert(st !== null, "state reads");
+  return st;
+}
+
+test("the key parses only from a literal true", () => {
+  assertEquals(parseMergeProtocol({ draftUntilConverged: true })?.draftUntilConverged, true);
+  for (const v of [false, "true", 1]) assertEquals(parseMergeProtocol({ draftUntilConverged: v })?.draftUntilConverged, undefined);
+});
+
+test("the review park promotes by default, keeps the draft when opted in, and promotes on an unreadable policy", async () => {
+  const run = async (load: () => Promise<MergeProtocol | null>) => {
+    let promoted = 0;
+    const out = await promoteUnlessKeptDraft("o/r", 1, async () => true, load, async () => (promoted++, "promoted"));
+    return [out, promoted];
+  };
+  assertEquals(await run(async () => OFF), ["promoted", 1]);
+  assertEquals(await run(async () => ON), ["not-applicable", 0]);
+  assertEquals(await run(() => Promise.reject(new Error("unreadable"))), ["promoted", 1]);
+});
+
+test("a review-only run promotes the kept draft on convergence; other repos are untouched", async () => {
+  const run = async (load: () => Promise<MergeProtocol | null>) => {
+    let promoted = 0;
+    const out = await promoteConvergedDraft("o/r", 1, async () => true, load, async () => (promoted++, "promoted"));
+    return [out, promoted];
+  };
+  assertEquals(await run(async () => ON), ["promoted", 1]);
+  assertEquals(await run(async () => OFF), ["not-applicable", 0]);
+  assertEquals(await run(async () => null), ["promoted", 1]);
+});
+
+test("a draft-era skipped run does not satisfy the merge gate; the post-ready run does", async () => {
+  const stale = await state([{ conclusion: "SKIPPED", createdAt: BEFORE }]);
+  assertEquals(classifyMergeability(stale, OFF), "ready"); // the protocol accepts `skipped`
+  assertEquals(classifyMergeability(stale, ON), "waiting");
+  assertEquals(outstandingRequiredChecks(stale, ON), ["build"]);
+  assertEquals(outstandingRequiredChecks(stale, OFF), []);
+
+  const running = await state([{ conclusion: "SKIPPED", createdAt: BEFORE }, { conclusion: null }]);
+  assertEquals(classifyMergeability(running, ON), "waiting");
+  const green = await state([{ conclusion: "SKIPPED", createdAt: BEFORE }, {}]);
+  assertEquals(classifyMergeability(green, ON), "ready");
+  assertEquals(outstandingRequiredChecks(green, ON), []);
+  const red = await state([{ createdAt: BEFORE }, { conclusion: "FAILURE" }]);
+  assertEquals(classifyMergeability(red, ON), "blocked");
+});
+
+test("without declared checks, every check that ran on the draft must run again", async () => {
+  const open: MergeProtocol = { ...ON, requiredChecks: [] };
+  assertEquals(classifyMergeability(await state([{ createdAt: BEFORE }]), open), "waiting");
+  assertEquals(classifyMergeability(await state([{ createdAt: BEFORE }, {}]), open), "ready");
+});
+
+test("an unreadable ready transition waits; a PR never marked ready keeps all its runs", async () => {
+  const unread = await state([{}], { noTimeline: true });
+  assertEquals(classifyMergeability(unread, ON), "waiting");
+  assertEquals(classifyMergeability(unread, OFF), "ready");
+  assertEquals(classifyMergeability(await state([{ createdAt: BEFORE }], { readyAt: null }), ON), "ready");
+});
+
+test("only pull-request runs depend on the ready transition, and an undated one counts as before it", () => {
+  assertEquals(isPreReadyRun({ event: "push", suiteCreatedAt: BEFORE }, READY_AT), false);
+  assertEquals(isPreReadyRun({ event: "pull_request" }, READY_AT), true);
+  assertEquals(isPreReadyRun({ event: "pull_request_target", suiteCreatedAt: AFTER }, READY_AT), false);
+});
+
+test("the draft verdict ignores skipped, absent and pending checks but routes real problems", async () => {
+  const draft = (runs: Run[], over = {}) => state(runs, { isDraft: true, readyAt: null, merge: "BLOCKED", ...over });
+  assertEquals(convergedDraftVerdict(await draft([{ conclusion: "SKIPPED" }]), ON), "promote");
+  assertEquals(convergedDraftVerdict(await draft([]), ON), "promote");
+  assertEquals(convergedDraftVerdict(await draft([{ conclusion: null }]), ON), "promote");
+  assertEquals(convergedDraftVerdict(await draft([{ conclusion: "FAILURE" }]), ON), "blocked");
+  assertEquals(convergedDraftVerdict(await draft([{ name: "optional", conclusion: "FAILURE" }]), ON), "promote");
+  assertEquals(convergedDraftVerdict(await draft([], { merge: "DIRTY" }), ON), "conflict");
+  assertEquals(convergedDraftVerdict(await draft([], { merge: "UNKNOWN" }), ON), "waiting");
+  assertEquals(convergedDraftVerdict(await draft([], { threads: 1 }), ON), "review-threads");
+  assertEquals(convergedDraftVerdict({ ...(await draft([])), unresolvedThreads: -2 }, ON), "waiting");
+});
+
+test("the merge stage promotes a converged draft once, and never past a hold or a stale review", async () => {
+  const st = await state([], { isDraft: true, readyAt: null, merge: "BLOCKED" });
+  const run = async (o: { hold?: boolean | null; current?: boolean; ok?: boolean; st?: PrState }) => {
+    const calls: string[] = [];
+    const out = await routeConvergedDraft("o/r", 1, o.st ?? st, ON, {
+      readDraftHold: async () => (o.hold === undefined ? false : o.hold),
+      reviewCurrent: async () => o.current ?? true,
+      askReview: async () => calls.push("ask"),
+      markReady: async () => (calls.push("ready"), o.ok ?? true),
+      recordPromotion: async () => calls.push("record"),
+    });
+    return [out, ...calls];
+  };
+  assertEquals(await run({}), ["repoll", "ready", "record"]);
+  assertEquals(await run({ hold: true }), ["repoll"]);
+  assertEquals(await run({ hold: null }), ["repoll"]);
+  assertEquals(await run({ current: false }), ["repoll", "ask"]);
+  assertEquals(await run({ ok: false }), ["draft", "ready"]);
+  assertEquals(await run({ st: { ...st, unresolvedThreads: 2 } }), ["review-threads"]);
+
+  // The recorded head stops a second ready transition while the new CI run is still registering.
+  const promoted = await state([]);
+  assertEquals(headRunPresenceCount(ON, promoted), 0);
+  assertEquals(freshHeadRunAction(ON, "waiting", 0, false, { headRefOid: "h1", lastActionHeadRefOid: "h1" }), null);
+});
+
+test("auto-accept leaves a kept draft's CI to the merge gate, and still refuses a red check", async () => {
+  const strict = { requiredChecks: [{ name: "build", acceptedConclusions: ["success"] }] };
+  const draft = await state([{ conclusion: "SKIPPED" }], { isDraft: true, readyAt: null });
+  assertEquals(requiredChecksGate(draft, { ...ON, ...strict })?.failingChecks, 0);
+  assertEquals(requiredChecksGate(draft, { ...OFF, ...strict })?.failingChecks, 1);
+  const red = await state([{ conclusion: "FAILURE" }], { isDraft: true, readyAt: null });
+  assertEquals(requiredChecksGate(red, ON)?.failingChecks, 1);
+  const stale = await state([{ createdAt: BEFORE }]);
+  assertEquals(requiredChecksGate(stale, ON)?.failingChecks, 1);
+});

@@ -81,11 +81,23 @@ function githubFetch(fx: {
   patches?: Record<string, string>;
   comments?: string[];
   commentPostStatus?: number;
+  /** Issue #2051: serve the PR as an nwf first-push draft and the repo with this merge protocol. */
+  draft?: { protocol: Record<string, unknown>; ready: number };
 }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
     const json = (obj: unknown, status = 200) =>
       Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } }));
+    if (fx.draft && u.pathname.endsWith("/contents/.github/merge-protocol.json")) return json(fx.draft.protocol);
+    if (fx.draft && u.pathname.endsWith("/contents/AGENTS.md")) return json({}, 404);
+    if (fx.draft && u.pathname === "/graphql") {
+      const q = String(init?.body);
+      if (q.includes("markPullRequestReadyForReview")) {
+        fx.draft.ready++;
+        return json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+      }
+      if (!q.includes("reviewThreads")) return json({ data: { repository: { pullRequest: { id: "PR_1", body: "x\n<!-- nwf:first-push-draft -->", timelineItems: { nodes: [] } } } } });
+    }
     if (u.pathname === "/graphql") {
       return json({
         data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
@@ -129,7 +141,7 @@ function githubFetch(fx: {
       );
     }
     if (/\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(u.pathname)) {
-      return json({ merged: false, merged_at: null, state: "open", mergeable_state: "blocked", draft: false, head: { sha: fx.head }, base: { ref: "main" } });
+      return json({ merged: false, merged_at: null, state: "open", mergeable_state: "blocked", draft: fx.draft !== undefined && fx.draft.ready === 0, head: { sha: fx.head }, base: { ref: "main" } });
     }
     return Promise.resolve(new Response(`unexpected ${u.pathname}`, { status: 500 }));
   };
@@ -373,4 +385,21 @@ test("PR #1502 review: an UNRECORDED scoped decision (comment POST fails) defers
   });
   assertEquals((stores["merges"] ?? []).some((r) => r.outcome === "review-scoped"), false);
   assertEquals(posts.length, 0);
+});
+
+test("#2051: the merge poller asks for a current review on a kept draft, then promotes it exactly once", async () => {
+  const { data, stores, engine, messages } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/kept#1856", repo: "o/kept" });
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0 };
+  const posts: string[] = [];
+  await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, draft }, () => pollMerges(data, engine, "tok"));
+  assertEquals([posts.length, draft.ready], [1, 0]);
+  await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, posts, draft }, async () => {
+    await pollMerges(data, engine, "tok");
+    assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD);
+    await pollMerges(data, engine, "tok"); // ready now: waits for the run, no second transition
+  });
+  assertEquals([posts.length, draft.ready], [1, 1]);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge");
 });

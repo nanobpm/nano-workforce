@@ -14,6 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
+import { isPreReadyRun, mergeGateState, missingPostReadyChecks } from "./draftUntilConverged.ts";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
@@ -29,7 +30,7 @@ import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import type { QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
-import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
+import { fetchPrSnapshot, type GraphqlPost, LAST_READY_FIELD, type PrRef, type PrSnapshot, PrSnapshotStore, parseLastReadyAt, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
 import { isNitBody, isReviewGuideDeclineBody } from "./reviewGuide.ts";
 import { isScopeLimitBody, type ReviewFinding, type ReviewFindingHistory } from "./roundChurn.ts";
@@ -1808,7 +1809,17 @@ export interface PrState {
    * open, and those threads are REVIEW FINDINGS the convergence loop can act on — not a human
    * problem (issue #921). */
   unresolvedThreads: number;
+  /** Issue #2051: the same check fields derived from the runs triggered since the PR was last marked ready,
+   * plus the names of the checks that ran before it. Consumed only through `mergeGateState`, for a repo that
+   * opted in to `draftUntilConverged`. Absent = the ready transition is unread (always so in token mode). */
+  postReadyChecks?: HeadCheckFields & { preReadyCheckNames: string[] };
 }
+
+/** The per-check fields {@link headCheckFields} derives from one rollup. */
+export type HeadCheckFields = Pick<
+  PrState,
+  "failingChecks" | "failingCheckNames" | "totalChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps"
+>;
 
 /** Map GitHub's REST `mergeable_state` (lower-case) onto the GraphQL `mergeStateStatus`
  * vocabulary the classifier speaks, so both transports feed one code path. */
@@ -1852,6 +1863,30 @@ interface RollupEntry {
    * protection can pin a required check to one app, so another app's same-named run neither
    * satisfies nor blocks it. Absent on StatusContext entries and un-enriched payloads. */
   appId?: number;
+  /** Issue #2051: when the run was triggered (`checkSuite.createdAt`), stamped with `event`. */
+  suiteCreatedAt?: string;
+}
+
+/** Derive every per-check {@link PrState} field from one rollup. */
+function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
+  const names = failingCheckNames(rollup);
+  return {
+    failingChecks: names.length,
+    failingCheckNames: names,
+    totalChecks: rollup.length,
+    presentCheckNames: allCheckNames(rollup),
+    pendingCheckNames: pendingCheckNames(rollup),
+    checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
+  };
+}
+
+/** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
+function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
+  if (lastReadyAt === undefined) return {};
+  const pre = lastReadyAt === null ? [] : rollup.filter((c) => isPreReadyRun(c, lastReadyAt));
+  const dropped = new Set(pre);
+  return { postReadyChecks: { ...headCheckFields(rollup.filter((c) => !dropped.has(c))), preReadyCheckNames: allCheckNames(pre) } };
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -2541,7 +2576,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = { event?: string; databaseId?: number; appId?: number };
+  type Stamp = { event?: string; databaseId?: number; appId?: number; suiteCreatedAt?: string };
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2553,7 +2588,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null } | null } | null;
+      checkSuite?: { createdAt?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
     const rawEvent = n.checkSuite?.workflowRun?.event;
@@ -2565,6 +2600,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       ...(event !== undefined ? { event } : {}),
       ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
       ...(typeof appId === "number" ? { appId } : {}),
+      ...(typeof n.checkSuite?.createdAt === "string" ? { suiteCreatedAt: n.checkSuite.createdAt } : {}),
     };
     if (typeof n.detailsUrl === "string" && n.detailsUrl !== "") {
       byUrl.set(n.detailsUrl, byUrl.has(n.detailsUrl) ? null : stamp);
@@ -2579,6 +2615,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     if (stamp.event !== undefined) entry.event = stamp.event;
     if (stamp.appId !== undefined) entry.appId = stamp.appId;
     if (stamp.databaseId !== undefined) entry.databaseId = stamp.databaseId;
+    if (stamp.suiteCreatedAt !== undefined) entry.suiteCreatedAt = stamp.suiteCreatedAt;
   };
   const rollupBuckets = new Map<string, RollupEntry[]>();
   for (const entry of rollup) {
@@ -2622,8 +2659,9 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
  * leaves the rollup event-less). */
 export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
+  `${LAST_READY_FIELD} ` +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{app{databaseId} workflowRun{event}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{createdAt app{databaseId} workflowRun{event}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -2636,14 +2674,16 @@ export const CHECK_EVENTS_QUERY = withRateLimitCost(
  * read observed the SAME head SHA as the rollup (`headSha`) before stamping — a head that moved
  * between the two reads aborts the stamp rather than joining across heads. Never throws and never
  * blocks the read: any transport/parse failure leaves the rollup event-less (pre-#955 behaviour)
- * rather than wedging the merge loop. Mutates `rollup` in place. */
+ * rather than wedging the merge loop. Mutates `rollup` in place. Returns when the PR was last marked
+ * ready (issue #2051): `null` = never, `undefined` = unread. */
 export async function enrichRollupEvents(
   repo: string,
   number: number | string,
   rollup: RollupEntry[],
   headSha?: string,
-): Promise<void> {
-  if (rollup.length === 0) return;
+): Promise<string | null | undefined> {
+  if (rollup.length === 0) return undefined;
+  let lastReadyAt: string | null | undefined;
   const [owner, name] = repo.split("/");
   const nodes: unknown[] = [];
   let after: string | null = null;
@@ -2659,9 +2699,10 @@ export async function enrichRollupEvents(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const payload = JSON.parse(out) as CheckEventsResponse;
       const commit = payload.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
+      lastReadyAt = parseLastReadyAt(payload.data?.repository?.pullRequest);
       // Head-pin: the rollup came from an earlier `gh pr view` read; if the head moved since, these
       // contexts belong to a DIFFERENT head — stamping them would join events across heads.
-      if (typeof headSha === "string" && headSha !== "" && commit?.oid !== undefined && commit.oid !== headSha) return;
+      if (typeof headSha === "string" && headSha !== "" && commit?.oid !== undefined && commit.oid !== headSha) return undefined;
       const contexts = commit?.statusCheckRollup?.contexts;
       nodes.push(...(contexts?.nodes ?? []));
       const pageInfo = contexts?.pageInfo;
@@ -2669,9 +2710,10 @@ export async function enrichRollupEvents(
       after = pageInfo.endCursor;
     }
   } catch {
-    return; // a transport/parse hiccup leaves the rollup event-less (conservative name-only gates)
+    return undefined; // a transport/parse hiccup leaves the rollup event-less (conservative name-only gates)
   }
   applyRollupEvents(rollup, nodes);
+  return lastReadyAt;
 }
 
 // ── Tick-scoped PR snapshot (issue #1344) ─────────────────────────────────────────────────────
@@ -2781,7 +2823,6 @@ export async function prStateFromSnapshot(
   const rollup: RollupEntry[] = snap.rollup;
   if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
   const merged = isConfirmedMerged({ state: snap.state, mergedAt: snap.mergedAt });
-  const names = failingCheckNames(rollup);
   let mergeQueueEntry: boolean | null = null;
   if (opts?.withMergeQueue) {
     if (snap.mergeQueueProbed) mergeQueueEntry = snap.mergeQueueEntry;
@@ -2801,13 +2842,8 @@ export async function prStateFromSnapshot(
     merged,
     state: merged ? "merged" : (snap.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
     mergeStateStatus: snap.mergeStateStatus,
-    failingChecks: names.length,
-    failingCheckNames: names,
-    totalChecks: rollup.length,
-    presentCheckNames: allCheckNames(rollup),
-    pendingCheckNames: pendingCheckNames(rollup),
-    checkGateConclusions: checkGateConclusions(rollup),
-    checkGateApps: checkGateApps(rollup),
+    ...headCheckFields(rollup),
+    ...postReadyFields(rollup, snap.lastReadyAt),
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,
@@ -2873,8 +2909,7 @@ async function fetchPrStateGhPaged(
     // raw rollup would take the name-only fallback and a green `push` run would still hide a red
     // `pull_request` run of the same name — leaving #955 unfixed on the real transport. Enrich each
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
-    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
-    const names = failingCheckNames(rollup);
+    const lastReadyAt = await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
     // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
     if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
     // ONE canonical merge predicate (issue #1222): state MERGED AND a mergedAt.
@@ -2889,13 +2924,8 @@ async function fetchPrStateGhPaged(
       merged,
       state: merged ? "merged" : (j.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
       mergeStateStatus: (j.mergeStateStatus || "UNKNOWN").toUpperCase(),
-      failingChecks: names.length,
-      failingCheckNames: names,
-      totalChecks: rollup.length,
-      presentCheckNames: allCheckNames(rollup),
-      pendingCheckNames: pendingCheckNames(rollup),
-      checkGateConclusions: checkGateConclusions(rollup),
-      checkGateApps: checkGateApps(rollup),
+      ...headCheckFields(rollup),
+      ...postReadyFields(rollup, lastReadyAt),
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
       mergeQueueEntry,
@@ -3686,11 +3716,14 @@ export function githubRequiredChecksVerdict(
  * unknown (no protocol / none declared) or the transport can't enumerate checks, falls back
  * conservatively to every pending check name. */
 export function outstandingRequiredChecks(
-  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>,
   protocol?: MergeProtocol,
 ): string[] {
+  // Issue #2051: a required check whose only run predates the ready transition is still outstanding.
+  const missing = missingPostReadyChecks(s, protocol);
+  s = mergeGateState(s, protocol) ?? s;
   const required = protocol?.requiredChecks ?? [];
-  if (required.length === 0 || s.failingChecks < 0) return [...s.pendingCheckNames];
+  if (required.length === 0 || s.failingChecks < 0) return [...new Set([...s.pendingCheckNames, ...missing])];
   const present = new Set(s.presentCheckNames);
   const pending = new Set(s.pendingCheckNames);
   const out: string[] = [];
@@ -3757,6 +3790,13 @@ export function classifyMergeability(s: PrState, protocol?: MergeProtocol): Merg
   // ready. The poller self-heals this (mark-ready) when the repo's protocol wants a fresh head run,
   // else escalates with an actionable message.
   if (s.isDraft) return "draft";
+  // Issue #2051: in an opted-in repo only the runs triggered since the PR was marked ready count. A run from
+  // the draft era (green by skip) reads as "not yet run", and unreadable run times wait. A conflict still
+  // routes, because its rebase is what restarts CI.
+  const gated = mergeGateState(s, protocol);
+  if (gated === null) return s.mergeStateStatus === "DIRTY" ? "conflict" : "waiting";
+  if (s.mergeStateStatus !== "DIRTY" && missingPostReadyChecks(s, protocol).length > 0 && requiredChecksVerdict(gated, protocol) !== "blocked") return "waiting";
+  s = gated;
   // Protocol-aware backstop (issue #392): honour the repo's declared `requiredChecks`
   // against the actual head rollup, so an `UNSTABLE` PR with a red DECLARED-required
   // check is no longer blindly `ready`. This never weakens GitHub branch protection (the switch

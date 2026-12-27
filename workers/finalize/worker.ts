@@ -4,6 +4,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { EngineBackpressureError } from "../../app/engineCreate.ts";
+import { type FirstPushDraftPromotion, promoteConvergedDraft } from "../../app/firstPushPromotion.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
@@ -40,7 +41,10 @@ function transcriptOf(vars: Record<string, unknown>): string | null {
 /** `finalizeStatus` when the live scope rulings moved since classification: nothing was committed. */
 export const RULINGS_CHANGED = "rulings_changed";
 
-const handler: AppJobHandler<In> = async (job, app) => {
+export type ConvergedDraftPromoter = (repo: string, prNumber: number, stillOwns: () => Promise<boolean>) => Promise<FirstPushDraftPromotion>;
+
+/** Build the handler; `promoteDraft` is injectable so tests never touch GitHub. */
+export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConvergedDraft): AppJobHandler<In> => async (job, app) => {
   // Issue #1101: capture the preceding agent's self-reported `friction` result notes (idempotent, best-effort).
   await captureFrictionFromJob(app.data, job);
   // `summary` is left undefined when absent so the write boundary omits it: the
@@ -275,6 +279,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // is still in flight. So fire the retro trigger only when this PR actually reached its terminal
   // state in finalize. Best-effort: must never fail the finalize job.
   if (status === "converged") {
+    const stillOwns = async () => {
+      const row = await readPolicyRow();
+      return row?.status === "converged" && (row.process_key != null ? String(row.process_key) : null) === ownerKey;
+    };
+    const promoted = await promoteDraft(repo, prNumber, stillOwns);
+    if (promoted === "promoted") app.log.info("finalize: converged draft marked ready", { prKey });
+    if (promoted === "failed") app.log.warn("finalize: could not mark the converged draft ready; mark it ready by hand", { prKey });
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
   }
 
@@ -284,4 +295,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return { finalizeStatus: status };
 };
 
-export default retryingGithubWorker(withAgentResult(handler));
+export default retryingGithubWorker(withAgentResult(makeHandler()));
