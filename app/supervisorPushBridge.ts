@@ -38,6 +38,54 @@ const VISIBILITY_WAIT_MS = 200;
 /** A failed read is retried only within this much elapsed time: a slow failure (a full-value read can take
  *  10 s to time out) must not be repeated until the job's lock expires and the job runs twice. */
 const FAILED_READ_RETRY_BUDGET_MS = 5_000;
+/** The most one bridge may take, over every page, ownership lookup and retry. Reads that each succeed can
+ *  still add up, so without this the job's lock (60 s by default) could expire and the job run twice. It
+ *  leaves the handler most of that lock. On expiry the result is no evidence. */
+export const BRIDGE_BUDGET_MS = 15_000;
+/** Ownership lookups in flight at once: a graph can have 256 parallel agent scopes. */
+const OWNER_LOOKUP_CONCURRENCY = 16;
+const OWNER_CACHE_MAX = 10_000;
+
+/** The owner of a scope never changes, so sibling jobs and retries share each answer. Only known owners are
+ *  kept: an unknown one may just not be indexed yet. */
+const ownersByEngine = new WeakMap<PushEvidenceEngine, Map<string, string>>();
+
+/** The reads of one bridge. Each one throws once the bridge's budget is spent, so an abandoned walk stops. */
+type BridgeReads = Pick<PushEvidenceEngine, "searchVariables" | "searchVariablesPage"> & {
+  fetchFull: FullVariableReader;
+  /** The element that owns a scope. Throws when it is unknown. */
+  ownerOf: (scopeKey: string) => Promise<string>;
+};
+
+function bridgeReads(engine: PushEvidenceEngine, fetchFull: FullVariableReader, budget: AbortSignal): BridgeReads {
+  const owners = ownersByEngine.get(engine) ?? new Map<string, string>();
+  ownersByEngine.set(engine, owners);
+  return {
+    searchVariables: async (filter) => {
+      budget.throwIfAborted();
+      return engine.searchVariables(filter);
+    },
+    searchVariablesPage: async (query) => {
+      budget.throwIfAborted();
+      return engine.searchVariablesPage(query);
+    },
+    fetchFull: async (variableKey) => {
+      budget.throwIfAborted();
+      return fetchFull(variableKey);
+    },
+    ownerOf: async (scopeKey) => {
+      budget.throwIfAborted();
+      const known = owners.get(scopeKey);
+      if (known !== undefined) return known;
+      const owner = (await engine.getElementInstance(scopeKey))?.elementId;
+      if (!owner) throw new Error(`the owning element of scope ${scopeKey} is unknown`);
+      const oldest = owners.size >= OWNER_CACHE_MAX ? owners.keys().next().value : undefined;
+      if (oldest !== undefined) owners.delete(oldest);
+      owners.set(scopeKey, owner);
+      return owner;
+    },
+  };
+}
 
 /** Which attempt to read, and the engine-owned variable that carries its tag to the consumer. */
 type AttemptRef = { processInstanceKey: string; attempt: string; markerVar: string };
@@ -45,43 +93,43 @@ type AttemptRef = { processInstanceKey: string; attempt: string; markerVar: stri
 /** The scope of the settled agent run `attempt` names. `caughtUp` is false while the read model has not
  *  indexed the marker yet; the scope is unknown until then. Throws when a run's owning element can't be
  *  determined: that is a failed read, which the caller retries and then treats as no evidence. */
-async function settledScope(engine: PushEvidenceEngine, ref: AttemptRef): Promise<{ caughtUp: boolean; scopeKey?: string }> {
+async function settledScope(reads: BridgeReads, ref: AttemptRef): Promise<{ caughtUp: boolean; scopeKey?: string }> {
   const { processInstanceKey, attempt, markerVar } = ref;
   const value = JSON.stringify(attempt);
   // Marker first: read the other way round, both could land between the two reads.
-  const markers = (await engine.searchVariables({ processInstanceKey, name: markerVar, value }))
+  const markers = (await reads.searchVariables({ processInstanceKey, name: markerVar, value }))
     .filter((r) => r.name === markerVar && r.value === value);
   if (markers.length === 0) return { caughtUp: false };
   // Every run, whatever its tag says now: a filter on the value would hide an overwritten one.
   const runs: { scopeKey: string; intact: boolean }[] = [];
-  for await (const r of paginate((page) => engine.searchVariablesPage({ filter: { processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR }, page }))) {
+  for await (const r of paginate((page) => reads.searchVariablesPage({ filter: { processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR }, page }))) {
     if (r.name === PUSH_EVIDENCE_ATTEMPT_VAR) runs.push({ scopeKey: String(r.scopeKey), intact: r.value === value });
   }
   // A marker in an agent's own scope is that agent's completion, not the engine's.
   const agentScopes = new Set(runs.map((r) => r.scopeKey));
   if (markers.every((m) => agentScopes.has(String(m.scopeKey)))) return { caughtUp: false };
-  if (runs.filter((r) => r.intact).length !== 1) return { caughtUp: true }; // Overwritten or ambiguous: no evidence.
+  const [run, ...others] = runs.filter((r) => r.intact);
+  if (run === undefined || others.length > 0) return { caughtUp: true }; // Overwritten or ambiguous: no evidence.
   const elementId = attempt.slice(0, attempt.lastIndexOf("#"));
-  runs.sort((a, b) => (BigInt(a.scopeKey) < BigInt(b.scopeKey) ? 1 : -1));
-  for (const run of runs) {
-    // Another element's run (a parallel cell) says nothing about this one. An unknown owner proves neither:
-    // accepting it could take a parallel cell's forged tag, skipping it could pass over this cell's newest run.
-    const owner = (await engine.getElementInstance(run.scopeKey))?.elementId;
-    if (!owner) throw new Error(`the owning element of scope ${run.scopeKey} is unknown`);
-    if (owner !== elementId) continue;
-    return run.intact ? { caughtUp: true, scopeKey: run.scopeKey } : { caughtUp: true };
+  if ((await reads.ownerOf(run.scopeKey)) !== elementId) return { caughtUp: true }; // Another cell forged the tag.
+  // The run counts only if it is this element's newest. Another element's newer run (a parallel cell) says
+  // nothing about it; one with an unknown owner could be this element's, so that lookup must not be skipped.
+  const newer = runs.filter((r) => BigInt(r.scopeKey) > BigInt(run.scopeKey));
+  for (let i = 0; i < newer.length; i += OWNER_LOOKUP_CONCURRENCY) {
+    const owners = await Promise.all(newer.slice(i, i + OWNER_LOOKUP_CONCURRENCY).map((r) => reads.ownerOf(r.scopeKey)));
+    if (owners.includes(elementId)) return { caughtUp: true };
   }
-  return { caughtUp: true };
+  return { caughtUp: true, scopeKey: run.scopeKey };
 }
 
 /** The envelope recorded on one agent scope, decoded; `undefined` when there is none. The engine's search
  *  clips long values, and an envelope carries the whole transcript, so a clipped one is re-read in full.
  *  Throws when a recorded envelope can't be read, so the caller can tell that from an absent one. */
-async function scopeEnvelope(engine: PushEvidenceEngine, processInstanceKey: string, scopeKey: string, fetchFull: FullVariableReader): Promise<unknown> {
-  const rows = await engine.searchVariables({ processInstanceKey, scopeKey, name: AGENT_RESULT_ENVELOPE });
+async function scopeEnvelope(reads: BridgeReads, processInstanceKey: string, scopeKey: string): Promise<unknown> {
+  const rows = await reads.searchVariables({ processInstanceKey, scopeKey, name: AGENT_RESULT_ENVELOPE });
   const row = rows.find((r) => r.name === AGENT_RESULT_ENVELOPE && String(r.scopeKey) === scopeKey);
   if (row === undefined) return undefined;
-  const raw: unknown = row.isTruncated ? await fetchFull(row.variableKey) : row.value;
+  const raw: unknown = row.isTruncated ? await reads.fetchFull(row.variableKey) : row.value;
   if (raw === undefined) throw new Error(`the agent-result envelope of scope ${scopeKey} could not be read in full`);
   try {
     return typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -93,17 +141,35 @@ async function scopeEnvelope(engine: PushEvidenceEngine, processInstanceKey: str
 /** The settled attempt's envelope, or `undefined`; never another attempt's, and never a throw. The marker is
  *  written after the envelope, so until it is visible the read model may just lag and gets a short bounded
  *  wait; once it is visible, absent means the agent returned none. A read that FAILED says nothing about
- *  absence, so it is retried within the same bound, unless the failure itself was slow. */
+ *  absence, so it is retried within the same bound, unless the failure itself was slow. The whole of it,
+ *  including a read that never answers, ends at `BRIDGE_BUDGET_MS`. */
 async function settledEnvelope(engine: PushEvidenceEngine, ref: AttemptRef, waitMs: number, fetchFull: FullVariableReader): Promise<unknown> {
+  const budget = new AbortController();
+  const reads = bridgeReads(engine, fetchFull, budget.signal);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      budget.abort();
+      resolve(undefined);
+    }, BRIDGE_BUDGET_MS);
+  });
+  try {
+    return await Promise.race([readSettledEnvelope(reads, ref, waitMs, budget.signal), expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readSettledEnvelope(reads: BridgeReads, ref: AttemptRef, waitMs: number, budget: AbortSignal): Promise<unknown> {
   const started = Date.now();
   for (let i = 0; i < VISIBILITY_ATTEMPTS; i++) {
     if (i > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
     try {
-      const { caughtUp, scopeKey } = await settledScope(engine, ref);
-      if (caughtUp) return scopeKey === undefined ? undefined : await scopeEnvelope(engine, ref.processInstanceKey, scopeKey, fetchFull);
+      const { caughtUp, scopeKey } = await settledScope(reads, ref);
+      if (caughtUp) return scopeKey === undefined ? undefined : await scopeEnvelope(reads, ref.processInstanceKey, scopeKey);
     } catch {
       // A failed read is not an absent envelope: try again. Out of tries or time, the result is no evidence.
-      if (Date.now() - started >= FAILED_READ_RETRY_BUDGET_MS) break;
+      if (budget.aborted || Date.now() - started >= FAILED_READ_RETRY_BUDGET_MS) break;
     }
   }
   return undefined;

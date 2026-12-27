@@ -560,7 +560,9 @@ Notes:
   because the completion is merged into the task's scope and can overwrite its value. So the bridge
   reads only the element's newest run, by engine-assigned scope key, and only if its tag still
   matches. A run whose owning element is unknown is no evidence, because the tag alone cannot rule
-  out a parallel task; the lookup is retried within the bridge's bound. So `<element>` is always the
+  out a parallel task; the lookup is retried within the bridge's bound. The whole
+  bridge, every page, lookup and retry included, ends at `BRIDGE_BUDGET_MS` with no evidence, so it
+  can't outlast the job's lock; lookups run in batches and known owners are cached. So `<element>` is always the
   task's own element id (`<el>_task` in a compiled cell). The bridge decides only once
   `agentResultAttempt` is visible outside every agent's scope, which proves the read model has caught
   up with that run. Therefore every agent task in a bridged process is tagged, even one whose

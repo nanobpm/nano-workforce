@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import { emptySearchPageInfo } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
-import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PR_RECONCILE_ATTEMPT_VAR, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, withAgentResult, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
+import { jobLockTimeoutMs, LOCK_SAFETY_MARGIN_MS } from "./jobLock.ts";
+import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, BRIDGE_BUDGET_MS, PR_RECONCILE_ATTEMPT_VAR, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, withAgentResult, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 
 test("issue #1323: push evidence counts only for a run-authored head equal to the remote branch head", () => {
   const pushed = { pushed: true, headSha: "ABC", commits: ["abc"] };
@@ -226,4 +227,75 @@ test("issue #890 review: a run whose owning element is unknown is never evidence
   const lagging: PushEvidenceEngine = { ...ready, getElementInstance: async (key) => (++lookups === 1 ? null : ready.getElementInstance(key)) };
   assertEquals(await bridged(lagging), { headSha: "abc" });
   assertEquals(lookups, 2);
+});
+
+// The reported case: 256 parallel cells, each lookup 250 ms, and the settled run is the oldest.
+test("issue #890 review: ownership lookups for a wide fan-out run in batches and are shared by sibling jobs", async () => {
+  const tags: Record<string, string> = {};
+  for (let i = 0; i < 256; i++) tags[String(1000 + i)] = `n${i}#1`;
+  const base = engineOf(tags, [env("1000", { headSha: "abc" }), env("1001", { headSha: "def" })]);
+  let lookups = 0;
+  let rounds = 0;
+  let inFlight = 0;
+  const engine: PushEvidenceEngine = {
+    ...base,
+    getElementInstance: async (key) => {
+      lookups++;
+      if (inFlight++ === 0) rounds++;
+      await new Promise((resolve) => setImmediate(resolve));
+      inFlight--;
+      return base.getElementInstance(key);
+    },
+  };
+  const get = async (tag: string) => (await bridgeAgentResult(engine, "1", { [AGENT_RESULT_ATTEMPT_VAR]: tag } as Record<string, unknown>, 0))[AGENT_RESULT_ENVELOPE];
+  assertEquals(await get("n0#1"), { headSha: "abc" });
+  assertEquals(lookups, 256);
+  assert(rounds * 250 < BRIDGE_BUDGET_MS / 2, `${rounds} sequential rounds of 250 ms`);
+  assertEquals(await get("n1#1"), { headSha: "def" });
+  assertEquals(lookups, 256, "a sibling job repeats no lookup");
+});
+
+test("issue #890 review: the whole bridge ends within its budget, with no evidence and no further reads", async (t) => {
+  for (const type of ["pr.finalize", "pr.persist-round", "pr.persist-escalation", "pr.retro-promote-pr", "pr.reconcile-delivery-pr", "pr.retro-record", "pr.conformance-record", "pr.reconcile-implement"]) {
+    assert(BRIDGE_BUDGET_MS * 2 < jobLockTimeoutMs(type) - LOCK_SAFETY_MARGIN_MS, `${type}: the handler keeps most of its lock`);
+  }
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const ready = engineOf({ "7": "n#1" }, [env("7", { pushed: true, headSha: "abc", commits: ["abc"] })]);
+  const clipped = engineOf({ "7": "n#1" }, [{ ...env("7", {}), isTruncated: true, variableKey: "vk-7" }]);
+  // Each read answers only when released, so the budget expires while that one is pending.
+  const stalls: Record<string, (stall: () => Promise<void>, seen: () => void) => [PushEvidenceEngine, (() => Promise<string | undefined>)?]> = {
+    markers: (stall, seen) => [{ ...ready, searchVariables: async (f) => { seen(); await stall(); return ready.searchVariables(f); } }],
+    pages: (stall, seen) => [{ ...ready, searchVariablesPage: async (q) => { seen(); await stall(); return ready.searchVariablesPage(q); }, getElementInstance: async (k) => { seen(); return ready.getElementInstance(k); } }],
+    owners: (stall, seen) => [{ ...ready, getElementInstance: async (k) => { seen(); await stall(); return ready.getElementInstance(k); }, searchVariables: async (f) => { if ((f as { name?: string }).name === AGENT_RESULT_ENVELOPE) seen(); return ready.searchVariables(f); } }],
+    "full value": (stall, seen) => [clipped, async () => { seen(); await stall(); return undefined; }],
+  };
+  for (const [name, make] of Object.entries(stalls)) {
+    for (const consumer of ["push", "envelope"]) {
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let reads = 0;
+      const [engine, fetchFull] = make(() => gate, () => { reads++; });
+      let result: unknown = "pending";
+      const bridged: Promise<unknown> = consumer === "push"
+        ? bridgedSupervisorPushed({ engine, processInstanceKey: "1", attempt: "n#1", remoteHead: async () => "abc", fetchFull })
+        : bridgeAgentResult(engine, "1", { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" } as Record<string, unknown>, undefined, fetchFull).then((v) => v[AGENT_RESULT_ENVELOPE]);
+      void bridged.then((v) => { result = v; });
+      await flush();
+      t.mock.timers.tick(BRIDGE_BUDGET_MS - 1);
+      await flush();
+      assertEquals(result, "pending", `${name}/${consumer}: still within the budget`);
+      t.mock.timers.tick(1);
+      await flush();
+      assertEquals(result, consumer === "push" ? false : undefined, `${name}/${consumer}`);
+      assertEquals(reads, 1);
+      release();
+      await flush();
+      t.mock.timers.tick(BRIDGE_BUDGET_MS);
+      await flush();
+      assertEquals(reads, 1, `${name}/${consumer}: the abandoned walk stops`);
+    }
+  }
 });
