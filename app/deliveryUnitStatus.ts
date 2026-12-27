@@ -4,12 +4,12 @@
 // work driven to a delivery outcome* — in three separate representations, each with its OWN bespoke
 // status union:
 //
-//   * feature   — `FEATURE_RUN_STATUSES` (12: running/escalated/opened/converging/awaiting_operator/
-//                 merged/converged/blocked/skipped/failed/abandoned/waiting_lock) — app/feature.ts
-//   * epic      — the `plans` aggregate (`planning`/`dispatched`/`done`/`failed`/`abandoned`, the union
-//                 of `EPIC_LIVE_STATUSES` + `PLAN_TERMINAL_STATUSES`, app/delivery.ts + app/plan.ts)
+//   * feature   — `FEATURE_RUN_STATUSES` (13: running/escalated/opened/converging/awaiting_operator/
+//                 merged/converged/blocked/skipped/failed/abandoned/waiting_lock/held) — app/feature.ts
+//   * epic      — the `plans` aggregate (`planning`/`dispatched`/`held`/`done`/`failed`/`abandoned`, the union
+//                 of `EPIC_LIVE_STATUSES` + `held` + `PLAN_TERMINAL_STATUSES`, app/delivery.ts + app/plan.ts)
 //                 AND its `plan_tasks` NODE status `PLAN_TASK_STATUSES` (7) — app/plan.ts
-//   * graph     — `DELIVERY_GRAPH_RUN_STATUSES` (5: awaiting-approval/running/done/failed/abandoned)
+//   * graph     — `DELIVERY_GRAPH_RUN_STATUSES` (6: awaiting-approval/running/held/done/failed/abandoned)
 //                 — app/deliveryGraphRun.ts
 //
 // A change to "what states a unit of work can be in" therefore has to be made, by hand, in three (four,
@@ -118,16 +118,16 @@ export const isDeliveryUnitSettled = (status: DeliveryUnitStatus): boolean =>
 
 /**
  * The plan AGGREGATE lifecycle values — the union of the two existing sources (`EPIC_LIVE_STATUSES` +
- * `PLAN_TERMINAL_STATUSES`), NOT re-listed here, so this stays a derived view of them and cannot drift.
+ * `PLAN_TERMINAL_STATUSES`), NOT re-listed here, plus `held` (no pass scans a held epic, issue #2041), so this stays a derived view of them and cannot drift.
  */
-export const PLAN_STATUSES = [...EPIC_LIVE_STATUSES, ...PLAN_TERMINAL_STATUSES] as const;
+export const PLAN_STATUSES = [...EPIC_LIVE_STATUSES, "held", ...PLAN_TERMINAL_STATUSES] as const;
 
 // ── Per-shape mappings — declared ONCE, keyed by the SOURCE union so `tsc` fails if a source union
 //    gains a member without a canonical mapping (the type-level No-Drift guard). ──────────────────────
 
 /**
  * Feature is the REFERENCE shape: every `FEATURE_RUN_STATUSES` member has a same-named canonical member,
- * so the map is the identity (except `waiting_lock` → `waiting`, issue #1315). The distinct feature waits survive intact — `escalated` (human),
+ * so the map is the identity (except the gate waits `waiting_lock`, issue #1315, and `held`, issue #2041 → `waiting`). The distinct feature waits survive intact — `escalated` (human),
  * `awaiting_operator` (operator), and the terminal `blocked` (gave up) stay three different states.
  */
 export const FEATURE_STATUS_TO_UNIT: Record<FeatureRunStatus, DeliveryUnitStatus> = {
@@ -144,6 +144,8 @@ export const FEATURE_STATUS_TO_UNIT: Record<FeatureRunStatus, DeliveryUnitStatus
   abandoned: "abandoned",
   // Parked on the per-repo lock (issue #1315) — a gate wait, like a lane/dependency barrier.
   waiting_lock: "waiting",
+  // Held after a restore until the operator resumes or cancels it (app/restoreHolds.ts, issue #2041).
+  held: "waiting",
 };
 
 /**
@@ -154,6 +156,7 @@ export const FEATURE_STATUS_TO_UNIT: Record<FeatureRunStatus, DeliveryUnitStatus
 export const PLAN_STATUS_TO_UNIT: Record<(typeof PLAN_STATUSES)[number], DeliveryUnitStatus> = {
   planning: "requested",
   dispatched: "running",
+  held: "waiting",
   done: "done",
   failed: "failed",
   abandoned: "abandoned",
@@ -183,6 +186,7 @@ export const PLAN_TASK_STATUS_TO_UNIT: Record<PlanTaskStatus, DeliveryUnitStatus
 export const DELIVERY_GRAPH_STATUS_TO_UNIT: Record<DeliveryGraphRunStatus, DeliveryUnitStatus> = {
   "awaiting-approval": "requested",
   running: "running",
+  held: "waiting",
   done: "done",
   failed: "failed",
   abandoned: "abandoned",

@@ -66,12 +66,12 @@ const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 // its merge handoff with the same lock; re-exported for the race regression tests.
 export { cancelKeyLocks, resetCancelKeyLocks };
 
-/** Engine truth for "is this instance still running": true = ACTIVE, false = positively not running
+/** Engine truth for "is this instance still running": true = ACTIVE or suspended (a run held after a restore), false = positively not running
  * (TERMINATED / COMPLETED / gone), null = the probe failed (caller falls back to its record snapshot). */
 async function readEngineLiveness(app: AppApi, processInstanceKey: string): Promise<boolean | null> {
   try {
     const [snapshot] = await app.engine.searchProcessInstances({ processInstanceKeys: [processInstanceKey] });
-    return snapshot ? snapshot.state === "ACTIVE" : false;
+    return snapshot ? snapshot.state === "ACTIVE" || snapshot.state === "SUSPENDED" : false;
   } catch (err) {
     app.log.warn("cancelInstance: could not probe engine liveness before cancel", { processInstanceKey, error: String(err) });
     return null;

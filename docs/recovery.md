@@ -50,14 +50,16 @@ the backup.
    The restore refuses to overwrite an existing database. `--force` moves the old one aside first and prints
    where it went.
 5. Read the start-up log. After a crash the app may first wait up to 50 seconds for the old app's lease to
-   run out. Then it logs one summary line, plus a warning for each thing it could not recover:
+   run out. Then it logs one summary line, plus a warning for each run it holds and each thing it could not recover:
 
    ```
-   caught up with the engine after a restore (backup of 2026-01-01T12:00:00.000Z): 5 rebuilt, 2 finished, 1 not recoverable
+   caught up with the engine after a restore (backup of 2026-01-01T12:00:00.000Z): 5 rebuilt, 2 finished, 1 held, 1 not recoverable
+   held until an operator resumes or cancels it: pull_requests 2251799813685249: owner/repo#2: it may merge, and a dependency recorded since the backup would be missing: check the PR for prerequisites
    not recovered: pull_requests owner/repo#4: started and completed after the backup: its history is lost
    ```
 
    The same report is stored as JSON in the `app_restores` table.
+6. **Decide about each held run** ([Held runs](#held-runs)). They do nothing until you do.
 
 If the engine cannot be read, the app does not start. Nothing is lost: fix the connection and start it again.
 
@@ -66,24 +68,60 @@ If the engine cannot be read, the app does not start. Nothing is lost: fix the c
 The backup is older than the engine, so the first start after a restore brings it up to date before any
 worker or poller runs.
 
+It rebuilds only what the engine states plainly, and holds every other run instead of guessing.
+
 | At the time of the loss | After the restore |
 |---|---|
-| Run still active on the engine | Active again, at the point it has reached, even if it started after the backup. It is never marked orphaned |
-| Open question | Open again with its text, and can be answered |
+| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, even if it started after the backup. It is never marked orphaned |
+| Open question | Open again with its text, and can be answered. If its run is held, resume that first |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
-| Repo lock held or waited for | Restored from the engine: an exclusive run stays alone in its repo, a waiting run stays queued. A lock you released by hand before the backup stays released; one released by hand since then has to be released again |
-| Run that ended since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
+| Feature or PR run that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
 | Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
-| PR waiting for a review or a merge | The poller reads GitHub again and carries on |
 | Run that started **and** ended since the backup | Reported, not recreated. Its result is on GitHub |
-| Epic task that ended since the backup | Outcome taken from the engine, or from a PR on its branch. If neither has it, the task is marked `blocked` and reported |
-| Batch or delivery-graph run started since the backup | Still runs on the engine, but its row is lost. Reported: follow it on the engine, or cancel it and start it again |
+| Run terminated on the engine since the backup | Marked abandoned: the engine states that plainly |
+| Any other run | **Held** |
 
 Always lost, for the time since the backup: round-by-round history, blackboard entries, usage figures,
 transcripts, and settings changed in the app.
 
 If the **engine** was lost or reset too, there is nothing to catch up with, and the app marks the runs it can
 no longer find as orphaned. Submit those again.
+
+## Held runs
+
+A held run is suspended on the engine and has the status `held` in the app. No poller, worker, timer or agent
+moves it. An agent that was working on it can still hand in its result, but the run does not go on from there.
+
+These runs are held:
+
+| Run | Why |
+|---|---|
+| A PR run that may merge (auto-merge, or already in the merge stage) | A dependency recorded since the backup would be missing, and it could merge too early |
+| A PR run waiting for a human assessment | The assessment was recorded only in the app |
+| A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
+| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself |
+| A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
+| A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
+| Every epic, batch, delivery-graph, triage and release-gate run | Their tasks, steps and requests are recorded only in the app |
+| A run that was already suspended on the engine | Somebody stopped it |
+
+List them with their reasons, then resume or cancel each one:
+
+```sh
+nwf holds list
+nwf holds resolve <processInstanceKey> resume
+nwf holds resolve <processInstanceKey> cancel
+```
+
+- **Resume** once you have checked the reason. For a PR that may merge, look for prerequisites that were added
+  since the backup and wait until they have merged. The run takes its repo lock if that was missing, and goes on
+  from where it stood. Add `--exclusive=true` if it had the repo to itself. If another run holds a lock that excludes
+  it, the resume is refused: try again when that run has ended.
+- **Cancel** ends the run and marks it abandoned. Submit it again if you still want it.
+- Some runs are listed as not resumable: they have already ended, or need records that are gone. Cancel those.
+
+While a run is held, **no other run gets a new lock in its repository**, because the held run may be the one that
+had it. For a held delivery-graph run that applies to every repository. So decide about the held runs soon.
 
 ## One app per engine
 
@@ -106,10 +144,11 @@ another one is started meanwhile.
 
 - The old app pauses its pollers once it has gone two thirds of the lease time without confirming its lease.
   The new app waits that long before it starts.
-- A lease that ran out is not simply renewed: the old app has to take the next one, which fails if another app
-  has it. If nobody took over, the old app carries on.
-- As soon as the old app reaches the engine again it sees that it was replaced, logs `app lease lost` and
-  exits with code 1. A supervisor may restart it; it is then refused as out of date.
+- A lease that ran out is never renewed. The old app stops its pollers and workers by restarting its process
+  (it logs `app lease lapsed`), and must win a new lease like any app that starts. If another app has taken over,
+  it is refused as out of date and exits with code 1. If nobody has, it carries on.
+- If the old app sees that it was replaced before its lease has run out, it logs `app lease lost` and exits with
+  code 1. A supervisor may restart it; it is then refused as out of date.
 - A frozen app can still finish the one step it was in when it wakes up, for example a GitHub comment or a
   job result. The engine accepts each job result once, so runs do not fork, but check GitHub for a duplicate
   comment.
@@ -120,7 +159,7 @@ another one is started meanwhile.
 `NANO_APP_LEASE_TTL_MS` (default `30000`) is how long a lease lasts without a renewal. `0` turns the check
 off, and then nothing detects a second app.
 
-Each start, and each lease that ran out, adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
+Each start adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
 because a number that is used twice could let two apps start. Do not delete them by hand.
 
 The check needs an engine with cluster variables. On one without them the app logs a warning and starts

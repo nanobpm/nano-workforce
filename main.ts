@@ -28,7 +28,7 @@ import { currentPresenceRegistry } from "./app/agentic/families/presence.family.
 import { mountAgenticModeEndpoint } from "./app/agentic/mode-endpoint.ts";
 import { agentProgressTracker } from "./app/agentProgress.ts";
 import { createAgentWatchdog } from "./app/agentWatchdog.ts";
-import { type AppLease, acquireAppLease, appLeaseTtlMs, databaseLeaseHistory, engineLeaseStore, LeaseRefusedError, NO_LEASE } from "./app/appLease.ts";
+import { type AppLease, acquireAppLease, appLeaseTtlMs, databaseLeaseHistory, engineLeaseStore, LeaseRefusedError, NO_LEASE, restartProcess } from "./app/appLease.ts";
 import { COMPUTE_COLLECT_INTERVAL_MS, collectComputeUsage, computeCollectEnabled } from "./app/computeCollect.ts";
 import { mountConsoleRedirect, resolveConsoleOrigin } from "./app/consoleRedirect.ts";
 import { readEnvOr } from "./app/contracts.ts";
@@ -133,6 +133,11 @@ if (leaseTtlMs === 0) {
       onLost: (reason) => {
         console.error(`app lease lost: ${reason}. Stopping: two apps must not run against one engine (docs/recovery.md).`);
         process.exit(1);
+      },
+      // Replacing the process stops every poller and worker at once, and the next boot has to win a new epoch.
+      onLapsed: (reason) => {
+        console.error(`app lease lapsed: ${reason}. Starting over: another app may have taken over (docs/recovery.md).`);
+        restartProcess();
       },
       log: { info: (m) => host.log("info", m), warn: (m) => host.log("warn", m) },
     });

@@ -11,12 +11,12 @@
 // The epochs are NEVER deleted, and a contender only ever creates the one after an epoch it has read. So a
 // create that succeeds proves that no higher epoch exists, however old the contender's read was. That matters
 // because the engine's reads (search and get) are eventually consistent: no read could prove it. The cost is
-// one small variable per start of the app, and per lease that ran out.
+// one small variable per start of the app.
 //
 //   - The holder rewrites its variable every third of the TTL and checks that no higher epoch exists. That only
 //     confirms a lease that has not run out: a contender watches it for longer than that, so it cannot have been
-//     replaced. Once it has run out, neither the write nor the (possibly outdated) read proves anything, so the
-//     holder has to win the next epoch, like any contender.
+//     replaced. Once it has run out, neither the write nor the (possibly outdated) read proves anything: the
+//     holder stops, and starts over like any contender.
 //   - A contender takes over only a released lease, or one it has itself watched for a full TTL without a
 //     change. Clocks are never compared between machines.
 //     The exception is a restart on the same machine and database whose old process is gone.
@@ -24,8 +24,8 @@
 //     new or freshly restored: it is out of date, and it would pick up the runs where it left off.
 //
 // If two apps overlap anyway (the holder was frozen or cut off for longer than a TTL), the old one pauses
-// its pollers once its lease is unconfirmed for two thirds of the TTL, and stops the process as soon as it
-// sees the higher epoch or fails to win the next one. The new one waits that long before it starts. See docs/recovery.md.
+// its pollers once its lease is unconfirmed for two thirds of the TTL, and stops as soon as it sees the higher
+// epoch or the full TTL has passed. The new one waits before it starts. See docs/recovery.md.
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -236,6 +236,9 @@ export interface AcquireOptions {
   ttlMs: number;
   /** Called once when another app has taken over. The app must stop. */
   onLost: (reason: string) => void;
+  /** Called once when the lease ran out unconfirmed. The app must stop its pollers and workers at once, and
+   *  may only go on by starting over: `acquireAppLease` then wins a new epoch or is refused. */
+  onLapsed: (reason: string) => void;
   log: { info(m: string): void; warn(m: string): void };
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -253,6 +256,17 @@ export function processIsGone(v: Pick<LeaseValue, "host" | "pid">): boolean {
   } catch (err) {
     return err instanceof Error && "code" in err && err.code === "ESRCH";
   }
+}
+
+/** Replace this process by a fresh start of the same command. Where the platform cannot, exit: the supervisor
+ *  starts the app again. */
+export function restartProcess(): never {
+  try {
+    process.execve?.(process.execPath, [process.execPath, ...process.execArgv, ...process.argv.slice(1)], process.env);
+  } catch (err) {
+    console.error(`could not restart in place (${message(err)}); exiting`);
+  }
+  process.exit(1);
 }
 
 /** Become the one active app, or throw. Resolves once it is safe to deploy and activate jobs. */
@@ -358,43 +372,46 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     lost = true;
     opts.onLost(reason);
   };
-  /** The lease ran out, so another app may have replaced it unseen. Only winning the next epoch proves that none has. */
-  const reacquire = async (startedAt: number): Promise<void> => {
-    const next = epoch + 1;
-    if (await store.create({ epoch: next, value: { ...mine, beat: ++mine.beat } })) {
-      epoch = next;
-      confirmedAt = startedAt;
-      log.info(`app lease: ran out and was taken again (lease ${epoch})`);
-      return;
-    }
-    const top = await store.current(next);
-    if (top?.epoch === next && top.value.holder === mine.holder) {
-      // An earlier attempt whose answer was lost. It may have been replaced since, so the next one has to be won.
-      epoch = next;
-      throw new Error(`lease ${next} was taken, but too long ago to count`);
-    }
-    lose(top ? `${describe(top)} has taken over` : "another app has taken over");
+  /** The lease ran out: another app may have replaced it unseen, and no write to this epoch or read of a later
+   *  one could prove that none has. So this app never holds it again; it stops and starts over. */
+  const lapse = (): void => {
+    if (lost || released) return;
+    lost = true;
+    if (timer) clearTimeout(timer);
+    opts.onLapsed(`lease ${epoch} was not confirmed for ${Math.round((now() - confirmedAt) / 1000)}s`);
   };
+  const lapsed = (): boolean => now() - confirmedAt >= ttlMs;
+  const active = (): boolean => {
+    if (lapsed()) lapse();
+    return !lost && !released && now() - confirmedAt < (ttlMs * 2) / 3;
+  };
+  /** After a failed renewal the next try comes sooner: at the normal pace it would come too late. */
+  let failing = false;
   const renew = async (): Promise<void> => {
+    if (lapsed()) return lapse();
     const startedAt = now();
     try {
-      if (!active()) return await reacquire(startedAt);
       const kept = await store.update({ epoch, value: { ...mine, beat: ++mine.beat } });
       const top = kept ? await store.current(epoch) : null;
       if (top && top.epoch > epoch) lose(`${describe(top)} has taken over`);
       else if (!kept) lose("the lease was removed from the engine");
-      // A write that landed only after the lease ran out proves nothing: the next pass takes it again.
-      else if (active()) confirmedAt = startedAt;
+      // A write that landed only after the lease ran out proves nothing.
+      else if (lapsed()) lapse();
+      else {
+        confirmedAt = startedAt;
+        failing = false;
+      }
     } catch (err) {
+      if (lapsed()) return lapse();
+      failing = true;
       log.warn(`app lease: renewal failed (${message(err)}); ${active() ? "still active" : "polling is paused until it succeeds"}`);
     }
   };
-  const active = (): boolean => !lost && !released && now() - confirmedAt < (ttlMs * 2) / 3;
   const schedule = (): void => {
     if (lost || released) return;
     timer = setTimeout(() => {
       renewing = renew().then(schedule);
-    }, Math.floor(ttlMs / 3));
+    }, Math.floor(ttlMs / (failing ? 12 : 3)));
     timer.unref?.();
   };
   schedule();

@@ -7156,6 +7156,56 @@ components:
           type: integer
         summary:
           type: string
+    RestoreHold:
+      type: object
+      additionalProperties: false
+      required: [processInstanceKey, processDefinitionId, subject, reason, resumable, heldAt]
+      properties:
+        processInstanceKey: { type: string }
+        processDefinitionId: { type: string }
+        subject:
+          type: [string, "null"]
+          description: The PR, issue or run it is about; null when the app has no record of it.
+        reason: { type: string }
+        resumable:
+          type: boolean
+          description: False when the run can only be cancelled.
+        heldAt: { type: string }
+    RestoreHoldList:
+      type: object
+      additionalProperties: false
+      required: [items, page]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/RestoreHold" } }
+        page: { $ref: "#/components/schemas/ListPage" }
+    RestoreHoldIntent:
+      type: object
+      additionalProperties: false
+      required: [processInstanceKey, action]
+      properties:
+        processInstanceKey:
+          type: string
+          description: The held run's process instance key, as shown by `listRestoreHolds` and the restore report.
+        action:
+          type: string
+          enum: [resume, cancel]
+        exclusive:
+          type: boolean
+          description: "Resume only: take the repo lock back as an exclusive one, for a run that must be alone in its repository."
+        actor:
+          type: string
+          description: Who decides (audited). Defaults to `operator`.
+        reason:
+          type: string
+          description: Why (audited).
+    RestoreHoldResult:
+      type: object
+      additionalProperties: false
+      required: [processInstanceKey, resolution, actor]
+      properties:
+        processInstanceKey: { type: string }
+        resolution: { type: string, enum: [resumed, cancelled] }
+        actor: { type: string }
     RepoLockReleaseIntent:
       type: object
       additionalProperties: false
@@ -7283,7 +7333,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, held, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query
@@ -7462,6 +7512,103 @@ paths:
                 $ref: "#/components/schemas/RepoLockList"
         "401":
           description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /restore/holds:
+    get:
+      operationId: listRestoreHolds
+      x-cli:
+        command: [holds, list]
+        audience: operator
+        table:
+          columns: [processInstanceKey, processDefinitionId, subject, resumable, reason]
+      # x-mcp exclusion: read together with its operator-only decision, resolveRestoreHold.
+      x-mcp:
+        exclude: true
+      summary: "The runs held after a restore (issue #2041): suspended until an operator resumes or cancels each one."
+      security:
+        - hookSecret: []
+        - {}
+      responses:
+        "200":
+          description: The held runs, oldest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreHoldList"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/restore/hold:
+    post:
+      operationId: resolveRestoreHold
+      x-cli:
+        command: [holds, resolve]
+        positional: [processInstanceKey, action]
+        audience: operator
+      # x-mcp exclusion: only an operator can judge what the lost records of a run would have said.
+      x-mcp:
+        exclude: true
+      summary: "Resume or cancel a run held after a restore (issue #2041). Audited (actor, reason)."
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestoreHoldIntent"
+      responses:
+        "200":
+          description: The run goes on, or is cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreHoldResult"
+        "400":
+          description: Missing `processInstanceKey` or `action`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          description: The caller may not act on this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No held run with this process instance key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: "The run cannot be resumed: it can only be cancelled, or another run's lock excludes it."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "502":
+          description: The engine did not end the run; it is still held.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: No data layer, or repository access could not be checked.
           content:
             application/json:
               schema:

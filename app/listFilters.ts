@@ -23,6 +23,7 @@ export const PR_STATUS_VALUES: readonly string[] = [
   "merged",
   "abandoned",
   "incident",
+  "held",
   "orphaned",
 ];
 

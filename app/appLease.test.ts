@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import { acquireAppLease, appLeaseTtlMs, databaseLeaseHistory, engineLeaseStore, type LeaseHistory, LeaseRefusedError, type LeaseStore, type LeaseValue, NO_LEASE } from "./appLease.ts";
 
 const TTL = 6_000;
@@ -47,12 +47,12 @@ test("the first app takes the lease at once, and a release lets the next one in 
   const db = history(true);
   let slept = 0;
   const sleep = async (ms: number) => void (slept += ms);
-  const lease = await acquireAppLease({ store, history: db, ttlMs: TTL, onLost: neverLost, log: quiet, sleep });
+  const lease = await acquireAppLease({ store, history: db, ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep });
   assert.equal(lease.active(), true);
   assert.deepEqual([...epochs.keys()], [1]);
   await lease.release();
   assert.equal(epochs.get(1)?.released, true);
-  const next = await acquireAppLease({ store, history: history(false, ...db.recorded), ttlMs: TTL, onLost: neverLost, log: quiet, sleep });
+  const next = await acquireAppLease({ store, history: history(false, ...db.recorded), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep });
   assert.equal(slept, 0);
   assert.equal((await store.current())?.epoch, 2);
   await next.release();
@@ -63,7 +63,7 @@ test("a second app is refused while the first one renews", async () => {
   epochs.set(4, other());
   const sleep = async () => void epochs.set(4, other({ beat: (epochs.get(4)?.beat ?? 0) + 1 }));
   await assert.rejects(
-    acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep }),
+    acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep }),
     (e) => e instanceof LeaseRefusedError && /another app is active on this engine: other\.example\.com pid 7 \(lease 4\)/.test(e.message),
   );
   assert.deepEqual([...epochs.keys()], [4]);
@@ -79,7 +79,7 @@ test("a silent holder is taken over only after a full TTL without a change", asy
     takenAt = slept;
     return create(l);
   };
-  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
+  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
   assert.ok(takenAt !== undefined && takenAt >= TTL, `took over after ${takenAt} ms`);
   await lease.release();
 });
@@ -91,7 +91,7 @@ test("a restart after a hard stop does not wait: same database, same machine, pr
     const { epochs, store } = memoryStore();
     epochs.set(1, other(value));
     let slept = 0;
-    const lease = await acquireAppLease({ store, history: db, ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
+    const lease = await acquireAppLease({ store, history: db, ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
     await lease.release();
     return slept;
   };
@@ -106,7 +106,7 @@ test("the longer of the two TTLs counts", async () => {
   const { epochs, store } = memoryStore();
   epochs.set(1, other({ ttlMs: 5 * TTL }));
   let slept = 0;
-  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
+  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async (ms) => void (slept += ms) });
   assert.ok(slept >= 5 * TTL, `waited ${slept} ms`);
   await lease.release();
 });
@@ -116,7 +116,7 @@ test("an out-of-date database is refused even when no other app is running", asy
     const { epochs, store } = memoryStore();
     epochs.set(2, other({ released }));
     await assert.rejects(
-      acquireAppLease({ store, history: history(false, "mine-from-before"), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async () => {} }),
+      acquireAppLease({ store, history: history(false, "mine-from-before"), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async () => {} }),
       (e) => e instanceof LeaseRefusedError && /this database is out of date/.test(e.message),
     );
   }
@@ -131,106 +131,121 @@ test("of two apps that start together, one gets the lease", async () => {
       const top = await store.current();
       if (top) await store.update({ ...top, value: { ...top.value, beat: top.value.beat + 1 } });
     };
-    return acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep });
+    return acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep });
   };
   const results = await Promise.allSettled([start(), start()]);
   assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
   for (const r of results) if (r.status === "fulfilled") await r.value.release();
 });
 
-test("the holder stops when a higher epoch appears, and pauses while it cannot confirm its lease", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const flush = async () => {
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-  };
-  const { epochs, store } = memoryStore();
-  let clock = 0;
+/** A holder on a simulated clock. `pass` lets time go by with the app running; `freeze` without. */
+async function holder(t: TestContext, engine = memoryStore(), db: LeaseHistory = history(true)) {
+  const time = { now: 0 };
   const lost: string[] = [];
-  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: (r) => void lost.push(r), log: quiet, now: () => clock, sleep: async () => {} });
+  const lapsed: string[] = [];
+  const events = { onLost: (r: string) => void lost.push(r), onLapsed: (r: string) => void lapsed.push(r) };
+  const lease = await acquireAppLease({ store: engine.store, history: db, ttlMs: TTL, ...events, log: quiet, now: () => time.now, sleep: async () => {} });
+  const flush = () => new Promise<void>((r) => setImmediate(r));
   const pass = async (ms: number) => {
     for (let left = ms; left > 0; left -= 500) {
-      clock += 500;
+      time.now += 500;
       t.mock.timers.tick(500);
       await flush();
     }
   };
+  const freeze = async (ms: number) => {
+    time.now += ms;
+    t.mock.timers.tick(TTL / 3);
+    await flush();
+  };
+  return { ...engine, time, lost, lapsed, lease, pass, freeze };
+}
 
-  await pass(2 * TTL);
-  assert.equal(lease.active(), true, "renewals keep it");
-
-  const { create, update } = store;
-  store.create = store.update = () => Promise.reject(new Error("engine unreachable"));
-  await pass(TTL);
-  assert.equal(lease.active(), false, "unconfirmed: paused");
-  assert.deepEqual(lost, [], "but not lost");
-  Object.assign(store, { create, update });
-  await pass(TTL);
-  assert.equal(lease.active(), true, "confirmed again");
-  assert.deepEqual([...epochs.keys()], [1, 2], "by winning the next epoch");
-
-  epochs.set(3, other());
-  await pass(TTL);
-  assert.equal(lease.active(), false);
-  assert.deepEqual(lost, ["other.example.com pid 7 (lease 3) has taken over"]);
+test("the holder stops when a higher epoch appears", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const a = await holder(t);
+  await a.pass(2 * TTL);
+  assert.equal(a.lease.active(), true, "renewals keep it");
+  a.epochs.set(2, other());
+  await a.pass(TTL / 2);
+  assert.equal(a.lease.active(), false);
+  assert.deepEqual([a.lost, a.lapsed], [["other.example.com pid 7 (lease 2) has taken over"], []]);
 });
 
-test("a holder whose lease ran out never works again after a takeover, even while the engine's reads hide it", async (t) => {
+test("a short failure to renew only pauses the holder; one past the TTL ends its lease for good", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const flush = () => new Promise<void>((r) => setImmediate(r));
-  const start = async () => {
-    const engine = memoryStore();
-    const time = { now: 0 };
-    const lost: string[] = [];
-    const lease = await acquireAppLease({ store: engine.store, history: history(true), ttlMs: TTL, onLost: (r) => void lost.push(r), log: quiet, now: () => time.now, sleep: async () => {} });
-    const renewAfter = async (ms: number) => {
-      time.now += ms;
-      t.mock.timers.tick(TTL / 3);
-      await flush();
-    };
-    return { ...engine, time, lost, lease, renewAfter };
-  };
+  const a = await holder(t);
+  const { update } = a.store;
+  const down = () => Promise.reject(new Error("engine unreachable"));
+  a.store.update = down;
+  await a.pass((TTL * 3) / 4);
+  assert.equal(a.lease.active(), false, "paused");
+  assert.deepEqual([a.lost, a.lapsed], [[], []]);
+  a.store.update = update;
+  await a.pass(TTL / 6);
+  assert.equal(a.lease.active(), true, "confirmed in time");
 
-  // Frozen for two TTLs and replaced meanwhile. The engine's reads still show only the old epoch.
-  const a = await start();
-  a.epochs.set(2, other());
-  const current = a.store.current;
-  a.store.current = async () => ({ epoch: 1, value: { ...other(), ...a.epochs.get(1) } });
-  await a.renewAfter(2 * TTL);
-  assert.equal(a.lease.active(), false);
-  a.store.current = current;
-  await a.renewAfter(TTL / 3);
-  assert.equal(a.lease.active(), false);
-  assert.equal(a.lost.length, 1);
+  a.store.update = down;
+  await a.pass(TTL + TTL / 3);
+  assert.equal(a.lapsed.length, 1, "told once to start over");
+  a.store.update = update;
+  const beat = a.epochs.get(1)?.beat;
+  await a.pass(2 * TTL);
+  assert.equal(a.lease.active(), false, "a reachable engine does not bring it back");
+  assert.equal(a.epochs.get(1)?.beat, beat, "it no longer writes to its old epoch");
+  assert.deepEqual([...a.epochs.keys()], [1], "nor takes a new one by itself");
+  assert.equal(a.lapsed.length, 1);
+});
 
-  // Frozen in the middle of a renewal: the write lands only after the takeover.
-  const b = await start();
-  const update = b.store.update;
-  b.store.update = async (l) => {
-    b.time.now += 2 * TTL;
-    b.epochs.set(2, other());
+test("a frozen holder stops when it wakes, and only the start-up path can give it a new epoch", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The first thing to run after the freeze may be a poller, before any renewal.
+  const a = await holder(t);
+  a.time.now += 2 * TTL;
+  assert.equal(a.lease.active(), false);
+  assert.equal(a.lapsed.length, 1);
+
+  // Replaced meanwhile, while the engine's reads still show only the old epoch and accept writes to it.
+  const db = history(true);
+  const b = await holder(t, memoryStore(), db);
+  b.epochs.set(2, other());
+  const { current, update } = b.store;
+  let writes = 0;
+  b.store.current = async () => ({ epoch: 1, value: { ...other(), ...b.epochs.get(1) } });
+  b.store.update = (l) => {
+    writes++;
     return update(l);
   };
-  b.store.current = async () => ({ epoch: 1, value: other() });
-  await b.renewAfter(TTL / 3);
+  await b.freeze(2 * TTL);
   assert.equal(b.lease.active(), false);
+  assert.deepEqual([b.lapsed.length, writes], [1, 0]);
+  Object.assign(b.store, { current, update });
+  const again = (mayTakeOver: boolean, engine: ReturnType<typeof memoryStore>, own: string[]) =>
+    acquireAppLease({ store: engine.store, history: history(mayTakeOver, ...own), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async () => {} });
+  await assert.rejects(again(false, b, db.recorded), /this database is out of date/, "the start-up path sees the successor");
 
-  // Nobody took over, but the answer to the first attempt was lost: the next epoch settles it.
-  const c = await start();
-  const create = c.store.create;
-  c.store.create = async (l) => {
-    await create(l);
-    c.store.create = create;
-    throw new Error("answer lost");
+  // Nobody took over: starting over wins the next epoch.
+  const own = history(true);
+  const c = await holder(t, memoryStore(), own);
+  await c.freeze(2 * TTL);
+  assert.equal(c.lapsed.length, 1);
+  const next = await again(false, c, own.recorded);
+  assert.deepEqual([...c.epochs.keys()], [1, 2]);
+  await next.release();
+});
+
+test("a renewal that lands only after the lease ran out does not keep it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const a = await holder(t);
+  const { update } = a.store;
+  a.store.update = async (l) => {
+    a.time.now += 2 * TTL;
+    return update(l);
   };
-  await c.renewAfter(2 * TTL);
-  assert.equal(c.lease.active(), false);
-  await c.renewAfter(TTL / 3);
-  assert.equal(c.lease.active(), false, "epoch 2 is its own, but may have been replaced since");
-  await c.renewAfter(TTL / 3);
-  assert.equal(c.lease.active(), true);
-  assert.deepEqual([[...c.epochs.keys()], c.lost], [[1, 2, 3], []]);
-  await c.lease.release();
-  assert.equal(c.epochs.get(3)?.released, true);
+  await a.freeze(TTL / 3);
+  assert.equal(a.lease.active(), false);
+  assert.equal(a.lapsed.length, 1);
+  assert.deepEqual(a.lost, []);
 });
 
 test("the database remembers its holder ids; a new or freshly restored one may take over", () => {
@@ -269,7 +284,7 @@ test("an engine without cluster variables runs without a lease; one that errors 
       return Response.json(vars.has(name) ? { name, value: vars.get(name) } : {});
     };
     const store = engineLeaseStore({ restAddress: "http://localhost/v2", auth: { strategy: "NONE", headers: async () => ({}) }, fetchImpl });
-    return acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async () => {} });
+    return acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async () => {} });
   };
   assert.equal(await run([404]), NO_LEASE);
   const lease = await run([503, 503, 200]);
@@ -325,7 +340,7 @@ test("a contender delayed past two takeovers never starts, even while the engine
   let visible = 1;
   const { vars, store } = staleEngine(() => visible);
   vars.set(1, JSON.stringify(other({ released: true })));
-  const opts = { history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, sleep: async () => {} };
+  const opts = { history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, sleep: async () => {} };
   const create = store.create;
   let winner: Awaited<ReturnType<typeof acquireAppLease>> | undefined;
   let beat = 1;
@@ -366,7 +381,7 @@ test("a start whose create took too long to answer judges the lease again", asyn
     return ok;
   };
   const sleep = async () => void epochs.set(2, other({ beat: (epochs.get(2)?.beat ?? 0) + 1 }));
-  await assert.rejects(acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, log: quiet, now: () => clock, sleep }), LeaseRefusedError);
+  await assert.rejects(acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: neverLost, log: quiet, now: () => clock, sleep }), LeaseRefusedError);
 });
 
 test("the engine store reads every page, and finds a newer lease the search does not show", async () => {

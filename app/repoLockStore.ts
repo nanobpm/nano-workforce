@@ -669,6 +669,14 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
   });
 }
 
+/** Whether a run held after a restore (app/restoreHolds.ts, issue #2041) is waiting for the operator in `repo`. */
+export async function heldAfterRestore(data: DataLayer, repo: string): Promise<boolean> {
+  const held = await data
+    .open()
+    .query("SELECT 1 FROM restore_holds WHERE state != 'resolved' AND live = 1 AND (repo = '*' OR repo = ? COLLATE NOCASE) LIMIT 1", [normaliseRepo(repo)]);
+  return held.length > 0;
+}
+
 /** Bound on {@link regrant} restarts caused by concurrent admissions (issue #1366 review). */
 const MAX_DECISION_ATTEMPTS = 8;
 
@@ -709,6 +717,8 @@ async function regrant(
       queued = rows.some((r) => r.state === "queued");
     }
     if (!quiet()) continue;
+    // A run held after a restore may be the one whose lock row is missing: nothing new starts beside it.
+    if (queued && (await heldAfterRestore(data, repo))) break;
     const live = rows.filter((r) => isLive(r.state));
     const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
     let restart = false;

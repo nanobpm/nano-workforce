@@ -3,14 +3,14 @@
 // One app runs against the engine; a backup is taken with the real `backupDatabase`; more work starts,
 // moves on and finishes; then the backup is restored with the real `restoreDatabase` and caught up through
 // the step `main.ts` runs at boot, against the SAME engine. The restored database must agree with the
-// engine: live runs active, finished ones finished, open questions open, and the rest reported.
+// engine: live runs active, finished ones finished, open questions open, and the rest held or reported.
 
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { createUrbanApp, selectHost } from "@nanobpm/urban";
+import { createUrbanApp, type EngineClient, selectHost } from "@nanobpm/urban";
 import type { TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, relativeDbUrl, testTmpDir } from "#test-boot";
 import { backupDatabase, restoreDatabase } from "../app/dbBackup.ts";
@@ -26,6 +26,24 @@ const TASKS = [
   { id: "second", title: "Second", prompt: "do the second", dependsOn: ["first"] },
 ];
 
+/** The WASM engine cannot suspend: an engine client that reports the instances in `suspended` as suspended. */
+function withSuspension(engine: EngineClient, suspended: ReadonlySet<string>): EngineClient {
+  return new Proxy(engine, {
+    get(target, prop) {
+      if (prop === "searchProcessInstancesPage") {
+        return async (req: Parameters<EngineClient["searchProcessInstancesPage"]>[0]) => {
+          const state = req?.filter?.state;
+          const page = await target.searchProcessInstancesPage(state === "SUSPENDED" ? { ...req, filter: { ...req?.filter, state: "ACTIVE" } } : req);
+          const items = page.items.map((i) => (i.state === "ACTIVE" && suspended.has(i.processInstanceKey) ? { ...i, state: "SUSPENDED" as const } : i));
+          return { ...page, items: state === undefined ? items : items.filter((i) => i.state === state) };
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 type UrbanApp = Awaited<ReturnType<typeof createUrbanApp>>;
 
 describe("a restored database catches up with the engine (#2041)", () => {
@@ -39,6 +57,7 @@ describe("a restored database catches up with the engine (#2041)", () => {
   let restoredApp: UrbanApp | undefined;
   let restoredData: UrbanApp["data"];
   let report: CatchUpReport | null = null;
+  const suspended = new Set<string>();
   let db: DatabaseSync;
   /** The rows of the lost database, just before it was lost. */
   let truth: DatabaseSync;
@@ -97,7 +116,17 @@ describe("a restored database catches up with the engine (#2041)", () => {
 
     setEnv("NANO_APP_DB_URL", relativeDbUrl(`file:${restored}`, APP_ROOT) ?? "");
     restoreDatabase(join(dir, "backup.db"), restored);
-    report = await catchUpBeforeStart({ host: selectHost({ cwd: APP_ROOT }), engine: app.engine, dbPath: restored, root: APP_ROOT });
+    report = await catchUpBeforeStart({
+      host: selectHost({ cwd: APP_ROOT }),
+      engine: withSuspension(app.engine, suspended),
+      dbPath: restored,
+      root: APP_ROOT,
+      suspension: async (key, action) => {
+        if (action === "suspension") suspended.add(key);
+        else suspended.delete(key);
+        return true;
+      },
+    });
     db = new DatabaseSync(restored, { readOnly: true });
     restoredApp = await createUrbanApp({
       host: selectHost({ cwd: APP_ROOT }),
@@ -130,19 +159,28 @@ describe("a restored database catches up with the engine (#2041)", () => {
       ["pull_requests", "pr_key", "owner/repo#5"], // started and asked since
       ["feature_runs", "feature_key", "owner/repo#12"],
       ["feature_runs", "feature_key", "owner/repo#13"],
-      ["plans", "plan_key", "owner/repo#14"],
     ] as const) {
       const want = row(truth, table, pk, key);
       const got = row(db, table, pk, key);
       assert.ok(want && got, `${table} ${key}`);
       assert.deepEqual({ status: got.status, process_key: got.process_key }, { status: want.status, process_key: want.process_key }, `${table} ${key}`);
     }
-    const tasks = (from: DatabaseSync) => from.prepare("SELECT task_id, wave, status FROM plan_tasks ORDER BY wave").all();
-    assert.deepEqual(tasks(db), tasks(truth));
   });
 
-  test("a run that ended since the backup is not active any more", () => {
-    assert.equal(row(db, "pull_requests", "pr_key", "owner/repo#2")?.status, "converged");
+  test("an epic started since the backup is held: suspended and listed", () => {
+    const epic = String(row(truth, "plans", "plan_key", "owner/repo#14")?.process_key);
+    const held = report?.held.find((h) => h.key === epic);
+    assert.match(held?.detail ?? "", /its record existed only in the app/);
+    assert.ok(suspended.has(epic));
+    assert.equal(row(db, "plans", "plan_key", "owner/repo#14"), undefined, "nothing is guessed");
+    const hold = row(db, "restore_holds", "root_key", epic);
+    assert.deepEqual({ state: hold?.state, repo: hold?.repo }, { state: "open", repo: "owner/repo" });
+  });
+
+  // The WASM engine does not list the end event a run has reached, so this one is not known to have converged.
+  // e2e/gateway/app-recovery.gateway.ts covers the run that is.
+  test("a run that ended since the backup, without proof of how, is held", () => {
+    assert.equal(row(db, "pull_requests", "pr_key", "owner/repo#2")?.status, "held");
   });
 
   test("the delivery poller settles a feature run that ended since the backup", async () => {
@@ -170,9 +208,8 @@ describe("a restored database catches up with the engine (#2041)", () => {
   // the active elements of a run, not the lock steps it has completed.
   test("the catch-up is recorded and runs once", async () => {
     assert.ok(report);
-    // A PR whose row is new may have had dependencies that only an agent recorded, so the operator is told.
-    assert.deepEqual(report.notRecoverable.map((i) => `${i.table} ${i.key}`).sort(), ["pr_dependencies owner/repo#4", "pr_dependencies owner/repo#5"]);
-    assert.match(describeCatchUp(report).summary, /2 not recoverable/);
+    assert.deepEqual(report.notRecoverable, []);
+    assert.match(describeCatchUp(report).summary, /2 held, 0 not recoverable/);
     assert.equal(row(db, "app_restores", "id", "1")?.report, JSON.stringify(report));
     assert.equal(await catchUpBeforeStart({ host: selectHost({ cwd: APP_ROOT }), engine: app.engine, dbPath: restored, root: APP_ROOT }), null);
   });

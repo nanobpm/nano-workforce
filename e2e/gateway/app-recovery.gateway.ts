@@ -5,10 +5,11 @@
 // (a local server behind `github-redirect.ts`).
 //
 //   start runs -> back up -> make progress -> kill the app, lose its database -> restore elsewhere ->
-//   start -> the open question, the running agents and the merge all carry on.
+//   start -> the open question carries on; the runs the app would have to guess about are held, and go on
+//   or end when the operator says so.
 //
 // Then the old machine comes back: it is refused, and so is any second app; if two overlap anyway,
-// the older one stops itself.
+// the older one starts over and is refused too.
 //
 // Run with `npm run e2e:gateway` (NWF_GATEWAY_BIN, see agentic-remote.gateway.ts).
 
@@ -283,17 +284,19 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     assert.match(current.log, /not recovered: pull_requests owner\/repo#4: started and completed after the backup/);
     assert.equal(status(4), undefined, "reported, not guessed");
     assert.equal(status(1), "escalated");
-    assert.equal(status(2), "waiting_merge");
-    assert.equal(status(3), "converging");
+    // PR 2 may merge, and PR 3 took its repo lock after the backup: both are held.
+    const keyOf = (n: number) => String(query(newDb, "SELECT process_key FROM pull_requests WHERE pr_key = ?", `owner/repo#${n}`)[0]?.process_key);
+    const suspended = async (n: number) => (await engine("GET", `/process-instances/${keyOf(n)}`)).state === "SUSPENDED";
+    const listed = await (await fetch(`http://127.0.0.1:${current.port}/app/api/restore/holds`)).json();
+    assert.deepEqual(new Set(listed.items.map((h: Json) => `${h.subject} ${h.resumable}`)), new Set(["owner/repo#2 true", "owner/repo#3 true"]));
+    for (const n of [2, 3]) {
+      assert.equal(status(n), "held");
+      assert.ok(await suspended(n), `PR ${n} is suspended`);
+      assert.match(current.log, new RegExp(`held until an operator resumes or cancels it: pull_requests ${keyOf(n)}: owner/repo#${n}`));
+    }
     assert.deepEqual(query(newDb, "SELECT pr_key, status, question FROM escalations").map((r) => ({ ...r })), [
       { pr_key: "owner/repo#1", status: "open", question: "Which retry cap?" },
     ]);
-
-    // PR 3 took its repo lock after the backup; the engine still knows that it holds it.
-    const locks = (db: string) =>
-      query(db, "SELECT run_key, mode, state, process_key FROM repo_locks WHERE run_key IN ('owner/repo#1', 'owner/repo#3') ORDER BY run_key").map((r) => ({ ...r }));
-    assert.deepEqual(locks(join(dir, "found.db")).map((l) => l.state), ["held", "held"]);
-    assert.deepEqual(locks(newDb), locks(join(dir, "found.db")));
 
     // The question can be answered, and the run goes on to its end.
     const task = await waitFor("the open user task", async () => {
@@ -305,12 +308,31 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     await reaches(1, "converged");
     assert.equal(query(newDb, "SELECT status FROM escalations")[0]?.status, "answered");
 
-    // The agent that worked through the outage hands in its result.
-    await answerReview("owner/repo#3", { status: "converged", summary: "all good" });
-    await reaches(3, "converged");
-
-    // The merge the engine was waiting for is seen by the restored app.
+    // Neither GitHub nor an agent moves a held run: PR 2 is merged, and the agent of PR 3 hands in its result.
     merged.add(2);
+    await answerReview("owner/repo#3", { status: "converged", summary: "all good" });
+    await new Promise((r) => setTimeout(r, 5_000)); // ten poll intervals
+    for (const n of [2, 3]) {
+      assert.equal(status(n), "held");
+      assert.ok(await suspended(n));
+    }
+
+    const locks = (db: string) =>
+      query(db, "SELECT run_key, mode, process_key FROM repo_locks WHERE run_key = 'owner/repo#3' AND state = 'held'").map((r) => ({ ...r }));
+    assert.deepEqual(locks(newDb), [], "the lock is missing, which is why it is held");
+    const resolve = async (n: number, action: "resume" | "cancel") => {
+      const res = await fetch(`http://127.0.0.1:${current.port}/app/api/actions/restore/hold`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ processInstanceKey: keyOf(n), action }),
+      });
+      assert.equal(res.status, 200, await res.text());
+    };
+    // Resumed, each goes on from where it stood.
+    await resolve(3, "resume");
+    await reaches(3, "converged");
+    assert.equal(query(newDb, "SELECT resolution FROM restore_holds WHERE row_key = 'owner/repo#3'")[0]?.resolution, "resumed");
+    await resolve(2, "resume");
     await reaches(2, "merged");
   });
 
@@ -326,7 +348,7 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     assert.equal(current.proc.exitCode, null, "the active app is untouched");
   });
 
-  test("an app that was frozen while another took over stops itself", async () => {
+  test("an app that was frozen while another took over starts over, and is refused", async () => {
     const frozen = current;
     script("backup", frozen.db, backup);
     frozen.proc.kill("SIGSTOP");
@@ -336,7 +358,8 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     await serving(current);
     frozen.proc.kill("SIGCONT");
     assert.equal(await frozen.exit, 1);
-    assert.match(frozen.log, /app lease lost: .* has taken over/);
+    assert.match(frozen.log, /app lease lapsed: .*Starting over/);
+    assert.match(frozen.log, /did not start: this database is out of date/);
 
     // Neither a clean stop nor a crash makes a restart on the same machine wait for the lease.
     for (const [signal, code] of [["SIGTERM", 0], ["SIGKILL", null]] as const) {

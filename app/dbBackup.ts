@@ -20,7 +20,7 @@ export const DEFAULT_APP_DB_URL = "file:./app.db";
 /** urban's migration ledger: present in every booted app database. */
 const LEDGER = "_urban_migrations";
 const MIGRATIONS_DIR = new URL("../db/migrations/", import.meta.url);
-const RESTORES_DDL = new URL("302_app_restores.sql", MIGRATIONS_DIR);
+const RESTORES_DDL = new URL("303_app_restores.sql", MIGRATIONS_DIR);
 /** What SQLite may replay into, or read beside, the main file: a hot rollback journal counts too. */
 const SIDECARS = ["-journal", "-wal", "-shm"] as const;
 /** Every page in one step: a multi-step backup restarts whenever the running app commits. */
@@ -111,7 +111,7 @@ function stampCopy(path: string, write: (db: DatabaseSync) => void): void {
   const db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA journal_mode = DELETE");
-    // A backup of a database older than migration 302 has no table yet; its DDL is IF NOT EXISTS.
+    // A backup of a database older than migration 303 has no table yet; its DDL is IF NOT EXISTS.
     db.exec(readFileSync(RESTORES_DDL, "utf8"));
     write(db);
   } finally {

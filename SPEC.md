@@ -868,15 +868,23 @@ Operator steps: `docs/recovery.md`.
 - **One active app per engine** (`app/appLease.ts`). Before it deploys, works or serves anything, `main.ts`
   takes a lease held in the engine's cluster variables. It is refused while another app renews the lease, and
   when its database is not the last one that held it (unless that database is new or freshly restored). The
-  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits. Each start
+  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits. A lease that
+  was not confirmed for its whole lifetime is over: the app replaces its process, which stops every poller and
+  worker, and must win a new number through the normal start-up path. Each start
   creates the next numbered lease variable, and none is ever deleted: the engine's reads can be stale, so the
   atomic create of a never-used number is what proves that no newer lease exists.
 - **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
   (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
 - **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore, before workers and pollers.
-  The engine is the truth: live runs get their rows and open questions back, rows whose instance completed are
-  finished, and what cannot be recovered is reported. It never marks a run orphaned. If the engine cannot be
-  read, the app does not start and the catch-up stays owed.
+  It rebuilds only what the engine states plainly: live feature and PR runs with their keys and PR link, open
+  questions, and feature and PR runs that plainly completed. It never marks a run orphaned. If the engine cannot
+  be read, the app does not start and the catch-up stays owed.
+- **Held runs** (`app/restoreHolds.ts`). Every other run is held, never guessed: its instances are suspended on
+  the engine, its rows say `held`, a trigger ignores any non-terminal status written over that, and
+  `restore_holds` has the reason. That includes every run that may merge, or whose lock, dependencies,
+  assessment or readiness records may be missing. While a live run is held, no new repo lock is granted in its
+  repository. Only an operator ends a hold (`resolveRestoreHold`): resume takes the missing lock, then restores
+  the status, then resumes the engine; cancel uses the one cancel implementation.
 
 ## 11. Merge stage (`merge-loop.bpmn`)
 
