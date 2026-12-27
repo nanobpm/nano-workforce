@@ -124,7 +124,8 @@ const attemptTag = (id: string) =>
 /** An agent task's allowlisted result (issue #890): null-seeded locals plus explicit outputs, tagged with
  *  the attempt its consumers bridge the reserved result envelope from. */
 const agentIo = (id: string, fields: readonly string[]) => ({
-  input: [{ source: attemptTag(id), target: "pushEvidenceAttempt" }, ...fields.map((f) => ({ source: "=null", target: f }))],
+  // Issue #2039: `resumeFromCheckpoint` is task-local, never an earlier run's process-scoped checkpoint.
+  input: [{ source: "=null", target: "resumeFromCheckpoint" }, { source: attemptTag(id), target: "pushEvidenceAttempt" }, ...fields.map((f) => ({ source: "=null", target: f }))],
   output: fields.map((f) => ({ source: `=${f}`, target: f })),
 });
 const bridged = (id: string) => ({ source: attemptTag(id), target: "agentResultAttempt" });

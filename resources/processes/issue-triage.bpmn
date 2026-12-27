@@ -90,6 +90,7 @@
           <zeebe:linkedResource resourceId="prompts/triage-assess.json" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=null" target="decision" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:output source="=decision" target="decision" />
@@ -119,6 +120,7 @@
           <zeebe:linkedResource resourceId="prompts/triage.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=triageBrief + (if is defined(authorReply) and authorReply != null then &#34;\n\n---\n\nThe author replied to an earlier request for information:\n\n&#34; + authorReply else &#34;&#34;)" target="appendPrompt" />
           <zeebe:input source="=null" target="complete" />
           <zeebe:input source="=null" target="missing" />
@@ -219,6 +221,7 @@
           <zeebe:linkedResource resourceId="prompts/triage-video.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=videoBrief + (if is defined(feedback) and feedback != null then &#34;\n\n---\n\nA reviewer REJECTED your previous video. Redo it, addressing this feedback:\n\n&#34; + feedback else &#34;&#34;)" target="appendPrompt" />
           <zeebe:input source="=null" target="videoUrl" />
           <zeebe:input source="=null" target="videoSummary" />

@@ -90,6 +90,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="IssueDeliveryClassifyOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:output source="=null" target="issueOpenResolution" />
           <zeebe:output source="=null" target="issueOpenNote" />

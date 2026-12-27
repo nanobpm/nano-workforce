@@ -1,26 +1,27 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "#test-assert";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
-import { CheckpointRepoUncertainError, readWipCheckpoint } from "./wipCheckpoint.ts";
+import { CheckpointRepoUncertainError, readWipCheckpoint, wipCheckpointExists } from "./wipCheckpoint.ts";
 
 const engine = {
   searchVariables: async () => [{ name: "repo", value: JSON.stringify("o/r"), scopeKey: "P1", isTruncated: false }],
 } as unknown as Parameters<typeof readWipCheckpoint>[0];
 const job = { processInstanceKey: "P1", elementInstanceKey: "E1" };
 const sha = "a".repeat(40);
+const commit = { committer: { date: "2026-01-01T00:20:00Z" } };
+/** GitHub as the checkpoint reader sees it: the matching-refs listing, then the commit. */
+const github = (listing: unknown, commitBody: unknown = commit) => ({
+  readGithubJson: async (path: string) => (path.includes("/git/matching-refs/") ? listing : commitBody),
+});
+const listed = (key: string, target: string = sha) => ({ ref: `refs/nano/wip/${key}`, object: { sha: target } });
 
 test("#891 an unreadable checkpoint commit throws rather than reading as no progress", async () => {
-  const github = { fetchRefSha: async () => sha, readGithubJson: async () => null };
-  await assertRejects(() => readWipCheckpoint(engine, job, "t", github));
+  await assertRejects(() => readWipCheckpoint(engine, job, "t", github([listed("E1")], null)));
 });
 
 test("#891 a readable checkpoint carries its commit time", async () => {
-  const github = {
-    fetchRefSha: async () => sha,
-    readGithubJson: async () => ({ committer: { date: "2026-01-01T00:20:00Z" } }),
-  };
-  assertEquals(await readWipCheckpoint(engine, job, "t", github), { ref: "refs/nano/wip/E1", sha, committedAt: "2026-01-01T00:20:00.000Z" });
-  assertEquals(await readWipCheckpoint(engine, job, "t", { ...github, fetchRefSha: async () => null }), null);
+  assertEquals(await readWipCheckpoint(engine, job, "t", github([listed("E1")])), { ref: "refs/nano/wip/E1", sha, committedAt: "2026-01-01T00:20:00.000Z" });
+  assertEquals(await readWipCheckpoint(engine, job, "t", github([])), null);
 });
 
 const vars = (rows: Record<string, unknown>, xml: string | null = null) =>
@@ -32,11 +33,10 @@ const vars = (rows: Record<string, unknown>, xml: string | null = null) =>
   }) as unknown as Parameters<typeof readWipCheckpoint>[0];
 const asking = () => {
   const seen: string[] = [];
-  return { seen, github: { fetchRefSha: async (repo: string) => { seen.push(repo); return null; }, readGithubJson: async () => null } };
+  return { seen, github: { readGithubJson: async (path: string) => { seen.push(path.split("/").slice(1, 3).join("/")); return []; } } };
 };
 const neverAsked = {
-  fetchRefSha: async (): Promise<string | null> => { throw new Error("GitHub must not be asked"); },
-  readGithubJson: async () => null,
+  readGithubJson: async (): Promise<unknown> => { throw new Error("GitHub must not be asked"); },
 };
 
 test("#891 a job without a task occurrence key has an unknown checkpoint, never absent", async () => {
@@ -46,10 +46,9 @@ test("#891 a job without a task occurrence key has an unknown checkpoint, never 
 test("#891 a run naming no repository has an unknown checkpoint; a matching checkout is looked up", async () => {
   await assertRejects(() => readWipCheckpoint(vars({}), job, "t", neverAsked), CheckpointRepoUncertainError);
   const same = vars({ repo: "o/r", "io.nanobpm.agentTask": { repository: { url: "https://github.com/o/r.git" } } });
-  let asked = "";
-  const github = { fetchRefSha: async (repo: string) => { asked = repo; return null; }, readGithubJson: async () => null };
+  const { seen, github } = asking();
   assertEquals(await readWipCheckpoint(same, job, "t", github), null);
-  assertEquals(asked, "o/r");
+  assertEquals(seen, ["o/r"]);
 });
 
 const nodeXml = `<bpmn:definitions>
@@ -135,4 +134,36 @@ test("#2003 a repository-object override is read like provisioning reads it, ove
   const obj = scoped([{ name: "io.nanobpm.agentTask.repository", value: { url: "https://github.com/f/fork.git" }, scopeKey: "P1" }]);
   assertEquals(await readWipCheckpoint(obj, { ...job, elementId: "n1_task" }, "t", github), null);
   assertEquals(seen, ["f/fork"]);
+});
+
+const checkpoint = { processInstanceKey: "P1", ref: "refs/nano/wip/42", elementId: null };
+
+test("#2039 a handed-over checkpoint exists unless the readable repository has no such ref", async () => {
+  assertEquals(await wipCheckpointExists(engine, checkpoint, "t", github([listed("42"), listed("420")])), true);
+  assertEquals(await wipCheckpointExists(engine, checkpoint, "t", github([])), false);
+  // The listing matches by prefix: another task's ref is not this checkpoint.
+  assertEquals(await wipCheckpointExists(engine, checkpoint, "t", github([listed("420")])), false);
+  assertEquals(await wipCheckpointExists(engine, { ...checkpoint, ref: "refs/heads/x" }, "t", neverAsked), false);
+  await assertRejects(() => wipCheckpointExists(vars({}), checkpoint, "t", neverAsked), CheckpointRepoUncertainError);
+});
+
+test("#2039 a malformed ref listing leaves the checkpoint unknown, never absent", async () => {
+  for (const listing of [null, {}, [null], [{ object: { sha } }], [{ ref: "refs/nano/wip/42" }], [listed("42", "")]]) {
+    await assertRejects(() => wipCheckpointExists(engine, checkpoint, "t", github(listing)));
+  }
+});
+
+test("#2039 a repository the credential lost access to (404) leaves the checkpoint unknown, never absent", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env.NANO_PR_GITHUB_TRANSPORT;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  globalThis.fetch = async () => new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+  try {
+    await assertRejects(() => wipCheckpointExists(engine, checkpoint, "t"));
+    await assertRejects(() => readWipCheckpoint(engine, job, "t"));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevMode;
+  }
 });

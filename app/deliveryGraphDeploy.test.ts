@@ -1740,7 +1740,7 @@ test("issue #1201: blocked enrollment + existing remote PR + Continue adopts the
   }
 });
 
-test("#891: a Retry after an expired budget hands the resumed agent the cancelled run's WIP checkpoint, and only that run", async () => {
+for (const exists of [true, false]) test(`#891/#2039: a Retry after an expired budget ${exists ? "hands the resumed agent the cancelled run's WIP checkpoint" : "starts fresh when the checkpoint's ref is gone"}`, async () => {
   const engine = await engineWithFrictionCapture();
   try {
     const graph: DeliveryGraph = {
@@ -1751,6 +1751,12 @@ test("#891: a Retry after an expired budget hands the resumed agent the cancelle
     const ref = "refs/nano/wip/42";
     let expired = true;
     await engine.registerWorker("pr.agent-sla-check", async () => ({ agentSlaExpired: expired, agentSlaReason: "", agentSlaCheckpoint: expired ? ref : null }));
+    const verified: unknown[] = [];
+    await engine.registerWorker("pr.verify-checkpoint", async (job) => {
+      const v = (job as { variables: Record<string, unknown> }).variables;
+      verified.push(v.checkpoint);
+      return { verifiedCheckpoint: exists ? v.checkpoint : null };
+    });
     const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
@@ -1767,7 +1773,8 @@ test("#891: a Retry after an expired budget hands the resumed agent the cancelle
       return { status: "completed", summary: "done" };
     });
     await engine.drain();
-    assertEquals(seen[0], ref);
+    assertEquals(verified, [ref], "only the resumed run is checked");
+    assertEquals(seen, [exists ? ref : null]);
   } finally {
     await engine.close();
   }

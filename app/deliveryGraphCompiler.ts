@@ -2500,6 +2500,9 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
  * task type implement-cell.bpmn's `capture-friction` step runs; compiled agent cells get one too (#1104). */
 export const CAPTURE_FRICTION_JOB_TYPE = "pr.capture-friction";
 
+/** The host job type that re-checks a WIP checkpoint before a resumed agent gets it (issue #2039). */
+export const VERIFY_CHECKPOINT_JOB_TYPE = "pr.verify-checkpoint";
+
 /** Issue #1201: the post-push PR create/adopt step lowered ahead of the producer gate of every agent
  * cell that must hand a PR onward (see {@link prReconcileLines}). */
 export const PR_RECONCILE_JOB_TYPE = "pr.reconcile-delivery-pr";
@@ -2759,7 +2762,8 @@ function serviceBodyLines(
         // most ONE `pr.agent-sla-check` job can ever be pending: a queued/incidented check holds the
         // loop's single token and no further timer is armed until it completes.
         `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing><bpmn:outgoing>${el}_wq</bpmn:outgoing></bpmn:parallelGateway>`,
-        ...taskLines([`${el}_w0`], `${el}_w1`, "        "),
+        ...checkpointVerifyLines(el, slaCheckpointVar),
+        ...taskLines([`${el}_cpNone`, `${el}_cpOk`], `${el}_w1`, "        "),
                 // TERMINATE (scoped to `<el>_work`): the agent's completion must cancel any still-pending SLA
         // check (queued/incidented `pr.agent-sla-check` job), or its live token would keep `<el>_work`
         // open — blocking the contract gate and possibly escalating already-finished work.
@@ -2768,7 +2772,7 @@ function serviceBodyLines(
         ...agentQueueWaitLines(el, nodeId, descriptor, taskName, reservedFlagTargets),
         `  ${flow(`${el}_wf`, `${el}_wstart`, `${el}_wfork`)}`,
         `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_slaCell`)}`,
-        `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_task`)}`,
+        `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_cpGw`)}`,
         `  ${flow(`${el}_w1`, `${el}_task`, `${el}_wend`)}`,
         "      </bpmn:subProcess>",
         `      <bpmn:boundaryEvent id="${el}_slaBe" name="Work SLA elapsed" attachedToRef="${el}_work">`,
@@ -3546,6 +3550,34 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     // The cell returns only on expiry; the boundary on `<el>_work` then interrupts the whole scope.
     `        <bpmn:endEvent id="${el}_slaEnd"><bpmn:incoming>${el}_s0</bpmn:incoming></bpmn:endEvent>`,
     `  ${flow(`${el}_s0`, `${el}_slaCell`, `${el}_slaEnd`)}`,
+  ];
+}
+
+/** Issue #2039: before the agent task, a Retry that carries the cancelled run's WIP checkpoint re-checks
+ * that the ref still exists and drops it if not, so the agent is never handed a dead ref. A run with no
+ * checkpoint goes straight to the task. */
+function checkpointVerifyLines(el: string, checkpointVar: string): string[] {
+  return [
+    `        <bpmn:exclusiveGateway id="${el}_cpGw" name="resuming from a checkpoint?" default="${el}_cpNone">`,
+    `          <bpmn:incoming>${el}_w0</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_cpNone</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_cpYes</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:serviceTask id="${el}_cpChk" name="Checkpoint still exists?">`,
+    "          <bpmn:extensionElements>",
+    `            <zeebe:taskDefinition type="${VERIFY_CHECKPOINT_JOB_TYPE}" />`,
+    "            <zeebe:ioMapping>",
+    `              <zeebe:input source="=${checkpointVar}" target="checkpoint" />`,
+    `              <zeebe:input ${attr("source", `=${feelStr(`${el}_task`)}`)} target="watchedElement" />`,
+    `              <zeebe:output source="=if (is defined(verifiedCheckpoint)) then verifiedCheckpoint else null" target="${checkpointVar}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_cpYes</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_cpOk</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `  ${flow(`${el}_cpNone`, `${el}_cpGw`, `${el}_task`)}`,
+    `        <bpmn:sequenceFlow id="${el}_cpYes" name="yes" sourceRef="${el}_cpGw" targetRef="${el}_cpChk"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(${checkpointVar}) and ${checkpointVar} != null</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `  ${flow(`${el}_cpOk`, `${el}_cpChk`, `${el}_task`)}`,
   ];
 }
 

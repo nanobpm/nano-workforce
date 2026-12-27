@@ -27,6 +27,7 @@
           <zeebe:linkedResource resourceId="prompts/footprint.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=footprintBrief" target="appendPrompt" />
           <zeebe:input source="=null" target="footprints" />
           <zeebe:input source="=null" target="friction" />

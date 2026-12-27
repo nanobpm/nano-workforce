@@ -1,3 +1,9 @@
+## [0.356.1](https://github.com/nanobpm/nano-workforce/compare/v0.356.0...v0.356.1) (2026-12-26)
+
+### Bug Fixes
+
+* settle interrupted batch starts and measure reopened issues against the right PR ([#2038](https://github.com/nanobpm/nano-workforce/issues/2038)) ([124324b](https://github.com/nanobpm/nano-workforce/commit/124324bffd19c049dfed4c8177e376db2ff39413))
+
 ## [0.356.0](https://github.com/nanobpm/nano-workforce/compare/v0.355.2...v0.356.0) (2026-12-26)
 
 ### Features

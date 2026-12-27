@@ -143,6 +143,23 @@
         <bpmn:outgoing>iw_toCheckTimer</bpmn:outgoing>
         <bpmn:outgoing>iw_toStarve1</bpmn:outgoing>
       </bpmn:parallelGateway>
+      <bpmn:exclusiveGateway id="iw_cp_gw" name="resuming from a checkpoint?" default="iw_cpNone">
+        <bpmn:incoming>iw_toTask</bpmn:incoming>
+        <bpmn:outgoing>iw_cpNone</bpmn:outgoing>
+        <bpmn:outgoing>iw_cpVerify</bpmn:outgoing>
+      </bpmn:exclusiveGateway>
+      <bpmn:serviceTask id="implement-verify-checkpoint" name="Checkpoint still exists?">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="pr.verify-checkpoint" />
+          <zeebe:ioMapping>
+            <zeebe:input source="=implementCheckpoint" target="checkpoint" />
+            <zeebe:input source="=&#34;implement-task&#34;" target="watchedElement" />
+            <zeebe:output source="=if is defined(verifiedCheckpoint) then verifiedCheckpoint else null" target="implementCheckpoint" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:incoming>iw_cpVerify</bpmn:incoming>
+        <bpmn:outgoing>iw_cpVerified</bpmn:outgoing>
+      </bpmn:serviceTask>
       <bpmn:serviceTask id="implement-task" name="Implement (agent)">
         <bpmn:extensionElements>
           <zeebe:taskDefinition type="senior:feature" />
@@ -168,7 +185,8 @@
             <zeebe:output source="=null" target="implementCheckpoint" />
           </zeebe:ioMapping>
         </bpmn:extensionElements>
-        <bpmn:incoming>iw_toTask</bpmn:incoming>
+        <bpmn:incoming>iw_cpNone</bpmn:incoming>
+        <bpmn:incoming>iw_cpVerified</bpmn:incoming>
         <bpmn:outgoing>iw_toSettle</bpmn:outgoing>
       </bpmn:serviceTask>
       <bpmn:intermediateThrowEvent id="implement-task-settle" name="Record the attempt">
@@ -235,7 +253,12 @@
         <bpmn:incoming>iw_toStarveEnd</bpmn:incoming>
       </bpmn:endEvent>
       <bpmn:sequenceFlow id="iw_toFork" sourceRef="iw_start" targetRef="iw_fork" />
-      <bpmn:sequenceFlow id="iw_toTask" sourceRef="iw_fork" targetRef="implement-task" />
+      <bpmn:sequenceFlow id="iw_toTask" sourceRef="iw_fork" targetRef="iw_cp_gw" />
+      <bpmn:sequenceFlow id="iw_cpNone" sourceRef="iw_cp_gw" targetRef="implement-task" />
+      <bpmn:sequenceFlow id="iw_cpVerify" name="yes" sourceRef="iw_cp_gw" targetRef="implement-verify-checkpoint">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(implementCheckpoint) and implementCheckpoint != null</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:sequenceFlow id="iw_cpVerified" sourceRef="implement-verify-checkpoint" targetRef="implement-task" />
       <bpmn:sequenceFlow id="iw_toSettle" sourceRef="implement-task" targetRef="implement-task-settle" />
       <bpmn:sequenceFlow id="iw_taskDone" sourceRef="implement-task-settle" targetRef="iw_end" />
       <bpmn:sequenceFlow id="iw_toCheckTimer" sourceRef="iw_fork" targetRef="iw_check_timer" />
@@ -854,50 +877,59 @@
       <bpmndi:BPMNShape id="BPMNShape_iw_fork" bpmnElement="iw_fork" isMarkerVisible="true">
         <dc:Bounds x="216" y="233" width="50" height="50" />
       </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_iw_cp_gw" bpmnElement="iw_cp_gw" isMarkerVisible="true">
+        <dc:Bounds x="974" y="233" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="959" y="186" width="81" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_implement-verify-checkpoint" bpmnElement="implement-verify-checkpoint">
+        <dc:Bounds x="1124" y="378" width="100" height="80" />
+      </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_implement-task" bpmnElement="implement-task">
-        <dc:Bounds x="366" y="218" width="100" height="80" />
+        <dc:Bounds x="1324" y="218" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_implement-task-settle" bpmnElement="implement-task-settle">
-        <dc:Bounds x="598" y="240" width="36" height="36" />
+        <dc:Bounds x="1524" y="240" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="580" y="281" width="73" height="28" />
+          <dc:Bounds x="1506" y="281" width="73" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_end" bpmnElement="iw_end">
-        <dc:Bounds x="766" y="240" width="36" height="36" />
+        <dc:Bounds x="1660" y="240" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="748" y="281" width="73" height="14" />
+          <dc:Bounds x="1642" y="281" width="73" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_check_timer" bpmnElement="iw_check_timer">
-        <dc:Bounds x="398" y="400" width="36" height="36" />
+        <dc:Bounds x="366" y="400" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="383" y="367" width="67" height="28" />
+          <dc:Bounds x="351" y="367" width="67" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_implement-sla-check" bpmnElement="implement-sla-check">
-        <dc:Bounds x="566" y="378" width="100" height="80" />
+        <dc:Bounds x="502" y="378" width="100" height="80" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_starve_t1" bpmnElement="iw_starve_t1">
-        <dc:Bounds x="398" y="80" width="36" height="36" />
+        <dc:Bounds x="366" y="80" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="371" y="121" width="90" height="42" />
+          <dc:Bounds x="339" y="121" width="90" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_starve_t2" bpmnElement="iw_starve_t2">
-        <dc:Bounds x="598" y="80" width="36" height="36" />
+        <dc:Bounds x="534" y="80" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="571" y="121" width="90" height="42" />
+          <dc:Bounds x="507" y="121" width="90" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_starved" bpmnElement="iw_starved">
-        <dc:Bounds x="766" y="80" width="36" height="36" />
+        <dc:Bounds x="702" y="80" width="36" height="36" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="740" y="121" width="88" height="42" />
+          <dc:Bounds x="676" y="121" width="88" height="42" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_iw_starve_end" bpmnElement="iw_starve_end">
-        <dc:Bounds x="902" y="80" width="36" height="36" />
+        <dc:Bounds x="838" y="80" width="36" height="36" />
       </bpmndi:BPMNShape>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toFork" bpmnElement="iw_toFork">
         <di:waypoint x="116" y="258" />
@@ -905,47 +937,64 @@
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toTask" bpmnElement="iw_toTask">
         <di:waypoint x="266" y="258" />
-        <di:waypoint x="366" y="258" />
+        <di:waypoint x="974" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_iw_cpNone" bpmnElement="iw_cpNone">
+        <di:waypoint x="1024" y="258" />
+        <di:waypoint x="1324" y="258" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toSettle" bpmnElement="iw_toSettle">
-        <di:waypoint x="466" y="258" />
-        <di:waypoint x="598" y="258" />
+        <di:waypoint x="1424" y="258" />
+        <di:waypoint x="1524" y="258" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_taskDone" bpmnElement="iw_taskDone">
-        <di:waypoint x="634" y="258" />
-        <di:waypoint x="766" y="258" />
+        <di:waypoint x="1560" y="258" />
+        <di:waypoint x="1660" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_iw_cpVerify" bpmnElement="iw_cpVerify">
+        <di:waypoint x="999" y="283" />
+        <di:waypoint x="999" y="418" />
+        <di:waypoint x="1124" y="418" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1004" y="344" width="25" height="14" />
+        </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toCheckTimer" bpmnElement="iw_toCheckTimer">
         <di:waypoint x="241" y="283" />
         <di:waypoint x="241" y="418" />
-        <di:waypoint x="398" y="418" />
+        <di:waypoint x="366" y="418" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toStarve1" bpmnElement="iw_toStarve1">
         <di:waypoint x="241" y="233" />
         <di:waypoint x="241" y="98" />
-        <di:waypoint x="398" y="98" />
+        <di:waypoint x="366" y="98" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_iw_cpVerified" bpmnElement="iw_cpVerified">
+        <di:waypoint x="1224" y="418" />
+        <di:waypoint x="1374" y="418" />
+        <di:waypoint x="1374" y="298" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toCheck" bpmnElement="iw_toCheck">
-        <di:waypoint x="434" y="418" />
-        <di:waypoint x="566" y="418" />
+        <di:waypoint x="402" y="418" />
+        <di:waypoint x="502" y="418" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toStarve2" bpmnElement="iw_toStarve2">
-        <di:waypoint x="434" y="98" />
-        <di:waypoint x="598" y="98" />
+        <di:waypoint x="402" y="98" />
+        <di:waypoint x="534" y="98" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toStarved" bpmnElement="iw_toStarved">
-        <di:waypoint x="634" y="98" />
-        <di:waypoint x="766" y="98" />
+        <di:waypoint x="570" y="98" />
+        <di:waypoint x="702" y="98" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_toStarveEnd" bpmnElement="iw_toStarveEnd">
-        <di:waypoint x="802" y="98" />
-        <di:waypoint x="902" y="98" />
+        <di:waypoint x="738" y="98" />
+        <di:waypoint x="838" y="98" />
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_iw_checkLoop" bpmnElement="iw_checkLoop">
-        <di:waypoint x="616" y="458" />
-        <di:waypoint x="616" y="478" />
-        <di:waypoint x="416" y="478" />
-        <di:waypoint x="416" y="436" />
+        <di:waypoint x="552" y="458" />
+        <di:waypoint x="552" y="478" />
+        <di:waypoint x="384" y="478" />
+        <di:waypoint x="384" y="436" />
       </bpmndi:BPMNEdge>
     </bpmndi:BPMNPlane>
   </bpmndi:BPMNDiagram>
