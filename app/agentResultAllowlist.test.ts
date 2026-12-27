@@ -122,7 +122,10 @@ test("each SLA path past a tagged agent advances the attempt and clears the stal
 // and two scopes with one tag yield no evidence at all.
 test("every attempt tag follows the engine-owned sequence, and every consumer names a real agent's tag", () => {
   const tagged = agentTasks.flatMap((t) => t.inputs.filter((i) => i.target === "pushEvidenceAttempt").map((i) => ({ at: t.at, source: i.source })));
-  assertEquals(tagged.length, 9);
+  assertEquals(tagged.length, 10);
+  // A bridge trusts a marker only outside every agent's own scope, and it knows those scopes by their tag.
+  const bridgedProcesses = new Set(tagged.map((t) => t.at.split("#")[0]));
+  assertEquals(agentTasks.filter((t) => bridgedProcesses.has(t.at.split("#")[0]) && !tagged.some((x) => x.at === t.at)).map((t) => t.at), []);
   assertEquals(tagged.filter((t) => !reads(t.source, "agentAttemptSeq")).map((t) => t.at), []);
   let consumers = 0;
   for (const { file, xml } of processes) {
@@ -197,15 +200,19 @@ test("engine: a retro synthesis retried after an SLA timeout still hands its env
   const cleared = { status: null, pr: null, branch: null };
   await engine.registerWorker("pr.retro-gather", () => ({ conformanceDigest: "", retroDigest: "", retroLearnings: 1 }));
   await engine.registerWorker("senior:conformance", () => ({ status: "met", hasDeviations: false, [AGENT_RESULT_ENVELOPE]: audit }));
-  await engine.registerWorker("pr.conformance-record", (job) => {
-    seen[job.elementId] = { ...job.variables };
+  // Bridged where the workers bridge it: while the job runs, before a later agent can start.
+  const record = async (job: { elementId?: string; processInstanceKey?: string; variables: Record<string, unknown> }) => {
+    seen[String(job.elementId)] = await bridgeAgentResult(engine, job.processInstanceKey, job.variables, 0);
+  };
+  await engine.registerWorker("pr.conformance-record", async (job) => {
+    await record(job);
     return cleared;
   });
   await engine.registerWorker("pr.conformance-ack", () => cleared);
   await engine.registerWorker("pr.agent-sla-check", () => ({ agentSlaExpired: true }));
   for (const type of ["pr.retro-promote-pr", "pr.retro-record"]) {
-    await engine.registerWorker(type, (job) => {
-      seen[job.elementId] = { ...job.variables };
+    await engine.registerWorker(type, async (job) => {
+      await record(job);
       return {};
     });
   }
@@ -221,11 +228,11 @@ test("engine: a retro synthesis retried after an SLA timeout still hands its env
   const [task] = await engine.searchUserTasks({ processInstanceKey });
   assert(task, "the timeout parked on the human review");
   await engine.completeUserTask(task.userTaskKey, {});
-  const bridged = async (id: string): Promise<unknown> => {
+  const bridged = (id: string): unknown => {
     assert(seen[id], `${id} ran`);
-    return (await bridgeAgentResult(engine, processInstanceKey, seen[id], 0))[AGENT_RESULT_ENVELOPE];
+    return seen[id][AGENT_RESULT_ENVELOPE];
   };
-  assertEquals(await bridged("record-conformance"), audit);
-  assertEquals(await bridged("promote-pr"), envelope);
-  assertEquals(await bridged("record"), envelope);
+  assertEquals(bridged("record-conformance"), audit);
+  assertEquals(bridged("promote-pr"), envelope);
+  assertEquals(bridged("record"), envelope);
 });

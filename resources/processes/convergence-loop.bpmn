@@ -1471,6 +1471,7 @@
           <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrCloserLookAssessOut" />
         </zeebe:properties>
         <zeebe:ioMapping>
+          <zeebe:input source="=&#34;assess-closer-look#&#34; + string(if (is defined(agentAttemptSeq) and agentAttemptSeq != null) then agentAttemptSeq else 0)" target="pushEvidenceAttempt" />
           <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=null" target="closerLookDecision" />

@@ -1533,10 +1533,12 @@ test("issue #1323 review: after a Retry whose push failed, a read model still sh
     // The first attempt's scope key; the lagging view hides every later attempt's tag.
     let firstScope: string | undefined;
     const lagging: PushEvidenceEngine = {
-      searchVariables: async (f) => {
-        const rows = await engine.searchVariables(f);
-        return rows.filter((r) => r.name !== PUSH_EVIDENCE_ATTEMPT_VAR || String(r.scopeKey) === firstScope);
+      searchVariables: (f) => engine.searchVariables(f),
+      searchVariablesPage: async (q) => {
+        const { items, page } = await engine.searchVariablesPage(q);
+        return { items: items.filter((r) => r.name !== PUSH_EVIDENCE_ATTEMPT_VAR || String(r.scopeKey) === firstScope), page };
       },
+      getElementInstance: (key) => engine.getElementInstance(key),
     };
     const attempts: unknown[] = [];
     const bridged: boolean[] = [];
@@ -1562,6 +1564,38 @@ test("issue #1323 review: after a Retry whose push failed, a read model still sh
     assertEquals(new Set(attempts).size, 2, `each attempt carries its own identity, got ${JSON.stringify(attempts)}`);
     assertEquals(bridged, [true, false], "the first attempt's evidence never stands in for the Retry's");
     assert((await openGraphTasks(engine, key)).length > 0, "the Retry's escalation parks for a human");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("issue #890 review: a completion that overwrites its attempt tag never lends its push evidence to the Retry", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    let runs = 0;
+    await engine.registerWorker("senior:feature", async (job) => {
+      runs++;
+      const own = String(job.variables[PUSH_EVIDENCE_ATTEMPT_VAR]);
+      const next = own.replace(/\d+$/, (n) => String(Number(n) + 1));
+      return runs === 1
+        ? { status: "blocked", pr: null, question: "Which API?", [PUSH_EVIDENCE_ATTEMPT_VAR]: next, prReconcileAttempt: next, "io.nanobpm.agentResult": { pushed: true, headSha: "c0ffee", commits: ["c0ffee"] } }
+        : { status: "escalated", pr: null, question: "git push failed: could not read Username for 'https://github.com'.", [PUSH_EVIDENCE_ATTEMPT_VAR]: "hidden", "io.nanobpm.agentResult": { pushed: false, headSha: "beef00", commits: ["beef00"] } };
+    });
+    const bridged: boolean[] = [];
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      bridged.push(await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), attempt: job.variables.prReconcileAttempt, remoteHead: async () => "c0ffee" }));
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc, "the first attempt parks on its producer contract");
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.drain();
+    assertEquals(runs, 2, "the Retry re-runs the agent");
+    assertEquals(bridged, [false, false], "an overwritten tag is no evidence, for its own attempt or the next");
   } finally {
     await engine.close();
   }

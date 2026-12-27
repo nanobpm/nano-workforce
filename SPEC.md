@@ -556,10 +556,15 @@ Notes:
   (issue #1323): each agent task is tagged `pushEvidenceAttempt = "<element>#<n>"`, the settle
   step publishes that tag as `agentResultAttempt`, and `withAgentResult`
   (`app/supervisorPushBridge.ts`) fetches exactly that attempt's envelope from the engine's
-  read model, re-reading it by key when the search clipped it. An SLA interrupt skips the settle step, so its path advances the sequence and
+  read model, re-reading it by key when the search clipped it. The task's own tag is only a hint,
+  because the completion is merged into the task's scope and can overwrite its value. So the bridge
+  reads only the element's newest run, by engine-assigned scope key, and only if its tag still
+  matches. It does so only once `agentResultAttempt` is visible outside every agent's scope, which
+  proves the read model has caught up with that run. Therefore every agent task in a bridged process
+  is tagged, even one whose envelope nobody reads. An SLA interrupt skips the settle step, so its path advances the sequence and
   clears the tag. `retro` has no settle step: its `<agent>-sla-arm` step advances the sequence on
   every entry into the work, retries included, and the recorders map the tag in themselves.
-  A tag is never a literal, because a re-entered agent would reuse it. A missing or ambiguous attempt yields no envelope, never an earlier one.
+  A tag is never a literal, because a re-entered agent would reuse it. A missing, overwritten or ambiguous attempt yields no envelope, never an earlier one.
   An agent cannot reach the `io.nanobpm.agentTask` envelope either.
   `app/agentResultAllowlist.test.ts` enforces these rules over every process.
 

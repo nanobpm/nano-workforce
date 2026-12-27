@@ -1,6 +1,7 @@
 import { test } from "node:test";
+import { emptySearchPageInfo } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
-import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, withAgentResult, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
+import { AGENT_RESULT_ATTEMPT_VAR, AGENT_RESULT_ENVELOPE, PR_RECONCILE_ATTEMPT_VAR, PUSH_EVIDENCE_ATTEMPT_VAR, bridgeAgentResult, bridgedSupervisorPushed, pushEvidenceMatchesHead, withAgentResult, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 
 test("issue #1323: push evidence counts only for a run-authored head equal to the remote branch head", () => {
   const pushed = { pushed: true, headSha: "ABC", commits: ["abc"] };
@@ -14,30 +15,43 @@ test("issue #1323: push evidence counts only for a run-authored head equal to th
 
 type Row = { name: string; value: string; isTruncated: boolean; scopeKey: string; variableKey?: string };
 const env = (scopeKey: string, o: unknown): Row => ({ name: AGENT_RESULT_ENVELOPE, value: JSON.stringify(o), isTruncated: false, scopeKey });
-// A fake engine: `attempts` maps a scope key to its `<el>#<n>` tag; a variable search honours name/value/scopeKey.
-const engineOf = (attempts: Record<string, string>, rows: Row[]): PushEvidenceEngine => ({
-  searchVariables: async (f) => {
-    const q = f as { name?: string; value?: string; scopeKey?: string };
-    if (q.name === PUSH_EVIDENCE_ATTEMPT_VAR) {
-      return Object.entries(attempts)
-        .map(([scopeKey, tag]) => ({ name: PUSH_EVIDENCE_ATTEMPT_VAR, value: JSON.stringify(tag), isTruncated: false, scopeKey }))
-        .filter((r) => r.value === q.value) as never;
-    }
-    return rows.filter((r) => r.scopeKey === q.scopeKey && r.name === q.name) as never;
-  },
-});
+const MARKERS: readonly string[] = [AGENT_RESULT_ATTEMPT_VAR, PR_RECONCILE_ATTEMPT_VAR];
+const row = (name: string, tag: string, scopeKey: string): Row => ({ name, value: JSON.stringify(tag), isTruncated: false, scopeKey });
+// A fake engine: `attempts` maps an agent scope key to the tag it carries NOW, `rows` holds envelopes and
+// forged rows. A marker search answers with an engine-written row (scope "1") for every tag in `markers`.
+const engineOf = (attempts: Record<string, string>, rows: Row[], o: { markers?: (tag: string) => boolean; owners?: Record<string, string>; pageSize?: number } = {}): PushEvidenceEngine => {
+  const tagRows = Object.entries(attempts).map(([scopeKey, tag]) => row(PUSH_EVIDENCE_ATTEMPT_VAR, tag, scopeKey));
+  return {
+    searchVariables: async (f) => {
+      const q = f as { name: string; value?: string; scopeKey?: string };
+      const engineWritten = MARKERS.includes(q.name) && (o.markers?.(JSON.parse(q.value ?? '""')) ?? true) ? [row(q.name, JSON.parse(q.value ?? '""'), "1")] : [];
+      return [...engineWritten, ...tagRows, ...rows].filter((r) => r.name === q.name && (q.value === undefined || r.value === q.value) && (q.scopeKey === undefined || r.scopeKey === q.scopeKey)) as never;
+    },
+    searchVariablesPage: async (q) => {
+      const { filter, page } = q as { filter: { name: string }; page?: { after?: string } };
+      assertEquals(filter.name, PUSH_EVIDENCE_ATTEMPT_VAR);
+      const from = Number(page?.after ?? 0);
+      const to = from + (o.pageSize ?? 100);
+      return { items: tagRows.slice(from, to), page: { ...emptySearchPageInfo(), endCursor: to < tagRows.length ? String(to) : null } } as never;
+    },
+    getElementInstance: async (key) => (o.owners?.[key] ? ({ elementInstanceKey: key, elementId: o.owners[key] } as never) : null),
+  };
+};
+const down = async (): Promise<never> => {
+  throw new Error("down");
+};
+const failing: PushEvidenceEngine = { searchVariables: down, searchVariablesPage: down, getElementInstance: down };
 const run = (engine: PushEvidenceEngine, attempt: unknown, head: () => Promise<string | null>) =>
-  bridgedSupervisorPushed({ engine, processInstanceKey: "1", attempt, remoteHead: head });
+  bridgedSupervisorPushed({ engine, processInstanceKey: "1", attempt, remoteHead: head, waitMs: 0 });
 
 test("issue #1323: the bridge reads the current attempt's envelope and fails closed", async () => {
   const rows = [env("7", { pushed: true, headSha: "abc", commits: ["abc"] }), env("9", { pushed: true, headSha: "other", commits: ["other"] })];
-  const engine = engineOf({ "7": "n#1", "8": "n#2" }, rows);
+  const engine = engineOf({ "7": "n#1" }, rows);
   assertEquals(await run(engine, "n#1", async () => "abc"), true);
   assertEquals(await run(engine, "n#1", async () => "zzz"), false);
-  assertEquals(await run(engine, "n#2", async () => "abc"), false, "an attempt without an envelope is no evidence");
+  assertEquals(await run(engineOf({ "7": "n#1", "8": "n#2" }, rows), "n#2", async () => "abc"), false, "an attempt without an envelope is no evidence");
   assertEquals(await run(engine, undefined, async () => "abc"), false, "a job without an attempt tag has no evidence");
   assertEquals(await run(engineOf({ "7": "n#1", "9": "n#1" }, rows), "n#1", async () => "abc"), false, "an ambiguous attempt is no evidence");
-  const failing: PushEvidenceEngine = { searchVariables: async () => { throw new Error("down"); } };
   assertEquals(await run(failing, "n#1", async () => "abc"), false);
   assertEquals(await run(engine, "n#1", async () => { throw new Error("gh"); }), false);
 });
@@ -72,23 +86,13 @@ test("issue #890: bridgeAgentResult injects exactly the settled attempt's envelo
   const stale = { [AGENT_RESULT_ENVELOPE]: { headSha: "old" } };
   assertEquals(await get({ ...stale, [AGENT_RESULT_ATTEMPT_VAR]: "fix-ci#2" }), undefined, "an unseen attempt never falls back to a leftover");
   assertEquals(await get(stale), { headSha: "old" }, "an untagged job (older definition) is left as-is");
-  const failing: PushEvidenceEngine = { searchVariables: async () => { throw new Error("down"); } };
   assertEquals(await get({ [AGENT_RESULT_ATTEMPT_VAR]: "fix-ci#1" }, failing), undefined, "a failed read does not fail the job");
 });
 
 test("issue #890: bridgeAgentResult waits only while the read model lags", async () => {
-  const marker = (v: string): Row => ({ name: AGENT_RESULT_ATTEMPT_VAR, value: JSON.stringify(v), isTruncated: false, scopeKey: "1" });
   const served = (tag: Record<string, string>, rows: Row[], visibleFrom: number) => {
-    const ready = engineOf(tag, rows);
     let polls = 0;
-    const engine: PushEvidenceEngine = {
-      searchVariables: async (f) => {
-        const isMarker = (f as { name?: string }).name === AGENT_RESULT_ATTEMPT_VAR;
-        if (isMarker) polls++;
-        if (polls < visibleFrom) return [];
-        return isMarker ? ([marker("n#1")] as never) : ready.searchVariables(f);
-      },
-    };
+    const engine = engineOf(tag, rows, { markers: () => ++polls >= visibleFrom });
     return { engine, polls: () => polls };
   };
   const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
@@ -103,11 +107,11 @@ test("issue #890: bridgeAgentResult waits only while the read model lags", async
 
 test("issue #890 review: an envelope the search clipped is re-read in full, and a preview is never decoded", async () => {
   const envelope = { pushed: true, headSha: "abc", commits: ["abc"], branch: "retro/o-r-1", output: "x".repeat(20_000) };
-  const row = env("7", envelope);
+  const recorded = env("7", envelope);
   // `0` is valid JSON, so a decoded preview would be visible as a wrong envelope rather than as none.
-  for (const preview of [row.value.slice(0, 8191), "0"]) {
-    const engine = engineOf({ "7": "n#1" }, [{ ...row, value: preview, isTruncated: true, variableKey: "vk-7" }]);
-    const full = async (key: string) => (key === "vk-7" ? row.value : undefined);
+  for (const preview of [recorded.value.slice(0, 8191), "0"]) {
+    const engine = engineOf({ "7": "n#1" }, [{ ...recorded, value: preview, isTruncated: true, variableKey: "vk-7" }]);
+    const full = async (key: string) => (key === "vk-7" ? recorded.value : undefined);
     const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
     assertEquals((await bridgeAgentResult(engine, "1", vars, 0, full))[AGENT_RESULT_ENVELOPE], envelope);
     assertEquals((await bridgeAgentResult(engine, "1", vars, 0, async () => undefined))[AGENT_RESULT_ENVELOPE], undefined);
@@ -119,27 +123,26 @@ test("issue #890 review: an envelope the search clipped is re-read in full, and 
 });
 
 test("issue #890 review: one failed read does not drop a recorded envelope, and the retries are bounded", async (t) => {
-  const row = env("7", { headSha: "abc", output: "x".repeat(20_000) });
+  const recorded = env("7", { headSha: "abc", output: "x".repeat(20_000) });
   const vars: Record<string, unknown> = { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" };
-  const marker: Row = { name: AGENT_RESULT_ATTEMPT_VAR, value: JSON.stringify("n#1"), isTruncated: false, scopeKey: "1" };
   // The marker is visible throughout, so only the failure itself can justify another try.
   const engineFailing = (failures: number, envelope: Row): PushEvidenceEngine => {
     const ready = engineOf({ "7": "n#1" }, [envelope]);
     return {
+      ...ready,
       searchVariables: async (f) => {
-        if ((f as { name?: string }).name === AGENT_RESULT_ATTEMPT_VAR) return [marker] as never;
-        if (failures-- > 0) throw new Error("down");
+        if ((f as { name?: string }).name === AGENT_RESULT_ENVELOPE && failures-- > 0) throw new Error("down");
         return ready.searchVariables(f);
       },
     };
   };
-  const clipped = { ...row, value: row.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" };
-  for (const [failures, expected, tries] of [[1, JSON.parse(row.value), 2], [Number.POSITIVE_INFINITY, undefined, 3]] as const) {
+  const clipped = { ...recorded, value: recorded.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" };
+  for (const [failures, expected, tries] of [[1, JSON.parse(recorded.value), 2], [Number.POSITIVE_INFINITY, undefined, 3]] as const) {
     let reads = 0;
-    const full = async () => (++reads > failures ? row.value : undefined);
+    const full = async () => (++reads > failures ? recorded.value : undefined);
     assertEquals((await bridgeAgentResult(engineFailing(0, clipped), "1", vars, 0, full))[AGENT_RESULT_ENVELOPE], expected, "full-value read");
     assertEquals(reads, tries);
-    assertEquals((await bridgeAgentResult(engineFailing(failures, row), "1", vars, 0))[AGENT_RESULT_ENVELOPE], expected, "search");
+    assertEquals((await bridgeAgentResult(engineFailing(failures, recorded), "1", vars, 0))[AGENT_RESULT_ENVELOPE], expected, "search");
   }
   // A read that fails only after a long timeout is not repeated: the job's lock must outlive the bridge.
   let now = 0;
@@ -155,12 +158,12 @@ test("issue #890 review: one failed read does not drop a recorded envelope, and 
 });
 
 test("issue #890 review: withAgentResult reads a clipped envelope from the engine's single-variable endpoint", async (t) => {
-  const row = env("7", { branch: "retro/o-r-1", output: "x".repeat(20_000) });
-  const engine = engineOf({ "7": "n#1" }, [{ ...row, value: row.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" }]);
+  const recorded = env("7", { branch: "retro/o-r-1", output: "x".repeat(20_000) });
+  const engine = engineOf({ "7": "n#1" }, [{ ...recorded, value: recorded.value.slice(0, 8191), isTruncated: true, variableKey: "vk-7" }]);
   const urls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: unknown) => {
     urls.push(String(url));
-    return new Response(JSON.stringify({ value: row.value }), { status: 200 });
+    return new Response(JSON.stringify({ value: recorded.value }), { status: 200 });
   });
   let seen: unknown;
   const worker = withAgentResult(async (job: { variables: Record<string, unknown> }) => {
@@ -168,6 +171,37 @@ test("issue #890 review: withAgentResult reads a clipped envelope from the engin
     return {};
   });
   await worker({ processInstanceKey: "1", variables: { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" } } as never, { engine } as never);
-  assertEquals(seen, JSON.parse(row.value));
+  assertEquals(seen, JSON.parse(recorded.value));
   assert(urls.length > 0 && urls.every((u) => u.endsWith("/variables/vk-7")), `got ${urls}`);
+});
+
+// The tag is an input on the agent's own scope, and the completion is merged into that scope.
+test("issue #890 review: an agent that overwrites its attempt tag never selects another attempt's evidence", async () => {
+  const stale = env("7", { pushed: true, headSha: "abc", commits: ["abc"] });
+  const failed = env("12", { pushed: false, headSha: "def", commits: ["def"] });
+  const both = async (engine: PushEvidenceEngine) => [
+    await run(engine, "n#1", async () => "abc"),
+    (await bridgeAgentResult(engine, "1", { [AGENT_RESULT_ATTEMPT_VAR]: "n#1" } as Record<string, unknown>, 0))[AGENT_RESULT_ENVELOPE],
+  ];
+  const none = [false, undefined];
+  // Attempt 0 (scope 7) took attempt 1's tag; attempt 1 (scope 12) hid or renamed its own.
+  for (const own of ["hidden", "n#0", "other#9"]) {
+    for (const owners of [{}, { "7": "n", "12": "n" }]) {
+      assertEquals(await both(engineOf({ "7": "n#1", "12": own }, [stale, failed], { owners })), none, `${own} ${JSON.stringify(owners)}`);
+    }
+  }
+  assertEquals(await both(engineOf({ "7": "n#1", "12": "n#1" }, [stale, failed])), none, "a duplicated tag is ambiguous");
+  // Attempt 1 is not indexed yet: only the engine's own marker proves the read model caught up.
+  const lagging = (forged: Row[]) => engineOf({ "7": "n#1" }, [stale, ...forged], { markers: () => false });
+  assertEquals(await both(lagging([])), none);
+  assertEquals(await both(lagging(MARKERS.map((m) => row(m, "n#1", "7")))), none, "a marker the agent wrote in its own scope proves nothing");
+});
+
+test("issue #890 review: scope keys order numerically, and a newer run of another element is not this cell's", async () => {
+  const mine = env("9", { pushed: true, headSha: "abc", commits: ["abc"] });
+  const owners = { "9": "n", "10": "m" };
+  assertEquals(await run(engineOf({ "9": "n#1", "10": "m#1" }, [mine], { owners }), "n#1", async () => "abc"), true);
+  assertEquals(await run(engineOf({ "9": "n#1", "10": "hidden" }, [mine], { owners: { "9": "n", "10": "n" } }), "n#1", async () => "abc"), false);
+  // The other cell forged this cell's tag: its run is never this cell's evidence.
+  assertEquals(await run(engineOf({ "9": "hidden", "10": "n#1" }, [env("10", { pushed: true, headSha: "abc", commits: ["abc"] })], { owners }), "n#1", async () => "abc"), false);
 });
