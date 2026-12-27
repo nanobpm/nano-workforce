@@ -1,3 +1,9 @@
+## [0.356.2](https://github.com/nanobpm/nano-workforce/compare/v0.356.1...v0.356.2) (2026-12-27)
+
+### Bug Fixes
+
+* never hand a finished run's checkpoint to a later agent task ([#2040](https://github.com/nanobpm/nano-workforce/issues/2040)) ([6758c4a](https://github.com/nanobpm/nano-workforce/commit/6758c4ab0c7c0abf519828cf42631ecb1c3d685e)), closes [#2039](https://github.com/nanobpm/nano-workforce/issues/2039)
+
 ## [0.356.1](https://github.com/nanobpm/nano-workforce/compare/v0.356.0...v0.356.1) (2026-12-26)
 
 ### Bug Fixes
