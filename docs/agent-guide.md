@@ -916,7 +916,8 @@ compile rejects it (`unbound-pr`). A connector with no `payload.pr` binds the si
 > gate gets a 7-day poll budget (not the 30-minute default). Add `"parallel": true` to fan every
 > issue out after the gates instead of chaining them. The generated agent prompts already carry the
 > full-scope acknowledgement for the issue they close, so the graph passes the partial-scope-close
-> compile rule as-is. CLI: `sequence --issues='["o/r#312","o/r#313"]' --after='["o/r#317","o/r#318"]'`.
+> compile rule as-is. CLI: `sequence o/r#312 o/r#313 --after='["o/r#317","o/r#318"]'` (an
+> issue with a `gate` needs the JSON form, `--issues='[…]'`).
 
 ### 9.5 Gate a graph on an epic reaching "fully merged" (`wait[epic]`)
 
@@ -1024,14 +1025,15 @@ Use `startBatch` when the operator hands you a set of issues and the only questi
 the same time. An agent predicts the files each issue will touch; nwf then builds the waves.
 
 ```sh
-d8ctl nwf start batch "owner/repo#101 owner/repo#102 owner/repo#107"
+d8ctl nwf start batch owner/repo#101 owner/repo#102 owner/repo#107
 d8ctl nwf start batch --repo=owner/repo --label=ready --maxParallel=4
 d8ctl nwf start batch --repo=owner/repo --milestone="v2" --planOnly=true
 d8ctl nwf batch status <runId>
 ```
 
-- **Quote the issues as one argument.** The CLI binds one value per field, so unquoted references after
-  the first are rejected. Spaces and commas both separate.
+- **Give each issue as its own argument.** In the API body, `issues` is an array of references. This
+  needs d8ctl 0.20.0 or c8ctl 4.8.0-alpha.162, or later: an older CLI rejects the whole nwf spec on
+  `extension add` / `extension update`, so upgrade the CLI first.
 - **`--planOnly=true` shows the waves without staging.** The CLI's own `--dry-run` is different: it
   prints the HTTP request and sends nothing, so no plan is made.
 - `label` and `milestone` select open issues; given together, both must match. Issues you name are added

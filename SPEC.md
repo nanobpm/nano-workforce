@@ -1077,8 +1077,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   failure attribution, then a retry or a fix round, under the same cycle cap. The
   failing checks ran on Mergify's draft batch PR, so their logs are read through the
   job links in Mergify's report; when Mergify saw the PR fail alone on the base, the
-  failure is the PR's own. A dequeue command from a person escalates; anything
-  missing or malformed is indeterminate and keeps waiting.
+  failure is the PR's own. A dequeue command from a person (`PR_MANUALLY_DEQUEUED`)
+  escalates and is never re-queued; anything missing or malformed is indeterminate and
+  keeps waiting. The generic `PR_DEQUEUED` is not a person's removal (#2058): an unmet
+  `-conflict` condition takes the rebase path and queues again; a condition the
+  mergeable gate also watches (checks, draft) is waited for once per head; any other,
+  or a repeat, escalates naming the condition. When it gives no readable reason, the
+  PR's mergeable state decides: a conflict rebases, a state still being computed waits,
+  and only a PR without a conflict is treated as removed by a person.
 - **Escalation** — a conflict or a failing gate raises the same
   `pr.persist-escalation` worker as the review stage (status `escalated`), answered
   via the native `wait-merge-answer` `userTask` (the same `completeUserTask` door as

@@ -10,7 +10,7 @@ import type { PrState } from "./github.ts";
 import type { IssueComment } from "./issuePrLink.ts";
 import { outstandingQueueEntry } from "./mergeAudit.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
-import { classifyQueueRemoval, type QueueRemovalEvent } from "./mergeQueueRemoval.ts";
+import { classifyQueueRemoval, type QueueRemovalEvent, UNMET_CONDITION_REASON, UNREADABLE_REASON } from "./mergeQueueRemoval.ts";
 import { activeMergifyReports, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot } from "./mergifyEnqueue.ts";
 import { MERGIFY_DEQUEUE_COMMAND } from "./queueEviction.ts";
 import { serialSection } from "./serialTx.ts";
@@ -26,6 +26,8 @@ export interface MergifyDeparture {
   checks: { name: string; url?: string }[];
   /** Mergify re-tested this PR alone on the base branch and it failed: no batch-mate is at fault. */
   failedAlone: boolean;
+  /** The queue conditions Mergify reports as unmet, when that is why the PR left (issue #2058). */
+  unmet?: string[];
   /** The loop itself asked Mergify to dequeue the PR. */
   ownDequeue: boolean;
 }
@@ -65,6 +67,55 @@ function failingChecks(names: unknown, report: Map<string, unknown> | null): { n
   });
 }
 
+const CONDITIONS_UNMET = /\bconditions? (?:are|is) not satisfied\b/i;
+
+/** Pure: the unmet conditions quoted under the "conditions are not satisfied" line, e.g. `-conflict`.
+ *  A satisfied (`[x]`) entry is skipped with everything nested below it. */
+function unmetIn(lines: readonly string[]): string[] {
+  const start = lines.findIndex((l) => CONDITIONS_UNMET.test(l));
+  if (start < 0) return [];
+  const out: string[] = [];
+  let satisfiedDepth = Number.POSITIVE_INFINITY;
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() === "") continue;
+    const quoted = /^\s*>(.*)$/.exec(line)?.[1];
+    if (quoted === undefined) break;
+    const item = /^(\s*)[-*]\s+(?:\[([ xX])\]\s+)?(.*)$/.exec(quoted);
+    if (item === null) continue;
+    const depth = item[1]?.length ?? 0;
+    if (depth > satisfiedDepth) continue;
+    satisfiedDepth = /x/i.test(item[2] ?? "") ? depth : Number.POSITIVE_INFINITY;
+    const condition = /`([^`]+)`/.exec(item[3] ?? "")?.[1]?.trim();
+    if (satisfiedDepth === Number.POSITIVE_INFINITY && condition !== undefined && condition !== "") out.push(condition);
+  }
+  return [...new Set(out)];
+}
+
+/** Pure: the unmet queue conditions, from Mergify's report or else from the comment's visible text. */
+function unmetConditions(body: string, report: Map<string, unknown> | null): string[] {
+  const notes = report?.get("notes");
+  for (const note of Array.isArray(notes) ? notes : []) {
+    const lines = asMap(note)?.get("lines");
+    const found = unmetIn(Array.isArray(lines) ? lines.filter((l): l is string => typeof l === "string") : []);
+    if (found.length > 0) return found;
+  }
+  return unmetIn(body.replace(/<!--[\s\S]*?-->/g, "").split("\n"));
+}
+
+/** Pure: Mergify's dequeue code as a removal event (issue #2058). `PR_DEQUEUED` is generic: only a
+ *  message naming a dequeue command makes it a person's; unmet conditions make it the queue's own. */
+function removalEvent(code: string, text: string, by: unknown, unmet: readonly string[], leftAt: string): QueueRemovalEvent {
+  const byQueue = { actorLogin: MERGIFY_APP_LOGIN, actorType: "Bot", createdAt: leftAt };
+  // A person's removal unless the loop posted the command (see `ownDequeue`).
+  if (code === "PR_MANUALLY_DEQUEUED" || /\bdequeue`? command\b|\bmanually\b/i.test(text)) {
+    const named = typeof by === "string" ? by : (/\bby @([\w-]+(?:\[bot\])?)/.exec(text)?.[1] ?? "");
+    return { reason: "manual", actorLogin: named, actorType: "", createdAt: leftAt };
+  }
+  if (code !== "PR_DEQUEUED") return { reason: code, ...byQueue };
+  if (unmet.includes("-conflict")) return { reason: "conflict", ...byQueue };
+  return { reason: unmet.length > 0 || CONDITIONS_UNMET.test(text) ? UNMET_CONDITION_REASON : UNREADABLE_REASON, ...byQueue };
+}
+
 /** Pure: the departure Mergify's CURRENT status comment reports, when it is newer than `enqueuedAt`
  *  (this loop's own enqueue) — else null. */
 export function parseMergifyDeparture(comments: readonly IssueComment[], enqueuedAt: string): Omit<MergifyDeparture, "ownDequeue"> | null {
@@ -86,13 +137,10 @@ export function parseMergifyDeparture(comments: readonly IssueComment[], enqueue
   const message = reason?.get("message");
   const report = parseObject(REPORT.exec(current.body)?.[1]);
   const text = typeof message === "string" ? message : "";
-  // `PR_DEQUEUED` is a dequeue command: a person's removal unless the loop posted it (see `ownDequeue`).
-  const manual = code === "PR_DEQUEUED" || /\bdequeue command\b|\bmanually\b/i.test(text);
-  const event: QueueRemovalEvent = manual
-    ? { reason: "manual", actorLogin: /\bby @([\w-]+(?:\[bot\])?)/.exec(text)?.[1] ?? "", actorType: "", createdAt: leftAt }
-    : { reason: code, actorLogin: MERGIFY_APP_LOGIN, actorType: "Bot", createdAt: leftAt };
+  const unmet = code === "PR_DEQUEUED" ? unmetConditions(current.body, report) : [];
   return {
-    event,
+    event: removalEvent(code, text, reason?.get("by"), unmet, leftAt),
+    ...(unmet.length > 0 ? { unmet } : {}),
     checks: failingChecks(reason?.get("checks"), report),
     failedAlone: /\bfailed (?:tested )?alone on top of\b/i.test(JSON.stringify(report?.get("notes") ?? "")),
   };
@@ -194,7 +242,8 @@ export async function observeMergifyDeparture(
     if (enqueuedAt === null) return null;
     const departure = parseMergifyDeparture(comments, enqueuedAt);
     if (departure === null) return null;
-    const ownDequeue = classifyQueueRemoval(departure.event) === "manual" && loopOwnsDequeue(comments, rows, enqueuedAt, departure.event.createdAt);
+    const kind = classifyQueueRemoval(departure.event);
+    const ownDequeue = (kind === "manual" || kind === "unreadable") && loopOwnsDequeue(comments, rows, enqueuedAt, departure.event.createdAt);
     if (!ownDequeue) return { ...departure, ownDequeue };
     // Not a person's removal: re-arm it as an unexplained departure, never escalate our own command.
     return { ...departure, event: { ...departure.event, reason: "withdrawn", actorLogin: MERGIFY_APP_LOGIN, actorType: "Bot" }, ownDequeue };

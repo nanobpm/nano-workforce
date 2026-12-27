@@ -1,7 +1,7 @@
 // Issue #2006: a PR dropped from MERGIFY's queue is observed from Mergify's own status comment and takes
 // the native-queue eviction path, instead of parking until the landing timeout.
 import { after, before, beforeEach, test } from "node:test";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
@@ -113,6 +113,9 @@ interface Gh {
   comments: IssueComment[];
   method?: string;
   merged?: boolean;
+  /** GitHub's REST `mergeable_state` (default `clean`) and head SHA. */
+  mergeable?: string;
+  head?: string;
 }
 async function withGithub<T>(gh: Gh, fn: () => Promise<T>): Promise<T> {
   const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
@@ -123,6 +126,7 @@ async function withGithub<T>(gh: Gh, fn: () => Promise<T>): Promise<T> {
     const json = (b: unknown, code = 200) => new Response(JSON.stringify(b), { status: code });
     if (u.pathname === "/graphql") {
       if (String(init?.body).includes("autoMergeRequest")) return json({ data: { repository: { pullRequest: { id: "PR", autoMergeRequest: null } } } });
+      if (String(init?.body).includes("reviewThreads")) return json({ data: { repository: { pullRequest: { reviewThreads: { totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } } });
       return json({ data: { repository: { mergeQueue: null, pullRequest: { mergeQueueEntry: null } } } });
     }
     if (u.pathname.endsWith(`/issues/${NUMBER}/comments`)) {
@@ -134,7 +138,7 @@ async function withGithub<T>(gh: Gh, fn: () => Promise<T>): Promise<T> {
       return String(new Headers(init?.headers).get("accept")).includes("raw") ? new Response(text) : json({ encoding: "base64", content: Buffer.from(text).toString("base64") });
     }
     if (u.pathname.endsWith(`/pulls/${NUMBER}`)) {
-      return json({ merged: gh.merged === true, merged_at: gh.merged ? LEFT : null, state: gh.merged ? "closed" : "open", mergeable_state: "clean", draft: false, head: { sha: HEAD }, base: { ref: "main" } });
+      return json({ merged: gh.merged === true, merged_at: gh.merged ? LEFT : null, state: gh.merged ? "closed" : "open", mergeable_state: gh.mergeable ?? "clean", draft: false, head: { sha: gh.head ?? HEAD }, base: { ref: "main" } });
     }
     if (u.pathname.endsWith(`/pulls/${NUMBER}/files`)) return json([{ filename: "src/other.rs" }]);
     if (u.pathname.endsWith("/check-runs/159/annotations")) return json([]);
@@ -338,4 +342,97 @@ esac
     if (prev.mode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
     else process.env["NANO_PR_GITHUB_TRANSPORT"] = prev.mode;
   }
+});
+
+// ── Issue #2058: why Mergify dropped the PR decides who acts. The fixtures are Mergify's own status
+// comments on nano-bpm PRs 4605 and 4659 (dropped for a conflict) and 4611 (`@mergifyio dequeue`). ──
+const real = (pr: number, edit: (body: string) => string = (b) => b): IssueComment =>
+  comment(edit(readFileSync(resolve(import.meta.dirname, `../test/fixtures/mergify/${pr}.md`), "utf8")), { updatedAt: "2026-12-27T16:30:00Z" });
+/** The real 4605 payload with its unmet condition replaced, in the report and in the visible text. */
+const unmet = (condition: string) => real(4605, (b) => b.replaceAll("`-conflict`", `\`${condition}\``));
+/** The real 4605 payload without any explanation: only the generic code is left. */
+const unexplained = () => real(4605, (b) => b.replaceAll("Queue conditions are not satisfied", "The pull request left the queue").replaceAll("`-conflict`", ""));
+const setStatus = (value: string) => data().table("pull_requests", "pr_key").update(KEY, { status: value });
+/** What the merge loop is told once the evicted PR waits at the mergeable gate again. */
+async function nextRoute(gh: Gh): Promise<Record<string, unknown> | undefined> {
+  // A live owner: the poller publishes nothing for a row without one.
+  await data().table("pull_requests", "pr_key").update(KEY, { status: "waiting_merge", process_key: "4242" });
+  return (await poll(gh)).find((m) => m.name === "merge-ready")?.variables;
+}
+const mergeStatuses = (messages: { name: string; variables?: Record<string, unknown> }[]) => messages.map((m) => [m.name, m.variables?.mergeStatus]);
+
+test("#2058: PR_DEQUEUED for a conflict rebases and then queues again; no person is named", async () => {
+  for (const pr of [4605, 4659]) {
+    await setStatus("queued");
+    const gh: Gh = { comments: [real(pr)], mergeable: "dirty" };
+    assertEquals(mergeStatuses(await poll(gh)), [["merge-evicted", "dequeued:conflict"]], String(pr));
+    assertEquals(await evictions(), [], "a conflict spends no retry budget and is no manual removal");
+    assertEquals((await nextRoute(gh))?.mergeState, "conflict", "the rebase path");
+    assertEquals((await nextRoute({ ...gh, mergeable: "clean", head: "e".repeat(40) }))?.mergeState, "ready", "queued again after the rebase");
+  }
+});
+
+test("#2058: the conflict is read from the payload even while GitHub still computes mergeability", async () => {
+  assertEquals(mergeStatuses(await poll({ comments: [real(4605)], mergeable: "unknown" })), [["merge-evicted", "dequeued:conflict"]]);
+  // Without the report block the visible text still names the condition.
+  const visible = parseMergifyDeparture([real(4605, (b) => b.replace(/<!-- mergify:report .* -->/, ""))], ENQUEUED);
+  assertEquals([visible?.event.reason, visible?.unmet], ["conflict", ["-conflict"]]);
+});
+
+test("#2058: an unmet condition the loop cannot meet escalates naming it", async () => {
+  const gh: Gh = { comments: [unmet("label=ready-to-land")] };
+  assertEquals(mergeStatuses(await poll(gh)), [["merge-evicted", "dequeued:unmet_condition"]]);
+  assertEquals((await evictions()).map((r) => [r.decision, r.checks]), [["unmet-condition", ["label=ready-to-land"]]]);
+  const route = await nextRoute(gh);
+  assertEquals(route?.mergeState, "dequeued-manual");
+  assertStringIncludes(String(route?.failingChecksList), "`label=ready-to-land`");
+  assertEquals(String(route?.failingChecksList).includes("A person removed"), false);
+});
+
+test("#2058: an unmet condition the gate watches is waited for once, then escalates", async () => {
+  const gh: Gh = { comments: [unmet("check-success=build")] };
+  await poll(gh);
+  assertEquals((await evictions()).map((r) => r.decision), ["condition-wait"]);
+  assertEquals((await nextRoute(gh))?.mergeState, "ready");
+  // The same head is dropped for it again: waiting did not help, so a person decides.
+  await setStatus("queued");
+  await data().table("merges", "id").insert({ pr_key: KEY, outcome: "queued", method: "queue-comment", detail: "again", at: "2026-12-27T17:00:00.000Z" });
+  const again: Gh = { comments: [{ ...unmet("check-success=build"), id: 11 }].map((c) => ({ ...c, body: c.body.replaceAll("2026-12-27T16:04:35.567544", "2026-12-27T17:05:00.000000") })) };
+  await poll(again);
+  assertEquals((await evictions()).map((r) => r.decision), ["condition-wait", "unmet-condition"]);
+  assertEquals((await nextRoute(again))?.mergeState, "dequeued-manual");
+});
+
+test("#2058: a conflict outranks another unmet condition", async () => {
+  const gh: Gh = { comments: [unmet("label=ready-to-land")], mergeable: "dirty" };
+  assertEquals(mergeStatuses(await poll(gh)), [["merge-evicted", "dequeued:conflict"]]);
+  assertEquals((await nextRoute(gh))?.mergeState, "conflict");
+});
+
+test("#2058: PR_MANUALLY_DEQUEUED escalates naming the person and is never queued again", async () => {
+  const gh: Gh = { comments: [real(4611)] };
+  assertEquals(mergeStatuses(await poll(gh)), [["merge-evicted", "dequeued:manual"]]);
+  assertEquals((await evictions()).map((r) => r.decision), ["manual"]);
+  const route = await nextRoute(gh);
+  assertEquals(route?.mergeState, "dequeued-manual");
+  assertStringIncludes(String(route?.failingChecksList), "removed by @octocat");
+});
+
+test("#2058: with no readable reason the mergeable state decides before a person is blamed", async () => {
+  // Still computing: nothing is concluded and the PR stays observed.
+  assertEquals(await poll({ comments: [unexplained()], mergeable: "unknown" }), []);
+  assertEquals((await data().table("pull_requests", "pr_key").get(KEY))?.status, "queued");
+  // In conflict: the rebase path.
+  assertEquals(mergeStatuses(await poll({ comments: [unexplained()], mergeable: "dirty" })), [["merge-evicted", "dequeued:conflict"]]);
+  assertEquals(await evictions(), []);
+  // No conflict: fail safe, never re-queue behind a possible person.
+  await setStatus("queued");
+  assertEquals(mergeStatuses(await poll({ comments: [unexplained()] })), [["merge-evicted", "dequeued:manual"]]);
+  assertEquals((await evictions()).map((r) => r.decision), ["manual"]);
+});
+
+test("#2058: only unmet conditions are read, in any nesting", () => {
+  const lines = ["Queue conditions are not satisfied:", "> - [ ] any of:", ">   - [ ] `label=a`", ">   - [ ] `label=b`", "> - [x] all of:", ">   - [ ] `label=skipped`", "> - [X] `-draft`", "> - [ ] `#approved-reviews-by>=1`", "Unrelated `code`"];
+  const body = status(dequeued({ dequeue_reason: { code: "PR_DEQUEUED", message: "Queue conditions are not satisfied" } }), { notes: [{ title: "Reason", lines }] });
+  assertEquals(parseMergifyDeparture([comment(body)], ENQUEUED)?.unmet, ["label=a", "label=b", "#approved-reviews-by>=1"]);
 });
