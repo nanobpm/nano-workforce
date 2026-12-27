@@ -40,6 +40,7 @@ async function resolveBranch(vars: In, deps: PrepareDeps, token: string): Promis
     const head = await deps.prHead(repo, pr.number, token);
     if (!head?.headRef) throw new Refusal(`the head of ${pr.prKey} could not be read`);
     if (head.headRepo?.toLowerCase() !== repo.toLowerCase()) throw new Refusal(`${pr.prKey} comes from another repository`);
+    if (!head.headDefaultBranch?.trim()) throw new Refusal(`the default branch of ${repo} could not be read`);
     if (head.headRef === head.headDefaultBranch) throw new Refusal(`${pr.prKey} is opened from the default branch`);
     branch = head.headRef;
     baseRef = head.baseRef;

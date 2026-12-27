@@ -33,6 +33,8 @@ for (const [name, vars, deps] of [
   ["an epic base that is the repo default", { trialFixTarget: "epic-base", baseBranch: "epic/main" }, { defaultBranch: async () => "epic/main" }],
   ["an epic base whose repo default is unreadable", { trialFixTarget: "epic-base" }, { defaultBranch: async () => null }],
   ["a fork PR", {}, { prHead: async () => ({ ...head, headRepo: "fork/r" }) }],
+  ["a PR whose head repo default is unreadable", {}, { prHead: async () => ({ ...head, headDefaultBranch: null }) }],
+  ["a PR whose head repo default is blank", {}, { prHead: async () => ({ ...head, headDefaultBranch: " " }) }],
   ["a PR opened from the default branch", {}, { prHead: async () => ({ ...head, headRef: "main" }) }],
   ["a missing branch", {}, { branchHead: async () => null }],
   ["an unreadable PR", {}, { prHead: async () => { throw new Error("HTTP 502"); } }],
