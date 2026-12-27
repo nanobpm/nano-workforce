@@ -29,6 +29,7 @@
 // The waiting_merge pass routes a pending `skew`/`cap` decision (one not yet followed by a
 // {@link MERGE_GROUP_ROUTED_OUTCOME} row) to the existing `blocked` → fix-ci arm.
 
+import { serialSection } from "./serialTx.ts";
 import type { TrialCheck, TrialMergeResult } from "./trialMerge.ts";
 
 /** Audit outcome: a queued PR was evicted after its merge group failed. Detail is JSON {@link EvictionRecord}. */
@@ -520,6 +521,9 @@ export function recordManualRemoval(
 ): Promise<EvictionOutcome | typeof MANUAL_REMOVAL_VETOED | null> {
   return withEvictionLock(ports.lockKey, async () => {
     if (head === null || head === "") return null;
+    // PR #2059 review: the read → decide → write runs while holding the process-wide queue, so the
+    // insert can never join (and vanish with) another handler's suspended `serialTx` transaction.
+    return serialSection(async () => {
     const group = `removal:${removal.createdAt}`;
     const rows = await ports.readRows();
     if (ports.vetoed?.(rows) === true) return MANUAL_REMOVAL_VETOED;
@@ -536,6 +540,7 @@ export function recordManualRemoval(
     };
     await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
     return { decision: "manual", record, fresh: true, failures: [] };
+    });
   });
 }
 
@@ -557,16 +562,24 @@ export function recordUnmetCondition(
 ): Promise<EvictionOutcome | typeof MANUAL_REMOVAL_VETOED | null> {
   return withEvictionLock(ports.lockKey, async () => {
     if (head === null || head === "") return null;
+    return serialSection(async () => {
     const group = `removal:${removal.createdAt}`;
     const rows = await ports.readRows();
     if (ports.vetoed?.(rows) === true) return MANUAL_REMOVAL_VETOED;
     const seen = evictionAlreadyRecorded(rows, group);
     if (seen !== null) return { decision: seen.decision, record: seen, fresh: false, failures: [] };
-    const repeated = unconsumedRecords(rows).some((r) => r.decision === "condition-wait" && r.head === head);
+    // The FULL same-head history, never just the unconsumed window: an intervening routed decision
+    // (a fix round with no push) must not grant this head a second automatic re-queue (PR #2059 review).
+    const repeated = rows.some((row) => {
+      if (row.outcome !== MERGE_GROUP_FAILED_OUTCOME) return false;
+      const rec = parseEvictionRecord(row.detail);
+      return rec !== null && rec.decision === "condition-wait" && rec.head === head;
+    });
     const decision = !repeated && conditions.length > 0 && conditions.every(gateWatches) ? "condition-wait" : "unmet-condition";
     const record: EvictionRecord = { group, head, checks: [...conditions], attribution: "unattributed", decision, excerpt: "" };
     await ports.insert({ outcome: MERGE_GROUP_FAILED_OUTCOME, method: "queue", detail: JSON.stringify(record) });
     return { decision, record, fresh: true, failures: [] };
+    });
   });
 }
 

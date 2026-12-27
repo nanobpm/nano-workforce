@@ -17,6 +17,7 @@ import {
   evictAndRecordUnderLock,
   isManualRemovalVetoed,
   recordManualRemoval,
+  recordUnmetCondition,
   evictionRecord,
   MERGE_GROUP_FAILED_OUTCOME,
   MERGE_GROUP_ROUTED_OUTCOME,
@@ -27,6 +28,7 @@ import {
   type EvictionDecision,
   type MergeGroupFailure,
 } from "./mergeGroupSkew.ts";
+import { holdsSerialQueue } from "./serialTx.ts";
 
 const HEAD = "a".repeat(40);
 const mig: MergeGroupFailure = { name: "check-migrations", excerpt: "duplicate prefix 175: db/migrations/175_foo.sql" };
@@ -751,4 +753,32 @@ test("evictAndRecordUnderLock: an unconfirmed dequeue records nothing and return
   });
   assertEquals(out.kind, "refused");
   assertEquals(recorded, false);
+});
+
+// PR #2059 review: the once-per-head condition wait counts the FULL same-head history, so an intervening
+// routed decision (a fix round with no push) cannot grant the head another automatic re-queue.
+test("recordUnmetCondition: a routed decision between two drops of one head grants no second wait", async () => {
+  const rows = [
+    row(1, [], "condition-wait"),
+    row(2, [mig], "own-failure"),
+    { id: 3, outcome: MERGE_GROUP_ROUTED_OUTCOME, detail: `${HEAD} [record 2]` },
+  ];
+  const out = await recordUnmetCondition(
+    { lockKey: "o/r#79", readRows: async () => [...rows], insert: async () => {} },
+    HEAD,
+    { createdAt: "2026-01-01T00:02:00Z" },
+    ["check-success=build"],
+  );
+  assert.ok(out !== null && !isManualRemovalVetoed(out));
+  assertEquals(out.decision, "unmet-condition");
+});
+
+// PR #2059 review: the ledger write runs while holding the process-wide serial queue, so it can never
+// join (and be rolled back with) another handler's suspended transaction.
+test("recordManualRemoval and recordUnmetCondition write while holding the serial queue", async () => {
+  const held: boolean[] = [];
+  const ports = { lockKey: "o/r#80", readRows: async () => [], insert: async () => void held.push(holdsSerialQueue()) };
+  await recordManualRemoval(ports, HEAD, { createdAt: "2026-01-01T00:03:00Z", actorLogin: "a", reason: "MANUAL" });
+  await recordUnmetCondition(ports, HEAD, { createdAt: "2026-01-01T00:04:00Z" }, ["label=x"]);
+  assertEquals(held, [true, true]);
 });
