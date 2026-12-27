@@ -951,3 +951,21 @@ test("issue #2017: a claim attempt whose gate was terminated never writes, befor
   assert.equal(r3.outcome, "claimed");
   assert.deepEqual(fresh.list, ["nwf"]);
 });
+
+test("PR #2049 review: a dead attempt re-reading an assignment the run already holds never withdraws it (shared target)", async () => {
+  const ledger = memLedger();
+  const io = fakeIo([]);
+  const ref = { ledger, runKey: "g:n0:lock", instance: "500" };
+  assert.equal((await claimIssue(io, "o/r", 7, { ref })).outcome, "claimed");
+  // Retry/replay of the held target: the gate is terminated (a sibling target cancelled) while it reads.
+  let live = true;
+  const assignees = io.assignees.bind(io);
+  io.assignees = async (repo, n) => {
+    live = false;
+    return await assignees(repo, n);
+  };
+  const r = await claimIssue(io, "o/r", 7, { ref: { ...ref, attemptLive: async () => live } });
+  assert.equal(r.outcome, "unknown");
+  assert.deepEqual(io.list, ["nwf"], "the shared assignment a sibling works under is kept");
+  assert.equal(ledger.rows.get("g:n0:lock|o/r|7"), "held", "the run-ended reconcile still owns its release");
+});
