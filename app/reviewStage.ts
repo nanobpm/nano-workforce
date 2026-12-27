@@ -23,6 +23,7 @@ import { wakeOnMerge } from "./readinessWake.ts";
 import { recordRebaseDecision } from "./rebaseReviewCarry.ts";
 import { ENGINE_TERMINAL_STATES } from "./reconcile.ts";
 import { maybeStartRetro } from "./retro.ts";
+import { defaultReviewConflictOps, maybeStartConflictRound, type ReviewConflictOps } from "./reviewConflict.ts";
 import { isReviewStale, isReviewWaitOpen, REVIEW_RECOVERED_OUTCOME, REVIEW_RECOVERY_UNAVAILABLE_OUTCOME, REVIEW_WAIT_ENDED_OUTCOME, reviewHeadToken } from "./reviewWait.ts";
 import { serialSection, serialTx } from "./serialTx.ts";
 import { now, REVIEW_NUDGE_MS } from "./serviceConfig.ts";
@@ -333,9 +334,10 @@ export async function pollReviews(
   data: DataLayer,
   engine: EngineClient,
   token: string,
-  opts: { concurrency?: number; log?: (line: string) => void; perPrDeadlineMs?: number } = {},
+  opts: { concurrency?: number; log?: (line: string) => void; perPrDeadlineMs?: number; conflictOps?: ReviewConflictOps } = {},
 ): Promise<void> {
   if (reviewPassInFlight) return;
+  const conflictOps = opts.conflictOps ?? defaultReviewConflictOps(token);
   reviewPassInFlight = true;
   const started = Date.now();
   try {
@@ -358,7 +360,7 @@ export async function pollReviews(
         // hung HTTP request / `gh` process (not just stops awaiting it): the attempt then settles and
         // releases its slot, so hung reads can never saturate the global cap until restart.
         const cancel = new AbortController();
-        const attempt = withGithubCancel(cancel.signal, () => pollReviewWait(data, engine, pr, token)).finally(() =>
+        const attempt = withGithubCancel(cancel.signal, () => pollReviewWait(data, engine, pr, token, conflictOps)).finally(() =>
           reviewWaitsInFlight.delete(pr.pr_key),
         );
         // Per-PR deadline: a hung GitHub read can never pin the pass guard (issue #1390).
@@ -381,7 +383,7 @@ export async function pollReviews(
 
 /** One waiting PR of the review pass. Returns `"no-transport"` when GitHub is unusable (the pass
  * idles), else `"ok"`. Never throws. */
-async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullRequest, token: string): Promise<"ok" | "no-transport"> {
+async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullRequest, token: string, conflictOps: ReviewConflictOps): Promise<"ok" | "no-transport"> {
   const { repo, number, pr_key: prKey } = pr;
   const lastId = pr.last_review_id ?? 0;
   try {
@@ -456,6 +458,8 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       // No fresh review yet. Copilot won't re-review a round with no new commit and dismisses
       // re-requests, so actively (re-)solicit the next review — throttled to one attempt per
       // REVIEW_NUDGE_MS window. The process's timer arm is the backstop if this never lands.
+      // Issue #2014: a confirmed conflict blocks the review, so resolve it first (one round per head).
+      if ((await maybeStartConflictRound(data, engine, pr, waitKey, conflictOps, { cancelled: attemptCancelled })) !== "none") return "ok";
       await maybeRerequestReview(data, pr, token);
       return "ok";
     }
@@ -490,6 +494,7 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       // Awaiting a human assessment: a late review of an older commit must not nudge Copilot either.
       if (assessment !== null) return "ok";
       console.log(`[poller] review ${fresh.id} is stale (predates HEAD) -> re-soliciting ${prKey}`);
+      if ((await maybeStartConflictRound(data, engine, pr, waitKey, conflictOps, { cancelled: attemptCancelled })) !== "none") return "ok";
       await maybeRerequestReview(data, pr, token);
       return "ok";
     }

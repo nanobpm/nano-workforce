@@ -11,6 +11,7 @@
 // required); this delegate narrows the validated shape and applies the shared-secret guard.
 
 import { completeEscalationAsAgent } from "../app/agentCompletion.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { unprojectedEscalationInstance } from "../app/escalationPasses.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -46,6 +47,8 @@ export default defineOperation("agentCompleteEscalation", async ({ req, body, ca
     processInstanceKey: await unprojectedEscalationInstance(app.data, userTaskKey),
     // Issue #1189: the verified caller is gated on task ownership and is the recorded agent id.
     caller,
+    // Issue #2024: the body's `agentId` stays the recorded id; the header is stored beside it.
+    declaredAgent: declaredAgentOf(req, app.log),
   });
   if (r.ok) {
     app.log.info("agent completed escalation", { userTaskKey, agentId, elementId: r.elementId });

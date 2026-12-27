@@ -30,6 +30,7 @@
 // plan) nor duplicates a durable edge.
 
 import { type AutoResolveEscalationsSource, explicitAutoResolveEscalations, resolveAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { fetchDefaultBranch } from "../app/github.ts";
 import { admitSubmitter } from "../app/identity.ts";
 import {
@@ -58,7 +59,7 @@ interface EpicMember {
   autoResolveEscalationsSource: AutoResolveEscalationsSource;
 }
 
-export default defineOperation("startEpicSet", async ({ body, caller }, app) => {
+export default defineOperation("startEpicSet", async ({ body, caller, req }, app) => {
   // A directly-invoked delegate (or a missing body) leaves `body` undefined — guard so that is a 400,
   // not a 500 from destructuring. The runtime validates a well-formed body against openapi.yaml.
   if (!body || typeof body !== "object" || !Array.isArray(body.epics)) {
@@ -229,7 +230,7 @@ export default defineOperation("startEpicSet", async ({ body, caller }, app) => 
   // DEPENDENT behind its leading capability readiness-gate (seeded from its inbound edges), and
   // materialize the durable `plan_deps` edges. Idempotent — a re-submitted set neither double-starts
   // an epic nor re-seeds a gate nor duplicates an edge (see lowerAdmittedSet).
-  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller);
+  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller, declaredAgentOf(req, app.log));
 
   app.log.info("epic set admitted + lowered", {
     epics: admitted.length,

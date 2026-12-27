@@ -6,6 +6,7 @@ import { assertEquals, assertStringIncludes } from "#test-assert";
 import { recordAgentJobObservation } from "./agentActivationLedger.ts";
 import {
   agentSlaEscalationQuestion,
+  buildAgentBudgetReason,
   buildAgentSlaEscalationReason,
   humanizeIsoDuration,
   humanizeMs,
@@ -148,4 +149,13 @@ test("agentSlaEscalationQuestion treats a throwing ledger lookup as activation u
     now: "2024-01-01T02:00:00Z",
   });
   assertStringIncludes(q, "no worker-activation was ever recorded");
+});
+
+test("#891 an unchecked WIP checkpoint is said to be unchecked, never reported as absent", () => {
+  const base = {
+    limit: "ceiling" as const, jobType: "senior:feature", budget: "PT2H", activatedAt: "2026-01-01T00:00:00Z", worker: null,
+    progressAt: null, repeatedCall: null, repeatCount: 0, checkpoint: null, now: "2026-01-01T02:01:00Z", recovery: "",
+  };
+  assertStringIncludes(buildAgentBudgetReason({ ...base, checkpointUnchecked: true }), "The WIP checkpoint could not be checked.");
+  assertStringIncludes(buildAgentBudgetReason(base), "No WIP checkpoint was found.");
 });

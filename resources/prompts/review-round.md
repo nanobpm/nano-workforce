@@ -99,6 +99,12 @@ https://github.com/OWNER/REPO.git`), because the brokered `git fetch` rejects ba
 6. **Never touch reviewer membership** (no `requested_reviewers` calls, no
    `gh pr edit --repo OWNER/REPO --add-reviewer/--remove-reviewer`); the poller owns it. Pushing
    triggers the next review.
+6a. **Resolve a base conflict in the same push.** Check `gh pr view PR --repo OWNER/REPO --json mergeable,mergeStateStatus`
+   every round (an appended "## This PR conflicts with its base branch" section means the poller
+   already saw it). If `mergeable` is `CONFLICTING` (`mergeStateStatus` `DIRTY`), resolve it with the
+   repo's conflict strategy in the same push as your fixes: Copilot does not review a conflicted
+   PR. `UNKNOWN` is not a conflict. A conflict you cannot resolve is *needs human input*: name the
+   conflicted files in your `question`.
 7. **Clean up** worktrees, scratch branches and files you created outside the commit.
 
 ## Rulings, limits and closer looks

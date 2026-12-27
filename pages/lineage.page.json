@@ -162,7 +162,7 @@
       "type": "text",
       "id": "subtitle",
       "props": {
-        "text": "One narrative per request, not a card-swap. Each row is a single arc of your intent \u2014 request \u2192 implementing \u2192 PR opened \u2192 converging (round n) \u2192 merged/converged/abandoned \u2014 stitched from the feature/epic that started it, the PR(s) it produced, and their convergence + merge outcome. The Stage column is the active frontier; drill into a row for its member PR(s) and rounds. Epics fan out to N PR sub-threads. A delivery-graph run is a fan-in parent thread: the heterogeneous downstream PR convergences it spawns (across different repos/issues) nest under the run, whose frontier reflects its derived phase. A human/webhook PR with no originating request is shown as its own root.",
+        "text": "One narrative per request, not a card-swap. Each row is a single arc of your intent \u2014 request \u2192 implementing \u2192 PR opened \u2192 converging (round n) \u2192 merged/converged/abandoned \u2014 stitched from the feature/epic that started it, the PR(s) it produced, and their convergence + merge outcome. The Stage column is the active frontier; drill into a row for its member PR(s) and rounds. Epics fan out to N PR sub-threads. A delivery-graph run is a fan-in parent thread: the heterogeneous downstream PR convergences it spawns (across different repos/issues) nest under the run, whose frontier reflects its derived phase. A human/webhook PR with no originating request is shown as its own root. \u201cDeclared agents\u201d lists submits, escalation answers and operator commands that named an agent with the X-Nano-Agent-Id header (issue #2024): a self-declared claim, never verified, shown beside the recorded actor (the verified identity only when authentication is on; with auth off it is unauthenticated).",
         "variant": "sub"
       }
     },
@@ -275,6 +275,23 @@
             }
           ]
         }
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "declared-agents",
+      "props": {
+        "title": "Declared agents",
+        "rowKey": "activity_key",
+        "refreshMs": 30000,
+        "data": { "kind": "datasource", "source": "app", "table": "declared_agent_activity", "orderBy": { "field": "at", "dir": "desc" } },
+        "columns": [
+          { "field": "declared_agent", "header": "Agent (declared)" },
+          { "field": "action", "header": "Action", "badge": true },
+          { "field": "subject_key", "header": "Subject", "truncate": true },
+          { "field": "recorded_actor", "header": "Recorded actor" },
+          { "field": "at", "header": "When", "format": "datetime" }
+        ]
       }
     }
   ]

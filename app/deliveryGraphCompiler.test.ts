@@ -15,7 +15,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
 import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, HUMAN_CELL_WRITTEN_VARS, reservedDeliveryFactNames, validateDeliveryGraph } from "./deliveryGraph.ts";
 
@@ -151,14 +151,16 @@ test("trust bound: every node inlines an embedded subProcess delegating to an al
   // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
   // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
   // agent node's work-SLA check loop calls (issue #1814) and the shared `delivery-connector` cell each
-  // connector node's dispatch + lock hand-off calls (issue #1815) — never a caller-chosen process.
+  // connector node's dispatch + lock hand-off calls (issue #1815) and the shared `lock-drain-gate` each agent step's
+  // repo-lock drain timeout calls (issue #1362) — never a caller-chosen process.
   const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
   assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
-  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === LOCK_DRAIN_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
   assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
   assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
   // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
-  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
+  // (PR #1981 review: plus the agent's lock-drain wrapper racing the gate against the step's grant)
+  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
   // worker (agent → its `senior:*` job; wait → `pr.readiness-probe`; connector → `pr.delivery-connector`)
@@ -2035,8 +2037,8 @@ test("duplicate fact-qualified edges between the same node pair collapse to ONE 
   const srcToB = flows.filter(([, s, t]) => s === "n1" && t === "n0");
   assertEquals(srcToB.length, 1, `expected exactly one src→b flow, got ${JSON.stringify(srcToB.map((m) => m[0]))}`);
   // No parallel gateway is introduced for this de-duplicated pair.
-  // (The agent node's own internal SLA-loop fork `<el>_wfork` is node-local, not a graph gateway.)
-  assert(!/<bpmn:parallelGateway id="(?!n\d+_wfork")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
+  // (The agent node's own internal SLA-loop fork `<el>_wfork` and lock-drain race fork `<el>_ldFork` are node-local, not graph gateways.)
+  assert(!/<bpmn:parallelGateway id="(?!n\d+_(?:wfork|ldFork)")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
 });
 
 test("a non-object / empty body is a clean ok:false, never a throw", async () => {
@@ -4132,15 +4134,29 @@ test("node scope: an agent node never declares the connector-only result metadat
   }
 });
 
-test("preflight: the inner service task asserts its runner-seeded nodeInputs before any job exists (leaf, not the subProcess)", async () => {
+test("preflight (#866): the node subProcess asserts its runner-seeded nodeInputs FIRST at entry; the leaf carries no assert", async () => {
   const r = await compileOk(PRODUCER_GATE);
   const el = elementForNode(r.bpmn, "open");
-  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
-  const taskIo = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
-  assert(taskIo.includes(`target="nodeInputsPresent"`), "the leaf task carries the preflight input");
-  assert(taskIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  assert(!sub.slice(0, sub.indexOf("<bpmn:startEvent")).includes("nodeInputsPresent"), "never on the subProcess (nano-bpm#1334 skip)");
+  const subIo = sub.slice(0, sub.indexOf("</zeebe:ioMapping>"));
+  const inputs = subIo.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the preflight is the subProcess's FIRST input, ahead of the config mappings");
+  assert(subIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
+  assert(subIo.includes(`target="appendPrompt"`) && subIo.includes(`target="nodeTimeout"`), "appendPrompt/nodeTimeout stay subProcess-scoped");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
+  assert(!task.slice(0, task.indexOf("</bpmn:serviceTask>")).includes("nodeInputsPresent"), "the leaf-level assert is gone");
+});
+
+test("preflight (#866, PR #2019 review): every repo-lock scope re-asserts nodeInputs FIRST, so a root-variable loss during the first-entry claim parks on an incident instead of skipping the lock", async () => {
+  // The claim -> lock path never re-enters the node subProcess entry or the Retry reset, and a missing
+  // `nodeInputs.<el>.lock` makes the lock gateway answer "no lock needed": the agent would run unlocked.
+  const r = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(r.bpmn, "open");
+  const lockSub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}_lock"`));
+  const io = lockSub.slice(0, lockSub.indexOf("</zeebe:ioMapping>"));
+  const inputs = io.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the lock subProcess asserts nodeInputs before its lock config mappings");
+  assert(io.includes(`nodeInputs.${el} is missing`), "the lock-scope assert is the same actionable preflight");
 });
 
 test("retry-node: both escalations route decision=retry through a reset back to the task; the reset is not a scriptTask", async () => {

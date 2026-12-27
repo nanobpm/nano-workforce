@@ -1,0 +1,66 @@
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { AGENT_RESULT_ENVELOPE, PUSH_EVIDENCE_ATTEMPT_VAR, bridgedSupervisorPushed, pushEvidenceMatchesHead, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
+
+test("issue #1323: push evidence counts only for a run-authored head equal to the remote branch head", () => {
+  const pushed = { pushed: true, headSha: "ABC", commits: ["abc"] };
+  assert(pushEvidenceMatchesHead([pushed], "abc"));
+  assert(!pushEvidenceMatchesHead([pushed], "def"), "another branch's head is not this cell's evidence");
+  assert(!pushEvidenceMatchesHead([pushed], null), "no remote branch, no evidence");
+  assert(!pushEvidenceMatchesHead([{ pushed: false, headSha: "abc", commits: ["abc"] }], "abc"));
+  assert(!pushEvidenceMatchesHead([{ pushed: true, headSha: "abc", commits: [] }], "abc"), "a re-push of a pre-existing head is not run-bound");
+  assert(!pushEvidenceMatchesHead(["junk", null], "abc"));
+});
+
+type Row = { name: string; value: string; isTruncated: boolean; scopeKey: string };
+const env = (scopeKey: string, o: unknown): Row => ({ name: AGENT_RESULT_ENVELOPE, value: JSON.stringify(o), isTruncated: false, scopeKey });
+// A fake engine: `attempts` maps a scope key to its `<el>#<n>` tag; a variable search honours name/value/scopeKey.
+const engineOf = (attempts: Record<string, string>, rows: Row[]): PushEvidenceEngine => ({
+  searchVariables: async (f) => {
+    const q = f as { name?: string; value?: string; scopeKey?: string };
+    if (q.name === PUSH_EVIDENCE_ATTEMPT_VAR) {
+      return Object.entries(attempts)
+        .map(([scopeKey, tag]) => ({ name: PUSH_EVIDENCE_ATTEMPT_VAR, value: JSON.stringify(tag), isTruncated: false, scopeKey }))
+        .filter((r) => r.value === q.value) as never;
+    }
+    return rows.filter((r) => r.scopeKey === q.scopeKey && r.name === q.name) as never;
+  },
+});
+const run = (engine: PushEvidenceEngine, attempt: unknown, head: () => Promise<string | null>) =>
+  bridgedSupervisorPushed({ engine, processInstanceKey: "1", attempt, remoteHead: head });
+
+test("issue #1323: the bridge reads the current attempt's envelope and fails closed", async () => {
+  const rows = [env("7", { pushed: true, headSha: "abc", commits: ["abc"] }), env("9", { pushed: true, headSha: "other", commits: ["other"] })];
+  const engine = engineOf({ "7": "n#1", "8": "n#2" }, rows);
+  assertEquals(await run(engine, "n#1", async () => "abc"), true);
+  assertEquals(await run(engine, "n#1", async () => "zzz"), false);
+  assertEquals(await run(engine, "n#2", async () => "abc"), false, "an attempt without an envelope is no evidence");
+  assertEquals(await run(engine, undefined, async () => "abc"), false, "a job without an attempt tag has no evidence");
+  assertEquals(await run(engineOf({ "7": "n#1", "9": "n#1" }, rows), "n#1", async () => "abc"), false, "an ambiguous attempt is no evidence");
+  assertEquals(await run(engineOf({ "7": "n#1" }, [{ ...rows[0], isTruncated: true }]), "n#1", async () => "abc"), false);
+  const failing: PushEvidenceEngine = { searchVariables: async () => { throw new Error("down"); } };
+  assertEquals(await run(failing, "n#1", async () => "abc"), false);
+  assertEquals(await run(engine, "n#1", async () => { throw new Error("gh"); }), false);
+});
+
+test("issue #1323 review: a Retry whose push failed does not reuse the earlier attempt's push evidence", async () => {
+  // Attempt 1 pushed abc; Retry attempt 2 authored def but its push failed, so the remote is still abc.
+  const rows = [env("7", { pushed: true, headSha: "abc", commits: ["abc"] }), env("12", { pushed: false, headSha: "def", commits: ["def"] })];
+  assertEquals(await run(engineOf({ "7": "n#1", "12": "n#2" }, rows), "n#2", async () => "abc"), false);
+});
+
+test("issue #1323 review: a lagging search that shows only the earlier attempt is no evidence for the current one", async () => {
+  const rows = [env("7", { pushed: true, headSha: "abc", commits: ["abc"] })];
+  assertEquals(await run(engineOf({ "7": "n#1" }, rows), "n#2", async () => "abc"), false, "the current attempt's tag is not visible yet");
+  assertEquals(await run(engineOf({ "7": "n#1", "12": "n#2" }, rows), "n#2", async () => "abc"), false, "nor when only its envelope lags");
+});
+
+test("issue #1323 review: the current attempt is found however many other attempts and envelopes exist", async () => {
+  const attempts: Record<string, string> = { "5000": "n#301" };
+  const rows = [env("5000", { pushed: true, headSha: "abc", commits: ["abc"] })];
+  for (let i = 1; i <= 300; i++) {
+    attempts[String(1000 + i)] = `n#${i}`;
+    rows.push(env(String(1000 + i), { pushed: true, headSha: `x${i}`, commits: [`x${i}`] }));
+  }
+  assertEquals(await run(engineOf(attempts, rows), "n#301", async () => "abc"), true);
+});

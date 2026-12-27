@@ -11,7 +11,7 @@
 // when NANO_PR_WEBHOOK_SECRET is set, callers must present it via the x-hook-secret header.
 import type { DataLayer } from "@nanobpm/urban";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
-import { submitterOf } from "../app/identity.ts";
+import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
 import { getLineage, type LineageThread, listLineage } from "../app/lineage.ts";
 import { envVar } from "../app/version.ts";
 import type { LineageThreadView } from "../nano-generated/api-io.d.ts";
@@ -39,5 +39,6 @@ export default defineOperation("getLineage", async ({ query, req }, app) => {
  *  thread and on each of its PRs (#972). */
 function lineageWire(data: DataLayer, thread: LineageThread): LineageThreadView {
   // Issue #1189: who submitted the origin request.
-  return { ...withProcessInstanceKey(thread), submittedBy: submitterOf(data, { kind: thread.kind, subjectKey: thread.rootRequestKey }), prs: thread.prs.map(withProcessInstanceKey) };
+  return { ...withProcessInstanceKey(thread), submittedBy: submitterOf(data, { kind: thread.kind, subjectKey: thread.rootRequestKey }),
+    declaredAgent: declaredSubmitterOf(data, { kind: thread.kind, subjectKey: thread.rootRequestKey }), prs: thread.prs.map(withProcessInstanceKey) };
 }

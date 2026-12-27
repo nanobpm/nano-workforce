@@ -19,8 +19,9 @@ import {
   renderProgressMermaid,
   type VariableFact,
 } from "./deliveryGraphProgress.ts";
-import { DELIVERY_CONNECTOR_PROCESS_ID } from "./deliveryGraphCompiler.ts";
+import { DELIVERY_CONNECTOR_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
+import { DELIVERY_HUMAN_PROCESS_ID } from "./deliveryHuman.ts";
 
 const PIK = "100";
 const NODES: ResolvedNodeRef[] = [
@@ -179,6 +180,22 @@ test("an expired wait's `__esc__wait` twin is classified as a timeout escalation
   assert.equal(landed?.state, "escalated");
 });
 
+test("issue #1362 review: a lock-drain gate task re-keyed onto `<el>_lockDrain` is a timeout escalation", () => {
+  const nodes = [{ id: "step", kind: "agent" as const, element: "n0", emits: [], dependsOn: [] }];
+  const out = deriveNodeProgress({
+    nodes,
+    processInstanceKey: PIK,
+    elements: [{ elementId: "n0", elementInstanceKey: "3", state: "ACTIVE" }],
+    variables: [],
+    userTasks: [{ userTaskKey: "u9", elementId: "n0_lockDrain" }],
+    incidents: [],
+  });
+  const step = out.find((n) => n.id === "step");
+  assert.equal(step?.escalation?.reason, "timeout");
+  assert.equal(step?.escalation?.elementId, "n0_lockDrain");
+  assert.equal(step?.state, "escalated");
+});
+
 test("a queue-wait `__esc__queue` twin is classified as a capacity escalation", () => {
   const out = deriveNodeProgress({
     nodes: NODES,
@@ -302,7 +319,7 @@ test("an unconfigured wait node never reads an inherited cadence (falls back to 
 function pagedEngine(all: { elements: ElementInstanceFact[]; variables: VariableFact[] }) {
   const one = <T>(rows: T[]): T[] => rows.slice(0, ENGINE_SEARCH_PAGE);
   return {
-    searchProcessInstances: async () => [{ state: "ACTIVE" }],
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string } = {}) => (f.parentProcessInstanceKey === undefined ? [{ state: "ACTIVE" }] : []),
     searchElementInstances: async (f: { elementId?: string; state?: string } = {}) =>
       one(all.elements.filter((e) => (f.elementId === undefined || e.elementId === f.elementId) && (f.state === undefined || e.state === f.state)).map((e) => ({ ...e, processInstanceKey: PIK }))),
     getElementInstance: async (k: string) => {
@@ -1240,4 +1257,125 @@ test("a converge-cell enrollment child's incident surfaces on the calling agent 
   assert.equal(build?.incident?.incidentKey, "inc-enroll");
   assert.equal(build?.incident?.elementId, "n1_enroll");
   assert.equal(build?.state, "failed");
+});
+
+test("issue #1362 review: a wide graph's per-node root reads cannot exhaust the budget before an open lock-drain task is read", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 66; i++) nodes.push({ id: `n${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  const base = pagedEngine({ elements: [], variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? [{ processInstanceKey: "777", state: "ACTIVE" }]
+          : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "777" ? [{ name: "nodeElement", value: JSON.stringify("e3"), scopeKey: "777" }] : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === "777" ? [{ userTaskKey: "u1", elementId: "lock-drain-escalation" }] : []),
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.userTasks.some((t) => t.elementId === "e3_lockDrain"), JSON.stringify(read.userTasks));
+});
+
+test("PR #1981 review: a wide graph's optional facts never crowd out an agent's published status", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 5; i++) {
+    const emits = Array.from({ length: 29 }, (_, k) => ({ name: `out${k}`, required: false }));
+    nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits, dependsOn: [] } as ResolvedNodeRef);
+  }
+  const engine = pagedEngine({ elements: [], variables: [{ name: "e4_status", value: JSON.stringify("skipped"), scopeKey: PIK }] });
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.variables.some((v) => v.name === "e4_status"), "the fifth agent's status was read");
+});
+
+test("PR #1981 review: a burst of drain gates cannot spend the budget a human node's open task needs", async () => {
+  const nodes: ResolvedNodeRef[] = [{ id: "h", kind: "human", element: "h0", emits: [], dependsOn: [] } as unknown as ResolvedNodeRef];
+  for (let i = 0; i < 47; i++) nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  const base = pagedEngine({ elements: [], variables: [] });
+  const gates = Array.from({ length: 47 }, (_, i) => ({ processInstanceKey: String(5000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? gates
+          : f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID
+            ? [{ processInstanceKey: "900", state: "ACTIVE" }]
+            : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "900"
+        ? [{ name: "nodeElement", value: JSON.stringify("h0"), scopeKey: "900" }]
+        : Number(f.processInstanceKey) >= 5000
+          ? [{ name: "nodeElement", value: JSON.stringify(`e${Number(f.processInstanceKey) - 5000}`), scopeKey: String(f.processInstanceKey) }]
+          : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      f.processInstanceKey === "900" ? [{ userTaskKey: "uh", elementId: "task" }] : Number(f.processInstanceKey) >= 5000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "lock-drain-escalation" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.ok(read.userTasks.some((t) => t.userTaskKey === "uh"), "the human node's open task was read");
+  assert.ok(read.userTasks.some((t) => t.elementId.endsWith("_lockDrain")), "drain gates are still attributed");
+  assert.equal(read.truncated, true, "the dropped drain gates mark the read truncated");
+});
+
+test("PR #1981 review: a type's children past its fixed share still read with the remaining request budget", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 31; i++) nodes.push({ id: `h${i}`, kind: "human", element: `h${i}`, emits: [], dependsOn: [] } as unknown as ResolvedNodeRef);
+  const base = pagedEngine({ elements: [], variables: [] });
+  const cells = Array.from({ length: 31 }, (_, i) => ({ processInstanceKey: String(6000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID ? cells : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      Number(f.processInstanceKey) >= 6000
+        ? [{ name: "nodeElement", value: JSON.stringify(`h${Number(f.processInstanceKey) - 6000}`), scopeKey: String(f.processInstanceKey) }]
+        : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      Number(f.processInstanceKey) >= 6000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "task" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  for (let i = 0; i < 31; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${6000 + i}`), `human h${i}'s open task was read`);
+});
+
+test("PR #1981 review: 50 agents' speculative PR reads never starve an 11th open human task", async () => {
+  const nodes: ResolvedNodeRef[] = [];
+  for (let i = 0; i < 50; i++) nodes.push({ id: `a${i}`, kind: "agent", element: `e${i}`, emits: [], dependsOn: [] });
+  for (let i = 0; i < 11; i++) nodes.push({ id: `h${i}`, kind: "human", element: `h${i}`, emits: [], dependsOn: [] } as unknown as ResolvedNodeRef);
+  const base = pagedEngine({ elements: [], variables: [] });
+  const cells = Array.from({ length: 11 }, (_, i) => ({ processInstanceKey: String(7000 + i), state: "ACTIVE" }));
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK ? (f.processDefinitionId === DELIVERY_HUMAN_PROCESS_ID ? cells : []) : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      Number(f.processInstanceKey) >= 7000
+        ? [{ name: "nodeElement", value: JSON.stringify(`h${Number(f.processInstanceKey) - 7000}`), scopeKey: String(f.processInstanceKey) }]
+        : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) =>
+      Number(f.processInstanceKey) >= 7000 ? [{ userTaskKey: `u${f.processInstanceKey}`, elementId: "task" }] : [],
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  for (let i = 0; i < 11; i++) assert.ok(read.userTasks.some((t) => t.userTaskKey === `u${7000 + i}`), `human h${i}'s open task was read`);
+});
+
+test("PR #1981 review: an active lock-drain child with no attributable nodeElement marks the view truncated", async () => {
+  const nodes: ResolvedNodeRef[] = [{ id: "n0", kind: "agent", element: "e0", emits: [], dependsOn: [] }];
+  const base = pagedEngine({ elements: [], variables: [] });
+  const engine = {
+    ...base,
+    searchProcessInstances: async (f: { parentProcessInstanceKey?: string; processDefinitionId?: string } = {}) =>
+      f.parentProcessInstanceKey === PIK
+        ? f.processDefinitionId === LOCK_DRAIN_GATE_PROCESS_ID
+          ? [{ processInstanceKey: "778", state: "ACTIVE" }]
+          : []
+        : [{ state: "ACTIVE" }],
+    searchVariables: async (f: { processInstanceKey?: string; scopeKey?: string; name?: string } = {}) =>
+      f.processInstanceKey === "778" ? [] : base.searchVariables(f),
+    searchUserTasks: async (f: { processInstanceKey?: string } = {}) => (f.processInstanceKey === "778" ? [{ userTaskKey: "u1", elementId: "lock-drain-escalation" }] : []),
+  };
+  const read = await readEngineFacts(engine, PIK, nodes);
+  assert.equal(read.truncated, true);
 });

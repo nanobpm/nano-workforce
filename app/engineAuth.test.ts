@@ -107,6 +107,27 @@ test("the main SDK client sends the CAMUNDA_TOKEN bearer (inverse drift: it used
   assert(seen.some((s) => s.path.endsWith("/topology") && s.auth === "Bearer tkn"), "SDK client sent the bearer");
 });
 
+test("an explicit env isolates the client from conflicting ambient CAMUNDA_* (deterministic)", async () => {
+  const saved = { ...process.env };
+  process.env.CAMUNDA_AUTH_STRATEGY = "OAUTH";
+  process.env.CAMUNDA_REST_ADDRESS = "http://ambient.invalid:1/v2";
+  // The two above are already overridden by the explicit config; this one is a key oca-js hydrates
+  // but nwf never sets, so it only stays out when the explicit env replaces process.env wholesale.
+  process.env.CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS = "not-a-number";
+  try {
+    seen.length = 0;
+    const { client, auth } = createAuthenticatedEngineClient({ restAddress: rest, transport: "rest", env: { CAMUNDA_TOKEN: "tkn" } });
+    assertEquals(auth.strategy, "BEARER");
+    await client.getTopology().catch(() => undefined);
+    const hits = seen.filter((s) => s.path.endsWith("/topology"));
+    assert(hits.length > 0, "request went to the explicit restAddress, not the ambient one");
+    assert(hits.every((s) => s.auth === "Bearer tkn"), "explicit bearer sent, no ambient OAUTH override");
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
+
 test("engineFetch / engineHeaders (the pollers' path): 401 without auth, 200 with", async () => {
   assertEquals((await engineFetch(`${rest}/jobs/search`, { method: "POST", body: "{}" }, { auth: none().auth })).status, 401);
   assertEquals((await engineFetch(`${rest}/jobs/search`, { method: "POST", body: "{}" }, { auth: basic().auth })).status, 200);

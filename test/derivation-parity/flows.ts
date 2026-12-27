@@ -133,6 +133,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("conformance", {
       jobType: "senior:conformance",
       prompt: { resourceId: "prompts/conformance.md", bindingType: "latest", append: "=conformanceDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
     w.task("record-conformance", {
       jobType: "pr.conformance-record",
@@ -172,6 +174,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("synthesize", {
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
     w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
     w.task("record", { jobType: "pr.retro-record" });
@@ -238,7 +242,7 @@ export const PORTS: readonly PortEntry[] = [
       "loop() always inserts an exclusive-gateway head " +
       "(task stays in=1); `gw-status` is one gateway with 4 heterogeneous-" +
       "condition out-edges (no switch/branch emits that); `gw-escalated` is one " +
-      "gateway that is at once a 7-way merge and a 2-way split. Awaits an " +
+      "gateway that is at once an 8-way merge and a 2-way split. Awaits an " +
       "arbitrary-graph / explicit-join (named-target) builder upstream in " +
       "@nanobpm/workflow (nano-ide) — a superset of the multi-start/end gap.",
   },
@@ -261,6 +265,10 @@ export const PORTS: readonly PortEntry[] = [
   {
     model: "issue-triage",
     blockedReason: `${MULTI_START_END_BLOCK} (issue-triage: 1 start, 3 ends; also an event-based gateway, which defineFlow cannot express)`,
+  },
+  {
+    model: "batch-plan",
+    blockedReason: `${MULTI_START_END_BLOCK} (batch-plan: 1 start, 2 ends)`,
   },
   {
     model: "implement-cell",
@@ -355,6 +363,14 @@ export const PORTS: readonly PortEntry[] = [
   {
     model: "issue-claim-gate",
     blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
+  },
+  {
+    model: "lock-drain-gate",
+    blockedReason:
+      "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +
+      "cell holding the human lock-drain-escalation user task (issue #1362), called by compiled " +
+      "delivery-graph agent steps through callActivity; not yet ported to a @nanobpm/workflow " +
+      "`defineFlow` with whole-model parity (its user-task assignment and ioMappings need a faithful port).",
   },
   {
     model: "wait-probe",

@@ -61,6 +61,7 @@
             <zeebe:linkedResource resourceId="prompts/trial-merge.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
           </zeebe:linkedResources>
           <zeebe:ioMapping>
+            <zeebe:input source="=null" target="resumeFromCheckpoint" />
             <zeebe:input source="=null" target="result" />
             <zeebe:input source="=null" target="conflicts" />
             <zeebe:input source="=null" target="failing" />

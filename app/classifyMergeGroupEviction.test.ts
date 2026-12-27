@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { PrState } from "./github.ts";
 import { classifyMergeGroupEviction, isWithdrawalReplay, RemovalReasonUnreadableError } from "./mergeStage.ts";
+import { isMergeGroupPending } from "./mergeGroupSkew.ts";
 
 const st = { headRefOid: "abc", mergeStateStatus: "BLOCKED", failingCheckNames: [], failingChecks: 0 } as unknown as PrState;
 
@@ -151,5 +152,24 @@ test("classifyMergeGroupEviction: a withdrawal recorded just before the manual-r
   };
   const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => MANUAL_EVENT);
   assertEquals(isWithdrawalReplay(out), true);
+  assertEquals(inserted.length, 0);
+});
+
+// PR #2007 review: a Mergify departure observed before a re-enqueue belongs to the previous attempt —
+// it must be deferred, never classified (its failing checks would re-arm a PR already back in the queue).
+test("classifyMergeGroupEviction: a Mergify departure made stale by a concurrent re-enqueue is deferred", async () => {
+  const before = [{ id: 1, outcome: "queued", detail: "enqueued", at: "2026-01-01T08:00:00Z" }];
+  const after = [...before, { id: 3, outcome: "queued", detail: "enqueued", at: "2026-01-01T08:11:00Z" }];
+  let reads = 0;
+  const inserted: unknown[] = [];
+  const data: any = { table: () => ({ find: async () => (reads++ === 0 ? before : after), insert: async (r: unknown) => void inserted.push(r) }) };
+  const departure = {
+    event: { reason: "FAILED_CHECKS", actorLogin: "mergify[bot]", actorType: "Bot", createdAt: "2026-01-01T08:10:00Z" },
+    checks: [{ name: "ci" }],
+    failedAlone: false,
+    ownDequeue: false,
+  } as any;
+  const out = await classifyMergeGroupEviction(data, { repo: "o/r", number: 1, pr_key: "o/r#1" }, st, "", async () => [], departure);
+  assertEquals(isMergeGroupPending(out), true);
   assertEquals(inserted.length, 0);
 });

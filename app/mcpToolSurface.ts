@@ -148,8 +148,11 @@ export const FRAMEWORK_TOOL_PREFIX = "urban_debug_";
  * individual commands behind a compute aggregate, agent-visible via d8ctl `compute executions`, so
  * not x-mcp excluded). Read/orient doors stay exposed per the x-mcp convention. Deliberate,
  * documented growth.
+ *
+ * RAISE PROVENANCE — 79 → 81 (issue 1291): batch dispatch, the stage-only `startBatch` door and its
+ * `getBatch` read (waves and edge reasons). Agents turn a set of issues into one staged graph with them.
  */
-export const MCP_TOOL_COUNT_BUDGET = 79;
+export const MCP_TOOL_COUNT_BUDGET = 81;
 
 /**
  * Hard CEILING on the serialized byte size of the full `tools/list` payload (the schema bytes a
@@ -288,8 +291,11 @@ export const MCP_TOOL_COUNT_BUDGET = 79;
  *
  * RAISE PROVENANCE — 115_000 → 116_200 (issue 1560): the read-only `listComputeExecutions` door
  * (see MCP_TOOL_COUNT_BUDGET). Measured 115,967 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 116_200 → 117_800 (issue 1291): the `startBatch` / `getBatch` doors (see
+ * MCP_TOOL_COUNT_BUDGET). Measured 117,561 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 116_200;
+export const MCP_SURFACE_BYTES_BUDGET = 117_800;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it

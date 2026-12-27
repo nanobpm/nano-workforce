@@ -307,6 +307,42 @@ test("#1139 applyAutoAccept: a COMPLETED acceptance replay is still fenced — a
   });
 });
 
+test("#1139 applyAutoAccept: a COMPLETED replay superseded while its queued ledger write waits is not carried forward (PR #2022 review)", async () => {
+  await withData(async (data) => {
+    await seedPr(data, 7, { status: "waiting_merge" });
+    const { gh, calls } = fakeGithub();
+    const ok = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => true });
+    assertEquals(ok.decision, "accept");
+    // The entry fence passes; ownership moves while the queued decision write waits.
+    let checks = 0;
+    const stale = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => ++checks < 2 });
+    assertEquals([stale.decision, stale.category], ["escalate", "superseded"]);
+    assertEquals(calls, { issues: 1, comments: 1 });
+  });
+});
+
+for (const commentExists of [true, false]) {
+  test(`#1139 applyAutoAccept: a job superseded while its queued comment stamp waits records no acceptance (comment ${commentExists ? "already on the PR" : "just posted"}, PR #2022 review)`, async () => {
+    await withData(async (data) => {
+      await seedPr(data, 7, { status: "waiting_merge" });
+      const { gh } = fakeGithub();
+      gh.hasCommentWithMarker = async () => commentExists;
+      // Ownership moves during the stamp: every fence before it passes, any fence after it fails.
+      const stamped = () => Number(readAutoAcceptDecision(data, ctx.prKey, ctx.head)?.comment_posted) === 1;
+      const accepted = async () =>
+        (await data.table("merges", "id").find({ pr_key: ctx.prKey })).filter((r) => String(r.outcome) === "assessment-accepted").length;
+      const out = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => !stamped() });
+      assertEquals(stamped(), true, "the run reached the stamp");
+      assertEquals([out.decision, out.category], ["escalate", "superseded"]);
+      assertEquals(await accepted(), 0, "no acceptance recorded");
+      // The current owner's delivery completes it from the stamped row.
+      const ok = await applyAutoAccept(data, gh, { ...ctx, stillCurrent: async () => true });
+      assertEquals(ok.decision, "accept");
+      assertEquals(await accepted(), 1);
+    });
+  });
+}
+
 test("#1139 ownsRunLive: authorisation requires a POSITIVE, live owner match (fails closed on missing identity)", async () => {
   await withData(async (data) => {
     const app = { data };

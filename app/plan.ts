@@ -1162,7 +1162,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     // task's interrupting timer boundary evaluates `=agentSlaTimeout` at timer creation, so a hung
     // or looping agent escalates to a human instead of parking forever.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
-    // Issue #1336: the implement job (`senior:feature`) per-type budget (default PT3H), mapped into
+    // Issue #1336: the implement job (`senior:feature`) per-type budget (default PT6H), mapped into
     // each slice's implement-cell `agentSlaTimeout` by plan-fanout.bpmn.
     implementAgentSlaTimeout: IMPLEMENT_SLA.timeout,
     implementAgentSlaSource: IMPLEMENT_SLA.source,

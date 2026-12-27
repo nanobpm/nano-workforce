@@ -53,6 +53,7 @@
           <zeebe:linkedResource resourceId="prompts/issue-labelling.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=null" target="friction" />
           <zeebe:input source="=candidates" target="candidates" />
           <zeebe:input source="=candidates" target="guardCandidates" />

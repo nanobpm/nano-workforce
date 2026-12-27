@@ -5,12 +5,16 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
-import { bindSubmitterProcess, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
+import { operatorSubjectOf } from "./identity.ts";
+import { bindSubmitterProcess, declaredSubmitterOf, withDeclaredAgent, enrollmentRepoRefusal, ownerlessOwnership, persistSubmitterBeforeLaunch, rebindSubmitter, recordSubmitter, recordedOwnership, stagedRun, submitterOf } from "./identity.ts";
 
 function fakeData(): DataLayer {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../db/migrations/292_run_submitters.sql", import.meta.url), "utf8"));
   db.exec(readFileSync(new URL("../db/migrations/293_run_submitters_authorized_repos.sql", import.meta.url), "utf8"));
+  // Issue #2024: 300's run_submitters column (its other DDL targets tables this fake does not model).
+  const m300 = readFileSync(new URL("../db/migrations/300_declared_agent.sql", import.meta.url), "utf8");
+  for (const stmt of m300.split("\n").filter((l) => l.startsWith("ALTER TABLE run_submitters"))) db.exec(stmt);
   const layer = {
     source: () => ({
       db: {
@@ -137,4 +141,25 @@ test("issue #1940 review: a machine dispatch of a user-staged revision keeps the
   assertEquals(enrollmentRepoRefusal(read, "acme/api#3", "acme/api"), null);
   // Without the exemption the same assignee with no scope fails closed.
   assertEquals(typeof enrollmentRepoRefusal({ ...read, repoScopeExempt: false }, "acme/api#3", "acme/api"), "string");
+});
+
+test("issue #2024: the declared agent is stored beside the submitter and cleared by a fresh ownerless launch", async () => {
+  const data = fakeData();
+  const run = { kind: "pr" as const, subjectKey: "acme/api#3", processKey: "1" };
+  await recordSubmitter(data, run, withDeclaredAgent(owner("alice"), "nano-coder:a"));
+  assertEquals(submitterOf(data, run), "alice");
+  assertEquals(declaredSubmitterOf(data, run), "nano-coder:a");
+  await recordSubmitter(data, { ...run, processKey: "2" }, ownerlessOwnership("acme/api"));
+  assertEquals(declaredSubmitterOf(data, { kind: "pr", subjectKey: "acme/api#3" }), null);
+});
+
+test("operatorSubjectOf picks the tracked aggregate's OWN key by table (issue #2024)", () => {
+  // A feature row also carries the PR it produced: the cancel is the feature's, not the PR's.
+  assertEquals(operatorSubjectOf("feature_runs", { feature_key: "o/r#7", pr_key: "o/r#9" }, "PI-1"), { kind: "feature_runs", key: "o/r#7" });
+  assertEquals(operatorSubjectOf("pull_requests", { pr_key: "o/r#9" }, "PI-1"), { kind: "pull_requests", key: "o/r#9" });
+  assertEquals(operatorSubjectOf("delivery_graph_runs", { run_key: "o/r#1" }, "PI-1"), { kind: "delivery_graph_runs", key: "o/r#1" });
+  assertEquals(operatorSubjectOf("plans", { plan_key: "o/r#3" }, "PI-1"), { kind: "plans", key: "o/r#3" });
+  // No tracked record, or one with no own-key column: the bare engine instance.
+  assertEquals(operatorSubjectOf(undefined, undefined, "PI-1"), { kind: "instance", key: "PI-1" });
+  assertEquals(operatorSubjectOf("triage_runs", { pr_key: "o/r#9" }, "PI-1"), { kind: "instance", key: "PI-1" });
 });

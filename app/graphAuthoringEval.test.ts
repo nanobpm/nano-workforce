@@ -4,6 +4,8 @@
 // dispatches, dispatch, missing preview, wrong topology, invalid staging, duplicate work, a skipped
 // existing-work check, the wrong door, a missing handoff and an unknown command. No live model, no
 // network: intent bodies are re-planned through the pure `planIssueIntent`.
+// The quoted digests hash the compiled BPMN, so any output change in `deliveryGraphCompiler.ts` must
+// refresh them. Naming that file here also makes `scripts/check.sh` select this test for such a change.
 import { afterEach, beforeEach, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { graphStepMismatch, hasReviewPointer, loadEvalSuite, resolveTool, scoreAll, scoreTranscript, summarize } from "./graphAuthoringEval.ts";

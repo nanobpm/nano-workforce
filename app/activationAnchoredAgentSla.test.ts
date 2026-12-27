@@ -115,3 +115,51 @@ for (const site of SITES) {
     assert(taken(engine).some((f) => f.startsWith(site.boundaryFlow)), "the starved verdict fires the SLA boundary");
   });
 }
+
+// Issue #891: the WIP checkpoint of a cancelled implement run reaches the next one, and no run after that.
+// Issue #2039: the ref is re-checked first, and a run whose ref is gone starts fresh.
+for (const [name, exists] of [["resumes from the cancelled run's WIP checkpoint (#891)", true], ["starts fresh when that checkpoint's ref is gone (#2039)", false]] as const) test(`implement-cell: a retry after an expired budget ${name}`, async () => {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  // The human answers at once: a stub of the called escalation cell.
+  const escalation = `<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="t">
+    <bpmn:process id="human-escalation" isExecutable="true"><bpmn:startEvent id="s"/><bpmn:serviceTask id="a"><bpmn:extensionElements><zeebe:taskDefinition type="stub.answer"/></bpmn:extensionElements></bpmn:serviceTask><bpmn:endEvent id="e"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="a"/><bpmn:sequenceFlow id="f2" sourceRef="a" targetRef="e"/></bpmn:process></bpmn:definitions>`;
+  await engine.deployResources([
+    { name: "implement-cell.bpmn", content: readFileSync("resources/processes/implement-cell.bpmn", "utf8"), contentType: "text/xml" },
+    { name: "human-escalation.bpmn", content: escalation, contentType: "text/xml" },
+  ]);
+  const ref = "refs/nano/wip/42";
+  let expired = true;
+  let answers = 0;
+  for (const type of ["pr.slice-branch", "pr.capture-friction", "pr.detect-prerequisite", "pr.reconcile-implement", "pr.record-feature-escalation", "pr.record-feature-implementing"]) {
+    await engine.registerWorker(type, () => ({}));
+  }
+  await engine.registerWorker("pr.agent-sla-check", () => ({ agentSlaExpired: expired, agentSlaReason: "", agentSlaCheckpoint: expired ? ref : null }));
+  const verified: unknown[] = [];
+  await engine.registerWorker("pr.verify-checkpoint", (job) => {
+    const v = (job as { variables: Vars }).variables;
+    verified.push([v.checkpoint, v.watchedElement]);
+    return { verifiedCheckpoint: exists ? v.checkpoint : null };
+  });
+  await engine.registerWorker("stub.answer", () => {
+    answers++;
+    return { resolution: answers < 3 ? "answer" : "abandon", answer: "go on" };
+  });
+  await engine.createInstance({
+    processDefinitionId: "implement-cell",
+    awaitCompletion: false,
+    variables: { agentSlaTimeout: "PT6H", escalationSlaTimeout: "PT24H", task: { id: "t", prompt: "p" }, repo: "o/r", issue: "o/r#1" },
+  });
+  await engine.advanceTime(CHECK_MS + 1);
+  assertEquals(answers, 1, `the expired budget escalated (${taken(engine).join(", ")})`);
+  expired = false;
+  const seen: unknown[] = [];
+  await engine.registerWorker("senior:feature", (job) => {
+    seen.push((job as { variables: Vars }).variables.resumeFromCheckpoint);
+    return { status: "escalated", question: "?" };
+  });
+  await engine.drain();
+  assertEquals(seen, [exists ? ref : null, null], "only the resumed run gets the checkpoint, and only while its ref exists");
+  assertEquals(verified, [[ref, "implement-task"]], "only a run that resumes is checked");
+});

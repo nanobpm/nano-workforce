@@ -7,12 +7,13 @@
 // the Unmanaged PRs page's Adopt row action posts here, and the page runtime cannot attach the header.
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
-import { admitSubmitter } from "../app/identity.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
+import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
 import { adoptUnmanagedPr, defaultAdoptHeadReader, defaultAdoptMergedReader } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("adoptPr", async ({ body, caller }, app) => {
+export default defineOperation("adoptPr", async ({ body, caller, req }, app) => {
   const parsed = parsePr(body?.pr);
   if (!parsed) return { status: 400, body: { error: "could not parse PR (use owner/repo#123 or a PR URL)" } };
   const autoMerge = body && "autoMerge" in body ? body.autoMerge : undefined;
@@ -23,7 +24,7 @@ export default defineOperation("adoptPr", async ({ body, caller }, app) => {
   // caller recorded as the run's submitter / escalation owner (auth off → unchanged).
   const access = await admitSubmitter(caller, parsed.repo);
   if (!access.ok) return { status: access.status, body: access.body };
-  const result = await adoptUnmanagedPr(app.data, app.engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, false, access.ownership);
+  const result = await adoptUnmanagedPr(app.data, app.engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, false, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log)));
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
   app.log.info("unmanaged PR adopted", { prKey: parsed.prKey, alreadyRunning });
   return { status: 202, body: withProcessInstanceKey(result) };

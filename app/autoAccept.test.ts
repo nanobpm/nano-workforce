@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
+import { serialTx } from "./serialTx.ts";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
@@ -247,6 +249,73 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 1);
     assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
     assertEquals(started, ["o/r#901@main:true"]);
+  });
+});
+
+test("#2021 an auto-accept dispatch stamp survives another handler's rolled-back transaction", async () => {
+  for (const fails of [false, true]) {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      await applyAutoAccept(data, gh, ctx);
+      await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+      let other: { done: Promise<void> } | undefined;
+      const deps = {
+        async start() {
+          other = await openRolledBackTx(data);
+          if (fails) throw new Error("HTTP 502");
+        },
+        log() {},
+      };
+      assertEquals(await pollAutoAcceptFollowUps(data, deps), fails ? 0 : 1);
+      await other?.done;
+      const row = data.source().db.all<{ d: string | null; n: number | null }>("SELECT dispatched_at AS d, dispatch_attempts AS n FROM auto_accept_decisions")[0];
+      assertEquals([row?.d != null, Number(row?.n ?? 0)], fails ? [false, 1] : [true, 0]);
+    });
+  }
+});
+
+for (const hook of ["findIssueByMarker", "createIssue"] as const) {
+  test(`PR #2022 review: a foreign tx rolled back during ${hook} loses no auto-accept ledger write`, async () => {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      let other: { done: Promise<void> } | undefined;
+      const inner = gh[hook].bind(gh) as (...a: unknown[]) => Promise<unknown>;
+      (gh as unknown as Record<string, unknown>)[hook] = async (...a: unknown[]) => {
+        other = await openRolledBackTx(data, 50);
+        return inner(...a);
+      };
+      await applyAutoAccept(data, gh, ctx);
+      await other?.done;
+      const row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+      assertEquals([row?.decision, Number(row?.comment_posted), row?.followup_issue != null], ["accept", 1, true]);
+      const deferred = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM deferred_followups")[0];
+      assertEquals(Number(deferred?.n), 1);
+    });
+  });
+}
+
+test("PR #2022 review: a candidate stamped only by another handler's rolled-back tx is never dispatched", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 0");
+    const started: string[] = [];
+    let done: Promise<void> = Promise.resolve();
+    await new Promise<void>((opened) => {
+      done = serialTx(data.open(), async () => {
+        data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 1");
+        opened();
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+        throw new Error("rolled back");
+      }).catch(() => {});
+    });
+    const dispatched = await pollAutoAcceptFollowUps(data, { async start(ref: string) { started.push(ref); } });
+    await done;
+    assertEquals([dispatched, started], [0, []]);
   });
 });
 

@@ -45,6 +45,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  externalAgentTasksInheritingCheckpoint,
   missingExternalMarkerAgentTaskTypes,
   promptBearingTaskTypes,
 } from "../app/agentic/vocab/job-types.ts";
@@ -80,6 +81,10 @@ export interface AgentDefinitionCheckResult {
   agentTypes: string[];
 }
 
+const inheritingMessage = (ids: readonly string[]): string =>
+  `agent task(s) ${ids.join(", ")} need their own <zeebe:input … target="resumeFromCheckpoint" /> (source "=null", or the ` +
+  "task's own checkpoint variable): without it they inherit an earlier run's checkpoint from the process scope (issue #2039)";
+
 /** One hand-authored BPMN document to scan: its path (relative to `resources/processes`) and XML. */
 export interface AuthoredDoc {
   file: string;
@@ -110,6 +115,8 @@ export function checkAuthoredProcesses(docs: readonly AuthoredDoc[] = authoredDo
           `durable AgentInstance/transcript for it, issue #745/#884)`,
       );
     }
+    const inheriting = externalAgentTasksInheritingCheckpoint(xml);
+    if (inheriting.length > 0) errors.push(`resources/processes/${file}: ${inheritingMessage(inheriting)}`);
   }
   if (agentTypes.size === 0) {
     errors.push("no prompt-bearing agent task found in resources/processes — the scanner matched nothing, so it would pass " +
@@ -151,6 +158,8 @@ export async function checkCompiledOutput(): Promise<AgentDefinitionCheckResult>
         "prompt-less one, issue #884)",
     );
   }
+  const inheriting = externalAgentTasksInheritingCheckpoint(r.bpmn);
+  if (inheriting.length > 0) errors.push(`compiled delivery-graph: ${inheritingMessage(inheriting)}`);
   // Sanity: the prompt-less probe cell really compiled into the output (the type-keyed scan is not
   // vacuously green over a graph that lost its prompt-less cell).
   if (!r.bpmn.includes(`type="${PROMPTLESS_PROBE_JOB_TYPE}"`)) {

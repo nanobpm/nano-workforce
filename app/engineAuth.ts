@@ -132,8 +132,14 @@ export function engineClientConfig(opts: EngineClientOptions): Record<string, st
 /** Build THE engine SDK client with auth resolved from the environment, plus its header provider. */
 export function createAuthenticatedEngineClient(opts: EngineClientOptions): { client: SdkClient; auth: EngineAuth } {
   const strategy = resolveEngineAuthStrategy(opts.env ?? process.env);
+  // An explicit `opts.env` is the WHOLE environment: hand it to oca-js too, or it hydrates from
+  // process.env and a host's ambient CAMUNDA_* values leak into (and break) the derived config.
   const client = decrementRetriesOnFail(
-    createCamundaClient(opts.fetch ? { config: engineClientConfig(opts), fetch: opts.fetch } : { config: engineClientConfig(opts) }),
+    createCamundaClient({
+      config: engineClientConfig(opts),
+      ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    }),
   );
   const auth: EngineAuth = {
     strategy,

@@ -1372,7 +1372,7 @@ async function startFeatureSerialized(
     // is persisted on `run_agent_sla` (shown on the feature page, named in the SLA escalation).
     agentSlaTimeout: agentSla.timeout,
     agentSlaSource: agentSla.source,
-    // Issue #1336: the implement job (`senior:feature`) gets its own per-type budget (default PT3H)
+    // Issue #1336: the implement job (`senior:feature`) gets its own per-type budget (default PT6H)
     // unless the run's budget is explicit or label-driven. feature.bpmn maps it into the
     // implement-cell's `agentSlaTimeout`; every other boundary keeps reading `agentSlaTimeout`.
     implementAgentSlaTimeout: implementSla.timeout,

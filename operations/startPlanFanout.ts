@@ -12,12 +12,13 @@
 
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
-import { admitSubmitter } from "../app/identity.ts";
+import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
-export default defineOperation("startPlanFanout", async ({ body, caller }, app) => {
+export default defineOperation("startPlanFanout", async ({ body, caller, req }, app) => {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -72,7 +73,7 @@ export default defineOperation("startPlanFanout", async ({ body, caller }, app) 
     return { status: 400, body: { error: "autoMerge must be a boolean (true or false)" } };
   }
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
-  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: admitted.ownership });
+  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,

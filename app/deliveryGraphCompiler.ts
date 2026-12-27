@@ -39,6 +39,7 @@ import { CONVERGE_MERGE_TARGET, CONVERGE_TARGET, isConvergeTarget, MERGE_MAIN_TA
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
   AGENT_RESULT_LOCAL_VARS,
+  AGENT_RESUME_CHECKPOINT_VAR,
   analyzeExclusiveTopology,
   CONNECTOR_CELL_INPUT_VARS,
   CONNECTOR_RESULT_LOCAL_VARS,
@@ -67,8 +68,10 @@ import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_
 // (PR #863 review). Re-exported here so existing `./deliveryGraphCompiler.ts` consumers keep resolving it.
 import { redactFreeText } from "./redactText.ts";
 import { AGENT_TASK_NS } from "./repoEnvelope.ts";
+import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
 import { LOCK_GRANTED_MESSAGE } from "./repoLockStore.ts";
 import { isoDuration } from "./reviewWait.ts";
+import { PUSH_EVIDENCE_ATTEMPT_VAR } from "./supervisorPushBridge.ts";
 
 export { redactFreeText };
 
@@ -392,17 +395,18 @@ const NODE_INPUTS_PREFLIGHT_VAR = "nodeInputsPresent";
  * present, else a FEEL `assert` failure — an input-mapping incident on the node whose message names the
  * cause and the fix, instead of a node that runs with null config and escalates with no explanation. */
 export function nodeInputsPreflightFeel(el: string): string {
+  return `=${nodeInputsAssertExpr(el)}`;
+}
+
+/** The bare FEEL `assert(…)` behind {@link nodeInputsPreflightFeel}, for embedding in a larger expression
+ * (a gateway condition has no input mapping to carry the preflight). */
+function nodeInputsAssertExpr(el: string): string {
   const present = `is defined(nodeInputs) and nodeInputs != null and is defined(nodeInputs.${el}) and nodeInputs.${el} != null`;
   const cause =
     `delivery-graph node ${el}: its runner-seeded config nodeInputs.${el} is missing from the process ` +
-    "instance (lost root variables?). Restore the instance's root variables (nodeInputs), then RE-ENTER " +
-    "the node's sub-process from OUTSIDE (relaunch/re-enter the node) so its subProcess input mappings " +
-    "re-evaluate against the restored config. Do NOT only resolve this incident, and do NOT use this " +
-    "node's in-subprocess \"Retry this step\" loop: resolving re-evaluates just this leaf's inputs, and " +
-    "the retry loop goes straight back to the inner service task — neither re-runs the subProcess entry " +
-    "mappings, so the subProcess-seeded config (prompt/appendPrompt/nodeTimeout, connector " +
-    "target/payload/dedupeKey) stays null and the job would run unconfigured.";
-  return `=assert(true, ${present}, ${feelStr(cause)})`;
+    "instance (lost root variables?). Restore the instance's root variables (nodeInputs), then resolve " +
+    "this incident: the parked element re-evaluates its inputs from the restored config and continues.";
+  return `assert(true, ${present}, ${feelStr(cause)})`;
 }
 
 /** A distinctive infix stamped into the compiler-generated resume-validity flag variable ({@link
@@ -1984,6 +1988,17 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     return `=if (is defined(${perNode}) and ${perNode} != null) then ${perNode} else (if (is defined(runNodeTimeout) and runNodeTimeout != null) then runNodeTimeout else ${feelStr(DELIVERY_NODE_DEFAULT_TIMEOUT)})`;
   };
 
+  // Preflight guard (issue #866): the node body is configured from the runner-seeded root
+  // `nodeInputs.<el>`. If that seed is missing (lost root variables), every `cfg(...)` below would
+  // silently evaluate to null and the job would run BLIND. A FEEL `assert` as the FIRST subProcess input
+  // fails the sub-process ACTIVATION instead: Camunda parity — the element parks `activating` on an
+  // io-mapping incident with no job, and resolving it (after restoring the variables) re-evaluates ALL
+  // of the subProcess's input mappings and then enters the body, so one resolve restores the whole node
+  // config. Agent and connector nodes (the job-backed kinds) carry it.
+  if (node.kind === "agent" || node.kind === "connector") {
+    inputs.push({ source: nodeInputsPreflightFeel(el), target: NODE_INPUTS_PREFLIGHT_VAR });
+  }
+
   switch (node.kind) {
     case "agent":
       inputs.push({ source: cfg("jobType"), target: "jobType" });
@@ -2485,6 +2500,9 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
  * task type implement-cell.bpmn's `capture-friction` step runs; compiled agent cells get one too (#1104). */
 export const CAPTURE_FRICTION_JOB_TYPE = "pr.capture-friction";
 
+/** The host job type that re-checks a WIP checkpoint before a resumed agent gets it (issue #2039). */
+export const VERIFY_CHECKPOINT_JOB_TYPE = "pr.verify-checkpoint";
+
 /** Issue #1201: the post-push PR create/adopt step lowered ahead of the producer gate of every agent
  * cell that must hand a PR onward (see {@link prReconcileLines}). */
 export const PR_RECONCILE_JOB_TYPE = "pr.reconcile-delivery-pr";
@@ -2504,7 +2522,7 @@ export function needsPrReconcile(requiredEmits: readonly DeliveryFact[], hasEnro
  * adopted or opened, and the contract-met flag is RE-EVALUATED over the reconciled result — so a
  * delivered cell no longer escalates after a successful supervisor push. Reuses the implement-cell
  * reconcile's canonical pieces (app/deliveryPrReconcile.ts). */
-function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, continuedVar?: string): string[] {
+function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing: string, attemptTag: string, continuedVar?: string): string[] {
   const inputs = PR_RECONCILE_FIELDS.map((f) => {
     const target = `prReconcile${f[0].toUpperCase()}${f.slice(1)}`;
     return `            <zeebe:input ${attr("source", `="${PR_RECONCILE_PLACEHOLDER}.${f}:${nodeId}"`)} target="${target}" />`;
@@ -2521,6 +2539,8 @@ function prReconcileLines(el: string, nodeId: string, incoming: string, outgoing
     "          <zeebe:ioMapping>",
     ...inputs,
     `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="prReconcileNode" />`,
+    // Issue #1323: the CURRENT work attempt, so the worker reads that attempt's push envelope only.
+    `            <zeebe:input ${attr("source", attemptTag)} target="prReconcileAttempt" />`,
     // An operator Continue re-entering the reconcile adopts an existing remote PR (issue #1201 review).
     ...(continuedVar !== undefined
       ? [`            <zeebe:input ${attr("source", `=is defined(${continuedVar}) and ${continuedVar} = true`)} target="prReconcileContinued" />`]
@@ -2574,6 +2594,11 @@ function serviceBodyLines(
   // gateway reads, so the producer could never pass (issue #863 review, thread r4199435326).
   const reservedFlagTargets = nodeEmits.map((f) => factSourceVar(kind, f));
   const contractMetVar = nodeControlVar(el, "contractMet", reservedFlagTargets);
+  const slaCheckpointVar = nodeControlVar(el, "slaCheckpoint", reservedFlagTargets);
+  // Issue #1323: `<el>_slaArm` (the only way into `<el>_work`) increments this on every entry, so
+  // `<el>#<n>` names one agent-task attempt, including one cancelled by the work SLA.
+  const workAttemptVar = nodeControlVar(el, "workAttempt", reservedFlagTargets);
+  const attemptTag = `=${feelStr(`${el}#`)} + string(${workAttemptVar})`;
   const taskExt = [
     "        <bpmn:extensionElements>",
     `          <zeebe:taskDefinition ${taskDefAttr} />`,
@@ -2601,26 +2626,6 @@ function serviceBodyLines(
     ...(taskProps.length > 0 ? ["          <zeebe:properties>", ...taskProps, "          </zeebe:properties>"] : []),
     ...taskHeaders,
     "          <zeebe:ioMapping>",
-    // Preflight guard: the node body is configured from the runner-seeded root `nodeInputs.<el>`. If that
-    // seed is missing (lost root variables — nano-bpm#1331 wiped them on 171774/171309), every `cfg(...)`
-    // on the subProcess silently evaluated to null and the agent ran BLIND (no prompt/timeout), reporting
-    // `blocked` into an unexplained producer-contract escalation. Fail LOUD instead: a FEEL `assert` makes
-    // this input raise an incident naming the cause, BEFORE a job exists; once the root variables are
-    // restored, resolving the incident re-applies the inputs and the job is created. It sits on the inner
-    // LEAF task, not the subProcess: a leaf input incident parks the token on every engine (#946), whereas
-    // a subProcess input incident was completed past its body by the drain sweep (nano-bpm#1334).
-    // KNOWN LIMITATION (fail-loud-only, nano-workforce#866): resolving this incident re-evaluates ONLY
-    // this leaf's inputs — the subProcess-level config mappings (prompt/appendPrompt/nodeTimeout,
-    // connector target/payload/dedupeKey) ran ONCE at subProcess entry and are NOT re-mapped on resolve.
-    // The in-subprocess "Retry this step" loop does NOT help either: it loops directly back to the inner
-    // service task (to reset the node-local scratch), bypassing the subProcess entry mappings, so it too
-    // leaves the config null. Recovery therefore requires re-entering the sub-process from OUTSIDE —
-    // relaunch/re-enter the node so its subProcess input mappings re-evaluate against the restored
-    // `nodeInputs` — not merely resolving the incident or using "Retry this step". The incident message
-    // says so. The correct fix is to run this check at sub-process ENTRY — Camunda parity, where a failed
-    // sub-process input mapping parks in `activating` and resolving re-evaluates ALL inputs — which
-    // nano-bpm#1336 restores; until then we fail loud here rather than risk the #1334 drain-past.
-    `            <zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     // Issue #1029: an agent task's job RESULT must reach the node scope EXPLICITLY. Under Zeebe-parity
     // semantics a task that declares ANY output mapping (the contract gate below) keeps its job
     // variables TASK-LOCAL and propagates only the mapped outputs — so on the production engine the
@@ -2629,6 +2634,17 @@ function serviceBodyLines(
     // node-local result var + declared emit source out of the task (guarded → null when omitted),
     // so the result reaches the node scope regardless of the engine's propagation default. `pr` is
     // normalised to `owner/repo#N` (a PR URL is accepted) — the ONE canonical form the fact carries.
+    // Issue #891: a Retry after an expired budget resumes from the cancelled run's WIP checkpoint; a run
+    // that reports a result clears it.
+    ...(kind === "agent"
+      ? [
+        `            <zeebe:input ${attr("source", `=if (is defined(${slaCheckpointVar})) then ${slaCheckpointVar} else null`)} target="${AGENT_RESUME_CHECKPOINT_VAR}" />`,
+        // Issue #1323: tag this attempt's task scope, so the `<el>_prr` reconcile (which carries the same
+        // tag) reads exactly this attempt's supervisor push envelope (app/supervisorPushBridge.ts).
+        `            <zeebe:input ${attr("source", attemptTag)} target="${PUSH_EVIDENCE_ATTEMPT_VAR}" />`,
+        `            <zeebe:output source="=null" target="${slaCheckpointVar}" />`,
+      ]
+      : []),
     ...(kind === "agent" ? agentResultOutputLines(nodeEmits.map((f) => factSourceVar(kind, f)), contractMetVar) : []),
     ...(contractGate !== undefined
       ? [`            <zeebe:output ${attr("source", agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null))} target="${contractMetVar}" />`]
@@ -2704,7 +2720,7 @@ function serviceBodyLines(
       reservedTargets: reservedFlagTargets,
     },
   );
-  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => kind === "connector" ? connectorCellCallLines(el, taskName, taskExt, nodeEmits, incoming, outgoing, indent) : [
+  const taskLines = (incoming: readonly string[], outgoing: string, indent: string) => kind === "connector" ? connectorCellCallLines(el, taskName, nodeEmits, incoming, outgoing, indent) : [
     `${indent}<bpmn:serviceTask id="${el}_task" name="${escapeXml(taskName)}">`,
     ...taskExt.map((l) => indent.slice(6) + l),
     ...incoming.map((id) => `${indent}  <bpmn:incoming>${id}</bpmn:incoming>`),
@@ -2726,9 +2742,14 @@ function serviceBodyLines(
         "        <bpmn:extensionElements>",
         "          <zeebe:ioMapping>",
         `            <zeebe:output source="=false" target="${slaExpiredVar}" />`,
+        // Every path into work holds the lock, so a prior claim/lock-drain cancel is cleared HERE (PR #1981
+        // review): a later Retry must not re-enter the lock wait for a step that already holds the repo.
+        `            <zeebe:output source="=false" target="${nodeControlVar(el, "claimCancelled", reservedFlagTargets)}" />`,
+        `            <zeebe:output ${attr("source", `=if (is defined(${workAttemptVar}) and ${workAttemptVar} != null) then ${workAttemptVar} + 1 else 1`)} target="${workAttemptVar}" />`,
         "          </zeebe:ioMapping>",
         "        </bpmn:extensionElements>",
         `        <bpmn:incoming>${el}_lk</bpmn:incoming>`,
+        `        <bpmn:incoming>${el}_ldReGo</bpmn:incoming>`,
         `        <bpmn:incoming>${el}_rtSla</bpmn:incoming>`,
         `        <bpmn:outgoing>${el}_a0</bpmn:outgoing>`,
         "      </bpmn:intermediateThrowEvent>",
@@ -2741,7 +2762,8 @@ function serviceBodyLines(
         // most ONE `pr.agent-sla-check` job can ever be pending: a queued/incidented check holds the
         // loop's single token and no further timer is armed until it completes.
         `        <bpmn:parallelGateway id="${el}_wfork"><bpmn:incoming>${el}_wf</bpmn:incoming><bpmn:outgoing>${el}_w0</bpmn:outgoing><bpmn:outgoing>${el}_wl</bpmn:outgoing><bpmn:outgoing>${el}_wq</bpmn:outgoing></bpmn:parallelGateway>`,
-        ...taskLines([`${el}_w0`], `${el}_w1`, "        "),
+        ...checkpointVerifyLines(el, slaCheckpointVar),
+        ...taskLines([`${el}_cpNone`, `${el}_cpOk`], `${el}_w1`, "        "),
                 // TERMINATE (scoped to `<el>_work`): the agent's completion must cancel any still-pending SLA
         // check (queued/incidented `pr.agent-sla-check` job), or its live token would keep `<el>_work`
         // open — blocking the contract gate and possibly escalating already-finished work.
@@ -2750,7 +2772,7 @@ function serviceBodyLines(
         ...agentQueueWaitLines(el, nodeId, descriptor, taskName, reservedFlagTargets),
         `  ${flow(`${el}_wf`, `${el}_wstart`, `${el}_wfork`)}`,
         `  ${flow(`${el}_wl`, `${el}_wfork`, `${el}_slaCell`)}`,
-        `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_task`)}`,
+        `  ${flow(`${el}_w0`, `${el}_wfork`, `${el}_cpGw`)}`,
         `  ${flow(`${el}_w1`, `${el}_task`, `${el}_wend`)}`,
         "      </bpmn:subProcess>",
         `      <bpmn:boundaryEvent id="${el}_slaBe" name="Work SLA elapsed" attachedToRef="${el}_work">`,
@@ -2870,7 +2892,7 @@ function serviceBodyLines(
           "      </bpmn:exclusiveGateway>",
           `      <bpmn:sequenceFlow id="${el}_wp" name="reconcile" sourceRef="${el}_prg" targetRef="${el}_prr"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prReconcileWhen)}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
           flow(`${el}_wn`, `${el}_prg`, `${el}_gate`),
-          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, contractRecheck ? continuedVar : undefined),
+          ...prReconcileLines(el, nodeId, `${el}_wp`, `${el}_wr`, attemptTag, contractRecheck ? continuedVar : undefined),
           flow(`${el}_wr`, `${el}_prr`, `${el}_gate`),
         ]
       : []),
@@ -2890,7 +2912,7 @@ function serviceBodyLines(
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
     ...agentClaimLines(el, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
-    ...agentLockAcquireLines(el, reservedFlagTargets),
+    ...agentLockAcquireLines(el, nodeId, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
@@ -3021,6 +3043,8 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_clNo</bpmn:incoming>`,
+    // Issue #1362: a lock-drain abandon skips the step through the SAME skip-contract evaluation.
+    `        <bpmn:incoming>${el}_ldSkip</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_clCt</bpmn:outgoing>`,
     "      </bpmn:intermediateThrowEvent>",
     flow(`${el}_clCt`, `${el}_clSkipCt`, `${el}_gate`),
@@ -3059,10 +3083,12 @@ export function agentLockNeededFeel(el: string): string {
 
 /** FEEL: whether agent step `el` releases its repo lock at its OWN end — it holds one and was not
  * seeded `holdToEnd` (a step feeding a downstream converge connector keeps the hold until the graph's
- * terminal reconciliation, so the repo is never holder-less before the connector enrolls the PR). */
+ * terminal reconciliation, so the repo is never holder-less before the connector enrolls the PR). The gate
+ * is reached after the agent's work, so it re-asserts `nodeInputs` (PR #2019 review): a config lost
+ * meanwhile parks here on an incident instead of reading as "no lock held" and leaking the hold. */
 export function agentLockReleaseFeel(el: string): string {
   const lock = `nodeInputs.${el}.lock`;
-  return `=if (is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then (if (is defined(${lock}.holdToEnd) and ${lock}.holdToEnd = true) then false else true) else false`;
+  return `=if (${nodeInputsAssertExpr(el)} and is defined(${lock}) and ${lock} != null and is defined(${lock}.repo) and ${lock}.repo != null) then (if (is defined(${lock}.holdToEnd) and ${lock}.holdToEnd = true) then false else true) else false`;
 }
 
 /** The node-local lock inputs (`featureKey`/`repo`/`lockMode`) the lock workers and the `lock-granted`
@@ -3072,6 +3098,10 @@ export function agentLockReleaseFeel(el: string): string {
 function agentLockInputLines(el: string, indent: string): string[] {
   const lock = `nodeInputs.${el}.lock`;
   return [
+    // PR #2019 review (#866): every lock scope reads `nodeInputs.<el>.lock`, and a missing one reads as
+    // "no lock needed" — an unlocked agent (acquire) or a leaked hold (release). The claim -> lock path
+    // bypasses both the node-entry preflight and the Retry reset, so each lock scope re-asserts FIRST.
+    `${indent}<zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.runKey)) then ${lock}.runKey else null`)} target="featureKey" />`,
     `${indent}<zeebe:input ${attr("source", `=if (is defined(${lock}.repo)) then ${lock}.repo else null`)} target="repo" />`,
     `${indent}<zeebe:input ${attr("source", '="shared"')} target="lockMode" />`,
@@ -3088,13 +3118,14 @@ function agentLockReleaseEntry(el: string): string {
  * inside a `<el>_lock` subProcess that scopes the lock inputs. A step with no resolved repository
  * (`repoless`) skips straight through. Entered by `<el>_i0`, left by `<el>_lk` (to the work SLA arm),
  * so a Retry (which re-enters at `<el>_slaArm`) keeps the lock it already holds. */
-function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): string[] {
+function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
   const granted = nodeControlVar(el, "lockGranted", reservedTargets);
   const id = (s: string): string => `${el}_lock${s}`;
   return [
     `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
     `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
     `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
@@ -3154,6 +3185,200 @@ function agentLockAcquireLines(el: string, reservedTargets: readonly string[]): 
     `  ${flow(id("Signalled"), id("Msg"), id("Acquire"))}`,
     `  ${flow(id("Rechecked"), id("Recheck"), id("Acquire"))}`,
     "      </bpmn:subProcess>",
+    ...agentLockDrainLines(el, nodeId, reservedTargets),
+  ];
+}
+
+/** The shared callable repo-lock drain escalation (`resources/processes/lock-drain-gate.bpmn`, issue #1362):
+ * it parks on the SAME human-only `lock-drain-escalation` task feature.bpmn raises (issue #1318). */
+export const LOCK_DRAIN_GATE_PROCESS_ID = "lock-drain-gate";
+
+/** FEEL: the drain timeout bounding agent step `el`'s repo-lock wait — the runner-seeded (and
+ * `isoDuration`-normalised) `nodeInputs.<el>.lock.drainTimeout`, else {@link LOCK_DRAIN_TIMEOUT} (the same
+ * bound and fallback feature.bpmn's `be_lock_drain` uses). Read from the node's own lock config, never a
+ * bare variable, so an agent emit named `lockDrainTimeout` cannot shadow it. */
+export function agentLockDrainTimeoutFeel(el: string): string {
+  const t = `nodeInputs.${el}.lock.drainTimeout`;
+  return `=if (is defined(${t}) and ${t} != null) then ${t} else "${LOCK_DRAIN_TIMEOUT}"`;
+}
+
+/** Issue #1362: the drainTimeout escalation of an agent step's repo-lock wait. An interrupting timer
+ * boundary on `<el>_lock` calls {@link LOCK_DRAIN_GATE_PROCESS_ID}; the step keeps its queue row while the
+ * human decides. Keep waiting re-enters `<el>_lock` (re-arming the timer); abandon leaves the lock queue
+ * and skips the step through the claim-cancel skip contract (`<el>_clSkipCt`), so a Retry re-enters the
+ * claim + lock acquisition exactly like a Retry after a claim cancel. */
+function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
+  const abandoned = nodeControlVar(el, "lockDrainAbandoned", reservedTargets);
+  const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
+  const grantedInWait = nodeControlVar(el, "lockDrainGranted", reservedTargets);
+  return [
+    `      <bpmn:boundaryEvent id="${el}_ldBe" name="Lock drain timeout" attachedToRef="${el}_lock">`,
+    `        <bpmn:outgoing>${el}_ldTo</bpmn:outgoing>`,
+    `        <bpmn:timerEventDefinition id="${el}_ldTed"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentLockDrainTimeoutFeel(el))}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "      </bpmn:boundaryEvent>",
+    // A grant landing while the human decides must not leave a paused step HOLDING the repo (PR #1981
+    // review): the gate races the step's `lock-granted` inside a wrapper scoped to its lock key
+    // (`featureKey`; a boundary would correlate in the parent scope, where it is unset). A grant
+    // terminates the gate and confirms ownership with an UNTIMED acquire (`<el>_ldReAcq`) before work:
+    // re-entering the timed acquire could reopen an escalation for a step already holding the repo, and
+    // trusting the message alone would start work on a stale grant.
+    `      <bpmn:subProcess id="${el}_ldWrap" name="Lock wait escalated">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    // The preflight comes along (PR #2019 review): `nodeInputs` may have been lost during the lock wait, and
+    // a null key copied here would survive restoring the root variables, so no grant could ever correlate.
+    ...agentLockInputLines(el, "            ").filter((l) => l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`) || l.includes('target="featureKey"')),
+    // Wrapper-LOCAL, so the grant message's payload never lands in an agent emit of the same name.
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    // The grant's payload (`lockGranted: true`) is lifted out as the node-unique flag the gateway reads;
+    // the gate's answer path leaves it null, so a stale flag from an earlier escalation is overwritten.
+    `            <zeebe:output ${attr("source", "=if (lockGranted = true) then true else false")} target="${grantedInWait}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldTo</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_ldReWait</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldDone</bpmn:outgoing>`,
+    `        <bpmn:startEvent id="${el}_ldWs"><bpmn:outgoing>${el}_ldWf</bpmn:outgoing></bpmn:startEvent>`,
+    `        <bpmn:parallelGateway id="${el}_ldFork"><bpmn:incoming>${el}_ldWf</bpmn:incoming><bpmn:outgoing>${el}_ldWi</bpmn:outgoing><bpmn:outgoing>${el}_ldWg</bpmn:outgoing><bpmn:outgoing>${el}_ldWp</bpmn:outgoing></bpmn:parallelGateway>`,
+    `        <bpmn:intermediateCatchEvent id="${el}_ldGrant" name="Lock granted">`,
+    "          <bpmn:extensionElements>",
+    "            <zeebe:ioMapping>",
+    // A grant is never an abandon: clear any stale flag from an earlier escalation of this step.
+    `              <zeebe:output source="=false" target="${abandoned}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldWg</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldGo</bpmn:outgoing>`,
+    `          <bpmn:messageEventDefinition id="${el}_ldGrantDef" messageRef="${DELIVERY_LOCK_GRANTED_MESSAGE_ID}" />`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:endEvent id="${el}_ldGe" name="Granted"><bpmn:incoming>${el}_ldGo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldGeT" /></bpmn:endEvent>`,
+    // A grant recorded in repo_locks whose `lock-granted` message is lost must still end the wait (PR #1981
+    // closer look): re-check ownership every LOCK_RECHECK_EVERY with the untimed acquire, as `<el>_lock` does.
+    `        <bpmn:intermediateCatchEvent id="${el}_ldPoll" name="Re-check the lock">`,
+    `          <bpmn:incoming>${el}_ldWp</bpmn:incoming>`,
+    `          <bpmn:incoming>${el}_ldPq</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPa</bpmn:outgoing>`,
+    `          <bpmn:timerEventDefinition id="${el}_ldPollT"><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${LOCK_RECHECK_EVERY}</bpmn:timeDuration></bpmn:timerEventDefinition>`,
+    "        </bpmn:intermediateCatchEvent>",
+    `        <bpmn:serviceTask id="${el}_ldPollAcq" name="Check the repo lock">`,
+    "          <bpmn:extensionElements>",
+    `            <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "            <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "              "),
+    '              <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="lockGranted" />',
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldPa</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPr</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `        <bpmn:exclusiveGateway id="${el}_ldPollGw" name="lock granted?" default="${el}_ldPq">`,
+    `          <bpmn:incoming>${el}_ldPr</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_ldPg</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_ldPq</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:endEvent id="${el}_ldPe" name="Granted">`,
+    "          <bpmn:extensionElements>",
+    "            <zeebe:ioMapping>",
+    `              <zeebe:output source="=false" target="${abandoned}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_ldPg</bpmn:incoming>`,
+    `          <bpmn:terminateEventDefinition id="${el}_ldPeT" />`,
+    "        </bpmn:endEvent>",
+    `  ${flow(`${el}_ldWp`, `${el}_ldFork`, `${el}_ldPoll`)}`,
+    `  ${flow(`${el}_ldPa`, `${el}_ldPoll`, `${el}_ldPollAcq`)}`,
+    `  ${flow(`${el}_ldPr`, `${el}_ldPollAcq`, `${el}_ldPollGw`)}`,
+    `        <bpmn:sequenceFlow id="${el}_ldPg" name="granted" sourceRef="${el}_ldPollGw" targetRef="${el}_ldPe"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=lockGranted = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `        <bpmn:sequenceFlow id="${el}_ldPq" name="queued" sourceRef="${el}_ldPollGw" targetRef="${el}_ldPoll" />`,
+    `      <bpmn:callActivity id="${el}_lockDrain" name="Repo lock wait timed out">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${LOCK_DRAIN_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
+    "          <zeebe:ioMapping>",
+    // The called gate's start envelope is featureKey/repo only: the enclosing wrapper already asserted nodeInputs.
+    ...agentLockInputLines(el, "            ").filter((l) => !l.includes('target="lockMode"') && !l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`)),
+    `            <zeebe:input ${attr("source", `=${feelStr(el)}`)} target="nodeElement" />`,
+    // The AUTHORED step id for the operator's question; `nodeElement` (`n0`, …) stays for progress attribution.
+    `            <zeebe:input ${attr("source", `=${feelStr(nodeId)}`)} target="nodeId" />`,
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationAssignee)) then escalationAssignee else null")} target="escalationAssignee" />`,
+    // The gate copies no parent scope (propagateAllParentVariables="false", PR #1981 review), so the
+    // task's candidate group is mapped explicitly rather than inherited with the graph-wide `nodeInputs`.
+    `            <zeebe:input ${attr("source", "=if (is defined(escalationCandidateGroup)) then escalationCandidateGroup else null")} target="escalationCandidateGroup" />`,
+    // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
+    `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldWi</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWo</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `        <bpmn:endEvent id="${el}_ldWe" name="Answered"><bpmn:incoming>${el}_ldWo</bpmn:incoming><bpmn:terminateEventDefinition id="${el}_ldWeT" /></bpmn:endEvent>`,
+    `  ${flow(`${el}_ldWf`, `${el}_ldWs`, `${el}_ldFork`)}`,
+    `  ${flow(`${el}_ldWi`, `${el}_ldFork`, `${el}_lockDrain`)}`,
+    `  ${flow(`${el}_ldWg`, `${el}_ldFork`, `${el}_ldGrant`)}`,
+    `  ${flow(`${el}_ldGo`, `${el}_ldGrant`, `${el}_ldGe`)}`,
+    `  ${flow(`${el}_ldWo`, `${el}_lockDrain`, `${el}_ldWe`)}`,
+    "      </bpmn:subProcess>",
+    `      <bpmn:exclusiveGateway id="${el}_ldGw" name="keep waiting?" default="${el}_ldWait">`,
+    `        <bpmn:incoming>${el}_ldDone</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldWait</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldAb</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldGo2</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:serviceTask id="${el}_ldUnlock" name="Leave the repo lock queue">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_RELEASE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    // A fenced PARK, not a final release: a stale pre-abandon acquire cannot requeue the row, but a later
+    // contract Retry (a newer acquire job) can, so a skipped step's Retry re-takes the lock.
+    `            <zeebe:input source="=true" target="park" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldAb</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRel</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:intermediateThrowEvent id="${el}_ldMark" name="Mark the step skipped">`,
+    "        <bpmn:extensionElements>",
+    "          <zeebe:ioMapping>",
+    `            <zeebe:output source="=true" target="${cancelled}" />`,
+    `            <zeebe:output ${attr("source", `=${feelStr(AGENT_SKIPPED_STATUS)}`)} target="status" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldRel</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldSkip</bpmn:outgoing>`,
+    "      </bpmn:intermediateThrowEvent>",
+    flow(`${el}_ldTo`, `${el}_ldBe`, `${el}_ldWrap`),
+    flow(`${el}_ldDone`, `${el}_ldWrap`, `${el}_ldGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldWait" name="keep waiting" sourceRef="${el}_ldGw" targetRef="${el}_lock" />`,
+    `      <bpmn:sequenceFlow id="${el}_ldAb" name="abandon" sourceRef="${el}_ldGw" targetRef="${el}_ldUnlock"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${abandoned} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // PR #1981 review: a `lock-granted` can be STALE (published after the mutex is released, keyed by a
+    // step key a Retry/relaunch reuses), so the grant only triggers a fresh, UNTIMED acquire (outside the
+    // drain timer); the step starts work only when that acquire confirms it holds the lock, else it
+    // re-opens the escalation.
+    `      <bpmn:sequenceFlow id="${el}_ldGo2" name="granted" sourceRef="${el}_ldGw" targetRef="${el}_ldReAcq"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `      <bpmn:serviceTask id="${el}_ldReAcq" name="Confirm the repo lock">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:taskDefinition type="${LOCK_ACQUIRE_JOB_TYPE}" />`,
+    "          <zeebe:ioMapping>",
+    ...agentLockInputLines(el, "            "),
+    '            <zeebe:input source="=null" target="lockGranted" />',
+    `            <zeebe:output source="=if (is defined(lockGranted)) then lockGranted = true else false" target="${grantedInWait}" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_ldGo2</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldRa</bpmn:outgoing>`,
+    "      </bpmn:serviceTask>",
+    `      <bpmn:exclusiveGateway id="${el}_ldReGw" name="lock held?" default="${el}_ldReWait">`,
+    `        <bpmn:incoming>${el}_ldRa</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_ldReGo</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_ldReWait</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    flow(`${el}_ldRa`, `${el}_ldReAcq`, `${el}_ldReGw`),
+    `      <bpmn:sequenceFlow id="${el}_ldReGo" name="held" sourceRef="${el}_ldReGw" targetRef="${el}_slaArm"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${grantedInWait} = true</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    // A stale grant re-opens the escalation at once (PR #1981 review): re-entering the timed `<el>_lock`
+    // would hide Abandon behind a fresh drain timeout while another run still holds the repo.
+    `      <bpmn:sequenceFlow id="${el}_ldReWait" name="stale grant" sourceRef="${el}_ldReGw" targetRef="${el}_ldWrap" />`,
+    flow(`${el}_ldRel`, `${el}_ldUnlock`, `${el}_ldMark`),
+    flow(`${el}_ldSkip`, `${el}_ldMark`, `${el}_clSkipCt`),
   ];
 }
 
@@ -3192,10 +3417,11 @@ function connectorHandoffReleaseEntry(el: string): string {
   return `${el}_hoGw`;
 }
 
-/** FEEL: whether connector `el` was seeded a hold-to-end step lock to hand off (issue #1372). */
+/** FEEL: whether connector `el` was seeded a hold-to-end step lock to hand off (issue #1372). Read after an
+ * escalation wait, so it re-asserts `nodeInputs` like {@link agentLockReleaseFeel}. */
 export function connectorHandoffReleaseFeel(el: string): string {
   const h = `nodeInputs.${el}.handoffLocks`;
-  return `=if (is defined(${h}) and ${h} != null and count(${h}) > 0) then true else false`;
+  return `=if (${nodeInputsAssertExpr(el)} and is defined(${h}) and ${h} != null and count(${h}) > 0) then true else false`;
 }
 
 /** Issue #1372 (PR #1788 review): a converge connector hands its feeding step's hold-to-end lock to the
@@ -3258,28 +3484,23 @@ function connectorCellInputLines(el: string, mode: "dispatch" | "handoff", inden
  * {@link DELIVERY_CONNECTOR_PROCESS_ID} cell's dispatch, in place of the formerly-inlined
  * `pr.delivery-connector` service task. The element id is unchanged, so the node's timeout boundary,
  * escalation identity and progress reads (`<el>_task` scope carries `target`/`payload`/`boundFacts`)
- * hold exactly as before. The `taskExt` preflight input is kept (fail loud before the cell starts when
- * `nodeInputs` is lost). Only the dispatch's fixed result metadata and each declared emit's source
+ * hold exactly as before. The `nodeInputs` preflight runs at the node subProcess's entry (#866). Only the dispatch's fixed result metadata and each declared emit's source
  * (a connector emit is the fact's own name) come back — guarded, so an omitted one threads null into
  * the node-local seed rather than a FEEL error. */
 function connectorCellCallLines(
   el: string,
   taskName: string,
-  taskExt: readonly string[],
   nodeEmits: readonly DeliveryFact[],
   incoming: readonly string[],
   outgoing: string,
   indent: string,
 ): string[] {
-  const pad = indent.slice(6);
-  const preflight = taskExt.filter((l) => l.includes(`target="${NODE_INPUTS_PREFLIGHT_VAR}"`));
   const outVars = [...new Set<string>([...CONNECTOR_RESULT_LOCAL_VARS, ...nodeEmits.map((f) => factSourceVar("connector", f))])];
   return [
     `${indent}<bpmn:callActivity id="${el}_task" name="${escapeXml(taskName)}">`,
     `${indent}  <bpmn:extensionElements>`,
     `${indent}    <zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}" propagateAllChildVariables="false" />`,
     `${indent}    <zeebe:ioMapping>`,
-    ...preflight.map((l) => pad + l),
     ...connectorCellInputLines(el, "dispatch", `${indent}      `),
     ...outVars.map((v) => `${indent}      <zeebe:output ${attr("source", `=if (is defined(${v})) then ${v} else null`)} target="${v}" />`),
     `${indent}    </zeebe:ioMapping>`,
@@ -3308,6 +3529,7 @@ function connectorCellCallLines(
 function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): string[] {
   const expiredVar = nodeControlVar(el, "slaExpired", reservedTargets);
   const reasonVar = nodeControlVar(el, "slaReason", reservedTargets);
+  const checkpointVar = nodeControlVar(el, "slaCheckpoint", reservedTargets);
   return [
     `        <bpmn:callActivity id="${el}_slaCell" name="Work SLA elapsed since activation?">`,
     "          <bpmn:extensionElements>",
@@ -3318,6 +3540,7 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     '              <zeebe:input source="=nodeTimeout" target="nodeTimeout" />',
     '              <zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />',
     `              <zeebe:output source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="${reasonVar}" />`,
+    `              <zeebe:output source="=if (is defined(agentSlaCheckpoint)) then agentSlaCheckpoint else null" target="${checkpointVar}" />`,
     `              <zeebe:output source="=agentSlaExpired = true" target="${expiredVar}" />`,
     "            </zeebe:ioMapping>",
     "          </bpmn:extensionElements>",
@@ -3327,6 +3550,34 @@ function agentSlaCheckLines(el: string, reservedTargets: readonly string[]): str
     // The cell returns only on expiry; the boundary on `<el>_work` then interrupts the whole scope.
     `        <bpmn:endEvent id="${el}_slaEnd"><bpmn:incoming>${el}_s0</bpmn:incoming></bpmn:endEvent>`,
     `  ${flow(`${el}_s0`, `${el}_slaCell`, `${el}_slaEnd`)}`,
+  ];
+}
+
+/** Issue #2039: before the agent task, a Retry that carries the cancelled run's WIP checkpoint re-checks
+ * that the ref still exists and drops it if not, so the agent is never handed a dead ref. A run with no
+ * checkpoint goes straight to the task. */
+function checkpointVerifyLines(el: string, checkpointVar: string): string[] {
+  return [
+    `        <bpmn:exclusiveGateway id="${el}_cpGw" name="resuming from a checkpoint?" default="${el}_cpNone">`,
+    `          <bpmn:incoming>${el}_w0</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_cpNone</bpmn:outgoing>`,
+    `          <bpmn:outgoing>${el}_cpYes</bpmn:outgoing>`,
+    "        </bpmn:exclusiveGateway>",
+    `        <bpmn:serviceTask id="${el}_cpChk" name="Checkpoint still exists?">`,
+    "          <bpmn:extensionElements>",
+    `            <zeebe:taskDefinition type="${VERIFY_CHECKPOINT_JOB_TYPE}" />`,
+    "            <zeebe:ioMapping>",
+    `              <zeebe:input source="=${checkpointVar}" target="checkpoint" />`,
+    `              <zeebe:input ${attr("source", `=${feelStr(`${el}_task`)}`)} target="watchedElement" />`,
+    `              <zeebe:output source="=if (is defined(verifiedCheckpoint)) then verifiedCheckpoint else null" target="${checkpointVar}" />`,
+    "            </zeebe:ioMapping>",
+    "          </bpmn:extensionElements>",
+    `          <bpmn:incoming>${el}_cpYes</bpmn:incoming>`,
+    `          <bpmn:outgoing>${el}_cpOk</bpmn:outgoing>`,
+    "        </bpmn:serviceTask>",
+    `  ${flow(`${el}_cpNone`, `${el}_cpGw`, `${el}_task`)}`,
+    `        <bpmn:sequenceFlow id="${el}_cpYes" name="yes" sourceRef="${el}_cpGw" targetRef="${el}_cpChk"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=is defined(${checkpointVar}) and ${checkpointVar} != null</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    `  ${flow(`${el}_cpOk`, `${el}_cpChk`, `${el}_task`)}`,
   ];
 }
 
@@ -3569,6 +3820,11 @@ function retryResetLines(el: string, kind: "agent" | "connector", emits: readonl
     `      <bpmn:intermediateThrowEvent id="${el}_retry" name="Reset for retry">`,
     "        <bpmn:extensionElements>",
     "          <zeebe:ioMapping>",
+    // PR #2019 review (#866): Retry loops back INSIDE the node sub-process, bypassing its entry preflight,
+    // and every read on the retry path (this reset's `appendPrompt` baseline, the claim/lock gates) comes
+    // from `nodeInputs`. Re-run the SAME guard as this event's input so a root-variable loss after entry
+    // parks here on an incident (no blind job); restoring `nodeInputs` and resolving it re-runs the reset.
+    `            <zeebe:input ${attr("source", nodeInputsPreflightFeel(el))} target="${NODE_INPUTS_PREFLIGHT_VAR}" />`,
     ...outputs.map((o) => `            <zeebe:output ${attr("source", o.source)} target="${o.target}" />`),
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",

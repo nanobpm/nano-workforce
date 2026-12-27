@@ -35,7 +35,20 @@ export function isValidIsoDuration(raw: string): boolean {
  * SLA) derive their env-driven value from it rather than re-implementing the grammar. */
 export function isoDuration(raw: string | undefined, def: string): string {
   const s = (raw ?? "").trim().toUpperCase();
-  return s !== "" && ISO_DURATION.test(s) ? s : def;
+  return s !== "" && ISO_DURATION.test(s) ? foldCalendar(s) : def;
+}
+
+/** Fold a value with a calendar year or month part (Y=365D, M=30D, W=7D, as {@link isoDurationToMs})
+ * into one day count (PR #1981 review): the engine's timer parser does not honour calendar months and
+ * years (a `P1M` timer fires immediately), so such a value must never reach a `<bpmn:timeDuration>`.
+ * Weeks alone are understood by the engine and stay as written. `P1M` → `P30D`, `P1Y2DT1H` →
+ * `P367DT1H`, `P1W` → `P1W`. */
+function foldCalendar(s: string): string {
+  const m = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(T.*)?$/.exec(s);
+  if (!m || (m[1] === undefined && m[2] === undefined)) return s;
+  const days = Number(m[1] ?? 0) * 365 + Number(m[2] ?? 0) * 30 + Number(m[3] ?? 0) * 7 + Number(m[4] ?? 0);
+  const time = m[5] ?? "";
+  return days > 0 || time === "" ? `P${days}D${time}` : `P${time}`;
 }
 
 /** Convert an ISO-8601 duration to whole milliseconds, sharing {@link isoDuration}'s validation and

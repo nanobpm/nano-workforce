@@ -119,6 +119,14 @@ export interface EscalationOwnership {
   /** Issue #1940: the run was launched by a caller exempt from repository authorization (a machine
    *  client), recorded independently of any escalation assignee it inherited (a staged revision). */
   repoScopeExempt?: boolean;
+  /** Issue #2024: the agent id the request DECLARED (`X-Nano-Agent-Id`, app/declaredAgent.ts). A
+   *  claim, never a credential: it never fills `submittedBy` and never affects any decision. */
+  declaredAgent?: string | null;
+}
+
+/** Issue #2024: the ownership with the request's declared agent attached (no-op for null). */
+export function withDeclaredAgent<T extends EscalationOwnership>(ownership: T, declaredAgent: string | null | undefined): T {
+  return declaredAgent ? { ...ownership, declaredAgent } : ownership;
 }
 
 export function escalationOwnership(caller: Caller | undefined, repo: string | null | undefined, env: Record<string, string | undefined> = process.env): EscalationOwnership {
@@ -301,9 +309,9 @@ export function submitterUpsert(run: RunRef, ownership: EscalationOwnership): { 
   const scope = ownership.authorizedRepos && ownership.authorizedRepos.length > 0 ? JSON.stringify([...ownership.authorizedRepos]) : null;
   return {
     sql:
-      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at, authorized_repos, repo_scope_exempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at, authorized_repos = excluded.authorized_repos, repo_scope_exempt = excluded.repo_scope_exempt",
-    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString(), scope, ownership.repoScopeExempt === true ? 1 : null],
+      "INSERT INTO run_submitters (kind, subject_key, process_key, submitted_by, caller_kind, submitted_at, authorized_repos, repo_scope_exempt, declared_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(kind, subject_key) DO UPDATE SET process_key = excluded.process_key, submitted_by = excluded.submitted_by, caller_kind = excluded.caller_kind, submitted_at = excluded.submitted_at, authorized_repos = excluded.authorized_repos, repo_scope_exempt = excluded.repo_scope_exempt, declared_agent = excluded.declared_agent",
+    params: [run.kind, subjectKeyOf(run), processKeyOf(run.processKey), ownership.submittedBy, callerKind, new Date().toISOString(), scope, ownership.repoScopeExempt === true ? 1 : null, ownership.declaredAgent ?? null],
   };
 }
 
@@ -387,7 +395,7 @@ export async function rebindSubmitter(data: DataLayer, run: RunRef, processKey: 
   }
 }
 
-type SubmitterRow = { submitted_by: string | null; caller_kind: string | null; process_key: string | null; authorized_repos: string | null; repo_scope_exempt?: number | null };
+type SubmitterRow = { submitted_by: string | null; caller_kind: string | null; process_key: string | null; authorized_repos: string | null; repo_scope_exempt?: number | null; declared_agent?: string | null };
 
 function parseAuthorizedRepos(raw: string | null | undefined): string[] | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
@@ -405,7 +413,7 @@ function submitterRow(data: DataLayer, run: RunRef): SubmitterRow | undefined {
     row = data
       .source()
       .db.all<SubmitterRow>(
-        "SELECT submitted_by, caller_kind, process_key, authorized_repos, repo_scope_exempt FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
+        "SELECT submitted_by, caller_kind, process_key, authorized_repos, repo_scope_exempt, declared_agent FROM run_submitters WHERE kind = ? AND subject_key = ? LIMIT 1",
         [run.kind, subjectKeyOf(run)],
       )[0];
   } catch {
@@ -426,6 +434,7 @@ export function recordedOwnership(data: DataLayer, run: RunRef, repo: string | n
   const authorizedRepos = parseAuthorizedRepos(row?.authorized_repos);
   return { submittedBy: who, escalationAssignee: row?.caller_kind === "user" ? who : null, escalationCandidateGroup: candidateGroupFor(repo), ...(authorizedRepos ? { authorizedRepos } : {}),
     ...(row?.repo_scope_exempt === 1 ? { repoScopeExempt: true } : {}),
+    ...(row?.declared_agent ? { declaredAgent: row.declared_agent } : {}),
   };
 }
 
@@ -438,4 +447,83 @@ export function ownerlessOwnership(repo: string | null): EscalationOwnership {
 /** Who submitted this run, or null (unknown, a different launch, or auth disabled). */
 export function submitterOf(data: DataLayer, run: RunRef): string | null {
   return submitterRow(data, run)?.submitted_by ?? null;
+}
+
+/** Issue #2024: the agent id the run's submitter DECLARED, or null (none, a different launch, or unknown). */
+export function declaredSubmitterOf(data: DataLayer, run: RunRef): string | null {
+  return submitterRow(data, run)?.declared_agent ?? null;
+}
+
+/** The attribution of an operator request (issue #2024): the verified caller and the declared agent. */
+export interface OperatorRequest {
+  caller: Caller | undefined;
+  declaredAgent: string | null;
+}
+
+/** An operator command recorded with its attribution (issue #2024). */
+export type OperatorCommand = "cancel" | "cancel-pr" | "acknowledge" | "incident-retry";
+
+/** The aggregate an operator command targeted (issue #2024): its base table and its OWN key. Keys of
+ *  different aggregates can collide (a delivery run may be keyed `o/r#1`), so a subject is always the
+ *  (kind, key) pair. `instance` is a bare engine key with no tracked aggregate. */
+export interface OperatorSubject {
+  kind: string;
+  key: string;
+}
+
+/** Each tracked aggregate's own subject-key column. A row can carry ANOTHER aggregate's key too (a
+ *  feature run records the `pr_key` it produced), so the column is chosen by table, never by probing. */
+const OPERATOR_SUBJECT_KEY_COLUMN: Readonly<Record<string, string>> = {
+  pull_requests: "pr_key",
+  plans: "plan_key",
+  feature_runs: "feature_key",
+  delivery_graph_runs: "run_key",
+};
+
+/** The ONE resolver for the subject of an operator command over a tracked record (cancel, incident
+ *  retry): the record's own key under its table, else the engine instance key. */
+export function operatorSubjectOf(table: string | undefined, row: Record<string, unknown> | undefined, processInstanceKey: string): OperatorSubject {
+  const column = table === undefined ? undefined : OPERATOR_SUBJECT_KEY_COLUMN[table];
+  const value = column === undefined ? undefined : row?.[column];
+  if (table !== undefined && typeof value === "string" && value.trim() !== "") return { kind: table, key: value.trim() };
+  return { kind: "instance", key: processInstanceKey };
+}
+
+/** Record an operator command made through a request door: the verified attribution and the declared
+ *  agent. Best-effort: attribution must never fail a command that has already taken effect. */
+export async function recordOperatorAction(
+  data: DataLayer,
+  input: { command: OperatorCommand; subject: OperatorSubject; caller: Caller | undefined; declaredAgent: string | null },
+): Promise<void> {
+  try {
+    await serialSync(() =>
+      data
+        .source()
+        .db.run("INSERT INTO operator_actions (command, subject_kind, subject_key, actor, declared_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)", [
+          input.command,
+          input.subject.kind,
+          input.subject.key,
+          attributionOf(input.caller),
+          input.declaredAgent,
+          new Date().toISOString(),
+        ]),
+    );
+  } catch (err) {
+    console.error(`[identity] record operator ${input.command}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** The operator commands recorded for a subject, oldest first (issue #2024). */
+export function operatorActionsFor(data: DataLayer, subject: OperatorSubject): { command: string; actor: string; declaredAgent: string | null; at: string }[] {
+  try {
+    return data
+      .source()
+      .db.all<{ command: string; actor: string; declared_agent: string | null; created_at: string }>(
+        "SELECT command, actor, declared_agent, created_at FROM operator_actions WHERE subject_kind = ? AND subject_key = ? ORDER BY id",
+        [subject.kind, subject.key],
+      )
+      .map((r) => ({ command: r.command, actor: r.actor, declaredAgent: r.declared_agent ?? null, at: r.created_at }));
+  } catch {
+    return [];
+  }
 }

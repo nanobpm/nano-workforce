@@ -200,7 +200,7 @@ test("#1814: a check in a called agent-work-sla child watches the caller's <el>_
     searchJobs: async (f: { processInstanceKey?: string; elementId?: string; state?: string }) => {
       jobSearches.push(f);
       return f.processInstanceKey === "PI" && f.elementId === "n0_task" && f.state === "CREATED"
-        ? [{ jobKey: "J1", elementId: "n0_task", type: "senior:feature", state: "CREATED", processInstanceKey: "PI" }]
+        ? [{ jobKey: "J1", elementId: "n0_task", type: "senior:feature", state: "CREATED", processInstanceKey: "PI", worker: "worker-a-1" }]
         : [];
     },
   };
@@ -212,4 +212,30 @@ test("#1814: a check in a called agent-work-sla child watches the caller's <el>_
   assertEquals(jobSearches.every((f) => f.processInstanceKey === "PI" && f.elementId === "n0_task"), true);
   // A child whose caller cannot be resolved fails loudly (retry → incident), never watches a guess.
   await assertRejects(() => callerInstanceKey(engine, "ORPHAN"));
+});
+
+test("#891: a fixed-type process without recorded provenance gets its job type's configured ceiling", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { data } = memDataFor(readdirSync("db/migrations").filter((f) => f.endsWith(".sql")).sort());
+  await recordAgentJobObservation(data, { processInstanceKey: "PI", jobType: "senior:retro", worker: "w1", jobKey: "J1", now: "2026-11-22T00:00:00Z" });
+  const engine = {
+    searchJobs: async (f: { elementId?: string; state?: string }) =>
+      f.elementId === "synthesize" && f.state === "CREATED"
+        ? [{ jobKey: "J1", elementId: "synthesize", type: "senior:retro", state: "CREATED", processInstanceKey: "PI", worker: "w1" }]
+        : [],
+    searchVariables: async () => [],
+  };
+  const app = { engine, data, now: () => Date.parse("2026-11-22T02:30:00Z"), log: { info() {}, warn() {}, error() {}, debug() {} } };
+  // retro seeds only `agentSlaTimeout` (the global default), no `agentSlaSource`.
+  const job = { processInstanceKey: "PI", elementId: "synthesize-sla-check", variables: { watchedElement: "synthesize", jobType: "senior:retro", nodeTimeout: "PT2H" } };
+  const prior = process.env.NANO_PR_AGENT_CEILINGS;
+  process.env.NANO_PR_AGENT_CEILINGS = "senior:retro=PT4H";
+  try {
+    // biome-ignore lint/plugin: minimal job/app doubles for the handler under test
+    const out = (await slaCheckHandler(job as never, app as never)) as { agentSlaExpired: boolean };
+    assertEquals(out.agentSlaExpired, false, "PT4H configured for senior:retro, 2h30 in");
+  } finally {
+    if (prior === undefined) delete process.env.NANO_PR_AGENT_CEILINGS;
+    else process.env.NANO_PR_AGENT_CEILINGS = prior;
+  }
 });

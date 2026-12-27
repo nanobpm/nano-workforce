@@ -206,11 +206,13 @@ export interface StageOutcome {
  * Returns a {@link StageOutcome} — the written row plus the supersede/sibling summary (issue #740) the
  * stage doors surface so an agent can warn the operator precisely about siblings it did / did not
  * retire. */
-/** A write committed in the SAME transaction as a stage, given the revision's assigned `stage_seq` (issue
- *  #1189: the revision's submitter attribution, so dispatch can never consume it unattributed). */
-export type StageAttribution = (digest: string, stageSeq: number) => { sql: string; params: (string | number | null)[] };
+/** Writes committed in the SAME transaction as a stage, through its handle `t`, given the revision's
+ *  assigned `stage_seq`: the revision's submitter attribution (issue #1189), so dispatch can never consume
+ *  it unattributed, or a batch run's outcome (issue #1291). A throw rolls the whole stage back, so the
+ *  companion can also fence it. It must not call `serialTx`/`serialSection` (the queue is already held). */
+export type StageCompanion = (t: ReturnType<DataLayer["open"]>, digest: string, stageSeq: number) => Promise<unknown>;
 
-export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal, attribute?: StageAttribution): Promise<StageOutcome> {
+export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal, companion?: StageCompanion): Promise<StageOutcome> {
   const table = deliveryGraphProposals(data);
   // Capture the same-logical-key staged siblings that exist BEFORE this stage writes (excluding our own
   // digest) — the supersede reconcile below normally flips them all to `superseded`; we re-read them
@@ -271,10 +273,9 @@ export async function stageProposal(data: DataLayer, row: DeliveryGraphProposal,
     // Attribute THIS revision atomically with staging it (issue #1189 review): the revision becomes
     // dispatchable at commit, so an attribution written after commit races a concurrent dispatch that
     // would snapshot the launch ownerless.
-    if (attribute !== undefined) {
+    if (companion !== undefined) {
       if (writtenSeq === null) throw new Error(`stage ${row.digest}: no stage_seq to attribute`);
-      const { sql, params } = attribute(row.digest, writtenSeq);
-      await t.exec(sql, params);
+      await companion(t, row.digest, writtenSeq);
     }
     // Reconcile to EXACTLY ONE live proposal per logical graph: supersede every `staged` row for this
     // `logical_key` that has a strictly-NEWER staged sibling (by the monotonic `stage_seq` ALONE — never

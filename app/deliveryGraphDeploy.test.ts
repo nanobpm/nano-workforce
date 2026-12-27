@@ -23,6 +23,8 @@ import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { CAPTURE_FRICTION_JOB_TYPE, compileDeliveryGraph, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { runDeliveryGraph } from "./deliveryRunner.ts";
 import { changedReconcileFields, reconcileDeliveryPr } from "./deliveryPrReconcile.ts";
+import { supervisorPush } from "./authFaultEscalation.ts";
+import { bridgedSupervisorPushed, PUSH_EVIDENCE_ATTEMPT_VAR, type PushEvidenceEngine } from "./supervisorPushBridge.ts";
 import { jobStream } from "./agentic/correlation.ts";
 import {
   TRANSCRIPT_URL_BASE_VAR,
@@ -298,6 +300,18 @@ test("issue #1016 review: agent completion while an SLA check is still PENDING c
   }
 });
 
+/** Issue #2003: runs `fn` (a graph launch, which seeds each node's queue-wait) under a queue limit. */
+async function withQueueLimit<T>(limit: string, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+  process.env.NANO_PR_AGENT_QUEUE_LIMIT = limit;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.NANO_PR_AGENT_QUEUE_LIMIT;
+    else process.env.NANO_PR_AGENT_QUEUE_LIMIT = prev;
+  }
+}
+
 test("issue #1020: a never-activated agent job past its queue-wait threshold raises a NON-cancelling capacity alert; the job stays queued and completion withdraws the alert", async () => {
   const engine = await engineWithFrictionCapture();
   try {
@@ -314,17 +328,18 @@ test("issue #1020: a never-activated agent job past its queue-wait threshold rai
       }
       return { agentSlaExpired: false, agentSlaReason: "not yet activated" };
     });
-    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    // Issue #2003: the node's queue-wait threshold is the agent queue limit (PT2M here).
+    const run = await withQueueLimit("PT2M", () => runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true }));
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
     await engine.drain();
 
-    // One work SLA elapses: below the (2×) queue-wait threshold — no alert yet.
+    // One work SLA elapses: below the queue-wait threshold — no alert yet.
     await engine.advanceTime(60_000);
     await engine.drain();
     assertEquals((await openGraphTasks(engine, key)).length, 0, "no alert before the queue-wait threshold");
 
-    // The queue-wait threshold (2× the SLA + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
+    // The queue-wait threshold (the PT2M queue limit + half a check tick = 150s) elapses: ONE capacity alert, and the agent job is still queued (not cancelled).
     await engine.advanceTime(90_000);
     await engine.drain();
     assertEquals(queueChecks, 1, "the queue-wait check runs once per attempt");
@@ -358,7 +373,7 @@ test("issue #1020: acknowledging the capacity alert leaves the queued agent job 
       typeof job.variables.queueCheck === "string" && job.variables.queueCheck.length > 0
         ? { agentQueueStarved: true, agentQueueReason: "starved" }
         : { agentSlaExpired: false, agentSlaReason: "" });
-    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    const run = await withQueueLimit("PT2M", () => runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true }));
     assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
     const key = run.handle.processInstanceKey;
     await engine.drain();
@@ -1443,6 +1458,122 @@ test("issue #1201: when nothing is reconcilable the producer gate still escalate
   assertEquals(r.connectorVars.length, 0, "the consumer never runs with a null PR");
 });
 
+// Issue #1323: the compiled agent task maps its outputs explicitly, so the supervisor's dotted
+// `io.nanobpm.agentResult` envelope stays task-local. The reconcile worker bridges it from the engine's
+// read model: an auth-only escalation after a successful supervisor push reconciles the PR and proceeds.
+async function runAuthEscalationHandoff(remoteHead: string): Promise<{ inScope: boolean[]; bridged: boolean[]; connectorVars: Record<string, unknown>[]; openTasks: number }> {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const inScope: boolean[] = [];
+    const bridged: boolean[] = [];
+    const connectorVars: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async () => ({
+      status: "escalated",
+      pr: null,
+      question: "git push failed: could not read Username for 'https://github.com'. Please restore GitHub auth.",
+      "io.nanobpm.agentResult": { pushed: true, headSha: "c0ffee", commits: ["c0ffee"] },
+    }));
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      const v = job.variables;
+      inScope.push(supervisorPush(v).pushed);
+      const pushed = await bridgedSupervisorPushed({ engine, processInstanceKey: String(job.processInstanceKey), attempt: v.prReconcileAttempt, remoteHead: async () => remoteHead });
+      bridged.push(pushed);
+      const res = await reconcileDeliveryPr(
+        { repo: "owner/repo", base: "main", branch: String(v.prReconcileBranch), nodeId: "open", status: v.status, question: v.question, pr: v.pr, supervisorPushed: pushed },
+        {
+          listPrs: async () => [],
+          branch: async () => remoteHead,
+          compare: async () => ({ status: "ahead", aheadBy: 1, behindBy: 0, commitMessages: [] }),
+          createPr: async () => ({ number: 21, url: "u" }) as never,
+        },
+        "t",
+      );
+      return changedReconcileFields({ pr: v.pr, status: v.status, question: v.question }, res);
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorVars.push({ ...job.variables });
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    let openTasks = 0;
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await engine.drain();
+      const [pi] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
+      if (pi?.state === "COMPLETED" || pi?.state === "TERMINATED") break;
+      openTasks = (await openGraphTasks(engine, key)).length;
+      if (openTasks > 0) break;
+    }
+    return { inScope, bridged, connectorVars, openTasks };
+  } finally {
+    await engine.close();
+  }
+}
+
+test("issue #1323: the supervisor envelope passes through agent completion to the reconcile step; an auth-only escalation proceeds", async () => {
+  const r = await runAuthEscalationHandoff("c0ffee");
+  assertEquals(r.inScope, [false], "the dotted envelope is task-local (the reason for the bridge)");
+  assertEquals(r.bridged, [true], "the bridge recovers the supervisor's push evidence");
+  assertEquals(r.openTasks, 0, "no human is paged for a false auth escalation");
+  assertEquals(r.connectorVars.length, 1, "the consumer runs");
+  assert(JSON.stringify(r.connectorVars[0]).includes("owner/repo#21"), `the consumer binds the reconciled PR, got ${JSON.stringify(r.connectorVars[0])}`);
+});
+
+test("issue #1323 review: after a Retry whose push failed, a read model still showing only the first attempt clears nothing", async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    let runs = 0;
+    await engine.registerWorker("senior:feature", async () => {
+      runs++;
+      return runs === 1
+        ? { status: "blocked", pr: null, question: "Which API?", "io.nanobpm.agentResult": { pushed: true, headSha: "c0ffee", commits: ["c0ffee"] } }
+        : { status: "escalated", pr: null, question: "git push failed: could not read Username for 'https://github.com'.", "io.nanobpm.agentResult": { pushed: false, headSha: "beef00", commits: ["beef00"] } };
+    });
+    // The first attempt's scope key; the lagging view hides every later attempt's tag.
+    let firstScope: string | undefined;
+    const lagging: PushEvidenceEngine = {
+      searchVariables: async (f) => {
+        const rows = await engine.searchVariables(f);
+        return rows.filter((r) => r.name !== PUSH_EVIDENCE_ATTEMPT_VAR || String(r.scopeKey) === firstScope);
+      },
+    };
+    const attempts: unknown[] = [];
+    const bridged: boolean[] = [];
+    await engine.registerWorker("pr.reconcile-delivery-pr", async (job) => {
+      const processInstanceKey = String(job.processInstanceKey);
+      if (firstScope === undefined) {
+        const [tag] = await engine.searchVariables({ processInstanceKey, name: PUSH_EVIDENCE_ATTEMPT_VAR });
+        firstScope = String(tag?.scopeKey);
+      }
+      attempts.push(job.variables.prReconcileAttempt);
+      bridged.push(await bridgedSupervisorPushed({ engine: lagging, processInstanceKey, attempt: job.variables.prReconcileAttempt, remoteHead: async () => "c0ffee" }));
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, PR_HANDOFF_GRAPH, { repository: "owner/repo", baseBranch: "main" });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc, "the first attempt parks on its producer contract");
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.drain();
+    assertEquals(runs, 2, "the Retry re-runs the agent");
+    assertEquals(new Set(attempts).size, 2, `each attempt carries its own identity, got ${JSON.stringify(attempts)}`);
+    assertEquals(bridged, [true, false], "the first attempt's evidence never stands in for the Retry's");
+    assert((await openGraphTasks(engine, key)).length > 0, "the Retry's escalation parks for a human");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("issue #1323: push evidence for a different head fails closed and the auth escalation still pages", async () => {
+  const r = await runAuthEscalationHandoff("beef00");
+  assertEquals(r.bridged, [false]);
+  assert(r.openTasks > 0, "the escalation parks for a human");
+  assertEquals(r.connectorVars.length, 0);
+});
+
 // Issue #1201 review: an ENROLLING cell (converge, no declared `pr` emit) whose post-push reconcile
 // FAILED parks on its producer-contract escalation. A Continue there cannot supply a `pr`, so it must
 // neither skip the enrollment nor reach it with a null PR: it re-enters the reconcile (re-resolving the
@@ -1604,6 +1735,161 @@ test("issue #1201: blocked enrollment + existing remote PR + Continue adopts the
     assertEquals(connectorVars.length, 1, "the existing PR is adopted and enrolled");
     assert(JSON.stringify(connectorVars[0]).includes("owner/repo#11"), `enrollment binds the adopted PR, got ${JSON.stringify(connectorVars[0])}`);
     assertEquals(s.tasks.length, 0, "no re-escalation");
+  } finally {
+    await engine.close();
+  }
+});
+
+for (const exists of [true, false]) test(`#891/#2039: a Retry after an expired budget ${exists ? "hands the resumed agent the cancelled run's WIP checkpoint" : "starts fresh when the checkpoint's ref is gone"}`, async () => {
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "checkpoint graph",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "do it" } }],
+      edges: [],
+    };
+    const ref = "refs/nano/wip/42";
+    let expired = true;
+    await engine.registerWorker("pr.agent-sla-check", async () => ({ agentSlaExpired: expired, agentSlaReason: "", agentSlaCheckpoint: expired ? ref : null }));
+    const verified: unknown[] = [];
+    await engine.registerWorker("pr.verify-checkpoint", async (job) => {
+      const v = (job as { variables: Record<string, unknown> }).variables;
+      verified.push(v.checkpoint);
+      return { verifiedCheckpoint: exists ? v.checkpoint : null };
+    });
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    await engine.advanceTime(60_000);
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc?.elementId?.endsWith("__esc"), "the expired budget escalates");
+    expired = false;
+    const seen: unknown[] = [];
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.registerWorker("senior:feature", async (job) => {
+      seen.push((job as { variables: Record<string, unknown> }).variables.resumeFromCheckpoint);
+      return { status: "completed", summary: "done" };
+    });
+    await engine.drain();
+    assertEquals(verified, [ref], "only the resumed run is checked");
+    assertEquals(seen, [exists ? ref : null]);
+  } finally {
+    await engine.close();
+  }
+});
+
+test("#866 lost nodeInputs: the node sub-process parks on an entry incident with no job, and ONE resolve after restoring re-maps its whole config", async () => {
+  // A human gate first, so the run is parked BEFORE the agent/connector nodes enter: the test then
+  // loses the runner-seeded `nodeInputs` exactly as a root-variable wipe would.
+  const graph: DeliveryGraph = {
+    name: "lost node inputs",
+    nodes: [
+      { id: "gate", kind: "human", human: { prompt: "go?" } },
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "build it", timeout: "PT2H" } },
+      { id: "ship", kind: "connector", connector: { target: "npm:publish", dedupeKey: "ship-866", payload: { tag: "next" } } },
+    ],
+    edges: [
+      { from: "gate", to: "impl" },
+      { from: "gate", to: "ship" },
+    ],
+  };
+  const engine = await engineWithFrictionCapture();
+  try {
+    const agentJobs: Record<string, unknown>[] = [];
+    const connectorJobs: Record<string, unknown>[] = [];
+    await engine.registerWorker("senior:feature", async (job) => {
+      agentJobs.push((job.variables ?? {}) as Record<string, unknown>);
+      return { status: "opened", summary: "built", pr: "owner/repo#866" };
+    });
+    await engine.registerWorker(DELIVERY_CONNECTOR_TASK_TYPE, async (job) => {
+      connectorJobs.push((job.variables ?? {}) as Record<string, unknown>);
+      return {};
+    });
+    const run = await runDeliveryGraph(engine, graph, { repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+
+    const [seed] = await engine.searchVariables({ processInstanceKey: key, name: "nodeInputs" });
+    assert(seed, "the runner seeds nodeInputs at the root");
+    const nodeInputs = typeof seed.value === "string" ? JSON.parse(seed.value) : seed.value;
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs: null } });
+
+    const gate = await openGraphTasks(engine, key);
+    assertEquals(gate.length, 1, "parked on the human gate");
+    await engine.completeUserTask(gate[0]!.userTaskKey, HUMAN_PAYLOAD);
+    await engine.drain();
+
+    const incidents = (await engine.searchIncidents()).filter((i) => i.state === "ACTIVE");
+    assertEquals(incidents.length, 2, `one entry incident per job-backed node; got ${JSON.stringify(incidents)}`);
+    for (const i of incidents) {
+      assert(!String(i.elementId).endsWith("_task"), `the incident is on the node sub-process, not its leaf: ${i.elementId}`);
+      assert(String(i.errorMessage).includes("is missing from the process instance"), "the message names the cause");
+      assert(String(i.errorMessage).includes("then resolve this incident"), "the message tells the operator to restore then resolve");
+    }
+    assertEquals(agentJobs.length + connectorJobs.length, 0, "no job runs blind");
+
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs } });
+    for (const i of incidents) await engine.resolveIncident({ incidentKey: i.incidentKey });
+    await engine.drain();
+
+    assertEquals(agentJobs.length, 1, "the agent job activates after one resolve");
+    assert(String(agentJobs[0]!.appendPrompt ?? "").includes("build it"), "appendPrompt is re-mapped on resolve");
+    assertEquals(agentJobs[0]!.nodeTimeout, "PT2H", "nodeTimeout is re-mapped on resolve");
+    assertEquals(connectorJobs.length, 1, "the connector job activates after one resolve");
+    assertEquals(connectorJobs[0]!.target, "npm:publish", "the connector target is mapped");
+    assertEquals(connectorJobs[0]!.dedupeKey, "ship-866", "the connector dedupeKey is mapped");
+    assert(JSON.stringify(connectorJobs[0]!.payload ?? null).includes("next"), "the connector payload is mapped");
+  } finally {
+    await engine.close();
+  }
+});
+
+test("#866 lost nodeInputs after entry: a Retry parks on the reset incident with no blind job, and one resolve after restoring runs it with its prompt", async () => {
+  // PR #2019 review: Retry loops back INSIDE the node sub-process (bypassing its entry guard), and the
+  // reset re-derives `appendPrompt` from `nodeInputs`. A root-variable loss AFTER entry must fail loud
+  // there too, never hand the agent a null prompt.
+  const engine = await engineWithFrictionCapture();
+  try {
+    const graph: DeliveryGraph = {
+      name: "lost inputs on retry",
+      nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "build it" } }],
+      edges: [],
+    };
+    await engine.registerWorker("pr.agent-sla-check", async () => ({ agentSlaExpired: true, agentSlaReason: "", agentSlaCheckpoint: null }));
+    const run = await runDeliveryGraph(engine, graph, { nodeTimeout: "PT1M", escalationSlaTimeout: "PT1H", repoless: true });
+    assert(run.ok, `runDeliveryGraph failed: ${JSON.stringify(run)}`);
+    const key = run.handle.processInstanceKey;
+    await engine.drain();
+    await engine.advanceTime(60_000);
+    await engine.drain();
+    const [esc] = await openGraphTasks(engine, key);
+    assert(esc?.elementId?.endsWith("__esc"), "the expired budget escalates");
+
+    const [seed] = await engine.searchVariables({ processInstanceKey: key, name: "nodeInputs" });
+    assert(seed, "the runner seeds nodeInputs at the root");
+    const nodeInputs = typeof seed.value === "string" ? JSON.parse(seed.value) : seed.value;
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs: null } });
+
+    const prompts: unknown[] = [];
+    await engine.registerWorker("senior:feature", async (job) => {
+      prompts.push((job as { variables: Record<string, unknown> }).variables.appendPrompt);
+      return { status: "completed", summary: "done" };
+    });
+    await engine.completeUserTask(esc.userTaskKey, { decision: "retry" });
+    await engine.drain();
+    assertEquals(prompts.length, 0, `no agent job runs without its prompt; got ${JSON.stringify(prompts)}`);
+    const incidents = (await engine.searchIncidents()).filter((i) => i.state === "ACTIVE");
+    assertEquals(incidents.length, 1, `one reset incident; got ${JSON.stringify(incidents)}`);
+    assert(String(incidents[0]!.errorMessage).includes("is missing from the process instance"), "the message names the cause");
+
+    await engine.setVariables({ scopeKey: key, variables: { nodeInputs } });
+    await engine.resolveIncident({ incidentKey: incidents[0]!.incidentKey });
+    await engine.drain();
+    assertEquals(prompts.length, 1, "the retried agent job activates after one resolve");
+    assert(String(prompts[0] ?? "").includes("build it"), "the retried job carries its prompt");
   } finally {
     await engine.close();
   }

@@ -9,6 +9,7 @@
 // and `deliveryVerdict` routes the token straight to End (feature.bpmn `gw-delivered`). Every read
 // fails OPEN: an unreadable fact dispatches exactly as before.
 import type { AppJobHandler } from "@nanobpm/urban";
+import { deferredClosedObserver } from "../../app/deferredFollowUp.ts";
 import { ALREADY_DELIVERED_LABEL, type DeliveryVerdict, precheckIssueDelivery, SUPERSEDED_LABEL, settleIssueWithEvidence } from "../../app/deliveryPrecheck.ts";
 import { settlePrecheckedFeatureRun } from "../../app/feature.ts";
 import { githubRest } from "../../app/github.ts";
@@ -28,11 +29,17 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const rest = githubRest("delivery-precheck.rest", process.env.GITHUB_TOKEN ?? "");
   const taskId = job.variables.task?.id;
   const branch = sliceBranchCreate(taskId) ?? undefined;
+  const db = app.data.source().db;
+  // Snapshot before the reads: the precheck makes several, so its "closed" may be older than a refresh.
+  const observedClosed = await deferredClosedObserver(db);
   const d = await precheckIssueDelivery(rest, repo, issueNumber, branch, job.variables.baseBranch || undefined);
   app.log.info("delivery-precheck", { featureKey, verdict: d.verdict, close: d.close });
   if (d.verdict === "none") return { deliveryVerdict: "none" };
+  // Issue #2028: read as already closed, so its Deferred row (if any) closes now — before the best-effort
+  // evidence comment, whose failure must not leave the row open.
+  if (d.observedClosed) await observedClosed(repo, issueNumber);
   try {
-    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close, d.reopenedAt);
+    await settleIssueWithEvidence(rest, repo, issueNumber, d.verdict, d.evidence, d.close, d.reopenedAt, db);
   } catch (e) {
     // An open issue we meant to CLOSE must not be left open with no owner (#1243): propagate so the
     // durable task retries / incidents instead of reporting a settled delivery.

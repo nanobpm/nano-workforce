@@ -17,10 +17,11 @@ import { InvalidAgentSlaOverrideError, type ResolvedAgentSla, resolveRunAgentSla
 import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { admitWithAutoAcceptPolicyHeld, autoAcceptPolicyLockKey, parseAutoAcceptAfterRounds, withKeyLock } from "../app/autoAccept.ts";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarnings, maxRoundsClampWarnings, reconcileAdoption } from "../app/effectiveSettings.ts";
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
-import { admitSubmitter } from "../app/identity.ts";
+import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
 import { submitPr } from "../app/prSubmit.ts";
 import { clampRounds } from "../app/rounds.ts";
@@ -39,7 +40,7 @@ export default defineOperation("startConvergenceLoop", async (input, app) =>
 
 type Handler = Parameters<typeof defineOperation<"startConvergenceLoop">>[1];
 
-async function startConvergence(...[{ body, caller }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
+async function startConvergence(...[{ body, caller, req }, app]: Parameters<Handler>): Promise<Awaited<ReturnType<Handler>>> {
   // The runtime validates a well-formed body against openapi.yaml, but a directly-invoked delegate
   // (or a missing body) leaves `body` undefined — guard so that becomes a 400, not a 500 from `in`.
   if (!body || typeof body !== "object") {
@@ -135,7 +136,7 @@ async function startConvergence(...[{ body, caller }, app]: Parameters<Handler>)
       app.data,
       parsed.prKey,
       autoAccept.value,
-      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, access.ownership),
+      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log))),
       (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
     );
     autoAcceptBefore = admitted.before;
