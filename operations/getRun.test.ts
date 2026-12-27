@@ -8,7 +8,7 @@ import type { AppApi } from "@nanobpm/urban";
 import { issueStateCommand } from "../app/featureReadiness.ts";
 import { noopLog } from "../test/log.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import handler from "./getRun.ts";
+import handler, { lookupRunKey } from "./getRun.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: test-only dynamic row shapes.
 type Row = any;
@@ -187,6 +187,70 @@ test("issue #1147: a feature parked in its readiness preflight reports what it i
   assertEquals(after.body.settings.blockedOn, ["nanobpm/nano-bpm#2005", "<redacted>"]);
 });
 
+test("issue #1375: a parked feature shows its readiness bound and a wait label", async () => {
+  const vars = [
+    {
+      name: "readinessProbes",
+      processInstanceKey: "proc-f",
+      scopeKey: "proc-f",
+      value: JSON.stringify([{ kind: "command", target: issueStateCommand("camunda/c8ctl", 1397), match: { stdoutIncludes: "closed" } }]),
+    },
+    { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+  ];
+  const parked = memApp({ feature_runs: [feature()] }, PKS, vars, [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "e1" },
+  ]);
+  const res = (await handler(input("o/r#5"), parked)) as Row;
+  assertEquals(res.body.settings.readinessTimeout, "P3D");
+  assertEquals(res.body.waitLabel, "waiting on camunda/c8ctl#1397 · times out after 3d");
+  const released = (await handler(input("o/r#5"), memApp({ feature_runs: [feature()] }, PKS, vars))) as Row;
+  assertEquals(released.body.waitLabel, null);
+  assertEquals(released.body.settings.readinessTimeout, "P3D");
+});
+
+test("issue #1386: a parked feature's wait label counts down to the probe loop's due time", async () => {
+  const vars = [
+    {
+      name: "readinessProbes",
+      processInstanceKey: "proc-f",
+      scopeKey: "proc-f",
+      value: JSON.stringify([{ kind: "command", target: issueStateCommand("camunda/c8ctl", 1397), match: { stdoutIncludes: "closed" } }]),
+    },
+    { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+    { name: "probeDueAt", processInstanceKey: "proc-f", scopeKey: "loop-1", value: JSON.stringify(new Date(Date.now() + 2 * 86_400_000 + 23 * 3_600_000 + 30_000).toISOString()) },
+  ];
+  const app = memApp({ feature_runs: [feature()] }, PKS, vars, [
+    { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "e1" },
+    { processInstanceKey: "proc-f", elementId: "preflight-probe-loop", state: "ACTIVE", elementInstanceKey: "loop-1" },
+  ]);
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.waitLabel, "waiting on camunda/c8ctl#1397 · times out in 2d 23h");
+});
+
+test("issue #1375: the wait label's bound comes from the unmet probes, not a finished longer probe", async () => {
+  const slow = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
+  const fast = { kind: "http", target: "https://host.example/health", poll: { timeoutMs: 60000 } };
+  const app = memApp(
+    { feature_runs: [feature()] },
+    PKS,
+    [
+      { name: "readinessProbes", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify([slow, fast]) },
+      { name: "probeTimeout", processInstanceKey: "proc-f", scopeKey: "proc-f", value: JSON.stringify("P3D") },
+      // The P3D probe's child finished; only the 60 s HTTP probe's child is still parked.
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-a", value: JSON.stringify(slow) },
+      { name: "probe", processInstanceKey: "proc-f", scopeKey: "child-b", value: JSON.stringify(fast) },
+    ],
+    [
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "body" },
+      { processInstanceKey: "proc-f", elementId: "readiness-preflight", state: "ACTIVE", elementInstanceKey: "child-b" },
+    ],
+  );
+  const res = (await handler(input("o/r#5"), app)) as Row;
+  assertEquals(res.body.settings.readinessTimeout, "P3D");
+  assertEquals(res.body.waitingOn.length, 1);
+  assertEquals(String(res.body.waitLabel).endsWith("· times out after 1m"), true);
+});
+
 test("issue #1147: a partially completed preflight reports only the probes still unmet", async () => {
   const a = { kind: "command", target: issueStateCommand("o/a", 1), match: { stdoutIncludes: "closed" } };
   const b = { kind: "command", target: issueStateCommand("o/b", 2), match: { stdoutIncludes: "closed" } };
@@ -337,14 +401,16 @@ test("a feature and an epic for the same issue: the live run wins, else the newe
     PKS,
   );
   assertEquals(((await handler(input("o/r#5"), acked)) as Row).body.kind, "epic");
-  // A FINISHED raise-only feature (`opened`, converge=0) is terminal: it never shadows an older live
-  // epic, and a newer terminal epic beats it on created_at (featureDismissableTerminal parity).
-  const raiseOnly = { status: "opened", converge: 0, pr_key: "o/r#6" };
+  // A FINISHED raise-only feature (`opened`, converge=0, engine instance settled — issue #810 §B) is
+  // terminal: it never shadows an older live epic, and a newer terminal epic beats it on created_at
+  // (featureDismissableTerminal parity).
+  const raiseOnly = { status: "opened", converge: 0, pr_key: "o/r#6", engine_completed_at: T0 };
   const raisedVsLive = memApp({ feature_runs: [feature({ ...raiseOnly, created_at: later })], plans: [epic()] }, PKS);
   assertEquals(((await handler(input("o/r#5"), raisedVsLive)) as Row).body.kind, "epic");
   const raisedVsNewerDone = memApp({ feature_runs: [feature(raiseOnly)], plans: [epic({ status: "done", created_at: later })] }, PKS);
   assertEquals(((await handler(input("o/r#5"), raisedVsNewerDone)) as Row).body.kind, "epic");
-  // ...but a mid-handoff `opened` (converge=1 with a PR) is still live and wins over an older live epic.
+  // ...but an `opened` whose engine instance is not yet known settled (here a mid-handoff converge=1
+  // with a PR) is still live and wins over an older live epic.
   const handoff = memApp({ feature_runs: [feature({ status: "opened", converge: 1, pr_key: "o/r#6", created_at: later })], plans: [epic({ status: "done" })] }, PKS);
   assertEquals(((await handler(input("o/r#5"), handoff)) as Row).body.kind, "feature");
   // Key resolution uses the SAME rolled-up feature terminal as the view: a feature row lagging at
@@ -480,10 +546,13 @@ test("a feature delegating to its PR reads the PR's rollup status and a `termina
   const handoff = await look(feature({ status: "converging", pr_key: "o/r#9" }), pr({ status: "waiting_review" }));
   assertEquals(handoff.terminal, false);
   assertEquals(handoff.children[0].terminal, false);
-  // A raise-only finished `opened` (converge=0) stays terminal.
-  const raised = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9" }), pr());
+  // A raise-only finished `opened` (converge=0, engine instance settled) stays terminal...
+  const raised = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9", engine_completed_at: T0 }), pr());
   assertEquals(raised.status, "opened");
   assertEquals(raised.terminal, true);
+  // ...but is NOT terminal while its instance is still on the record-feature→End hop (issue #810 §B).
+  const raisedLive = await look(feature({ status: "opened", converge: 0, pr_key: "o/r#9" }), pr());
+  assertEquals(raisedLive.terminal, false);
 });
 
 test("a closed or failed PR is terminal (the canonical PR terminal set, not the epic-delivery one)", async () => {
@@ -602,4 +671,35 @@ test("issue #1147: a full page of active preflight children is incomplete — re
   );
   const res = (await handler(input("o/r#5"), app)) as Row;
   assertEquals(res.body.waitingOn.length, 101);
+});
+
+test("issue #1062: a PR or issue URL resolves to the canonical owner/repo#N run (idempotency recovery)", async () => {
+  const app = memApp({ feature_runs: [feature()], pull_requests: [pr()] }, PKS);
+  const byIssueUrl = (await handler(input("https://github.com/o/r/issues/5"), app)) as Row;
+  assertEquals(byIssueUrl.status, 200);
+  assertEquals(byIssueUrl.body.kind, "feature");
+  const byPrUrl = (await handler(input("https://github.com/o/r/pull/9"), app)) as Row;
+  assertEquals(byPrUrl.status, 200);
+  assertEquals(byPrUrl.body.kind, "pr");
+  const spoofed = (await handler(input("https://notgithub.com/o/r/pull/9"), app)) as Row;
+  assertEquals(spoofed.status, 404);
+});
+
+test("issue #1062: an opaque URL-shaped key resolves EXACTLY before URL canonicalisation", async () => {
+  const url = "https://github.com/o/r/issues/5";
+  const runs: Record<string, string> = { [url]: "delivery", "o/r#5": "issue" };
+  const seen: string[] = [];
+  const lookup = async (k: string) => {
+    seen.push(k);
+    return runs[k] ?? null;
+  };
+  assertEquals(await lookupRunKey(url, lookup), "delivery");
+  assertEquals(seen, [url]);
+});
+
+test("issue #1062: a URL with no exact run falls back to its canonical owner/repo#N key", async () => {
+  const lookup = async (k: string) => (k === "o/r#5" ? "issue" : null);
+  assertEquals(await lookupRunKey("https://github.com/o/r/issues/5", lookup), "issue");
+  assertEquals(await lookupRunKey("https://github.com/o/r/pull/5", lookup), "issue");
+  assertEquals(await lookupRunKey("o/r#6", lookup), null);
 });

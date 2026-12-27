@@ -102,6 +102,9 @@ export interface IssueComment {
   /** GitHub `author_association` (OWNER / MEMBER / COLLABORATOR / CONTRIBUTOR / NONE …). */
   association: string;
   createdAt: string;
+  /** GitHub `updated_at` — moves when a comment is edited in place (e.g. Mergify's queue status
+   *  comment, issue #1216). Optional: absent on fixtures/transports that don't carry it. */
+  updatedAt?: string;
 }
 
 function narrowComment(c: unknown): IssueComment {
@@ -113,6 +116,7 @@ function narrowComment(c: unknown): IssueComment {
     login: typeof user.login === "string" ? user.login : "",
     association: typeof o.author_association === "string" ? o.author_association : "NONE",
     createdAt: typeof o.created_at === "string" ? o.created_at : "",
+    ...(typeof o.updated_at === "string" ? { updatedAt: o.updated_at } : {}),
   };
 }
 
@@ -125,6 +129,9 @@ export async function listIssueComments(
   issueNumber: number,
   token: string,
   timeoutMs: number = ISSUE_PR_LINK_IO_TIMEOUT_MS,
+  /** Caller cancellation (issue #1430): kills the `gh` child / aborts the fetch when a bounded caller
+   *  (e.g. the merge worker's dependency-lock section) abandons the read. */
+  signal?: AbortSignal,
 ): Promise<IssueComment[] | null> {
   const ghMode = await useGh();
   if (!ghMode && !token) return null;
@@ -133,11 +140,11 @@ export async function listIssueComments(
     const path = `repos/${repo}/issues/${issueNumber}/comments?per_page=${PAGE_SIZE}&page=${page}`;
     let arr: unknown;
     if (ghMode) {
-      arr = JSON.parse(await runGh(["api", path], { timeoutMs }));
+      arr = JSON.parse(await runGh(["api", path], { site: "issue-pr-link.list-issue-comments", timeoutMs, ...(signal ? { signal } : {}) }));
     } else {
-      const r = await githubFetch(`https://api.github.com/${path}`, {
+      const r = await githubFetch(`https://api.github.com/${path}`, { site: "issue-pr-link.list-issue-comments",
         headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
       });
       if (!r.ok) throw await githubHttpErrorFrom(r);
       arr = await r.json();
@@ -162,7 +169,7 @@ async function listIssueCommentBodies(
 
 /** Post one comment on an issue. Returns whether GitHub accepted it; `false` when no transport is
  *  usable or EITHER transport rejected or threw (a connection failure is normalised, never thrown). */
-async function postIssueComment(
+export async function postIssueComment(
   repo: string,
   issueNumber: number,
   body: string,
@@ -171,11 +178,11 @@ async function postIssueComment(
 ): Promise<boolean> {
   try {
     if (await useGh()) {
-      await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { timeoutMs });
+      await runGh(["issue", "comment", String(issueNumber), "--repo", repo, "--body", body], { site: "issue-pr-link.post-issue-comment", timeoutMs });
       return true;
     }
     if (!token) return false;
-    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
+    const r = await githubFetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, { site: "issue-pr-link.post-issue-comment",
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,

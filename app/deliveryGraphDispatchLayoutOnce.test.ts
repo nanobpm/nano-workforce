@@ -1,7 +1,7 @@
 // #852 — a dispatch must run the CPU-bound, superlinear `layoutBpmn` pass ONCE. `dispatchDeliveryGraphRun`
 // needs only the digest / resolved model / side effects / human stops (all on the semantic compile); the
 // laid-out BPMN is produced by `runDeliveryGraph` → `prepareDeliveryGraph`. Calling the layout-bearing
-// `compileDeliveryGraph` here too doubled a 54-node dispatch on merlin to ~105 s (52 s per layout).
+// `compileDeliveryGraph` here too doubled a 54-node dispatch on the engine host to ~105 s (52 s per layout).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";

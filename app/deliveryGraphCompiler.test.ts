@@ -8,16 +8,16 @@
 //     with path-qualified errors forwarded verbatim from the validator,
 //   • the trust bound — every node inlines an embedded subProcess whose inner body delegates to an
 //     allowlisted engine-native worker (serviceTask `type`) or user task (human); no scriptTask/
-//     callActivity ever appears (call activities are a no-op on the pinned WASM engine, ADR 0005 S4),
+//     callActivity appears yet (the shared cells don't carry per-node delivery semantics — tracked from #593),
 //   • fan-in / fan-out / multi-root / multi-leaf → explicit parallel gateways,
 //   • humanNodes[] and sideEffects[] extraction.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { missingExternalMarkerAgentTaskTypes } from "./agentic/vocab/job-types.ts";
-import { AGENT_TERMINAL_SUCCESS_STATUSES, compileDeliveryGraph, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar } from "./deliveryGraphCompiler.ts";
+import { AGENT_TERMINAL_SUCCESS_STATUSES, AGENT_WORK_SLA_PROCESS_ID, compileDeliveryGraph, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_HUMAN_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets, nodeDisplay, redactFreeText, resumeValidVar, skipExemptEmits } from "./deliveryGraphCompiler.ts";
 import { isDeliveryEscalationTwin } from "./deliveryHuman.ts";
-import { AGENT_RESULT_LOCAL_VARS, validateDeliveryGraph } from "./deliveryGraph.ts";
+import { AGENT_RESULT_LOCAL_VARS, HUMAN_CELL_INPUT_VARS, HUMAN_CELL_WRITTEN_VARS, reservedDeliveryFactNames, validateDeliveryGraph } from "./deliveryGraph.ts";
 
 /** Compile and assert success, returning the narrowed ok-result. */
 async function compileOk(graph: unknown) {
@@ -33,16 +33,17 @@ async function compileFail(graph: unknown) {
   return r.errors;
 }
 
-/** The sub-process element id of the PLANNED human user task in a compiled graph — i.e. the
- * delivery-human-task element that is NOT a bounded node's escalation twin (`__esc` timeout or
- * `__contract` producer-gate, issue #731). Returns "" if none. */
+/** The node element of the PLANNED human step in a compiled graph — issue #1916: it calls the shared
+ * `delivery-human` cell from `<el>_humanCell` (its escalation twins stay inlined, issue #731). Returns ""
+ * if none. */
 function humanTaskSubEl(bpmn: string): string {
-  const parts = bpmn.split('<bpmn:userTask id="delivery-human-task__');
-  for (let k = 1; k < parts.length; k++) {
-    const id = parts[k].slice(0, parts[k].indexOf('"'));
-    if (!isDeliveryEscalationTwin(`delivery-human-task__${id}`)) return id;
-  }
-  return "";
+  return /<bpmn:callActivity id="([A-Za-z0-9_]+)_humanCell"/.exec(bpmn)?.[1] ?? "";
+}
+
+/** The `<el>_humanCell` callActivity block of node `el` (where the per-node coercion now lives). */
+function humanCellBlock(bpmn: string, el: string): string {
+  const start = bpmn.indexOf(`<bpmn:callActivity id="${el}_humanCell"`);
+  return start < 0 ? "" : bpmn.slice(start, bpmn.indexOf("</bpmn:callActivity>", start));
 }
 
 // The ADR's motivating case: an agent merges PR #B, a `pr` wait node watches it merge and emits
@@ -145,21 +146,33 @@ test("determinism: the same JSON always yields byte-identical bpmn/diagram/resol
 test("trust bound: every node inlines an embedded subProcess delegating to an allowlisted body — no other activity type", async () => {
   const r = await compileOk(RELEASE_RUNBOOK);
   // Each of the 4 nodes compiles to an EMBEDDED subProcess; wait adds one nested retry-loop subProcess and
-  // the agent one nested work-SLA subProcess, #1016 (call activities are a no-op on the pinned WASM
-  // engine, so delegation is an inlined subProcess sharing the parent scope — never a callActivity).
-  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, 0);
-  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 6);
+  // the agent one nested work-SLA subProcess, #1016, and one nested repo-lock acquire subProcess, #1348 (call activities are a no-op on the pinned WASM
+  // engine, so delegation is an inlined subProcess sharing the parent scope). The ONE allowlisted
+  // callActivities are the app-authored issue-claim gate each agent step calls (issue #1668) and the
+  // shared `wait-probe` cell each wait node calls (issue #1812) and the shared `agent-work-sla` cell each
+  // agent node's work-SLA check loop calls (issue #1814) and the shared `delivery-connector` cell each
+  // connector node's dispatch + lock hand-off calls (issue #1815) and the shared `lock-drain-gate` each agent step's
+  // repo-lock drain timeout calls (issue #1362) — never a caller-chosen process.
+  const called = [...r.bpmn.matchAll(/<zeebe:calledElement processId="([^"]+)"/g)].map((m) => m[1]);
+  assertEquals((r.bpmn.match(/<bpmn:callActivity/g) ?? []).length, called.length);
+  assert(called.length > 0 && called.every((id) => id === ISSUE_CLAIM_GATE_PROCESS_ID || id === LOCK_DRAIN_GATE_PROCESS_ID || id === WAIT_PROBE_PROCESS_ID || id === AGENT_WORK_SLA_PROCESS_ID || id === DELIVERY_CONNECTOR_PROCESS_ID || id === DELIVERY_HUMAN_PROCESS_ID), `only the app-authored cells are called: ${called.join(", ")}`);
+  assert(called.includes(WAIT_PROBE_PROCESS_ID), "the wait node calls the shared wait-probe cell");
+  assert(called.includes(AGENT_WORK_SLA_PROCESS_ID), "the agent node calls the shared agent-work-sla cell");
+  // (issue #1812: the wait's probe loop is now the called `wait-probe` cell, not a nested subProcess)
+  // (PR #1981 review: plus the agent's lock-drain wrapper racing the gate against the step's grant)
+  assertEquals((r.bpmn.match(/<bpmn:subProcess /g) ?? []).length, 7);
   assert(!r.bpmn.includes("<bpmn:scriptTask"), "no script task is ever emitted");
   // Each node's inner body delegates to an allowlisted engine-native body: a `serviceTask` typed to a
   // worker (agent → its `senior:*` job; wait → `pr.readiness-probe`; connector → `pr.delivery-connector`)
   // or a `userTask` (human). Collect the service delegation targets.
   const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
   assert(types.has("senior:feature"), "agent delegates to its named job type");
-  assert(types.has("pr.readiness-probe"), "wait delegates to the readiness-probe gate");
-  assert(types.has("pr.delivery-connector"), "connector delegates to the connector worker");
-  // The human node inlines the S3 user-task body under the per-node convention id, and the bounded
-  // service nodes inline a human-completable escalation userTask under the same convention.
-  assert(/<bpmn:userTask id="delivery-human-task__n\d+"/.test(r.bpmn), "human node inlines its per-node user task");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "wait delegates to the shared wait-probe cell (pr.readiness-probe)");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${DELIVERY_CONNECTOR_PROCESS_ID}"`), "connector delegates to the shared delivery-connector cell (pr.delivery-connector)");
+  // Issue #1916: the human node calls the ONE shared `delivery-human` cell (no per-node user task); the
+  // bounded service nodes still inline a human-completable escalation userTask under the per-node id.
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${DELIVERY_HUMAN_PROCESS_ID}"`), "human delegates to the shared delivery-human cell");
+  assert(!/<bpmn:userTask id="delivery-human-task__n\d+"/.test(r.bpmn), "no per-node human user task is inlined any more");
   assert(/<bpmn:userTask id="delivery-human-task__n\d+__esc"/.test(r.bpmn), "a bounded node inlines an escalation user task");
 });
 
@@ -197,7 +210,7 @@ test("#884 agentDefinition: every compiled agent cell carries the engine-native 
 
 test("#884 agentDefinition: EVERY agent cell in a multi-agent graph is marked (not just the first)", async () => {
   // A marker emitted once (or only on a specific shape) would leave sibling agent cells transcript-less
-  // — the 269 failed creates on omarchy came from several processes. Compile a graph whose agent nodes
+  // — the 269 failed creates on a worker host came from several processes. Compile a graph whose agent nodes
   // differ (distinct job types, one with a repo spec + emits, one bare) and assert EVERY compiled
   // `<el>_task` service task carries the marker inside its own extensionElements.
   const r = await compileOk({
@@ -268,8 +281,7 @@ test("#568 epic wait kind: an `epic` wait node compiles to a readiness gate and 
     edges: [{ from: "gate-epic", to: "start-b" }],
   };
   const r = await compileOk(graph);
-  const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
-  assert(types.has("pr.readiness-probe"), "the epic wait delegates to the shared readiness-probe gate");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "the epic wait delegates to the shared wait-probe cell");
   // The epic wait's element (n0 — sorted node id `gate-epic` precedes `start-b`) seeds its probe.
   assert(r.bpmn.includes('source="=nodeInputs.n0.probe" target="probe"'), "the epic wait seeds its probe descriptor verbatim");
 });
@@ -300,7 +312,7 @@ test("#572 epic prCount emit: a wait[epic] node's `prCount` fact publishes from 
   );
   // The wait node's emit output must SOURCE prCount from the `prCount` variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(prCount)) then prCount else null" target="n0_prCount"'),
     "the prCount emit publishes from the prCount bind variable, not the probe detail",
   );
 });
@@ -318,8 +330,7 @@ test("#997 issue wait kind: an `issue` wait node compiles to the shared readines
     edges: [{ from: "gate-issue", to: "start-b" }],
   };
   const r = await compileOk(graph);
-  const types = new Set([...r.bpmn.matchAll(/<zeebe:taskDefinition type="([^"]+)"/g)].map((m) => m[1]));
-  assert(types.has("pr.readiness-probe"), "the issue wait delegates to the shared readiness-probe gate");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${WAIT_PROBE_PROCESS_ID}"`), "the issue wait delegates to the shared wait-probe cell");
   // The issue wait's element (n0 — sorted node id `gate-issue` precedes `start-b`) seeds its probe.
   assert(r.bpmn.includes('source="=nodeInputs.n0.probe" target="probe"'), "the issue wait seeds its probe descriptor verbatim");
 });
@@ -342,11 +353,10 @@ test("#997 issue wait kind: issue wait nodes compile as branches of a parallel j
     ],
   };
   const r = await compileOk(graph);
-  // Each wait body carries exactly two `pr.readiness-probe` activations (the poll task + its
-  // last-attempt twin) — so three parallel issue waits yield six, and the count SCALES with the
-  // number of joined issue gates (the AND-join shape compiles).
-  const probes = r.bpmn.match(/<zeebe:taskDefinition type="pr\.readiness-probe"/g) ?? [];
-  assertEquals(probes.length, 6, "each issue wait compiles to its own readiness-probe branch of the join");
+  // Each wait body calls the shared `wait-probe` cell once (issue #1812) — so three parallel issue waits
+  // yield three calls, and the count SCALES with the number of joined issue gates (the AND-join compiles).
+  const probes = r.bpmn.match(/<zeebe:calledElement processId="wait-probe"/g) ?? [];
+  assertEquals(probes.length, 3, "each issue wait compiles to its own wait-probe branch of the join");
 });
 
 test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is rejected at compile", () => {
@@ -354,7 +364,6 @@ test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is r
     { kind: "issue", target: "o/r#9", match: { issueState: "completed" } },
     { kind: "issue", target: "o/r#9", match: { issueState: "closed" } },
     { kind: "issue", target: "o/r#9" },
-    { kind: "pr", target: "o/r#9" },
     { kind: "epic", target: "o/r#9" },
   ];
   for (const wait of variants) {
@@ -367,6 +376,8 @@ test("#997 issue wait kind: a pr-typed emit on a wait that cannot bind a PR is r
     edges: [],
   });
   assert(!ok.some((e) => e.path === "nodes[0].emits"), "closed-by-pr-merged issue wait may emit a pr fact");
+  const okPr = validateDeliveryGraph({ name: "ok", nodes: [{ id: "w", kind: "wait", wait: { kind: "pr", target: "o/r#9" }, emits: [{ name: "pr", type: "pr" }] }], edges: [] });
+  assert(!okPr.some((e) => e.path === "nodes[0].emits"), "#1887 a pr wait may emit its bound (possibly replacement) pr fact");
 });
 
 test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` name; parallel issue waits each emit their own bind", async () => {
@@ -384,10 +395,10 @@ test("#997 issue wait kind: the closing-PR bind never writes the shared `pr` nam
   const r = await compileOk(graph);
   assert(!r.bpmn.includes('then pr else null" target="pr"'), "no wait body lifts into the bare shared `pr` variable");
   const lifts = r.bpmn.match(/then closingPr else null" target="closingPr"/g) ?? [];
-  assertEquals(lifts.length, 2, "only the two issue waits lift closingPr (the pr wait does not)");
+  assertEquals(lifts.length, 3, "the two issue waits and the pr wait each lift their own closingPr (#1887)");
   // Each branch declares closingPr node-local, so its emit reads its OWN probe's bind.
   for (const el of ["n2", "n3"]) {
-    assert(r.bpmn.includes(`source="=if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
+    assert(r.bpmn.includes(`source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="${el}_pr"`), `${el} emits from its own closingPr`);
   }
 });
 
@@ -417,7 +428,7 @@ test("#997 issue wait kind: a wait[issue] node's emitted `pr` fact is consumable
   );
   // The wait node's emit output must SOURCE the pr fact from the `pr` bind variable, not `detail`.
   assert(
-    r.bpmn.includes('source="=if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
     "the pr emit publishes from the pr bind variable, not the probe detail",
   );
   // The downstream wait[pr] late-binds its target from the threaded fact.
@@ -883,8 +894,8 @@ test("#863 human multi-emit: a human node emitting several facts with no form is
   const sSub = single.bpmn.slice(single.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
   assert(/<zeebe:output source="=if \(is defined\(humanEmitValue\)\) then humanEmitValue else null" target="[^"]+_verdict" \/>/.test(sSub), "a single-emit human node still publishes its one fact from humanEmitValue");
   // The single value-emit node embeds the generic typed-emit form.
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
-  assert(sTask.includes('formId="delivery-human-generic"'), "a single value-emit human node embeds the generic form");
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
+  assert(sTask.includes(`source='="delivery-human-generic"' target="formKey"`), "a single value-emit human node embeds the generic form");
 });
 
 test("#863 human mixed emits: one scalar + one artifact (no form) is REJECTED — no static form captures both (thread deliveryGraphCompiler.ts:1859)", async () => {
@@ -912,8 +923,8 @@ test("#863 human single artifact: a human node emitting ONE artifact embeds the 
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
-  assert(task.includes('formId="delivery-human-publish"'), "a single-artifact human node embeds the manual-publish form (captures resolvedArtifact)");
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
+  assert(task.includes(`source='="delivery-human-publish"' target="formKey"`), "a single-artifact human node embeds the manual-publish form (captures resolvedArtifact)");
   // …and its artifact emit reads the distinct artifact capture.
   const io = sub.slice(0, sub.indexOf("</bpmn:subProcess>"));
   assert(/<zeebe:output source="=if \(is defined\(humanEmitArtifact\)\) then humanEmitArtifact else null" target="[^"]+_art" \/>/.test(io), "the artifact emit reads humanEmitArtifact");
@@ -933,8 +944,8 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const sEl = elementForNode(scalar.bpmn, "h");
   const sSub = scalar.bpmn.slice(scalar.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
-  assert(sTask.includes('formId="bespoke-approval"'), "the explicit bespoke form is attached");
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
+  assert(sTask.includes(`source='="bespoke-approval"' target="formKey"`), "the explicit bespoke form is attached");
   // The userTask value source must (a) read the fact-named `approval` field then fall back to `value`,
   // AND (b) COERCE that selected text to the fact's declared `boolean` type before writing
   // `humanEmitValue` — otherwise a bespoke form returning the string "true" publishes `"true"`, which the
@@ -961,7 +972,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const nEl = elementForNode(numeric.bpmn, "h");
   const nSub = numeric.bpmn.slice(numeric.bpmn.indexOf(`<bpmn:subProcess id="${nEl}"`));
-  const nTask = nSub.slice(nSub.indexOf("<bpmn:userTask"), nSub.indexOf("</bpmn:userTask>"));
+  const nTask = nSub.slice(nSub.indexOf("<bpmn:callActivity"), nSub.indexOf("</bpmn:callActivity>"));
   const nValueOut = nTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(nValueOut, "the bespoke number form maps a value onto humanEmitValue");
   const nValueFeel = nValueOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -979,7 +990,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const aEl = elementForNode(artifact.bpmn, "h");
   const aSub = artifact.bpmn.slice(artifact.bpmn.indexOf(`<bpmn:subProcess id="${aEl}"`));
-  const aTask = aSub.slice(aSub.indexOf("<bpmn:userTask"), aSub.indexOf("</bpmn:userTask>"));
+  const aTask = aSub.slice(aSub.indexOf("<bpmn:callActivity"), aSub.indexOf("</bpmn:callActivity>"));
   const aOut = aTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitArtifact"/);
   assert(aOut, "a bespoke single-artifact form maps a value onto humanEmitArtifact");
   const aFeel = aOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1000,7 +1011,7 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const gEl = elementForNode(generic.bpmn, "h");
   const gSub = generic.bpmn.slice(generic.bpmn.indexOf(`<bpmn:subProcess id="${gEl}"`));
-  const gTask = gSub.slice(gSub.indexOf("<bpmn:userTask"), gSub.indexOf("</bpmn:userTask>"));
+  const gTask = gSub.slice(gSub.indexOf("<bpmn:callActivity"), gSub.indexOf("</bpmn:callActivity>"));
   // A generic single-VALUE node does NOT read a fact-named field (only an explicit bespoke form does), so
   // it keeps the canonical `value` capture — now VALIDATED non-blank (the string rule) before publish.
   assert(!/is defined\(verdict\)/.test(gTask), "the generic single-value node must NOT read the fact-named field");
@@ -1019,8 +1030,8 @@ test("#863 human single-emit explicit form: the userTask reads the FACT-NAMED fi
   });
   const gbEl = elementForNode(genBool.bpmn, "h");
   const gbSub = genBool.bpmn.slice(genBool.bpmn.indexOf(`<bpmn:subProcess id="${gbEl}"`));
-  const gbTask = gbSub.slice(gbSub.indexOf("<bpmn:userTask"), gbSub.indexOf("</bpmn:userTask>"));
-  assert(gbTask.includes('formId="delivery-human-generic"'), "a generic single-boolean node embeds the generic form");
+  const gbTask = gbSub.slice(gbSub.indexOf("<bpmn:callActivity"), gbSub.indexOf("</bpmn:callActivity>"));
+  assert(gbTask.includes(`source='="delivery-human-generic"' target="formKey"`), "a generic single-boolean node embeds the generic form");
   const gbOut = gbTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(gbOut, "the generic boolean form maps a value onto humanEmitValue");
   const gbFeel = gbOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1046,7 +1057,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const vEl = elementForNode(version.bpmn, "h");
   const vSub = version.bpmn.slice(version.bpmn.indexOf(`<bpmn:subProcess id="${vEl}"`));
-  const vTask = vSub.slice(vSub.indexOf("<bpmn:userTask"), vSub.indexOf("</bpmn:userTask>"));
+  const vTask = vSub.slice(vSub.indexOf("<bpmn:callActivity"), vSub.indexOf("</bpmn:callActivity>"));
   const vOut = vTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/);
   assert(vOut, "a single-version human node maps a value onto humanEmitValue");
   const vFeel = vOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1064,7 +1075,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const uEl = elementForNode(url.bpmn, "h");
   const uSub = url.bpmn.slice(url.bpmn.indexOf(`<bpmn:subProcess id="${uEl}"`));
-  const uTask = uSub.slice(uSub.indexOf("<bpmn:userTask"), uSub.indexOf("</bpmn:userTask>"));
+  const uTask = uSub.slice(uSub.indexOf("<bpmn:callActivity"), uSub.indexOf("</bpmn:callActivity>"));
   const uFeel = (uTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /matches\(trim\(string\(.*\)\), "\^\[A-Za-z\]\[A-Za-z0-9\+\.-\]\*:\/\/"\)/.test(uFeel) && /else null/.test(uFeel),
@@ -1077,7 +1088,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const pEl = elementForNode(pr.bpmn, "h");
   const pSub = pr.bpmn.slice(pr.bpmn.indexOf(`<bpmn:subProcess id="${pEl}"`));
-  const pTask = pSub.slice(pSub.indexOf("<bpmn:userTask"), pSub.indexOf("</bpmn:userTask>"));
+  const pTask = pSub.slice(pSub.indexOf("<bpmn:callActivity"), pSub.indexOf("</bpmn:callActivity>"));
   const pFeel = (pTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /github\\\\\.com/.test(pFeel) && /else null/.test(pFeel),
@@ -1091,7 +1102,7 @@ test("#863 human single-emit: a non-boolean/number fact (version/url/pr/string) 
   });
   const sEl = elementForNode(str.bpmn, "h");
   const sSub = str.bpmn.slice(str.bpmn.indexOf(`<bpmn:subProcess id="${sEl}"`));
-  const sTask = sSub.slice(sSub.indexOf("<bpmn:userTask"), sSub.indexOf("</bpmn:userTask>"));
+  const sTask = sSub.slice(sSub.indexOf("<bpmn:callActivity"), sSub.indexOf("</bpmn:callActivity>"));
   const sFeel = (sTask.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitValue"/)?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&apos;", "'");
   assert(
     /trim\(string\(.*\)\) != ""/.test(sFeel) && /else null/.test(sFeel),
@@ -1111,7 +1122,7 @@ test("#863 human single-artifact: the artifact handle is VALIDATED against the p
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const aOut = task.match(/<zeebe:output source=(["'])(.*?)\1 target="humanEmitArtifact"/);
   assert(aOut, "a single-artifact human node maps a value onto humanEmitArtifact");
   const aFeel = aOut[2].replaceAll("&quot;", '"').replaceAll("&apos;", "'");
@@ -1139,7 +1150,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const flagVar = resumeValidVar(`delivery-human-task__${el}`);
   // (1) The task publishes the completion-validity flag, computed from the SAME `selectExpr` SELECTION the
   //     emit uses (for a generic form that is the bare `value`, wrapped null-safe) via the number grammar
@@ -1158,7 +1169,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
     `the validity flag validates the emit's selection via the number grammar with a flat presence guard (fail closed), got: ${flagFeel}`,
   );
   // (2) The task no longer flows straight to the node end — it routes into a completion gateway…
-  assert(sub.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="delivery-human-task__${el}" targetRef="${el}_cg" />`), "the human task routes into the completion gate, not straight to the node end");
+  assert(sub.includes(`<bpmn:sequenceFlow id="${el}_hdone" sourceRef="${el}_hgw" targetRef="${el}_cg" />`), "the human cell routes into the completion gate, not straight to the node end");
   assert(sub.includes(`<bpmn:exclusiveGateway id="${el}_cg"`), "a required-emit human node grows a completion gateway");
   // (3) …whose VALID branch reaches the node end and whose DEFAULT (invalid) branch loops back to the task.
   assert(
@@ -1166,7 +1177,7 @@ test("#863 human required emit: an invalid typed completion is GATED back for re
     "the valid branch reaches the node end on `<flag> = true`",
   );
   assert(
-    sub.includes(`<bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="delivery-human-task__${el}" />`),
+    sub.includes(`<bpmn:sequenceFlow id="${el}_cbad" name="invalid — re-enter" sourceRef="${el}_cg" targetRef="${el}_humanCell" />`),
     "the invalid (default) branch loops back to the human task for re-entry",
   );
   assert(sub.includes(`<bpmn:endEvent id="${el}_end"><bpmn:incoming>${el}_cok</bpmn:incoming></bpmn:endEvent>`), "the node end is reached only via the valid branch");
@@ -1197,7 +1208,7 @@ test("#863 human required emit on an EXPLICIT bespoke form: the completion-valid
   });
   const el = elementForNode(r.bpmn, "h");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   const flagVar = resumeValidVar(`delivery-human-task__${el}`);
   // The explicit-form selection prefers the fact-named control `count`, falling back to `value`.
   const explicitSel = "if (is defined(count) and count != null and string(count) != null) then count else if (is defined(value)) then value else null";
@@ -1249,7 +1260,7 @@ test("#863 review r4201222762: a human node's completion-gate flag dodges a decl
   const el = elementForNode(r.bpmn, "h");
   assertEquals(el, elementForNode(probe.bpmn, "h"), "sanity: renaming the emit leaves topology (and the element id) unchanged");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  const task = sub.slice(sub.indexOf("<bpmn:userTask"), sub.indexOf("</bpmn:userTask>"));
+  const task = sub.slice(sub.indexOf("<bpmn:callActivity"), sub.indexOf("</bpmn:callActivity>"));
   // The declared emit's fact name is STILL null-seeded node-local (its anti-leak isolation is untouched);
   // the seed lives in the subProcess ioMapping, outside the userTask.
   assert(r.bpmn.includes(`<zeebe:input source="=null" target="${collisionName}" />`), "the declared emit's fact name stays null-seeded node-local");
@@ -1302,8 +1313,8 @@ test("#876 review: a resumable escalation is followed by a validation gate that 
   const gateStart = r.bpmn.indexOf(`<bpmn:exclusiveGateway id="${esc}Vg" name="resume value valid?" default="${esc}Vbad"`);
   assert(gateStart !== -1, "the timeout escalation is followed by a resume-validation gateway defaulting to the invalid branch");
   assert(
-    r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${openEl}_end"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${resumeValidVar(esc)} = true</bpmn:conditionExpression>`),
-    "the valid branch routes on the resume-valid flag and proceeds to the node end",
+    r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${openEl}_unlockGw"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=${resumeValidVar(esc)} = true</bpmn:conditionExpression>`),
+    "the valid branch routes on the resume-valid flag and proceeds to the node end (through the repo-lock release, #1348)",
   );
   // The INVALID branch loops back to the escalation task (re-park with an explanation), so a blank or
   // malformed `value` never threads null downstream.
@@ -1415,28 +1426,52 @@ const MULTI_EMIT_WAIT_GRAPH = {
   ],
 };
 
-test("#863 review r4198123619: a MULTI-emit wait escalation grows NO resume-validation gate (would be an unresolvable loop: no retry, Continue always invalid) and continues straight to the node end", async () => {
+test("#878: a MULTI-emit wait escalation FAILS CLOSED — Continue re-arms the gate (loops back into the probe loop) and never releases consumers to the node end without their facts", async () => {
   const r = await compileOk(MULTI_EMIT_WAIT_GRAPH);
   const wEl = elementForNode(r.bpmn, "w");
   const esc = `delivery-human-task__${wEl}__esc__wait`;
-  // The escalation task itself still exists (operator is stopped so a timed-out multi-emit gate is
-  // legible), but it is NOT value-resumable.
   assert(r.bpmn.includes(`<bpmn:userTask id="${esc}"`), "the multi-emit wait still parks on a human escalation task");
-  // NO resume-validation gateway: it would route every Continue to its invalid (default) branch and
-  // loop back onto the escalation task, which — with no Retry escape — can never advance.
+  // No resume-validation gate (#863 r4198123619: it would be an inescapable re-park loop).
   assert(!r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "a multi-emit wait escalation grows NO resume-validation gateway");
-  assert(!r.bpmn.includes(`${esc}Vbad`), "a multi-emit wait escalation has NO invalid-resume re-park flow (no unresolvable loop)");
-  assert(!r.bpmn.includes(`${esc}Vok`), "a multi-emit wait escalation has NO valid-resume branch");
-  // Instead the escalation's return flow `_i5` flows straight to the node end — an acknowledged,
-  // value-less continue (the same path a no-emit wait escalation takes).
+  // RED before #878: `_i5` flowed straight to `${wEl}_end`, releasing `sink` with null facts.
   assert(
-    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
-    "the multi-emit wait escalation continues straight to the node end",
+    !r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_end" />`),
+    "a multi-emit wait escalation must NOT continue to the node end (would release consumers without facts)",
   );
-  // And it binds NO fact value (the single value field can't supply two distinct facts).
+  assert(
+    r.bpmn.includes(`<bpmn:sequenceFlow id="${wEl}_i5" sourceRef="${esc}" targetRef="${wEl}_probeLoop" />`),
+    "a multi-emit wait escalation's Continue re-arms the probe loop",
+  );
+  const endStart = r.bpmn.indexOf(`<bpmn:endEvent id="${wEl}_end">`);
+  const endTag = r.bpmn.slice(endStart, r.bpmn.indexOf("</bpmn:endEvent>", endStart));
+  assert(!endTag.includes(`${wEl}_i5`), "the node end has no escalation-return incoming");
+  const loopStart = r.bpmn.indexOf(`<bpmn:callActivity id="${wEl}_probeLoop"`);
+  const loopHead = r.bpmn.slice(loopStart, r.bpmn.indexOf("</bpmn:callActivity>", loopStart));
+  assert(loopHead.includes(`<bpmn:incoming>${wEl}_i5</bpmn:incoming>`), "the probe loop accepts the re-arm flow");
   const escBlock = escBlockForNodeSuffix(r.bpmn, "w", "esc__wait");
   assert(escBlock.includes('="none"') && escBlock.includes('target="emitMode"'), "a multi-emit wait escalation hides its value field (emitMode none)");
   assert(!/then value else null/.test(escBlock), "a multi-emit wait escalation writes NO value→emit mapping");
+  assert(escBlock.includes("RE-ARMS this gate") && escBlock.includes("does NOT advance"), "the prompt says Continue re-arms and does not advance");
+  // #878 review r4941368194: BOTH ready exits require every emitted fact's source to be bound.
+  // The in-loop exit lives in the shared cell and is driven by the node's `requiredFacts` data (#1812).
+  assert(/<zeebe:input source='=\["\w+"(, "\w+")+\]' target="requiredFacts" \/>/.test(loopHead), `the re-arming wait passes its required facts to the cell: ${loopHead}`);
+  for (const [id, src] of [[`${wEl}_i7`, `${wEl}_lastGw`]]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${id}" name="ready" sourceRef="${src}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `ready exit ${id} present`);
+    // (issue #1028: a typed skip — `waitSkipped` — bypasses the fact checks; every normal ready needs them)
+    assert(/^=ready = true and \(\(is defined\(waitSkipped\) and waitSkipped = true\) or \(\w+ != null( and \w+ != null)*\)\)$/.test(m[1]), `ready exit ${id} must require bound facts, saw ${m[1]}`);
+  }
+});
+
+test("#878 boundary: a SINGLE-emit wait escalation keeps its value-resumable validation gate (no re-arm)", async () => {
+  const g = structuredClone(MULTI_EMIT_WAIT_GRAPH);
+  g.nodes[1].emits = [{ name: "publishedVersion", type: "version" }];
+  g.edges = g.edges.filter((e) => e.from !== "w.artifactRef");
+  const r = await compileOk(g);
+  const wEl = elementForNode(r.bpmn, "w");
+  const esc = `delivery-human-task__${wEl}__esc__wait`;
+  assert(r.bpmn.includes(`<bpmn:exclusiveGateway id="${esc}Vg"`), "single-emit wait keeps its validation gate");
+  assert(!r.bpmn.includes(`targetRef="${wEl}_probeLoop" />`.replace("targetRef", `sourceRef="${esc}" targetRef`)), "single-emit wait does not re-arm");
 });
 
 test("#876 round-4 review: the resume-valid flag is distinct from any declared emit's fact-source var", async () => {
@@ -1771,8 +1806,8 @@ test("#863 human.formKey: a quote-bearing formKey can never break out of the `<z
   // single-quote-delimited attribute, so the payload stays contained as attribute text.
   assert(!r.bpmn.includes('<bpmn:userTask id="pwn'), "a quote-bearing formKey must not inject a sibling element");
   assert(
-    r.bpmn.includes(`formId='a"/&gt;&lt;bpmn:userTask id="pwn'`),
-    `formKey must be single-quote delimited with < > escaped, BPMN: ${r.bpmn.slice(r.bpmn.indexOf("formDefinition") - 10, r.bpmn.indexOf("formDefinition") + 90)}`,
+    r.bpmn.includes(`source='="a\\"/&gt;&lt;bpmn:userTask id=\\"pwn"' target="formKey"`),
+    `formKey must be a single-quote delimited FEEL string with < > escaped, BPMN: ${r.bpmn.slice(r.bpmn.indexOf('target="formKey"') - 90, r.bpmn.indexOf('target="formKey"') + 20)}`,
   );
 });
 
@@ -1813,6 +1848,15 @@ test("sideEffects: agent + connector only; connector carries its dedupeKey", asy
   // The wait + human nodes are NOT side effects.
   assert(!r.sideEffects.some((s) => s.nodeId === "watch-b"));
   assert(!r.sideEffects.some((s) => s.nodeId === "publish"));
+});
+
+test("an authored inline connector shadows any inherited deliveryRunKey with a local null (PR #1907 review)", async () => {
+  const r = await compileOk(RELEASE_RUNBOOK);
+  const el = elementForNode(r.bpmn, "consume");
+  const start = r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`);
+  assert(start >= 0, "the connector subProcess exists");
+  const body = r.bpmn.slice(start, r.bpmn.indexOf("</bpmn:subProcess>", start));
+  assert(body.includes('<zeebe:input source="=null" target="deliveryRunKey" />'), "an upstream deliveryRunKey cannot reach the inline connector job");
 });
 
 test("converge-merge worked graph: agent → connector[converge-merge] → wait[pr,merged] compiles with NO human node (retires the manual land gate, #500)", async () => {
@@ -1993,8 +2037,8 @@ test("duplicate fact-qualified edges between the same node pair collapse to ONE 
   const srcToB = flows.filter(([, s, t]) => s === "n1" && t === "n0");
   assertEquals(srcToB.length, 1, `expected exactly one src→b flow, got ${JSON.stringify(srcToB.map((m) => m[0]))}`);
   // No parallel gateway is introduced for this de-duplicated pair.
-  // (The agent node's own internal SLA-loop fork `<el>_wfork` is node-local, not a graph gateway.)
-  assert(!/<bpmn:parallelGateway id="(?!n\d+_wfork")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
+  // (The agent node's own internal SLA-loop fork `<el>_wfork` and lock-drain race fork `<el>_ldFork` are node-local, not graph gateways.)
+  assert(!/<bpmn:parallelGateway id="(?!n\d+_(?:wfork|ldFork)")/.test(r.bpmn), "no gateway for a single de-duplicated producer/consumer pair");
 });
 
 test("a non-object / empty body is a clean ok:false, never a throw", async () => {
@@ -2244,8 +2288,16 @@ test("#731 producer status gate: an agent node inserts a post-completion contrac
     "the agent task feeds a producer-contract exclusive gate",
   );
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_i1" sourceRef="${el}_work" targetRef="${el}_cf" />`), "the task's work subProcess (#1016) flows into friction capture (#1104) outside the SLA scope");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_gate" />`), "capture flows into the gate, not straight to end");
-  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wc<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares capture's _wc as its incoming, not the retargeted _i1");
+  // Issue #1201: `open` hands its `pr` onward, so capture flows through the post-push PR reconcile
+  // (`_prr`) before the gate, never straight to end.
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wc" sourceRef="${el}_cf" targetRef="${el}_prg" />`), "capture flows into the PR reconcile decision, not straight to end");
+  // Only an unmet contract on a repo-resolved cell enters the reconcile; otherwise it bypasses to the gate,
+  // so an unchanged result var is never re-written (a re-write would leak past the node-local seed to root).
+  const wp = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_wp"[^>]*targetRef="${el}_prr"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(wp && wp[1].includes(`${el}_contractMet != true`) && wp[1].includes(`__prReconcile.repo:`), "the reconcile is entered only for an unmet contract with a resolved repo");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wn" sourceRef="${el}_prg" targetRef="${el}_gate" />`), "the default bypasses the reconcile");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_wr" sourceRef="${el}_prr" targetRef="${el}_gate" />`), "the PR reconcile flows into the gate");
+  assert(/<bpmn:exclusiveGateway id="[^"]*_gate" name="producer contract met\?"[^>]*>\s*<bpmn:incoming>[^<]*_wr<\/bpmn:incoming>/.test(r.bpmn), "the producer gate declares the reconcile's _wr as its incoming, not the retargeted _i1");
   assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_cf" name="Capture friction notes">`) && new RegExp(`id="${el}_cf"[\\s\\S]*?<bpmn:incoming>${el}_i1</bpmn:incoming>`).test(r.bpmn), "capture declares _i1 as its incoming");
   assert(r.bpmn.includes(`<bpmn:userTask id="delivery-human-task__${el}__contract"`), "a producer-contract escalation task exists, distinct from the __esc timeout twin");
   assert(
@@ -2982,23 +3034,14 @@ test("#778 the wait + human inner tasks carry the descriptive display name (not 
   };
   const r = await compileOk(graph);
   const waitEl = elementForNode(r.bpmn, "gate");
-  // All three wait inner elements (loop, probe, boundary retry) now use the descriptive display name.
-  assert(r.bpmn.includes(`<bpmn:subProcess id="${waitEl}_probeLoop" name="Probe readiness loop: Wait: pr owner/repo#42 · gate">`), "probe loop uses the display name");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${waitEl}_task" name="Probe readiness: Wait: pr owner/repo#42 · gate">`), "probe task uses the display name");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${waitEl}_lastAttempt" name="Probe readiness at boundary: Wait: pr owner/repo#42 · gate">`), "boundary probe uses the display name");
-  // Issue #1055: the probe result is seeded INTO the probeLoop scope so each poll overwrites it there
-  // (not at the run root), ahead of the loop's output mapping.
-  const loopXml = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${waitEl}_probeLoop"`));
-  const loopIo = loopXml.slice(0, loopXml.indexOf("</zeebe:ioMapping>"));
-  for (const v of ["ready", "detail", "observed"]) {
-    assert(loopIo.includes(`<zeebe:input source="=null" target="${v}" />`), `probeLoop seeds ${v} to null`);
-  }
-  assert(loopIo.indexOf("<zeebe:input") < loopIo.indexOf("<zeebe:output"), "inputs precede outputs");
+  // The wait's probe call (issue #1812: a callActivity into the shared wait-probe cell) uses the
+  // descriptive display name.
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${waitEl}_probeLoop" name="Probe readiness: Wait: pr owner/repo#42 · gate">`), "probe call uses the display name");
   // The old bare `...: <id>` inner names are gone.
   assert(!r.bpmn.includes('name="Probe readiness: gate"'), "no bare probe id name remains");
   // The human user task uses the descriptive display name too.
-  const humanEl = `delivery-human-task__${humanTaskSubEl(r.bpmn)}`;
-  assert(r.bpmn.includes(`<bpmn:userTask id="${humanEl}" name="Delivery: human step — Run the manual OTP publish · otp">`), "the human user task uses the display name");
+  const humanEl = `${humanTaskSubEl(r.bpmn)}_humanCell`;
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${humanEl}" name="Delivery: human step — Run the manual OTP publish · otp">`), "the human cell call uses the display name");
   assert(!r.bpmn.includes('name="Delivery: human step — otp"'), "no bare human id name remains");
 });
 
@@ -3478,7 +3521,8 @@ test("#778 the compiled connector inner task carries the descriptive display nam
   };
   const r = await compileOk(graph);
   const el = elementForNode(r.bpmn, "land");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_task" name="Converge &amp; merge PR · land">`), "the connector inner task shares the descriptive display name");
+  // Issue #1815: the connector's `<el>_task` is a callActivity into the shared `delivery-connector` cell.
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_task" name="Converge &amp; merge PR · land">`), "the connector inner task shares the descriptive display name");
   assert(!r.bpmn.includes('name="connector: land"'), "no bare kind:id connector task name remains");
 });
 
@@ -4090,15 +4134,29 @@ test("node scope: an agent node never declares the connector-only result metadat
   }
 });
 
-test("preflight: the inner service task asserts its runner-seeded nodeInputs before any job exists (leaf, not the subProcess)", async () => {
+test("preflight (#866): the node subProcess asserts its runner-seeded nodeInputs FIRST at entry; the leaf carries no assert", async () => {
   const r = await compileOk(PRODUCER_GATE);
   const el = elementForNode(r.bpmn, "open");
-  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
-  const taskIo = task.slice(0, task.indexOf("</bpmn:serviceTask>"));
-  assert(taskIo.includes(`target="nodeInputsPresent"`), "the leaf task carries the preflight input");
-  assert(taskIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
-  assert(!sub.slice(0, sub.indexOf("<bpmn:startEvent")).includes("nodeInputsPresent"), "never on the subProcess (nano-bpm#1334 skip)");
+  const subIo = sub.slice(0, sub.indexOf("</zeebe:ioMapping>"));
+  const inputs = subIo.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the preflight is the subProcess's FIRST input, ahead of the config mappings");
+  assert(subIo.includes(`nodeInputs.${el} is missing`), "the assert names the missing config so the incident is actionable");
+  assert(subIo.includes(`target="appendPrompt"`) && subIo.includes(`target="nodeTimeout"`), "appendPrompt/nodeTimeout stay subProcess-scoped");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_task"`));
+  assert(!task.slice(0, task.indexOf("</bpmn:serviceTask>")).includes("nodeInputsPresent"), "the leaf-level assert is gone");
+});
+
+test("preflight (#866, PR #2019 review): every repo-lock scope re-asserts nodeInputs FIRST, so a root-variable loss during the first-entry claim parks on an incident instead of skipping the lock", async () => {
+  // The claim -> lock path never re-enters the node subProcess entry or the Retry reset, and a missing
+  // `nodeInputs.<el>.lock` makes the lock gateway answer "no lock needed": the agent would run unlocked.
+  const r = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(r.bpmn, "open");
+  const lockSub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}_lock"`));
+  const io = lockSub.slice(0, lockSub.indexOf("</zeebe:ioMapping>"));
+  const inputs = io.split("\n").filter((l) => l.includes("<zeebe:input"));
+  assert(inputs[0]?.includes(`target="nodeInputsPresent"`), "the lock subProcess asserts nodeInputs before its lock config mappings");
+  assert(io.includes(`nodeInputs.${el} is missing`), "the lock-scope assert is the same actionable preflight");
 });
 
 test("retry-node: both escalations route decision=retry through a reset back to the task; the reset is not a scriptTask", async () => {
@@ -4249,10 +4307,10 @@ test("escalation forms: service-node escalations attach delivery-escalation (ret
   assert(waitEsc.includes('formId="delivery-human-generic"'), "the wait-gate escalation keeps the generic form (no retry semantics)");
   assert(!waitEsc.includes('formId="delivery-escalation"'), "no retry select on a wait-gate escalation");
   const humanGraph = await compileOk({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve" } }], edges: [] });
-  const humanTask = humanGraph.bpmn.slice(humanGraph.bpmn.indexOf("<bpmn:userTask"), humanGraph.bpmn.indexOf("</bpmn:userTask>"));
+  const humanTask = humanGraph.bpmn.slice(humanGraph.bpmn.indexOf("<bpmn:callActivity"), humanGraph.bpmn.indexOf("</bpmn:callActivity>"));
   // A no-emit human node is a pure acknowledgement — resolveHumanForm selects the ack form (no value
   // field), not the generic typed-emit form (PR #863 thread deliveryGraphCompiler.ts:1859).
-  assert(humanTask.includes('formId="delivery-human-ack"'), "a no-emit human node uses the acknowledgement form");
+  assert(humanTask.includes(`source='="delivery-human-ack"' target="formKey"`), "a no-emit human node uses the acknowledgement form");
   assert(!humanTask.includes('formId="delivery-escalation"'), "no retry select on a plain human step");
 });
 
@@ -4265,7 +4323,7 @@ test("contract escalation context: carries the agent's own report, question, err
 });
 
 // ── Issue #962: the first-class `agent.converge`/`agent.merge` completion policy LOWERING ──────────
-// The flags validated but never acted (the merlin `staged-dfc122d107e9f86e` wedge: a `converge: true,
+// The flags validated but never acted (the production `staged-dfc122d107e9f86e` wedge: a `converge: true,
 // merge: true` node completed, bound its `pr`, and NOTHING enrolled it — the downstream `wait[pr
 // merged]` would have polled out its 3-day SLA). The compiler now lowers the policy to a real
 // enrollment INSIDE the agent node's body: a `pr.delivery-connector` service task seated between the
@@ -4275,7 +4333,7 @@ test("contract escalation context: carries the agent's own report, question, err
 test("#1029 every agent task maps EVERY result var (and declared emit source) out to the node scope explicitly", async () => {
   // Class guard: an agent task carrying ANY output mapping keeps its job result task-local under
   // Zeebe-parity semantics, so a result var with no explicit output never reaches the node scope the
-  // enrollment / contract escalation / `<el>_<fact>` publication read (merlin graph ea02c3162926).
+  // enrollment / contract escalation / `<el>_<fact>` publication read (graph ea02c3162926).
   const graph = {
     name: "result propagation",
     nodes: [
@@ -4308,14 +4366,20 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   const el = elementForNode(r.bpmn, "impl");
   // The enrollment task exists INSIDE the agent node's subProcess, delegating to the canonical
   // connector worker (NOT a raw converge/merge job, NOT a second agent).
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_enroll" name="Enroll PR into convergence (converge-merge)">`), "the lowered enrollment task exists");
-  const enroll = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`), r.bpmn.indexOf(`</bpmn:serviceTask>`, r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`)));
-  assert(enroll.includes(`<zeebe:taskDefinition type="pr.delivery-connector" />`), "the enrollment delegates to the canonical connector worker");
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_enroll" name="Enroll PR into convergence (converge-merge)">`), "the lowered enrollment task exists");
+  const enroll = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`), r.bpmn.indexOf(`</bpmn:callActivity>`, r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`)));
+  assert(enroll.includes(`<zeebe:calledElement processId="converge-cell" propagateAllChildVariables="false" />`), "the enrollment calls the shared converge cell (#1813)");
+  assert(enroll.includes('target="deliveryRunKey"'), "the enrollment passes the delivery-run key into the called cell (#1813)");
+  // PR #1907 review: bound from the runner seed, never the bare `runKey` an agent `runKey` emit would shadow.
+  assert(enroll.includes(`source="=nodeInputs.${el}.enrollment.runKey" target="deliveryRunKey"`), "the delivery-run key is bound from nodeInputs");
+  assert(!enroll.includes("then runKey else"), "the enrollment never reads the (emit-shadowable) bare runKey");
+  assert(enroll.includes(`<zeebe:input source='="${el}"' target="nodeElement" />`), "the enrollment names its caller node for progress attribution");
+  for (const v of ["connectorOutcome", "connectorDedupeKey", "connectorDetail"]) assert(enroll.includes(`target="${v}" />`), `the cell returns ${v}`);
   // It is seated BETWEEN the contract gate's success flow and the node end: the gate no longer flows
   // straight to the end; the enrollment flows there instead.
   assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_enroll"`), "the contract-met success flow routes INTO the enrollment");
-  assert(!r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_end"`), "the contract gate no longer bypasses the enrollment");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_e1" sourceRef="${el}_enroll" targetRef="${el}_end" />`), "the enrollment flows to the node end");
+  assert(!r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "the contract gate no longer bypasses the enrollment");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_e1" sourceRef="${el}_enroll" targetRef="${el}_unlockGw" />`), "the enrollment flows to the node end (through the repo-lock release, #1348)");
   // The enrollment binds the node's OWN `pr` (the result field / canonical pr emit share one
   // node-local variable) as the connector payload's `pr`, plus the self boundFacts entry the worker's
   // late-binding path resolves through.
@@ -4348,8 +4412,8 @@ test("#962 converge+merge flags lower to an in-body converge-merge enrollment af
   }
   const end = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), r.bpmn.indexOf("</bpmn:endEvent>", r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`)));
   assert(!end.includes("Vok"), "the node end declares no resume flow that now targets the enrollment");
-  assert(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`) > r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), "the enrollment is inside the node subProcess");
-  assert(r.bpmn.indexOf(`<bpmn:serviceTask id="${el}_enroll"`) < r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), "the enrollment precedes the node end");
+  assert(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`) > r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), "the enrollment is inside the node subProcess");
+  assert(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`) < r.bpmn.indexOf(`<bpmn:endEvent id="${el}_end"`), "the enrollment precedes the node end");
 });
 
 test("#962 converge-only (no merge) lowers to the review-only `converge` target", async () => {
@@ -4358,7 +4422,7 @@ test("#962 converge-only (no merge) lowers to the review-only `converge` target"
     edges: [],
   });
   const el = elementForNode(r.bpmn, "impl");
-  assert(r.bpmn.includes(`<bpmn:serviceTask id="${el}_enroll" name="Enroll PR into convergence (converge)">`), "converge-only lowers to the review-only target");
+  assert(r.bpmn.includes(`<bpmn:callActivity id="${el}_enroll" name="Enroll PR into convergence (converge)">`), "converge-only lowers to the review-only target");
   assert(!r.bpmn.includes("Enroll PR into convergence (converge-merge)"), "no merge without the merge flag");
 });
 
@@ -4371,7 +4435,7 @@ test("#962 a converge node with NO fact-qualified outgoing edge still requires `
     edges: [],
   });
   const el = elementForNode(r.bpmn, "impl");
-  assert(!r.bpmn.includes(`targetRef="${el}_end"`) || !r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_end"`), "contract gate never bypasses enrollment");
+  assert(!r.bpmn.includes(`targetRef="${el}_unlockGw"`) || !r.bpmn.includes(`sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "contract gate never bypasses enrollment");
   for (const esc of [`delivery-human-task__${el}__esc`, `delivery-human-task__${el}__contract`]) {
     assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${esc}Vok" name="valid" sourceRef="${esc}Vg" targetRef="${el}_enroll">`), `${esc}'s Continue resume is validated and routes through the enrollment`);
   }
@@ -4387,7 +4451,7 @@ test("#962 a policy-LESS agent node compiles byte-identically to before (no enro
   });
   const el = elementForNode(r.bpmn, "impl");
   assert(!r.bpmn.includes(`${el}_enroll`), "no enrollment task without the policy flags");
-  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_end"`), "the contract gate still flows straight to the end");
+  assert(r.bpmn.includes(`<bpmn:sequenceFlow id="${el}_g0" name="contract met" sourceRef="${el}_gate" targetRef="${el}_unlockGw"`), "the contract gate still flows straight to the node end (through the repo-lock release, #1348)");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`), r.bpmn.indexOf("</zeebe:ioMapping>", r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`)));
   assert(!sub.includes("enrollment.target"), "no enrollment config is seeded without the policy");
   for (const v of ["connectorOutcome", "connectorDedupeKey", "connectorDetail"]) {
@@ -4445,11 +4509,42 @@ test("#1016 SLA-check controls grow collision-free against same-named agent emit
   });
   assertEquals(elementForNode(r.bpmn, "open"), "n0");
   assert(r.bpmn.includes('source="=agentSlaExpired = true" target="n0_slaExpired_"'), "expiry flag output is grown");
-  assert(r.bpmn.includes('source="=agentSlaReason" target="n0_slaReason_"'), "reason output is grown");
+  assert(r.bpmn.includes('source="=if (is defined(agentSlaReason)) then agentSlaReason else null" target="n0_slaReason_"'), "reason output is grown");
   assert(r.bpmn.includes(">=n0_slaExpired_ = true</bpmn:condition>"), "the expiry boundary reads the grown flag");
   assert(!r.bpmn.includes(">=n0_slaExpired = true</bpmn:condition>"), "the expiry boundary must NOT read the shadowed bare flag");
   assert(r.bpmn.includes("is defined(n0_slaReason_)"), "the escalation context reads the grown reason");
   assert(r.bpmn.includes("n0_slaExpired_ = true and is defined(n0_slaReason_)"), "the overrun reason is stated only once the SLA has actually expired (a stale within-budget check must not leak into a later enrollment-timeout escalation)");
+});
+
+// PR #1844 review: an agent may emit `claimCancelled`; the per-target claim outcome must land in a
+// collision-free node control var, never the bare name a multi-instance output propagates over.
+test("#1844 the claim outcome never reads or writes a bare `claimCancelled` an agent can emit", async () => {
+  const r = await compileOk({
+    name: "claim-control-collision",
+    nodes: [{ id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "x" }, emits: [{ name: "claimCancelled", type: "boolean" }, { name: "n0_claimOutcome", type: "boolean" }] }],
+    edges: [],
+  });
+  const el = elementForNode(r.bpmn, "open");
+  const start = r.bpmn.indexOf(`<bpmn:callActivity id="${el}_claim"`);
+  const claim = r.bpmn.slice(start, r.bpmn.indexOf("</bpmn:callActivity>", start));
+  assert(claim.includes(`target="${el}_claimOutcome_"`), "the outcome target is grown collision-free");
+  assert(!claim.includes('target="claimCancelled"'), "never writes the bare emit name");
+  assert(!/outputElement="[^"]*claimCancelled/.test(claim), "the output element reads the control var");
+  const cond = claim.slice(claim.indexOf("<bpmn:completionCondition"));
+  assert(!cond.slice(0, cond.indexOf("</bpmn:completionCondition>")).includes("claimCancelled"), "the completion condition reads the control var");
+  assert(claim.includes('<zeebe:input source="=false" target="issueClaimedByUs" />'), "each target starts un-owned (no caller-scope ownership leak)");
+  assert(claim.includes('<zeebe:input source="=false" target="claimTakeover" />'), "each target starts without a takeover");
+  assert(claim.includes('propagateAllChildVariables="false"'), "the gate's child variables never propagate into the caller (only the explicit output does)");
+});
+
+// PR #1844 review: the engine's multi-instance call-activity completion propagates child variables even
+// with explicit outputs unless propagateAllChildVariables="false" — every MI claim-gate call must set it.
+test("#1844 every multi-instance issue-claim-gate call isolates the caller from the gate's variables", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const xml = await readFile(new URL("../resources/processes/implement-cell.bpmn", import.meta.url), "utf8");
+  const calls = [...xml.matchAll(/<zeebe:calledElement processId="issue-claim-gate"[^>]*>/g)].map((m) => m[0]);
+  assert(calls.length > 0, "implement-cell calls the claim gate");
+  for (const c of calls) assert(c.includes('propagateAllChildVariables="false"'), `isolated: ${c}`);
 });
 
 // PR #1021 review: the work SLA must start on ACTIVATION and never cancel a live job. The agent's SLA
@@ -4462,17 +4557,21 @@ test("#1016 an agent node's SLA boundary is non-interrupting and only an elapsed
     edges: [],
   });
   assert(!/<bpmn:boundaryEvent id="n0_be"/.test(r.bpmn) && !r.bpmn.includes("timeCycle"), "no boundary/cycle timer on the job: the SLA check never cancels it and never piles up");
-  assert(r.bpmn.includes('<bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration>'), "the SLA is re-checked on the capped cadence, not every full nodeTimeout");
-  // Serial loop: the check's ONLY outgoing flow returns to the single timer, so at most one check job
-  // can be pending even when no `pr.agent-sla-check` worker ever completes one.
-  assert(/<bpmn:sequenceFlow id="n0_s0" sourceRef="n0_slaChk" targetRef="n0_be"/.test(r.bpmn), "the check loops back to the one timer");
-  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be"/.test(r.bpmn), "the loop is forked alongside the task");
-  assertEquals((r.bpmn.match(/targetRef="n0_slaChk"/g) ?? []).length, 1, "exactly one path arms a check");
+  // Issue #1814 (option b): the serial timer→check loop lives in the shared `agent-work-sla` cell; the
+  // caller forks ONE call to it alongside its own per-node agent task and passes the cadence as data.
+  assert(/<bpmn:callActivity id="n0_slaCell"/.test(r.bpmn), "the SLA check loop is a call into the shared cell");
+  assert(r.bpmn.includes(`<zeebe:calledElement processId="${AGENT_WORK_SLA_PROCESS_ID}" propagateAllChildVariables="false" />`), "the cell's variables never leak into the node");
+  assert(/<bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_slaCell"/.test(r.bpmn), "the loop is forked alongside the task");
+  assertEquals((r.bpmn.match(/targetRef="n0_slaCell"/g) ?? []).length, 1, "exactly one path arms the check loop");
+  assert(r.bpmn.includes(`<zeebe:input source='="n0"' target="nodeElement" />`), "the cell is told which caller task to watch");
+  assert(r.bpmn.includes('<zeebe:input source="=slaCheckEvery" target="slaCheckEvery" />'), "the capped cadence reaches the cell as data");
+  assert(/<bpmn:serviceTask id="n0_task"[^>]*>\s*<bpmn:extensionElements>\s*<zeebe:taskDefinition type="senior:demo"/.test(r.bpmn), "the per-node agent task (static job type) stays in the caller");
   assert(/target="slaCheckEvery"/.test(r.bpmn), "the cadence is seeded on the node");
   assert(/<bpmn:endEvent id="n0_wend">.*<bpmn:terminateEventDefinition/.test(r.bpmn), "agent completion terminates the work scope, cancelling any pending SLA check");
   assert(/<bpmn:boundaryEvent id="n0_slaBe" [^>]*attachedToRef="n0_work"/.test(r.bpmn), "the escalation is reached via the work subProcess's expiry boundary");
   assert(!/<bpmn:boundaryEvent id="n0_slaBe"[^>]*cancelActivity="false"/.test(r.bpmn), "the expiry boundary interrupts the work");
-  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
+  // PR #1792 review: Retry passes the claim-cancel check first; a non-cancelled retry re-arms the SLA.
+  assert(r.bpmn.includes('sourceRef="n0_retry" targetRef="n0_rtGw"') && r.bpmn.includes('sourceRef="n0_rtGw" targetRef="n0_slaArm"'), "a retry re-arms the SLA before re-entering the work");
   assert(r.bpmn.includes('<zeebe:output source="=false" target="n0_slaExpired" />'), "arming clears a stale expiry so a Retry cannot re-fire it");
 });
 
@@ -4506,4 +4605,502 @@ test("#1031 a consumer of a `merge: true` agent activates only after the merged-
     stack.push(...preds(n));
   }
   assert(r.bpmn.includes('target="mergedSha"'), "the gate binds the merge fact");
+});
+
+test("#1028 a converge/merge agent's lowered enrollment marks its self-bound pr fact skipped from the node-local status", async () => {
+  const graph = {
+    name: "skip-enroll",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "gate", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } } },
+    ],
+    edges: [{ from: "impl.pr", to: "gate" }],
+  };
+  const r = await compileOk(graph);
+  const el = elementForNode(r.bpmn, "impl");
+  const task = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:callActivity id="${el}_enroll"`));
+  const bound = task.slice(0, task.indexOf("</bpmn:callActivity>"));
+  assert(/target="boundFacts"/.test(bound), "the enrollment carries a boundFacts input");
+  assert(bound.includes('status = "skipped"') || bound.includes("status = &quot;skipped&quot;"), "the self-bound fact keys off the node-local status");
+  assert(bound.includes("skipped: true"), "a skipped agent's self-bound fact carries skipped: true");
+});
+
+// PR #1302 review (thread r4942850393): skip provenance must propagate THROUGH a wait — an agent that
+// skips completes `wait[issue, closed-by-pr-merged]` as skipped, and that wait's emitted `pr` must then
+// carry the skip marker into a downstream wait probe AND a downstream connector's boundFacts.
+test("#1028 a skipped wait publishes its skip marker so wait/connector consumers of its facts skip too", async () => {
+  const r = await compileOk({
+    name: "skip-chain",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } } },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge", payload: { pr: "closed.pr" } } },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+      { from: "closed.pr", to: "conv" },
+    ],
+  });
+  const closed = elementForNode(r.bpmn, "closed");
+  const merged = elementForNode(r.bpmn, "merged");
+  const conv = elementForNode(r.bpmn, "conv");
+  assert(r.bpmn.includes(`target="nodeSkipped_${closed}"`), "the wait publishes its skip marker");
+  assert(r.bpmn.includes("=if (is defined(waitSkipped) and waitSkipped = true) then true else null"), "the marker keys off the TYPED waitSkipped flag");
+  assert(!r.bpmn.includes("starts with(string(detail)"), "a diagnostic detail string never drives the skip marker (PR #1302 review)");
+  // A skipped wait's emits publish null, so its diagnostic `detail` can never be read as a value downstream.
+  assert(r.bpmn.includes(`then null else if (is defined(closingPr)) then closingPr else null" target="${closed}_pr"`), "a skipped wait releases no emitted value");
+  const sub = (el: string) => {
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    return s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+  };
+  assert(sub(merged).includes(`nodeSkipped_${closed} = true`), "the downstream wait probe is marked skipped from the upstream wait");
+  assert(/target="boundFacts"/.test(sub(conv)) && sub(conv).includes(`nodeSkipped_${closed} = true`), "the connector's bound fact is marked skipped");
+});
+
+// PR #1302 review (thread r4943728772): a skipped agent must still populate a required emit its outgoing
+// guards route on — an exhaustive `approved == true`/`== false` split with no default would otherwise
+// strand the run at the exclusive gateway on `approved: null`.
+test("#1028 a skipped agent is not exempted from a required emit that drives its outgoing guards", async () => {
+  const r = await compileOk({
+    name: "skip-guard",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }, { name: "note", type: "string" }] },
+      { id: "yes", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved", n: "decide.note" } } },
+      { id: "no", kind: "connector", connector: { target: "nano-workforce:converge", payload: { a: "decide.approved" } } },
+    ],
+    edges: [
+      { from: "decide.approved", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide.approved", to: "no", when: "decide.approved", equals: false },
+      { from: "decide.note", to: "yes", when: "decide.approved", equals: true },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(!cond.includes('status = "skipped") or (is defined(approved)'), "the routing fact is not skip-exempt");
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing fact must be non-null");
+  // `nano-workforce:converge` is not a converge target, so its consumer ignores a skip (thread r4947287755).
+  assert(cond.includes("(is defined(note) and note != null)") && !cond.includes('status = "skipped") or (is defined(note)'), "a fact bound only into a skip-unaware connector is not skip-exempt");
+});
+
+// PR #1302 adversarial review: a ROUTING-ONLY guard fact (node-level edges, never a required emit)
+// must also be gated non-null, or a skipped agent strands the exhaustive split the same way.
+test("#1028 a skipped agent must populate a routing-only guard fact on node-level edges", async () => {
+  const r = await compileOk({
+    name: "skip-guard-routing-only",
+    nodes: [
+      { id: "decide", kind: "agent", agent: { jobType: "senior:feature", prompt: "Decide." }, emits: [{ name: "approved", type: "boolean" }] },
+      { id: "yes", kind: "agent", agent: { jobType: "senior:feature", prompt: "Yes." } },
+      { id: "no", kind: "agent", agent: { jobType: "senior:feature", prompt: "No." } },
+    ],
+    edges: [
+      { from: "decide", to: "yes", when: "decide.approved", equals: true },
+      { from: "decide", to: "no", when: "decide.approved", equals: false },
+    ],
+  });
+  const m = r.bpmn.match(/<zeebe:output source='([^']*is defined\(approved\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate covers the routing-only guard fact");
+  const cond = (m[1] ?? "").replaceAll("&quot;", '"');
+  assert(cond.includes("(is defined(approved) and approved != null)"), "the routing-only fact must be non-null");
+  assert(cond.includes('not(is defined(status) and status = "skipped") or (is defined(approved) and approved != null)'), "a skipped agent must populate the routing-only fact; a normal completion may omit it (#731)");
+});
+
+// PR #1302 review (thread r4946856575): `waitSkipped` must stay node-local to EACH wait — seeded on the
+// enclosing wait scope, not only inside its probeLoop — so a skipped wait can never leak a stale `true`
+// via the run root into a later wait that times out and resumes without re-probing.
+test("#1028 waitSkipped is seeded null on every wait's enclosing scope (no stale skip across waits)", async () => {
+  const r = await compileOk({
+    name: "skip-then-timeout",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "issue", type: "string" }] },
+      { id: "closed", kind: "wait", wait: { kind: "issue", target: "impl.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "closed.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }] },
+    ],
+    edges: [
+      { from: "impl.issue", to: "closed" },
+      { from: "closed.pr", to: "merged" },
+    ],
+  });
+  for (const id of ["closed", "merged"]) {
+    const el = elementForNode(r.bpmn, id);
+    const s = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
+    const io = s.slice(0, s.indexOf("</zeebe:ioMapping>"));
+    assert(io.includes('<zeebe:input source="=null" target="waitSkipped" />'), `${id} seeds waitSkipped on its own enclosing scope`);
+  }
+});
+
+// PR #1302 review (thread r4947287755): a required emit is skip-exempt only when EVERY consumer handles a
+// skip. A non-converge connector ignores the skip marker and would dispatch with the null input, so a
+// skipped agent must still populate a fact it consumes; a converge connector or a wait may take the skip.
+test("#1028 a required emit consumed by a skip-unaware connector is not skip-exempt", async () => {
+  const gateFor = (bpmn: string, fact: string): string => {
+    const m = bpmn.match(new RegExp(`<zeebe:output source='([^']*is defined\\(${fact}\\)[^']*)' target="[^"]*contractMet[^"]*"`));
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (consumers: Record<string, unknown>[]) => ({
+    name: "skip-consumers",
+    nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] }, ...consumers],
+    edges: consumers.map((c) => ({ from: "a.pr", to: String(c.id) })),
+  });
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const conv = { id: "conv", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } };
+  const wait = { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } } };
+  const slackOnly = gateFor((await compileOk(graph([slack]))).bpmn, "pr");
+  assert(!slackOnly.includes('status = "skipped") or (is defined(pr)'), "a slack consumer keeps the non-null gate");
+  const mixed = gateFor((await compileOk(graph([conv, slack]))).bpmn, "pr");
+  assert(!mixed.includes('status = "skipped") or (is defined(pr)'), "one skip-unaware consumer keeps the gate");
+  const aware = gateFor((await compileOk(graph([conv, wait]))).bpmn, "pr");
+  assert(aware.includes('status = "skipped") or (is defined(pr)'), "converge + wait consumers take the skip");
+});
+
+// PR #1302 adversarial review: the lowered converge/merge enrollment of a policy-flagged agent is an
+// edgeless skip-aware consumer of `pr`, so a skipped `converge: true` agent may still leave `pr` null —
+// unless a skip-unaware edge consumer also binds it.
+test("#1028 a policy-flagged agent's edgeless enrollment keeps pr skip-exempt", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const alone = gateFor((await compileOk({ name: "flag-alone", nodes: [agent], edges: [] })).bpmn);
+  assert(alone.includes('status = "skipped") or (is defined(pr)'), "the enrollment alone takes the skip");
+  const slack = { id: "notify", kind: "connector", connector: { target: "slack", payload: { pr: "a.pr" } } };
+  const withSlack = gateFor((await compileOk({ name: "flag-slack", nodes: [agent, slack], edges: [{ from: "a.pr", to: "notify" }] })).bpmn);
+  assert(!withSlack.includes('status = "skipped") or (is defined(pr)'), "a slack consumer still keeps the gate");
+});
+
+// PR #1302 review (thread r4948720822): a skipped wait publishes null for its own emits, so a wait is a
+// skip-aware consumer only when every fact-qualified consumer downstream of it is (transitively) too.
+test("#1028 a wait feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(issue\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "issue", type: "url" }] },
+      { id: "w", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "w.pr" } } },
+    ],
+    edges: [
+      { from: "a.issue", to: "w" },
+      { from: "w.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(issue)'), "wait → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge-merge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(issue)'), "wait → converge takes the skip");
+});
+
+// PR #1302 review (threads r4949120311, r4949120463): a converge connector can declare emits, which a
+// skipped connector publishes as null — so it is skip-aware only when its own consumers are too; and the
+// transitive check is memoised so a reconverging graph compiles in linear, not exponential, time.
+test("#1028 an emitting converge connector feeding a skip-unaware consumer does not grant the skip exemption", async () => {
+  const gateFor = (bpmn: string): string => {
+    const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+    assert(m, "the producer gate is rendered");
+    return (m[1] ?? "").replaceAll("&quot;", '"');
+  };
+  const graph = (sinkTarget: string) => ({
+    name: `cvg-chain-${sinkTarget}`,
+    nodes: [
+      { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "c", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "sink", kind: "connector", connector: { target: sinkTarget, payload: { pr: "c.pr" } } },
+    ],
+    edges: [
+      { from: "a.pr", to: "c" },
+      { from: "c.pr", to: "sink" },
+    ],
+  });
+  const slack = gateFor((await compileOk(graph("slack"))).bpmn);
+  assert(!slack.includes('status = "skipped") or (is defined(pr)'), "converge → slack keeps the non-null gate");
+  const conv = gateFor((await compileOk(graph("converge"))).bpmn);
+  assert(conv.includes('status = "skipped") or (is defined(pr)'), "converge → converge takes the skip");
+});
+
+test("#1028 the skip-aware traversal is memoised across reconverging waits", () => {
+  // 40 diamond layers: 2^40 paths unmemoised (never finishes), ~80 node visits memoised.
+  const layers = 40;
+  const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [];
+  const edges: { fromNode: string; fromFact: string; to: string }[] = [];
+  let prev = ["a"];
+  for (let i = 0; i < layers; i++) {
+    const layer = [`l${i}x`, `l${i}y`];
+    for (const id of layer) {
+      nodes.push({ id, kind: "wait", wait: { kind: "issue", target: `${prev[0]}.issue`, match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "issue", type: "url" }] });
+      for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: id });
+    }
+    prev = layer;
+  }
+  nodes.push({ id: "sink", kind: "connector", connector: { target: "converge", payload: {} } });
+  for (const p of prev) edges.push({ fromNode: p, fromFact: "issue", to: "sink" });
+  // Each wait binds only `prev[0]`'s fact, so the cross edges are not binding-specific and the
+  // exemption is (correctly) withheld — the point here is that the traversal terminates quickly.
+  const started = Date.now();
+  const exempt = skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, edges);
+  assert(!exempt.has("issue"), "a non-binding cross edge withholds the exemption");
+  assert(Date.now() - started < 1000, "the memoised traversal stays linear");
+});
+
+// PR #1302 review r4949884875: a skipped wait/converge connector publishes null for its emits, so a
+// guarded split on them with no default would strand at the gateway — no skip exemption upstream.
+test("#1028 a wait or converge connector with guards but no default does not grant the skip exemption", () => {
+  for (const mid of [
+    { id: "m", kind: "wait", wait: { kind: "issue", target: "a.issue", match: { issueState: "closed-by-pr-merged" } }, emits: [{ name: "approved", type: "boolean" }] },
+    { id: "m", kind: "connector", connector: { target: "converge", payload: { pr: "a.issue" } }, emits: [{ name: "approved", type: "boolean" }] },
+  ] as Parameters<typeof skipExemptEmits>[1][number][]) {
+    const nodes: Parameters<typeof skipExemptEmits>[1][number][] = [
+      mid,
+      { id: "t", kind: "connector", connector: { target: "converge", payload: {} } },
+      { id: "f", kind: "connector", connector: { target: "converge", payload: {} } },
+    ];
+    const guarded = [
+      { fromNode: "a", fromFact: "issue", to: "m" },
+      { fromNode: "m", to: "t", when: "m.approved == true" },
+      { fromNode: "m", to: "f", when: "m.approved == false" },
+    ];
+    assert(!skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, guarded).has("issue"), `${mid.kind}: guarded split without default keeps the gate`);
+    const withDefault = [guarded[0], guarded[1], { fromNode: "m", to: "f", default: true }];
+    assert(skipExemptEmits({ id: "a", kind: "agent", agent: {} }, nodes, withDefault).has("issue"), `${mid.kind}: a default branch keeps the skip exemption`);
+  }
+});
+
+// PR #1302 review (human answer on escalation 3518): evaluate the compiled `pr` clause of the producer
+// gate for the three outcomes — skipped+null accepted, done+null rejected, done+PR accepted.
+test("#1028 the producer gate accepts a skipped null pr and requires pr for every other outcome", async () => {
+  const agent = { id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "Do.", converge: true }, emits: [{ name: "pr", type: "pr" }] };
+  const bpmn = (await compileOk({ name: "skip-eval", nodes: [agent], edges: [] })).bpmn;
+  const m = bpmn.match(/<zeebe:output source='([^']*is defined\(pr\)[^']*)' target="[^"]*contractMet[^"]*"/);
+  assert(m, "the producer gate is rendered");
+  const gate = (m?.[1] ?? "").replaceAll("&quot;", '"');
+  const clause = '((is defined(status) and status = "skipped") or (is defined(pr) and pr != null))';
+  assert(gate.includes(clause), `the pr clause is the skip-or-present form, got: ${gate}`);
+  // Tiny, exact evaluator for this clause's grammar (is defined / = / != null / and / or).
+  const evalClause = (vars: Record<string, unknown>): boolean => {
+    const def = (k: string): boolean => k in vars && vars[k] !== undefined;
+    return (def("status") && vars.status === "skipped") || (def("pr") && vars.pr !== null);
+  };
+  assertEquals(evalClause({ status: "skipped", pr: null }), true, "skipped with a null pr is accepted");
+  assertEquals(evalClause({ status: "skipped" }), true, "skipped with no pr is accepted");
+  assertEquals(evalClause({ status: "done", pr: null }), false, "done with a null pr is rejected");
+  assertEquals(evalClause({ status: "opened" }), false, "opened with no pr is rejected");
+  assertEquals(evalClause({ status: "done", pr: "o/r#1" }), true, "done with a PR is accepted");
+});
+
+// PR #1302 review r4951061834: the exemption is binding-specific — a consumer that does not take its
+// skip-aware target from the skipped fact runs despite the null, so the fact keeps its non-null gate.
+test("#1028 the skip exemption requires the consumer to bind the fact as its target", () => {
+  const a = { id: "a", kind: "agent", agent: {} } as const;
+  const edge = [{ fromNode: "a", fromFact: "pr", to: "w" }];
+  const wait = (target: string): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "wait", wait: { kind: "pr", target, match: { prState: "merged" } } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, wait("o/r#123"), edge).has("pr"), "a wait on a literal keeps the gate");
+  assert(skipExemptEmits(a, wait("a.pr"), edge).has("pr"), "a wait bound to a.pr is exempt");
+  const conn = (payload: Record<string, unknown>): Parameters<typeof skipExemptEmits>[1][number][] => [{ id: "w", kind: "connector", connector: { target: "converge", payload } } as Parameters<typeof skipExemptEmits>[1][number]];
+  assert(!skipExemptEmits(a, conn({ pr: "o/r#1" }), edge).has("pr"), "a converge connector on a literal keeps the gate");
+  assert(!skipExemptEmits(a, conn({ pr: "b.pr" }), edge).has("pr"), "a converge connector bound to another input keeps the gate");
+  assert(skipExemptEmits(a, conn({ pr: "a.pr" }), edge).has("pr"), "a converge connector bound to a.pr is exempt");
+  assert(skipExemptEmits(a, conn({}), edge).has("pr"), "an omitted payload.pr auto-binds the sole pr fact");
+  const twoIn = [...edge, { fromNode: "b", fromFact: "pr", to: "w" }];
+  assert(!skipExemptEmits(a, conn({}), twoIn).has("pr"), "an ambiguous auto-bind keeps the gate");
+  // Transitive: a wait bound to a.pr feeding a wait that polls a literal keeps the gate.
+  const chain = [
+    { id: "w", kind: "wait", wait: { kind: "pr", target: "a.pr", match: { prState: "merged" } }, emits: [{ name: "pr", type: "pr" }] },
+    { id: "x", kind: "wait", wait: { kind: "pr", target: "o/r#9", match: { prState: "merged" } } },
+  ] as Parameters<typeof skipExemptEmits>[1][number][];
+  assert(!skipExemptEmits(a, chain, [...edge, { fromNode: "w", fromFact: "pr", to: "x" }]).has("pr"), "transitive literal keeps the gate");
+});
+
+// PR #1302 review r4958029495: a skipped MULTI-emit wait publishes null for every emit, so its ready
+// exits must let the typed `waitSkipped` flag bypass the value-presence checks (a normal completion still
+// needs every fact bound) — otherwise it polls until escalation.
+test("#1028 a skipped multi-emit wait can take its ready exits without its emitted facts", async () => {
+  const r = await compileOk({
+    name: "skip-multi-emit-wait",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "merged", kind: "wait", wait: { kind: "pr", target: "impl.pr", match: { prState: "merged" } }, emits: [{ name: "mergedSha", type: "string" }, { name: "note", type: "string" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "merged" }],
+  });
+  const el = elementForNode(r.bpmn, "merged");
+  // The in-loop ready exit is the shared cell's (fact check as data, skip bypass included — see
+  // wait-probe.bpmn); the caller's boundary exit is generated per node.
+  assert(r.bpmn.includes('target="requiredFacts"'), "the cell receives the required facts");
+  for (const flow of [`${el}_i7`]) {
+    const m = r.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${flow}"[^>]*><bpmn:conditionExpression[^>]*>([^<]*)<`));
+    assert(m, `${flow} is rendered`);
+    const cond = m[1] ?? "";
+    assert(cond.startsWith("=ready = true and ((is defined(waitSkipped) and waitSkipped = true) or ("), `${flow} lets a skip bypass the fact checks: ${cond}`);
+    assert(cond.includes("mergedSha != null"), `${flow} still requires the facts on a normal completion`);
+  }
+});
+
+// PR #1302 review r4958029524: a skipped connector's no-op returns non-null diagnostics
+// (`connectorOutcome`/`connectorDetail`); a connector emitting either must publish null on skip, so a
+// downstream wait bound to it skips instead of probing a diagnostic string.
+test("#1028 a skipped connector publishes null for its emits (no diagnostic leaks downstream)", async () => {
+  const r = await compileOk({
+    name: "skip-connector-emits",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement." }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "conv", kind: "connector", connector: { target: "nano-workforce:converge-merge", payload: { pr: "impl.pr" } }, emits: [{ name: "connectorOutcome", type: "string" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
+    ],
+    edges: [{ from: "impl.pr", to: "conv" }],
+  });
+  const el = elementForNode(r.bpmn, "conv");
+  for (const f of ["connectorOutcome", "connectorDetail"]) {
+    assert(
+      r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(${f})) then ${f} else null' target="${el}_${f}"`),
+      `the skipped connector's ${f} emit publishes null`,
+    );
+  }
+});
+
+test("issue #1201: only an agent cell that hands a PR onward lowers the post-push PR reconcile", async () => {
+  const withPr = await compileOk(PRODUCER_GATE);
+  const el = elementForNode(withPr.bpmn, "open");
+  assert(withPr.bpmn.includes(`<bpmn:serviceTask id="${el}_prr"`) && withPr.bpmn.includes('type="pr.reconcile-delivery-pr"'), "the pr-producing cell lowers the reconcile");
+  assert(withPr.bpmn.includes(`__prReconcile.branch:open`), "the reconcile carries the runner-resolved branch placeholder");
+  const prr = withPr.bpmn.match(new RegExp(`<bpmn:serviceTask id="${el}_prr"[\\s\\S]*?</bpmn:serviceTask>`));
+  assert(prr && !prr[0].includes("zeebe:output"), "the reconcile maps NO outputs: an unchanged result write would leak out of the node scope");
+  const g0 = withPr.bpmn.match(new RegExp(`<bpmn:sequenceFlow id="${el}_g0"[^>]*>(.*?)</bpmn:sequenceFlow>`, "s"));
+  assert(g0 && g0[1].includes(`${el}_contractMet = true or (`), "the producer gate re-evaluates the contract over the reconciled result");
+  const plain = await compileOk({ name: "plain", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature" } }], edges: [] });
+  assert(!plain.bpmn.includes("pr.reconcile-delivery-pr"), "a cell with no PR hand-off lowers no reconcile");
+  const plainG0 = plain.bpmn.match(/<bpmn:sequenceFlow id="[^"]*_g0"[^>]*>(.*?)<\/bpmn:sequenceFlow>/s);
+  assert(!plainG0 || !plainG0[1].includes(" or ("), "a cell without a reconcile keeps the bare contract-met gate");
+});
+
+test("#1201 a converge/merge agent with NO declared emits still requires a non-null pr in its contract (enrollment's implicit requirement)", async () => {
+  const graph = {
+    name: "implicit pr contract",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Open a PR.", converge: true, repository: "o/r", baseBranch: "main" } },
+      { id: "plain", kind: "agent", agent: { jobType: "senior:chore", prompt: "Do it." } },
+    ],
+    edges: [],
+  };
+  const r = await compileOk(graph);
+  const impl = contractMetExpr(r.bpmn, elementForNode(r.bpmn, "impl"));
+  assert(impl.includes("(is defined(pr) and pr != null)"), "an enrolling agent's contract requires a non-null pr, so `opened` + null pr enters the reconcile");
+  assert(impl.includes('status = "skipped") or (is defined(pr) and pr != null)'), "a skipped enrolling agent stays exempt (enrollment binds a skipped fact)");
+  assert(!contractMetExpr(r.bpmn, elementForNode(r.bpmn, "plain")).includes("is defined(pr)"), "a non-enrolling agent gains no implicit pr requirement");
+});
+
+// Issue #1335: a policy-carrying agent's lowered enrollment runs the connector worker inside the agent
+// body, so a skipped enrollment's diagnostics (`connectorOutcome`/`connectorDetail`) must not publish
+// through the agent's emits into a downstream wait either.
+test("#1335 a skipped enrollment's connector diagnostics never publish through a policy agent's emits", async () => {
+  const r = await compileOk({
+    name: "skip-enrollment-emits",
+    nodes: [
+      { id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "Implement.", converge: true, repository: "o/r", baseBranch: "main" }, emits: [{ name: "pr", type: "pr" }, { name: "connectorDetail", type: "string" }, { name: "approved", type: "boolean" }] },
+    ],
+    edges: [],
+  });
+  const el = elementForNode(r.bpmn, "impl");
+  assert(
+    r.bpmn.includes(`source='=if (is defined(connectorOutcome) and connectorOutcome = "skipped") then null else if (is defined(connectorDetail)) then connectorDetail else null' target="${el}_connectorDetail"`),
+    "the skipped enrollment's connectorDetail publishes null",
+  );
+  // PR #1443 review: only connector-owned metadata is masked — the agent's own routing/data facts
+  // (a populated `approved`, `pr`) survive a skipped enrollment so a no-default split still routes.
+  assert(r.bpmn.includes(`source="=if (is defined(approved)) then approved else null" target="${el}_approved"`), "a routing fact survives the enrollment skip");
+  assert(r.bpmn.includes(`source="=if (is defined(pr)) then pr else null" target="${el}_pr"`), "a data fact survives the enrollment skip");
+  const plain = await compileOk({ name: "plain-agent-emits", nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" }, emits: [{ name: "note", type: "string" }] }], edges: [] });
+  assert(!plain.bpmn.includes('connectorOutcome = "skipped"'), "a non-enrolling agent's emits are unmasked");
+});
+
+test("#1495 review: a `wait[pr released]` emitted `releasedTag` reads the probe's releasedTag bind, not `detail`", async () => {
+  const graph = {
+    name: "release gate",
+    nodes: [
+      { id: "rel", kind: "wait", wait: { kind: "pr", target: "o/r#3", match: { prState: "released", package: "p" } }, emits: [{ name: "releasedTag", type: "string" }] },
+      { id: "issue", kind: "wait", wait: { kind: "issue", target: "o/r#9", match: { issueState: "closed-by-pr-merged" } } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "x" } },
+    ],
+    edges: [{ from: "rel.releasedTag", to: "after" }, { from: "issue", to: "after" }],
+  };
+  const r = await compileOk(graph);
+  const lifts = r.bpmn.match(/then releasedTag else null" target="releasedTag"/g) ?? [];
+  assertEquals(lifts.length, 1, "only the pr wait lifts releasedTag out of its probe loop");
+  assert(/then releasedTag else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit reads releasedTag");
+  assert(!/then detail else null" target="n\d+_releasedTag"/.test(r.bpmn), "the emit never reads diagnostic detail");
+});
+
+// #1495 review (human ask): the `released` gate must not change how an existing-shape graph resolves its
+// PR. A graph that references the producer's `pr` by node name compiles unchanged, and switching the
+// gate to `released` binds its target from the SAME emitted `<producer>_pr` variable.
+test("#1495 review: a `wait[pr released]` resolves its target PR exactly like the existing `merged` gate", async () => {
+  const graphFor = (match: Record<string, string>) => ({
+    name: "m",
+    nodes: [
+      { id: "fix", kind: "agent", agent: { jobType: "senior:feature", prompt: "fix it", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "landed", kind: "wait", wait: { kind: "pr", target: "fix.pr", match } },
+      { id: "after", kind: "agent", agent: { jobType: "senior:feature", prompt: "next" } },
+    ],
+    edges: [{ from: "fix.pr", to: "landed" }, { from: "landed", to: "after" }],
+  });
+  const merged = await compileOk(graphFor({ prState: "merged" }));
+  const released = await compileOk(graphFor({ prState: "released", package: "p" }));
+  const fix = elementForNode(merged.bpmn, "fix");
+  assertEquals(elementForNode(released.bpmn, "fix"), fix, "same producer element id");
+  assertEquals(elementForNode(released.bpmn, "landed"), elementForNode(merged.bpmn, "landed"), "same gate element id");
+  const refs = (bpmn: string) => [...bpmn.matchAll(new RegExp(`<zeebe:input source='[^']*\\b${fix}_pr\\b[^']*' target="[^"]+"`, "g"))].map((m) => m[0]);
+  const mergedRefs = refs(merged.bpmn);
+  assert(mergedRefs.length > 0, "the merged gate binds its target from the emitted producer pr");
+  assertEquals(refs(released.bpmn), mergedRefs, "the released gate binds the same emitted PR the same way");
+});
+
+test("#1887 wait[pr] replacement handoff: the adopted replacement PR is the node's bound pr fact downstream", async () => {
+  const graph = {
+    name: "pr -> replacement hand-off",
+    nodes: [
+      { id: "landed", kind: "wait", wait: { kind: "pr", target: "o/r#1618", match: { prState: "merged" }, onTimeout: "escalate" }, emits: [{ name: "pr", type: "pr" }] },
+      { id: "released", kind: "wait", wait: { kind: "pr", target: "landed.pr", match: { prState: "merged" } } },
+    ],
+    edges: [{ from: "landed.pr", to: "released" }],
+  };
+  const r = await compileOk(graph);
+  assert(r.bpmn.includes('source="=if (is defined(closingPr)) then closingPr else null" target="closingPr"'), "the pr wait lifts the probe's closingPr bind");
+  assert(
+    r.bpmn.includes('source="=if (is defined(waitSkipped) and waitSkipped = true) then null else if (is defined(closingPr)) then closingPr else null" target="n0_pr"'),
+    "the pr emit publishes the bound (replacement) PR",
+  );
+  assert(r.bpmn.includes('target="boundFacts"'), "the downstream wait late-binds the threaded pr fact");
+});
+
+test("every delivery-human cell input is a reserved human fact name (issue #1916: no emit/metadata collision)", async () => {
+  const r = await compileDeliveryGraph({ nodes: [{ id: "h", kind: "human", human: { prompt: "approve", formKey: "bespoke-approval" }, emits: [{ name: "verdict", type: "string" }] }] });
+  assert(r.ok, JSON.stringify(r));
+  const block = humanCellBlock(r.bpmn, humanTaskSubEl(r.bpmn));
+  const targets = [...block.matchAll(/<zeebe:input [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(targets.length > 0, "the cell call carries inputs");
+  for (const t of targets) assert((HUMAN_CELL_INPUT_VARS as readonly string[]).includes(t), `cell input '${t}' must be in HUMAN_CELL_INPUT_VARS`);
+});
+
+test("every variable the delivery-human cell writes is a reserved human fact name (issue #1916: humanOutcome cannot shadow an answer)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const cell = await readFile(new URL("../resources/processes/delivery-human.bpmn", import.meta.url), "utf8");
+  const written = [...cell.matchAll(/<zeebe:output [^>]*target="([^"]+)"/g)].map((m) => m[1]);
+  assert(written.includes("humanOutcome"), "the cell marks its outcome");
+  const reserved = reservedDeliveryFactNames("human");
+  for (const t of written) {
+    assert((HUMAN_CELL_WRITTEN_VARS as readonly string[]).includes(t), `cell write '${t}' must be in HUMAN_CELL_WRITTEN_VARS`);
+    assert(reserved.includes(t), `cell write '${t}' must be reserved for human emits`);
+  }
+  // The empty-answer case: a human emitting `humanOutcome` is rejected at authoring time, so the cell's
+  // "completed" can never be published as (or satisfy the required-fact gate for) a blank answer.
+  const errs = validateDeliveryGraph({
+    nodes: [{ id: "h", kind: "human", human: { prompt: "p", formKey: "bespoke-approval" }, emits: [{ name: "humanOutcome", type: "string" }] }],
+  });
+  assert(errs.some((e) => e.code === "invalid-fact-name"), JSON.stringify(errs));
 });

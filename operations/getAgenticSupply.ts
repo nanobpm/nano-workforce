@@ -64,6 +64,7 @@ function toCorrelation(c: JobCorrelation): AgenticJobCorrelation {
   if (c.bpmnProcessId !== undefined) out.processDefinitionId = c.bpmnProcessId;
   if (c.elementId !== undefined) out.elementId = c.elementId;
   if (c.planKey !== undefined) out.planKey = c.planKey;
+  if (c.rootProcessInstanceKey !== undefined) out.rootProcessInstanceKey = c.rootProcessInstanceKey;
   return out;
 }
 

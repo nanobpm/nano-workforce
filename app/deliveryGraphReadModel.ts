@@ -39,12 +39,12 @@
 // per-branch reduction is deferred to S8's element-instance read model. A single-track feature and a
 // single-step graph both reduce trivially to their one branch.
 
-import { and, caseWhen, col, countWhere, defineReadModel, defineRollup, type Expr, eq, fromTable, gt, isNotNull, lit, minWhere, not, or, type ReadModel, type Rollup, rcol, when } from "@nanobpm/urban";
+import { and, caseWhen, col, countWhere, defineReadModel, defineRollup, type Expr, eq, fromTable, gt, isNotNull, lit, not, or, type ReadModel, type Rollup, rcol, when } from "@nanobpm/urban";
 import { DELIVERY_GRAPH_TERMINAL_STATUSES } from "./deliveryGraphRun.ts";
 import { TERMINAL_STATUSES } from "./deliveryStatuses.ts";
-import { deriveAckOpenExpr, deriveListBucketExpr } from "./listBucket.ts";
+import { deriveAckOpenFromTerminal, deriveListBucketFromTerminal } from "./listBucket.ts";
 import { PR_TRACKING_RELATION } from "./planRollups.ts";
-import { RUN_CANCELLATIONS_TABLE, RUN_TERMINAL_STATUS } from "./runTerminal.ts";
+import { cancellationProvenance, cancelledStatusExpr, RUN_TERMINAL_STATUS, runCancellationByKey, runCancellationLookup } from "./runTerminal.ts";
 
 /** The slice-PR relation the member-PR rollup folds over: the auto-provisioned
  * `pull_requests__tracking` derived VIEW (ADR-0065), NOT the raw `pull_requests` table — so a member PR
@@ -75,22 +75,9 @@ export const deliveryGraphPrCounts: Rollup = defineRollup({
   },
 });
 
-/** The operator-cancel provenance rollup (issue #994): one row per cancelled `process_key` from the
- * canonical `run_cancellations` table (app/runTerminal.ts), so the read model can fold an operator
- * cancel over the terminated edge into a distinct `cancelled` status with actor / time / reason.
- * Only a COMMITTED cancellation is folded (PR #996 review): a provisional row whose engine cancel was
- * never confirmed must not promote the terminated edge, so every aggregate is gated on `committed = 1`
- * (rows pre-dating the flag default to committed). */
-export const runCancellationByKey: Rollup = defineRollup({
-  name: "delivery_graph_cancellations",
-  source: fromTable(RUN_CANCELLATIONS_TABLE),
-  groupBy: ["process_key"],
-  aggregates: {
-    cancelled_at: minWhere("cancelled_at", eq(col("committed"), lit(1))),
-    cancelled_by: minWhere("cancelled_by", eq(col("committed"), lit(1))),
-    cancel_reason: minWhere("cancel_reason", eq(col("committed"), lit(1))),
-  },
-});
+/** The operator-cancel provenance rollup — the ONE shared declaration (app/runTerminal.ts, #995),
+ * re-exported for this model's existing importers. */
+export { runCancellationByKey };
 
 /** Every delivery-graph rollup, in managed-VIEW dependency order. The migration emits their VIEW DDL in
  * this order; the parity guard iterates it. */
@@ -119,7 +106,21 @@ export const CANCELLATION_LOOKUP = "cx";
  * `derived_status`. Single source of truth for the name so the derivation can't drift from it. */
 export const EFFECTIVE_STATUS_COLUMN = "derived_status";
 
-const ds = col(EFFECTIVE_STATUS_COLUMN);
+/** The engine state/element mismatch flag column (issue #1494) on the base row. */
+export const ENGINE_MISMATCH_COLUMN = "engine_mismatch";
+
+/** The effective status the derivation classifies on: the tracking VIEW's `derived_status`, except a
+ * run whose base row is still `running` with an engine state/element mismatch flagged (the engine says
+ * COMPLETED/TERMINATED yet elements are still ACTIVE) stays `running` — the urban terminal edge must not
+ * render it Done while its gates poll. The SQL twin of `effectiveDeliveryRunStatus`
+ * (app/deliveryGraphRun.ts). */
+const ds: Expr = caseWhen(
+  [when(and(eq(col("status"), lit("running")), isNotNull(col(ENGINE_MISMATCH_COLUMN))), lit("running"))],
+  col(EFFECTIVE_STATUS_COLUMN),
+);
+
+/** `ds IN (…terminal)` over the mismatch-aware effective status. */
+const terminal: Expr = or(...DELIVERY_GRAPH_TERMINAL_STATUSES.map((s) => eq(ds, lit(s))));
 
 /** Whether a member PR of the run is still in flight — `prs_in_flight > 0` on the rollup lookup (0 on a
  * LEFT-JOIN miss, so a run with no attached PRs reads not-in-flight). Tempers a `running` run to
@@ -134,18 +135,13 @@ const memberPrInFlight: Expr = gt(rcol(PR_COUNTS_LOOKUP, "prs_in_flight"), lit(0
  * `awaiting-approval` (reserved legacy pre-dispatch rows) maps to the initial `Requested` bracket.
  */
 const OUT_OF_BAND = lit(RUN_TERMINAL_STATUS.outOfBandTerminate);
-const CANCELLED = lit(RUN_TERMINAL_STATUS.operatorCancel);
 const FAILED = lit(RUN_TERMINAL_STATUS.incidentFailure);
 
-/** Whether the operator cancel door recorded a cancellation for this run's process key. */
-const operatorCancelled: Expr = isNotNull(rcol(CANCELLATION_LOOKUP, "cancelled_at"));
-
 /**
- * The effective status the pages render (issue #994) — the SQL twin of `effectiveTerminalStatus`
- * (app/runTerminal.ts): the terminated edge (`abandoned`) promoted to `cancelled` when the operator
- * cancel door recorded it, else the terminal-folded `derived_status`.
+ * The effective status the pages render (issue #994) — the shared SQL twin of `effectiveTerminalStatus`
+ * (app/runTerminal.ts `cancelledStatusExpr`).
  */
-const status: Expr = caseWhen([when(and(eq(ds, OUT_OF_BAND), operatorCancelled), CANCELLED)], ds);
+const status: Expr = cancelledStatusExpr(ds, CANCELLATION_LOOKUP);
 
 /** A terminal-but-not-failed end — terminated out of band (`abandoned`) or cancelled by an operator. */
 const neutralTerminal: Expr = eq(ds, OUT_OF_BAND);
@@ -180,12 +176,12 @@ export type DeliveryGraphReadModelDerivedColumn = (typeof DELIVERY_GRAPH_READ_MO
  * oracle (app/listBucket.ts, issue #641) parameterised by {@link DELIVERY_GRAPH_TERMINAL_STATUSES}, so
  * this grid's activeness predicate is byte-for-byte the same rule Features/Epics/PRs use — retiring the
  * `status IN ('awaiting-approval','running')` allowlist the pages filtered before. */
-const listBucket: Expr = deriveListBucketExpr(EFFECTIVE_STATUS_COLUMN, DELIVERY_GRAPH_TERMINAL_STATUSES);
+const listBucket: Expr = deriveListBucketFromTerminal(terminal);
 
 /** The operator "Dismiss" affordance flag — `1` IFF the run is terminal AND not yet acknowledged (so
  * the page's `showWhenField` Dismiss button renders only for a terminal-but-unacknowledged run), else
  * `0`. */
-const ackOpen: Expr = deriveAckOpenExpr(EFFECTIVE_STATUS_COLUMN, DELIVERY_GRAPH_TERMINAL_STATUSES);
+const ackOpen: Expr = deriveAckOpenFromTerminal(terminal);
 
 /**
  * The declare-once `delivery_graph_read_model` derived columns. `selectBaseColumns: false` because the
@@ -205,11 +201,7 @@ export const deliveryGraphReadModel: ReadModel = defineReadModel({
       on: [{ base: "run_key", rollup: "root_request_key" }],
       defaults: { prs_in_flight: 0 },
     },
-    {
-      as: CANCELLATION_LOOKUP,
-      rollup: runCancellationByKey,
-      on: [{ base: "process_key", rollup: "process_key" }],
-    },
+    runCancellationLookup(CANCELLATION_LOOKUP),
   ],
   derive: {
     status,
@@ -217,8 +209,6 @@ export const deliveryGraphReadModel: ReadModel = defineReadModel({
     stage_state: stageState,
     list_bucket: listBucket,
     ack_open: ackOpen,
-    cancelled_by: rcol(CANCELLATION_LOOKUP, "cancelled_by"),
-    cancelled_at: rcol(CANCELLATION_LOOKUP, "cancelled_at"),
-    cancel_reason: rcol(CANCELLATION_LOOKUP, "cancel_reason"),
+    ...cancellationProvenance(CANCELLATION_LOOKUP),
   },
 });

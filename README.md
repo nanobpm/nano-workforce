@@ -228,7 +228,7 @@ capability):
 | `feature` | `senior:feature` | `plan-fanout` | Implement one planned task → open a PR |
 | `trial-merge` | `senior:trial-merge` | `plan-fanout` | Integration gate: trial-merge a wave, catch semantic conflicts CI can't see |
 | `fix-ci` | `senior:fix-ci` | `merge-loop` | Green a `blocked` PR's failing checks |
-| `rebase` | `senior:rebase` | `merge-loop` | Rebase a conflicting PR up to date with its base |
+| `rebase` | `senior:rebase` | `merge-loop` | Bring a conflicting PR up to date with its base (merge or rebase, per the repo's conflict strategy) |
 | `retro` | `senior:retro` | `retro` | Synthesize a finished epic's learnings and promote the recurring ones |
 | `conformance` | `senior:conformance` | `retro` | Examine a finished epic's implementation against its spec; report met/deviations on the issue, and escalate an unmet/undisclosed deviation to the Tasks inbox as a non-blocking ack |
 
@@ -289,6 +289,18 @@ branch before escalating (`NANO_PR_MAX_CI_FIX_ROUNDS`, default 3). Conflicts, an
 exhausted budget, or an agent that can't fix the build escalate to a human; answer in
 the UI and the process re-arms and retries.
 
+Overlapping PRs are **not** detected or ordered by default (issues #1496, #1931). With
+ordering off, enrollment reads only the repo's overlap policy — no file lists, no PR body
+edits — and the merge queue and the rebase agent handle conflicts. A background poll pass
+retires automatic overlap edges left from when ordering was on and removes old
+`nwf-overlap` sections from open PR descriptions once. Only an explicit `Depends-on:` / `dependsOn` makes a PR wait. A repo can opt
+back in with `"overlap": { "serialize": true, "minSharedFiles": 2 }` in its merge-protocol
+descriptor: then, for pairs sharing at least that many files, the PR that is closer to
+merging goes first and the other waits for it (`waiting_deps`). An explicit `Depends-on:` always blocks; an
+automatic overlap edge is waived if its leader stops (closed, cancelled, or converged
+without merge). Overlaps show in `nwf status`
+(`overlaps`) and in a section of each PR's body.
+
 A single submission can choose its merge behavior explicitly with the positive
 `autoMerge` field on the `start/convergence-loop` request: `false` stops at
 `converged` regardless of the global default, while `true` enables the merge-loop
@@ -299,6 +311,21 @@ A feature run started with `humanApproval` adds a human gate before the merge-lo
 enabled): the converged PR waits in the Tasks inbox as "PR merge approval". Approve it
 to merge, or request changes with guidance. The agent then updates the same PR,
 convergence re-runs, and approval is asked again.
+
+> **Tasks inbox prefill (operators).** Since `@nanobpm/urban` 0.98 (nanobpm/nano-ide#603) the
+> Tasks inbox and the pages form drawer load the task's **process variables**, render `{{var}}`
+> text and form `image` components, and **prefill form inputs** from those variables, as Camunda
+> Tasklist does. What you'll see:
+> - Readonly context inputs are filled in: the `question` and `prKey` on escalations, and the
+>   "Now do this" `prompt` on a standalone `delivery-human` step (the ack/publish forms previously
+>   showed it empty).
+> - Decision and answer inputs (`answer`, `mergeDecision`, `directive`, `notes`, `resolution`,
+>   `action`, `note`, `reviewDecision`, `feedback`) still open **blank**, including on a repeat escalation or a re-asked approval
+>   in the same run. Each model clears these after it uses them (issue #915), so a quick submit
+>   can't re-send the previous round's guidance or a previous `approve`.
+> - Known gap: on a compiled delivery-graph human node, the `prompt` is local to the node's
+>   subprocess, not a process variable. The inbox only prefills process variables, so that prompt
+>   still renders empty there.
 
 ### Fleet mode: hand it an issue (plan → implement → converge)
 
@@ -364,15 +391,22 @@ agent at that URL to author, compile, and submit a graph unaided. See
 | `NANOBPMN_BASE_URL` | `http://localhost:8080` | engine base URL (or set `CAMUNDA_REST_ADDRESS` to the `/v2` REST address directly). See [Engine address & the startup preflight](#engine-address--the-startup-preflight) |
 | `GITHUB_TOKEN` | — | token for the review poller / merge (or use the host `gh` CLI) |
 | `NANO_PR_GITHUB_TRANSPORT` | `auto` | how the poller reads GitHub: `gh` (host CLI, needs gh >= 2.48), `token` (`GITHUB_TOKEN` over HTTP), or `auto` (gh only when present and >= 2.48) |
+| `NANO_PR_GITHUB_HTTP_CLIENT` | `on` | on the gh transport, serve submit-path reads (PR meta, head, files, base rules) from one in-process keep-alive HTTPS client with a 1 s connect timeout; the token comes from `GITHUB_TOKEN` or `gh auth token` and is held in memory only. `off` keeps one `gh` subprocess per read |
 | `NANO_PR_POLL_MS` | `60000` | review-ready poll interval |
 | `NANO_PR_MAX_ROUNDS` | `20` | default cap: escalate after N rounds (per-submit override via the form / the `maxRounds` field on `start/convergence-loop`; clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `GET /app/api/agent`, `/app/api/version`, `/app/api/status`); unset = open |
 | `NANO_PR_AUTO_MERGE` | `1` | after convergence, run the merge stage; `0` = stop at `converged` (review-only). Per-submit override via the positive `autoMerge` field on `start/convergence-loop` |
 | `NANO_PR_MERGE_METHOD` | `squash` | merge method: `squash`, `merge`, or `rebase` |
+| `NANO_CONFLICT_STRATEGY` | — | per-repo conflict strategy, `owner/repo=merge;owner/other=rebase`: how the rebase / fix-ci / review-round agents bring a PR up to date with its base (`merge` = merge the base in, no force-push; `rebase` = rebase in place, `--force-with-lease`). Unset repos: built-in seed (camunda/camunda=`rebase`), else `rebase` when the base branch requires linear history, else `merge`. See docs/agent-guide.md |
 | `NANO_PR_MERGE_ADMIN` | `0` | pass `--admin` to override failing non-required checks (use with care) |
 | `NANO_PR_MAX_CI_FIX_ROUNDS` | `3` | max `senior:fix-ci` attempts to green a `blocked` PR before escalating; `0` disables (escalate immediately), clamped 0–20 |
 | `NANO_PR_MAX_ACK_RETRIES` | `2` | max bounded review-round re-dispatches to recover an ack-only converge block — unacknowledged suppressed advisories and/or unresolved canonical `nano-ack:` threads (`app/convergeGate.ts` `ackOnly`) — before escalating to a human (#796); `0` escalates on the first ack-only block, clamped 0–20 |
 | `NANO_PR_REVIEW_WAIT_TIMEOUT` | `PT30M` | ISO-8601 duration the loop waits for a fresh review before escalating a stalled review (timer arm of the `wait-review` gateway) |
+| `NANO_PR_AGENT_QUEUE_LIMIT` | `PT1H` | how long an agent job may wait for a worker before a capacity escalation; the job is never cancelled (SPEC §12.1). Delivery-graph nodes apply it through their own queue-wait timer (offset by half a check tick), which stays their only escalation owner. |
+| `NANO_PR_AGENT_PROGRESS_LIMIT` | `PT30M` | how long a claimed agent job may go without new transcript output or a new WIP checkpoint (or repeat the same tool calls) before it escalates as "no progress" |
+| `NANO_PR_AGENT_SLA_TIMEOUT` | `PT2H` | ceiling of an agent job, from the moment a worker claims it, however much progress it makes |
+| `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` | `PT6H` | the same ceiling for `senior:feature` (implement) jobs, at most `PT8H` |
+| `NANO_PR_AGENT_CEILINGS` | — | ceilings for other job types, e.g. `senior:plan=PT3H,senior:pr-review=PT90M` (each at most `PT8H`) |
 | `NANO_PR_REVIEW_NUDGE_MINUTES` | `5` | cooldown between the poller's automatic reviewer re-request nudges for one waiting PR (clamped 1–1440) |
 | `NANO_WORKFORCE_BASE_URL` | `http://localhost:3000` | externally-reachable base URL for the capability hooks (`/app/api/hooks/*`). Must resolve from **wherever the agent runs** — set it to the app's LAN address (or console-proxy URL) for a remote fleet. See [Fleet networking](#fleet-networking-remote-workers) |
 | `NANO_AGENTIC_SECRET` | — | enables **secure mode** for the agentic visibility channel (`/agentic`): every peer must present the **same** `NANO_AGENTIC_SECRET` value (set the identical env var on the server and every worker box — Tab A → Slot A). Unset = on-by-default **LOCAL mode** — the well-known token is honoured from **any origin** (open on the trusted LAN, matching the engine's posture); exposure is governed by the server bind address, not a shared secret. Also accepts `NANO_PR_WEBHOOK_SECRET` |
@@ -556,32 +590,47 @@ machines. Two app surfaces must be reachable from those off-box workers:
   posture of the engine itself. Exposure therefore depends on network reachability — the app's
   **bind address** (below) *and* any reverse proxy or port forwarding in front of it — not on the
   channel: bound to loopback it stays on-box *unless a same-host proxy forwards `/agentic`*, bound
-  wide it is reachable across the LAN. The startup WARN only reflects what the server can verify about
-  its own bind (it fires when it binds wide in LOCAL mode); it cannot see proxy-forwarded exposure. To
+  wide it is reachable across the LAN. On a provably wide bind in LOCAL mode the app refuses to start
+  unless `NANO_AGENTIC_ALLOW_WIDE_BIND=1` (issue #1206); it cannot see proxy-forwarded exposure. To
   *authenticate* the channel
   instead of leaving it open, run it in **secure mode** by setting `NANO_AGENTIC_SECRET` — the
   **same** env var name and value on the server and on every worker box (the worker presents it as
   its identity token, the hub verifies it against its own). (Fleet coordination itself does not
   depend on this channel — it is visibility only.)
 
-#### Bind the HTTP server
+#### Network posture: loopback + app-view proxy (issue #1206)
 
-The capability hooks are only reachable off-box if the app's HTTP server binds to a routable
-interface. The declarative, per-app control is an **app-manifest** setting (loopback by default,
-opt-in to all interfaces):
+nwf has **no authentication of its own** (no user auth on `/app/api/*`, many operations unguarded,
+`x-hook-secret` only when `NANO_PR_WEBHOOK_SECRET` is set), so anything that can reach its port can
+read every agent transcript and call its actions. The manifest therefore leaves `network.bind` at
+Urban's **loopback** default, and the recommended posture is:
 
-```jsonc
-// nano.app.json
-{ "network": { "bind": "all" } }   // 0.0.0.0 / :: — expose to the LAN for a remote fleet
-```
+1. **Loopback + app-view proxy (recommended).** Keep the app on loopback and expose it only through
+   the gateway's authenticated app-view proxy. Set
+   `NANO_WORKFORCE_BASE_URL=<console-origin>/console/app-view/Workforce`: the gateway exempts
+   `…/api/hooks/{id}` from its auth (nano-bpm `is_app_view_webhook_ingress`), so remote workers'
+   abandon/blackboard hooks keep working through the proxy.
+2. **SECURE mode for remote presence.** Remote workers set
+   `agenticUrl=<console-origin>/console/app-view/Workforce` and the fleet runs the agentic channel in
+   **SECURE mode** (`NANO_AGENTIC_SECRET`, same value on hub and workers). This works through the
+   proxy once the gateway lets the `/agentic` upgrade through
+   ([nano-bpm#2917](https://github.com/nanobpm/nano-bpm/issues/2917), fixed by
+   [nano-bpm#2923](https://github.com/nanobpm/nano-bpm/pull/2923)) and workers run
+   c8ctl-plugin-nano **1.101.0+**, which sends gateway credentials
+   ([c8ctl-plugin-nano#463](https://github.com/jwulf/c8ctl-plugin-nano/issues/463)). Upgrade both;
+   only older deployments need the stopgap below.
+3. **Stopgap for older deployments only.** On a gateway without nano-bpm#2923 or workers older than
+   c8ctl-plugin-nano 1.101.0, front `/console/app-view/Workforce/agentic` with a Caddy route that injects
+   the gateway credential and rewrites to the fixed upstream path (e.g. `rewrite * /agentic` +
+   `header_up Authorization "Basic …"` → `reverse_proxy 127.0.0.1:3000`), so the upgrade reaches the
+   loopback-bound app without opening its port.
 
-> **Status:** this manifest key is delivered by the Urban runtime in
-> [`nanobpm/nano-ide#235`](https://github.com/nanobpm/nano-ide/issues/235) (add the field to the app
-> schema + plumb the bind host to the node adapter). This repo already ships
-> `"network": { "bind": "all" }` so a fleet reaches the hooks off-box. The agentic visibility channel
-> is **open on the LAN by default** in LOCAL mode (governed by the bind address, with a startup WARN
-> when bound wide), so no loopback-only guard stands between a wide bind and remote worker visibility —
-> set `NANO_AGENTIC_SECRET` if you want to authenticate that channel instead.
+**Direct LAN bind (opt-in, discouraged).** `URBAN_BIND=all` overrides the manifest and binds
+`0.0.0.0`/`::`. In LOCAL agentic mode (no `NANO_AGENTIC_SECRET`) the app then **refuses to start**,
+because the well-known token would expose worker presence/terminals to the LAN. Set
+`NANO_AGENTIC_SECRET` (SECURE mode), `NANO_AGENTIC=off`, or — to accept the exposure explicitly —
+`NANO_AGENTIC_ALLOW_WIDE_BIND=1` (it still logs a WARN). Long-term the app authenticates itself
+([#1189](https://github.com/nanobpm/nano-workforce/issues/1189)).
 
 #### Verified Nano server version
 
@@ -601,7 +650,7 @@ nwf composes with two deployment topologies — pick one and point the fleet at 
 
 | Path | When | Fleet uses |
 |---|---|---|
-| **Direct LAN bind** | nwf run standalone for a fleet | Bind the server wide (above) and set `NANO_WORKFORCE_BASE_URL=http://<app-lan-host>:3000`. Workers `curl` the hooks directly on the app's LAN address. |
+| **Direct LAN bind** (opt-in) | nwf run standalone for a fleet | Bind the server wide with `URBAN_BIND=all` plus SECURE agentic mode (above) and set `NANO_WORKFORCE_BASE_URL=http://<app-lan-host>:3000`. Workers `curl` the hooks directly on the app's LAN address. |
 | **Console reverse-proxy** | nwf embedded behind the nano console at `/console/app-view/Workforce` | Leave the app bound to loopback and set `NANO_WORKFORCE_BASE_URL` to the console's public origin + the app-view prefix, so `/app/api/hooks/*` resolves through the proxy. Workers reach the hooks via the console. |
 
 Either way the capability URL in each agent's prompt (`${NANO_WORKFORCE_BASE_URL}/app/api/hooks/…`)
@@ -686,7 +735,7 @@ becomes impossible:
 ```bash
 copilot mcp add --transport http workforce-local http://localhost:3000/app/mcp
 # guarded instance: add the app secret as a header (never in chat)
-copilot mcp add --transport http workforce-merlin http://merlin.local:3000/app/mcp \
+copilot mcp add --transport http workforce-lan http://engine.example.com:3000/app/mcp \
   --header "x-hook-secret: $NANO_PR_WEBHOOK_SECRET"
 ```
 
@@ -697,7 +746,8 @@ return `401` without it. **Operator-only doors stay operator-only** —
 delivery-graph **dispatch** (and the stage/dismiss lifecycle) is `x-mcp`-excluded, so the
 human clicking Dispatch in the cockpit remains the approval (ADR 0005). MCP is a **third
 door**: `GET /app/api/agent` and `GET /app/api/agent/skill` are unchanged for agents
-without it.
+without it. The primary agent bootstrap is the c8ctl one served at `GET /app/api/agent/skill`
+(see [`skills/README.md`](skills/README.md)).
 
 The full recipe — multiple instances, Basic-Auth-fronted instances, LAN exposure,
 verification and wedged-instance debugging prompts — is the **agent-configuration

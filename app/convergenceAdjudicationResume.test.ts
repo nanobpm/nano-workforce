@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { questionFingerprint } from "./github.ts";
-import { pollUserTasks } from "./service.ts";
+import { pollUserTasks } from "./escalationPasses.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: in-memory table double, mirrors pollUserTasks.test.ts
 function memData(seed: Record<string, any[]> = {}): { data: DataLayer; stores: Record<string, any[]> } {
@@ -317,3 +317,52 @@ for (const elementId of ["wait-merge-answer", "wait-answer"]) {
     }
   });
 }
+
+test("pollUserTasks: two consecutive round-cap escalations on one PR both reach the inbox, even with a stored cap answer (#1860)", async () => {
+  const question = "Not converged after 10 rounds. A human must decide how to proceed.";
+  const { data, stores } = memData({
+    pull_requests: [{ pr_key: "o/r#1860", status: "escalated", process_key: "rp-1860", url: "https://github.com/o/r/pull/1860", title: "Converge" }],
+    escalations: [{ id: 1, pr_key: "o/r#1860", status: "open", question }],
+    // A legacy row recorded before the guard existed — it must never be replayed.
+    pr_adjudications: [
+      { id: 1, pr_key: "o/r#1860", question_fingerprint: questionFingerprint(question), answer: "retry with head abc123", adjudicated_by: "alice", adjudicated_kind: "human", adjudicated_at: "2025-01-01T00:00:00.000Z" },
+    ],
+  });
+  const first = fakeEngine([{ userTaskKey: "ut-cap-1", elementId: "wait-answer", processInstanceKey: "rp-1860" }]);
+  await pollUserTasks(data, first.engine);
+  assertEquals(first.completions.length, 0, "the first cap escalation is not auto-answered");
+  assertEquals((stores.user_tasks ?? []).map((r) => r.user_task_key), ["ut-cap-1"]);
+
+  // The operator answers it (out of band here); the loop runs more rounds and caps again.
+  const second = fakeEngine([{ userTaskKey: "ut-cap-2", elementId: "wait-answer", processInstanceKey: "rp-1860" }]);
+  await pollUserTasks(data, second.engine);
+  assertEquals(second.completions.length, 0, "the second cap escalation is not auto-answered either");
+  assertEquals((stores.user_tasks ?? []).some((r) => r.user_task_key === "ut-cap-2"), true, "the second cap reaches the inbox");
+});
+
+test("pollUserTasks: one adjudication replays at most MAX_ADJUDICATION_REPLAYS_PER_RUN times in a run, then returns to a human (#1860)", async () => {
+  const { MAX_ADJUDICATION_REPLAYS_PER_RUN } = await import("./agentCompletion.ts");
+  const question = "Should the timeout be a boundary event or a poller sentinel?";
+  const { data, stores } = memData({
+    pull_requests: [{ pr_key: "o/r#1861", status: "escalated", process_key: "rp-1861", url: "https://github.com/o/r/pull/1861", title: "Converge" }],
+    escalations: [{ id: 1, pr_key: "o/r#1861", status: "open", question }],
+    pr_adjudications: [
+      { id: 7, pr_key: "o/r#1861", question_fingerprint: questionFingerprint(question), answer: "Boundary event.", adjudicated_by: "alice", adjudicated_kind: "human", adjudicated_at: "2025-01-01T00:00:00.000Z" },
+    ],
+  });
+  for (let i = 0; i < MAX_ADJUDICATION_REPLAYS_PER_RUN; i++) {
+    const { engine, completions } = fakeEngine([{ userTaskKey: `ut-r${i}`, elementId: "wait-answer", processInstanceKey: "rp-1861" }]);
+    await pollUserTasks(data, engine);
+    assertEquals(completions.length, 1, `replay ${i + 1} is within the limit`);
+  }
+  const over = fakeEngine([{ userTaskKey: "ut-over", elementId: "wait-answer", processInstanceKey: "rp-1861" }]);
+  await pollUserTasks(data, over.engine);
+  assertEquals(over.completions.length, 0, "the replay over the limit is refused");
+  assertEquals((stores.user_tasks ?? []).some((r) => r.user_task_key === "ut-over"), true, "the question goes back to a human");
+
+  // A different run (new process instance) gets a fresh budget.
+  const next = fakeEngine([{ userTaskKey: "ut-next", elementId: "wait-answer", processInstanceKey: "rp-1861b" }]);
+  stores.pull_requests[0].process_key = "rp-1861b";
+  await pollUserTasks(data, next.engine);
+  assertEquals(next.completions.length, 1, "a new run replays again");
+});

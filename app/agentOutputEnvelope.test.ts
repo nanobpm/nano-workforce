@@ -1,7 +1,7 @@
 // Regression guard for issue #887 — an external-agent job's completion variables must not clobber
 // engine-owned process state.
 //
-// The defect (merlin PI 351101, incident 363350 at `gw-guard`): a `senior:pr-review` job returned
+// The defect (engine host PI 351101, incident 363350 at `gw-guard`): a `senior:pr-review` job returned
 // `round: "4"` (a STRING) alongside its result. The engine merges EVERY variable an external agent
 // returns into process scope UNFILTERED (the `io.nanobpm.dataEnvelope.out` shape is typing-only — no
 // runtime filtering/coercion), so the agent's string overwrote the engine-owned integer counter
@@ -33,12 +33,17 @@ type Responder = Output | ((job: { variables: Record<string, unknown> }) => Outp
 const ALL_JOB_TYPES = [
   "senior:pr-review",
   "senior:adversarial-review",
+  "lock.acquire",
+  "lock.release",
+  "pr.issue-claim",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
   "pr.progress-check",
   "pr.converge-gate",
   "senior:scope-classify",
+  "pr.scope-rulings",
+  "pr.scope-rulings-check",
   "pr.finalize",
   "pr.persist-escalation",
   "pr.answer-escalation",
@@ -47,12 +52,17 @@ const ALL_JOB_TYPES = [
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "addressed", summary: "fixed" },
   "senior:adversarial-review": { adversarialFindings: "", adversarialSummary: "clean" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
   "pr.progress-check": { progressed: true },
   "pr.converge-gate": { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
+  "pr.scope-rulings-check": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},
@@ -119,8 +129,12 @@ function instanceVars(engine: WasmEngineClient): Record<string, unknown> {
 
 /** Read one variable's deserialized value via the engine read channel — works on a COMPLETED instance. */
 async function variableValue(engine: WasmEngineClient, processInstanceKey: string, name: string): Promise<unknown> {
-  const rows = await engine.searchVariables({ processInstanceKey, name });
-  const row = rows.find((v) => v.name === name);
+  // Read the PROCESS-ROOT scope only. Since @nanobpm/engine-wasm 0.21 the variable search also
+  // returns same-named rows from retained task-local scopes (e.g. the agent's raw echo on the
+  // `classify-scope` element), so a scope-blind `find` could return the un-guarded local copy
+  // instead of the engine-owned process variable the snapshot/restore guard protects.
+  const rows = await engine.searchVariables({ processInstanceKey, scopeKey: processInstanceKey, name });
+  const row = rows.find((v) => v.name === name && String(v.scopeKey) === String(processInstanceKey));
   assert(row, `expected variable ${name} to be present`);
   return JSON.parse(row.value);
 }

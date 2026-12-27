@@ -1,7 +1,7 @@
 // Red/green regression for D6's pure merge-train lane planner.
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
-import { planLane, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
+import { laneOrderEdges, planLane, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 
 const taskToPr = new Map([
   ["gap-2", "o/r#2"],
@@ -81,6 +81,7 @@ test("planPrLane: held PRs point at the current lane head", () => {
       laneHeadOf: "o/r#2",
       laneHeadTaskId: "gap-2",
       laneTaskIds: ["gap-2", "gap-8"],
+      laneOrderPrKeys: ["o/r#2", "o/r#8"],
     },
   );
 });
@@ -89,4 +90,13 @@ test("planPrLane: lane head and PRs outside exclusion lanes are not held", () =>
   assertEquals(planPrLane([["gap-2", "gap-8"], ["gap-10"]], taskToPr, new Set(), "o/r#2").isHeld, false);
   assertEquals(planPrLane([["gap-2", "gap-8"], ["gap-10"]], taskToPr, new Set(), "o/r#10").isHeld, false);
   assertEquals(planPrLane([["gap-2", "gap-8"]], taskToPr, new Set(), "o/r#404").isHeld, false);
+});
+
+test("laneOrderEdges: directed by the canonical landing order, never both directions (#1137 review)", () => {
+  assertEquals(laneOrderEdges(["o/r#2", "o/r#8", "o/r#9"]), [
+    { pr_key: "o/r#8", depends_on_key: "o/r#2" },
+    { pr_key: "o/r#9", depends_on_key: "o/r#2" },
+    { pr_key: "o/r#9", depends_on_key: "o/r#8" },
+  ]);
+  assertEquals(laneOrderEdges(["o/r#2"]), []);
 });

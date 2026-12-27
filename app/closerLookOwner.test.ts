@@ -8,17 +8,17 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { afterAssessmentRelease, endAssessmentWait, ownedAssessmentWait, readCloserLook, replayCloserLook, retireAssessmentWait, writeCloserLook } from "./closerLook.ts";
-import { recordTerminationProvenance } from "./service.ts";
+import { recordTerminationProvenance } from "./prTermination.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const KEY = "o/r#1";
 const H = "68de21c0ffee";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-closer-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-closer-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const ts = new Date().toISOString();
     await app.db.table("pull_requests", "pr_key").insert({ pr_key: KEY, repo: "o/r", number: 1, url: "https://example.test/pr/1", status: "waiting_review", current_round: 0, process_key: "A", created_at: ts, updated_at: ts });

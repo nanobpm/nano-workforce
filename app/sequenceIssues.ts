@@ -489,6 +489,91 @@ export function buildSequenceGraph(intent: unknown): SequenceIssuesResult {
   return { ok: true, graph };
 }
 
+/** The explicit node ids one issue's lifecycle occupies — supplied by the CALLER so a sequence
+ * (`open-N`/`land-N`/`merged-N`) and any other graph author (e.g. a dependency-aware intent) choose
+ * their own collision-free scheme while sharing ONE lifecycle shape (issue #1577). */
+export interface IssueLifecycleIds {
+  /** The `agent` node that implements the issue and emits the `pr` fact — the lifecycle ENTRY. */
+  open: string;
+  /** The `connector[converge-merge]` node that drives the PR through convergence + merge. */
+  land: string;
+  /** The `wait[pr, merged]` node that observes the merge — the lifecycle's MERGED EXIT. */
+  merged: string;
+}
+
+/** The input to {@link buildIssueLifecycle}. */
+export interface IssueLifecycleInput {
+  ids: IssueLifecycleIds;
+  /** The issue the agent implements and CLOSES: its `owner/repo#N` key and `owner/repo`. */
+  issue: { planKey: string; repo: string };
+  /** Node ids whose completion releases this issue's agent (an AND join). For a dependency, pass the
+   * predecessor's MERGED EXIT ({@link IssueLifecycle.mergedExit}) — never its PR-open entry. Empty →
+   * the agent starts immediately. */
+  predecessors: readonly string[];
+  /** OPTIONAL per-node base branch the agent branches off; omitted → the run-level dispatch base. The
+   * legacy sequence never sets it (an issue ref names no branch — issue #739), so its output is
+   * unchanged. */
+  baseBranch?: string;
+}
+
+/** The constructed lifecycle: its nodes/edges plus the handles a caller wires to. */
+export interface IssueLifecycle {
+  nodes: DeliveryNode[];
+  edges: DeliveryEdge[];
+  /** The node a predecessor edge must target (the agent). */
+  entry: string;
+  /** The node that completes only once the PR has MERGED — wire successors from here. */
+  mergedExit: string;
+  /** The qualified `pr` fact reference (`<open>.pr`) the lifecycle threads. */
+  prRef: string;
+}
+
+/**
+ * Build ONE issue's canonical issue-to-merge lifecycle (§9.4, issue #1577) — the single shared
+ * implementation behind `sequenceIssues` and any other intent that lowers issues to a delivery graph:
+ * `agent[senior:feature]` (full-scope closing prompt via {@link sequenceAgentPrompt}, emits a `pr`
+ * fact, stamped with the issue's own repository) → `connector[converge-merge]` (late-binding the
+ * qualified `<open>.pr` fact) → `wait[pr, merged]` (bounded by {@link MERGE_POLL}, escalate on
+ * timeout). Every predecessor feeds the entry (AND join). Pure — no I/O, no validation of ids (the
+ * caller owns id uniqueness; `validateDeliveryGraph` rejects collisions).
+ */
+export function buildIssueLifecycle(input: IssueLifecycleInput): IssueLifecycle {
+  const { ids, issue, predecessors, baseBranch } = input;
+  const prRef = `${ids.open}.pr`;
+  const nodes: DeliveryNode[] = [
+    // agent → opens the PR, emits it as a typed `pr` fact the downstream nodes late-bind. Stamp the
+    // node's OWN `repository` (#739) from the `owner/repo#N` it implements, so a cross-repo graph
+    // provisions each cell's isolation envelope node-locally — no uniform run-level repo, no `repoless`.
+    {
+      id: ids.open,
+      kind: "agent",
+      agent: {
+        jobType: AGENT_JOB_TYPE,
+        prompt: sequenceAgentPrompt(issue.planKey),
+        repository: issue.repo,
+        ...(baseBranch !== undefined ? { baseBranch } : {}),
+      },
+      emits: [{ ...PR_EMIT }],
+    },
+    // connector[converge-merge] → drive the opened PR through review convergence + the merge loop.
+    { id: ids.land, kind: "connector", connector: { target: CONVERGE_MERGE_TARGET, payload: { pr: prRef } } },
+    // wait[pr, merged] → observe the PR reaching `merged`, with a realistic poll budget.
+    {
+      id: ids.merged,
+      kind: "wait",
+      wait: { kind: PR_PROBE_KIND, target: prRef, match: { prState: "merged" }, poll: { ...MERGE_POLL }, onTimeout: "escalate" },
+    },
+  ];
+  // Thread the `pr` fact to both consumers (required — an unthreaded reference is `unbound-pr`), then
+  // gate the agent on every predecessor (prior merge / epic gate / interleaved gate / dependency).
+  const edges: DeliveryEdge[] = [
+    { from: prRef, to: ids.land },
+    { from: prRef, to: ids.merged },
+    ...predecessors.map((p) => ({ from: p, to: ids.open })),
+  ];
+  return { nodes, edges, entry: ids.open, mergedExit: ids.merged, prRef };
+}
+
 /** Assemble the canonical node/edge chain for the (already-validated) parsed entries + optional gate.
  * Each entry emits `agent → connector[converge-merge] → wait[pr, merged]`; an entry with an
  * interleaved `gate` gets a leading `wait[<gate.kind>]` node spliced between the prior sequence step
@@ -531,8 +616,6 @@ function assembleGraph(entries: ParsedEntry[], behindKey: string | null, afterGa
     const openId = `open-${n}`;
     const landId = `land-${n}`;
     const mergedId = `merged-${n}`;
-    const prRef = `${openId}.pr`;
-    const issueKey = issue.planKey;
 
     // The sequence predecessor whose completion releases THIS issue: the prior issue's merge, else the
     // leading epic gate for the first issue (null when the first issue is ungated by `behind`).
@@ -562,42 +645,13 @@ function assembleGraph(entries: ParsedEntry[], behindKey: string | null, afterGa
       agentPredecessors = [gateId];
     }
 
-    // agent → opens the PR, emits it as a typed `pr` fact the downstream nodes late-bind. Stamp the
-    // node's OWN `repository` (#739) from the `owner/repo#N` it implements, so a cross-repo sequence
-    // provisions each cell's isolation envelope node-locally — no uniform run-level repo, no `repoless`.
-    // The base branch is left to the run-level fallback (an issue ref names no branch — issue #739 Notes).
-    nodes.push({
-      id: openId,
-      kind: "agent",
-      agent: { jobType: AGENT_JOB_TYPE, prompt: sequenceAgentPrompt(issueKey), repository: issue.repo },
-      emits: [{ ...PR_EMIT }],
+    const lifecycle = buildIssueLifecycle({
+      ids: { open: openId, land: landId, merged: mergedId },
+      issue: { planKey: issue.planKey, repo: issue.repo },
+      predecessors: agentPredecessors,
     });
-    // connector[converge-merge] → drive the opened PR through review convergence + the merge loop.
-    nodes.push({
-      id: landId,
-      kind: "connector",
-      connector: { target: CONVERGE_MERGE_TARGET, payload: { pr: prRef } },
-    });
-    // wait[pr, merged] → observe the PR reaching `merged`, with a realistic poll budget.
-    nodes.push({
-      id: mergedId,
-      kind: "wait",
-      wait: {
-        kind: PR_PROBE_KIND,
-        target: prRef,
-        match: { prState: "merged" },
-        poll: { ...MERGE_POLL },
-        onTimeout: "escalate",
-      },
-    });
-
-    // Thread the `pr` fact to both consumers (required — an unthreaded reference is `unbound-pr`).
-    edges.push({ from: prRef, to: landId });
-    edges.push({ from: prRef, to: mergedId });
-
-    // Sequence: this issue's agent starts once its predecessor (prior merge / epic gate / interleaved
-    // gate) released. A first ungated issue has no predecessor edge (it starts immediately).
-    for (const p of agentPredecessors) edges.push({ from: p, to: openId });
+    nodes.push(...lifecycle.nodes);
+    edges.push(...lifecycle.edges);
   });
 
   const gateCount = entries.filter((e) => e.gate).length;

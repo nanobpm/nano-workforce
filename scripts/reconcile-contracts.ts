@@ -19,6 +19,7 @@ import {
   reconcileContracts,
 } from "../app/contractReconcile.ts";
 import type { ContractCategory } from "../app/contracts.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 function safeDecodeURIComponent(s: string): string {
   try {
@@ -101,4 +102,4 @@ function main(): void {
   // Advisory: never fail the build. The hard, registry-only gate is `npm run check:contracts`.
 }
 
-if (import.meta.main) main();
+if (isEntryPoint(import.meta)) main();

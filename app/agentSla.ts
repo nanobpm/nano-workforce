@@ -58,6 +58,54 @@ export function agentSlaTimeout(
 export const AGENT_SLA_TIMEOUT = agentSlaTimeout(readEnv("NANO_PR_AGENT_SLA_TIMEOUT"));
 
 // ---------------------------------------------------------------------------------------------------
+// Per-job-type agent SLA defaults (issue #1336). Implement (`senior:feature`) jobs legitimately run
+// for about 2h, so they get a longer default budget; every other agent job type keeps the global
+// AGENT_SLA_TIMEOUT as its hang detector. Precedence: explicit > size label > per-type > global.
+
+/** Default ceiling for `senior:feature` (implement-cell) jobs. Since issue #891 the SLA is only the
+ * absolute backstop (hangs and loops are caught by the progress budget, `app/agentBudgets.ts`), so it
+ * leaves room for a healthy long run. */
+export const DEFAULT_FEATURE_AGENT_SLA_TIMEOUT = "PT6H";
+
+/** The validated `senior:feature` default (env `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE`). A malformed,
+ * zero, or above-cap value falls back to {@link DEFAULT_FEATURE_AGENT_SLA_TIMEOUT}. */
+export function featureAgentSlaTimeout(raw: string | undefined): string {
+  try {
+    return parseAgentSlaOverride(raw ?? null) ?? DEFAULT_FEATURE_AGENT_SLA_TIMEOUT;
+  } catch {
+    return DEFAULT_FEATURE_AGENT_SLA_TIMEOUT;
+  }
+}
+
+/** Parse `NANO_PR_AGENT_CEILINGS` (issue #891): comma/space separated `<job type>=<ISO-8601 duration>`
+ * entries, each capped like any other override. A malformed entry is ignored (that type keeps its
+ * default), so a typo can never remove a ceiling. */
+export function parseAgentCeilings(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  for (const entry of (raw ?? "").split(/[\s,]+/)) {
+    const eq = entry.lastIndexOf("=");
+    if (eq <= 0) continue;
+    try {
+      const timeout = parseAgentSlaOverride(entry.slice(eq + 1));
+      if (timeout !== null) out[entry.slice(0, eq)] = timeout;
+    } catch {
+      // Ignored: see above.
+    }
+  }
+  return out;
+}
+
+/** Per-job-type default agent ceilings, keyed by job type. Absent ⇒ the global default. The specific
+ * `NANO_PR_AGENT_SLA_TIMEOUT_FEATURE` key is the default of the `senior:feature` entry, which
+ * `NANO_PR_AGENT_CEILINGS` may override like any other type. */
+export function agentSlaTypeDefaults(): Readonly<Record<string, string>> {
+  return Object.freeze({
+    "senior:feature": featureAgentSlaTimeout(readEnv("NANO_PR_AGENT_SLA_TIMEOUT_FEATURE")),
+    ...parseAgentCeilings(readEnv("NANO_PR_AGENT_CEILINGS")),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Per-run agent SLA override (issue #1160). The global AGENT_SLA_TIMEOUT stays the hang detector for
 // every run; a run KNOWN to be large may ask for a longer budget — explicitly (the start doors'
 // `agentSlaTimeout`) or via an issue/PR size label. Precedence: explicit > label > global default.
@@ -74,7 +122,7 @@ export const SIZE_LABEL_AGENT_SLA: Readonly<Record<string, string>> = Object.fre
 
 /** Where a run's effective agent SLA came from: an explicit request, a size label (`label:<name>`),
  * or the global default. Shown on the run and named in the SLA escalation text. */
-export type AgentSlaSource = "explicit" | `label:${string}` | "default";
+export type AgentSlaSource = "explicit" | `label:${string}` | `type:${string}` | "default";
 
 export interface ResolvedAgentSla {
   readonly timeout: string;
@@ -110,6 +158,14 @@ export function parseAgentSlaOverride(raw: unknown): string | null {
   return parsed;
 }
 
+/** The job type's own default ceiling, or `null` when it has none. */
+function typeCeiling(jobType: string | undefined, typeDefaults?: Readonly<Record<string, string>>): ResolvedAgentSla | null {
+  if (jobType === undefined) return null;
+  const defaults = typeDefaults ?? agentSlaTypeDefaults();
+  const timeout = Object.hasOwn(defaults, jobType) ? defaults[jobType] : undefined;
+  return typeof timeout === "string" ? { timeout, source: `type:${jobType}` } : null;
+}
+
 /** Resolve a run's effective agent SLA: explicit > size label > `fallback` (the global default).
  * `explicit` is validated through {@link parseAgentSlaOverride} (throws on an invalid value). Label
  * matching is case-insensitive; when several size labels match, the longest budget wins. */
@@ -117,6 +173,9 @@ export function resolveAgentSla(input: {
   explicit?: unknown;
   labels?: readonly string[] | null;
   fallback?: string;
+  /** The agent job type this budget bounds (issue #1336): its per-type default beats the global one. */
+  jobType?: string;
+  typeDefaults?: Readonly<Record<string, string>>;
 }): ResolvedAgentSla {
   const explicit = parseAgentSlaOverride(input.explicit);
   if (explicit !== null) return { timeout: explicit, source: "explicit" };
@@ -132,14 +191,55 @@ export function resolveAgentSla(input: {
       best = { timeout, source: `label:${name}` };
     }
   }
+  const typed = typeCeiling(input.jobType, input.typeDefaults);
+  // A size label asks for MORE room, so it never shortens the job type's own ceiling (issue #891).
+  if (best !== null && typed !== null) {
+    return isoDurationToMs(best.timeout, "PT0S") > isoDurationToMs(typed.timeout, "PT0S") ? best : typed;
+  }
   if (best !== null) return best;
+  if (typed !== null) return typed;
   return { timeout: input.fallback ?? AGENT_SLA_TIMEOUT, source: "default" };
+}
+
+/** Derive a job type's effective SLA from a run's resolved SLA (issue #1336): an explicit or label
+ * budget wins; a run on the global default gets the job type's per-type default when it has one. */
+export function agentSlaForJobType(
+  run: ResolvedAgentSla,
+  jobType: string,
+  typeDefaults: Readonly<Record<string, string>> = agentSlaTypeDefaults(),
+): ResolvedAgentSla {
+  if (run.source.startsWith("label:")) {
+    const typed = typeCeiling(jobType, typeDefaults);
+    return typed && isoDurationToMs(typed.timeout, "PT0S") >= isoDurationToMs(run.timeout, "PT0S") ? typed : run;
+  }
+  if (run.source !== "default") return run;
+  return resolveAgentSla({ jobType, typeDefaults, fallback: run.timeout });
+}
+
+/** Issue #891: the ceiling in force NOW for a job whose limit was frozen at process start. A run on a
+ * default (`default` or `type:…`) gets the job type's configured ceiling when it has one, since the frozen generic run value is no
+ * entitlement of that job type. A frozen per-type (`type:…`) or untyped default is re-resolved, so a
+ * raised default also reaches runs already in flight, and is never lowered under a running job. An explicit or label
+ * budget stands. */
+export function currentCeiling(
+  frozen: string,
+  source: string | null,
+  jobType: string,
+  typeDefaults: Readonly<Record<string, string>> = agentSlaTypeDefaults(),
+): string {
+  if (source !== "default" && !source?.startsWith("type:")) return frozen;
+  const live = typeCeiling(jobType, typeDefaults)?.timeout;
+  // A frozen generic default is no entitlement of a typed job: its configured ceiling applies as is.
+  if (live !== undefined && !source?.startsWith("type:")) return live;
+  const now = live ?? AGENT_SLA_TIMEOUT;
+  return isoDurationToMs(now, "PT0S") > isoDurationToMs(frozen, "PT0S") ? now : frozen;
 }
 
 /** Human phrase for a source, used in the SLA escalation text and on the run. */
 export function describeAgentSlaSource(source: string): string {
   if (source === "explicit") return "set explicitly for this run";
   if (source.startsWith("label:")) return `from the ${source.slice("label:".length)} label`;
+  if (source.startsWith("type:")) return `the ${source.slice("type:".length)} job-type default (${source})`;
   return "the global default";
 }
 

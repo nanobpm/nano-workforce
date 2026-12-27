@@ -131,8 +131,45 @@ test("a trial-merge abandon records a converge-only (abandoned) outcome, not dis
     { id: 1, plan_key: "o/r#1", task_id: "a", status: "opened", pr_key: "o/r#11" },
     { id: 2, plan_key: "o/r#1", task_id: "b", status: "opened", pr_key: "o/r#12" },
   ]);
-  await handler({ variables: { planKey: "o/r#1", action: "abandon" } } as any, app as any);
+  await handler({ variables: { planKey: "o/r#1", trialAction: "abandon" } } as any, app as any);
   const plan = app._plans.at(-1) as Record<string, unknown>;
   assertEquals(plan.status, "done");
   assertEquals(plan.outcome, "2 PR(s) enrolled converge-only — wave abandoned at the trial-merge gate (operator merge opt-out)");
+});
+
+// In-flight compat: an instance started on the previous model supplies `action`, not `trialAction`.
+test("a legacy in-flight instance's action=abandon still records the abandoned outcome", async () => {
+  const app = fakeApp([{ id: 1, plan_key: "o/r#1", task_id: "a", status: "opened", pr_key: "o/r#11" }]);
+  await handler({ variables: { planKey: "o/r#1", action: "abandon" } } as any, app as any);
+  const plan = app._plans.at(-1) as Record<string, unknown>;
+  assertEquals(plan.outcome, "1 PR(s) enrolled converge-only — wave abandoned at the trial-merge gate (operator merge opt-out)");
+});
+
+test("trialAction takes precedence over a stale legacy action", async () => {
+  const app = fakeApp([{ id: 1, plan_key: "o/r#1", task_id: "a", status: "opened", pr_key: "o/r#11" }]);
+  await handler({ variables: { planKey: "o/r#1", trialAction: "merge", action: "abandon" } } as any, app as any);
+  const plan = app._plans.at(-1) as Record<string, unknown>;
+  assertEquals(plan.outcome, "1 PR(s) dispatched to convergence");
+});
+
+test("PR #1405 review: the no-work incident path releases the plan's repo lock and grants the next waiter", async () => {
+  const { freshData } = await import("../../test/reconcileDb.ts");
+  const { acquireRepoLock, lockRunKeyOf } = await import("../../app/repoLockStore.ts");
+  const { data, raw } = freshData();
+  for (const t of ["feature_runs", "pull_requests", "plans"]) raw.exec(`CREATE VIEW IF NOT EXISTS ${t}__tracking AS SELECT *, ${t === "pull_requests" ? "NULL AS owner_terminated, " : ""}status AS derived_status FROM ${t}`);
+  raw.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'dispatched', 'plan-p', 't', 't')`).run();
+  const published: string[] = [];
+  const engine = { publishMessage: async (m: { correlationKey?: string }) => void published.push(m.correlationKey ?? "") } as any;
+  const planRun = lockRunKeyOf({ planKey: "o/r#1" }) ?? "";
+  assertEquals((await acquireRepoLock(data, engine, { repo: "o/r", runKey: planRun, mode: "exclusive", processKey: "plan-p" })).granted, true);
+  assertEquals((await acquireRepoLock(data, engine, { repo: "o/r", runKey: "o/r#2", mode: "shared" })).granted, false);
+  const err = await assertRejects(
+    () => handler({ processInstanceKey: "plan-p", variables: { planKey: "o/r#1", repo: "o/r" } } as any, { data: { ...fakeApp([]).data, open: () => data.open() }, engine, log: noopLog() } as any),
+    BpmnError,
+  );
+  assertEquals((err as BpmnError).errorCode, "NO_WORK_DISPATCHED"); // the incident is preserved
+  const state = (k: string) => (raw.prepare(`SELECT state FROM repo_locks WHERE run_key = ?`).get(k) as { state: string }).state;
+  assertEquals(state(planRun), "released");
+  assertEquals(state("o/r#2"), "held");
+  assertEquals(published, ["o/r#2"]);
 });

@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { readEnvOr } from "./contracts.ts";
+import { stopGateEnvelope } from "./stopGate.ts";
 import { isCommitSha } from "./world/index.ts";
 
 /** The reserved namespace key the c8ctl nano worker harness reads the agent-task envelope from
@@ -160,7 +161,7 @@ function setPath(obj: Record<string, unknown>, path: string[], value: unknown): 
  * two. This is the ONE consumer-side mirror shared by the round-trip contract tests
  * (`app/repoEnvelope.test.ts`) and the e2e fan-out proof (`e2e/plan-fanout.e2e.ts`) so producer and
  * consumer can never drift into two readings of where `branch.create` lives. */
-function collectEnvelopeFrom(source: Record<string, unknown>): Record<string, unknown> {
+export function collectAgentTaskEnvelope(source: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!isPlainObject(source)) return out;
   const whole = source[AGENT_TASK_NS];
@@ -196,10 +197,7 @@ export function recoverBranchCreate(
   customHeaders: Record<string, unknown>,
   variables: Record<string, unknown>,
 ): string | undefined {
-  const merged = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
-  // deepMerge of two plain-object envelope slices is always a plain object; narrow via the type guard
-  // (no `as` — the ban-`as` gate). A non-object merge (impossible here) reads as "no branch".
-  const raw = isPlainObject(merged) ? merged : {};
+  const raw = mergedAgentTaskEnvelope(customHeaders, variables);
   const branch = isPlainObject(raw.branch) ? raw.branch : {};
   const create = branch.create;
   return create == null ? undefined : String(create);
@@ -286,8 +284,15 @@ export function repoEnvelopeVars(
   baseRef: string | null = null,
   commitSha: string | null = null,
   branchCreate: string | null = null,
+  /** Issue #1441: the repository the head branch LIVES in — the fork for a cross-repo PR — which the
+   * harness clones (and pushes the round's commits to). Defaults to `repo`. */
+  cloneRepo: string | null = null,
 ): Record<string, unknown> {
   if (!ref) return {};
+  if (cloneRepo !== null && cloneRepo !== repo) {
+    if (!isPlainOwnerRepo(cloneRepo)) return {};
+    return repoEnvelopeVars(cloneRepo, ref, baseRef, commitSha, branchCreate);
+  }
   // Defence in depth: every current caller derives `repo` from parsePr/parseIssue (regex-bounded to
   // `owner/repo`), but this is an exported helper the fan-out epic gives many new callers. A repo
   // that is not exactly `owner/repo` would build a bogus clone URL, so emit nothing (the harness
@@ -297,7 +302,7 @@ export function repoEnvelopeVars(
     [AGENT_TASK_NS]: {
       repository: {
         provider: "github",
-        url: `https://github.com/${repo}.git`,
+        url: githubCloneUrl(repo),
         ref,
         // Branch-scoped, blobless partial clone (issue #287): fetch only the head branch with lazy
         // blobs so large monorepos provision within the clone timeout. Single-branch + blob:none
@@ -345,6 +350,11 @@ export function repoEnvelopeVars(
       ...(typeof branchCreate === "string" && branchCreate.trim() !== ""
         ? { branch: { create: branchCreate.trim() } }
         : {}),
+      // Deterministic stop gate (issue #1947): EVERY repo-backed envelope carries the gate config — the
+      // epic seed (`startPlan`) has no `branchCreate` (each slice's branch is added later as a flat key),
+      // so keying on it left implement-cells ungated. The harness filters by `jobTypes`, so a read-only
+      // job sharing this process-scope envelope is never gated.
+      stopGate: stopGateEnvelope(repo),
       // Repo-provisioning auth gate (issue #770): c8ctl-plugin-nano (≥1.60.2) only resolves the
       // git credential (GITHUB_TOKEN, or the `gh` default when it's absent) for repository
       // provisioning when `task.allowPr` is truthy — `resolveJobSecrets` pulls the token behind that
@@ -374,7 +384,7 @@ export function repoEnvelopeVars(
  * as `branch.create` so the harness cuts the isolation branch ITSELF — mirroring the single-feature path
  * (`repoEnvelopeVars`/`feature.ts`) — instead of delegating branch-cutting to agent prompt discipline. A
  * forgetful agent that never branched used to commit on the checked-out BASE branch; its `git push
- * origin <base>` was then rejected non-fast-forward and the whole run's work was stranded (merlin job
+ * origin <base>` was then rejected non-fast-forward and the whole run's work was stranded (job
  * 20974; harness counterpart jwulf/c8ctl-plugin-nano#231). Emitting `branch.create` makes it impossible
  * for a cell to leave its agent committing on the base. Emitted independently of `ref`: when the base is
  * unknown the harness cuts the branch off the cloned default tip; when known, off `ref`. Omitted for a
@@ -389,7 +399,7 @@ export function agentNodeRepoEnvelope(repo: string, base: string | null, branchC
     [AGENT_TASK_NS]: {
       repository: {
         provider: "github",
-        url: `https://github.com/${repo}.git`,
+        url: githubCloneUrl(repo),
         singleBranch: true,
         filter: "blob:none",
         cloneTimeoutMs: cloneTimeoutMs(),
@@ -403,6 +413,8 @@ export function agentNodeRepoEnvelope(repo: string, base: string | null, branchC
       // `normalizeTaskEnvelope` reads it from the envelope root, NOT from `repository.branch`, so the
       // flattened per-cell header is `io.nanobpm.agentTask.branch.create` (not `…repository.branch.create`).
       ...(create ? { branch: { create } } : {}),
+      // Deterministic stop gate (issue #1947): as in `repoEnvelopeVars`, filtered by `jobTypes`.
+      stopGate: stopGateEnvelope(repo),
       // Repo-provisioning auth gate (issue #770): as in `repoEnvelopeVars`, a repo-backed cell must
       // opt the harness into git-credential resolution (`task.allowPr`) or the clone fails with
       // `unable to get password from user`. Emitted on every resolved cell (past the `owner/repo`
@@ -455,3 +467,94 @@ function cloneTimeoutMs(): number {
 
 /** The registered default, resolved once from the schema so the fallback stays single-sourced. */
 const envDefaultCloneTimeoutMs = readEnvOr("NANO_PR_CLONE_TIMEOUT_MS", "600000", {});
+
+/** Issue #1548: re-publish a per-round envelope carried as JSON (`roundAgentTask`, mapped out of
+ * `pr.capture-head`) under the reserved names the harness reads — the whole `io.nanobpm.agentTask`
+ * object AND its flattened dotted keys, so it overrides a stale whole-object seed and any older dotted
+ * keys alike. Returns `{}` for a blank/unparseable/empty value (leaving the existing envelope untouched). */
+export function agentTaskVarsFromJson(json: unknown): Record<string, unknown> {
+  if (typeof json !== "string" || json.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return {};
+  }
+  if (!isPlainObject(parsed) || Object.keys(parsed).length === 0) return {};
+  const out: Record<string, unknown> = { [AGENT_TASK_NS]: parsed };
+  for (const [k, v] of Object.entries(flattenAgentTaskEnvelope(parsed))) out[`${AGENT_TASK_NS}.${k}`] = v;
+  return out;
+}
+
+/** The ONE `owner/repo` → clone URL derivation every repository envelope carries (issue #2003); its
+ * inverse {@link repoFromCloneUrl} is how {@link resolveCheckoutRepo} reads the checkout back. */
+export function githubCloneUrl(repo: string): string {
+  return `https://github.com/${repo}.git`;
+}
+
+/** Inverse of {@link githubCloneUrl}: the `owner/repo` a clone URL names, or `null`. */
+export function repoFromCloneUrl(url: unknown): string | null {
+  if (typeof url !== "string") return null;
+  const repo = /^https:\/\/github\.com\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(url.trim())?.[1] ?? null;
+  return repo !== null && isPlainOwnerRepo(repo) ? repo : null;
+}
+
+/** The agent-task envelope as the harness sees it: headers deep-merged under variables (variables win),
+ * each side read whole-object AND from dotted keys. The ONE mirror of `normalizeTaskEnvelope`'s merge. */
+export function mergedAgentTaskEnvelope(customHeaders: Record<string, unknown>, variables: Record<string, unknown>): Record<string, unknown> {
+  const merged = deepMerge(collectAgentTaskEnvelope(customHeaders), collectAgentTaskEnvelope(variables));
+  return isPlainObject(merged) ? merged : {};
+}
+
+/** Issue #2003: the ONE resolver of the repository an agent task checks out — the `repository.url` of
+ * the envelope the harness provisions from, so a delivery node's header-only repository and a fork merge
+ * agent's head repository (`repoEnvelopeVars`' `cloneRepo`) both resolve to the clone, never to the base.
+ * `null` when the envelope names no (plain) GitHub repository. */
+export function resolveCheckoutRepo(customHeaders: Record<string, unknown>, variables: Record<string, unknown>): string | null {
+  const resolved = checkoutRepoOf(customHeaders, variables);
+  return resolved.kind === "repo" ? resolved.repo : null;
+}
+
+/** {@link resolveCheckoutRepo}, telling an envelope that names NO checkout (`absent`, so a caller may fall
+ * back to the run's base repo) from one whose `repository.url` is present but not a plain GitHub clone URL
+ * (`unresolvable`, which must never fall back: the base is not what the harness cloned). */
+export function checkoutRepoOf(
+  customHeaders: Record<string, unknown>,
+  variables: Record<string, unknown>,
+): { kind: "repo"; repo: string } | { kind: "absent" } | { kind: "unresolvable" } {
+  const repository = mergedAgentTaskEnvelope(customHeaders, variables).repository;
+  const url = isPlainObject(repository) ? repository.url : undefined;
+  if (url === undefined || url === null || (typeof url === "string" && url.trim() === "")) return { kind: "absent" };
+  const repo = repoFromCloneUrl(url);
+  return repo === null ? { kind: "unresolvable" } : { kind: "repo", repo };
+}
+
+const xmlUnescape = (s: string): string =>
+  s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+/** The `<zeebe:taskHeaders>` of one element of a deployed BPMN, as `key → value`; `null` when the element
+ * is not in the XML, or a header lacks a readable `key`/`value` (so a caller can tell "no headers" from
+ * "unknown"). Attributes are read in any order and either quote style. */
+export function taskHeadersFromXml(xml: string, elementId: string): Record<string, string> | null {
+  const idAttr = ` id="${elementId}"`;
+  const at = xml.indexOf(idAttr);
+  if (at < 0) return null;
+  const open = xml.lastIndexOf("<", at);
+  const tag = /^<([\w:]+)/.exec(xml.slice(open))?.[1];
+  if (!tag) return null;
+  const startEnd = xml.indexOf(">", at);
+  if (startEnd < 0) return null;
+  if (xml[startEnd - 1] === "/") return {};
+  const close = xml.indexOf(`</${tag}>`, startEnd);
+  const body = xml.slice(startEnd + 1, close < 0 ? undefined : close);
+  const out: Record<string, string> = {};
+  for (const m of body.matchAll(/<zeebe:header\b([^>]*?)\/?>/g)) {
+    const attrs = new Map<string, string>();
+    for (const a of m[1].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs.set(a[1], a[2] ?? a[3] ?? "");
+    const key = attrs.get("key");
+    const value = attrs.get("value");
+    if (key === undefined || value === undefined) return null;
+    out[xmlUnescape(key)] = xmlUnescape(value);
+  }
+  return out;
+}

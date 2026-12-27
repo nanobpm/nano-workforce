@@ -128,6 +128,12 @@ function turnBlock(doc: DocumentLike, t: AgentTurnView): ElementLike {
     meta.appendChild(time);
   }
   if (t.metrics !== undefined) meta.appendChild(el(doc, "span", "cockpit-agent-turn-metrics", t.metrics));
+  if (t.compute !== undefined) {
+    const c = el(doc, "span", "cockpit-agent-turn-compute", `${t.compute.elapsed} \u00b7 ${t.compute.cpu} \u00b7 ${t.compute.maxRss} \u00b7 ${t.compute.cores}`);
+    c.setAttribute("data-summary", "agent-turn-compute");
+    c.setAttribute("title", "Max RSS is this command's OS high-water mark, not peak memory of the process tree");
+    meta.appendChild(c);
+  }
   block.appendChild(meta);
 
   const body = el(doc, "div", "cockpit-agent-turn-body");
@@ -162,6 +168,13 @@ export function renderAgentHistory(host: ElementLike, doc: DocumentLike, view: A
     const m = el(doc, "span", "cockpit-agent-transcript-metrics", view.instance.metrics);
     m.setAttribute("data-summary", "agent-instance-metrics");
     header.appendChild(m);
+  }
+  if (view.compute !== undefined) {
+    const c = el(doc, "span", "cockpit-agent-transcript-compute", view.compute.summary);
+    c.setAttribute("data-summary", "agent-instance-compute");
+    if (view.compute.partial) c.setAttribute("data-partial", "true");
+    if (view.compute.filtered) c.setAttribute("data-filtered", "true");
+    header.appendChild(c);
   }
   root.appendChild(header);
 

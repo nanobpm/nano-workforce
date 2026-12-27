@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseCockpitRoute, parseHostCockpitParam } from "./cockpit-route.ts";
+import { parseCockpitRoute, parseHostCockpitParam, parseHostCockpitTarget } from "./cockpit-route.ts";
 
 test("parses empty and main cockpit hashes as the main route", () => {
   assert.deepEqual(parseCockpitRoute(""), { kind: "main" });
@@ -32,4 +32,11 @@ test("#833: the host page's #/cockpit/<process_key> param (an 'Agent' grid link)
   assert.equal(parseHostCockpitParam("#/cockpit/"), undefined);
   assert.equal(parseHostCockpitParam("#/overview/123"), undefined);
   assert.equal(parseHostCockpitParam("#/cockpit/%E0%A4%A"), undefined);
+});
+
+test("parseHostCockpitTarget names an agent run under the focused process (#1560)", () => {
+  assert.deepEqual(parseHostCockpitTarget("#/cockpit/P1"), { processInstanceKey: "P1" });
+  assert.deepEqual(parseHostCockpitTarget("#/cockpit/P1/agent/A%201"), { processInstanceKey: "P1", agentInstanceKey: "A 1" });
+  assert.equal(parseHostCockpitParam("#/cockpit/P1/agent/A"), "P1");
+  for (const bad of ["#/cockpit/P1/agent/", "#/cockpit/P1/x/A", "#/cockpit/P1/agent", "#/cockpit//agent/A", "#/cockpit/P1/agent/A/b"]) assert.equal(parseHostCockpitTarget(bad), undefined, bad);
 });

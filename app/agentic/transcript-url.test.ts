@@ -36,12 +36,12 @@ test("derivation: transcriptUrlForJob is exactly transcriptUrlBaseFor + jobStrea
 });
 
 // #744 — the proxy-safe single-stream READ form. A worker-instance stream id CONTAINS a slash
-// (`34:<instance>/<jobKey>`); the Nano Console gateway proxy peels exactly one percent-encoding
+// (`<len>:<instance>/<jobKey>`); the Nano Console gateway proxy peels exactly one percent-encoding
 // layer off the request before the app routes it, so an encoded slash (%2F) in a PATH segment
 // arrives as a real / and splits the id into an extra segment — the app matches no route and
 // answers 404 {"error":"no such operation"}. Carrying the id as a QUERY value makes the read
 // structurally immune: a / is legal inside a query value, encoded or not.
-const SLASH_STREAM = "34:joshs-macbook-pro-copilot-3d6ee882/13859";
+const SLASH_STREAM = "25:worker-a-copilot-3d6ee882/13859";
 const ENDPOINT = `${BASE}/app/api/agentic/transcripts`;
 
 /** Non-empty path-segment count of a URL — what a route matcher counts. */

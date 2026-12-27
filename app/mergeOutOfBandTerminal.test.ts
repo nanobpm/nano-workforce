@@ -12,10 +12,14 @@
 // transition. Each wait subscribes to a DIFFERENT catch, so the pre-check must publish the escape
 // message THAT wait correlates to; this test asserts the class over every (status × merged/closed).
 import { test } from "node:test";
-import { assertEquals } from "#test-assert";
+import { assert, assertEquals } from "#test-assert";
+import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollMerges, withDependencyLock } from "./service.ts";
+import { advanceIfTerminalOutOfBand, pollMerges } from "./mergeStage.ts";
+import { withDependencyLock } from "./overlapOrdering.ts";
+import { classifyWaveTarget } from "./prTermination.ts";
+import { closeIntentDb } from "../test/closeIntentDb.ts";
 
 // In-memory record gateway (get/find/insert/update/delete), matching app/promotionPoll.test.ts.
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -49,7 +53,16 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
     open: () => ({
+      query: async (sql: string, params: any[] = []) => {
+        const rows = memHeldQuery(stores, sql, params);
+        // The waiting_deps pass reads repo-lock state (issue #1316); no lock rows here.
+        if (!rows && /"repo_locks"|"feature_runs"|"pull_requests"|__tracking/.test(sql)) return [];
+        if (!rows) throw new Error(`memData.open().query: unsupported statement: ${sql}`);
+        return rows;
+      },
       exec: async (sql: string, params: any[] = []) => {
+        // The waiting_deps pass parks/takes back a PR run's repo-lock hold (issue #1316); no lock rows here.
+        if (/"repo_locks"/.test(sql)) return { changed: 0 };
         const res = memStatusCas(stores, sql, params);
         if (!res) throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
         return res;
@@ -91,6 +104,7 @@ function githubFetch(states: Map<number, Live>) {
         head: { sha: "deadbeef" },
       });
     }
+    if (/\/repos\/[^/]+\/[^/]+\/contents\//.test(u.pathname)) return json({ message: "Not Found" }, 404);
     return Promise.resolve(new Response(`unexpected ${u.pathname}`, { status: 500 }));
   };
 }
@@ -256,4 +270,383 @@ test("pollMerges never clears deps from a set a concurrent adoption is extending
   });
   assertEquals(messages.length, 0);
   assertEquals(stores["pull_requests"][0].status, "waiting_deps");
+});
+
+// PR https://github.com/nanobpm/nano-workforce/pull/1137 review: `pr.merge` writes `waiting_deps`
+// before its job completes and the token opens the `wait-deps` subscription. If the dependency clears
+// in that window, the poller must NOT publish `deps-cleared` (it would be dropped and the row flipped
+// to the unscanned `merging`). It publishes only once the subscription is observed OPEN.
+test("waiting_deps publishes deps-cleared only into an observed-open wait-deps subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const searches: any[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "merged"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches.push(JSON.parse(String(init?.body)));
+      const items = subscriptionOpen
+        ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+
+  // Race window: the dependency merged, but attempt-merge has not completed yet (no subscription).
+  await run();
+  assertEquals(messages.length, 0, "no deps-cleared before the wait-deps subscription exists");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+  assertEquals(searches[0].filter.processInstanceKey, "PI-1");
+  assertEquals(searches[0].filter.messageName, "deps-cleared");
+
+  // The token reached wait-deps: the next pass publishes.
+  subscriptionOpen = true;
+  await run();
+  assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: the observed-open guard applies to the out-of-band TERMINAL `deps-cleared` path too.
+// A PR that merges after `pr.merge` wrote `waiting_deps` but before the token reached `wait-deps` must
+// not publish into the missing subscription (dropped message → unscanned `merging`).
+test("waiting_deps: the out-of-band terminal deps-cleared also waits for an observed-open subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  // The dep is still OPEN: only the terminal path (dependency bypass) can clear this PR.
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const gh = githubFetch(new Map<number, Live>([[100, "merged"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      const items = subscriptionOpen
+        ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+  await run();
+  assertEquals(messages.length, 0, "no terminal deps-cleared before the wait-deps subscription exists");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps");
+  subscriptionOpen = true;
+  await run();
+  // Terminal path still bypasses the (open) dependency.
+  assertEquals(messages.map((m) => m.name), ["deps-cleared"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: a queued PR whose recorded dependency is still open is dequeued and re-armed.
+test("queued PR with a still-open dependency is dequeued and re-armed via merge-evicted", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const graphql: string[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      const body = q.includes("dequeuePullRequest")
+        ? { data: { dequeuePullRequest: { clientMutationId: null } } }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")), "the PR is pulled from the merge queue");
+  assertEquals(messages.map((m) => m.name), ["merge-evicted"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+// PR #1137 review: a REFUSED native dequeue (false) while the PR is still enrolled is not an eviction.
+test("queued PR: a refused dequeue does not publish merge-evicted while the PR is still queued", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      const body = q.includes("dequeuePullRequest")
+        ? { errors: [{ message: "refused" }] }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assertEquals(messages.length, 0, "no merge-evicted on a refused dequeue");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+// PR #1137 review: `pr.merge` writes `queued` before the token reaches `wait-landed`; a late
+// dependency must not dequeue + flip into a missing `merge-evicted` subscription.
+test("queued PR with a late dependency waits for an observed-open merge-evicted subscription", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "queued"), process_key: "PI-1" }, prRow("o/r#200", 200, "converging")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let subscriptionOpen = false;
+  const graphql: string[] = [];
+  const searches: { filter: Record<string, string> }[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "open"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches.push(JSON.parse(String(init?.body)));
+      const items = subscriptionOpen
+        ? [{ messageName: "merge-evicted", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }]
+        : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      const body = q.includes("dequeuePullRequest")
+        ? { data: { dequeuePullRequest: { clientMutationId: null } } }
+        : q.includes("mergeQueueEntry")
+          ? { data: { repository: { mergeQueue: { id: "MQ" }, pullRequest: { mergeQueueEntry: { id: "E" } } } } }
+          : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: null } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const run = async () => {
+    const prev = globalThis.fetch;
+    const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+    } finally {
+      globalThis.fetch = prev;
+      if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+      else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    }
+  };
+  await run();
+  assertEquals(messages.length, 0, "no merge-evicted before the wait-landed subscription exists");
+  assert(!graphql.some((q) => q.includes("dequeuePullRequest")), "not dequeued before the subscription is open");
+  assertEquals(stores["pull_requests"][0].status, "queued");
+  assertEquals(searches.at(-1)?.filter.messageName, "merge-evicted");
+  assertEquals(searches.at(-1)?.filter.processInstanceKey, "PI-1");
+  subscriptionOpen = true;
+  await run();
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")));
+  assertEquals(messages.map((m) => m.name), ["merge-evicted"]);
+  assertEquals(stores["pull_requests"][0].status, "merging");
+});
+
+test("queued PR whose dependencies merged is left queued (no dequeue)", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [prRow("o/r#100", 100, "queued"), prRow("o/r#200", 200, "merged")];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  await withGithub(new Map<number, Live>([[100, "open"], [200, "merged"]]), () => pollMerges(data, engine, "tok"));
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "queued");
+});
+
+// PR #1314 review: a HELD run whose enqueue ack timed out sits `escalated` with an outstanding ledger
+// entry — the queue entry must still be withdrawn (and pending auto-merge disarmed), with no engine
+// wake-up, even though the row is not `queued`.
+test("held escalated PR with an outstanding queue entry is withdrawn without waking the engine", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "escalated"), merge_requested: 0 }];
+  stores["merges"] = [{ id: 1, pr_key: "o/r#100", outcome: "enqueue-posted", at: "2026-12-01T00:00:00Z" }];
+  const graphql: string[] = [];
+  const gh = githubFetch(new Map<number, Live>([[100, "open"]]));
+  let armed = true;
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/graphql")) {
+      const q = String(JSON.parse(String(init?.body)).query);
+      graphql.push(q);
+      if (q.includes("disablePullRequestAutoMerge")) armed = false;
+      const body = q.includes("dequeuePullRequest") || q.includes("disablePullRequestAutoMerge")
+        ? { data: { ok: { clientMutationId: null } } }
+        : { data: { repository: { pullRequest: { id: "PR_100", autoMergeRequest: armed ? { enabledAt: "t" } : null } } } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(graphql.some((q) => q.includes("disablePullRequestAutoMerge")), "pending auto-merge disarmed");
+  assert(graphql.some((q) => q.includes("dequeuePullRequest")), "queue entry withdrawn");
+  assertEquals(messages.length, 0, "no engine wake-up for a non-queued row");
+  assert((stores["merges"] ?? []).some((r: any) => String(r.outcome).includes("dequeued") || r.outcome === "dequeued"), "withdrawal recorded");
+});
+
+// PR #1400 review: a dependency-wait timeout can close `wait-deps` AFTER a pass observed it open but
+// BEFORE that pass publishes. The subscription is re-checked inside the dependency lock (which the
+// timeout's `restoreDepsWaitAfterTimeout` also holds), so the delayed publication is suppressed and
+// the row stays `waiting_deps` for the next pass instead of stranding at `merging`.
+test("waiting_deps: a subscription closed by a deps timeout after the outer check suppresses the publish", async () => {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...prRow("o/r#100", 100, "waiting_deps"), process_key: "PI-1" }];
+  stores["pr_dependencies"] = [{ pr_key: "o/r#100", depends_on_key: "o/r#200", created_at: "t" }];
+  let searches = 0;
+  const gh = githubFetch(new Map<number, Live>([[100, "open"], [200, "merged"]]));
+  const fetchStub = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (String(url).endsWith("/message-subscriptions/search")) {
+      searches += 1;
+      // Open on the outer check only; the timer then fires and the token leaves `wait-deps`.
+      const items =
+        searches === 1 ? [{ messageName: "deps-cleared", correlationKey: "o/r#100", messageSubscriptionState: "CREATED" }] : [];
+      return Promise.resolve(new Response(JSON.stringify({ items }), { status: 200 }));
+    }
+    return gh(url, init);
+  };
+  const prev = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    await pollMerges(data, engine, "tok", { restAddress: "http://engine.test/v2/" });
+  } finally {
+    globalThis.fetch = prev;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+  }
+  assert(searches >= 2, "the subscription is re-checked inside the dependency lock");
+  assertEquals(messages.length, 0, "no deps-cleared into a closed subscription");
+  assertEquals(stores["pull_requests"][0].status, "waiting_deps", "the row stays scannable");
+});
+
+// Issues #1257, #1782: the close intent is read FRESH (never from the scan row), and the wave gate must not
+// abandon a closed PR a live owner is still waiting to reopen.
+// A confirmed close carries its close evidence (PR #1780) unless `since` is null.
+function intentData(state: string | null, status = "waiting_merge", since: number | null = state === "closed-observed" ? 1000 : null) {
+  const d = closeIntentDb([{ pr_key: "o/r#7", process_key: "p1", status }]);
+  if (state) d.db.prepare(`INSERT INTO pr_close_intents (pr_key, state, head, requested_at, updated_at, closed_since_ms) VALUES ('o/r#7', ?, 'h1', 't', 't', ?)`).run(state, since);
+  return d;
+}
+const scanRow = { pr_key: "o/r#7", repo: "o/r", number: 7, status: "waiting_merge" };
+
+for (const [state, since] of [[null, null], ["close-requested", null], ["closed-observed", null]] as const) {
+  test(`advanceIfTerminalOutOfBand: no confirmed close intent with evidence (${state}) never reopens the PR`, async () => {
+    const { engine } = recordingEngine();
+    let reopened = 0;
+    await advanceIfTerminalOutOfBand(intentData(state, "waiting_merge", since).data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+      reopened++;
+      return true;
+    }).catch(() => {});
+    assertEquals(reopened, 0);
+  });
+}
+
+test("advanceIfTerminalOutOfBand: a confirmed close intent reopens the PR and settles the intent", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  const d = intentData("closed-observed");
+  const advanced = await advanceIfTerminalOutOfBand(d.data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  });
+  assertEquals([advanced, reopened], [true, 1]);
+  assertEquals(d.intent("o/r#7"), undefined);
+  assertEquals(d.pr("o/r#7")?.fresh_head_run_head, "h1");
+});
+
+test("advanceIfTerminalOutOfBand: a terminal owner never reopens on a confirmed close intent", async () => {
+  const { engine } = recordingEngine();
+  let reopened = 0;
+  await advanceIfTerminalOutOfBand(intentData("closed-observed", "abandoned").data, engine, scanRow, "t", { merged: false, state: "closed" } as any, async () => {
+    reopened++;
+    return true;
+  }).catch(() => {});
+  assertEquals(reopened, 0);
+});
+
+for (const state of ["closed-observed", "close-requested"]) {
+  test(`classifyWaveTarget: a closed PR whose live owner has a ${state} intent stays pending`, async () => {
+    const res = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(state).data, "o/r#7", "t"));
+    assertEquals(res, "pending");
+  });
+}
+
+test("classifyWaveTarget: a closed PR with no intent (or a terminal owner) is closed", async () => {
+  const plain = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  const terminal = await withGithub(new Map([[7, "closed"]]), () => classifyWaveTarget(intentData("closed-observed", "converged").data, "o/r#7", "t"));
+  assert(plain === "closed" && terminal === "closed");
+});
+
+// PR #1791 review: recovery can reopen the PR and settle its intent between the CLOSED read and the intent
+// lookup; the wave must not release a member whose fresh re-read is no longer CLOSED.
+test("classifyWaveTarget: a PR reopened after the CLOSED read stays pending", async () => {
+  let reads = 0;
+  const flipping = new (class extends Map<number, Live> {
+    override get(_n: number): Live {
+      return reads++ === 0 ? "closed" : "open";
+    }
+  })();
+  const r = await withGithub(flipping, () => classifyWaveTarget(intentData(null).data, "o/r#7", "t"));
+  assert(r === "pending", r);
 });

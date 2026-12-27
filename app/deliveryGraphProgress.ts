@@ -23,12 +23,14 @@ import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph, DeliveryGraphNodeProgress, DeliveryGraphRunProgress } from "../nano-generated/api-io.d.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
 import { type BoundFact, resolveConvergePr } from "./deliveryConnector.ts";
-import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
+import { AGENT_SKIPPED_STATUS, AGENT_WORK_SLA_PROCESS_ID, agentStatusVar, CONVERGE_CELL_PROCESS_ID, compileDeliveryGraphSemantic, DELIVERY_CONNECTOR_PROCESS_ID, ISSUE_CLAIM_GATE_PROCESS_ID, LOCK_DRAIN_GATE_PROCESS_ID, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "./deliveryGraphProposals.ts";
 import { type DeliveryGraphRun, deliveryGraphRuns } from "./deliveryGraphRun.ts";
+import { DELIVERY_HUMAN_PROCESS_ID, deliveryHumanNodeTaskId } from "./deliveryHuman.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { parsePr } from "./prParse.ts";
+import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -136,7 +138,10 @@ export function deriveNodeProgress(input: {
   userTasks: readonly UserTaskFact[];
   incidents: readonly IncidentFact[];
   processInstanceKey: string;
+  /** Per-wait-node cadence from the run seed; `undefined` = the seed is unavailable (cadence unknown). */
   pollEveryByNode?: Readonly<Record<string, string>>;
+  /** Wait nodes whose seeded cadence is the runner's default (no per-node or dispatch override). */
+  pollEveryDefaultedNodes?: ReadonlySet<string>;
   /** The run's process instance ended (COMPLETED/TERMINATED): unreached nodes are `skipped`, not `pending`. */
   instanceEnded?: boolean;
 }): DeliveryNodeProgress[] {
@@ -161,8 +166,9 @@ export function deriveNodeProgress(input: {
     const escTask = input.userTasks.find((t) => t.elementId !== undefined && owningNodeElement(t.elementId, nodeElements) === node.element);
     let escalation: DeliveryNodeEscalation | null = null;
     if (escTask?.elementId) {
-      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts.
-      const reason = escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
+      // `…__esc` (service-node twin) and `…__esc__wait` (a wait gate's timeout twin) are both timeouts;
+      // `<el>_lockDrain` (a repo-lock drain timeout, issue #1362) is one too; `…__esc__queue` is the non-cancelling queue-wait capacity alert (issue #1020).
+      const reason = escTask.elementId.endsWith("__esc__queue") ? "capacity" : escTask.elementId.endsWith("__esc") || escTask.elementId.endsWith("__esc__wait") || escTask.elementId.endsWith("_lockDrain") ? "timeout" : escTask.elementId.endsWith("__contract") ? "contract" : "human";
       escalation = { userTaskKey: escTask.userTaskKey, elementId: escTask.elementId, reason };
     }
     const inc = input.incidents.find((i) => i.elementId !== undefined && owningNodeElement(i.elementId, nodeElements) === node.element);
@@ -179,6 +185,8 @@ export function deriveNodeProgress(input: {
     }
 
     let lastProbe: DeliveryNodeProbe | null = null;
+    // PR #1302 review: the TYPED skip signal the probe publishes; the `detail` string is diagnostic only.
+    let waitSkipped = false;
     if (node.kind === "wait") {
       // Read the probe result (`ready`/`detail`/`observed`) only from a scope this node OWNS: a
       // probeLoop scope, then the node's own element scope. A run-ROOT `ready` carries no producer
@@ -187,30 +195,56 @@ export function deriveNodeProgress(input: {
       // After the boundary timer cancels the loop, the `_lastAttempt` probe runs outside it and its
       // result lands in the node's element scope — once that final attempt COMPLETED it is newer than
       // any (cancelled) loop iteration, so the node scope then wins.
-      const finalDone = own.some((e) => e.elementId === `${node.element}_lastAttempt` && e.state === "COMPLETED");
-      const scopes: Map<string, string>[] = [];
-      for (const id of finalDone ? [node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
+      // PR #1839 review: a timed-out wait re-armed by Continue starts a NEW probe-loop generation; a final
+      // attempt older than the newest loop belongs to a previous generation and must not mask the new polls.
+      // Generations are ordered by element-instance key (the engine allocates them monotonically).
+      let newestLoop: bigint | null = null;
+      for (const e of own) {
+        if (e.elementId !== `${node.element}_probeLoop`) continue;
+        const k = keyOrder(e.elementInstanceKey);
+        if (k !== null && (newestLoop === null || k > newestLoop)) newestLoop = k;
+      }
+      const currentAttempts = own.filter((e) => {
+        if (e.elementId !== `${node.element}_lastAttempt`) return false;
+        const k = keyOrder(e.elementInstanceKey);
+        return newestLoop === null || (k !== null && k > newestLoop);
+      });
+      const finalDone = currentAttempts.some((e) => e.state === "COMPLETED");
+      // The wait TIMED OUT once its boundary fired (the current generation's `_lastAttempt` probe was
+      // entered) or its timeout escalation twin is parked (issue #1080).
+      const timedOut = currentAttempts.length > 0 || escalation?.reason === "timeout";
+      const scopes: { id: string; scope: Map<string, string> }[] = [];
+      // Issue #1812: in a called `wait-probe` child the final attempt's result is read from its own
+      // (re-scoped) `<el>_lastAttempt` instance, ahead of the node scope.
+      for (const id of finalDone ? [`${node.element}_lastAttempt`, node.element, `${node.element}_probeLoop`] : [`${node.element}_probeLoop`, node.element]) {
         // A wait has ONE probeLoop instance (polls loop inside it, overwriting its seeded `ready`); if the
         // node was ever re-entered, the newest instance wins — chosen by element-instance key, which the
         // engine allocates monotonically, never by the engine's (unspecified) result order.
         let newest: { key: bigint; scope: Map<string, string> } | null = null;
         for (const e of own) {
           if (e.elementId !== id) continue;
+          if (id === `${node.element}_lastAttempt` && !currentAttempts.includes(e)) continue;
           const scope = varsByScope.get(e.elementInstanceKey);
           const key = keyOrder(e.elementInstanceKey);
           if (scope?.has("ready") !== true || key === null) continue;
           if (newest === null || key > newest.key) newest = { key, scope };
         }
-        if (newest) scopes.push(newest.scope);
+        if (newest) scopes.push({ id, scope: newest.scope });
       }
-      const scope = scopes[0];
-      if (scope !== undefined) {
+      const picked = scopes[0];
+      if (picked !== undefined) {
+        const scope = picked.scope;
+        // Only the COMPLETED final attempt's node-scope result is post-timeout; anything else read after
+        // the timeout is the last pre-timeout poll and must not read as current.
+        const preTimeout = timedOut && !(finalDone && (picked.id === node.element || picked.id === `${node.element}_lastAttempt`));
         const ready = parseJson(scope.get("ready") ?? "null");
         const detail = parseJson(scope.get("detail") ?? "null");
+        waitSkipped = parseJson(scope.get("waitSkipped") ?? "null") === true;
         lastProbe = {
           ready: typeof ready === "boolean" ? ready : null,
           detail: typeof detail === "string" ? detail : detail === null ? null : JSON.stringify(detail),
           observed: scope.has("observed") ? parseJson(scope.get("observed") ?? "null") || null : null,
+          ...(preTimeout ? { preTimeout: true } : {}),
         };
       }
     }
@@ -259,11 +293,22 @@ export function deriveNodeProgress(input: {
       }
     }
 
+    // Issue #1028: a node that COMPLETED as a no-op because its producer skipped (an agent reporting
+    // `status: "skipped"`, a converge connector with no PR to enroll, a wait with no target) shows as
+    // `skipped`, not `satisfied`.
+    const completedAsSkipped = (): boolean => {
+      if (node.kind === "agent") return parseJson(rootVars.get(agentStatusVar(node.element)) ?? "null") === AGENT_SKIPPED_STATUS;
+      if (node.kind === "wait") return waitSkipped;
+      if (node.kind === "connector") {
+        return own.some((e) => parseJson(varsByScope.get(e.elementInstanceKey)?.get("connectorOutcome") ?? "null") === "skipped");
+      }
+      return false;
+    };
     let state: DeliveryNodeState;
     if (incident) state = "failed";
     else if (escalation && escalation.reason !== "human") state = "escalated";
     else if (body.some((e) => e.state === "ACTIVE")) state = "active";
-    else if (body.some((e) => e.state === "COMPLETED")) state = "satisfied";
+    else if (body.some((e) => e.state === "COMPLETED")) state = completedAsSkipped() ? "skipped" : "satisfied";
     else if (body.some((e) => e.state === "TERMINATED")) state = "skipped";
     else state = input.instanceEnded ? "skipped" : "pending";
 
@@ -276,12 +321,27 @@ export function deriveNodeProgress(input: {
       activeElements: state === "active" || state === "escalated" || state === "failed" ? activeElements : [],
       boundFacts,
       lastProbe,
-      pollEvery: node.kind === "wait" ? (input.pollEveryByNode && Object.hasOwn(input.pollEveryByNode, node.id) ? input.pollEveryByNode[node.id] : null) : null,
+      ...pollCadence(node, input.pollEveryByNode, input.pollEveryDefaultedNodes),
       childRunKeys,
       escalation,
       incident,
     };
   });
+}
+
+/** A wait node's poll cadence (issue #1080): the seeded one — flagged `pollEveryDefaulted` when the seed
+ * records it as the runner's default — else, for a seed that lacks the node, the compiler's default.
+ * An unavailable seed (`byNode` undefined) leaves the cadence unknown (`null`, no flag). Non-wait
+ * nodes have none. */
+function pollCadence(
+  node: ResolvedNodeRef,
+  byNode: Readonly<Record<string, string>> | undefined,
+  defaulted: ReadonlySet<string> | undefined,
+): Pick<DeliveryNodeProgress, "pollEvery" | "pollEveryDefaulted"> {
+  if (node.kind !== "wait" || byNode === undefined) return { pollEvery: null };
+  const configured = Object.hasOwn(byNode, node.id) ? byNode[node.id] : undefined;
+  if (!configured) return { pollEvery: DEFAULT_PROBE_POLL_EVERY, pollEveryDefaulted: true };
+  return defaulted?.has(node.id) ? { pollEvery: configured, pollEveryDefaulted: true } : { pollEvery: configured };
 }
 
 /** Render the graph's mermaid diagram annotated with per-node state classes. */
@@ -299,21 +359,29 @@ export function renderProgressMermaid(diagram: string, nodes: readonly DeliveryN
   return `${lines.join("\n")}\n`;
 }
 
-/** The per-wait-node configured poll cadence, read from the run-root `nodeInputs` seed. */
-function pollEveryFromSeed(raw: string | undefined, nodes: readonly ResolvedNodeRef[]): Record<string, string> {
+/** The per-wait-node poll cadence (and which of those the runner defaulted), read from the run-root
+ * `nodeInputs` seed. `undefined` when the seed is unavailable or unparseable — cadence unknown. */
+export function pollEveryFromSeed(
+  raw: string | undefined,
+  nodes: readonly ResolvedNodeRef[],
+): { byNode: Record<string, string>; defaulted: Set<string> } | undefined {
   const out: Record<string, string> = {};
-  if (raw === undefined) return out;
+  const defaulted = new Set<string>();
+  if (raw === undefined) return undefined;
   const seed = parseJson(raw);
-  if (seed === null || typeof seed !== "object") return out;
+  if (seed === null || typeof seed !== "object") return undefined;
   for (const n of nodes) {
     if (n.kind !== "wait") continue;
     const entry: unknown = Reflect.get(seed, n.element) ?? Reflect.get(seed, n.id);
     if (entry !== null && typeof entry === "object") {
       const every: unknown = Reflect.get(entry, "probePollEvery");
-      if (typeof every === "string" && every !== "") Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+      if (typeof every === "string" && every !== "") {
+        Object.defineProperty(out, n.id, { value: every, enumerable: true, writable: true, configurable: true });
+        if (Reflect.get(entry, "probePollEveryDefaulted") === true) defaulted.add(n.id);
+      }
     }
   }
-  return out;
+  return { byNode: out, defaulted };
 }
 
 /** Load a run's per-node progress from the run row, its dispatched graph and engine truth. Null when no
@@ -361,6 +429,7 @@ export async function loadDeliveryGraphProgress(
   const nodeInputsVar = variables.find((v) => v.scopeKey === pik && v.name === "nodeInputs");
   // A truncated seed is a clipped preview: leave cadences unknown rather than parse partial JSON.
   const nodeInputs = nodeInputsVar?.isTruncated ? undefined : nodeInputsVar?.value;
+  const cadence = pollEveryFromSeed(nodeInputs, nodes);
   const progress = deriveNodeProgress({
     nodes,
     elements,
@@ -368,7 +437,8 @@ export async function loadDeliveryGraphProgress(
     userTasks,
     incidents,
     processInstanceKey: pik,
-    pollEveryByNode: pollEveryFromSeed(nodeInputs, nodes),
+    pollEveryByNode: cadence?.byNode,
+    pollEveryDefaultedNodes: cadence?.defaulted,
     instanceEnded: instanceState !== null && instanceState !== "ACTIVE",
   });
   return { ...base, instanceState, nodes: progress, mermaid: renderProgressMermaid(compiled.diagram, progress), truncated: read.truncated };
@@ -385,6 +455,22 @@ export async function loadDeliveryGraphProgress(
  */
 export const ENGINE_SEARCH_PAGE = 100;
 
+/** The calling node of a claim-gate child, from its `featureKey` (the step's node-qualified lock key
+ *  `<graphRunKey>:<element>:lock`, possibly JSON-encoded): the element when it is one of `claiming`, else
+ *  null. A single active claiming node is the fallback when the key is unreadable. */
+export function claimGateNodeElement(featureKey: unknown, claiming: ReadonlySet<string>): string | null {
+  let key = typeof featureKey === "string" ? featureKey : "";
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (typeof parsed === "string") key = parsed;
+  } catch {
+    // a raw (non-JSON) string value
+  }
+  const m = /:([^:]+):lock$/.exec(key);
+  if (m?.[1] !== undefined) return claiming.has(m[1]) ? m[1] : null;
+  return claiming.size === 1 ? [...claiming][0] ?? null : null;
+}
+
 /** At most this many engine searches are in flight at once for one progress request. */
 export const ENGINE_MAX_IN_FLIGHT = 8;
 /**
@@ -394,14 +480,54 @@ export const ENGINE_MAX_IN_FLIGHT = 8;
  * every further read answers empty and the result is flagged `truncated: true`.
  */
 export const ENGINE_MAX_CALLS = 200;
+/** Budget ceiling for the OPTIONAL per-node root fact reads: the rest stays reserved for the per-node reads after them. */
+export const ENGINE_ROOT_VARS_CEILING = ENGINE_MAX_CALLS - 50;
+/** Per-type budget for task-bearing child instances (claim / lock-drain / human), each costing
+ * {@link CHILD_READS} calls (attribution, task, incident), read {@link CHILD_BATCH} at a time (PR #1981 review). */
+export const CHILD_TYPE_BUDGET = 30;
+const CHILD_READS = 3;
+const CHILD_BATCH = 4;
 
 /** Inner elements of an agent/connector node whose scopes hold its node-local PR result / converge inputs. */
 const PR_SCOPE_SUFFIXES = ["_work", "_task"] as const;
 
 /** Descending engine-key order (keys are allocated monotonically; compared as BigInt, never as strings). */
+/** Issue #1812: the shared `wait-probe` cell's element ids → the caller node's `<el>` suffix, so a called
+ * child's loop/poll/last-attempt project exactly as the formerly-inlined `<el>_probeLoop`/`_task`/
+ * `_waitPoll`/`_lastAttempt` did. Elements not listed (start/end/boundary/gateway) are not projected. */
+/** The probe-result variables a `wait-probe` child's last attempt writes to its ROOT (its `probe-loop`
+ * seeds/outputs in `resources/processes/wait-probe.bpmn`), read by exact name. */
+export const WAIT_PROBE_RESULT_VARS: readonly string[] = [
+  "ready", "detail", "observed", "waitSkipped", "resolvedArtifact", "mergedSha", "prCount", "releasedTag", "closingPr",
+];
+export const WAIT_PROBE_ELEMENT_SUFFIX: Readonly<Record<string, string>> = {
+  "probe-loop": "_probeLoop",
+  probe: "_task",
+  "wait-poll": "_waitPoll",
+  "probe-last-attempt": "_lastAttempt",
+};
+
+/** The wait node a `wait-probe` child belongs to: its root `nodeElement` variable (a JSON string, as the
+ * engine reports it) when it names one of this graph's wait elements; else null (never guessed). */
+export function waitProbeNodeElement(nodeElement: unknown, waitEls: ReadonlySet<string>): string | null {
+  if (typeof nodeElement !== "string") return null;
+  let v: unknown = nodeElement;
+  try {
+    v = JSON.parse(nodeElement);
+  } catch {
+    // a raw (unquoted) value — use it verbatim
+  }
+  return typeof v === "string" && waitEls.has(v) ? v : null;
+}
+
 function byKeyDesc(a: ElementInstanceFact, b: ElementInstanceFact): number {
-  const ka = keyOrder(a.elementInstanceKey);
-  const kb = keyOrder(b.elementInstanceKey);
+  return compareKeysDesc(a.elementInstanceKey, b.elementInstanceKey);
+}
+
+/** Newest-first by numeric engine key; an unparseable key sorts last. */
+function compareKeysDesc(a: string, b: string): number {
+  const ka = keyOrder(a);
+  const kb = keyOrder(b);
   if (ka === null || kb === null) return ka === null ? (kb === null ? 0 : 1) : -1;
   return ka > kb ? -1 : ka < kb ? 1 : 0;
 }
@@ -416,8 +542,9 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
   let calls = 0;
   let inFlight = 0;
   const queue: (() => void)[] = [];
-  return async <T>(read: () => Promise<T[]>): Promise<T[]> => {
-    if (calls >= maxCalls) {
+  /** `ceiling` caps this read below the shared budget, so a bulk read class cannot starve later ones. */
+  const limited = async <T>(read: () => Promise<T[]>, ceiling: number = maxCalls): Promise<T[]> => {
+    if (calls >= Math.min(ceiling, maxCalls)) {
       onCap();
       return [];
     }
@@ -432,6 +559,8 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
       else inFlight--;
     }
   };
+  /** Calls issued so far (a refused read is not counted), for budget-aware callers. */
+  return Object.assign(limited, { used: (): number => calls });
 }
 
 /**
@@ -443,11 +572,13 @@ export function createReadLimiter(maxInFlight: number, maxCalls: number, onCap: 
 export async function fetchFullVariableValue(
   variableKey: string,
   /** `auth` defaults to the ONE engine auth provider (`app/engineAuth.ts`, issue #1122); `fetchImpl` is a test seam. */
-  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch } = {},
+  /** `restAddress` overrides the canonical engine address (a poll's explicit `EngineRest` context). */
+  opts: { auth?: EngineAuth; fetchImpl?: typeof fetch; restAddress?: string } = {},
 ): Promise<string | undefined> {
   try {
+    const base = (opts.restAddress ?? resolveEngineAddress().restAddress).replace(/\/+$/, "");
     const res = await engineFetch(
-      `${resolveEngineAddress().restAddress}/variables/${encodeURIComponent(variableKey)}`,
+      `${base}/variables/${encodeURIComponent(variableKey)}`,
       { signal: AbortSignal.timeout(10_000) },
       { auth: opts.auth, fetchImpl: opts.fetchImpl },
     );
@@ -487,11 +618,16 @@ export async function readEngineFacts(
     return rows;
   };
   // Root facts: one exact-name read per compiled `<element>_<fact>` (plus the PR fallbacks and the seed).
-  const rootNames = new Set<string>(["nodeInputs"]);
-  for (const n of nodes) {
-    for (const f of n.emits) rootNames.add(`${n.element}_${f.name}`);
-    if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) rootNames.add(`${n.element}_${f}`);
-  }
+  // PR #1981 review: CORE reads (the seed, every agent's published status, the PR facts) are issued ahead
+  // of the optional published facts, so a wide graph drops optional facts before it reports a completed
+  // skipped agent as `satisfied`.
+  const coreNames = new Set<string>(["nodeInputs"]);
+  const optionalNames = new Set<string>();
+  // Issue #1028: the agent's published status, so a completed skipped agent projects as `skipped`.
+  for (const n of nodes) if (n.kind === "agent") coreNames.add(agentStatusVar(n.element));
+  for (const n of nodes) if (n.kind === "agent" || n.kind === "connector") for (const f of ["pr", "prUrl"]) coreNames.add(`${n.element}_${f}`);
+  for (const n of nodes) for (const f of n.emits) if (!coreNames.has(`${n.element}_${f.name}`)) optionalNames.add(`${n.element}_${f.name}`);
+  const rootRead = (name: string, ceiling?: number) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name }), ceiling);
   // The engine may return keys as numbers despite the typed shape; normalise every key to a string so root
   // (`scopeKey === pik`) and node-local (`varsByScope.get(elementInstanceKey)`) lookups share one representation.
   const normEl = (e: ElementInstanceFact): ElementInstanceFact => ({ ...e, elementInstanceKey: String(e.elementInstanceKey) });
@@ -505,10 +641,9 @@ export async function readEngineFacts(
   const scopeVars = async (scopeKey: string) =>
     page(await limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey }))).map(normVar);
 
-  const [instances, activeElements, rootPages, userTasks, incidents] = await Promise.all([
+  const [instances, activeElements, userTasks, incidents] = await Promise.all([
     limited(() => engine.searchProcessInstances({ processInstanceKeys: [pik] })),
     limited(() => engine.searchElementInstances({ processInstanceKey: pik, state: "ACTIVE" })),
-    Promise.all([...rootNames].map((name) => limited(() => engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name })))),
     limited(() => engine.searchUserTasks({ processInstanceKey: pik, state: "CREATED" })),
     limited(() => engine.searchIncidents({ processInstanceKey: pik, state: "ACTIVE" })),
   ]);
@@ -522,7 +657,258 @@ export async function readEngineFacts(
       variables.set(`${v.scopeKey}\u0000${v.name}`, v);
     }
   };
-  for (const rows of rootPages) addVars(page(rows));
+
+  // Issue #1668 / PR #1792 review: an agent step's issue claim runs in a CHILD instance
+  // (`${ISSUE_CLAIM_GATE_PROCESS_ID}`, called from `<el>_claim`), so its lock-warning escalation and any
+  // incident are invisible to the graph-instance reads above. Read the active claim-gate children and
+  // attribute their tasks/incidents to the calling node (re-keyed onto `<el>_claim`).
+  const childUserTasks: UserTaskFact[] = [];
+  const childIncidents: IncidentFact[] = [];
+  // PR #1981 review: each task-bearing child type (claim / lock-drain / human) reads its children's
+  // COMPLETE lookups (attribution + task + incident) in small batches under its own share of the budget,
+  // so a burst of one type (e.g. 47 drain gates) cannot spend the calls every other type's open tasks need.
+  // Children past a type's share are deferred to {@link readChildOverflow}, which reads them with whatever
+  // request budget is left once every type had its share, so a share is a floor, never a cap.
+  const overflow: { keys: string[]; read: (ck: string) => Promise<void> }[] = [];
+  const readChildren = async <C extends { processInstanceKey: string | number }>(children: readonly C[], read: (ck: string) => Promise<void>) => {
+    const affordable = Math.floor(CHILD_TYPE_BUDGET / CHILD_READS);
+    const kept = children.slice(0, affordable);
+    if (children.length > affordable) overflow.push({ keys: children.slice(affordable).map((c) => String(c.processInstanceKey)), read });
+    for (let i = 0; i < kept.length; i += CHILD_BATCH) await Promise.all(kept.slice(i, i + CHILD_BATCH).map((c) => read(String(c.processInstanceKey))));
+  };
+  // Complete lookups only (all CHILD_READS calls fit), under a ceiling that still leaves every ESSENTIAL root
+  // read (the seed and each agent's status) its call below ENGINE_ROOT_VARS_CEILING; the speculative PR / PR
+  // URL fallbacks are spent AFTER the open tasks (PR #1981 review: reserving them starved an 11th human
+  // task). A child that cannot be read completely is dropped and flags the view truncated.
+  const essentialNames = 1 + nodes.filter((n) => n.kind === "agent").length;
+  const readChildOverflow = async () => {
+    const ceiling = ENGINE_ROOT_VARS_CEILING - essentialNames;
+    for (const { keys, read } of overflow) {
+      for (let i = 0; i < keys.length; ) {
+        const room = Math.floor((ceiling - limited.used()) / CHILD_READS);
+        if (room <= 0) {
+          truncated = true;
+          return;
+        }
+        const batch = keys.slice(i, i + Math.min(CHILD_BATCH, room));
+        await Promise.all(batch.map((ck) => read(ck)));
+        i += batch.length;
+      }
+    }
+  };
+  const agentEls = new Set(nodes.filter((n) => n.kind === "agent").map((n) => n.element));
+  const claiming = new Set(
+    page(activeElements)
+      .filter((e) => e.elementId.endsWith("_claim"))
+      .map((e) => e.elementId.slice(0, -"_claim".length))
+      .filter((el) => agentEls.has(el)),
+  );
+  if (claiming.size > 0) {
+    const children = await limited(() =>
+      engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: ISSUE_CLAIM_GATE_PROCESS_ID, state: "ACTIVE" }),
+    );
+    await readChildren(page(children), async (ck) => {
+        const fk = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "featureKey" })))[0];
+        const el = claimGateNodeElement(fk?.value, claiming);
+        if (el === null) return;
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_claim` });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_claim` });
+    });
+  }
+
+  // Issue #1362: an agent step whose repo-lock wait outlived its drain timeout parks in a CHILD
+  // `${LOCK_DRAIN_GATE_PROCESS_ID}` instance (called from `<el>_lockDrain`). Attribute its task/incident
+  // to the calling node through the gate's `nodeElement` input, re-keyed onto `<el>_lockDrain`. Discovered
+  // against the COMPLETE agent set (as the `_slaCell` children below), never the single-page active
+  // elements, so a busy graph cannot page a live `_lockDrain` out and drop its task.
+  if (agentEls.size > 0) {
+    const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: LOCK_DRAIN_GATE_PROCESS_ID, state: "ACTIVE" }));
+    await readChildren(page(children), async (ck) => {
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, agentEls);
+        // An active drain-gate child we cannot attribute may hold an open escalation: never drop it
+        // silently from a complete-looking view (PR #1981 review) — mark the view truncated instead.
+        if (el === null) {
+          truncated = true;
+          return;
+        }
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: `${el}_lockDrain` });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_lockDrain` });
+    });
+  }
+
+  // Issue #1916: a `human` node's task parks in a CHILD shared `delivery-human` cell (called from
+  // `<el>_humanCell`). Attribute each active child's task/incident to its node through the cell's
+  // `nodeElement` input, re-keyed onto the node's canonical task id so it reads exactly like an inlined one.
+  const humanEls = new Set(nodes.filter((n) => n.kind === "human").map((n) => n.element));
+  if (humanEls.size > 0) {
+    const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: DELIVERY_HUMAN_PROCESS_ID, state: "ACTIVE" }));
+    await readChildren(page(children), async (ck) => {
+        const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+        const el = waitProbeNodeElement(ne?.value, humanEls);
+        if (el === null) return;
+        const [tasks, incs] = await Promise.all([
+          limited(() => engine.searchUserTasks({ processInstanceKey: ck, state: "CREATED" })),
+          limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+        ]);
+        for (const t of page(tasks)) childUserTasks.push({ ...t, elementId: deliveryHumanNodeTaskId(el) });
+        for (const i of page(incs)) childIncidents.push({ ...i, elementId: `${el}_humanCell` });
+    });
+  }
+
+  await readChildOverflow();
+
+  // The root facts, after every child task read and core-first (PR #1981 review): the limiter counts calls
+  // in issue order, so the seed, statuses and PR facts are spent before any optional published fact.
+  for (const rows of await Promise.all([...coreNames, ...optionalNames].map((name) => rootRead(name, ENGINE_ROOT_VARS_CEILING)))) addVars(page(rows));
+
+  // PR #1849 review (issue #1814): an agent node's work-SLA check runs in a CHILD `agent-work-sla`
+  // instance called from `<el>_slaCell`, so an incident on its `sla-check` is invisible to the reads
+  // above. Read the ACTIVE children (an incident only lives on an active instance), attribute each to its
+  // caller by its root `nodeElement`, and re-key the incident onto `<el>_slaCell` so the node fails.
+  // PR #1849 review: attribute against the COMPLETE agent set, not the (single-page) ACTIVE `_slaCell`
+  // elements — a parallel graph can page a live `_slaCell` out, which would drop its child incident.
+  // PR #1907 review (issue #1813): the same holds for an agent node's converge/merge enrollment, a CHILD
+  // `converge-cell` instance called from `<el>_enroll` — its incident is re-keyed onto `<el>_enroll`.
+  // Issue #1815: a connector node's dispatch / hand-off runs in a CHILD `delivery-connector` instance
+  // called from `<el>_task` / `<el>_hoUnlock` — its incident is re-keyed onto `<el>_task` so the node fails.
+  const connectorEls = new Set(nodes.filter((n) => n.kind === "connector").map((n) => n.element));
+  const nodeChildCells: readonly (readonly [string, string, ReadonlySet<string>])[] = [
+    [AGENT_WORK_SLA_PROCESS_ID, "_slaCell", agentEls],
+    [CONVERGE_CELL_PROCESS_ID, "_enroll", agentEls],
+    [DELIVERY_CONNECTOR_PROCESS_ID, "_task", connectorEls],
+  ];
+    await Promise.all(
+      nodeChildCells.filter(([, , els]) => els.size > 0).map(async ([processDefinitionId, suffix, callerEls]) => {
+        const children = await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId, state: "ACTIVE" }));
+        await Promise.all(
+          page(children).map(async (child) => {
+            const ck = String(child.processInstanceKey);
+            const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+            const el = waitProbeNodeElement(ne?.value, callerEls);
+            if (el === null) return;
+            for (const i of page(await limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })))) {
+              childIncidents.push({ ...i, elementId: `${el}${suffix}` });
+            }
+          }),
+        );
+      }),
+    );
+
+  // Issue #1812: the `wait-probe` children (one per `<el>_probeLoop` call; a re-armed wait calls it again).
+  // Each child names its caller node in its root `nodeElement` variable. Polls loop inside the child's
+  // ONE `probe-loop` subProcess (seeded `ready`/`detail`/`observed`), and the boundary last attempt writes
+  // its result to the child ROOT — re-scoped here onto the re-keyed `<el>_lastAttempt` instance.
+  // A re-armed wait leaves one child per generation and the NEWEST one wins: walk newest-first (numeric
+  // key), keep the first child per node, and stop once every wait node is attributed.
+  const attribute = async (rows: readonly { processInstanceKey: string | number }[], byNode: Map<string, string>, waitEls: ReadonlySet<string>) => {
+    const ordered = rows.map((r) => String(r.processInstanceKey)).sort((a, b) => compareKeysDesc(a, b));
+    for (const ck of ordered) {
+      if (byNode.size === waitEls.size) break;
+      const ne = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "nodeElement" })))[0];
+      const el = waitProbeNodeElement(ne?.value, waitEls);
+      if (el !== null && !byNode.has(el)) byNode.set(el, ck);
+    }
+  };
+  // The node's `<el>_probeLoop` instances on the parent (the ACTIVE one while live, else every one), read
+  // ONCE and shared by the node loop below and by discovery: a node with none has never called its
+  // probe child, so historical discovery must not spend calls looking for it.
+  const waitEls = new Set(nodes.filter((n) => n.kind === "wait").map((n) => n.element));
+  const probeLoopsByNode = new Map<string, Promise<ElementInstanceFact[]>>();
+  const probeLoopsOf = (el: string): Promise<ElementInstanceFact[]> => {
+    let p = probeLoopsByNode.get(el);
+    if (p === undefined) {
+      p = (async () => {
+        const active = await elementSearch(`${el}_probeLoop`, "ACTIVE");
+        return active.length > 0 ? active : await elementSearch(`${el}_probeLoop`);
+      })();
+      probeLoopsByNode.set(el, p);
+    }
+    return p;
+  };
+  // PR #1839 review: the ACTIVE children are read FIRST and on their own, so a history of >1 page of
+  // completed generations can never page the live child (its probe result and incidents) out.
+  const liveProbeChildren = (async () => {
+    const byNode = new Map<string, string>();
+    if (waitEls.size === 0) return byNode;
+    const live = page(
+      await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID, state: "ACTIVE" })),
+    );
+    await attribute(live, byNode, waitEls);
+    return byNode;
+  })();
+  // PR #1839 review: historical discovery runs only AFTER the live read, only for wait nodes that have
+  // actually called their probe child (an executed `<el>_probeLoop`) and have no live child — so a
+  // not-yet-started downstream wait never forces a scan of every historical child, and the live
+  // children's facts are never starved of the shared call budget by history lookups.
+  let historyProbeChildren: Promise<Map<string, string>> | undefined;
+  const historyFor = (): Promise<Map<string, string>> => {
+    historyProbeChildren ??= (async () => {
+      const live = await liveProbeChildren;
+      const executed = await Promise.all([...waitEls].map(async (el) => ((await probeLoopsOf(el)).length > 0 ? el : null)));
+      const targets = new Set(executed.filter((el): el is string => el !== null && !live.has(el)));
+      const byNode = new Map<string, string>();
+      if (targets.size === 0) return byNode;
+      const rows = page(await limited(() => engine.searchProcessInstances({ parentProcessInstanceKey: pik, processDefinitionId: WAIT_PROBE_PROCESS_ID })));
+      await attribute(rows, byNode, targets);
+      return byNode;
+    })();
+    return historyProbeChildren;
+  };
+  // PR #1839 review: discovery is awaited only after later parent reads, so mark it handled NOW — a
+  // rejection meanwhile would otherwise be an unhandled rejection that can terminate the host. The
+  // original promise still rejects for its awaiter, so the error still reaches the caller.
+  liveProbeChildren.catch(() => undefined);
+  const probeChildOf = async (el: string): Promise<string | undefined> => {
+    const live = (await liveProbeChildren).get(el);
+    if (live !== undefined) return live;
+    if ((await probeLoopsOf(el)).length === 0) return undefined;
+    return (await historyFor()).get(el);
+  };
+  const readWaitProbeChildren = async (el: string) => {
+    const ck = await probeChildOf(el);
+    if (ck !== undefined) {
+      // PR #1839 review: never one unfiltered (paged) history read — every poll adds probe/gateway/timer
+      // rows, so a long wait would page its loop or last attempt out. Read the ACTIVE elements, plus the
+      // two singleton scopes (`probe-loop`, `probe-last-attempt`) by exact element id.
+      const [active, loops, lasts, incs] = await Promise.all([
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, state: "ACTIVE" })),
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, elementId: "probe-loop" })),
+        limited(() => engine.searchElementInstances({ processInstanceKey: ck, elementId: "probe-last-attempt" })),
+        limited(() => engine.searchIncidents({ processInstanceKey: ck, state: "ACTIVE" })),
+      ]);
+      const rekeyed = [...page(active), ...page(loops), ...page(lasts)]
+        .map(normEl)
+        .flatMap((e) => {
+          const suffix = WAIT_PROBE_ELEMENT_SUFFIX[e.elementId];
+          return suffix === undefined ? [] : [{ ...e, elementId: `${el}${suffix}` }];
+        });
+      for (const e of rekeyed) setEl(e);
+      const loop = rekeyed.filter((e) => e.elementId === `${el}_probeLoop`).sort(byKeyDesc)[0];
+      if (loop !== undefined) addVars(page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: loop.elementInstanceKey }))));
+      const last = rekeyed.filter((e) => e.elementId === `${el}_lastAttempt`).sort(byKeyDesc)[0];
+      if (last !== undefined) {
+        // PR #1839 review: read the final-attempt result BY NAME — an unfiltered child-root read also
+        // returns the graph variables the call activity propagates, which can page these out.
+        const rootPages = await Promise.all(
+          WAIT_PROBE_RESULT_VARS.map((name) => limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name }))),
+        );
+        addVars(rootPages.flatMap((rows) => page(rows)).map((v) => ({ ...v, scopeKey: last.elementInstanceKey })));
+      }
+      for (const i of page(incs)) {
+        const suffix = i.elementId === undefined ? undefined : WAIT_PROBE_ELEMENT_SUFFIX[i.elementId];
+        childIncidents.push({ ...i, elementId: `${el}${suffix ?? "_probeLoop"}` });
+      }
+    }
+  };
 
   // Node-owned scopes are read by SCOPE KEY of the node's own element instances — never by a process-wide
   // name search, which other nodes' same-named variables would overflow past one page.
@@ -531,12 +917,13 @@ export async function readEngineFacts(
       const bodies = await elementSearch(n.element);
       for (const e of bodies) setEl(e);
       if (n.kind === "wait") {
-        // A wait node has ONE `<el>_probeLoop` subProcess instance; polls loop INSIDE it (`_task` →
-        // `_gw` → `_waitPoll` → `_task`), and the compiler seeds `ready`/`detail`/`observed` to null on
-        // that probeLoop, so every poll OVERWRITES the latest result in that single scope. Read it: the
-        // ACTIVE instance while the wait is live, else the newest (completed/terminated) one.
-        const active = await elementSearch(`${n.element}_probeLoop`, "ACTIVE");
-        const loops = active.length > 0 ? active : await elementSearch(`${n.element}_probeLoop`);
+        // Issue #1812: a wait node's probe loop + last attempt run in a CHILD `wait-probe` instance called
+        // from `<el>_probeLoop`. Read the node's children and re-key their elements onto the node's
+        // `<el>_*` ids, so the derivation attributes them exactly as it did the inline body.
+        // A run compiled before #1812 still INLINES the body: one `<el>_probeLoop` subProcess whose polls
+        // loop inside it (`_task` → `_gw` → `_waitPoll` → `_task`), each overwriting the null-seeded
+        // `ready`/`detail`/`observed` there. Read it: the ACTIVE instance while live, else the newest.
+        const loops = await probeLoopsOf(n.element);
         const loop = [...loops].sort(byKeyDesc)[0];
         if (loop !== undefined) {
           setEl(loop);
@@ -544,6 +931,7 @@ export async function readEngineFacts(
         }
         for (const e of await elementSearch(`${n.element}_lastAttempt`)) setEl(e);
         for (const e of bodies) addVars(await scopeVars(e.elementInstanceKey));
+        await readWaitProbeChildren(n.element);
       } else if (n.kind === "agent" || n.kind === "connector") {
         const inner = await Promise.all(PR_SCOPE_SUFFIXES.map((s) => elementSearch(`${n.element}${s}`)));
         for (const e of [...bodies, ...inner.flat()]) {
@@ -578,8 +966,8 @@ export async function readEngineFacts(
     instances,
     elements: [...elements.values()],
     variables: [...variables.values()],
-    userTasks: page(userTasks),
-    incidents: page(incidents),
+    userTasks: [...page(userTasks), ...childUserTasks],
+    incidents: [...page(incidents), ...childIncidents],
     truncated,
   };
 }

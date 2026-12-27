@@ -1,7 +1,7 @@
 // Guard for issue #1049: @nanobpm/engine-wasm must be pinned EXACTLY.
 //
 // A caret range let engine-wasm 0.11.2 (a semantics change) slip in without a
-// Renovate PR, so nwf's engine-backed tests never ran against the engine merlin
+// Renovate PR, so nwf's engine-backed tests never ran against the engine production
 // used (#1045). renovate.json pins it (rangeStrategy "pin") so every engine
 // release opens a PR whose CI is the compatibility check. This test keeps the
 // devDependencies entry exact and the overrides entry equal to it.

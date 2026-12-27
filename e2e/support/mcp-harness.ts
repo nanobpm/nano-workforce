@@ -57,10 +57,10 @@
 // The handshake, session management and teardown are OWNED HERE. A slice adds a `test(...)`, not a
 // second transport.
 
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 /** The app root (repo root — a sibling of this `e2e/support/` dir). */
 const APP_ROOT = resolve(import.meta.dirname, "..", "..");
@@ -173,7 +173,7 @@ const PROTOCOL_VERSION = "2025-06-18";
  * After this the returned harness is ready for `listTools()` / `callTool(...)`.
  */
 export async function bootMcpHarness(opts: BootMcpHarnessOptions = {}): Promise<McpHarness> {
-  const dbDir = mkdtempSync(join(tmpdir(), "nwf-mcp-e2e-"));
+  const dbDir = testTmpDir("nwf-mcp-e2e-");
   const env: Record<string, string> = {
     NANO_APP_DB_URL: `file:${join(dbDir, "app.db")}`,
     // Hermetic: never reach GitHub. `pr` probes/connectors are not exercised by the surface harness.
@@ -187,7 +187,7 @@ export async function bootMcpHarness(opts: BootMcpHarnessOptions = {}): Promise<
 
   let app: TestApp;
   try {
-    app = await bootTestApp(APP_ROOT, { env });
+    app = await bootPreMigrated(APP_ROOT, { env });
   } catch (err) {
     rmSync(dbDir, { recursive: true, force: true });
     throw err;

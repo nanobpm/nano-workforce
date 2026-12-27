@@ -14,12 +14,12 @@
 //     parallel human node does NOT falsely resolve the wait (the node polls its OWN target — there is no
 //     shared message correlation an unrelated event could trip, inheriting #274/S2); the wait stays
 //     parked until its bounded budget elapses, then escalates (bounded → escalate, never wedged).
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { connectorDedupeKey, deliveryConnectorDispatches, dispatchConnector } from "../app/deliveryConnector.ts";
 import type { CommandResult } from "../app/readiness.ts";
 import { prViewCommand } from "../app/readiness.ts";
@@ -27,9 +27,10 @@ import connectorHandler, { readConnectorInput } from "../workers/delivery-connec
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
 import { __setProbeExecForTest } from "../workers/readiness-probe/worker.ts";
 import { prepareDeliveryGraph, runDeliveryGraph } from "../app/deliveryRunner.ts";
-import { isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
+import { DELIVERY_HUMAN_ELEMENT, isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
 import { deliveryNodeActivationJobType, recordAgentJobObservation } from "../app/agentActivationLedger.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
+import { showJobLeased } from "./support/lease.ts";
 import { deterministicProbeSeam } from "./support/probe-exec.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -45,6 +46,14 @@ function takenFlows(app: TestApp): string[] {
   return flows
     .filter((f): f is TakenFlow => typeof f === "object" && f !== null && "from" in f && "to" in f)
     .map((f) => `${f.from}->${f.to}`);
+}
+
+/** The `delivery-connector.bpmn` child process (a connector node's call activity) has its own `End`;
+ * `takenSequenceFlows` is engine-GLOBAL, so its `connect->End` / `handoff->End` must not count as the
+ * GRAPH reaching End. */
+const CONNECTOR_CHILD_END_FLOWS = new Set(["connect->End", "handoff->End"]);
+function reachedGraphEnd(app: TestApp): boolean {
+  return takenFlows(app).some((f) => f.endsWith("->End") && !CONNECTOR_CHILD_END_FLOWS.has(f));
 }
 
 /** Read the re-parked `__esc` escalation user task after a resume. The resume-validation gateway's
@@ -66,7 +75,8 @@ async function waitForEsc(app: TestApp): Promise<{ userTaskKey: string; elementI
  * poller to read), so nothing populates that ledger here — a test that parks an agent job and advances
  * the clock past its SLA would otherwise park FOREVER (every check correctly reports "activation
  * unknown → not expired"). This helper plays the poller's role for a timeout-escalation scenario: it
- * records the watched task's single live job as ACTIVATED, so the next SLA check sees the budget
+ * shows the watched task's single live job as leased on the engine (issue #891: a job the engine reports as
+ * queued is never cancelled) and records it as ACTIVATED on the ledger, so the next SLA check sees the budget
  * elapsed since activation and fires the escalation. Call it AFTER `settle()` (the job exists) and
  * BEFORE the `advanceTime` that should fire the escalation. */
 async function activateParkedAgentJob(app: TestApp, processInstanceKey: string, jobType: string): Promise<void> {
@@ -78,6 +88,7 @@ async function activateParkedAgentJob(app: TestApp, processInstanceKey: string, 
   // `activated_at` against the engine's virtual now, so a wall-clock stamp here would be decades
   // "in the future" and the budget would never elapse.
   const now = new Date(app.engine.now).toISOString();
+  showJobLeased(app, jobs[0].jobKey, "e2e-activation-seed");
   await recordAgentJobObservation(app.db, {
     processInstanceKey,
     jobType: deliveryNodeActivationJobType(jobType, el),
@@ -101,14 +112,14 @@ async function advanceUntilEscalated(app: TestApp, maxMs: number): Promise<void>
 
 /** Boot a fresh app per scenario (the WASM engine's taken-flow snapshot is engine-global cumulative). */
 async function boot(dir: string): Promise<TestApp> {
-  return bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  return bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
 }
 
 describe("delivery-graph runner — engine-native execution (S4)", () => {
   const dirs: string[] = [];
   const apps: TestApp[] = [];
   const freshDir = (): string => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-delivery-e2e-"));
+    const d = testTmpDir("nwf-delivery-e2e-");
     dirs.push(d);
     return d;
   };
@@ -192,7 +203,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
 
     // The human node scheduled its per-node user task (the isDeliveryHumanElement convention id).
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
-    const human = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId));
+    const human = open.find((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
     assert.ok(human, `a human user task is open, got ${JSON.stringify(open.map((t) => t.elementId))}`);
 
     // Before the human completes, the connector has NOT fired — the fan-in edge from `h` gates it.
@@ -342,7 +353,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // The agent job fired and COMPLETED — but the node did NOT succeed: it parked on its producer
     // contract escalation, the graph never reached End, and the downstream connector never fired on null.
     assert.equal(agentFired, 1, "the agent node's job fired and completed");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the broken producer did NOT thread its result to End");
+    assert.ok(!reachedGraphEnd(app), "the broken producer did NOT thread its result to End");
     assert.equal(connectorFired, 0, "the downstream connector never fired on a null required emit");
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
     const contract = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract"));
@@ -507,7 +518,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     const contract = createdTasks.find((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract"));
     assert.ok(contract, `a stale adopted PR (pushed:false, no goalMet) must escalate, got ${JSON.stringify(createdTasks.map((t) => t.elementId))}`);
     assert.equal(connectorFired, 0, "the unmet goal never threads downstream");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the node did NOT complete the graph");
+    assert.ok(!reachedGraphEnd(app), "the node did NOT complete the graph");
   });
 
   test("#1014 adopt guard (fail closed): an adoption with `pushed` OMITTED and no goalMet escalates AT the node", async () => {
@@ -579,7 +590,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.settle();
     const createdTasks = await app.engine.searchUserTasks({ state: "CREATED" });
     assert.ok(createdTasks.some((t) => t.elementId?.startsWith("delivery-human-task__") && t.elementId?.endsWith("__contract")), "goalMet:false must escalate even with an affirmative push");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the unmet goal never reaches End");
+    assert.ok(!reachedGraphEnd(app), "the unmet goal never reaches End");
     assert.equal(connectorFired, 0, "the unmet goal never threads downstream");
   });
 
@@ -613,7 +624,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
 
     // Complete the UNRELATED human node — an upstream event with no edge to the wait.
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
-    const side = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId));
+    const side = open.find((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
     assert.ok(side, "the unrelated human task is open");
     await app.engine.completeUserTask(side.userTaskKey, { value: "done", humanOutcome: "completed" });
     await app.settle();
@@ -622,7 +633,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // not trip it: the graph never reaches End (the wait never released its "ready" branch). Instead the
     // wait is BOUNDED — its poll budget elapses and it escalates onto a human-completable task, parking
     // for a human rather than silently wedging or falsely resolving.
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "the wait branch never falsely resolves to End");
+    assert.ok(!reachedGraphEnd(app), "the wait branch never falsely resolves to End");
     await app.advanceTime(2_100);
     const esc = (await app.engine.searchUserTasks({ state: "CREATED" })).filter((t) => t.elementId !== undefined && isDeliveryEscalationTwin(t.elementId));
     assert.ok(
@@ -758,7 +769,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.engine.completeUserTask(esc.userTaskKey, { humanOutcome: "completed" });
     await app.settle();
     assert.equal(connectorFired, 0, "a value-less resume never fires the downstream connector");
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "a value-less resume never reaches End");
+    assert.ok(!reachedGraphEnd(app), "a value-less resume never reaches End");
     const reparked = await waitForEsc(app);
     assert.ok(reparked, "the invalid resume loops back onto a fresh escalation task (fail closed)");
 
@@ -1057,12 +1068,45 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     // to null, the compiler writes a literal `null` into the wait probe's `target` (it does NOT preserve
     // the authored `up.cmd` fact-reference), so the worker receives a null target → fails closed → the
     // gate NEVER resolves to ready.
-    assert.ok(!takenFlows(app).some((f) => f.endsWith("->End")), "a gate with a null target must NOT pass through to End");
+    assert.ok(!reachedGraphEnd(app), "a gate with a null target must NOT pass through to End");
 
     // Bounded, not wedged: the gate escalates once its poll budget elapses.
     await app.advanceTime(2_100);
     const esc = (await app.engine.searchUserTasks({ state: "CREATED" })).filter((t) => t.elementId?.includes("__esc"));
     assert.ok(esc.length >= 1, `the unresolved-target gate escalates (bounded), got ${JSON.stringify((await app.engine.searchUserTasks({ state: "CREATED" })).map((t) => t.elementId))}`);
+  });
+
+  test("#1028 a SKIPPED agent (no PR) lets its converge-merge connector and pr wait complete as skipped — no incident, no escalation, the run ends", async () => {
+    const app = track(await boot(freshDir()));
+
+    // A real delivery-run shape: the agent's idempotency preflight found the work already done,
+    // so it reports `status: "skipped"` and opens no PR. The REAL connector and readiness-probe workers
+    // (manifest-registered) must treat the skipped producer's null `pr` as "nothing to do" — not fail
+    // closed into a JOB_NO_RETRIES incident, nor poll a null target until the gate times out.
+    await app.engine.registerWorker("senior:demo", async () => ({ status: "skipped", summary: "already fixed on main", pr: null }));
+
+    const graph: DeliveryGraph = {
+      name: "e2e skipped agent",
+      nodes: [
+        { id: "open-1", kind: "agent", agent: { jobType: "senior:demo" }, emits: [{ name: "pr", type: "pr" }] },
+        { id: "land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "open-1.pr" } } },
+        { id: "merged", kind: "wait", wait: { kind: "pr", target: "open-1.pr", match: { prState: "merged" }, poll: { everyMs: 5, backoff: "fixed" } } },
+      ],
+      edges: [
+        { from: "open-1.pr", to: "land" },
+        { from: "open-1.pr", to: "merged" },
+        { from: "land", to: "merged" },
+      ],
+    };
+
+    const run = await runDeliveryGraph(app.engine, graph, { probeTimeout: "PT2S", probePollEvery: "PT1S", escalationSlaTimeout: "PT1H", repoless: true });
+    assert.ok(run.ok, `graph should deploy + run, got ${JSON.stringify(run)}`);
+    await app.settle();
+
+    const tasks = await app.engine.searchUserTasks({ state: "CREATED" });
+    assert.deepEqual(tasks.map((t) => t.elementId), [], "no escalation for a skipped producer's downstream nodes");
+    assert.ok(takenFlows(app).some((f) => f.endsWith("->End")), "the run ends normally");
+    assert.equal((await deliveryConnectorDispatches(app.db).all()).length, 0, "the skipped connector enrolled nothing");
   });
 
   test("#1016 the REAL SLA check measures elapsed work on the injected clock: within budget it does NOT escalate", async () => {
@@ -1203,7 +1247,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test("#962 the converge+merge policy LOWERS to a real enrollment: the node's PR is enrolled with merge requested, no explicit connector authored", async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
+    // The production `staged-dfc122d107e9f86e` wedge: a `converge: true, merge: true` agent node completed
     // and bound its `pr`, yet NOTHING enrolled the PR — the flags validated but were never lowered into
     // a convergence enrollment. The fix lowers them to an in-body `pr.delivery-connector` task seated
     // after the producer-contract gate, driving the SAME dispatch path an authored `connector[
@@ -1277,7 +1321,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
   test(`#1029 an agent node with converge+merge and NO declared emits threads its job's pr (${label}) to the enrollment`, async () => {
     const app = track(await boot(freshDir()));
 
-    // The merlin graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
+    // The production graph ea02c3162926 wedge: five `converge: true, merge: true` agent nodes with NO
     // explicit `emits` opened PRs, yet every enroll step bound `pr: null` — the job result stayed
     // task-local because the agent task carries an output mapping (the contract gate), and the implied
     // `pr` was never propagated to the node scope the enrollment reads.
@@ -1708,7 +1752,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.engine.registerWorker(
       "pr.delivery-connector",
       async (job) => await connectorHandler(job as never, { data: app.db, engine: app.engine, log } as never),
-      { fetchVariables: ["boundFacts", "target", "dedupeKey", "payload", "autoResolveEscalations"] },
+      { fetchVariables: ["boundFacts", "target", "dedupeKey", "payload", "autoResolveEscalations", "deliveryRunKey"] },
     );
     const graph: DeliveryGraph = {
       name: "e2e real enrollment",
@@ -1725,7 +1769,7 @@ describe("delivery-graph runner — engine-native execution (S4)", () => {
     await app.settle();
     // The handler is async past the engine's settle fixpoint (submitPr awaits); drain until the node
     // completes through its enrollment (bounded).
-    for (let i = 0; i < 250 && !takenFlows(app).some((f) => f.endsWith("->End")); i++) {
+    for (let i = 0; i < 250 && !reachedGraphEnd(app); i++) {
       await new Promise((r) => setTimeout(r, 20));
       await app.settle();
     }

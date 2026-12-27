@@ -19,8 +19,12 @@
 // terminated PR classifies on ENGINE TRUTH — exactly as `feature_read_model` reads
 // `feature_runs__tracking`.
 
-import { defineReadModel, type Expr, type ReadModel } from "@nanobpm/urban";
+import { caseWhen, col, defineReadModel, type Expr, isNotNull, type ReadModel, when } from "@nanobpm/urban";
 import { deriveAckOpenExpr, deriveListBucketExpr } from "./listBucket.ts";
+import { cancellationProvenance, cancelledStatusExpr, runCancellationLookup } from "./runTerminal.ts";
+
+/** The operator-cancel lookup alias (issue #995) over the ONE shared cancellation rollup. */
+export const CANCELLATION_LOOKUP = "cx";
 
 /** The read model's VIEW name — the single source of truth for the table an operation queries when it
  * must gate on the folded/effective status (e.g. `acknowledgePr`, issue #652) rather than re-derive
@@ -60,7 +64,7 @@ const ackOpen: Expr = deriveAckOpenExpr(EFFECTIVE_STATUS_COLUMN, PR_TERMINAL_STA
 
 /** The keys of {@link pullRequestReadModel}'s DERIVED columns, in the order the migration emits them.
  * Base columns are identity pass-throughs (not derivations) and are listed in the migration directly. */
-export const PULL_REQUEST_READ_MODEL_DERIVED = ["list_bucket", "ack_open"] as const;
+export const PULL_REQUEST_READ_MODEL_DERIVED = ["list_bucket", "ack_open", "status", "cancelled_by", "cancelled_at", "cancel_reason"] as const;
 export type PullRequestReadModelDerivedColumn = (typeof PULL_REQUEST_READ_MODEL_DERIVED)[number];
 
 /**
@@ -74,8 +78,13 @@ export const pullRequestReadModel: ReadModel = defineReadModel({
   name: PULL_REQUEST_READ_MODEL_NAME,
   baseTable: PULL_REQUEST_READ_MODEL_BASE_TABLE,
   selectBaseColumns: false,
+  lookups: [runCancellationLookup(CANCELLATION_LOOKUP)],
   derive: {
     list_bucket: listBucket,
     ack_open: ackOpen,
+    // The rendered PR status (issue #995): the merge-aware terminal-folded status (falling back to the
+    // base row, as before), with an operator cancel promoted to `cancelled` (app/runTerminal.ts).
+    status: cancelledStatusExpr(caseWhen([when(isNotNull(col(EFFECTIVE_STATUS_COLUMN)), col(EFFECTIVE_STATUS_COLUMN))], col("status")), CANCELLATION_LOOKUP),
+    ...cancellationProvenance(CANCELLATION_LOOKUP),
   },
 });

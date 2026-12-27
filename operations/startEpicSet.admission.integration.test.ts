@@ -504,7 +504,7 @@ function makeSqliteApp(
     db.prepare("INSERT INTO plans (plan_key, repo, base_branch, status) VALUES (?, ?, ?, ?)")
       .run(p.plan_key, p.repo, p.base_branch, p.status);
   }
-  for (const f of ["041_inter_epic_plan_deps.sql", "045_epic_set_admission_staging.sql", "124_admitted_epics_auto_resolve.sql"]) {
+  for (const f of ["041_inter_epic_plan_deps.sql", "045_epic_set_admission_staging.sql", "124_admitted_epics_auto_resolve.sql", "217_admitted_epics_auto_resolve_source.sql"]) {
     db.exec(readFileSync(fileURLToPath(new URL(`../db/migrations/${f}`, import.meta.url)), "utf8"));
   }
   const q = (id: string) => `"${id.replace(/"/g, '""')}"`;

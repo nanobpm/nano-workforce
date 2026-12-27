@@ -87,3 +87,63 @@ test("resolveAgentSla ignores labels that name inherited Object properties (PR #
   }
   assert.deepEqual(resolveAgentSla({ labels: ["constructor", "size:large"] }), { timeout: "PT4H", source: "label:size:large" });
 });
+
+// Issue #1336: per-job-type default — explicit > label > per-type > global, and the cap.
+test("per-type: senior:feature gets its own default; other job types keep the global one", async () => {
+  const { agentSlaForJobType, DEFAULT_FEATURE_AGENT_SLA_TIMEOUT, featureAgentSlaTimeout } = await import("./agentSla.ts");
+  const types = { "senior:feature": "PT3H" };
+  assert.equal(DEFAULT_FEATURE_AGENT_SLA_TIMEOUT, "PT6H");
+  assert.deepEqual(resolveAgentSla({ jobType: "senior:feature", typeDefaults: types }), { timeout: "PT3H", source: "type:senior:feature" });
+  assert.deepEqual(resolveAgentSla({ jobType: "senior:review", typeDefaults: types }), { timeout: AGENT_SLA_TIMEOUT, source: "default" });
+  assert.deepEqual(resolveAgentSla({ labels: ["size:large"], jobType: "senior:feature", typeDefaults: types }), { timeout: "PT4H", source: "label:size:large" });
+  assert.deepEqual(resolveAgentSla({ explicit: "PT1H", jobType: "senior:feature", typeDefaults: types }), { timeout: "PT1H", source: "explicit" });
+  // Prototype keys never resolve as a job type.
+  assert.equal(resolveAgentSla({ jobType: "constructor", typeDefaults: types }).source, "default");
+  // Deriving the implement budget from a resolved run.
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT2H", source: "default" }, "senior:feature", types), { timeout: "PT3H", source: "type:senior:feature" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT5H", source: "explicit" }, "senior:feature", types), { timeout: "PT5H", source: "explicit" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT4H", source: "label:size:large" }, "senior:feature", types), { timeout: "PT4H", source: "label:size:large" });
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT2H", source: "default" }, "senior:merge", types), { timeout: "PT2H", source: "default" });
+  // Env validation: valid wins; malformed, zero and above-cap fall back to the default.
+  assert.equal(featureAgentSlaTimeout(" pt5h "), "PT5H");
+  for (const bad of [undefined, "", "garbage", "PT0S", "PT9H"]) assert.equal(featureAgentSlaTimeout(bad), "PT6H", String(bad));
+  assert.match(describeAgentSlaSource("type:senior:feature"), /senior:feature job-type default \(type:senior:feature\)/);
+});
+
+// Issue #891: ceilings per job type; a size label only ever adds room.
+test("#891 NANO_PR_AGENT_CEILINGS: valid entries apply, malformed ones are ignored", async () => {
+  const { parseAgentCeilings } = await import("./agentSla.ts");
+  assert.deepEqual({ ...parseAgentCeilings("senior:plan=PT3H, senior:pr-review=pt90m") }, { "senior:plan": "PT3H", "senior:pr-review": "PT90M" });
+  assert.deepEqual({ ...parseAgentCeilings("senior:plan, =PT1H, a=soon, b=PT0S, c=PT9H, d=PT1H") }, { d: "PT1H" });
+  assert.deepEqual({ ...parseAgentCeilings(undefined) }, {});
+});
+
+test("#891 a size label never shortens the job type's own ceiling; an explicit limit may", async () => {
+  const { agentSlaForJobType } = await import("./agentSla.ts");
+  const types = { "senior:feature": "PT6H" };
+  const typed = { timeout: "PT6H", source: "type:senior:feature" };
+  assert.deepEqual(resolveAgentSla({ labels: ["size:large"], jobType: "senior:feature", typeDefaults: types }), typed);
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT4H", source: "label:size:large" }, "senior:feature", types), typed);
+  assert.deepEqual(agentSlaForJobType({ timeout: "PT4H", source: "explicit" }, "senior:feature", types), { timeout: "PT4H", source: "explicit" });
+});
+
+test("#891 a raised default reaches runs in flight; explicit and longer limits stand", async () => {
+  const { currentCeiling, featureAgentSlaTimeout } = await import("./agentSla.ts");
+  const live = featureAgentSlaTimeout(process.env.NANO_PR_AGENT_SLA_TIMEOUT_FEATURE);
+  assert.equal(currentCeiling("PT1H", "type:senior:feature", "senior:feature"), live);
+  assert.equal(currentCeiling("PT9H", "type:senior:feature", "senior:feature", { "senior:feature": "PT6H" }), "PT9H");
+  assert.equal(currentCeiling("PT1H", "explicit", "senior:feature"), "PT1H");
+  assert.equal(currentCeiling("PT1H", "label:size:large", "senior:feature"), "PT1H");
+});
+
+test("#891 a typed job on a frozen generic default gets its configured ceiling, shorter or longer", async () => {
+  const { AGENT_SLA_TIMEOUT, currentCeiling } = await import("./agentSla.ts");
+  // merge-loop maps the generic run value onto fix-ci: a shorter per-type ceiling still applies.
+  assert.equal(currentCeiling("PT2H", "default", "senior:fix-ci", { "senior:fix-ci": "PT90M" }), "PT90M");
+  assert.equal(currentCeiling("PT2H", "default", "senior:retro", { "senior:retro": "PT4H" }), "PT4H");
+  // No per-type ceiling: the frozen default is never lowered under a running job.
+  assert.equal(currentCeiling("PT9H", "default", "senior:retro", {}), "PT9H");
+  // No provenance (a delivery node's own nodeTimeout) stands.
+  assert.equal(currentCeiling("PT1H", null, "senior:feature", { "senior:feature": "PT6H" }), "PT1H");
+  assert.equal(currentCeiling("PT0S", "default", "senior:retro", {}), AGENT_SLA_TIMEOUT);
+});

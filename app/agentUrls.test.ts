@@ -18,6 +18,7 @@ const MINTERS: Record<string, string> = {
   "app/agentic/transcript-url.ts::transcriptUrlBaseFor": "transcriptUrlBase",
   "app/agentic/transcript-url.ts::transcriptUrlForJob": "transcriptUrlBase",
   "app/friction.ts::frictionAppBaseUrl": "frictionLinks",
+  "app/escalationPasses.ts::reconcileEscalationInboxPass": "deliveredIssueEscalationUrl",
 };
 
 /** Every `file::symbol` whose body calls `publicBaseUrl(` (the definition itself excluded). */

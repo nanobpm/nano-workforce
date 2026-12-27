@@ -86,7 +86,7 @@ export const EXAMPLE_GRAPH = JSON.stringify(
   {
     name: "example-runbook",
     nodes: [
-      { id: "build", kind: "agent", agent: { jobType: "senior:feature" }, emits: [{ name: "pr", type: "url" }] },
+      { id: "build", kind: "agent", agent: { jobType: "senior:feature", converge: true }, emits: [{ name: "pr", type: "url" }] },
       { id: "soak", kind: "wait", wait: { kind: "pr", target: "owner/repo#123", match: { prState: "checks-green" } } },
       { id: "signoff", kind: "human", human: { prompt: "Review the PR and approve the release." } },
       { id: "publish", kind: "connector", connector: { target: "publish-package", dedupeKey: "example-runbook-publish" } },
@@ -183,7 +183,7 @@ function renderErrors(message, errors) {
  * tables, and the mermaid source. When `staged` is false (a pure Preview, #516) the banner offers
  * "Preview generated DI" (the door returns the laid-out BPMN, so it renders WITHOUT staging) and a
  * reminder that nothing is staged yet. When `staged` is true the banner points the operator at the
- * Staged proposals grid below, where the per-row Dispatch (and DI preview) live (#460 + #513). */
+ * Staged proposals grid, where the per-row Dispatch (and DI preview) live (#460 + #513). */
 function renderPreview(result, staged) {
   const title = result.title ? `<code>${esc(result.title)}</code>` : '<span class="muted">(unnamed)</span>';
   const gate = result.sideEffecting
@@ -193,7 +193,7 @@ function renderPreview(result, staged) {
   const summary = staged
     ? `<section class="card card-ok">
     <h2>Staged ${gate}</h2>
-    <p class="ok">Compiled and staged as a proposal. Dispatch is an operator action — review it in the <b>Staged proposals</b> grid below and click <b>Dispatch</b> on the one you approve.</p>
+    <p class="ok">Compiled and staged as a proposal. Dispatch is an operator action — review it in the <b>Staged proposals</b> grid and click <b>Dispatch</b> on the one you approve.</p>
     <div class="chips">
       <span class="chip">Graph ${title}</span>
       <span class="chip">Nodes <b>${esc(result.nodeCount)}</b></span>
@@ -418,7 +418,7 @@ export function mountDeliveryGraphs(host, config = {}) {
         lastBpmn = !staged && typeof body.bpmn === "string" ? body.bpmn : lastBpmn;
         outputEl.innerHTML = renderPreview(body, staged);
         setStatus(
-          staged ? "\u2713 Staged — dispatch it from the Staged proposals grid below." : "\u2713 Previewed — Stage it when you're ready.",
+          staged ? "\u2713 Staged — dispatch it from the Staged proposals grid." : "\u2713 Previewed — Stage it when you're ready.",
           "ok",
         );
       } else {

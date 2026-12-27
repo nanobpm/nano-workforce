@@ -18,17 +18,18 @@
 //
 // Run with `npm run e2e`.
 
+import { relativeDbUrl, testTmpDir } from "#test-boot";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
-import { pollUserTasks } from "../app/service.ts";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootMigrating } from "#test-boot";
+import { pollUserTasks } from "../app/escalationPasses.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u7-"));
+const DB_DIR = testTmpDir("nwf-u7-");
 
 const GITHUB_ENV_OVERRIDES: Record<string, string> = {
   NANO_PR_GITHUB_TRANSPORT: "token",
@@ -36,9 +37,12 @@ const GITHUB_ENV_OVERRIDES: Record<string, string> = {
 };
 const savedEnv = new Map<string, string | undefined>();
 
+// This suite needs the REAL migrating boot (bootTestApp, not bootPreMigrated), so it must confine
+// the absolute testTmpDir() path to an app-root-relative URL itself: urban rejects absolute
+// datasource paths, and only bootPreMigrated applies that rewrite automatically.
 const HARNESS_ENV = {
-  NANO_APP_DB_URL: `file:${join(DB_DIR, "app.db")}`,
-} as const;
+  NANO_APP_DB_URL: relativeDbUrl(`file:${join(DB_DIR, "app.db")}`, APP_ROOT) ?? "",
+};
 
 interface InboxTask {
   userTaskKey: string;
@@ -84,7 +88,9 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    // A real migrating boot: this test asserts migration 027 is in the applied ledger,
+    // which a pre-migrated boot (no migrations applied) can never satisfy.
+    app = await bootMigrating(APP_ROOT, { env: HARNESS_ENV });
     await app.engine.registerWorker("senior:pr-review", (job) => {
       reviewCalls += 1;
       if (reviewCalls === 1) {
@@ -173,7 +179,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
         path,
         body: JSON.stringify({ answer: "x" }),
       });
-      assert.equal(res.status, 404, `retired webhook ${path} is unmounted (404)`);
+      assertThatResponse(res).hasStatus(404);
     }
   });
 
@@ -199,7 +205,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
         path,
         body: JSON.stringify({ userTaskKey: "x" }),
       });
-      assert.equal(res.status, 404, `retired feature door ${path} is unmounted (404)`);
+      assertThatResponse(res).hasStatus(404);
     }
   });
 
@@ -211,7 +217,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
 
     const prs = app.db.table<{ pr_key: string; status: string; process_key: string | null }>(
       "pull_requests",
@@ -230,7 +236,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       path: "/tasks/api/tasks",
       query: { processInstanceKey },
     });
-    assert.equal(listed.status, 200, "the taskInbox surface serves the task list");
+    assertThatResponse(listed).hasStatus(200);
     assert.equal(listed.body.length, 1, "exactly one escalation userTask is open");
     const task = listed.body[0];
     assert.equal(task.elementId, "wait-answer", "the open task is the review-loop escalation userTask");
@@ -257,7 +263,7 @@ describe("retire escalation subsystem (U7 — destructive contract phase)", () =
       path: "/tasks/api/complete",
       body: JSON.stringify({ userTaskKey: task.userTaskKey, variables: { answer } }),
     });
-    assert.equal(completed.status, 200, "the completion route accepts the typed submission");
+    assertThatResponse(completed).hasStatus(200);
     assert.equal(completed.body.ok, true, "the userTask was completed");
 
     // The answer resumed the loop and reached the resumed review round (drained-old path).

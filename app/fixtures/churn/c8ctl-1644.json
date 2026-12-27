@@ -1,0 +1,489 @@
+{
+  "source": "camunda/c8ctl#1644 inline review comments (recorded 2026-12-22)",
+  "prAuthor": "pr-author",
+  "comments": [
+    {
+      "path": "src/core/redact.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T04:30:45Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/framework/command-framework.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T04:30:45Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/framework/command-framework.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T04:30:46Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "tests/unit/base-url-output-redaction.test.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T04:30:46Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T06:18:44Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/framework/command-framework.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T06:18:49Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/framework/command-framework.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T06:18:51Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "tests/unit/base-url-output-redaction.test.ts",
+      "commit": "611f2ad74e7d428e6382331dcb29a0d9ea52c745",
+      "createdAt": "2026-12-21T06:18:53Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c04aac696abbee197817009581a0bf1053920643",
+      "createdAt": "2026-12-21T06:27:46Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c04aac696abbee197817009581a0bf1053920643",
+      "createdAt": "2026-12-21T06:27:47Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c04aac696abbee197817009581a0bf1053920643",
+      "createdAt": "2026-12-21T07:27:14Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c04aac696abbee197817009581a0bf1053920643",
+      "createdAt": "2026-12-21T07:27:16Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c2c9b42fe27f256c6b1a0e60f1e98d99e9da909b",
+      "createdAt": "2026-12-21T07:36:45Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c2c9b42fe27f256c6b1a0e60f1e98d99e9da909b",
+      "createdAt": "2026-12-21T07:36:46Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c2c9b42fe27f256c6b1a0e60f1e98d99e9da909b",
+      "createdAt": "2026-12-21T08:31:59Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "c2c9b42fe27f256c6b1a0e60f1e98d99e9da909b",
+      "createdAt": "2026-12-21T08:32:00Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "6a543a44a304424c50a5d4b2c047166376febcd5",
+      "createdAt": "2026-12-21T08:33:51Z",
+      "author": "github-advanced-security[bot]",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "6a543a44a304424c50a5d4b2c047166376febcd5",
+      "createdAt": "2026-12-21T08:33:51Z",
+      "author": "github-advanced-security[bot]",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "6a543a44a304424c50a5d4b2c047166376febcd5",
+      "createdAt": "2026-12-21T08:49:58Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "6a543a44a304424c50a5d4b2c047166376febcd5",
+      "createdAt": "2026-12-21T08:49:59Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "a26e7172744f1346c7dae734d601aa5dc8813b5f",
+      "createdAt": "2026-12-21T08:57:46Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "a26e7172744f1346c7dae734d601aa5dc8813b5f",
+      "createdAt": "2026-12-21T08:57:47Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "a26e7172744f1346c7dae734d601aa5dc8813b5f",
+      "createdAt": "2026-12-21T09:36:26Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "a26e7172744f1346c7dae734d601aa5dc8813b5f",
+      "createdAt": "2026-12-21T09:36:27Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5565e74b501c4aef96226d31e7a73238f1d0cfdd",
+      "createdAt": "2026-12-21T09:43:58Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5565e74b501c4aef96226d31e7a73238f1d0cfdd",
+      "createdAt": "2026-12-21T10:32:45Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "b15724bc426a5379c603fc9a63030a9a31083dda",
+      "createdAt": "2026-12-21T14:25:23Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "b15724bc426a5379c603fc9a63030a9a31083dda",
+      "createdAt": "2026-12-21T14:25:23Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "b15724bc426a5379c603fc9a63030a9a31083dda",
+      "createdAt": "2026-12-21T15:02:26Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "b15724bc426a5379c603fc9a63030a9a31083dda",
+      "createdAt": "2026-12-21T15:02:28Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T15:12:27Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T15:12:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T15:12:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T17:35:17Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T17:35:19Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "92a6a07bc50019d32fdb03ac9b1b420621570878",
+      "createdAt": "2026-12-21T17:35:22Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T17:43:06Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T17:43:07Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T17:43:07Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T17:43:07Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T18:52:36Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T18:52:38Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T18:52:41Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ac9ec9c2e177e1236f4a15040483483a6ae72e88",
+      "createdAt": "2026-12-21T18:52:43Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ebe60edace8b54706e629520d5873dec8127e8af",
+      "createdAt": "2026-12-21T18:58:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ebe60edace8b54706e629520d5873dec8127e8af",
+      "createdAt": "2026-12-21T18:58:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ebe60edace8b54706e629520d5873dec8127e8af",
+      "createdAt": "2026-12-21T19:29:29Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "ebe60edace8b54706e629520d5873dec8127e8af",
+      "createdAt": "2026-12-21T19:29:32Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5e99de0d976602877d1404f4ec48b8cdf8dd7230",
+      "createdAt": "2026-12-21T19:39:25Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5e99de0d976602877d1404f4ec48b8cdf8dd7230",
+      "createdAt": "2026-12-21T19:39:25Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5e99de0d976602877d1404f4ec48b8cdf8dd7230",
+      "createdAt": "2026-12-21T21:59:28Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "5e99de0d976602877d1404f4ec48b8cdf8dd7230",
+      "createdAt": "2026-12-21T21:59:32Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "de3e35bc91794c6fedb0c6d0ab21bba9c58df93d",
+      "createdAt": "2026-12-21T22:09:43Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "de3e35bc91794c6fedb0c6d0ab21bba9c58df93d",
+      "createdAt": "2026-12-21T22:09:44Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "de3e35bc91794c6fedb0c6d0ab21bba9c58df93d",
+      "createdAt": "2026-12-21T23:14:24Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "de3e35bc91794c6fedb0c6d0ab21bba9c58df93d",
+      "createdAt": "2026-12-21T23:14:25Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "22a78b40ad2151f141b37b8ea2f1872eab642f55",
+      "createdAt": "2026-12-21T23:24:05Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "22a78b40ad2151f141b37b8ea2f1872eab642f55",
+      "createdAt": "2026-12-21T23:24:05Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "22a78b40ad2151f141b37b8ea2f1872eab642f55",
+      "createdAt": "2026-12-21T23:58:36Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "22a78b40ad2151f141b37b8ea2f1872eab642f55",
+      "createdAt": "2026-12-21T23:58:38Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "3258235d4a4ef6795f6355e6c4cc49794b0aebee",
+      "createdAt": "2026-12-22T01:41:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "3258235d4a4ef6795f6355e6c4cc49794b0aebee",
+      "createdAt": "2026-12-22T01:41:28Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "3258235d4a4ef6795f6355e6c4cc49794b0aebee",
+      "createdAt": "2026-12-22T02:20:10Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "3258235d4a4ef6795f6355e6c4cc49794b0aebee",
+      "createdAt": "2026-12-22T02:20:12Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "cf6a8cd0144b09ecca9d890592d32666be4fcd5a",
+      "createdAt": "2026-12-22T02:26:29Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "cf6a8cd0144b09ecca9d890592d32666be4fcd5a",
+      "createdAt": "2026-12-22T04:47:41Z",
+      "author": "pr-author",
+      "isReply": true
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "49cc5cb0f666da801690d4b5ec9e523ae251f4ea",
+      "createdAt": "2026-12-22T05:43:09Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "src/core/redact.ts",
+      "commit": "49cc5cb0f666da801690d4b5ec9e523ae251f4ea",
+      "createdAt": "2026-12-22T05:43:09Z",
+      "author": "Copilot",
+      "isReply": false
+    },
+    {
+      "path": "tests/unit/catalog-refresh.test.ts",
+      "commit": "49cc5cb0f666da801690d4b5ec9e523ae251f4ea",
+      "createdAt": "2026-12-22T05:43:09Z",
+      "author": "Copilot",
+      "isReply": false
+    }
+  ]
+}

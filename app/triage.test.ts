@@ -11,7 +11,8 @@ import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { assert, assertEquals, assertRejects } from "#test-assert";
 import type { JobHandler } from "@nanobpm/urban";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { IssueComment } from "./issuePrLink.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
 import {
@@ -51,6 +52,7 @@ import {
 } from "./triage.ts";
 import { commitRunCancellation, recordRunCancellation } from "./runTerminal.ts";
 import { userTaskKindLabel } from "./userTasks.ts";
+import { prefilledKeys } from "../test/inboxContext.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 const ISSUE = "acme/widgets#42";
@@ -191,9 +193,9 @@ after(async () => {
 });
 
 async function boot(): Promise<{ app: TestApp; stub: Stub }> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-triage-"));
+  const dir = testTmpDir("nwf-triage-");
   dirs.push(dir);
-  const app = await bootTestApp(APP_ROOT, {
+  const app = await bootPreMigrated(APP_ROOT, {
     env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}`, NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "" },
   });
   apps.push(app);
@@ -384,6 +386,8 @@ test("flow: refused answer → draft agent finds it complete → reviewer reject
 
   const second = await reviewTask(app);
   assert(second && second !== first, "a fresh review task");
+  // Issue #915: the re-opened review must not prefill the previous decision/feedback.
+  assertEquals(await prefilledKeys(app.engine, key, ["reviewDecision", "feedback"]), [], "the repeat review opens blank");
   await app.engine.completeUserTask(second, { reviewDecision: "approve" });
   await app.settle();
   assertEquals(stub.posted.length, 1);
@@ -478,11 +482,24 @@ test("pollTriageReplies: a reply before the reply subscription opens is retained
   stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
   const notYet: typeof app.engine = Object.create(app.engine);
   notYet.searchElementInstanceWaitStates = async () => [];
+  // Stub the element search too: the inherited one throws on `Object.create`'s private-field access,
+  // which the poller would swallow and still return 0 — masking the no-open-wait path under test.
+  notYet.searchElementInstances = async () => [];
   let published = 0;
   notYet.publishMessage = async () => {
     published += 1;
   };
-  assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  const errors: unknown[] = [];
+  const realError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args);
+  };
+  try {
+    assertEquals(await pollTriageReplies(app.db, notYet, stub.github), 0);
+  } finally {
+    console.error = realError;
+  }
+  assertEquals(errors, [], "the no-open-wait path is taken cleanly, not via a swallowed error");
   assertEquals(published, 0, "never published into the void");
   assertEquals((await triageRuns(app.db).get(ISSUE))?.status, "awaiting_author");
   assertEquals(await pollTriageReplies(app.db, app.engine, stub.github), 1, "delivered once the wait is open");
@@ -794,4 +811,18 @@ test("triage_runs_view (the page read model): a committed operator cancel reads 
   const page = JSON.parse(readFileSync(join(APP_ROOT, "pages/triage.page.json"), "utf8")) as { body?: unknown };
   const text = JSON.stringify(page);
   assert(text.includes('"table":"triage_runs_view"') && text.includes('"field":"effective_status"'), "the page renders the effective status");
+});
+
+test("pollTriageReplies: an open reply wait is detected on the event-based gateway (engine-wasm 0.22+) and on the catch (0.21) (#1247)", async () => {
+  for (const elementId of ["gw-reply", "wait-reply"]) {
+    const { app, stub } = await parkedOnReply();
+    stub.comments.push({ id: 9, login: "alice", body: "v2.3.1", association: "NONE", createdAt: new Date().toISOString() });
+    // Hide the MESSAGE wait-state park (the 0.22 gateway-held subscription the wait-state read misses)
+    // and report the given element as the active wait instead.
+    // Patch the real client in place (an Object.create proxy breaks its #private fields on publish).
+    const engine = app.engine;
+    engine.searchElementInstanceWaitStates = async () => [];
+    engine.searchElementInstances = async (f) => [{ elementInstanceKey: "1", processInstanceKey: String(f?.processInstanceKey), elementId, state: "ACTIVE" }];
+    assertEquals(await pollTriageReplies(app.db, engine, stub.github), 1, `the reply is delivered while ${elementId} is the active wait`);
+  }
 });

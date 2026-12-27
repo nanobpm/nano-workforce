@@ -15,6 +15,7 @@
 //
 // A clean pass of the gate clears the row, so a later, unrelated closer-look verdict is escalated again.
 import type { DataLayer } from "@nanobpm/urban";
+import { newerGeneration, type TxExec } from "./readinessWait.ts";
 
 // 'escalated' — the human assessment was raised for `head` (the token is on the escalation path).
 // 'awaiting'  — a later same-head pass parked the token on `gw-assessment-wait`; ONLY in this phase
@@ -44,6 +45,8 @@ export interface CloserLookResult {
   reviewWaitCutoff?: string;
   operatorFeedbackBrief?: string;
   assessmentPending?: boolean;
+  /** The per-wait `readiness-ready` correlation key the park armed (issue #1407). */
+  readinessWaitKey?: string;
 }
 
 /** Pure: the persisted result to replay when `jobKey` is a redelivery of the job that wrote `state`
@@ -83,6 +86,8 @@ export function replayCloserLook(state: CloserLookState | null, jobKey: string |
   if (brief !== undefined) out.operatorFeedbackBrief = brief;
   const pending = bool("assessmentPending");
   if (pending !== undefined) out.assessmentPending = pending;
+  const waitKey = str("readinessWaitKey");
+  if (waitKey !== undefined && waitKey !== "") out.readinessWaitKey = waitKey;
   return out;
 }
 
@@ -132,6 +137,9 @@ export function afterAssessmentRelease(state: CloserLookState, trigger: string):
 export function endAssessmentWait(state: CloserLookState | null, jobKey: string | undefined): CloserLookState | null {
   if (state === null || state.phase !== "awaiting") return null;
   if (jobKey !== undefined && state.jobKey === jobKey) return null;
+  // An OLDER gate delivery entering after a newer job parked this wait (#1593 review) does not own its
+  // exit: engine job keys are monotonic, so a key not strictly newer than the parking job's is stale.
+  if (jobKey !== undefined && state.jobKey !== undefined && !newerGeneration(jobKey, state.jobKey)) return null;
   return { phase: "escalated", head: state.head };
 }
 
@@ -163,15 +171,33 @@ export function readCloserLook(data: DataLayer, prKey: string): CloserLookState 
   }
 }
 
+const UPSERT_CLOSER_LOOK_SQL =
+  "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+  "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at";
+const upsertParams = (prKey: string, state: CloserLookState) => [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()];
+
 /** Record (upsert) the PR's closer-look phase. */
 export function writeCloserLook(data: DataLayer, prKey: string, state: CloserLookState): void {
-  data
-    .source()
-    .db.run(
-      "INSERT INTO closer_look_rounds (pr_key, phase, head_sha, job_key, result, process_key, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(pr_key) DO UPDATE SET phase = excluded.phase, head_sha = excluded.head_sha, job_key = excluded.job_key, result = excluded.result, process_key = excluded.process_key, updated_at = excluded.updated_at",
-      [prKey, state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString()],
-    );
+  data.source().db.run(UPSERT_CLOSER_LOOK_SQL, upsertParams(prKey, state));
+}
+
+/** Record (upsert) the closer-look phase INSIDE a held transaction (#1593 review), so it commits or
+ * rolls back atomically with the fenced row/key transition it belongs to. */
+export async function writeCloserLookIn(q: TxExec, prKey: string, state: CloserLookState): Promise<void> {
+  await q.exec(UPSERT_CLOSER_LOOK_SQL, upsertParams(prKey, state));
+}
+
+/** Demote the 'awaiting' record parked by `parkedJobKey` to `state` INSIDE a held transaction (#1593
+ * review) — conditional on that SAME wait still being recorded, so an exit computed from a stale read
+ * can never overwrite a newer park's record. */
+export async function demoteAssessmentWaitIn(q: TxExec, prKey: string, parkedJobKey: string | undefined, state: CloserLookState): Promise<void> {
+  const jk = parkedJobKey ?? null;
+  await q.exec(
+    "UPDATE closer_look_rounds SET phase = ?, head_sha = ?, job_key = ?, result = ?, process_key = ?, updated_at = ? WHERE pr_key = ? AND phase = 'awaiting' AND ((? IS NULL AND job_key IS NULL) OR job_key = ?)",
+    // Persist the replay fields `state` carries (a new-head release keeps the parking job's key,
+    // result and owner for lost-ack replay); an exit that supplies none clears them (#1593 review).
+    [state.phase, state.head, state.jobKey ?? null, state.result ?? null, state.owner ?? null, new Date().toISOString(), prKey, jk, jk],
+  );
 }
 
 /** Retire the PR's 'awaiting' row unless it is owned by `keepOwner` (issue #1176): demote it to
@@ -216,4 +242,18 @@ export function dbCloserLookStore(data: DataLayer): CloserLookStore {
       }
     },
   };
+}
+
+/** The `readiness-ready` wait key the parking job recorded in its persisted result (issue #1407), or
+ * `undefined` when none was armed (a pre-#1407 record, or a park without a job key). */
+export function recordedReadinessWaitKey(state: CloserLookState | null): string | undefined {
+  if (!state?.result) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(state.result);
+    if (parsed === null || typeof parsed !== "object") return undefined;
+    const key: unknown = Reflect.get(parsed, "readinessWaitKey");
+    return typeof key === "string" && key !== "" ? key : undefined;
+  } catch {
+    return undefined;
+  }
 }

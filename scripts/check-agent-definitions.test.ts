@@ -6,6 +6,7 @@
 // prompt-bearing task and that the gate's compiled-output half sees a real compiled agent cell.
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parse as parseYaml } from "yaml";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert, assertEquals } from "#test-assert";
@@ -114,13 +115,26 @@ test("check-agent-definitions: the authored half still flags a prompt-BEARING ta
   );
 });
 
-test("check-agent-definitions: AGENTS.md documents the check:agent-definitions CI gate", () => {
-  // Advisory (PR #886 review): adding the `check:agent-definitions` CI command left the contributor
-  // guide's "Runtime & CI gates" list stale — AGENTS.md tells contributors how to match CI locally
-  // but did not name the new gate. Pin the doc so the gate cannot silently drop out of the guide.
-  const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
-  assert(
-    agents.includes("check:agent-definitions"),
-    "AGENTS.md must document the check:agent-definitions gate in its Runtime & CI gates list",
+test("check-agent-definitions: the gate runs in CI and AGENTS.md points at the CI gate list", () => {
+  // The gate list has ONE source, .github/workflows/ci.yml (issue #1949); AGENTS.md points at it
+  // instead of restating it, so the gate cannot drop out of CI and the guide cannot go stale.
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  // Parse the workflow (not raw lines): a `run: |` block or an inline comment is still a live gate, and
+  // a job or step disabled with a literal-false `if:` is not.
+  const wf = parseYaml(ci) as { jobs?: Record<string, { if?: unknown; steps?: { if?: unknown; run?: unknown }[] }> };
+  const disabled = (cond: unknown): boolean =>
+    cond === false || (typeof cond === "string" && /^\s*(\$\{\{\s*)?false(\s*\}\})?\s*$/.test(cond));
+  const runsGate = Object.values(wf.jobs ?? {}).some(
+    (job) =>
+      !disabled(job.if) &&
+      (job.steps ?? []).some(
+        (step) =>
+          !disabled(step.if) &&
+          typeof step.run === "string" &&
+          step.run.split("\n").some((l) => /^\s*npm run check:agent-definitions(\s|$)/.test(l.replace(/\s#.*$/, ""))),
+      ),
   );
+  assert(runsGate, "ci.yml must run the check:agent-definitions gate in an active step");
+  const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
+  assert(agents.includes(".github/workflows/ci.yml"), "AGENTS.md must point at ci.yml as the gate list");
 });

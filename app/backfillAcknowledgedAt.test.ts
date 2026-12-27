@@ -53,7 +53,7 @@ function backfillDb(): DatabaseSync {
   // Stand-ins for the managed `<table>__tracking` derived VIEWs urban provisions at mount (pass-through
   // `derived_status := base.status`, modelling settled rows) — the read-model VIEWs read these.
   db.exec(
-    `CREATE VIEW pull_requests__tracking AS SELECT p.*, p.status AS derived_status FROM pull_requests p;
+    `CREATE VIEW pull_requests__tracking AS SELECT p.*, NULL AS owner_terminated, p.status AS derived_status FROM pull_requests p;
      CREATE VIEW delivery_graph_runs__tracking AS SELECT d.*, d.status AS derived_status FROM delivery_graph_runs d;`,
   );
 

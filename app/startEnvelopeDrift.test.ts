@@ -19,12 +19,13 @@ import { test } from "node:test";
 import { assert } from "#test-assert";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { compileDeliveryGraph } from "./deliveryGraphCompiler.ts";
 import ts from "typescript";
 
 const PROCESS_DIR = "resources/processes";
 const SOURCE_ROOTS = ["app", "workers", "operations", "actions"];
 /** Spread helpers that only emit the reserved `io.nanobpm.agentTask` harness envelope (app/repoEnvelope.ts). */
-const RESERVED_ENVELOPE_BUILDERS: ReadonlySet<string> = new Set(["repoEnvelopeVars", "requireRepoEnvelopeVars"]);
+const RESERVED_ENVELOPE_BUILDERS: ReadonlySet<string> = new Set(["repoEnvelopeVars", "requireRepoEnvelopeVars", "agentNodeRepoEnvelope"]);
 
 interface StartEnvelope {
   readonly file: string;
@@ -282,9 +283,33 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return a.size === b.size && [...a].every((k) => b.has(k));
 }
 
+/** Issue #1813: the compiled delivery graph is a caller too — a converge/merge `agent` node enrolls
+ *  through a `callActivity` into `converge-cell`, so fold its inputs into the cell's caller set. */
+async function compiledConvergeCellInputs(calls: Map<string, Set<string>>): Promise<void> {
+  const r = await compileDeliveryGraph({
+    nodes: [{ id: "impl", kind: "agent", agent: { jobType: "senior:feature", converge: true, merge: true }, emits: [{ name: "pr", type: "pr" }] }],
+    edges: [],
+  });
+  assert(r.ok, `compile failed: ${JSON.stringify(r)}`);
+  // PR #1981 review: every process the compiled graph calls is held to its caller's exact inputs — the
+  // converge enrollment AND each agent step's repo-lock drain gate (issue #1362).
+  const found = new Map<string, number>();
+  for (const ca of r.bpmn.matchAll(/<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/g)) {
+    const called = /<zeebe:calledElement\b[^>]*\bprocessId="([^"]+)"/.exec(ca[0])?.[1];
+    if (called !== "converge-cell" && called !== "lock-drain-gate") continue;
+    found.set(called, (found.get(called) ?? 0) + 1);
+    const set = calls.get(called) ?? new Set<string>();
+    for (const i of ca[0].matchAll(/<zeebe:input\b[^>]*\btarget="([^"]+)"/g)) set.add(i[1] ?? "");
+    calls.set(called, set);
+  }
+  assert(found.get("converge-cell") === 1, `expected the compiled enrollment to call converge-cell once, got ${found.get("converge-cell") ?? 0}`);
+  assert((found.get("lock-drain-gate") ?? 0) >= 1, "expected the compiled agent step to call lock-drain-gate");
+}
+
 const ENVELOPES = startEnvelopes();
 const SEEDS = appSeeds();
 const CALLS = callActivityInputs();
+await compiledConvergeCellInputs(CALLS);
 
 test("every process's top-level start event declares a resolvable start data envelope", () => {
   for (const e of ENVELOPES) {
@@ -309,7 +334,8 @@ test("a called process's start envelope matches exactly what its parent callActi
   for (const e of ENVELOPES) {
     const inputs = CALLS.get(e.processId);
     if (inputs === undefined || e.fields === null) continue;
-    assert(!SEEDS.has(e.processId), `${e.processId} is both API-started and called — extend this guard to union both sources`);
+    // A process both API-started and called (e.g. `human-escalation`, raised directly by the orphan-PR
+    // sweep, issue #1221) is held to BOTH sources: the API test above checks its seed, this its inputs.
     checked++;
     assert(
       sameSet(e.fields, inputs),

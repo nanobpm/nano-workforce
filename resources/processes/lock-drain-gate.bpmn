@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_lock_drain_gate" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="lock-drain-gate" name="Repo lock drain gate" isExecutable="true">
+    <bpmn:documentation>The callable repo-lock drain escalation (issue #1362) for delivery-graph agent steps: a step whose repo-lock wait outlived its drain timeout parks here on the SAME human-only lock-drain-escalation user task feature.bpmn, plan-fanout.bpmn and convergence-loop.bpmn raise (issue #1318). Returns lockDrainAbandoned = true when the operator abandoned, so the caller leaves the lock queue and skips the step; keep waiting returns false and the caller re-enters its lock wait.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="LockDrainGateIn" name="Lock drain gate — start input">
+          <nano:extend name="escalationAssignee" type="string" optional="true" />
+          <nano:extend name="escalationCandidateGroup" type="string" optional="true" />
+          <nano:extend name="featureKey" type="string" optional="true" />
+          <nano:extend name="repo" type="string" optional="true" />
+          <nano:extend name="nodeElement" type="string" optional="true" />
+          <nano:extend name="nodeId" type="string" optional="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Lock wait timed out">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="LockDrainGateIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>d_toEsc</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:userTask id="lock-drain-escalation" name="Repo lock wait timed out (human)">
+      <bpmn:extensionElements>
+        <zeebe:formDefinition formId="lock-drain-escalation" />
+        <zeebe:userTask />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" assignee="=if (is defined(escalationAssignee) and escalationAssignee != null and trim(string(escalationAssignee)) != &#34;&#34;) then escalationAssignee else &#34;&#34;" />
+        <zeebe:ioMapping>
+          <zeebe:output source="=if (is defined(resolution) and resolution = &#34;abandon&#34;) then true else false" target="lockDrainAbandoned" />
+          <zeebe:output source="=null" target="resolution" />
+          <zeebe:output source="=null" target="answer" />
+        </zeebe:ioMapping>
+      </bpmn:extensionElements>
+      <bpmn:incoming>d_toEsc</bpmn:incoming>
+      <bpmn:outgoing>d_toEnd</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:endEvent id="End" name="Resolved">
+      <bpmn:incoming>d_toEnd</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="d_toEsc" sourceRef="Start" targetRef="lock-drain-escalation" />
+    <bpmn:sequenceFlow id="d_toEnd" sourceRef="lock-drain-escalation" targetRef="End" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_lock-drain-gate">
+    <bpmndi:BPMNPlane id="BPMNPlane_lock-drain-gate" bpmnElement="lock-drain-gate">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="64" y="143" width="69" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_lock-drain-escalation" bpmnElement="lock-drain-escalation">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_End" bpmnElement="End">
+        <dc:Bounds x="416" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="403" y="143" width="62" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_d_toEsc" bpmnElement="d_toEsc">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_d_toEnd" bpmnElement="d_toEnd">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -4,7 +4,7 @@
 // of its `<zeebe:taskDefinition type="senior:*"/>` dispatch verb. Without the marker the engine refuses
 // to attach an AgentInstance to the element (`createAgentInstance failed — … has no agentDefinition`),
 // so the agent run persists NO durable agentic transcript — the exact #884 failure (269 failed creates
-// on omarchy across three compiled delivery-graph processes).
+// on a worker host across three compiled delivery-graph processes).
 //
 // The defect CLASS is "every agent service task the app generates", and there are TWO producers.
 // Both are checked against the SAME union invariant `missingExternalMarkerAgentTaskTypes`
@@ -45,10 +45,12 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  externalAgentTasksInheritingCheckpoint,
   missingExternalMarkerAgentTaskTypes,
   promptBearingTaskTypes,
 } from "../app/agentic/vocab/job-types.ts";
 import { compileDeliveryGraph } from "../app/deliveryGraphCompiler.ts";
+import { isEntryPoint } from "./entryPoint.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PROCESSES_DIR = join(ROOT, "resources/processes");
@@ -78,6 +80,10 @@ export interface AgentDefinitionCheckResult {
   /** prompt-bearing agent job types found across the hand-authored corpus (for the CLI summary). */
   agentTypes: string[];
 }
+
+const inheritingMessage = (ids: readonly string[]): string =>
+  `agent task(s) ${ids.join(", ")} need their own <zeebe:input … target="resumeFromCheckpoint" /> (source "=null", or the ` +
+  "task's own checkpoint variable): without it they inherit an earlier run's checkpoint from the process scope (issue #2039)";
 
 /** One hand-authored BPMN document to scan: its path (relative to `resources/processes`) and XML. */
 export interface AuthoredDoc {
@@ -109,9 +115,12 @@ export function checkAuthoredProcesses(docs: readonly AuthoredDoc[] = authoredDo
           `durable AgentInstance/transcript for it, issue #745/#884)`,
       );
     }
+    const inheriting = externalAgentTasksInheritingCheckpoint(xml);
+    if (inheriting.length > 0) errors.push(`resources/processes/${file}: ${inheritingMessage(inheriting)}`);
   }
   if (agentTypes.size === 0) {
-    errors.push("no prompt-bearing agent task found in resources/processes — the guard would be vacuously green");
+    errors.push("no prompt-bearing agent task found in resources/processes — the scanner matched nothing, so it would pass " +
+        "without checking anything; check the scanner still recognises agent tasks");
   }
   return { ok: errors.length === 0, errors, agentTypes: [...agentTypes].sort() };
 }
@@ -149,12 +158,14 @@ export async function checkCompiledOutput(): Promise<AgentDefinitionCheckResult>
         "prompt-less one, issue #884)",
     );
   }
+  const inheriting = externalAgentTasksInheritingCheckpoint(r.bpmn);
+  if (inheriting.length > 0) errors.push(`compiled delivery-graph: ${inheritingMessage(inheriting)}`);
   // Sanity: the prompt-less probe cell really compiled into the output (the type-keyed scan is not
   // vacuously green over a graph that lost its prompt-less cell).
   if (!r.bpmn.includes(`type="${PROMPTLESS_PROBE_JOB_TYPE}"`)) {
     errors.push(
       `the compiled probe graph lost its prompt-less agent cell ${PROMPTLESS_PROBE_JOB_TYPE} — ` +
-        "the type-keyed marker scan would be vacuously green over it",
+        "the type-keyed marker scan would pass without checking that cell; fix the compiler probe",
     );
   }
   // The agent job types this probe compiled (for the CLI summary) — derived by the SAME type-keyed
@@ -186,6 +197,6 @@ async function main(): Promise<void> {
 }
 
 // CLI: check the repo rooted at the package root. Exit non-zero (fail CI) on any problem.
-if (import.meta.main) {
+if (isEntryPoint(import.meta)) {
   await main();
 }

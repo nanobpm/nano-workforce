@@ -10,6 +10,7 @@ import { assert, assertEquals } from "#test-assert";
 import { assertThatInstance, byProcessId, createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { ESCALATION_TASK_ELEMENTS, HUMAN_COMPLETABLE_ELEMENTS, validateEscalationVariables } from "./agentCompletion.ts";
 import { PR_MERGE_APPROVAL_ELEMENT } from "./userTasks.ts";
+import { inboxContext, prefilledKeys } from "../test/inboxContext.ts";
 
 const MODEL = readFileSync("resources/processes/convergence-loop.bpmn", "utf8");
 
@@ -30,12 +31,17 @@ async function boot(vars: Record<string, unknown>, held: string[] = []) {
       answers.push(v.answer);
       return { status: "converged", summary: "done" };
     },
+    "lock.acquire": () => ({ lockGranted: true }),
+    "lock.release": () => ({}),
+    "pr.issue-claim": () => ({ claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false }),
     "pr.capture-head": () => ({ roundEntryHead: "sha" }),
     "pr.liveness-check": () => ({ prGone: "" }),
     "pr.persist-round": () => ({}),
     "pr.progress-check": () => ({ progressed: true }),
     "pr.converge-gate": () => ({ convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false }),
     "senior:scope-classify": () => ({ scopeBlocked: false, scopeBlockReason: "" }),
+    "pr.scope-rulings": () => ({}),
+    "pr.scope-rulings-check": () => ({}),
     "pr.finalize": () => ({}),
   };
   const register = (type: string) =>
@@ -95,7 +101,7 @@ test("request changes sends the guidance to the review agent on the same PR, the
   assert(second !== undefined && second !== first, "approval is asked again after the revision");
   // A revise is NOT an approval: the gate must stay set, so /status keeps reporting
   // `blockedBy: "human-approval"` while the re-asked approval is outstanding (PR #917 review).
-  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), name: "humanApproval" });
+  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), scopeKey: String(processInstanceKey), name: "humanApproval" });
   assertEquals(row ? JSON.parse(row.value) : undefined, true, "a revise keeps the human-approval gate set");
 });
 
@@ -129,7 +135,7 @@ test("an approve clears the humanApproval gate while finalization is still pendi
   assert(key !== undefined, "the approval task is open");
   await engine.completeUserTask(key, { mergeDecision: "approve" });
   loop(engine).isActive().hasNoIncident();
-  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), name: "humanApproval" });
+  const [row] = await engine.searchVariables({ processInstanceKey: String(processInstanceKey), scopeKey: String(processInstanceKey), name: "humanApproval" });
   assertEquals(row ? JSON.parse(row.value) : undefined, false, "approval complete — the blocker must clear");
 });
 
@@ -143,4 +149,22 @@ test("merge-approval is human-only, and its form requires guidance only for requ
   assert(check({ mergeDecision: "revise" }) !== null, "request changes needs guidance");
   assert(check({ mergeDecision: "revise", answer: "  " }) !== null, "blank guidance is rejected");
   assert(check({ mergeDecision: "merge" }) !== null, "only approve/revise are accepted");
+});
+
+test("a re-asked merge approval opens blank — the previous decision and guidance are not prefilled (#915)", async () => {
+  // Urban's inbox prefills form inputs from process variables (nanobpm/nano-ide#603); a stale
+  // `mergeDecision` could otherwise open the re-asked approval on the previous choice.
+  const { engine, processInstanceKey } = await boot({ humanApproval: true });
+  const first = await openApproval(engine);
+  assert(first !== undefined, "the approval task is open");
+  await engine.completeUserTask(first, { mergeDecision: "revise", answer: "Rename foo to bar." });
+  const second = await openApproval(engine);
+  assert(second !== undefined && second !== first, "approval is asked again after the revision");
+  const pik = String(processInstanceKey);
+  assertEquals(await prefilledKeys(engine, pik, ["mergeDecision", "answer"]), [], "no stale form output prefilled");
+  assertEquals((await inboxContext(engine, pik)).prKey, "o/r#1", "the intended prKey input is still shown");
+  // The cleared decision still routes correctly: approving the re-asked task finalizes.
+  await engine.completeUserTask(second, { mergeDecision: "approve" });
+  loop(engine).hasCompleted().hasNoIncident();
+  assertEquals(completions(engine, "persist-converged"), 1);
 });

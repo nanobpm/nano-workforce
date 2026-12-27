@@ -124,14 +124,14 @@ test("escalated with a question + summary + transcript: preserves ALL context, n
         status: "escalated",
         question: "Should I target the epic base or main?",
         summary: "drafted the migration but the base is ambiguous",
-        transcriptUrl: "http://merlin.local:3000/t?stream=job%3A777",
+        transcriptUrl: "http://engine.example.com:3000/t?stream=job%3A777",
       },
     } as never,
     app,
   );
   assertEquals(out.question.startsWith("Should I target the epic base or main?"), true);
   assertEquals(out.question.includes('The agent\'s own summary: "drafted the migration but the base is ambiguous".'), true);
-  assertEquals(out.question.includes("Transcript: http://merlin.local:3000/t?stream=job%3A777"), true);
+  assertEquals(out.question.includes("Transcript: http://engine.example.com:3000/t?stream=job%3A777"), true);
   assertEquals(rows[0].status, "escalated");
   assertEquals(app.stores.feature_escalations[0].question, out.question);
 });
@@ -175,7 +175,7 @@ test("claimed-completion (off-vocabulary status) with no question: accurate reas
         subjectKey: "owner/repo#41",
         status: "completed",
         summary: "implemented src/pin.rs and supporting changes",
-        transcriptUrl: "http://merlin.local:3000/t?stream=job%3A215572",
+        transcriptUrl: "http://engine.example.com:3000/t?stream=job%3A215572",
       },
     } as never,
     app,
@@ -183,7 +183,7 @@ test("claimed-completion (off-vocabulary status) with no question: accurate reas
   assertEquals(out.question.includes('reported status "completed"'), true);
   assertEquals(out.question.includes("without a machine-readable result"), false);
   assertEquals(out.question.includes('The agent\'s own summary: "implemented src/pin.rs and supporting changes".'), true);
-  assertEquals(out.question.includes("Transcript: http://merlin.local:3000/t?stream=job%3A215572"), true);
+  assertEquals(out.question.includes("Transcript: http://engine.example.com:3000/t?stream=job%3A215572"), true);
   assertEquals(rows[0].status, "escalated");
   assertEquals(app.stores.feature_escalations[0].question, out.question);
 });

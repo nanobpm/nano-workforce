@@ -26,6 +26,7 @@ import type { AppJobHandler } from "@nanobpm/urban";
 import { agentSlaEscalationQuestion } from "../../app/agentSlaEscalation.ts";
 import { classifyEscalation } from "../../app/escalationTaxonomy.ts";
 import { featureRuns, recordFeatureEscalation } from "../../app/feature.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { implementEscalationQuestion, NO_RESULT_QUESTION } from "../../app/implementEscalationReason.ts";
 import { getRunAgentSla } from "../../app/runAgentSla.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -83,7 +84,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         jobType: slaJobType,
         sla: str(job.variables.agentSlaTimeout) ?? "PT2H",
         // Issue #1160: name where this run's SLA came from (explicit / size label / default).
-        source: (await getRunAgentSla(app.data, str(job.variables.subjectKey)))?.source ?? null,
+        // Issue #1336: the implement-cell's own per-type source (`type:senior:feature`) wins when mapped.
+        source: str(job.variables.agentSlaSource) ?? (await getRunAgentSla(app.data, str(job.variables.subjectKey)))?.source ?? null,
         recovery:
           "Answer to resume (the run continues on its deterministic feat/<task.id> branch), or abandon it.",
       })
@@ -120,5 +122,5 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   return { question };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);
 export { NO_RESULT_QUESTION };

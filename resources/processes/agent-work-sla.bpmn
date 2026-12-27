@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_agent_work_sla" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:process id="agent-work-sla" name="Agent work-SLA cell (activation-anchored check loop)" isExecutable="true">
+    <bpmn:documentation>The shared work-SLA half of a delivery-graph agent node (issue #1814, option b). A SERIAL slaCheckEvery timer then pr.agent-sla-check loop: at most one check job is ever pending. The check reads the activation ledger for the agent task of the CALLER node (nodeElement names it; the worker resolves the caller instance as this instance's parent) and never cancels the live job. The cell returns only once the work SLA has elapsed since activation (agentSlaExpired = true, with agentSlaReason); the caller owns the agent task (its per-node job type and repo-spec header), the queue-wait capacity alert, the expiry boundary and every escalation. The caller's agent completion terminates its work scope, which cancels this child. The caller also maps nodeElement (its agent element id), jobType and nodeTimeout, which only the pr.agent-sla-check worker reads, so they are not part of the start envelope.</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="AgentWorkSlaStartIn" name="Agent work-SLA cell — start input">
+          <nano:extend name="slaCheckEvery" type="string" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Work SLA armed">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="AgentWorkSlaStartIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>aws_toTimer</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:intermediateCatchEvent id="sla-check-timer" name="Work SLA check">
+      <bpmn:incoming>aws_toTimer</bpmn:incoming>
+      <bpmn:incoming>aws_loop</bpmn:incoming>
+      <bpmn:outgoing>aws_toCheck</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="aws_ted">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">=slaCheckEvery</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="sla-check" name="Work SLA elapsed since activation?">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr.agent-sla-check" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>aws_toCheck</bpmn:incoming>
+      <bpmn:outgoing>aws_checked</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="sla-expired-gw" name="expired?" default="aws_loop">
+      <bpmn:incoming>aws_checked</bpmn:incoming>
+      <bpmn:outgoing>aws_expired</bpmn:outgoing>
+      <bpmn:outgoing>aws_loop</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="sla-elapsed" name="Work SLA elapsed">
+      <bpmn:incoming>aws_expired</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="aws_toTimer" sourceRef="Start" targetRef="sla-check-timer" />
+    <bpmn:sequenceFlow id="aws_toCheck" sourceRef="sla-check-timer" targetRef="sla-check" />
+    <bpmn:sequenceFlow id="aws_checked" sourceRef="sla-check" targetRef="sla-expired-gw" />
+    <bpmn:sequenceFlow id="aws_expired" name="expired" sourceRef="sla-expired-gw" targetRef="sla-elapsed">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=agentSlaExpired = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="aws_loop" name="within budget" sourceRef="sla-expired-gw" targetRef="sla-check-timer" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_agent-work-sla">
+    <bpmndi:BPMNPlane id="BPMNPlane_agent-work-sla" bpmnElement="agent-work-sla">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_sla-check-timer" bpmnElement="sla-check-timer">
+        <dc:Bounds x="216" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="201" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_sla-check" bpmnElement="sla-check">
+        <dc:Bounds x="352" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_sla-expired-gw" bpmnElement="sla-expired-gw" isMarkerVisible="true">
+        <dc:Bounds x="552" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="547" y="150" width="60" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_sla-elapsed" bpmnElement="sla-elapsed">
+        <dc:Bounds x="702" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="687" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_aws_toTimer" bpmnElement="aws_toTimer">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_aws_toCheck" bpmnElement="aws_toCheck">
+        <di:waypoint x="252" y="120" />
+        <di:waypoint x="352" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_aws_checked" bpmnElement="aws_checked">
+        <di:waypoint x="452" y="120" />
+        <di:waypoint x="552" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_aws_expired" bpmnElement="aws_expired">
+        <di:waypoint x="602" y="120" />
+        <di:waypoint x="702" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="626" y="98" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_aws_loop" bpmnElement="aws_loop">
+        <di:waypoint x="577" y="95" />
+        <di:waypoint x="577" y="60" />
+        <di:waypoint x="234" y="60" />
+        <di:waypoint x="234" y="102" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="381" y="27" width="49" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

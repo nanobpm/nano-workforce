@@ -38,10 +38,12 @@ import {
   type TranscriptVocab,
 } from "@nanobpm/agentic/transcript";
 import type { Logger } from "@nanobpm/urban";
-import { currentCorrelation, type JobContext, type JobCorrelation } from "../correlation.ts";
+import { type AgentProgressTracker, agentProgressTracker } from "../../agentProgress.ts";
+import { currentCorrelation, type JobContext, type JobCorrelation, type JobPlacementContext } from "../correlation.ts";
 import { AgenticCorrelationStore } from "../correlation-store.ts";
-import type { ElementInstanceResolver } from "../element-instance.ts";
+import { type ElementInstanceResolver, type JobPlacement, UnscopedJobLookupError } from "../element-instance.ts";
 import type { AgenticContext, AgenticFamily } from "../registry.ts";
+import { transcriptSecrets } from "../transcriptSecrets.ts";
 import { currentPresenceRegistry } from "./presence.family.ts";
 
 /** The stable family name this slice registers under the seam (distinct from the wire family key). */
@@ -62,6 +64,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  * immediate release stays the terminal-lifecycle path, so this only ever mops up unclean exits.
  */
 const DEFAULT_ENGINE_RECONCILE_MS = 30_000;
+
+/**
+ * Issue #1874: how long a fresh job stream may stay unscoped (no process instance known yet — the
+ * activation poll that fills the attempt ledger lags stream registration) before an unscoped reconcile
+ * rejection is logged at warn rather than debug.
+ */
+export const UNSCOPED_RECONCILE_GRACE_MS = 120_000;
 
 /**
  * The retention-sweep cadence (ms) for a given ephemeral-retention window: a fraction of the window,
@@ -222,6 +231,9 @@ interface StreamState {
    * enriched-and-released, and so a resolution that returns after completion can still be recognised.
    */
   elementInstanceKey?: string;
+  /** The owning process instance / element id from the same resolution (#948), stashed alongside. */
+  processInstanceKey?: string;
+  elementId?: string;
 }
 
 /**
@@ -233,11 +245,12 @@ export interface CorrelationLink {
   link(instance: string, jobKey: string, context?: JobContext): void;
   releaseJob(jobKey: string): void;
   /**
-   * Enrich a still-linked job's context with the engine element-instance key it occupies (#544),
-   * resolved asynchronously after the link. Optional so the minimal double in tests need not implement
-   * it; the real {@link CorrelationRegistry} does. A no-op once the job is released.
+   * Enrich a still-linked job's context with its engine placement (#544, #948) — element instance,
+   * process instance, element id, root — resolved asynchronously after the link. Optional so the
+   * minimal double in tests need not implement it; the real {@link CorrelationRegistry} does. A no-op
+   * once the job is released.
    */
-  attachElementInstance?(jobKey: string, elementInstanceKey: string): void;
+  attachPlacement?(jobKey: string, placement: JobPlacementContext): void;
   /**
    * The (still-live) engine context for a jobKey, when the write-side exposes it. Optional so the
    * minimal double in tests need not implement it; the real {@link CorrelationRegistry} does, and the
@@ -268,6 +281,8 @@ export interface RelayTranscriptServiceOptions {
   readonly relay?: RelayHubOptions;
   /** Options forwarded to the {@link TranscriptStore} (retention window, injectable clock). */
   readonly transcript?: TranscriptStoreOptions;
+  /** The env the host secrets are resolved from (default `process.env`; injectable for tests). */
+  readonly env?: Record<string, string | undefined>;
   /**
    * Apply the transcript DDL from the store on mount (idempotent `CREATE ... IF NOT EXISTS`).
    * Default `true`: the boot migration is the canonical path, but this makes the service usable
@@ -326,6 +341,8 @@ export interface RelayTranscriptServiceOptions {
    * wires it to the channel's {@link AgenticContext.resolveElementInstance}; omitted → no enrichment.
    */
   readonly resolveElementInstance?: ElementInstanceResolver;
+  /** Where the progress of a relayed job is recorded (#891); default: the process-wide tracker. */
+  readonly progress?: Pick<AgentProgressTracker, "observe">;
   /** "Now" as an ISO-8601 instant, injectable for deterministic completion timestamps. */
   readonly now?: () => string;
 }
@@ -372,6 +389,8 @@ export class RelayTranscriptService {
   readonly #instanceForConnection: (connectionId: string) => string | undefined;
   /** Whether a worker instance is still live on any connection (#689) — gates disconnect completion. */
   readonly #isInstanceLive: (instance: string) => boolean;
+  /** Where observed agent progress is recorded (#891). */
+  readonly #progress: Pick<AgentProgressTracker, "observe">;
   /** Resolve a worker instance's durable identity attributes for attribution (#485). */
   readonly #attributionForInstance: (instance: string) => WorkerAttribution | undefined;
   /** The durable worker-attribution store, or undefined when unpersisted (#485). */
@@ -387,6 +406,7 @@ export class RelayTranscriptService {
     this.#correlation = options.correlation ?? currentCorrelation;
     this.#instanceForConnection = options.instanceForConnection ?? (() => undefined);
     this.#isInstanceLive = options.isInstanceLive ?? (() => false);
+    this.#progress = options.progress ?? agentProgressTracker;
     this.#attributionForInstance = options.attributionForInstance ?? (() => undefined);
     this.#resolveElementInstance = options.resolveElementInstance;
     this.#now = options.now ?? (() => new Date().toISOString());
@@ -396,7 +416,11 @@ export class RelayTranscriptService {
     let store: TranscriptStore | undefined;
     if (options.db) {
       try {
-        store = new TranscriptStore(options.db, options.transcript);
+        // Register nwf's own credentials so a chunk echoing one is redacted on append (#1208).
+        store = new TranscriptStore(options.db, {
+          ...options.transcript,
+          secrets: [...(options.transcript?.secrets ?? []), ...transcriptSecrets(options.env)],
+        });
         if (options.ensureSchema !== false) store.ensureSchema();
       } catch (err) {
         this.#log.warn("agentic transcript store unavailable — relay runs unpersisted", {
@@ -606,7 +630,21 @@ export class RelayTranscriptService {
     // resurrect a jobKey after it was released. Ignore ownership updates once completed.
     if (state.completed) return;
     state.producer = conn.id;
+    // #1874: a harness that knows the activated job's process instance sends it on `produce`, so the
+    // stream is scoped from its first frame — no race with the attempt ledger. Optional (older workers).
+    if (state.processInstanceKey === undefined) {
+      const pik = readProp(frame.payload, "processInstanceKey");
+      if (typeof pik === "string" && pik.trim() !== "") state.processInstanceKey = pik.trim();
+    }
     this.#link(stream, conn.id, state);
+    const job = parseStreamId(stream);
+    const chunk = readProp(frame.payload, "chunk");
+    if (job === undefined || typeof chunk !== "string") return;
+    try {
+      this.#progress.observe(this.#instanceForConnection(conn.id) || job.instance, job.stream, chunk, this.#now());
+    } catch (err) {
+      this.#log.warn("agent progress not recorded", { stream, err: String(err) });
+    }
   }
 
   /**
@@ -665,13 +703,21 @@ export class RelayTranscriptService {
   #enrichElementInstance(stream: string, jobKey: string, state: StreamState): void {
     const resolve = this.#resolveElementInstance;
     if (resolve === undefined) return;
-    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
+    // #1509: scope the lookup with everything the live correlation already knows — its process
+    // instance (else the resolver derives it) and, when a placement is already attached, its element
+    // instance, which short-circuits the engine search entirely.
+    const known = this.#correlation()?.resolve?.(jobKey);
+    const scope = {
+      processInstanceKey: known?.processInstanceKey ?? state.processInstanceKey,
+      ...(known?.elementInstanceKey ? { elementInstanceKey: known.elementInstanceKey } : {}),
+      ...(known?.elementId ? { elementId: known.elementId } : {}),
+    };
     // Self-contained advisory: a synchronous throw (a misbehaving resolver) is swallowed here rather
     // than surfacing in `#link`'s catch as a misleading "link failed", and the async rejection path is
     // handled by `.catch`. Either way this never throws into the synchronous frame handler.
-    let pending: Promise<string | undefined>;
+    let pending: Promise<JobPlacement | undefined>;
     try {
-      pending = resolve(jobKey, processInstanceKey);
+      pending = resolve(jobKey, scope);
     } catch (err) {
       this.#log.warn("agentic relay element-instance resolution failed — session left un-keyed", {
         stream,
@@ -681,15 +727,7 @@ export class RelayTranscriptService {
       return;
     }
     void pending
-      .then((elementInstanceKey) => {
-        if (elementInstanceKey === undefined || elementInstanceKey === "") return;
-        state.elementInstanceKey = elementInstanceKey;
-        // Enrich the live context if still linked (a no-op once released), and backfill the durable
-        // row if it was already persisted (a no-op before completion) — the two are complementary, so
-        // exactly one lands depending on whether resolution beat completion.
-        this.#correlation()?.attachElementInstance?.(jobKey, elementInstanceKey);
-        this.#correlationStore?.setElementInstanceKey(jobKey, elementInstanceKey);
-      })
+      .then((placement) => this.#applyPlacement(jobKey, state, placement))
       .catch((err: unknown) => {
         this.#log.warn("agentic relay element-instance resolution failed — session left un-keyed", {
           stream,
@@ -697,6 +735,24 @@ export class RelayTranscriptService {
           err: String(err),
         });
       });
+  }
+
+  /**
+   * The ONE placement-application path (#948): stash a resolved placement on the stream state, enrich
+   * the live correlation (a no-op once released) and backfill the durable row (a no-op before
+   * completion). Shared by link-time enrichment and the engine reconcile pass, so a failed link-time
+   * lookup (an engine blip) is healed by the next reconcile rather than leaving the job root-less.
+   */
+  #applyPlacement(jobKey: string, state: StreamState, placement: JobPlacement | undefined): void {
+    if (placement === undefined || placement.elementInstanceKey === "") return;
+    const { elementInstanceKey, processInstanceKey, elementId } = placement;
+    state.elementInstanceKey = elementInstanceKey;
+    if (processInstanceKey !== "") state.processInstanceKey = processInstanceKey;
+    if (elementId !== "") state.elementId = elementId;
+    // #948: the placement also names the owning process instance (+ root), which the relay's bare
+    // link never knew — without it the cockpit's process focus cannot follow a RUNNING job.
+    this.#correlation()?.attachPlacement?.(jobKey, placement);
+    this.#correlationStore?.setPlacement(jobKey, { elementInstanceKey, processInstanceKey, elementId });
   }
 
   /** H6 write-side (#149): release an instance-scoped job stream's (`composeStreamId(instance, jobKey)`)
@@ -750,6 +806,8 @@ export class RelayTranscriptService {
       // resolution may have landed after the context was released, or the context write-side may not
       // carry it). Either source is the same resolved value.
       const elementInstanceKey = context?.elementInstanceKey ?? state.elementInstanceKey;
+      const processInstanceKey = context?.processInstanceKey ?? state.processInstanceKey;
+      const elementId = context?.elementId ?? state.elementId;
       store.record({
         jobKey,
         stream,
@@ -757,9 +815,9 @@ export class RelayTranscriptService {
         completedAt: this.#now(),
         ...(attribution.identity !== undefined ? { identity: attribution.identity } : {}),
         ...(attribution.host !== undefined ? { host: attribution.host } : {}),
-        ...(context?.processInstanceKey !== undefined ? { processInstanceKey: context.processInstanceKey } : {}),
+        ...(processInstanceKey !== undefined ? { processInstanceKey } : {}),
         ...(context?.bpmnProcessId !== undefined ? { bpmnProcessId: context.bpmnProcessId } : {}),
-        ...(context?.elementId !== undefined ? { elementId: context.elementId } : {}),
+        ...(elementId !== undefined ? { elementId } : {}),
         ...(context?.planKey !== undefined ? { planKey: context.planKey } : {}),
         ...(elementInstanceKey !== undefined ? { elementInstanceKey } : {}),
       });
@@ -900,24 +958,45 @@ export class RelayTranscriptService {
     if (before === undefined || before.completed) return;
     const jobKey = parseStreamId(stream)?.stream;
     if (jobKey === undefined) return;
-    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey;
-    let activeKey: string | undefined;
+    // A LIVENESS check: scope by process instance only — never the short-circuit placement, which
+    // would report a long-gone job as still parked (#1509).
+    const processInstanceKey = this.#correlation()?.resolve?.(jobKey)?.processInstanceKey ?? before.processInstanceKey;
+    // Snapshot BEFORE the await: a completion racing the engine read unlinks the stream (`linked`
+    // false) after persisting an unkeyed durable row, which must still be backfilled below (#948).
+    const wasLinked = before.linked;
+    let activeKey: JobPlacement | undefined;
     try {
-      activeKey = await resolve(jobKey, processInstanceKey);
+      activeKey = await resolve(jobKey, { processInstanceKey });
     } catch (err) {
       // A transient engine read failure must NOT be read as "job gone" — keep the stream live; a
       // later pass (or the terminal lifecycle event) releases it. Advisory, never a false release.
-      this.#log.warn("agentic relay engine-reconcile read failed — keeping stream live", {
-        stream,
-        jobKey,
-        err: String(err),
-      });
+      // #1874: an unscoped rejection of a YOUNG stream is the expected activation-poll lag → debug;
+      // an older one is a genuinely stuck stream → warn.
+      const fields = { stream, jobKey, err: String(err) };
+      if (err instanceof UnscopedJobLookupError && this.#ageMs(before) < UNSCOPED_RECONCILE_GRACE_MS) {
+        this.#log.debug("agentic relay engine-reconcile read failed — keeping stream live", fields);
+      } else {
+        this.#log.warn("agentic relay engine-reconcile read failed — keeping stream live", fields);
+      }
       return;
     }
-    // A live JOB park (a resolved element-instance key) means the job is genuinely active — keep it.
+    // A live JOB park (a resolved placement) means the job is genuinely active — keep it.
     // This is what spares a mid-job RECONNECT: the harness still holds the engine lease, so the job is
     // still parked even though the old producer connection dropped.
-    if (activeKey !== undefined) return;
+    if (activeKey !== undefined) {
+      // #948: reuse the recovered placement — heals a link-time enrichment that failed on a blip.
+      // Gate on the PRE-await link, not the current one: a stream that completed during the read is
+      // never reconciled again, so this is the last chance to backfill its durable row (the helper's
+      // live enrichment is a no-op once released).
+      if (wasLinked) {
+        try {
+          this.#applyPlacement(jobKey, before, activeKey);
+        } catch (err) {
+          this.#log.warn("agentic relay reconcile placement enrichment failed", { stream, jobKey, err: String(err) });
+        }
+      }
+      return;
+    }
     // The engine no longer parks this job → it ended (possibly via an unclean exit that skipped the
     // terminal lifecycle event). Re-check the current state — a concurrent completion may already
     // have released it — then release its correlation and flush its transcript.
@@ -945,6 +1024,12 @@ export class RelayTranscriptService {
     const state = this.#streams.get(stream);
     if (state?.completed) return undefined;
     return { ring, createdAt: state?.createdAt ?? this.#now() };
+  }
+
+  /** How long ago the stream was first seen, in ms (unparseable clocks read as old → warn). */
+  #ageMs(state: StreamState): number {
+    const age = Date.parse(this.#now()) - Date.parse(state.createdAt);
+    return Number.isFinite(age) ? age : Number.POSITIVE_INFINITY;
   }
 
   #stateFor(stream: string): StreamState {

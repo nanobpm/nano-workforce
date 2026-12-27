@@ -12,16 +12,16 @@
 //   • NO REPLAY: there is no agent `start/delivery-graph` operation to call — the self-approval hole is
 //     closed by absence.
 //   • COMPLETION: when the instance ends, the poller reconciles the run to `done`.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns } from "../app/deliveryGraphRun.ts";
-import { pollDeliveryGraphPhase } from "../app/service.ts";
-import { isDeliveryEscalationTwin } from "../app/deliveryHuman.ts";
+import { pollDeliveryGraphPhase } from "../app/deliveryPasses.ts";
+import { DELIVERY_HUMAN_ELEMENT } from "../app/deliveryHuman.ts";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -49,7 +49,7 @@ interface DispatchResult {
 const GRAPH: DeliveryGraph = {
   name: "release runbook e2e",
   nodes: [
-    { id: "open", kind: "agent", agent: { jobType: "senior:demo", prompt: "open + prep" } },
+    { id: "open", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "open + prep" } },
     { id: "publish", kind: "human", human: { prompt: "run the manual OTP publish" } },
   ],
   edges: [{ from: "open", to: "publish" }],
@@ -63,9 +63,9 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-delivery-dispatch-e2e-"));
+    const d = testTmpDir("nwf-delivery-dispatch-e2e-");
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };
@@ -83,7 +83,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── Agent surface ends at stage: compile → ready + digest, staged, NOTHING launched ───────────
     const staged = await api.call<StagedResult>("compileDeliveryGraph", { body: GRAPH });
-    assert.equal(staged.status, 200, "a valid graph compiles");
+    assertThatResponse(staged).hasStatus(200);
     assert.equal(staged.body.status, "ready");
     assert.ok(staged.body.digest, "the response carries the content digest that names the proposal");
     // The self-approval hole is closed by ABSENCE: no run key / token / PIK in the response.
@@ -102,7 +102,7 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── Operator dispatch: dispatch the digest → deploys + runs engine-natively ───────────────────
     const dispatched = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest, repoless: true } });
-    assert.equal(dispatched.status, 202, "dispatching a staged digest launches the run");
+    assertThatResponse(dispatched).hasStatus(202);
     assert.equal(dispatched.body.status, "running");
     assert.equal(dispatched.body.alreadyRunning, false);
     assert.ok(dispatched.body.processInstanceKey, "the run carries the started engine instance key");
@@ -124,13 +124,13 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
 
     // ── No replay: the consumed proposal cannot re-launch ─────────────────────────────────────────
     const replay = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest, repoless: true } });
-    assert.equal(replay.status, 400, "an already-dispatched digest cannot be re-dispatched");
+    assertThatResponse(replay).hasStatus(400);
     await app.settle();
     assert.equal(agentFired, 1, "the agent side effect STILL fired only once (no double-launch)");
 
     // ── Completion: complete the human stop → the instance ends → the poller reconciles to done ───
     const open = await app.engine.searchUserTasks({ state: "CREATED" });
-    const human = open.find((t) => t.elementId?.startsWith("delivery-human-task__") && !isDeliveryEscalationTwin(t.elementId));
+    const human = open.find((t) => t.elementId === DELIVERY_HUMAN_ELEMENT);
     assert.ok(human, `a human user task is open, got ${JSON.stringify(open.map((t) => t.elementId))}`);
     await app.engine.completeUserTask(human.userTaskKey, { humanOutcome: "completed" });
     await app.settle();
@@ -146,9 +146,9 @@ describe("delivery-graph dispatch — agent compiles→stages, operator dispatch
     const api = app.api;
     const graph: DeliveryGraph = { name: "manual gate", nodes: [{ id: "ack", kind: "human", human: { prompt: "click done" } }] };
     const staged = await api.call<StagedResult>("compileDeliveryGraph", { body: graph });
-    assert.equal(staged.status, 200);
+    assertThatResponse(staged).hasStatus(200);
     const res = await api.call<DispatchResult>("dispatchDeliveryGraph", { body: { digest: staged.body.digest, repoless: true } });
-    assert.equal(res.status, 202, "dispatching a human-only graph runs it");
+    assertThatResponse(res).hasStatus(202);
     assert.equal(res.body.status, "running");
     assert.equal(res.body.sideEffecting, false);
     assert.ok(res.body.processInstanceKey);

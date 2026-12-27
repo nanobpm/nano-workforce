@@ -1,0 +1,299 @@
+{
+  "schemaVersion": "1.0",
+  "title": "Activations",
+  "nodes": [
+    {
+      "type": "nav",
+      "id": "nav",
+      "props": {
+        "variant": "bar",
+        "title": "Nano Workforce",
+        "items": [
+          {
+            "label": "Overview",
+            "page": "overview"
+          },
+          {
+            "label": "Connect over MCP",
+            "page": "mcp"
+          },
+          {
+            "label": "Lineage",
+            "page": "lineage"
+          },
+          {
+            "label": "Convergence",
+            "page": "home"
+          },
+          {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Epics",
+            "page": "epic"
+          },
+          {
+            "label": "Feature",
+            "page": "feature"
+          },
+          {
+            "label": "Delivery Graphs",
+            "page": "delivery-graphs",
+            "badge": {
+              "source": "app",
+              "table": "delivery_graph_proposals",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "staged"
+                }
+              ],
+              "tone": "ok",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Tasks",
+            "page": "tasks",
+            "badge": {
+              "source": "app",
+              "table": "user_tasks",
+              "filter": [],
+              "tone": "danger",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Auto-resolutions",
+            "page": "auto-resolutions",
+            "badge": {
+              "source": "app",
+              "table": "escalation_auto_resolutions__read_model",
+              "filter": [
+                {
+                  "field": "review_state",
+                  "eq": "pending"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 5000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Cockpit",
+            "page": "cockpit"
+          },
+          {
+            "label": "Board",
+            "page": "board"
+          },
+          {
+            "label": "Velocity",
+            "page": "velocity"
+          },
+          {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
+            "label": "Friction",
+            "page": "friction"
+          },
+          {
+            "label": "Triage",
+            "page": "triage"
+          },
+          {
+            "label": "Activations",
+            "page": "activations"
+          }
+        ],
+        "sticky": true
+      }
+    },
+    {
+      "type": "text",
+      "id": "title",
+      "props": {
+        "text": "Job activations",
+        "variant": "heading"
+      }
+    },
+    {
+      "type": "text",
+      "id": "subtitle",
+      "props": {
+        "variant": "sub",
+        "text": "Every activation (lease) of an open agent job, as observed by the activation poll (issue #683). A job whose lease lapses and is taken again (by the same or another worker) shows a timed_out row followed by the next attempt; the transcript of a reactivated job concatenates both attempts under one stream. Ended = the job left the open queue (completed, failed or cancelled). Closed rows are kept 14 days, capped at 20,000 rows, and truncated hourly."
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "activation-stats",
+      "props": {
+        "title": "By job type",
+        "rowKey": "job_type",
+        "refreshMs": 30000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "job_activation_stats_view",
+          "orderBy": {
+            "field": "job_type",
+            "dir": "asc"
+          }
+        },
+        "columns": [
+          {
+            "field": "job_type",
+            "header": "Job type"
+          },
+          {
+            "field": "activations",
+            "header": "Activations"
+          },
+          {
+            "field": "jobs",
+            "header": "Jobs"
+          },
+          {
+            "field": "reactivations",
+            "header": "Reactivations"
+          },
+          {
+            "field": "timeouts",
+            "header": "Timeouts"
+          },
+          {
+            "field": "open_leases",
+            "header": "Open leases"
+          },
+          {
+            "field": "avg_held_s",
+            "header": "Avg held (s)"
+          },
+          {
+            "field": "last_activated_at",
+            "header": "Last activation",
+            "format": "datetime"
+          }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
+      "id": "activation-events",
+      "props": {
+        "title": "Activation history",
+        "rowKey": "id",
+        "refreshMs": 10000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "job_activation_events",
+          "orderBy": {
+            "field": "activated_at",
+            "dir": "desc"
+          }
+        },
+        "columns": [
+          {
+            "field": "activated_at",
+            "header": "Activated",
+            "format": "datetime"
+          },
+          {
+            "field": "job_key",
+            "header": "Job",
+            "truncate": true
+          },
+          {
+            "field": "attempt",
+            "header": "Attempt"
+          },
+          {
+            "field": "job_type",
+            "header": "Job type"
+          },
+          {
+            "field": "worker",
+            "header": "Worker"
+          },
+          {
+            "field": "lease_until",
+            "header": "Lease until",
+            "format": "datetime"
+          },
+          {
+            "field": "ended_at",
+            "header": "Ended",
+            "format": "datetime"
+          },
+          {
+            "field": "end_reason",
+            "header": "Outcome",
+            "badge": true
+          }
+        ],
+        "detail": {
+          "fields": [
+            {
+              "field": "process_instance_key",
+              "label": "Process instance"
+            },
+            {
+              "field": "element_id",
+              "label": "Element"
+            },
+            {
+              "field": "last_seen_at",
+              "label": "Last seen holding the lease"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

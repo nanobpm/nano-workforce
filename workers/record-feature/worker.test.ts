@@ -9,18 +9,21 @@
 // that delivered a keyed PR, the comment targets the CLAIMED issue (the run row's repo +
 // issue_number, not the PR's repository), and a failed comment never fails the job.
 import { test } from "node:test";
-import { assert, assertEquals } from "#test-assert";
+import { assert, assertEquals, assertRejects } from "#test-assert";
 import { noopLog } from "../../test/log.ts";
 import { KEYLESS_OPENED_SUMMARY } from "../../app/plan.ts";
 import handler from "./worker.ts";
 
 // biome-ignore lint/suspicious/noExplicitAny: tiny in-memory app double, mirrors record-feature-implementing.worker.test
-function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: string[] } {
+function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: string[]; deferredWrites: Array<{ sql: string; params: unknown[] }> } {
   const stores: Record<string, Record<string, unknown>[]> = { feature_runs: rows };
   const linkWrites: string[] = [];
+  const deferredWrites: Array<{ sql: string; params: unknown[] }> = [];
   return {
     app: {
       stores,
+      // Engine liveness double (#846 review): every instance ACTIVE unless a test overrides it.
+      engine: { searchProcessInstances: async (q: { processInstanceKeys: string[] }) => q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) },
       data: {
         table(name: string, key: string) {
           const store = (stores[name] ??= []);
@@ -43,6 +46,10 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
               return Promise.resolve(row);
             },
           };
+        },
+        // Issue #2028: the Deferred read model a verified close marks closed.
+        source() {
+          return { db: { run: (sql: string, params: unknown[] = []) => deferredWrites.push({ sql, params }), all: () => [{ r: 0 }] } };
         },
         open() {
           return {
@@ -73,6 +80,7 @@ function fakeApp(rows: Record<string, unknown>[]): { app: any; linkWrites: strin
       log: noopLog(),
     },
     linkWrites,
+    deferredWrites,
   };
 }
 
@@ -363,5 +371,274 @@ test("a blocked run with no reason still persists a non-blank question", async (
     assert(String(rows[0].question).trim().length > 0, "never blank");
   } finally {
     gh.restore();
+  }
+});
+
+// Issue #1243: a SPLIT run reports `skipped` while its issue stays open — it must not end Done
+// unowned. The guard reroutes it to the `feature-blocked` operator task (an escalation).
+function stubIssueState(state: string | null) {
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevToken = process.env.GITHUB_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    if (state !== null && /\/issues\/\d+$/.test(u.pathname)) return new Response(JSON.stringify({ state }), { status: 200 });
+    return new Response("boom", { status: 500 });
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = prevFetch;
+    if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+    if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevToken;
+  };
+}
+
+for (const [state, label] of [["open", "open"], [null, "unreadable"]] as const) {
+  test(`#1243: a "Part of" split reporting skipped on a ${label} issue escalates instead of ending Done`, async () => {
+    const restore = stubIssueState(state);
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      const out = await handler(
+        {
+          jobKey: "j-split",
+          variables: {
+            featureKey: "owner/repo#7",
+            status: "skipped",
+            summary: "Landed the kernel (Part of #7); filed #8 which closes #7",
+            claimIssue: true,
+          },
+        } as never,
+        app,
+      );
+      assertEquals(out.featureStatus, "blocked", "routes to the feature-blocked operator task");
+      assertEquals(rows[0].status, "awaiting_operator", "the run stays live (non-terminal) for the operator");
+      const esc = app.stores.feature_escalations as { question: string }[];
+      assertEquals(esc.length, 1);
+      assert(esc[0].question.includes("owner/repo#7"), "the question names the unowned issue");
+      assert(esc[0].question.includes("follow-up"), "the question explains the split remedy");
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("#1243: a skipped run whose issue is CLOSED stays skipped (scope delivered)", async () => {
+  const restore = stubIssueState("closed");
+  const rows = [{ ...ROW }];
+  const { app, deferredWrites } = fakeApp(rows);
+  try {
+    const out = await handler(
+      { jobKey: "j-closed", variables: { featureKey: "owner/repo#7", status: "skipped", claimIssue: true } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "skipped");
+    assertEquals(rows[0].status, "skipped");
+    // Issue #2028: observed closed → its Deferred row is marked closed, only as of the revision before the read.
+    assertEquals(deferredWrites.map((w) => w.params.slice(1)), [["owner/repo#7", 0]]);
+  } finally {
+    restore();
+  }
+});
+
+// Issue #1254: an agent that reports `skipped` because the scope is ALREADY delivered and links the
+// merged PR gets its claim verified; a verified claim closes the issue with evidence (no escalation).
+function stubDeliveredClaim(pr: { merged_at: string | null; body: string }) {
+  const prevTransport = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevToken = process.env.GITHUB_TOKEN;
+  const prevFetch = globalThis.fetch;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  const calls: string[] = [];
+  const posted: string[] = [];
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    const u = new URL(String(url));
+    calls.push(`${method} ${u.pathname}`);
+    if (method === "GET" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "open" }), { status: 200 });
+    if (method === "GET" && /\/issues\/7\/timeline$/.test(u.pathname)) return new Response("[]", { status: 200 });
+    if (method === "GET" && /\/pulls\/3027$/.test(u.pathname)) {
+      return new Response(JSON.stringify({
+          ...pr,
+          merged: pr.merged_at !== null,
+          state: "closed",
+          base: { ref: "main", repo: { full_name: "owner/repo" } },
+          title: "feat: x",
+          html_url: "https://github.com/owner/repo/pull/3027",
+        }), { status: 200 });
+    }
+    if (method === "POST" && /\/issues\/7\/comments$/.test(u.pathname)) {
+      posted.push(String(JSON.parse(String(init?.body ?? "{}")).body ?? ""));
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    }
+    if (method === "PATCH" && /\/issues\/7$/.test(u.pathname)) return new Response(JSON.stringify({ state: "closed" }), { status: 200 });
+    return new Response("Not Found", { status: 404 });
+  }) as typeof fetch;
+  return {
+    calls,
+    posted,
+    restore: () => {
+      globalThis.fetch = prevFetch;
+      if (prevTransport === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+      else process.env.NANO_PR_GITHUB_TRANSPORT = prevTransport;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    },
+  };
+}
+
+const deliveredJob = {
+  jobKey: "j-delivered",
+  variables: {
+    featureKey: "owner/repo#7",
+    status: "skipped",
+    summary: "Scope already delivered by https://github.com/owner/repo/pull/3027 (merged).",
+    claimIssue: true,
+  },
+};
+
+test("#1254: a VERIFIED already-delivered skip closes the issue with evidence instead of escalating", async () => {
+  const gh = stubDeliveredClaim({ merged_at: "2026-12-01T00:00:00Z", body: "Closes #7" });
+  const rows = [{ ...ROW }];
+  const { app, deferredWrites } = fakeApp(rows);
+  try {
+    const out = await handler(deliveredJob as never, app);
+    assertEquals(out.featureStatus, "skipped");
+    assertEquals(rows[0].status, "skipped");
+    assertEquals(rows[0].delivery_label, "already delivered");
+    // Issue #2028: nwf closed the issue, so its Deferred row is marked closed (no extra GitHub call).
+    assertEquals(deferredWrites.map((w) => w.params[1]), ["owner/repo#7"]);
+    assertEquals(app.stores.feature_escalations, undefined, "no escalation recorded");
+    assertEquals(gh.posted.length, 1);
+    assert(gh.posted[0].includes("https://github.com/owner/repo/pull/3027"), "the comment links the evidence");
+    assert(gh.calls.includes("PATCH /repos/owner/repo/issues/7"), "the issue is closed");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("#1254: an UNVERIFIABLE already-delivered claim (PR not merged) still escalates", async () => {
+  const gh = stubDeliveredClaim({ merged_at: null, body: "Closes #7" });
+  const rows = [{ ...ROW }];
+  const { app } = fakeApp(rows);
+  try {
+    const out = await handler(deliveredJob as never, app);
+    assertEquals(out.featureStatus, "blocked");
+    assertEquals(gh.posted.length, 0);
+    assert(!gh.calls.some((c) => c.startsWith("PATCH")), "the issue is not closed");
+  } finally {
+    gh.restore();
+  }
+});
+
+// Issue #1369: a MISSING status (engine var-spill) must fail the job, never record `blocked`.
+for (const status of [undefined, null, "  "]) {
+  test(`a missing status (${JSON.stringify(status)}) fails the job and records nothing`, async () => {
+    const gh = stubGithubComments();
+    const rows = [{ ...ROW }];
+    const { app } = fakeApp(rows);
+    try {
+      await assertRejects(
+        () => handler({ jobKey: "jm", variables: { featureKey: "owner/repo#7", status } } as never, app),
+        Error,
+        "required variable `status` missing",
+      );
+      assertEquals(rows[0].status, "running", "the run row was not recorded as blocked");
+      assertEquals((app.stores.feature_escalations ?? []).length, 0, "no blocked escalation recorded");
+    } finally {
+      gh.restore();
+    }
+  });
+}
+
+test("a status-less ABANDONED cell escalation still records blocked (a human decision)", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    const out = await handler(
+      { jobKey: "ja", variables: { featureKey: "owner/repo#7", status: null, cellResolution: "abandon" } } as never,
+      app,
+    );
+    assertEquals(out.featureStatus, "blocked");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("a blocked result without a reason says the agent gave no reason", async () => {
+  const gh = stubGithubComments();
+  const { app } = fakeApp([{ ...ROW }]);
+  try {
+    await handler({ jobKey: "jr", variables: { featureKey: "owner/repo#7", status: "blocked" } } as never, app);
+    const rows = app.stores.feature_escalations as Record<string, unknown>[];
+    assert(String(rows[0].question).includes("agent gave no reason"));
+  } finally {
+    gh.restore();
+  }
+});
+
+test("record-feature (#846 review): a raise-only delivery promotes the first-push draft; a converging one leaves it to the loop", async () => {
+  const { isRaiseOnlyDelivery, makeHandler } = await import("./worker.ts");
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", undefined), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", false), true);
+  assertEquals(isRaiseOnlyDelivery("opened", "o/r#5", true), false, "the convergence loop's park promotes it");
+  assertEquals(isRaiseOnlyDelivery("opened", null, false), false, "keyless: nothing to promote");
+  assertEquals(isRaiseOnlyDelivery("blocked", "o/r#5", false), false);
+  for (const converge of [false, true]) {
+    const calls: string[] = [];
+    const h = makeHandler({
+      promoteDraft: async (repo, n) => {
+        calls.push(`${repo}#${n}`);
+        throw new Error("boom: a failed promotion never fails the run");
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    const out = await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge } } as any,
+      app,
+    );
+    assertEquals(out.featureStatus, "opened");
+    assertEquals(calls, converge ? [] : ["o/r#5"]);
+  }
+});
+
+test("record-feature (#846 review): raise-only promotion re-checks THIS incarnation's ownership before mutating", async () => {
+  const { makeHandler } = await import("./worker.ts");
+  const cases: Array<{ name: string; tracking: Record<string, unknown>[]; owns: boolean; state?: string }> = [
+    { name: "live same incarnation", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: true },
+    { name: "cancelled (derived abandoned)", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "abandoned" }], owns: false },
+    { name: "replaced by a new incarnation", tracking: [{ feature_key: "o/r#1", process_key: "99", derived_status: "running" }], owns: false },
+    { name: "row missing", tracking: [], owns: false },
+    // `opened` is not an activeStatus, so the view never folds a terminated run: the engine decides.
+    { name: "terminated after the opened write", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "TERMINATED" },
+    { name: "engine read fails", tracking: [{ feature_key: "o/r#1", process_key: "77", derived_status: "opened" }], owns: false, state: "THROW" },
+  ];
+  for (const c of cases) {
+    const verdicts: boolean[] = [];
+    const h = makeHandler({
+      promoteDraft: async (_repo, _n, stillOwns) => {
+        verdicts.push(await stillOwns());
+        return "promoted";
+      },
+    });
+    const { app } = fakeApp([{ feature_key: "o/r#1", repo: "o/r", issue_number: 1 }]);
+    app.stores.feature_runs__tracking = c.tracking;
+    if (c.state) {
+      const state = c.state;
+      app.engine.searchProcessInstances = async (q: { processInstanceKeys: string[] }) => {
+        if (state === "THROW") throw new Error("engine unreachable");
+        return q.processInstanceKeys.map((k) => ({ processInstanceKey: k, state }));
+      };
+    }
+    await h(
+      // biome-ignore lint/suspicious/noExplicitAny: test-only job double
+      { jobKey: "j", processInstanceKey: "77", variables: { featureKey: "o/r#1", status: "opened", pr: "o/r#5", converge: false } } as any,
+      app,
+    );
+    assertEquals(verdicts, [c.owns], c.name);
   }
 });

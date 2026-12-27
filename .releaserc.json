@@ -29,10 +29,10 @@
             { "type": "build", "section": "Build System" },
             { "type": "revert", "section": "Reverts" },
             { "type": "docs", "section": "Documentation" },
-            { "type": "test", "hidden": true },
-            { "type": "ci", "hidden": true },
-            { "type": "chore", "hidden": true },
-            { "type": "style", "hidden": true }
+            { "type": "test", "effect": "hidden" },
+            { "type": "ci", "effect": "hidden" },
+            { "type": "chore", "effect": "hidden" },
+            { "type": "style", "effect": "hidden" }
           ]
         }
       }

@@ -52,9 +52,9 @@ jobs:
       - name: Check BPMN diagram freshness (layout)
         run: npm run layout:check
 
-      # Deploy-safety gate: every model-authored `{{template}}` agent-prompt header must resolve
-      # to a declared, non-blank prompt (and no agent prompt may ship blank). A broken/blank token
-      # means a prompt-less agent — the root of the empty escalations on nano-bpm #597/#599.
+      # Deploy-safety gate: every declared `linkName="prompt"` `zeebe:linkedResource` must resolve to a
+      # deployed, non-blank prompt under resources/ (resources/-relative id; Markdown or JSON decision
+      # prompts). A broken link means a prompt-less agent.
       - name: Check agent prompt templates
         run: npm run check:prompts
 
@@ -62,7 +62,7 @@ jobs:
       # hand-authored in resources/processes/*.bpmn OR produced by the delivery-graph compiler — must
       # carry `<zeebe:agentDefinition agentType="external"/>`, or the engine refuses to mint an
       # AgentInstance for it and the run persists no durable agentic transcript (the 269 failed
-      # creates on omarchy). Compiled agent cells are deliberately prompt-LESS (the resolved #884
+      # creates on a worker host). Compiled agent cells are deliberately prompt-LESS (the resolved #884
       # "Decide", Option (a)): the compiler emits the marker on EVERY agent cell unconditionally, and
       # the gate keys agent-ness on the `<rank>:<task>` colon-form type (the type-keyed scanner), so a
       # compiled cell that drops the marker fails here, not silently at runtime.
@@ -83,6 +83,15 @@ jobs:
       - name: Check contract registry (no synonyms / undeclared keys)
         run: npm run check:contracts
 
+      # Repo invariants (issue #1951): hard rules that used to live only in AGENTS.md prose — no test
+      # retries, no cancelActivity="true", scalar-only message envelopes, no dotted agentTask ioMapping
+      # targets, no INTEGER DEFAULT 0 badge columns, public-artefact hygiene (tailnet domains + an
+      # operator denylist supplied via NWF_HYGIENE_DENYLIST, never committed with real values).
+      - name: Check repo invariants
+        run: npm run check:invariants
+        env:
+          NWF_HYGIENE_DENYLIST: ${{ secrets.NWF_HYGIENE_DENYLIST }}
+
       # MCP tool-schema gate (epic #605, S0): every projected (non-`x-mcp`) request-body operation
       # must carry a self-contained, `$ref`-free inline `body` schema — the runtime projector copies
       # it VERBATIM into the tool `inputSchema`, so a leaked `$ref` is unresolvable in a standard MCP
@@ -93,6 +102,13 @@ jobs:
 
       # Runs the full *.test.ts suite under Node's built-in test runner (node:test), which strips
       # TypeScript types on the fly (Node >= 22.6) — no build step.
+      # Pack-dependency gate (issue #2009): npm never packs package-lock.json, so an install from the
+      # pack resolves the declared ranges from scratch. Fail if those ranges don't resolve without the
+      # lock (e.g. a peer mismatch `npm ci` hides), or if the tarball lacks an npm-shrinkwrap.json
+      # identical to the lock.
+      - name: Check pack dependencies (fresh resolve + shrinkwrap)
+        run: npm run check:pack-deps
+
       - name: Test (Node)
         run: npm test
 
@@ -133,6 +149,40 @@ jobs:
 
       - name: Smoke test (dry-run sequence + stubbed-console phase 2)
         run: sh test/install-smoke.sh
+
+  # Remote /agentic through a RELEASED nano gateway in front of the REAL app (issue #1726, follow-up
+  # of nanobpm/nano-bpm#2917). The gateway's own tests use a mock upstream; this one runs the pinned
+  # gateway release, lets it supervise this repository as a project, and checks SECURE-mode access,
+  # the runtime LOCAL override / missing /agentic/mode → 403, and the forwarded PROXIED_HEADER.
+  # The binary is pinned by version AND sha256, so a bump is a deliberate two-line change.
+  gateway-e2e:
+    name: E2E (released nano gateway, agentic)
+    runs-on: ubuntu-latest
+    env:
+      GATEWAY_RELEASE: nanobpmn-v0.27.0
+      GATEWAY_SHA256: d46704d079f58fd8cbef7329b1214d0fda5f8d1748af077acc28ff520c0c3f84
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the released gateway (checksum-pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nano-gateway" \
+            "https://github.com/jwulf/c8ctl-plugin-nano/releases/download/${GATEWAY_RELEASE}/nanobpm-gateway-rest-server-linux-x64"
+          echo "${GATEWAY_SHA256}  $RUNNER_TEMP/nano-gateway" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/nano-gateway"
+          "$RUNNER_TEMP/nano-gateway" --version
+
+      - name: E2E (gateway → real app, agentic channel)
+        run: NWF_GATEWAY_BIN="$RUNNER_TEMP/nano-gateway" npm run e2e:gateway
 
   derivation-parity:
     name: derivation parity (nwf corpus regression guard)

@@ -5,5 +5,5 @@
  *  source: `UserTaskContext.subjectType` and the `/escalations?kind=` filter enum
  *  (`ESCALATION_KIND_VALUES`, app/listFilters.ts) both derive from it, so a new subject kind (e.g.
  *  `triage`, issue #1157) can never be listed yet unfilterable. */
-export const USER_TASK_SUBJECT_TYPES = ["feature", "plan", "pr", "delivery", "agent", "friction", "triage"] as const;
+export const USER_TASK_SUBJECT_TYPES = ["feature", "plan", "pr", "delivery", "agent", "friction", "triage", "release"] as const;
 export type UserTaskSubjectType = (typeof USER_TASK_SUBJECT_TYPES)[number];

@@ -52,8 +52,9 @@ The channel has three modes, selected by environment (see `main.ts`):
   `NANO_PR_WEBHOOK_SECRET` is set, the channel **is** mounted with a well-known token: no *shared
   secret* (and no capability credential) is required — the well-known token is still presented, so
   peers on the trusted LAN can connect off-box. Exposure depends on network
-  reachability (the server bind plus any reverse proxy/port forwarding); the startup `WARN` fires
-  when the hub sees a non-loopback bind **or** cannot verify the bind at all (`server.address()` is
+  reachability (the server bind plus any reverse proxy/port forwarding); on a non-loopback bind the app **refuses to start**
+  unless `NANO_AGENTIC_ALLOW_WIDE_BIND=1` (then it WARNs; issue #1206), and the startup `WARN` fires
+  when the hub cannot verify the bind at all (`server.address()` is
   `null`), so it won't flag exposure created by a same-host proxy forwarding `/agentic`.
 - **SECURE mode** — set `NANO_AGENTIC_SECRET` (falls back to `NANO_PR_WEBHOOK_SECRET`) to require a
   shared identity secret (the same value on the hub and every peer), presented as `?token=…`.
@@ -62,7 +63,7 @@ The channel has three modes, selected by environment (see `main.ts`):
 ## Event-sourced transcripts (#251)
 
 The H3 transcript store (`db/migrations/024_agentic_transcript.sql`) is already **append-only and
-offset-keyed** — the log half of dsh's event-sourced-session pattern. `transcript-events.ts` adds the
+offset-keyed** — the log half of dsh's event-sourced-session pattern. The shared `@nanobpm/agentic/transcript` package (imported directly — the local fork was retired in #620) adds the
 derivation half:
 
 - **Typed, merge-extensible event vocabulary** — `parseTranscriptEvent` is the **one** parser that
@@ -73,7 +74,7 @@ derivation half:
   `mergeTranscriptVocab` — never a second parser.
 - **One `deriveView()` fold** — every higher-level view (the cockpit's structured message/tool/turn
   view in `cockpit/transcript-derive.ts`, and any future search / token-accounting / export consumer)
-  is a **derivation** of the single log: "the log IS the state". `transcript-events.drift.test.ts`
+  is a **derivation** of the single log: "the log IS the state". `transcript-grammar.drift.test.ts`
   asserts exactly one parser (no consumer re-parses raw bytes).
 - **Replay-by-reseed / fork** — `transcript-fork.ts` seeds a **new** stream from an existing log up to
   a chosen offset, so an exited session can be branched and replayed independently, offset-parity

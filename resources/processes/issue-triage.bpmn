@@ -89,6 +89,9 @@
         <zeebe:linkedResources>
           <zeebe:linkedResource resourceId="prompts/triage-assess.json" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
+        <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_toAssess</bpmn:incoming>
       <bpmn:outgoing>t_toAssessed</bpmn:outgoing>
@@ -113,6 +116,7 @@
           <zeebe:linkedResource resourceId="prompts/triage.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=triageBrief + (if is defined(authorReply) and authorReply != null then &#34;\n\n---\n\nThe author replied to an earlier request for information:\n\n&#34; + authorReply else &#34;&#34;)" target="appendPrompt" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
@@ -205,6 +209,7 @@
           <zeebe:linkedResource resourceId="prompts/triage-video.md" bindingType="latest" resourceType="GenericScript" linkName="prompt" />
         </zeebe:linkedResources>
         <zeebe:ioMapping>
+          <zeebe:input source="=null" target="resumeFromCheckpoint" />
           <zeebe:input source="=videoBrief + (if is defined(feedback) and feedback != null then &#34;\n\n---\n\nA reviewer REJECTED your previous video. Redo it, addressing this feedback:\n\n&#34; + feedback else &#34;&#34;)" target="appendPrompt" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>
@@ -223,6 +228,10 @@
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="TriageVideoIn" />
         </zeebe:properties>
+        <zeebe:ioMapping>
+          <zeebe:output source="=null" target="reviewDecision" />
+          <zeebe:output source="=null" target="feedback" />
+        </zeebe:ioMapping>
       </bpmn:extensionElements>
       <bpmn:incoming>t_toRecordVideo</bpmn:incoming>
       <bpmn:outgoing>t_toReview</bpmn:outgoing>
@@ -231,7 +240,7 @@
       <bpmn:extensionElements>
         <zeebe:formDefinition formId="triage-review" />
         <zeebe:userTask />
-        <zeebe:assignmentDefinition candidateGroups="operators" />
+        <zeebe:assignmentDefinition candidateGroups="=if (is defined(escalationCandidateGroup) and escalationCandidateGroup != null and trim(string(escalationCandidateGroup)) != &#34;&#34;) then [escalationCandidateGroup] else [&#34;operators&#34;]" />
       </bpmn:extensionElements>
       <bpmn:incoming>t_toReview</bpmn:incoming>
       <bpmn:outgoing>t_reviewed</bpmn:outgoing>

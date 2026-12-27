@@ -25,7 +25,10 @@
 // already-running plan (returning `alreadyRunning`), and `recordPlanDep` collapses a duplicate edge.
 // Because the probes are seeded once at instance creation, a re-run that finds the plan already
 // running never creates a second instance — so the gate is seeded exactly once.
+
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import type { Caller } from "@nanobpm/urban/runtime";
+import { DEFAULT_ESCALATION_GROUP, type EscalationOwnership, escalationOwnership, withDeclaredAgent } from "./identity.ts";
 import {
   type AdmittedEpic,
   admittedEpics,
@@ -36,6 +39,7 @@ import {
   startPlan,
 } from "./plan.ts";
 import { type ReadinessProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
+import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
 
 /** Derive the `capability` readiness probe for ONE inbound inter-epic edge: it goes green when the
  * producer epic (`depends_on_plan_key`) has published a release of `package` whose provenance carries
@@ -127,11 +131,24 @@ export interface LoweringResult {
  * exists, so the FK holds). Idempotent end-to-end: re-running it neither double-starts an epic, nor
  * re-seeds a gate, nor duplicates an edge. The set's membership is `planKeys` (every admitted epic,
  * roots included) — the same list the door staged. */
+/** The ownership an epic launch records (issue #1189/#1940/#2024). A caller owns its epic; a launch
+ *  with no caller (auth off, or internal) keeps the unassigned `operators` defaults and clears any
+ *  previous submitter, but still records the agent the request DECLARED — the declaration is a
+ *  claim that needs no verified caller. Only a callerless launch with no declaration is `undefined`. */
+export function launchOwnership(caller: Caller | undefined, repo: string, declaredAgent: string | null): EscalationOwnership | undefined {
+  if (caller !== undefined) return withDeclaredAgent(escalationOwnership(caller, repo), declaredAgent);
+  if (!declaredAgent) return undefined;
+  return withDeclaredAgent({ submittedBy: null, escalationAssignee: null, escalationCandidateGroup: DEFAULT_ESCALATION_GROUP }, declaredAgent);
+}
+
 export async function lowerAdmittedSet(
   data: DataLayer,
   engine: EngineClient,
   planKeys: readonly string[],
   env: Record<string, string | undefined> = process.env,
+  caller?: Caller,
+  /** Issue #2024: the agent id the request declared (`X-Nano-Agent-Id`); recorded, never trusted. */
+  declaredAgent: string | null = null,
 ): Promise<LoweringResult> {
   // Read the staged epics (for repo/base/issue) and the staged edges (the DAG) for the set.
   const epicByKey = new Map<string, AdmittedEpic>();
@@ -162,6 +179,11 @@ export async function lowerAdmittedSet(
     const parsed = parseIssue(staged.issue_url) ?? parseIssue(planKey);
     if (!parsed) continue;
     const gate = gateByKey.get(planKey);
+    // Issue #1189: the submitting caller owns a NEWLY started epic's escalations; an epic that is
+    // already running keeps its original submitter (startPlan short-circuits before writing it). An
+    // internal launch with no caller CLEARS the attribution rather than inheriting a previous
+    // launch's submitter (issue #1940); startPlan persists it before the instance exists.
+    const ownership = launchOwnership(caller, parsed.repo, declaredAgent);
     await startPlan(data, engine, parsed, staged.base_branch, {
       readinessProbes: gate?.probes,
       probeTimeout: gate?.probeTimeout,
@@ -171,6 +193,9 @@ export async function lowerAdmittedSet(
       // SQLite 0|1 (and any pre-124 row that predates the column reads as 0 ⇒ opted out, the safe
       // default).
       autoResolveEscalations: staged.auto_resolve_escalations === 1,
+      // Preserve the staged source (issue #1357): a default-derived 0/1 must not be re-labelled explicit.
+      autoResolveEscalationsSource: staged.auto_resolve_escalations_source === "default" ? "default" : "explicit",
+      ownership,
     });
   }
 
@@ -194,18 +219,29 @@ export async function lowerAdmittedSet(
   };
 }
 
-/** Compare two ISO-8601 durations of the shape `readinessTimeout` emits (`PT…`), returning true when
- * `a` is the LONGER. Kept deliberately small: the derived probes all share one default, so this only
- * ever breaks a tie; it parses the `PnDTnHnMnS` fields the emitter can produce and never throws. */
+/** Is ISO-8601 duration `a` at least as long as `b`? Compared through the ONE canonical
+ * `isoDurationToMs` grammar (weeks/months/years included), never a second parser. */
 function isoLonger(a: string, b: string): boolean {
-  return isoDurationSeconds(a) >= isoDurationSeconds(b);
+  return isoDurationToMs(a, "PT0S") >= isoDurationToMs(b, "PT0S");
 }
 
-/** Coarse ISO-8601 duration → seconds for the `PnDTnHnMnS` subset `msToIsoDuration` emits. Only used
- * to pick the longer of two derived bounds; a malformed value parses as 0 rather than throwing. */
-function isoDurationSeconds(iso: string): number {
-  const m = iso.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/);
-  if (!m) return 0;
-  const [, d, h, min, s] = m;
-  return Number(d ?? 0) * 86400 + Number(h ?? 0) * 3600 + Number(min ?? 0) * 60 + Number(s ?? 0);
+/** Issue #1409: a follow-up dispatched into an epic respects that epic's dependency gates. Merge the
+ * epic's leading gate (the `capability` probes derived from its INBOUND inter-epic edges — the SAME
+ * derivation `deriveEpicSchedule` seeds the epic's own preflight with) into the follow-up's own
+ * declared readiness. The bound is the LONGER of the two timeouts and the poll is the SHORTER, so no
+ * gate is cut short. An epic with no inbound edges (a root epic) leaves the readiness untouched. */
+export function withEpicGate(
+  readiness: { probes: readonly ReadinessProbe[]; probeTimeout: string | null; probePollEvery: string | null },
+  epicKey: string,
+  edges: readonly PlanDep[],
+  env: Record<string, string | undefined> = process.env,
+): { probes: ReadinessProbe[]; probeTimeout: string | null; probePollEvery: string | null } {
+  const gate = deriveEpicSchedule([epicKey], edges, env).dependents[0];
+  // Normalise the follow-up's own bound through the canonical validator so a year/month part is folded
+  // into days and never reaches the engine as a timer (PR #1981: `P1Y` would fire at once).
+  const own = readiness.probeTimeout ? isoDuration(readiness.probeTimeout, readiness.probeTimeout) : null;
+  if (!gate) return { probes: [...readiness.probes], probeTimeout: own, probePollEvery: readiness.probePollEvery };
+  const probeTimeout = own && isoLonger(own, gate.probeTimeout) ? own : gate.probeTimeout;
+  const probePollEvery = readiness.probePollEvery && !isoLonger(readiness.probePollEvery, gate.probePollEvery) ? readiness.probePollEvery : gate.probePollEvery;
+  return { probes: [...readiness.probes, ...gate.probes], probeTimeout, probePollEvery };
 }

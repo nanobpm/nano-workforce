@@ -30,6 +30,7 @@
 //      mirroring `renderResolvedDepsBrief`) and into a qualified bind map keyed `<nodeId>.<fact>`
 //      (`humanEmitBind`, mirroring the probe `bind`) so a downstream `capability`/`npm`/`pr` edge
 //      binds and pins exactly the value the human handed forward.
+import type { EngineClient } from "@nanobpm/urban";
 import type { DeliveryFact, DeliveryNodeHuman } from "../nano-generated/api-io.d.ts";
 import { DELIVERY_FACT_TYPES, type DeliveryFactType, FACT_NAME_MAX_LENGTH, FACT_NAME_PATTERN } from "./deliveryGraph.ts";
 import { redactFreeText } from "./redactText.ts";
@@ -44,8 +45,8 @@ export const DELIVERY_HUMAN_ELEMENT = "delivery-human-task";
 
 /** True for any user-task element id a delivery-graph `human` node schedules. The S3 static body
  *  (`delivery-human.bpmn`) uses the bare `delivery-human-task` id, but the S4 compiler INLINES the
- *  human body once per node into the one-shot process (embedded sub-processes — call activities are a
- *  no-op on the pinned WASM engine, so a single shared static instance is not reusable), giving each a
+ *  human body once per node into the one-shot process (embedded sub-processes, so each node gets its own
+ *  node-local scope rather than one shared static instance), giving each a
  *  UNIQUE convention id `delivery-human-task__<element>` (and its bounded-timeout escalation twin
  *  `delivery-human-task__<element>__esc`). Exact-membership routing on the bare id would drop these, so
  *  every surface that recognises a delivery human task (completion routing in `agentCompletion.ts`, the
@@ -53,6 +54,95 @@ export const DELIVERY_HUMAN_ELEMENT = "delivery-human-task";
  *  for the id convention, so the compiler's id form and the routers can never drift apart. */
 export function isDeliveryHumanElement(elementId: string): boolean {
   return elementId === DELIVERY_HUMAN_ELEMENT || elementId.startsWith(`${DELIVERY_HUMAN_ELEMENT}__`);
+}
+
+/** Issue #1916: the ONE shared human-node cell (`resources/processes/delivery-human.bpmn`). Every compiled
+ *  `human` node calls it (`<el>_humanCell`), so every human node's task parks on the bare
+ *  {@link DELIVERY_HUMAN_ELEMENT} inside its OWN child instance. */
+export const DELIVERY_HUMAN_PROCESS_ID = "delivery-human";
+
+/** The per-node canonical task id (`delivery-human-task__<element>`) — the key `human_labels` is stamped
+ *  under and the id a graph compiled before issue #1916 inlined. A resolved shared-cell task maps onto it,
+ *  so every label/question/phase lookup reads ONE key whether the node runs in the cell or inline. */
+export function deliveryHumanNodeTaskId(nodeElement: string): string {
+  return `${DELIVERY_HUMAN_ELEMENT}__${nodeElement}`;
+}
+
+/** A compiled node element id (`n0`, `n12`, …) — the shape `nodeElement` must carry to be trusted. */
+const NODE_ELEMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Which graph node a delivery-human user task belongs to (issue #1916). */
+export type DeliveryHumanTaskResolution =
+  | {
+      ok: true;
+      /** `cell` — the bare task in a shared `delivery-human` child; `inlined` — a pre-#1916 per-node task. */
+      source: "cell" | "inlined";
+      /** The per-node canonical id ({@link deliveryHumanNodeTaskId}, or the inlined id verbatim). */
+      nodeTaskId: string;
+      /** The authored node id, when the cell carries it (`null` for an inlined task). */
+      nodeId: string | null;
+      /** The instance that OWNS the node — the calling graph instance for a cell task (its parent), the
+       *  task's own instance for an inlined one. Labels and the subject resolve against THIS instance, so a
+       *  node id repeated under different parents never resolves to the wrong graph. */
+      callerInstanceKey: string;
+      /** The node's resolved form key, as the caller passed it to the cell (`null` when not carried). */
+      formKey: string | null;
+    }
+  | { ok: false; reason: string };
+
+/** The engine reads {@link resolveDeliveryHumanTask} needs. */
+export type DeliveryHumanLookupEngine = Pick<EngineClient, "searchVariables" | "searchProcessInstances">;
+
+/** The label a delivery-human task carries when its node cannot be resolved: it is still SHOWN (never
+ *  hidden), but its completion is refused — a node is never guessed. */
+export const UNRESOLVED_DELIVERY_HUMAN_QUESTION =
+  "A delivery-graph human step is waiting, but its graph node could not be resolved (no node id or calling graph instance on the task). Completing it is refused until it resolves; check the graph run.";
+
+function decodeStringVar(row: { value: string; isTruncated?: boolean } | undefined): string | null {
+  if (!row || row.isTruncated) return null;
+  try {
+    const v: unknown = JSON.parse(row.value);
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** THE single lookup from a delivery-human user task to its graph node (issue #1916) — used by the Tasks
+ *  inbox (labels, question, form, subject), the run phase pill and the completion door, so none repeats
+ *  it. Returns `null` when `elementId` is not a delivery-human task at all.
+ *
+ *   • A pre-#1916 INLINED task (`delivery-human-task__<el>[__esc…]`) resolves from its id — graphs already
+ *     running keep working.
+ *   • A shared-cell task (the bare `delivery-human-task`) resolves from the child instance's root
+ *     `nodeElement`/`nodeId`/`formKey` inputs plus its PARENT instance. A missing `nodeElement` or parent
+ *     yields `{ ok: false }` — the caller shows a fallback label and refuses completion; it never guesses.
+ *  Engine read errors propagate (the caller fails closed). */
+export async function resolveDeliveryHumanTask(
+  engine: DeliveryHumanLookupEngine,
+  task: { elementId: string; processInstanceKey: string | number | null | undefined },
+): Promise<DeliveryHumanTaskResolution | null> {
+  const { elementId } = task;
+  if (!isDeliveryHumanElement(elementId)) return null;
+  const pik = task.processInstanceKey == null ? "" : String(task.processInstanceKey).trim();
+  if (elementId !== DELIVERY_HUMAN_ELEMENT) {
+    if (!pik) return { ok: false, reason: "the task carries no process instance" };
+    return { ok: true, source: "inlined", nodeTaskId: elementId, nodeId: null, callerInstanceKey: pik, formKey: null };
+  }
+  if (!pik) return { ok: false, reason: "the shared-cell task carries no process instance" };
+  const read = async (name: string): Promise<string | null> =>
+    decodeStringVar((await engine.searchVariables({ processInstanceKey: pik, scopeKey: pik, name })).find((r) => r.name === name));
+  const [nodeElement, nodeId, formKey, instances] = await Promise.all([
+    read("nodeElement"),
+    read("nodeId"),
+    read("formKey"),
+    engine.searchProcessInstances({ processInstanceKeys: [pik] }),
+  ]);
+  if (nodeElement === null || !NODE_ELEMENT_PATTERN.test(nodeElement)) return { ok: false, reason: `delivery-human cell ${pik} carries no node element` };
+  const self = instances.find((i) => String(i.processInstanceKey) === pik);
+  const parent = self?.parentProcessInstanceKey == null ? "" : String(self.parentProcessInstanceKey).trim();
+  if (!parent) return { ok: false, reason: `delivery-human cell ${pik} has no calling graph instance` };
+  return { ok: true, source: "cell", nodeTaskId: deliveryHumanNodeTaskId(nodeElement), nodeId, callerInstanceKey: parent, formKey };
 }
 
 /** The id suffix the S4 compiler appends for a service node's bounded-timeout escalation TWIN user task
@@ -78,6 +168,11 @@ export const DELIVERY_WAIT_ESCALATION_KIND_MARKER = "__wait";
  *  marker). */
 export const DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_SUFFIX}${DELIVERY_WAIT_ESCALATION_KIND_MARKER}`;
 
+/** Issue #1020: the id suffix of an agent node's NON-cancelling queue-wait / capacity alert
+ *  (`delivery-human-task__<el>__esc__queue`). Like the wait twin it has no retry path (the queued job is
+ *  left untouched; the operator only acknowledges), so it renders the select-less GENERIC_HUMAN_FORM. */
+export const DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_SUFFIX}__queue`;
+
 /** True for a delivery-graph SERVICE-node escalation TWIN user task — the bounded-timeout `__esc` twin
  *  or an agent's producer-contract `__contract` twin — as opposed to a plain per-node human task
  *  (`delivery-human-task__<el>`). Unlike that per-node human task, which renders a DIFFERENT form per
@@ -98,7 +193,7 @@ export const DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX = `${DELIVERY_ESCALATION_TWIN_
 export function isDeliveryEscalationTwin(elementId: string): boolean {
   const prefix = `${DELIVERY_HUMAN_ELEMENT}__`;
   if (!elementId.startsWith(prefix)) return false;
-  for (const suffix of [DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_CONTRACT_TWIN_SUFFIX]) {
+  for (const suffix of [DELIVERY_WAIT_ESCALATION_TWIN_SUFFIX, DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVERY_CONTRACT_TWIN_SUFFIX]) {
     if (elementId.endsWith(suffix) && elementId.length > prefix.length + suffix.length) return true;
   }
   return false;
@@ -117,13 +212,24 @@ export function isDeliveryWaitEscalationTwin(elementId: string): boolean {
   );
 }
 
+/** True for an agent node's queue-wait capacity alert twin (`…__esc__queue`, issue #1020) — like the
+ *  wait twin, it renders the select-less {@link GENERIC_HUMAN_FORM}. */
+export function isDeliveryQueueEscalationTwin(elementId: string): boolean {
+  const prefix = `${DELIVERY_HUMAN_ELEMENT}__`;
+  return (
+    elementId.startsWith(prefix) &&
+    elementId.endsWith(DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX) &&
+    elementId.length > prefix.length + DELIVERY_QUEUE_ESCALATION_TWIN_SUFFIX.length
+  );
+}
+
 /** Strip the trailing escalation-twin suffix (`__esc`, the wait-gate `__esc__wait`, or `__contract`)
  *  to recover the base per-node element id (`delivery-human-task__<el>`). The `__esc__wait` kind marker
  *  MUST be stripped before the bare `__esc` (it ends in `__esc`, so stripping `__esc` first would leave
  *  a dangling `__wait`). A non-twin id is returned unchanged. Single source of truth for the strip so
  *  every "resolve the twin to its base node" lookup agrees on the suffix set. */
 export function stripDeliveryEscalationTwinSuffix(elementId: string): string {
-  return elementId.replace(/__(esc__wait|esc|contract)$/, "");
+  return elementId.replace(/__(esc__wait|esc__queue|esc|contract)$/, "");
 }
 
 /** The read-model "Decision context" for a parked delivery-graph `human` node (issue #772). The Tasks
@@ -163,7 +269,7 @@ export function deliveryHumanContextQuestion(
  *  static fallback — the "no actionable information" escalations of instance 171774. A real human
  *  node (or its `__esc` twin) keeps its authored instruction label. */
 export function needsLiveDeliveryPrompt(humanLabels: Record<string, string> | undefined, elementId: string): boolean {
-  if (!/__(esc__wait|esc|contract)$/.test(elementId)) return false;
+  if (!/__(esc__wait|esc__queue|esc|contract)$/.test(elementId)) return false;
   const labels = humanLabels ?? {};
   const base = stripDeliveryEscalationTwinSuffix(elementId);
   return !(labels[elementId] ?? labels[base] ?? "").trim();
@@ -614,4 +720,22 @@ export function renderHumanEmitBrief(facts: readonly BoundFact[]): string {
   lines.push("");
   lines.push("These are the contract the human handed forward; a different value is a different run.");
   return lines.join("\n");
+}
+
+/** The human nodes a graph instance is parked on through the shared cell (issue #1916): one entry per
+ *  ACTIVE `delivery-human` child of `graphInstanceKey`, carrying its node's canonical task id (resolved by
+ *  {@link resolveDeliveryHumanTask}) — or the bare {@link DELIVERY_HUMAN_ELEMENT} when the node cannot be
+ *  resolved, so the park still shows (with a fallback label) rather than vanishing. A child whose parent
+ *  resolves to a DIFFERENT instance is skipped. */
+export async function deliveryHumanCellParks(engine: DeliveryHumanLookupEngine, graphInstanceKey: string): Promise<{ elementId: string }[]> {
+  const children = await engine.searchProcessInstances({ parentProcessInstanceKey: graphInstanceKey, processDefinitionId: DELIVERY_HUMAN_PROCESS_ID, state: "ACTIVE" });
+  const parks: { elementId: string }[] = [];
+  for (const child of children) {
+    // Re-check the filter on the row itself: a reduced engine may answer a filtered search unfiltered.
+    if (child.processDefinitionId !== DELIVERY_HUMAN_PROCESS_ID || String(child.parentProcessInstanceKey ?? "") !== graphInstanceKey) continue;
+    const res = await resolveDeliveryHumanTask(engine, { elementId: DELIVERY_HUMAN_ELEMENT, processInstanceKey: child.processInstanceKey });
+    if (res?.ok && res.callerInstanceKey !== graphInstanceKey) continue;
+    parks.push({ elementId: res?.ok ? res.nodeTaskId : DELIVERY_HUMAN_ELEMENT });
+  }
+  return parks;
 }

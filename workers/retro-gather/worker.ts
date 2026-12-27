@@ -8,6 +8,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { readBlackboard } from "../../app/blackboard.ts";
 import { gatherConformance, renderConformanceBrief } from "../../app/conformance.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { gatherRetro, renderRetroBrief } from "../../app/retro.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -37,4 +38,4 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   };
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

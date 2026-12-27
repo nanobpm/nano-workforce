@@ -28,11 +28,11 @@ export const PR_STATUS_VALUES: readonly string[] = [
 
 /** Every `status` value accepted by the `/status` `status` filter (PR + delivery-run statuses). */
 export const STATUS_FILTER_VALUES: readonly string[] = [
-  ...new Set([...PR_STATUS_VALUES, ...DELIVERY_GRAPH_RUN_STATUSES, "incident"]),
+  ...new Set([...PR_STATUS_VALUES, ...DELIVERY_GRAPH_RUN_STATUSES, "incident", "parked"]),
 ];
 
 /** The `/status` row kinds. */
-export const STATUS_KIND_VALUES = ["pr", "delivery"] as const;
+export const STATUS_KIND_VALUES = ["pr", "delivery", "parked"] as const;
 
 /** The `/escalations` subject kinds (`subjectType`), derived from the canonical `USER_TASK_SUBJECT_TYPES`;
  *  `epic` is accepted as the alias of `plan`. */
@@ -170,14 +170,16 @@ export interface StatusFilterRow {
   prKey?: unknown;
   repo?: unknown;
   runKey?: unknown;
+  subjectKey?: unknown;
 }
 
 /** Apply a parsed `/status` filter (AND across params, OR within a repeatable one). */
 export function applyStatusFilter<R extends StatusFilterRow>(rows: readonly R[], f: StatusFilter): R[] {
   return rows.filter((r) => {
     const prKey = typeof r.prKey === "string" ? r.prKey : null;
-    const key = prKey ?? (typeof r.runKey === "string" ? r.runKey : "");
-    const repo = typeof r.repo === "string" ? r.repo : repoOfKey(prKey);
+    // A parked follow-up is keyed by its subject (its runKey is the owning run's instance key).
+    const key = typeof r.subjectKey === "string" ? r.subjectKey : (prKey ?? (typeof r.runKey === "string" ? r.runKey : ""));
+    const repo = typeof r.repo === "string" ? r.repo : r.repo === null && r.kind === "parked" ? null : repoOfKey(prKey);
     if (f.kinds.length && !f.kinds.includes(r.kind)) return false;
     if (f.repos.length && !(repo !== null && f.repos.includes(repo))) return false;
     if (f.keys.length && !f.keys.includes(key)) return false;

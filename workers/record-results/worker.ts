@@ -13,7 +13,9 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import { BpmnError } from "@nanobpm/urban";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { plans, planTasks } from "../../app/plan.ts";
+import { lockRunKeyOf, releaseRepoLock } from "../../app/repoLockStore.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 // Input typed off the model data envelope (`RecordResultsIn` in plan-fanout.bpmn) — ADR 0040.
@@ -31,8 +33,13 @@ const handler: AppJobHandler<In> = async (job, app) => {
   // The trial-merge Abandon arm (issue #1007 review, round 3) reaches this finalizer having
   // enrolled its opened slices converge-ONLY (the operator's explicit merge opt-out for the wave)
   // — record that terminal outcome honestly rather than a generic "dispatched to convergence"
-  // success. `action` is the trial-merge decision variable; it is absent on every other path.
-  const abandoned = job.variables.action === "abandon";
+  // success. `trialAction` is the trial-merge decision variable; it is absent on every other path.
+  // Legacy fallback: plan-fanout instances started on the previous model still carry the decision
+  // as `action` (their RecordResultsIn supplied `action`). Prefer `trialAction`; honour `action`
+  // only when `trialAction` is absent, until those in-flight instances drain.
+  const vars: Record<string, unknown> = job.variables;
+  const decision = vars.trialAction ?? vars.action;
+  const abandoned = decision === "abandon";
 
   // Categorical no-work guard (issue #86): the epic reached its finalizer having opened ZERO PRs —
   // an empty plan (e.g. the planner agent could not persist its result), or every task
@@ -54,6 +61,15 @@ const handler: AppJobHandler<In> = async (job, app) => {
     app.log.error(`record-results: ${planKey} finalized with 0 opened PRs`, {
       taskCount: rows.length,
     });
+    // The incident parks the token BEFORE plan-fanout's `lock-release`, so free the plan's repo lock
+    // here (process-bound, idempotent) — a failed plan with no work left must never keep blocking the
+    // repo's queued waiters. The incident itself is preserved by the throw below.
+    const repo = typeof job.variables.repo === "string" ? job.variables.repo.trim() : "";
+    const runKey = lockRunKeyOf({ planKey });
+    if (repo && runKey) {
+      const processKey = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+      await releaseRepoLock(app.data, app.engine ?? null, { repo, runKey, processKey });
+    }
     throw new BpmnError("NO_WORK_DISPATCHED", `${planKey}: ${outcome}`);
   }
 
@@ -78,4 +94,4 @@ const handler: AppJobHandler<In> = async (job, app) => {
   return {};
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

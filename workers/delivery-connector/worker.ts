@@ -16,9 +16,17 @@ import {
   dispatchConnector,
   isConvergeTarget,
   resolveConvergePr,
+  skippedConvergeSources,
 } from "../../app/deliveryConnector.ts";
 import { deliveryGraphRuns } from "../../app/deliveryGraphRun.ts";
-import { isPrSettled, MAX_ROUNDS, type ParsedPr, parsePr, submitPr } from "../../app/service.ts";
+import { callerInstanceKey } from "../../app/engineCaller.ts";
+import { retryingGithubWorker } from "../../app/githubTransient.ts";
+import { recordedOwnership } from "../../app/identity.ts";
+import { type ParsedPr, parsePr } from "../../app/prParse.ts";
+import { isPrSettled } from "../../app/prProjection.ts";
+import { submitPr } from "../../app/prSubmit.ts";
+import { releaseRepoLock, transferRepoLockToPr } from "../../app/repoLockStore.ts";
+import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 
 // Typed off the compiled `connector` subProcess ioMapping (a RUNTIME-generated definition, so there is
 // no static data-envelope to derive from): `target`/`dedupeKey`/`payload` are seeded from the node's
@@ -28,6 +36,84 @@ interface In extends Record<string, unknown> {
   dedupeKey?: string | null;
   payload?: Record<string, unknown> | null;
   boundFacts?: BoundFact[] | null;
+  handoffLocks?: unknown;
+  /** The owning delivery-graph run's key, passed by a node that enrolls through the shared `converge-cell`
+   * (issue #1813): the job then runs in a CALLED instance whose `processInstanceKey` is not the run's. */
+  deliveryRunKey?: string | null;
+  /** Issue #1815: the caller's connector element (`<el>_task`) when this job runs inside the shared
+   * `delivery-connector` cell. The job then lives in a CALLED instance, so its stable identity (the
+   * derived dedupe key and the hand-off fence) is the CALLER's `<processInstanceKey>:<el>_task`. */
+  callerElement?: string | null;
+}
+
+/** The engine identity a connector job acts as (issue #1815): its own `processInstanceKey`/`elementId`
+ * when it runs inline, else — inside the shared `delivery-connector` cell (`callerElement` set) — the
+ * CALLING graph instance and the caller's `<el>_task` element. Keeping the caller identity means the
+ * derived dedupe key is the SAME `<graphInstance>:<el>_task` an inline connector derived (at-most-once
+ * across a retry that re-enters the cell as a fresh child) and the hold-to-end hand-off is fenced on the
+ * graph instance that holds the lock, never on a short-lived child. */
+export async function connectorIdentity(
+  job: { processInstanceKey?: string | number | null; elementId?: string | null; variables: { callerElement?: unknown } },
+  engine: Parameters<typeof callerInstanceKey>[0],
+): Promise<{ processKey: string | null; elementId: string | null }> {
+  const own = job.processInstanceKey == null ? null : String(job.processInstanceKey);
+  const caller = typeof job.variables.callerElement === "string" ? job.variables.callerElement.trim() : "";
+  if (caller === "" || own === null) return { processKey: own, elementId: job.elementId ?? null };
+  return { processKey: await callerInstanceKey(engine, own, "delivery-connector", "delivery-connector"), elementId: caller };
+}
+
+/** The feeding hold-to-end steps' locks this converge connector takes over (issue #1372), validated off
+ * the untyped job variables: only `{ repo, runKey }` entries with non-blank strings survive. */
+export function readHandoffLocks(raw: unknown): { repo: string; runKey: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const out: { repo: string; runKey: string }[] = [];
+  for (const l of raw) {
+    if (!isPlainObject(l)) continue;
+    const { repo, runKey } = l;
+    if (typeof repo === "string" && repo.trim() !== "" && typeof runKey === "string" && runKey.trim() !== "") out.push({ repo, runKey });
+  }
+  return out;
+}
+
+/** Issue #1372 hand-off: once the converge connector's PR enrollment is durable (delivered, deduped on a
+ * redelivery, or skipped with no PR to protect), the enrolled PR run is the repo's in-flight holder
+ * (`implicitHolders`), so release the feeding steps' hold-to-end locks. Keeping them until the graph ends
+ * deadlocks `A → converge-merge → wait(merged) → B`: a queued exclusive (writer priority) blocks B, while
+ * A's hold is only freed when the graph ends. Fenced on this graph instance; idempotent on redelivery. */
+export async function handOffLocks(
+  app: Parameters<AppJobHandler<In, ConnectorDispatchResult>>[1],
+  locks: readonly { repo: string; runKey: string }[],
+  processKey: string | null,
+  prKey: string | null,
+): Promise<void> {
+  for (const l of locks) {
+    // Transfer the GRANTED hold to the enrolled PR atomically (PR #1788 review): a bare release would let
+    // an exclusive queued ahead of the PR's own acquire in before the PR settles.
+    const out = prKey
+      ? await transferRepoLockToPr(app.data, app.engine, { repo: l.repo, runKey: l.runKey, processKey, prKey })
+      : { transferred: false, ...(await releaseRepoLock(app.data, app.engine, { repo: l.repo, runKey: l.runKey, processKey })) };
+    app.log.info("delivery-connector: handed off step lock", { runKey: l.runKey, repo: l.repo, prKey, ...out });
+  }
+}
+
+/** The PR a converge connector's hold-to-end hand-off protects, resolved from the SAME connector inputs
+ * the dispatch reads (PR #1788 review): a non-converge target, a skipped upstream, or an unparseable PR
+ * yields null (nothing to protect — release outright). Never throws: the hand-off must not wedge. */
+export function handoffPrKey(target: unknown, payload: Record<string, unknown> | null, boundFacts: BoundFact[] | null): string | null {
+  const t = typeof target === "string" ? target.trim() : "";
+  if (!isConvergeTarget(t)) return null;
+  if (skippedConvergeSources(payload?.pr, boundFacts ?? [])) return null;
+  return parsePr(resolveConvergePr(payload?.pr, boundFacts ?? []))?.prKey ?? null;
+}
+
+/** The hand-off worker's lenient read of the connector inputs: unlike {@link readConnectorInput} it never
+ * throws (a blank target or a malformed payload just means "no PR to protect"). */
+export function readConnectorHandoffInput(vars: Record<string, unknown>): { target: string; payload: Record<string, unknown> | null; boundFacts: BoundFact[] | null } {
+  return {
+    target: typeof vars.target === "string" ? vars.target.trim() : "",
+    payload: isPlainObject(vars.payload) ? vars.payload : null,
+    boundFacts: Array.isArray(vars.boundFacts) ? vars.boundFacts : null,
+  };
 }
 
 /** A plain (non-array, non-null) object — the only shape a connector `payload` may take. */
@@ -61,21 +147,35 @@ let launchStampSleep: (ms: number) => Promise<void> = (ms) => new Promise((r) =>
 export function setLaunchStampSleep(sleep?: (ms: number) => Promise<void>): void {
   launchStampSleep = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
 }
-async function resolveAutoResolveEscalations(data: DataLayer, processInstanceKey: string | null): Promise<boolean> {
-  if (!processInstanceKey) return false;
+/** The delivery-graph run that owns this connector job's process instance (keyed by `process_key`), or
+ * `null` when none does. The ONE lookup both the escalation-steward opt-in and the enrolled PR's lineage
+ * root (`root_request_key = run_key`, the run-to-PR contract every read model joins on) derive from. */
+export async function resolveEnrollingRun(
+  data: DataLayer,
+  processInstanceKey: string | null,
+  deliveryRunKey: string | null = null,
+): Promise<{ runKey: string; autoResolve: boolean } | null> {
   const runs = deliveryGraphRuns(data);
+  // Issue #1813: a node enrolling through the shared `converge-cell` runs this job in a called child
+  // instance, so its own process key matches no run — the caller passes the run key explicitly instead.
+  const byRunKey = typeof deliveryRunKey === "string" ? deliveryRunKey.trim() : "";
+  if (byRunKey !== "") {
+    const run = (await runs.all()).find((r) => String(r.run_key) === byRunKey);
+    return run == null ? null : { runKey: String(run.run_key), autoResolve: run.auto_resolve_escalations === 1 };
+  }
+  if (!processInstanceKey) return null;
   for (let attempt = 0; attempt < LAUNCH_STAMP_POLLS; attempt++) {
     const rows = await runs.all();
     const run = rows.find((r) => r.process_key != null && String(r.process_key) === String(processInstanceKey));
-    if (run != null) return run.auto_resolve_escalations === 1;
+    if (run != null) return { runKey: String(run.run_key), autoResolve: run.auto_resolve_escalations === 1 };
     // No row carries this process_key yet. If a launch-in-flight row (NULL process_key) is still
     // waiting for its stamp, re-poll; otherwise there is genuinely no run for this instance — fail
     // closed without burning the remaining budget.
     const launchInFlight = rows.some((r) => r.process_key == null && r.status === "running");
-    if (!launchInFlight) return false;
+    if (!launchInFlight) return null;
     if (attempt < LAUNCH_STAMP_POLLS - 1) await launchStampSleep(LAUNCH_STAMP_POLL_MS);
   }
-  return false;
+  return null;
 }
 
 /** Validate + normalise the untyped job variables into the shape the connector surface accepts. Job
@@ -162,14 +262,31 @@ export function readConvergeInput(
 
 const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => {
   const { target, payload, boundFacts, warnings } = readConnectorInput(job.variables);
+  const id = await connectorIdentity(job, app.engine);
   // A `converge`/`converge-merge` target enrolls a PR into the shared convergence (+ merge) loop.
   // Parse + validate its payload BEFORE claiming a ledger row, so a misconfigured converge node (no
   // parseable `pr`) fails CLOSED without writing a junk dispatch row it could never act on.
+  // Issue #1028: a converge connector whose PR comes only from SKIPPED upstream agent(s) (nothing to do,
+  // no PR) has nothing to enroll — complete as a recorded no-op instead of failing closed into an
+  // incident. No ledger row: there is no side effect to fence.
+  if (isConvergeTarget(target)) {
+    const skippedFrom = skippedConvergeSources(payload?.pr, boundFacts ?? []);
+    if (skippedFrom) {
+      const detail = `skipped — upstream ${skippedFrom.join(", ")} skipped (no PR to enroll)`;
+      app.log.info("delivery-connector: skipped", { target, detail });
+      await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), id.processKey, null);
+      return {
+        connectorOutcome: "skipped",
+        connectorDedupeKey: connectorDedupeKey({ dedupeKey: job.variables.dedupeKey ?? null, processInstanceKey: id.processKey, elementId: id.elementId }) ?? "",
+        connectorDetail: detail,
+      };
+    }
+  }
   const converge = isConvergeTarget(target) ? readConvergeInput(target, payload, boundFacts) : null;
   const dedupeKey = connectorDedupeKey({
     dedupeKey: job.variables.dedupeKey ?? null,
-    processInstanceKey: job.processInstanceKey ?? null,
-    elementId: job.elementId ?? null,
+    processInstanceKey: id.processKey,
+    elementId: id.elementId,
   });
   if (!dedupeKey) {
     // No author key AND no engine identity to derive one — un-dedupable. Fail closed rather than
@@ -216,8 +333,19 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
           // instance), NOT the inherited `autoResolveEscalations` process variable — an upstream agent
           // completion can clobber that variable, so the durable row is the only trustworthy source
           // (issue #889 review). Fails closed (false) when no run row matches.
-          const autoResolve = await resolveAutoResolveEscalations(app.data, job.processInstanceKey != null ? String(job.processInstanceKey) : null);
-          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, dedupeKey, false, autoResolve, !converge.convergeOnly);
+          const run = await resolveEnrollingRun(
+            app.data,
+            id.processKey,
+            typeof job.variables.deliveryRunKey === "string" ? job.variables.deliveryRunKey : null,
+          );
+          const autoResolve = run?.autoResolve ?? false;
+          // Lineage root: the owning run's key (the canonical run-to-PR mapping, `root_request_key =
+          // run_key`, which the run read model, lineage and compute evaluation join on), so the PR is
+          // attributed to its run whatever the connector's dedupe key looks like. Falls back to the
+          // stable dedupe key only when no run owns this instance (a hand-started connector).
+          // Issue #1189 review: the PR continues the delivery run's submission — carry its ownership.
+          const ownership = run?.runKey ? recordedOwnership(app.data, { kind: "delivery", subjectKey: run.runKey }, converge.parsed.repo) : null;
+          await submitPr(app.data, app.engine, converge.parsed, converge.dependsOn, MAX_ROUNDS, converge.convergeOnly, run?.runKey ?? dedupeKey, false, autoResolve, !converge.convergeOnly, null, null, null, null, false, true, ownership);
           app.log.info("delivery-connector: enrolled PR into convergence loop", {
             target,
             dedupeKey,
@@ -230,7 +358,8 @@ const handler: AppJobHandler<In, ConnectorDispatchResult> = async (job, app) => 
       : undefined,
   );
   app.log.info("delivery-connector", { target, dedupeKey, outcome: result.connectorOutcome });
+  if (converge) await handOffLocks(app, readHandoffLocks(job.variables.handoffLocks), id.processKey, converge.parsed.prKey);
   return result;
 };
 
-export default handler;
+export default retryingGithubWorker(handler);

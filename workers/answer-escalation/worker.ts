@@ -16,13 +16,16 @@
 // resume itself is owned by the engine (userTask completion), so this worker only reconciles the
 // durable rows; it returns no variables, leaving the submitted `answer` untouched so it flows on to
 // the next review round.
+
 import type { AppJobHandler } from "@nanobpm/urban";
 import { generationGuard, recordAdjudication } from "../../app/adjudications.ts";
 import { taskCompletions } from "../../app/agentCompletion.ts";
+import { designRulingHistory, designRulingsBrief, recordDesignRuling } from "../../app/designRuling.ts";
 import { runGh, useGh } from "../../app/github.ts";
-import { githubFetch, githubHttpError } from "../../app/githubTransient.ts";
+import { githubFetch, githubHttpError, retryingGithubWorker } from "../../app/githubTransient.ts";
 import { endOpenMergeAuditWait } from "../../app/reviewWaitAudit.ts";
 import { answeredByFromActorKind, isOperatorDecision, postAgentScopeDecisionNote, type ScopeNoteDeps } from "../../app/scopeDecision.ts";
+import { serialSection, serialTx } from "../../app/serialTx.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 interface Escalation extends Record<string, unknown> {
@@ -71,7 +74,7 @@ const GH_TIMEOUT_MS = 30_000;
 async function tokenApi(path: string, init: { method?: string; body?: string } = {}): Promise<Response> {
   const token = process.env.GITHUB_TOKEN ?? "";
   if (!token) throw new Error("no GitHub transport: gh unavailable and GITHUB_TOKEN unset");
-  const r = await githubFetch(`https://api.github.com/${path}`, {
+  const r = await githubFetch(`https://api.github.com/${path}`, { site: "answer-escalation.token-api",
     ...init,
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "content-type": "application/json" },
     signal: AbortSignal.timeout(GH_TIMEOUT_MS),
@@ -82,8 +85,8 @@ async function tokenApi(path: string, init: { method?: string; body?: string } =
 const ghScopeNoteDeps: ScopeNoteDeps = {
   prReferenceText: async (repo, prNumber) => {
     if (await useGh()) {
-      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { timeoutMs: GH_TIMEOUT_MS });
-      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { timeoutMs: GH_TIMEOUT_MS });
+      const head = await runGh(["pr", "view", String(prNumber), "--repo", repo, "--json", "title,body", "--jq", '[.title, (.body // "")] | join("\\n")'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
+      const commits = await runGh(["api", "--paginate", `repos/${repo}/pulls/${prNumber}/commits?per_page=100`, "--jq", ".[].commit.message"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return `${head.trim()}\n${commits.trim()}`;
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -100,14 +103,14 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   comment: async (repo, number, body) => {
     if (await useGh()) {
-      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { timeoutMs: GH_TIMEOUT_MS });
+      await runGh(["issue", "comment", String(number), "--repo", repo, "--body", body], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return;
     }
     await tokenApi(`repos/${repo}/issues/${number}/comments`, { method: "POST", body: JSON.stringify({ body }) });
   },
   isOpenIssue: async (repo, number) => {
     if (await useGh()) {
-      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", `repos/${repo}/issues/${number}`, "--jq", '(.state == "open") and (.pull_request == null)'], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.trim() === "true";
     }
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
@@ -116,7 +119,7 @@ const ghScopeNoteDeps: ScopeNoteDeps = {
   },
   hasNote: async (repo, number, key) => {
     if (await useGh()) {
-      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { timeoutMs: GH_TIMEOUT_MS });
+      const out = await runGh(["api", "--paginate", `repos/${repo}/issues/${number}/comments?per_page=100`, "--jq", ".[].body"], { site: "answer-escalation.token-api", timeoutMs: GH_TIMEOUT_MS });
       return out.includes(key);
     }
     for (let page = 1; page <= 50; page++) {
@@ -210,6 +213,9 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
   // Whether THIS delivery actually retired the escalation (the guarded UPDATE changed a row) — the
   // fence for the privileged scope note, not the earlier non-atomic read of `open`.
   let retiredNow = false;
+  // The committed attribution of the winning completion (convergence answers only) — the ONE source of
+  // a design ruling's author (issue #1870): only a `human` kind ever records a ruling.
+  let committed: { id: string; kind: string; notFirstHand?: boolean } | undefined;
   if (target !== undefined) {
     const ts = new Date().toISOString();
     // Persist the DURABLE adjudication FIRST, BEFORE the escalation/PR rows transition off `open`
@@ -218,13 +224,26 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // still-open row and re-records a no-op; whereas recording it LAST would mean a crash in the window
     // after the rows flip loses the adjudication entirely (the retry finds no open row and returns), so
     // the answered question could re-escalate after restart. Scoped to convergence answers only.
+    // Held in the process-wide serial queue (#1809 review): its autocommitted statements must never
+    // join — and be rolled back with — another handler's suspended `serialTx` transaction, because
+    // `pr.scope-rulings` trusts only a COMMITTED adjudication once the escalation is retired.
     if (isConvergence) {
-      await recordAdjudication(app.data, {
+      await serialSection(async () => {
+        // Re-read the attribution INSIDE the same serial section as the write (#1809 review): a ledger
+        // row seen earlier could have belonged to a since-rolled-back transaction, so only an
+        // attribution that is COMMITTED now may stamp an operator ruling.
+        committed = await latestAdjudicator(app, job.processInstanceKey, answer, completedUserTaskKey, completedCompletionId);
+        // Re-check the target is STILL open inside this serial section (#1899 review): a delayed duplicate
+        // delivery that read it open before another delivery retired it — and a later answer replaced its
+        // ruling and tombstoned its decision — must not record (and so revive) the replaced decision. A
+        // crash-retry before retirement still finds it open; after retirement the decision is durable.
+        if (!(await escs.find({ pr_key: prKey, status: "open" })).some((e) => e.id === target.id)) return;
+        await recordAdjudication(app.data, {
         prKey,
         question: target.question,
         answer,
-        adjudicatedBy: adjudicator?.id,
-        adjudicatedKind: adjudicator?.kind,
+        adjudicatedBy: committed?.id,
+        adjudicatedKind: committed?.kind,
         // Link the decision to the winning completion (issue #806 review) so a later revert of that
         // completion can tombstone it even when it is a FIRST-HAND agent answer with no
         // `source_adjudication_id`. INSERT-if-absent, so it pins to the original first-hand winner.
@@ -235,6 +254,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
         // resurrect a stale adjudication after the reset (issue #806, Copilot review). Undefined when the
         // job carries no instance key — the fence then fails open, exactly like the staleness gate above.
         expectedProcessKey: jobProcessKey,
+      });
       });
     }
     // Fence the escalation/PR transitions on the run generation too (Copilot review of #806). The
@@ -251,12 +271,17 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     // moving the PR status and (for a merge answer) closing the audit wait commit together or not at
     // all, so a failure mid-way can never leave the escalation answered with a stale status/wait. A
     // redelivery after a rollback re-finds the still-open row and redoes the whole unit.
-    retiredNow = await app.data.open().tx(async (db) => {
+    retiredNow = await serialTx(app.data.open(), async (db) => {
       const res = await db.exec(
         `UPDATE "escalations" SET "answer" = ?, "status" = 'answered', "answered_at" = ? WHERE "id" = ? AND "status" = 'open' AND ${guard.sql}`,
         [answer ?? null, ts, target.id, ...guard.params],
       );
       if ((res?.changed ?? 0) === 0) return false;
+      // Issue #1870: an operator's answer to a design escalation (churn, closer look, round cap) is a
+      // ruling binding every later round; it commits with the retirement or not at all.
+      if (isConvergence) {
+        await recordDesignRuling(db, { prKey, escalationId: target.id, question: target.question, answer, adjudicatorId: committed?.id, adjudicatorKind: committed?.kind, notFirstHand: committed?.notFirstHand, sourceCompletionId: completedCompletionId });
+      }
       // Mark any OTHER still-open row `stale` (a `pr.persist-escalation` retry can leave more than one
       // open for the same question). We retire every open row except the one we just answered so a phantom
       // `activePrs` never keeps deriving while the PR is `escalated`.
@@ -321,11 +346,16 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
     (await escs.find({ pr_key: prKey })).some((e) => e.id === escalationId && e.status === "answered" && (e.answer ?? undefined) === (answer ?? undefined));
   if ((retiredNow || crashRetry) && job.variables.scopePending === true && !isOperatorDecision(answeredBy) && repo !== undefined && prNumber !== undefined) {
     await postAgentScopeDecisionNote(
-      { repo, prNumber, prUrl: nonBlank(job.variables.prUrl) ?? `${repo}#${prNumber}`, answeredBy, answer, decisionId: target?.id ?? escalationId },
+      { repo, prNumber, prUrl: nonBlank(job.variables.prUrl) ?? `${repo}#${prNumber}`, answeredBy, answer, decisionId: target?.id ?? escalationId, declaredAgent: adjudicator?.declaredAgent ?? null },
       scopeNoteDeps,
     );
   }
-  return { answeredBy };
+  // No ledger fold here (issue #1794 review): `pr.scope-rulings` rebuilds the classifier's ruling ledger
+  // from the persisted escalation + adjudication rows before every classification, so this task is not a
+  // second writer of `scopeRulings`.
+  // The binding rulings brief every later review round and the assessor receive (issue #1870),
+  // re-derived from the durable rows so it reflects this answer and any ruling it replaced.
+  return { answeredBy, designRulingsBrief: designRulingsBrief(await designRulingHistory(app.data, prKey)) };
 }
 
 /** Who just completed this `wait-answer`: the `{ id, kind }` of the `task_completions` row that
@@ -347,7 +377,7 @@ async function answerEscalation(job: Parameters<AppJobHandler<In>>[0], app: Para
  *  0046) is preserved so a later auto-resume replays with the ORIGINAL attribution and never launders
  *  an agent decision into a human one. `undefined` (fails open to a fresh human task) when the identity
  *  is unavailable or no ledger row exactly matches — rather than attribute a wrong one. */
-async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processInstanceKey: unknown, winningAnswer: string | undefined, completedUserTaskKey: string | undefined, completedCompletionId: number | undefined): Promise<{ id: string; kind: string } | undefined> {
+async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processInstanceKey: unknown, winningAnswer: string | undefined, completedUserTaskKey: string | undefined, completedCompletionId: number | undefined): Promise<{ id: string; kind: string; notFirstHand: boolean; declaredAgent: string | null } | undefined> {
   // Exact ledger-id match by PRIMARY KEY. The engine resumed this token with exactly ONE completion's
   // variables, and that completion stamped its own (globally unique) ledger id here — so look the
   // winner up DIRECTLY by primary key, BEFORE the process-instance fallback below. It must NOT be found
@@ -360,7 +390,9 @@ async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processI
   // a wrong row).
   if (completedCompletionId != null) {
     const exact = await taskCompletions(app.data).get(completedCompletionId);
-    return exact ? { id: exact.actor_id, kind: exact.actor_kind } : undefined;
+    // `autoApplied` carries a replay's provenance (issue #1870 review): a reverted or auto-applied
+    // completion never records a fresh design ruling.
+    return exact ? { id: exact.actor_id, kind: exact.actor_kind, notFirstHand: exact.auto_applied !== 0 || exact.reverted !== 0, declaredAgent: exact.declared_agent ?? null } : undefined;
   }
   // Process-instance fallback for a resume that carried no completion id (a pre-fix / out-of-band
   // token): require the carried user-task identity, then — when the winning answer is known — keep only
@@ -379,7 +411,7 @@ async function latestAdjudicator(app: Parameters<AppJobHandler<In>>[1], processI
   }
   if (candidates.length !== 1) return undefined;
   const only = candidates[0];
-  return { id: only.actor_id, kind: only.actor_kind };
+  return { id: only.actor_id, kind: only.actor_kind, notFirstHand: only.auto_applied !== 0 || only.reverted !== 0, declaredAgent: only.declared_agent ?? null };
 }
 
 /** The trimmed `answer` field recorded in a completion's `variables_json`, or undefined when the JSON
@@ -397,4 +429,4 @@ function completionAnswer(variablesJson: unknown): string | undefined {
   }
 }
 
-export default makeAnswerEscalationHandler();
+export default retryingGithubWorker(makeAnswerEscalationHandler());

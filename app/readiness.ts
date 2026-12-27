@@ -18,7 +18,7 @@
 // any credential is read at execution time from the typed env-contract (`credentialEnv` names a
 // declared {@link EnvKey}; ADR 0004 pinned decision 2) and is redacted from every log line.
 import { isEnvKey, readEnv, readEnvOr } from "./contracts.ts";
-import { allCheckNames, applyRollupEvents, CHECK_EVENTS_QUERY, checkGateConclusions, classifyMergeability, failingCheckNames, type PrState, pendingCheckNames } from "./github.ts";
+import { allCheckNames, applyRollupEvents, CHECK_EVENTS_QUERY, checkGateApps, checkGateConclusions, classifyMergeability, failingCheckNames, type PrState, pendingCheckNames } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { parsePr } from "./prParse.ts";
 import { isoDuration, isoDurationToMs } from "./reviewWait.ts";
@@ -40,8 +40,13 @@ export type ProbeKind = "http" | "command" | "npm" | "github-check" | "capabilit
  *   • `merged`       — the PR has landed; binds `mergedSha` (the merge commit) as an output.
  *   • `mergeable`    — GitHub reports the PR as landable now ({@link classifyMergeability} `ready`:
  *                      CLEAN/HAS_HOOKS/UNSTABLE/BEHIND — required review + checks satisfied).
- *   • `checks-green` — every head check run is complete with none failing (required checks green). */
-export type PrCondition = "ready" | "merged" | "mergeable" | "checks-green";
+ *   • `checks-green` — every head check run is complete with none failing (required checks green).
+ *   • `released`     — the PR has landed AND a published `match.package` release tag of the PR's repo
+ *                      contains its merge commit (issue #1493). Binds `mergedSha` + `releasedTag`. It is
+ *                      bound to the PR an upstream node EMITTED (`<node>.pr`), never to whatever closed
+ *                      an issue — a hand-closed issue has no closing PR, so a probe keyed off the
+ *                      issue's closer could never open. */
+export type PrCondition = "ready" | "merged" | "mergeable" | "checks-green" | "released";
 
 /** The declared epic (plan-fanout) state an `epic` probe waits for (issue #568). An nwf epic fans out
  * many slice PRs across waves whose numbers are unknown at compose time, so this kind gates on the
@@ -82,7 +87,7 @@ export const ON_TIMEOUTS: readonly OnTimeout[] = ["escalate", "fail", "continue"
 // graph; issue #778 review — thread deliveryGraphCompiler.ts:1398).
 export const DEFAULT_ON_TIMEOUT: OnTimeout = "escalate";
 export const BACKOFFS: readonly Backoff[] = ["fixed", "exponential"];
-export const PR_CONDITIONS: readonly PrCondition[] = ["ready", "merged", "mergeable", "checks-green"];
+export const PR_CONDITIONS: readonly PrCondition[] = ["ready", "merged", "mergeable", "checks-green", "released"];
 export const EPIC_CONDITIONS: readonly EpicCondition[] = ["merged", "done"];
 export const ISSUE_CONDITIONS: readonly IssueCondition[] = ["closed", "completed", "closed-by-pr-merged"];
 
@@ -106,7 +111,7 @@ export interface ProbeMatch {
   /** capability: the upstream issue/PR handle the resolved version must carry in its publish
    * provenance — `nano-ide#274` or the bare `#274`. Required for the `capability` kind. */
   readonly capabilityRef?: string;
-  /** capability: the package whose releases are scanned (e.g. `@nanobpm/urban`). Provenance is
+  /** capability / pr(`released`): the package whose releases are scanned (e.g. `@nanobpm/urban`). Provenance is
    * per-package scoped — the same `#C` may appear in two packages — so this is required. */
   readonly package?: string;
   /** capability: an OPTIONAL empirical verifier command for the gated fallback (decision 5). Run
@@ -127,6 +132,11 @@ export interface ProbeMatch {
    * `closed-by-pr-merged` (completed AND a closing PR is MERGED, bound downstream as a `pr` fact).
    * Issue #997. */
   readonly issueState?: IssueCondition;
+  /** capability / pr(`released`): also count SemVer PRERELEASE versions (`<pkg>@1.2.0-beta.1`), ordered by
+   * SemVer precedence (`1.2.0-beta.1` < `1.2.0`). Default `false`: a prerelease is not a release, so a
+   * gate on a prerelease-only package fails closed (waits, then the default escalate-on-timeout).
+   * Issue #1518. */
+  readonly includePrereleases?: boolean;
 }
 
 /** The poll cadence: how often to re-probe, how long to keep trying, and the backoff shape. */
@@ -170,6 +180,10 @@ export interface ProbeResult {
    * surfaces the candidate releases the matcher saw and whether each referenced the ref, letting a
    * human/agent tell a genuine "not published yet" from a transient false-negative. */
   readonly observed?: string;
+  /** Set when `ready` is a FAIL-OPEN fallback (the dependency could not be read at all), not an observed
+   * pass. The probe loop proceeds on it; a caller that must PROVE the blocker cleared (the steward's
+   * readiness auto-acknowledge, issue #1637) must treat it as not ready. */
+  readonly failOpen?: true;
 }
 
 /** A single published GitHub Release, reduced to the two fields the capability resolver reads: the
@@ -199,11 +213,64 @@ export interface CommandResult {
 export interface ProbeExec {
   httpGet(url: string, headers: Record<string, string>): Promise<HttpResponse>;
   run(command: string, env: Record<string, string | undefined>): Promise<CommandResult>;
+  /** OPTIONAL in-process read of the app's own lineage read-model for `root` (issue #1141), returning
+   * the same `{ items: [...] }` envelope `GET /app/api/lineage?root=` serves. The `epic` kind reads
+   * its OWN app's data, so the worker wires this to `app.data` and never loops out over
+   * `NANO_WORKFORCE_BASE_URL` — a public base behind a gateway/auth proxy answered that self-call 401
+   * on every poll. Absent (a bare executor / tests) → the HTTP read is used. */
+  readLineage?(root: string): Promise<unknown>;
+  /** OPTIONAL in-process, BATCHED read of a desugared `blockedOn` dependency's state (issue #1509):
+   * `closed` (a closed issue or a merged PR), `pending`, or `null` when it cannot say — the probe then
+   * falls back to its `gh` command. The worker wires it to one shared batcher, so N blocked runs on M
+   * distinct issues cost at most one GraphQL request per poll window and spawn no `gh` per issue. */
+  readDependencyState?(repo: string, number: number): Promise<"closed" | "pending" | null>;
+}
+
+/** A probe that CANNOT observe its target (issue #1141): a permanent read failure — bad/missing
+ * credential, an unauthenticated self-read, a nonexistent repo, an absent or incompatible `gh` —
+ * that no amount of polling can clear. Reporting it as "not ready" would park the gate silently until
+ * its (multi-day) timeout, so {@link probeOnce} THROWS this instead and the worker lets it fail the
+ * job: the engine raises an incident carrying the message promptly. Transient failures (network,
+ * 5xx, 403 rate limit) never throw — they stay "not ready" and retry within the bounded wait. */
+export class ProbeUnobservableError extends Error {
+  override name = "ProbeUnobservableError";
+}
+
+/** The FIRST non-blank stderr line of a failed command, redacted and length-capped, so a probe
+ * detail says WHY a read failed (`HTTP 404: Not Found …`) instead of an opaque "gh api failed". */
+export function commandErrorSummary(out: CommandResult): string {
+  // Redact the WHOLE stderr first: splitting first would cut a credential that spans a line break
+  // out of `redactString`'s newline-safe handling and leak its head (PR #1284 review).
+  const redacted = redactString(out.stderr);
+  const line = redacted.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? "";
+  const text = line === "" ? `exit ${out.code}` : line;
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+}
+
+/** Whether a failed `gh` read is PERMANENT (issue #1141): the CLI is absent (127), unauthenticated, or
+ * the target is invisible/absent (401/404/410), or the CLI rejects the invocation (too old for a flag).
+ * 403 is deliberately excluded — GitHub also uses it for a transient rate limit. */
+export function isPermanentGhFailure(out: CommandResult): boolean {
+  if (out.code === 127) return true;
+  return /\bHTTP (401|404|410)\b|Bad credentials|Not Found|gh auth login|not logged in|authentication (required|failed)|unknown (flag|shorthand flag|command)|command not found/i.test(
+    out.stderr,
+  );
+}
+
+/** Classify a failed `gh` read for `kind`: throw {@link ProbeUnobservableError} when permanent, else a
+ * not-ready result whose detail carries the (redacted) error. */
+function ghReadFailure(kind: string, out: CommandResult): ProbeResult {
+  const why = commandErrorSummary(out);
+  if (isPermanentGhFailure(out)) throw new ProbeUnobservableError(`${kind}: cannot observe target — gh api failed: ${why}`);
+  return { ready: false, detail: `${kind}: gh api failed: ${why} (not ready)` };
 }
 
 // ── Poll-policy defaults ──────────────────────────────────────────────────────────────────────
 /** Default interval between poll attempts (ms) when the descriptor omits `poll.everyMs`. */
 export const DEFAULT_EVERY_MS = 15_000;
+/** The default probe poll cadence as the ISO-8601 duration the delivery-graph compiler/runner seeds when a
+ * wait node declares none (issue #1080) — the ONE derivation of the default cadence string. */
+export const DEFAULT_PROBE_POLL_EVERY: string = msToIsoDuration(DEFAULT_EVERY_MS);
 /** Default bounded budget (ms) when the descriptor omits `poll.timeoutMs` (30 minutes). */
 export const DEFAULT_TIMEOUT_MS = 1_800_000;
 /** Default backoff shape when the descriptor omits `poll.backoff`. */
@@ -293,6 +360,9 @@ export function parseProbe(raw: unknown, opts?: { allowLateBoundTarget?: boolean
   // genuinely malformed literal (dot-free, e.g. `foo`) is not fact-ref-shaped, so it still fails. The
   // exemption is gated on `allowLateBoundTarget`: a non-delivery-graph caller (default OFF) has no
   // compiler rewrite, so a fact-ref target there can never resolve — it must fail loudly at submit.
+  if (kind === "pr" && match?.prState === "released" && !match.package) {
+    throw new Error("readiness probe (pr): match.prState 'released' requires 'match.package' (the released package, e.g. '@nanobpm/urban')");
+  }
   if (kind === "pr" && !(allowLateBoundTarget && isFactRefTarget(target)) && !parsePrTarget(target)) {
     throw new Error(
       `readiness probe (pr): 'target' ('${target}') must be an 'owner/repo#<number>' PR reference or a GitHub PR URL (e.g. 'nanobpm/nano-workforce#377')`,
@@ -376,6 +446,10 @@ function parseMatch(raw: Record<string, unknown>): ProbeMatch {
     prState: parsePrCondition(raw.prState),
     epicState: parseEpicCondition(raw.epicState),
     issueState: parseIssueCondition(raw.issueState),
+    // Only an actual boolean `true` or string "true" opts in — a malformed value (e.g. `[true]`) fails
+    // closed, mirroring the compiler's `includePrereleasesEnabled` identity normalisation.
+    includePrereleases:
+      raw.includePrereleases === true || (typeof raw.includePrereleases === "string" && raw.includePrereleases.trim().toLowerCase() === "true") ? true : undefined,
   };
 }
 
@@ -570,11 +644,21 @@ function versionOf(target: string): string | undefined {
  * nano-ide `scripts/publish.mjs` `cmpVersion` so the resolver and the publisher agree on ordering.
  * Missing trailing segments count as 0; returns <0, 0, or >0. */
 export function cmpVersion(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
+  // Compare each component EXACTLY (BigInt) so components above Number.MAX_SAFE_INTEGER never lose
+  // precision and mis-order newest-release selection (issue #1617). A non-digit segment keeps the
+  // legacy Number() coercion semantics (blank → 0, otherwise NaN → treated as equal).
+  const pa = a.split(".");
+  const pb = b.split(".");
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
+    const x = (pa[i] ?? "0").trim();
+    const y = (pb[i] ?? "0").trim();
+    if (/^\d+$/.test(x) && /^\d+$/.test(y)) {
+      const d = BigInt(x) - BigInt(y);
+      if (d !== 0n) return d < 0n ? -1 : 1;
+      continue;
+    }
+    const d = Number(x) - Number(y);
+    if (d !== 0 && !Number.isNaN(d)) return d < 0 ? -1 : 1;
   }
   return 0;
 }
@@ -596,15 +680,69 @@ function bodyReferences(body: string, num: string): boolean {
 /** A numeric-dotted SemVer-ish core, e.g. `1.58.0`. */
 const VERSION_CORE = /^\d+(\.\d+)*$/;
 
+/** The same core plus an optional SemVer prerelease suffix (`1.2.0-beta.1`) and ignored build metadata
+ * (`+sha`). The ONE prerelease-tolerant grammar, used only when `match.includePrereleases` opts in. */
+const PRERELEASE_ID = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
+/** Digit-only prerelease identifiers must not carry leading zeros (SemVer §9); build identifiers may. */
+const VERSION_WITH_PRERELEASE = new RegExp(
+  // A prerelease suffix requires a canonical SemVer `major.minor.patch` core (no leading zeros, exactly
+  // three parts); without one the legacy numeric-dotted stable grammar is preserved.
+  `^(?:\\d+(\\.\\d+)*|(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$`,
+);
+
+/** Does `v` match the release-version grammar — stable-only, or stable + prerelease when opted in? */
+function isReleaseVersion(v: string, includePrereleases: boolean): boolean {
+  return includePrereleases ? VERSION_WITH_PRERELEASE.test(v) : VERSION_CORE.test(v);
+}
+
+/** Compare two versions by SemVer precedence (spec §11): the numeric core via {@link cmpVersion}; then a
+ * version WITHOUT a prerelease outranks one with; prerelease identifiers compare left to right — numeric
+ * ones numerically and below alphanumeric ones, alphanumeric ones in ASCII order, a shorter prefix set
+ * first. Build metadata is ignored. For stable-only versions it is exactly {@link cmpVersion}. */
+export function cmpSemver(a: string, b: string): number {
+  const split = (v: string): [string, string[] | undefined] => {
+    const noBuild = v.split("+")[0] ?? "";
+    const dash = noBuild.indexOf("-");
+    return dash < 0 ? [noBuild, undefined] : [noBuild.slice(0, dash), noBuild.slice(dash + 1).split(".")];
+  };
+  const [ca, pa] = split(a);
+  const [cb, pb] = split(b);
+  const core = cmpVersion(ca, cb);
+  if (core !== 0) return core;
+  if (pa === undefined || pb === undefined) return pa === pb ? 0 : pa === undefined ? 1 : -1;
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i];
+    const y = pb[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const d = BigInt(x) - BigInt(y);
+      if (d !== 0n) return d < 0n ? -1 : 1;
+    } else if (xn !== yn) {
+      return xn ? -1 : 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
 /** Is `tag` a **package-scoped** version tag — `<anything>@<version>` (numeric-dotted), the monorepo
  * convention (e.g. `@nanobpm/urban@0.54.0`, `c8ctl-plugin-nano@1.58.0`)? Used to decide whether a
  * repo follows the single-package (`v1.58.0` / bare) convention: a repo is "single-package" only when
  * it emits NO package-scoped tags at all. Anchored on the LAST `@` so scoped npm names (`@org/name@1.0.0`)
- * are recognised. */
+ * are recognised.
+ *
+ * Detection is deliberately INDEPENDENT of a probe's `includePrereleases` opt-in (#1586): a prerelease
+ * `pkg@1.2.0-beta.1` tag still reveals the package-scoped convention, so a repo whose only scoped tags
+ * are prereleases is a monorepo and its `v` tags are ignored. The opt-in only governs which versions
+ * are eligible to resolve; this fails closed (wait/escalate) rather than mis-attributing a `v` tag. */
 function isPackageScopedVersionTag(tag: string): boolean {
   const at = tag.lastIndexOf("@");
   if (at <= 0) return false; // no `@`, or a leading `@` (scoped-name start) with nothing before it
-  return VERSION_CORE.test(tag.slice(at + 1).trim());
+  return VERSION_WITH_PRERELEASE.test(tag.slice(at + 1).trim());
 }
 
 /** True when the repo's observed release set contains NO `<anything>@<version>`-prefixed package-scoped
@@ -628,15 +766,15 @@ function repoIsSinglePackage(releases: readonly GithubRelease[]): boolean {
  *    AND the tag is `v<version>` or a bare `<version>` — the single-package / semantic-release-default
  *    convention (#764). In a monorepo (`singlePackage` false) bare `v` tags are ignored, so scoping
  *    stays airtight. */
-function versionForPackage(tag: string, pkg: string, singlePackage: boolean): string | undefined {
+function versionForPackage(tag: string, pkg: string, singlePackage: boolean, includePrereleases = false): string | undefined {
   const prefix = `${pkg}@`;
   if (tag.startsWith(prefix)) {
     const v = tag.slice(prefix.length).trim();
-    return VERSION_CORE.test(v) ? v : undefined;
+    return isReleaseVersion(v, includePrereleases) ? v : undefined;
   }
   if (singlePackage) {
     const v = (tag.startsWith("v") ? tag.slice(1) : tag).trim();
-    if (VERSION_CORE.test(v)) return v;
+    if (isReleaseVersion(v, includePrereleases)) return v;
   }
   return undefined;
 }
@@ -663,12 +801,12 @@ export function summariseCapabilityCandidates(
   const candidates: { version: string; refs: boolean }[] = [];
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string" || typeof rel.body !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, match?.includePrereleases === true);
     if (!version) continue;
     candidates.push({ version, refs: num !== undefined && bodyReferences(rel.body, num) });
   }
   if (candidates.length === 0) return `no ${pkg} releases observed`;
-  candidates.sort((a, b) => cmpVersion(b.version, a.version)); // newest first, deterministic
+  candidates.sort((a, b) => cmpSemver(b.version, a.version)); // newest first, deterministic
   const shown = candidates.slice(0, CAPABILITY_SUMMARY_LIMIT);
   const more = candidates.length > shown.length ? ` (+${candidates.length - shown.length} more)` : "";
   if (num === undefined) {
@@ -707,10 +845,10 @@ export function matchCapability(match: ProbeMatch | undefined, releases: readonl
   let firstVersion: string | undefined;
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string" || typeof rel.body !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, match?.includePrereleases === true);
     if (!version) continue;
     if (!bodyReferences(rel.body, num)) continue;
-    if (firstVersion === undefined || cmpVersion(version, firstVersion) < 0) firstVersion = version;
+    if (firstVersion === undefined || cmpSemver(version, firstVersion) < 0) firstVersion = version;
   }
   if (firstVersion === undefined) return { ready: false, detail: `capability #${num} not published in ${pkg} yet`, observed };
   const resolvedArtifact = `${pkg}@${firstVersion}`;
@@ -720,29 +858,35 @@ export function matchCapability(match: ProbeMatch | undefined, releases: readonl
 /** The **newest** published SemVer version of `pkg` across `releases` — the target of the gated
  * empirical fallback (decision 5), which installs the latest release and verifies the capability
  * behaviourally when deterministic provenance resolved nothing. PURE / never throws. */
-export function newestPublishedVersion(pkg: string | undefined, releases: readonly GithubRelease[]): string | undefined {
+export function newestPublishedVersion(
+  pkg: string | undefined,
+  releases: readonly GithubRelease[],
+  includePrereleases = false,
+): string | undefined {
   if (!pkg) return undefined;
   let newest: string | undefined;
   const singlePackage = repoIsSinglePackage(releases);
   for (const rel of releases) {
     if (!rel || typeof rel.tag !== "string") continue;
-    const version = versionForPackage(rel.tag, pkg, singlePackage);
+    const version = versionForPackage(rel.tag, pkg, singlePackage, includePrereleases);
     if (!version) continue;
-    if (newest === undefined || cmpVersion(version, newest) > 0) newest = version;
+    if (newest === undefined || cmpSemver(version, newest) > 0) newest = version;
   }
   return newest;
 }
 
 /** Parse a raw `gh api .../releases` payload (already JSON-decoded) into the minimal
  * {@link GithubRelease} list the resolver reads. Tolerant: non-array/malformed input yields `[]`,
- * so a bad provenance read degrades to "not ready", never a throw. Also accepts the `--paginate
+ * so a bad provenance read degrades to "not ready", never a throw. Draft releases are dropped. Also accepts the `--paginate
  * --slurp` shape — an array whose elements are themselves per-page arrays — flattening one level so
  * releases beyond the first 100 (the true lowest version that first carried a capability) are seen. */
 export function parseReleases(payload: unknown): GithubRelease[] {
   if (!Array.isArray(payload)) return [];
   const out: GithubRelease[] = [];
   const push = (r: unknown): void => {
-    if (!isRecord(r)) return;
+    // A draft release is unpublished (only visible to authenticated readers): it must never count as
+    // a published version — not for `capability` provenance, not for the `released` gate (#1495 review).
+    if (!isRecord(r) || r.draft === true) return;
     out.push({ tag: str(r.tag_name), body: str(r.body) });
   };
   for (const el of payload) {
@@ -811,6 +955,7 @@ export function parsePrView(payload: unknown): PrObservation {
     presentCheckNames: allCheckNames(rollup),
     pendingCheckNames: pending,
     checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
     isDraft: j.isDraft === true,
     headRefOid: str(j.headRefOid).trim() || null,
     mergeQueueEntry: null, // readiness probe doesn't read native-queue membership (merge-loop-only signal)
@@ -862,7 +1007,49 @@ export function matchPr(match: ProbeMatch | undefined, pr: PrObservation): Probe
                 : "pr checks green";
       return { ready, detail };
     }
+    case "released":
+      // Needs a release read on top of the PR view — {@link probeReleased} owns it; the pure matcher
+      // alone can only say whether the precondition (merged) holds.
+      return { ready: false, detail: pr.merged ? "pr merged; release containment not checked (not ready)" : "pr not merged yet (released)" };
   }
+}
+
+/** The `gh api` compare command: is `head` (a release tag) ahead of / identical to `base` (a commit)? */
+export function compareCommand(repo: string, base: string, head: string): string {
+  return `gh api ${shellQuote(`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`)} --jq .status`;
+}
+
+/** pr `released` readiness (issue #1493): the PR merged AND the NEWEST `match.package` release tag of
+ * the PR's repo contains the merge commit (`compare` status `ahead`/`identical`). A merged PR with no
+ * merge commit, or a probe with no `match.package`, can never become ready, so it raises
+ * {@link ProbeUnobservableError} at once rather than waiting out the timeout. A transient read failure
+ * is not-ready. */
+export async function probeReleased(
+  match: ProbeMatch,
+  pr: PrObservation,
+  repo: string,
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+): Promise<ProbeResult> {
+  const pkg = (match.package ?? "").trim();
+  if (pkg === "") throw new ProbeUnobservableError("pr: cannot observe target — prState 'released' needs match.package");
+  if (!pr.merged) return { ready: false, detail: "pr not merged yet (released)" };
+  if (!pr.mergedSha) throw new ProbeUnobservableError("pr: cannot observe target — merged PR has no merge commit");
+  const out = await exec.run(githubReleasesCommand(repo), env);
+  if (out.code !== 0) return ghReadFailure("pr", out);
+  const releases = parseReleases(parseJson(out.stdout));
+  const pre = match.includePrereleases === true;
+  const version = newestPublishedVersion(pkg, releases, pre);
+  const singlePackage = repoIsSinglePackage(releases);
+  const tag = version === undefined ? undefined : releases.find((r) => versionForPackage(r.tag, pkg, singlePackage, pre) === version)?.tag;
+  if (tag === undefined) return { ready: false, detail: `pr merged (${pr.mergedSha}); no ${pkg} release yet (not ready)` };
+  const cmp = await exec.run(compareCommand(repo, pr.mergedSha, tag), env);
+  if (cmp.code !== 0) return ghReadFailure("pr", cmp);
+  const status = cmp.stdout.trim().replace(/^"|"$/g, "");
+  const ready = status === "ahead" || status === "identical";
+  return ready
+    ? { ready, detail: `pr released in ${tag}`, bind: { mergedSha: pr.mergedSha, releasedTag: tag } }
+    : { ready, detail: `pr merged (${pr.mergedSha}); newest ${pkg} release ${tag} is ${status || "unknown"} (not ready)` };
 }
 
 /** Split a PR reference into its repo + numeric PR number, or `null` when it is not one (so
@@ -1139,17 +1326,82 @@ async function enrichClosingPrStates(
   env: Record<string, string | undefined>,
   payload: unknown,
   issueRepo: string,
-): Promise<void> {
-  if (!isRecord(payload)) return;
+): Promise<boolean> {
+  if (!isRecord(payload)) return false;
+  let complete = true;
   for (const r of closingRefs(payload)) {
     if (str(r.state).trim() !== "") continue;
     const ref = closingRefTarget(r, issueRepo);
-    if (ref === null) continue;
+    if (ref === null) {
+      complete = false;
+      continue;
+    }
     const out = await exec.run(prStateCommand(ref.repo, String(ref.number)), env);
-    if (out.code !== 0) continue;
-    const pr = parseJson(out.stdout);
-    if (isRecord(pr)) r.state = str(pr.state);
+    const pr = out.code === 0 ? parseJson(out.stdout) : undefined;
+    if (isRecord(pr) && str(pr.state).trim() !== "") r.state = str(pr.state);
+    else complete = false;
   }
+  return complete;
+}
+
+/** The `gh pr view` read of the issues a PR declares it closes (issue #1884). */
+export function prClosingIssuesCommand(repo: string, number: string): string {
+  return `gh pr view ${shellQuote(number)} --repo ${shellQuote(repo)} --json ${shellQuote("closingIssuesReferences")}`;
+}
+
+/** The outcome of looking for a merged PR that replaced a closed-unmerged one (issue #1884). */
+export type ReplacementLookup =
+  | { kind: "found"; ref: string; repo: string; pr: PrObservation }
+  | { kind: "none" }
+  | { kind: "unreadable"; detail: string };
+
+/** Issue #1884: the awaited PR was closed unmerged. Look for a MERGED PR that closed one of the issues
+ * the closed PR referenced — the replacement that delivered the same scope. A failed or garbled GitHub
+ * read is `unreadable` (keep waiting), never `none`: an unreadable response is not proof that no
+ * replacement exists. */
+export async function findMergedReplacement(
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+  repo: string,
+  number: string,
+): Promise<ReplacementLookup> {
+  const out = await exec.run(prClosingIssuesCommand(repo, number), env);
+  if (out.code !== 0) return { kind: "unreadable", detail: "gh pr view (closing issues) failed" };
+  const j = parseJson(out.stdout);
+  if (!isRecord(j) || !Array.isArray(j.closingIssuesReferences)) return { kind: "unreadable", detail: "closing issues read malformed" };
+  for (const raw of j.closingIssuesReferences) {
+    // A malformed entry is an unreadable response, not proof of "no replacement" (#1885 review).
+    if (!isRecord(raw)) return { kind: "unreadable", detail: "closing issue entry malformed" };
+    const n = Number(raw.number);
+    if (!Number.isInteger(n) || n <= 0) return { kind: "unreadable", detail: "closing issue entry has no number" };
+    const r = isRecord(raw.repository) ? raw.repository : undefined;
+    const owner = r && isRecord(r.owner) ? str(r.owner.login).trim() : "";
+    const name = r ? str(r.name).trim() : "";
+    const issueRepo = owner !== "" && name !== "" ? `${owner}/${name}` : repo;
+    const iv = await exec.run(issueViewCommand(issueRepo, String(n)), env);
+    if (iv.code !== 0) return { kind: "unreadable", detail: `gh issue view ${issueRepo}#${n} failed` };
+    const payload = parseJson(iv.stdout);
+    if (!isRecord(payload) || str(payload.state).trim() === "" || !Array.isArray(payload.closedByPullRequestsReferences)) {
+      return { kind: "unreadable", detail: `issue ${issueRepo}#${n} read malformed` };
+    }
+    if (!matchIssue({ issueState: "completed" }, payload).ready) continue;
+    if (!(await enrichClosingPrStates(exec, env, payload, issueRepo))) {
+      return { kind: "unreadable", detail: `closing PR state read for ${issueRepo}#${n} failed` };
+    }
+    const m = matchIssue({ issueState: "closed-by-pr-merged" }, payload, issueRepo);
+    const closing = m.bind?.closingPr;
+    if (!m.ready || closing === undefined) continue;
+    const target = parsePrTarget(closing);
+    if (!target || (target.repo === repo && target.number === number)) continue;
+    const pv = await exec.run(prViewCommand(target.repo, target.number), env);
+    if (pv.code !== 0) return { kind: "unreadable", detail: `gh pr view ${closing} failed` };
+    const pj = parseJson(pv.stdout);
+    if (!isRecord(pj) || str(pj.state).trim() === "") return { kind: "unreadable", detail: `pr ${closing} read malformed` };
+    const obs = parsePrView(pj);
+    if (!obs.merged) continue;
+    return { kind: "found", ref: closing, repo: target.repo, pr: obs };
+  }
+  return { kind: "none" };
 }
 
 /** The `owner/repo` of a GitHub PR URL (`https://github.com/owner/repo/pull/N`), else "". */
@@ -1247,14 +1499,14 @@ async function dependencyStateViaToken(
     // default deployment authenticates gh from its own login with no GITHUB_TOKEN, so failing open
     // here would release the gate before the upstream merges. Only a genuinely absent gh is impossible.
     if (!ghAbsent) return { ready: false, detail: `dependency ${handle}: gh read failed (not ready)` };
-    return { ready: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
+    return { ready: true, failOpen: true, detail: `dependency ${handle}: unreadable (gh failed, no GITHUB_TOKEN) — proceeding without dependency ordering (fail open)` };
   }
   const resp = await exec.httpGet(`https://api.github.com/repos/${dep.repo}/issues/${dep.number}`, {
     accept: "application/vnd.github+json",
     authorization: `Bearer ${token}`,
   });
   if (PERMANENT_READ_FAILURES.has(resp.status)) {
-    return { ready: true, detail: `dependency ${handle}: unreadable (HTTP ${resp.status}) — proceeding without dependency ordering (fail open)` };
+    return { ready: true, failOpen: true, detail: `dependency ${handle}: unreadable (HTTP ${resp.status}) — proceeding without dependency ordering (fail open)` };
   }
   if (resp.status < 200 || resp.status >= 300) return { ready: false, detail: `dependency ${handle}: read HTTP ${resp.status} (not ready)` };
   const j = parseJson(resp.body);
@@ -1284,8 +1536,13 @@ export async function probeOnce(
       return matchHttp(probe.match, await exec.httpGet(probe.target, headers));
     }
     case "command": {
-      const out = await exec.run(probe.target, env);
       const dep = dependencyRefOfIssueStateCommand(probe.target);
+      if (dep !== null && exec.readDependencyState !== undefined) {
+        // #1509: the batched in-process read prints exactly what the command's jq would.
+        const state = await exec.readDependencyState(dep.repo, dep.number).catch(() => null);
+        if (state !== null) return matchCommand(probe.match, { code: 0, stdout: state, stderr: "" });
+      }
+      const out = await exec.run(probe.target, env);
       if (dep === null || out.code === 0) return matchCommand(probe.match, out);
       return dependencyStateViaToken(dep, exec, env, out.code === GH_ABSENT_EXIT);
     }
@@ -1294,18 +1551,22 @@ export async function probeOnce(
     case "github-check": {
       const { repo, ref } = parseRepoRef(probe.target);
       const out = await exec.run(githubCheckCommand(repo, ref), env);
-      if (out.code !== 0) return { ready: false, detail: "github-check: gh api failed (not ready)" };
+      // A check-runs 404 can be a ref not pushed YET, so github-check never raises — but it does say why.
+      if (out.code !== 0) return { ready: false, detail: `github-check: gh api failed: ${commandErrorSummary(out)} (not ready)` };
       return matchGithubCheck(probe.match, parseJson(out.stdout));
     }
     case "capability": {
       const repo = parseReleasesTarget(probe.target);
       const out = await exec.run(githubReleasesCommand(repo), env);
-      if (out.code !== 0) return { ready: false, detail: "capability: gh api failed (not ready)" };
+      if (out.code !== 0) return ghReadFailure("capability", out);
       return matchCapability(probe.match, parseReleases(parseJson(out.stdout)));
     }
     case "pr": {
       const ref = parsePrTarget(probe.target);
-      if (!ref) return { ready: false, detail: "pr: unparseable target (not ready)" };
+      // By the time a wait runs, its upstream fact has been emitted (or not): a blank or still-unresolved
+      // `<node>.<fact>` target can never become observable, so raise it now (issue #1493) instead of
+      // reporting not-ready until the multi-day timeout.
+      if (!ref) throw new ProbeUnobservableError(`pr: cannot observe target — '${probe.target.trim() || "<empty>"}' is not a PR reference (unresolved upstream fact?)`);
       const out = await exec.run(prViewCommand(ref.repo, ref.number), env);
       if (out.code !== 0) return { ready: false, detail: "pr: gh pr view failed (not ready)" };
       const payload = parseJson(out.stdout);
@@ -1316,7 +1577,37 @@ export async function probeOnce(
       // ready while the PR run is red. Shared transport logic with the merge loop, over the
       // injected executor.
       await enrichPrViewEvents(exec, env, ref.repo, ref.number, payload);
-      return matchPr(probe.match, parsePrView(payload));
+      let pr = parsePrView(payload);
+      let prRepo = ref.repo;
+      let replacementPr: string | null = null;
+      const want = probe.match?.prState ?? "merged";
+      if (pr.state === "closed" && (want === "merged" || want === "released")) {
+        // Issue #1884: the awaited PR was closed WITHOUT merging. Polling it can never go green, so
+        // either adopt the merged PR that closed its issue (a replacement) or raise it now.
+        const replacement = await findMergedReplacement(exec, env, ref.repo, ref.number);
+        if (replacement.kind === "unreadable") return { ready: false, detail: `pr: ${replacement.detail} (not ready)` };
+        if (replacement.kind === "none") {
+          throw new ProbeUnobservableError(
+            `pr: awaited PR ${ref.repo}#${ref.number} was closed without merging and no merged replacement PR closed its issue — ` +
+              "bind a replacement PR, reopen it and retry to keep waiting, or cancel the run",
+          );
+        }
+        pr = replacement.pr;
+        prRepo = replacement.repo;
+        replacementPr = replacement.ref;
+      }
+      const res = want === "released" ? await probeReleased(probe.match ?? { prState: "released" }, pr, prRepo, exec, env) : matchPr(probe.match, pr);
+      if (!res.ready) return res;
+      // Issue #1887: a ready `pr` wait binds the PR it actually observed under the dedicated `closingPr`
+      // name (the one a `pr`-typed wait emit is sourced from) — the awaited PR itself, or the adopted
+      // replacement when the awaited one closed unmerged — so the delivery graph keeps the replacement as
+      // its bound pr fact instead of the dead original.
+      if (replacementPr === null) return { ...res, bind: { ...(res.bind ?? {}), closingPr: `${ref.repo}#${ref.number}` } };
+      return {
+        ...res,
+        detail: `${res.detail} via replacement ${replacementPr} (awaited ${ref.repo}#${ref.number} closed unmerged)`,
+        bind: { ...(res.bind ?? {}), pr: replacementPr, closingPr: replacementPr },
+      };
     }
     case "issue": {
       // GitHub truth only (never nwf lineage) — the gate opens however the issue landed (nwf,
@@ -1358,7 +1649,15 @@ export async function probeOnce(
         const headers: Record<string, string> = { accept: "application/json" };
         const hookSecret = readEnvOr("NANO_PR_WEBHOOK_SECRET", "", env);
         if (hookSecret) headers["x-hook-secret"] = hookSecret;
-        const resp = await exec.httpGet(url, headers);
+        // Prefer the in-process read (#1141): the app reading its own read-model needs no HTTP hop.
+        const resp = exec.readLineage
+          ? { status: 200, body: JSON.stringify(await exec.readLineage(key.planKey)) }
+          : await exec.httpGet(url, headers);
+        if (PERMANENT_READ_FAILURES.has(resp.status)) {
+          throw new ProbeUnobservableError(
+            `epic: cannot observe target — lineage read HTTP ${resp.status} (check NANO_WORKFORCE_BASE_URL reaches the app and NANO_PR_WEBHOOK_SECRET matches)`,
+          );
+        }
         if (resp.status < 200 || resp.status >= 300) {
           lineage = { ready: false, detail: `epic: lineage read HTTP ${resp.status} (not ready)` };
         } else {
@@ -1377,6 +1676,7 @@ export async function probeOnce(
           }
         }
       } catch (e) {
+        if (e instanceof ProbeUnobservableError) throw e;
         // Error CLASS only — never the raw message (it may carry URL/credential detail), matching the
         // worker's `errorDetail` sanitisation.
         lineage = { ready: false, detail: `epic: lineage read failed (${e instanceof Error ? e.name : "Error"})` };
@@ -1424,7 +1724,7 @@ export function makeCapabilityFallback(
     if (!verify || !pkg) return null;
     const listed = await exec.run(githubReleasesCommand(parseReleasesTarget(probe.target)), env);
     if (listed.code !== 0) return null;
-    const newest = newestPublishedVersion(pkg, parseReleases(parseJson(listed.stdout)));
+    const newest = newestPublishedVersion(pkg, parseReleases(parseJson(listed.stdout)), probe.match?.includePrereleases === true);
     if (!newest) return null;
     const artifact = `${pkg}@${newest}`;
     const res = await exec.run(verify, { ...env, RESOLVED_ARTIFACT: artifact, RESOLVED_VERSION: newest });
@@ -1433,6 +1733,40 @@ export function makeCapabilityFallback(
     }
     return { ready: false, detail: "capability: empirical verification failed at gate boundary" };
   };
+}
+
+/** The upstream issue/PR a `capability` probe waits to see published (issue #1376): a full
+ * `owner/repo#N` capabilityRef names it directly; a bare `#N` / `repo#N` ref lives in the probe's
+ * provenance (releases) repo. Null for any other kind or an unparseable ref. */
+export function capabilityUpstream(probe: ReadinessProbe): { repo: string; number: number } | null {
+  if (probe.kind !== "capability") return null;
+  const ref = probe.match?.capabilityRef?.trim() ?? "";
+  const num = capabilityNumber(ref);
+  if (!num) return null;
+  const full = ref.match(/^([^/\s#]+\/[^/\s#]+)#\d+$/);
+  const repo = full ? full[1] : parseReleasesTarget(probe.target);
+  if (!GITHUB_SLUG.test(repo)) return null;
+  return { repo, number: Number(num) };
+}
+
+/** A `capability` probe's upstream issue/PR state (issue #1376): `"closed"` (an issue closed for any
+ * reason, or a PR merged or closed), `"open"`, or `""` when it is UNKNOWN (no upstream, a failed read,
+ * an unrecognised answer). Unknown is never an observation: the process keeps its last CONFIRMED state
+ * and acknowledged baseline, so a transient read failure neither reads as a reopening (re-arming a
+ * re-escalation for an already-acknowledged closure) nor as a closure. */
+export type UpstreamState = "open" | "closed" | "";
+
+export async function capabilityUpstreamState(
+  probe: ReadinessProbe,
+  exec: ProbeExec,
+  env: Record<string, string | undefined>,
+): Promise<UpstreamState> {
+  const up = capabilityUpstream(probe);
+  if (up === null) return "";
+  const out = await exec.run(`gh api ${shellQuote(`repos/${up.repo}/issues/${up.number}`)} --jq .state`, env).catch(() => null);
+  if (out === null || out.code !== 0) return "";
+  const state = out.stdout.trim();
+  return state === "closed" || state === "open" ? state : "";
 }
 
 /** Resolve the credential a probe declares, from the typed env-contract only. Returns undefined
@@ -1518,6 +1852,22 @@ export function readinessPollEvery(
           return Number.isFinite(envEvery) && envEvery >= 1 ? Math.min(Math.trunc(envEvery), MAX_EVERY_MS) : DEFAULT_EVERY_MS;
         })();
   return msToIsoDuration(ms);
+}
+
+/** The NEXT engine poll cadence after a not-ready poll (issue #1808): the current `probePollEvery`
+ * doubled, clamped to {@link MAX_EVERY_MS}. The probe worker returns it as `probePollEvery`, so the
+ * loop's `wait-poll` timer (`=probePollEvery`, on the wait scope the gate seeded) backs off on its own:
+ * from the 15s default it reaches the 5-minute cap after five polls. Since Option A (#428) the engine
+ * owns the cadence, and before this every blocked run re-probed at the seeded interval forever
+ * (82 long-blocked runs made 95% of all engine jobs). `poll.backoff: "fixed"` keeps a constant
+ * cadence — the configured cadence verbatim, even above the cap (a seeded `PT10M` stays `PT10M`, never
+ * shortened to the 5-minute cap); only the exponential arm is capped (see {@link nextDelay}, the same
+ * shape for the worker's local loop). An unparsable or
+ * missing cadence backs off from {@link DEFAULT_EVERY_MS}. */
+export function nextPollEvery(current: unknown, backoff: Backoff = DEFAULT_BACKOFF): string {
+  const parsed = typeof current === "string" ? isoDurationToMs(current, "") : 0;
+  const every = parsed >= 1 ? parsed : DEFAULT_EVERY_MS;
+  return msToIsoDuration(nextDelay(2, { everyMs: every, timeoutMs: 0, backoff }));
 }
 
 /** The effective gate budget in **milliseconds** — the ms twin of {@link readinessTimeout}, resolved
@@ -1827,3 +2177,7 @@ export function hasEmbeddedUrl(value: string): boolean {
 export function isUrlShaped(value: string): boolean {
   return /^([a-z][a-z0-9+.-]*:\s*)?\/\//i.test(value.trim());
 }
+
+/** Issue #1028: the `detail` prefix a wait gate reports when it was satisfied because its late-bound
+ * target's producer skipped (no target to wait on). Progress keys the node's `skipped` state on it. */
+export const WAIT_SKIPPED_DETAIL_PREFIX = "wait gate: skipped";

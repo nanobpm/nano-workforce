@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { openRolledBackTx } from "../test/rollbackTx.ts";
+import { serialTx } from "./serialTx.ts";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import {
   AUTO_ACCEPT_NOTE_MARKER,
   autoAcceptCommentMarker,
@@ -40,8 +42,8 @@ const HEAD = "68de21c0aaaabbbbccccddddeeeeffff00001111";
 const BENIGN = "### 🔵 Needs a closer look\n\nHuman assessment is needed to evaluate naming consistency in the poller.";
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-auto-accept-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-auto-accept-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -95,7 +97,7 @@ test("#1133 classifier: below the threshold still escalates", () => {
 });
 
 test("#1133 classifier: a security finding must still escalate", () => {
-  for (const f of ["possible credential leak in logs", "token exposure via the URL", "SQL injection risk", "auth bypass"]) {
+  for (const f of ["possible credential leak in logs", "token exposure via the URL", "SQL injection risk", "auth bypass", "the child can escape the sandbox", "arbitrary command execution on the host"]) {
     const c = classifyResidualFindings({ ...base, findings: `${BENIGN}\n${f}` });
     assertEquals([c.decision, c.category], ["escalate", "security"], f);
   }
@@ -142,10 +144,12 @@ function fakeGithub() {
     issues: { repo: string; title: string; body: string }[];
     comments: { repo: string; n: number; body: string }[];
     updates: { n: number; body: string }[];
+    labelled: number[];
   } = {
     issues: [],
     comments: [],
     updates: [],
+    labelled: [],
   };
   const gh: AutoAcceptGithub = {
     async createIssue(repo, issue) {
@@ -157,6 +161,9 @@ function fakeGithub() {
     },
     async updateIssueBody(_repo, n, body) {
       calls.updates.push({ n, body });
+    },
+    async labelFollowUp(_repo, n) {
+      calls.labelled.push(n);
     },
     async findIssueByMarker(_repo, marker) {
       const i = calls.issues.findIndex((x) => x.body.includes(marker));
@@ -245,6 +252,103 @@ test("#1133 follow-up is dispatched ONLY after the PR has merged, exactly once",
   });
 });
 
+test("#2021 an auto-accept dispatch stamp survives another handler's rolled-back transaction", async () => {
+  for (const fails of [false, true]) {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      await applyAutoAccept(data, gh, ctx);
+      await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+      let other: { done: Promise<void> } | undefined;
+      const deps = {
+        async start() {
+          other = await openRolledBackTx(data);
+          if (fails) throw new Error("HTTP 502");
+        },
+        log() {},
+      };
+      assertEquals(await pollAutoAcceptFollowUps(data, deps), fails ? 0 : 1);
+      await other?.done;
+      const row = data.source().db.all<{ d: string | null; n: number | null }>("SELECT dispatched_at AS d, dispatch_attempts AS n FROM auto_accept_decisions")[0];
+      assertEquals([row?.d != null, Number(row?.n ?? 0)], fails ? [false, 1] : [true, 0]);
+    });
+  }
+});
+
+for (const hook of ["findIssueByMarker", "createIssue"] as const) {
+  test(`PR #2022 review: a foreign tx rolled back during ${hook} loses no auto-accept ledger write`, async () => {
+    await withData(async (data) => {
+      const { gh } = fakeGithub();
+      await seedPr(data);
+      let other: { done: Promise<void> } | undefined;
+      const inner = gh[hook].bind(gh) as (...a: unknown[]) => Promise<unknown>;
+      (gh as unknown as Record<string, unknown>)[hook] = async (...a: unknown[]) => {
+        other = await openRolledBackTx(data, 50);
+        return inner(...a);
+      };
+      await applyAutoAccept(data, gh, ctx);
+      await other?.done;
+      const row = readAutoAcceptDecision(data, ctx.prKey, ctx.head);
+      assertEquals([row?.decision, Number(row?.comment_posted), row?.followup_issue != null], ["accept", 1, true]);
+      const deferred = data.source().db.all<{ n: number }>("SELECT COUNT(*) AS n FROM deferred_followups")[0];
+      assertEquals(Number(deferred?.n), 1);
+    });
+  });
+}
+
+test("PR #2022 review: a candidate stamped only by another handler's rolled-back tx is never dispatched", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 0");
+    const started: string[] = [];
+    let done: Promise<void> = Promise.resolve();
+    await new Promise<void>((opened) => {
+      done = serialTx(data.open(), async () => {
+        data.source().db.run("UPDATE auto_accept_decisions SET comment_posted = 1");
+        opened();
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+        throw new Error("rolled back");
+      }).catch(() => {});
+    });
+    const dispatched = await pollAutoAcceptFollowUps(data, { async start(ref: string) { started.push(ref); } });
+    await done;
+    assertEquals([dispatched, started], [0, []]);
+  });
+});
+
+test("#1259 auto-accept follow-up already dispatched by another PR's run is retired, never restarted", async () => {
+  await withData(async (data) => {
+    const { gh } = fakeGithub();
+    await seedPr(data);
+    await applyAutoAccept(data, gh, ctx);
+    // PR A (o/r#7) is unmerged; PR B's run harvests and dispatches the same follow-up issue.
+    const now = new Date().toISOString();
+    data
+      .source()
+      .db.run(
+        "INSERT INTO followups (pr_key, issue_ref, issue_url, source, parent_ref, depth, policy, status, base_branch, converge, auto_merge, created_at, updated_at) VALUES ('o/r#8','o/r#901','u','linked','o/r#8',1,'dispatch','dispatched','main',1,0,?,?)",
+        [now, now],
+      );
+    const started: string[] = [];
+    const deps = {
+      async start(ref: string) {
+        started.push(ref);
+      },
+    };
+    // Then PR A merges: its harvested follow-up must NOT start again, and is durably retired.
+    await data.table("pull_requests", "pr_key").update("o/r#7", { status: "merged" });
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
+    const row = readAutoAcceptDecision(data, "o/r#7", HEAD);
+    assertEquals(row?.dispatched_at != null, true);
+    assertEquals(await pollAutoAcceptFollowUps(data, deps), 0);
+    assertEquals(started, []);
+  });
+});
+
 test("#1133 classifier: unreadable issue texts fail CLOSED (scoped-in), never accept", () => {
   const c = classifyResidualFindings({ ...base, findings: BENIGN, issueTextsUnreadable: true });
   assertEquals([c.decision, c.category], ["escalate", "scoped-in"]);
@@ -270,6 +374,8 @@ test("#1133 applyAutoAccept: a crash after createIssue does not file a second fo
     assertEquals(calls.issues.length, 1);
     assertEquals(out.followUpUrl, "https://github.com/o/r/issues/901");
     assertEquals(readAutoAcceptDecision(data, "o/r#7", HEAD)?.followup_issue, "o/r#901");
+    // #1359: the ADOPTED (marker-matched) follow-up is (re)labelled so the release gate sees it.
+    assertEquals(calls.labelled, [901]);
   });
 });
 
@@ -445,9 +551,30 @@ test("#1135 applyAutoAccept: a pending accept re-classified on a new review body
     assertEquals(calls.updates.length, 1);
     assertEquals(calls.updates[0]?.n, 901);
     assertStringIncludes(calls.updates[0]?.body ?? "", "Another benign wording nit.");
+    // #1359: the REUSED follow-up is (re)labelled too — a pre-upgrade unlabelled one must not bypass the gate.
+    assertEquals(calls.labelled, [901]);
     // Once the comment is posted the acceptance is final: no further rewrite.
     await applyAutoAccept(data, gh, { ...ctx, findings: newer });
     assertEquals(calls.updates.length, 1);
+  });
+});
+
+test("#1359 applyAutoAccept: a REUSED pre-upgrade follow-up (no read-model row) is upserted into deferred_followups", async () => {
+  await withData(async (data) => {
+    await seedPr(data);
+    const { gh } = fakeGithub();
+    const failingComment: AutoAcceptGithub = {
+      ...gh,
+      async comment() {
+        throw new Error("comment lost");
+      },
+    };
+    await applyAutoAccept(data, failingComment, ctx).catch(() => undefined);
+    // Simulate a pre-upgrade acceptance: the follow-up exists but the read model never saw it.
+    data.source().db.run("DELETE FROM deferred_followups", []);
+    await applyAutoAccept(data, gh, { ...ctx, findings: `${BENIGN}\nreworded` });
+    const rows = await data.table("deferred_followups", "issue_key").find({});
+    assertEquals(rows.map((r) => [r.issue_key, r.state]), [["o/r#901", "open"]]);
   });
 });
 

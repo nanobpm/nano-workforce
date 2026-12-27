@@ -8,7 +8,7 @@
 //
 // Two layers, both derived from THIS module so they cannot drift apart:
 //   1. Read comments at the start — `issueReadCommand` is the single form every agent-facing issue
-//      read instruction uses (`gh issue view <n> -R <repo> --comments`).
+//      read instruction uses (`gh issue view <n> -R <repo> --json title,body,state,labels,comments`).
 //   2. Treat new trusted feedback as review feedback — `deriveOperatorFeedback` is the single function
 //      the converge gate uses BOTH to block convergence (unacknowledged items) AND to render the brief
 //      injected into the review-round agent's prompt (`renderOperatorFeedbackBrief`).
@@ -27,7 +27,7 @@
 //
 // Epic slices (decision, documented in the PR): only issues the PR CLOSES are scanned. An epic slice
 // links its parent with a non-closing `Part of #N`, so the parent epic's comments are ADVISORY for a
-// slice — every slice still reads them at start (`--comments`), but they do not gate each slice's
+// slice — every slice still reads them at start (`issueReadCommand`), but they do not gate each slice's
 // convergence (a single epic comment cannot sensibly block N unrelated slices; an operator who needs
 // a slice to change comments on its PR, which IS gated).
 
@@ -36,9 +36,11 @@ import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
 
 /** The ONE agent-facing issue-read command: reads the body AND every comment. Plain `gh issue view`
- *  prints only a comment count, which is how operator comments were silently dropped (#985). */
+ *  prints only a comment count, which is how operator comments were silently dropped (#985); and
+ *  `--comments` without a TTY (always the case for an agent job) prints ONLY the comments, dropping
+ *  the title and body (#1464). A `--json` read selects both explicitly, TTY or not. */
 export function issueReadCommand(issueNumber: number | string, repo: string): string {
-  return `gh issue view ${issueNumber} -R ${repo} --comments`;
+  return `gh issue view ${issueNumber} -R ${repo} --json title,body,state,labels,comments`;
 }
 
 /** The claim comment prefix the implement agent posts on a first run (resources/prompts/feature.md).
@@ -123,11 +125,237 @@ export const NANO_AGENT_ATTRIBUTION_MARKER = "<!-- nano-agent-attribution -->";
  *  (`> <!-- nano-agent -->`) or inline mention does NOT count, so an operator quoting the marker in a
  *  correction never hides that correction from the feedback gate. */
 export function hasAgentAttributionLine(body: string): boolean {
-  // Markdown code is an example, not an attribution: skip fenced blocks (``` / ~~~) and indented
-  // code lines (4+ spaces or a tab), so an operator illustrating the marker in a correction is never
-  // classified as run-owned (Copilot review of #1173).
+  for (const l of markdownProseLines(body)) {
+    const t = l.trim();
+    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+  }
+  return false;
+}
+
+const HTML_BLOCK_TAGS =
+  "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul|pre|script|style|textarea";
+const PARAGRAPH_INTERRUPT = new RegExp(
+  `^ {0,3}(#{1,6}(\\s|$)|([-*_])( *\\3){2,} *$|[-+*]\\s+\\S|0{0,8}1[.)](\\s+\\S)|<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[|</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$))`,
+  "i",
+);
+
+/** True when `line` opens a Markdown block (heading, thematic break, any list item, blockquote, code
+ *  fence, HTML block) — a paragraph boundary, so it is never a soft-wrap continuation of the line
+ *  before it. Extends {@link PARAGRAPH_INTERRUPT} with every list ordinal and quotes/fences (issue #1749). */
+export function startsMarkdownBlock(line: string): boolean {
+  return PARAGRAPH_INTERRUPT.test(line) || /^ {0,3}(?:\d{1,9}[.)](?:\s|$)|[-+*](?:\s|$)|>|```|~~~|=+\s*$|-+\s*$)/.test(line);
+}
+
+const QUOTING_TAG = /<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i;
+
+/** Pure: the tag-significant text of one line — complete HTML comments removed and quoted attribute
+ *  values blanked, so tag text inside a comment or attribute (`title="</blockquote>"`) never moves a
+ *  quotation depth. `opensComment` reports a `<!--` left unclosed on the line (its tail is dropped).
+ *  The ONE HTML-token filter every depth counter and quoting-tag test shares (Copilot review of #1217). */
+function scrubHtml(text: string, inComment = false): { text: string; opensComment: boolean } {
+  let rest = text;
+  let out = "";
+  if (inComment) {
+    const end = rest.indexOf("-->");
+    if (end < 0) return { text: "", opensComment: true };
+    rest = rest.slice(end + 3);
+  }
+  for (;;) {
+    const at = rest.indexOf("<!--");
+    if (at < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, at);
+    const end = rest.indexOf("-->", at + 4);
+    if (end < 0) return { text: blankAttrs(out), opensComment: true };
+    rest = rest.slice(end + 3);
+  }
+  return { text: blankAttrs(out), opensComment: false };
+}
+
+const blankAttrs = (text: string): string =>
+  text.replace(/<\/?[A-Za-z][^\s/>]*(?:\s+[^\s"'=<>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g, (tag) =>
+    tag.replace(/"[^"]*"|'[^']*'/g, '""'),
+  );
+
+/** Pure: the lines of a Markdown `body` that are prose — fenced blocks (``` / ~~~) and indented code
+ *  lines (4+ spaces or a tab) are examples, never markers. The ONE fence rule every line-start marker
+ *  reader shares (agent attribution, assessment acceptance), so an illustrated marker never counts. */
+export function markdownProseLines(body: string): string[] {
+  return markdownProseLinesAt(body).map((p) => p.text);
+}
+
+/** Pure: `markdownProseLines` with each prose line's SOURCE line index (`body.split(/\r?\n/)`), so a
+ *  caller can group prose by its original position even when a line was transformed (the tail after a
+ *  multiline HTML tag closes). The ONE implementation; `markdownProseLines` derives from it. */
+export function markdownProseLinesAt(body: string): { index: number; text: string }[] {
+  const out: { index: number; text: string }[] = [];
   let fence: string | null = null;
-  for (const l of body.split(/\r?\n/)) {
+  // An open raw-HTML quoting/preformatted block (`<blockquote>`, `<pre>`, …): its content renders as a
+  // quote/example, so every line up to its closing tag is skipped (fail closed — Copilot review of #1217).
+  // Nesting-aware: the block ends only when the OUTERMOST tag closes (nested `<blockquote>`s).
+  let htmlTag: string | null = null;
+  let htmlDepth = 0;
+  const tagDelta = (tag: string, raw: string): number => {
+    const text = scrubHtml(raw).text;
+    return (
+      (text.match(new RegExp(`<${tag}(?=[\\s>]|$)`, "gi")) ?? []).length -
+      (text.match(new RegExp(`</${tag}\\s*>`, "gi")) ?? []).length
+    );
+  };
+  // True while inside a Markdown blockquote paragraph: a `>` line, then its LAZY continuation lines
+  // (non-blank lines with no `>`) until a blank line — CommonMark renders those as quoted text too.
+  let inQuote = false;
+  // A raw-HTML block of CommonMark type 6 (a line opening with a known block tag, e.g. `<div>`): it
+  // runs to the next blank line, and its content may wrap a quote (`<div><blockquote>`), so every
+  // line of it is skipped — fail closed (Copilot review of #1217).
+  let inHtmlBlock = false;
+  // Whether that HTML block has opened a quoting/preformatted element: only then are its lines examples.
+  let htmlQuoting = false;
+  // An open inline-code span (its backtick run) carried across lines of one paragraph: a line that
+  // starts inside a multiline `code span` is an example, never a marker (Copilot review of #1217).
+  let tickOpen: string | null = null;
+  // Outside a code span a backslash escapes the next character (an escaped backtick opens nothing);
+  // inside a span backslashes are literal (CommonMark) — Copilot review of #1217.
+  const lines = body.split(/\r?\n/);
+  let idx = -1;
+  const closes = (n: number, restOfLine: string): boolean => {
+    const para = [restOfLine];
+    for (let k = idx + 1; k < lines.length && lines[k].trim() !== ""; k++) para.push(lines[k]);
+    return new RegExp(`(?<!\`)\`{${n}}(?!\`)`).test(para.join("\n"));
+  };
+  // An HTML tag left open across lines (`<div title="` … `">`): its attribute text is never prose —
+  // lines are skipped until the tag closes, honouring quoted attribute values (Copilot review of #1217).
+  let tagOpen = false;
+  let tagQuote: string | null = null;
+  const scanTag = (text: string, from: number): number => {
+    let i = from;
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (tagQuote !== null) {
+        if (c === tagQuote) tagQuote = null;
+      } else if (c === '"' || c === "'") tagQuote = c;
+      else if (c === ">") {
+        tagOpen = false;
+        return i + 1;
+      }
+    }
+    return i;
+  };
+  const opensTag = (text: string): void => {
+    const re = /<[A-Za-z][^\s/>]*/g;
+    let pos = 0;
+    for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+      if (m.index < pos) continue;
+      tagOpen = true;
+      tagQuote = null;
+      pos = scanTag(text, m.index + m[0].length);
+      re.lastIndex = pos;
+      if (tagOpen) {
+        // CommonMark only parses raw HTML for a COMPLETE tag: a `<b` never closed within its
+        // paragraph (`if a<b then`) is literal prose — don't hide the following lines (adversarial review).
+        const para: string[] = [];
+        for (let k = idx + 1; k < lines.length && lines[k].trim() !== ""; k++) para.push(lines[k]);
+        const q = tagQuote;
+        scanTag(para.join("\n"), 0);
+        const completes = !tagOpen;
+        tagOpen = completes;
+        tagQuote = q;
+        if (!completes) {
+          tagOpen = false;
+          tagQuote = null;
+          continue;
+        }
+        return;
+      }
+    }
+  };
+  const scanTicks = (text: string): void => {
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\" && tickOpen === null) {
+        i += 2;
+        continue;
+      }
+      if (c !== "`") {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < text.length && text[j] === "`") j++;
+      const run = text.slice(i, j);
+      if (tickOpen === null) {
+        // An unmatched backtick run is literal (CommonMark): only open a span when a closing run of
+        // the same length follows within the paragraph (Copilot review of #1217).
+        if (closes(run.length, text.slice(j))) tickOpen = run;
+      } else if (run.length === tickOpen.length) tickOpen = null;
+      i = j;
+    }
+  };
+  // Open quoting/preformatted elements inside a type-6 HTML block: their content stays an example
+  // across blank lines, independent of the HTML block's blank-line end (Copilot review of #1217).
+  let quoteDepth = 0;
+  // An open multiline HTML comment (`<!--` with no `-->` on its line): hidden content, never prose —
+  // its lines are skipped up to the closing `-->` (Copilot review of #1217). A single-line comment
+  // (e.g. the `<!-- nano-agent -->` attribution) stays a prose line.
+  let inHtmlComment = false;
+  const quoteDelta = (raw: string): number => {
+    const text = scrubHtml(raw).text;
+    return (
+      (text.match(/<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/gi) ?? []).length -
+      (text.match(/<\/(blockquote|pre|textarea|script|style|code|q)\s*>/gi) ?? []).length
+    );
+  };
+  for (let l of lines) {
+    idx++;
+    if (tagOpen) {
+      const end = scanTag(l, 0);
+      if (tagOpen) continue;
+      // The text after the tag's closing `>` is ordinary prose on that line (adversarial review).
+      const rest = l.slice(end);
+      if (rest.trim() === "") continue;
+      out.push({ index: idx, text: rest });
+      scanTicks(rest);
+      if (tickOpen === null) opensTag(rest.replace(/(`+)[\s\S]*?\1/g, ""));
+      continue;
+    }
+    if (inHtmlComment) {
+      const end = l.indexOf("-->");
+      if (end < 0) continue;
+      inHtmlComment = false;
+      // Inside an HTML/quoting block the comment's tail is still that block's text (its tags count);
+      // in plain prose the closing line stays hidden (fail closed).
+      if (!inHtmlBlock && htmlTag === null) continue;
+      l = l.slice(end + 3);
+    }
+    if (inHtmlBlock) {
+      // A comment opened inside an HTML block hides the following lines too (Copilot review of #1217).
+      const opens = scrubHtml(l).opensComment;
+      if (quoteDepth > 0) {
+        quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
+        inHtmlComment = opens;
+        continue;
+      }
+      if (l.trim() === "") {
+        inHtmlBlock = false;
+        htmlQuoting = false;
+        out.push({ index: idx, text: l });
+        continue;
+      }
+      if (QUOTING_TAG.test(scrubHtml(l).text)) htmlQuoting = true;
+      quoteDepth = Math.max(0, quoteDepth + quoteDelta(l));
+      inHtmlComment = opens;
+      if (!htmlQuoting && !opens) out.push({ index: idx, text: l });
+      continue;
+    }
+    if (htmlTag !== null) {
+      htmlDepth += tagDelta(htmlTag, l);
+      if (htmlDepth <= 0) htmlTag = null;
+      inHtmlComment = scrubHtml(l).opensComment;
+      continue;
+    }
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
     // CommonMark: a backtick fence's info string may not contain a backtick — "```x``` …" is an
     // inline code span, not a fence opener (Copilot review of #1173).
@@ -138,13 +366,66 @@ export function hasAgentAttributionLine(body: string): boolean {
     }
     if (open) {
       fence = open[1];
+      inQuote = false;
+      continue;
+    }
+    if (l.trim() === "") {
+      inQuote = false;
+      tickOpen = null;
+      out.push({ index: idx, text: l });
+      continue;
+    }
+    if (/^ {0,3}>/.test(l)) {
+      inQuote = true;
+      continue;
+    }
+    // A lazy continuation only exists when the line could NOT start a new block: an HTML block/comment,
+    // heading, thematic break or list item interrupts the quoted paragraph and renders outside it.
+    // Per CommonMark only some lines may interrupt a paragraph: a NON-EMPTY bullet item, an ordered
+    // item starting at 1, and HTML blocks of types 1-6 (comments, `<?`/`<!`, known block tags) — an
+    // inline tag like `<em>` or `2. x` stays lazily quoted (Copilot review of #1217).
+    if (inQuote && !PARAGRAPH_INTERRUPT.test(l)) continue;
+    inQuote = false;
+    const comment = /^ {0,3}<!--/.exec(l);
+    if (comment && !l.slice(comment[0].length).includes("-->")) {
+      inHtmlComment = true;
+      tickOpen = null;
+      continue;
+    }
+    const html = /^ {0,3}<(blockquote|pre|textarea|script|style|code|q)(?=[\s>]|$)/i.exec(l);
+    if (html) {
+      const depth = tagDelta(html[1], l);
+      if (depth > 0) {
+        htmlTag = html[1];
+        htmlDepth = depth;
+      }
+      inHtmlComment = scrubHtml(l).opensComment;
+      continue;
+    }
+    if (new RegExp(`^ {0,3}</?(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i").test(l)) {
+      inHtmlBlock = true;
+      htmlQuoting = QUOTING_TAG.test(scrubHtml(l).text);
+      quoteDepth = Math.max(0, quoteDelta(l));
+      tickOpen = null;
+      inHtmlComment = scrubHtml(l).opensComment;
+      if (!htmlQuoting && !inHtmlComment) out.push({ index: idx, text: l });
       continue;
     }
     if (/^( {4}|\t)/.test(l)) continue;
-    const t = l.trim();
-    if (t === NANO_AGENT_COMMENT_MARKER || t === NANO_AGENT_ATTRIBUTION_MARKER) return true;
+    const insideCode = tickOpen !== null;
+    scanTicks(l);
+    if (insideCode) continue;
+    out.push({ index: idx, text: l });
+    // An HTML comment opened mid-line (outside a code span) hides the following lines too — not
+    // only one opened at line start (adversarial review of #1217).
+    if (tickOpen === null) {
+      const visible = l.replace(/(`+)[\s\S]*?\1/g, "");
+      const at = visible.lastIndexOf("<!--");
+      if (at >= 0 && !visible.slice(at + 4).includes("-->")) inHtmlComment = true;
+      else opensTag(visible);
+    }
   }
-  return false;
+  return out;
 }
 
 /** A comment the run itself (or its host) wrote: the claim, the PR-link announcement, or an ack reply.
@@ -187,6 +468,34 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
   const closing = parseClosingIssueNumbers(text, repo);
   const partOf = issueRefsAfter(/\b(?:part\s+of|refs?)\b:?\s+(\S+)/gi, text, repo);
   return [...new Set([...closing, ...partOf])].sort((a, b) => a - b);
+}
+
+/** The follow-up TRACKER keywords (`Deferred-to: #N` / `Tracked-in: #N` / `Follow-up: #N`) — the ONE
+ *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
+ *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
+export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
+const FOLLOW_UP_TRACKER_RE = new RegExp(`\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:\\s*(\\S+)`, "gi");
+
+/** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
+ *  `owner/repo#N` and issue URLs — through the ONE issue grammar (`parseIssue`). Several refs may follow
+ *  one keyword (`Follow-up: #3, #4`). */
+export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: string; number: number }> {
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
+    const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
+    for (const raw of rest.split(/\s*,\s*|\s+and\s+/)) {
+      const token = (raw.trim().split(/\s+/)[0] ?? "").replace(/[.,;:)]+$/, "");
+      let ref: { repo: string; number: number } | null = null;
+      if (/^#\d+$/.test(token)) ref = { repo, number: Number(token.slice(1)) };
+      else {
+        const p = parseIssue(token);
+        if (p) ref = { repo: p.repo, number: p.number };
+      }
+      if (!ref) break;
+      out.set(`${ref.repo.toLowerCase()}#${ref.number}`, ref);
+    }
+  }
+  return [...out.values()];
 }
 
 /** The issue numbers named by the single reference token after each `keywordRe` match (capture 1). */

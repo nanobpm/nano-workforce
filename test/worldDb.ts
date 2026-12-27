@@ -44,6 +44,10 @@ function gateway(db: DatabaseSync, name: string, pk: string) {
       return db.prepare(`SELECT * FROM ${quote(name)} ${clause}`).all(...keys.map((k) => coerce(where[k])));
     },
     // biome-ignore lint/suspicious/noExplicitAny: test-only gateway over dynamic row shapes.
+    async all(): Promise<any[]> {
+      return db.prepare(`SELECT * FROM ${quote(name)}`).all();
+    },
+    // biome-ignore lint/suspicious/noExplicitAny: test-only gateway over dynamic row shapes.
     async findOne(where: any = {}): Promise<any> {
       return (await this.find(where))[0];
     },
@@ -70,6 +74,7 @@ function gateway(db: DatabaseSync, name: string, pk: string) {
 type MemDataSource = {
   table: (name: string, pk?: string) => ReturnType<typeof gateway>;
   query<T = unknown>(sql: string, params?: unknown[]): Promise<T[]>;
+  exec(sql: string, params?: unknown[]): Promise<{ changed: number }>;
   tx<T>(fn: (t: MemDataSource) => Promise<T>): Promise<T>;
 };
 
@@ -80,6 +85,9 @@ function openDataSource(db: DatabaseSync): MemDataSource {
     // handler's bounded `WHERE … IN (…)` reads against genuine SQLite rather than a mock.
     async query<T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> {
       return db.prepare(sql).all(...params.map(coerce)) as T[];
+    },
+    async exec(sql: string, params: unknown[] = []) {
+      return { changed: Number(db.prepare(sql).run(...params.map(coerce)).changes) };
     },
     async tx(fn) {
       db.exec("BEGIN");
@@ -99,7 +107,12 @@ function openDataSource(db: DatabaseSync): MemDataSource {
 /** A `DataLayer` stub over a fresh in-memory db with the given migration files applied (in order).
  * The generic factory behind {@link memWorldData} — reused by tests that need a different durable
  * table (e.g. `worker_durable_resume`, migration 052) without re-authoring the gateway/tx shim. */
-export function memDataFor(migrationFiles: readonly string[]): { data: DataLayer; db: DatabaseSync } {
+/** `realTrackingViews`: the caller provisions the `<table>__tracking` VIEWs (and the instance-state
+ *  projection) as real SQL, so tracking reads go straight to them instead of the pass-through shim. */
+export function memDataFor(
+  migrationFiles: readonly string[],
+  opts: { realTrackingViews?: boolean } = {},
+): { data: DataLayer; db: DatabaseSync } {
   const db = new DatabaseSync(":memory:");
   openDbs.add(db);
   // SQLite disables FK enforcement by default; enable it so migrations with foreign keys are
@@ -110,7 +123,9 @@ export function memDataFor(migrationFiles: readonly string[]): { data: DataLayer
     db.exec(sql);
   }
   const data = {
-    table: withTrackingViews((name: string, pk = "id") => gateway(db, name, pk)),
+    table: opts.realTrackingViews
+      ? (name: string, pk = "id") => gateway(db, name, pk)
+      : withTrackingViews((name: string, pk = "id") => gateway(db, name, pk)),
     open: () => openDataSource(db),
   } as unknown as DataLayer;
   return { data, db };

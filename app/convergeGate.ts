@@ -52,6 +52,16 @@ export interface ConvergeGateInput {
    * is asked. Callers must NOT also count an operator thread in `unresolvedThreadCount`. Optional
    * (defaults to none). */
   operatorFeedback?: { label: string }[];
+  /** Issue #1701: the substantive threads (out of `unresolvedThreadCount`) that need a TRUE human
+   * decision (disputed, sensitive, design choice, repeated failure) — derived by the ONE
+   * `routeThreads` (app/threadRouting.ts), each label carrying the thread link + previous actions.
+   * When PROVIDED, every other substantive thread is ROUTINE and stays on the recoverable route
+   * (the bounded review-round agent fixes/replies; the human is asked only on budget exhaustion).
+   * When ABSENT (legacy caller), any substantive thread escalates immediately (fail closed). */
+  threadEscalations?: { label: string }[];
+  /** Issue #1701: the ROUTINE threads (link + previous actions), listed in the reason so an
+   * escalation after the remediation budget is exhausted still shows the human every thread. */
+  routineThreads?: { label: string }[];
 }
 
 export interface ConvergeGateResult {
@@ -81,9 +91,17 @@ export function evaluateConvergeGate(input: ConvergeGateInput): ConvergeGateResu
   const unresolvedAgent = input.unresolvedAgentThreadCount ?? 0;
   const feedback = input.operatorFeedback ?? [];
   const reasons: string[] = [];
+  const escalations = input.threadEscalations;
   if (input.unresolvedThreadCount > 0) {
     const n = input.unresolvedThreadCount;
     reasons.push(`${n} unresolved review thread${n === 1 ? "" : "s"}`);
+    if (escalations && escalations.length > 0) {
+      reasons.push(`${escalations.length} needing a human decision (${escalations.map((e) => e.label).join("; ")})`);
+    }
+    const routine = input.routineThreads ?? [];
+    if (routine.length > 0) {
+      reasons.push(`${routine.length} routed to bounded remediation (${routine.map((e) => e.label).join("; ")})`);
+    }
   }
   if (unresolvedAck > 0) {
     reasons.push(`${unresolvedAck} unresolved acknowledgement thread${unresolvedAck === 1 ? "" : "s"}`);
@@ -111,6 +129,12 @@ export function evaluateConvergeGate(input: ConvergeGateInput): ConvergeGateResu
     // recoverable by re-dispatching the review-round agent (#796): unacked suppressed advisories
     // and/or a partially-completed (unresolved) ack thread it can re-post and resolve. A substantive
     // unresolved thread needs the round agent's code/reply work and escalates to a human.
-    ackOnly: input.unresolvedThreadCount === 0 && (unacked.length > 0 || unresolvedAck > 0 || unresolvedAgent > 0 || feedback.length > 0),
+    // Issue #1701: when the threads were routed, a substantive block whose every thread is ROUTINE is
+    // recoverable too — the bounded round agent remediates it; only an escalating thread (or the
+    // legacy unrouted input) skips straight to the human.
+    ackOnly:
+      escalations !== undefined && input.unresolvedThreadCount > 0
+        ? escalations.length === 0
+        : input.unresolvedThreadCount === 0 && (unacked.length > 0 || unresolvedAck > 0 || unresolvedAgent > 0 || feedback.length > 0),
   };
 }

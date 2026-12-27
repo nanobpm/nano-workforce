@@ -23,17 +23,19 @@
 // Run with `npm run e2e` (a dedicated node:test invocation, kept out of the fast unit `npm test`).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { AGENT_SLA_TIMEOUT } from "../app/agentSla.ts";
 import { ESCALATION_STEWARD_PROCESS_ID } from "../app/escalationSteward.ts";
-import { pollUserTasks } from "../app/service.ts";
+import { pollUserTasks } from "../app/escalationPasses.ts";
+import { settleFully } from "./support/time.ts";
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-steward-e2e-"));
+const DB_DIR = testTmpDir("nwf-steward-e2e-");
 
 const GITHUB_ENV_OVERRIDES: Record<string, string> = {
   NANO_PR_GITHUB_TRANSPORT: "token",
@@ -61,9 +63,14 @@ function takenFlows(app: TestApp): string[] {
 /** Start one steward tick and settle it. `engine.createInstance` is the same door the production
  *  poller (`pollEscalationSteward`) uses; driving it directly keeps the tick deterministic (no
  *  dependence on the 30-min interval / the testkit's virtual clock). */
+// Seed agentSlaTimeout exactly as the production start (pollEscalationSteward) does: engine-wasm 0.22
+// raises an incident on a NULL boundary-timer duration instead of silently not arming it.
 async function runStewardTick(app: TestApp): Promise<void> {
-  await app.engine.createInstance({ processDefinitionId: ESCALATION_STEWARD_PROCESS_ID, variables: { minAgeMs: 0 } });
-  await app.settle();
+  await app.engine.createInstance({ processDefinitionId: ESCALATION_STEWARD_PROCESS_ID, variables: { minAgeMs: 0, agentSlaTimeout: AGENT_SLA_TIMEOUT } });
+  // The record worker completes `wait-answer` from INSIDE its handler, resuming the convergence loop
+  // through re-entrant host work (capture-head … lock-release); a single `settle()` can observe the
+  // record job still ACTIVATED, so drive the harness to true quiescence (see `settleFully`).
+  await settleFully(app);
 }
 
 describe("escalation-steward orchestration (engine-level)", () => {
@@ -71,6 +78,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
   // The steward agent stub's captured state across activations.
   let agentCalls = 0;
   let capturedClaimedTasks: unknown;
+  let capturedAgentTask: unknown;
   // The review agent stub's activation counter (stateful: escalate first, converge on resume).
   let reviewCalls = 0;
 
@@ -79,7 +87,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV });
 
     // `senior:pr-review` is an externalTaskType (no app worker), so register a STATEFUL stub (mirrors
     // `e2e/convergence-escalation.e2e.ts`): round 1 escalates (needs_input + question) so the loop
@@ -115,6 +123,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
       agentCalls += 1;
       const claimed = (job.variables as Record<string, unknown>).claimedTasks;
       capturedClaimedTasks = claimed;
+      capturedAgentTask = (job.variables as Record<string, unknown>)["io.nanobpm.agentTask"];
       const keys = (Array.isArray(claimed) ? claimed : [])
         .map((entry) => {
           try {
@@ -159,8 +168,8 @@ describe("escalation-steward orchestration (engine-level)", () => {
     await runStewardTick(app);
     const flows = takenFlows(app);
     assert.ok(flows.includes("gw_any->done"), `the no-eligible tick took the gateway default (flows: ${flows.join(", ")})`);
-    assert.ok(!flows.includes("gw_any->steward-agent"), "the agent was NOT dispatched on the no-eligible branch");
-    assert.ok(!flows.includes("steward-agent->record"), "the record worker was NOT reached on the no-eligible branch");
+    assert.ok(!flows.includes("gw_any->steward-sla-arm"), "the agent was NOT dispatched on the no-eligible branch");
+    assert.ok(!flows.includes("steward-work->record"), "the record worker was NOT reached on the no-eligible branch");
     assert.equal(agentCalls, agentBefore, "the steward agent did not run");
   });
 
@@ -173,7 +182,7 @@ describe("escalation-steward orchestration (engine-level)", () => {
     const started = await api.call<{ prKey: string }>("startConvergenceLoop", {
       body: { pr: prKey, convergeOnly: true, autoResolveEscalations: true },
     });
-    assert.equal(started.status, 202, "start returns 202 Accepted");
+    assertThatResponse(started).hasStatus(201); // start returns 201 Created (issue #1125)
     await app.settle();
 
     // Project the parked `wait-answer` escalation into the `user_tasks` read model the collect worker
@@ -187,9 +196,16 @@ describe("escalation-steward orchestration (engine-level)", () => {
 
     // The gateway routed to the agent + record branch.
     const flows = takenFlows(app);
-    assert.ok(flows.includes("gw_any->steward-agent"), `the eligible tick dispatched the agent (flows: ${flows.join(", ")})`);
-    assert.ok(flows.includes("steward-agent->record") && flows.includes("record->done"), "the agent's resolutions reached the record worker and the tick completed");
+    // Issue #1161: the agent runs inside its activation-anchored work-SLA scope (`steward-work`).
+    assert.ok(flows.includes("gw_any->steward-sla-arm") && flows.includes("steward_w_fork->steward-agent"), `the eligible tick dispatched the agent (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("steward-work->record") && flows.includes("record->done"), "the agent's resolutions reached the record worker and the tick completed");
     assert.equal(agentCalls, agentBefore + 1, "the steward agent ran once for the eligible tick");
+    // Issue #1660: the gh repo scope reaches the AGENT job's envelope (the job-level handoff).
+    assert.deepEqual(
+      capturedAgentTask,
+      { task: { repos: ["https://github.com/acme/widgets"] } },
+      "the steward agent job carries the claimed subject's repo in io.nanobpm.agentTask.task.repos",
+    );
 
     // The `claimed`→`claimedTasks` ioMapping carried the claimed escalation to the agent.
     const claimed = Array.isArray(capturedClaimedTasks) ? capturedClaimedTasks : [];

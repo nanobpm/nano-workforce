@@ -24,7 +24,7 @@
 //         so it clears class (1) — but its topology is NOT expressible with the
 //         structured-only builder (`loop`/`switch`/`branch`), empirically proven
 //         (see `derivation-parity.test.ts`): its loop head `capture-head` is a
-//         serviceTask that MERGES six back-edges directly (in=6), whereas
+//         serviceTask that MERGES seven back-edges directly (in=7), whereas
 //         `loop()` always inserts an exclusive-gateway loop head (the task stays
 //         in=1); `gw-status` is a single exclusive gateway with FOUR
 //         heterogeneous-condition out-edges (two `=x = "v"`, one complex boolean,
@@ -50,6 +50,7 @@
 // A resumed run flips any parked model to a real `flow` once the corresponding
 // upstream construct lands and `@nanobpm/workflow` is bumped to carry it.
 
+import { ESCALATION_CANDIDATE_GROUPS_FEEL } from "../../app/escalationAssignee.ts";
 import { type DeclarativeFlow, defineFlow, envelope } from "@nanobpm/workflow";
 
 /** One model's port entry: the golden basename plus EITHER the derived flow
@@ -132,6 +133,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("conformance", {
       jobType: "senior:conformance",
       prompt: { resourceId: "prompts/conformance.md", bindingType: "latest", append: "=conformanceDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
     w.task("record-conformance", {
       jobType: "pr.conformance-record",
@@ -153,7 +156,7 @@ export const retroFlow: DeclarativeFlow = defineFlow(
       then: (b) => {
         b.human("conformance-escalation", {
           form: "conformance-escalation",
-          candidateGroups: "operators",
+          candidateGroups: ESCALATION_CANDIDATE_GROUPS_FEEL,
         });
         b.task("record-conformance-ack", {
           jobType: "pr.conformance-ack",
@@ -162,6 +165,8 @@ export const retroFlow: DeclarativeFlow = defineFlow(
               { source: "=planKey", target: "planKey" },
               { source: "=if (is defined(note)) then note else null", target: "note" },
             ],
+            // #915: clear the consumed note so a repeat conformance review opens blank.
+            output: [{ source: "=null", target: "note" }],
           },
         });
       },
@@ -169,7 +174,10 @@ export const retroFlow: DeclarativeFlow = defineFlow(
     w.task("synthesize", {
       jobType: "senior:retro",
       prompt: { resourceId: "prompts/retro.md", bindingType: "latest", append: "=retroDigest" },
+      // Issue #2039: never inherit an earlier run's process-scoped checkpoint.
+      io: { input: [{ source: "=null", target: "resumeFromCheckpoint" }] },
     });
+    w.task("promote-pr", { jobType: "pr.retro-promote-pr" });
     w.task("record", { jobType: "pr.retro-record" });
   },
 );
@@ -225,14 +233,16 @@ export const PORTS: readonly PortEntry[] = [
       "which the published @nanobpm/workflow compiler (a single top-level start/end) cannot " +
       "reproduce; and its topology is not expressible with the published @nanobpm/workflow's " +
       "structured-only builder (loop/switch/branch). Proven in the test suite: " +
-      "the loop head `capture-head` is a serviceTask that merges 6 back-edges " +
-      "directly (in=6: f_start, f_reviewLoop, f_answerLoop, the #786 husk " +
+      "the loop head `capture-head` is a serviceTask that merges 8 back-edges " +
+      "directly (in=8: f_start, f_reviewLoop, f_answerLoop, the #786 husk " +
       "auto-retry f_huskRetry, the #796 bounded auto-ack re-entry " +
-      "f_ackRetry, and the #826 merge-approval change request f_revise), but " +
+      "f_ackRetry, the #826 merge-approval change request f_revise, and the #1252 " +
+      "GitHub-transient retry f_captureRetry, and the #791 review-wait " +
+      "timeout reconcile f_reviewReconciledLoop), but " +
       "loop() always inserts an exclusive-gateway head " +
       "(task stays in=1); `gw-status` is one gateway with 4 heterogeneous-" +
       "condition out-edges (no switch/branch emits that); `gw-escalated` is one " +
-      "gateway that is at once a 6-way merge and a 2-way split. Awaits an " +
+      "gateway that is at once an 8-way merge and a 2-way split. Awaits an " +
       "arbitrary-graph / explicit-join (named-target) builder upstream in " +
       "@nanobpm/workflow (nano-ide) — a superset of the multi-start/end gap.",
   },
@@ -257,6 +267,10 @@ export const PORTS: readonly PortEntry[] = [
     blockedReason: `${MULTI_START_END_BLOCK} (issue-triage: 1 start, 3 ends; also an event-based gateway, which defineFlow cannot express)`,
   },
   {
+    model: "batch-plan",
+    blockedReason: `${MULTI_START_END_BLOCK} (batch-plan: 1 start, 2 ends)`,
+  },
+  {
     model: "implement-cell",
     blockedReason:
       "blocked (call activity + multi-end): the published @nanobpm/workflow " +
@@ -264,6 +278,17 @@ export const PORTS: readonly PortEntry[] = [
       "`human-escalation` via `zeebe:calledElement`) nor multiple top-level ends " +
       "(implement-cell: 1 start, 1 end but a call-activity body); a shared ADR 0006 " +
       "S4 fine-grained cell composed into feature/plan-fanout by callActivity.",
+  },
+  {
+    model: "agent-work-sla",
+    blockedReason:
+      "blocked (timer-headed loop): a hand-authored shared work-SLA cell (issue #1814) called by " +
+      "every delivery-graph agent node. Single top-level start/end, but its loop head is the " +
+      "`sla-check-timer` intermediate timer catch event, which merges the start edge and the " +
+      "`expired?` gateway's default back-edge directly (in=2). The published @nanobpm/workflow " +
+      "builder has no intermediate timer catch node, and loop() always inserts an " +
+      "exclusive-gateway loop head. Awaits a timer-catch node and an explicit-join " +
+      "(named-target) builder upstream in @nanobpm/workflow (nano-ide).",
   },
   {
     model: "converge-cell",
@@ -295,5 +320,71 @@ export const PORTS: readonly PortEntry[] = [
       "shared `done` end event (an explicit-join topology the structured-only builder cannot emit " +
       "without inserting its own gateway). Awaits an agent-marker option on task() and an " +
       "arbitrary-graph / explicit-join builder upstream in @nanobpm/workflow (nano-ide).",
+  },
+  {
+    model: "prerequisite-wait",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (prerequisite-wait: 2 starts, 3 ends counting its embedded poll ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
+  },
+  {
+    model: "issue-labelling",
+    blockedReason:
+      "blocked (timer start + agent-task marker + gateway merge, issue #896): its start event is a " +
+      "repeating TIMER start (`R/P1D`), which the published @nanobpm/workflow builder has no start-event " +
+      "variant for; its `senior:issue-labelling` task carries the <zeebe:agentDefinition " +
+      "agentType=\"external\" /> marker the compiler cannot emit (the class-3 block); and its two " +
+      "exclusive gateways plus the agent SLA boundary all re-converge on the shared `done` end event " +
+      "(the explicit-join topology the structured-only builder cannot emit). Awaits a timer-start " +
+      "option, an agent-marker option on task() and an explicit-join builder upstream in " +
+      "@nanobpm/workflow (nano-ide).",
+  },
+  {
+    model: "followup-review",
+    blockedReason:
+      "blocked (not yet ported): a linear single-start/single-end golden (start → " +
+      "`followup-review-task` user task → `apply` service task → done) added by the " +
+      "follow-up harvest feature; not yet ported to a @nanobpm/workflow `defineFlow` with " +
+      "whole-model parity (its user-task form binding and ioMappings need a faithful port).",
+  },
+  {
+    model: "issue-delivery-settle",
+    blockedReason:
+      "blocked (boundary events + agent-task marker): single top-level start/end, but the golden " +
+      "attaches boundary events to its activities (not expressible with the published " +
+      "@nanobpm/workflow builder, whose FlowNode union has no boundary event) and carries the " +
+      "<zeebe:agentDefinition agentType=\"external\" /> marker on its senior:scope-classify " +
+      "agent task, which the published compiler cannot emit (see AGENT_MARKER_BLOCK).",
+  },
+  {
+    model: "release-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (release-gate: 1 start, 2 ends)`,
+  },
+  {
+    model: "issue-claim-gate",
+    blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
+  },
+  {
+    model: "lock-drain-gate",
+    blockedReason:
+      "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +
+      "cell holding the human lock-drain-escalation user task (issue #1362), called by compiled " +
+      "delivery-graph agent steps through callActivity; not yet ported to a @nanobpm/workflow " +
+      "`defineFlow` with whole-model parity (its user-task assignment and ioMappings need a faithful port).",
+  },
+  {
+    model: "wait-probe",
+    blockedReason:
+      `${MULTI_START_END_BLOCK} (wait-probe: 2 starts, 2 ends counting its embedded poll-loop ` +
+      "subProcess; also an interrupting timer boundary event on that subProcess, which defineFlow cannot express)",
+  },
+  {
+    model: "delivery-connector",
+    blockedReason:
+      "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +
+      "cell that runs a delivery-graph connector node (two service tasks and an exclusive gateway) " +
+      "called by the compiled delivery graph through callActivity; not yet ported to a " +
+      "@nanobpm/workflow `defineFlow` with whole-model parity (its ioMappings and task headers " +
+      "need a faithful port).",
   },
 ];

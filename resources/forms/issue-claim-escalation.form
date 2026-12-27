@@ -1,0 +1,30 @@
+{
+  "id": "issue-claim-escalation",
+  "schemaVersion": 18,
+  "type": "default",
+  "components": [
+    {
+      "type": "text",
+      "text": "This run's issue is assigned only to other GitHub logins: another nwf instance or a person has claimed it. Issue assignment is the cross-instance lock, so no agent work has started.",
+      "label": "Issue claimed elsewhere"
+    },
+    {
+      "type": "select",
+      "key": "resolution",
+      "label": "Resolution",
+      "values": [
+        { "label": "Take over — add nwf as an assignee and continue", "value": "takeover" },
+        { "label": "Wait — re-check until the issue is unassigned (asks again if it stays claimed)", "value": "wait" },
+        { "label": "Cancel — end this run", "value": "cancel" }
+      ],
+      "validate": {
+        "required": true
+      }
+    },
+    {
+      "type": "textarea",
+      "key": "answer",
+      "label": "Notes for the operator"
+    }
+  ]
+}

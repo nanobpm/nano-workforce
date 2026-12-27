@@ -1,7 +1,7 @@
 // Red/green for issue #931 — an engine incident parked on a convergence loop's job must be VISIBLE
 // on the `/status` row, not hide behind a healthy-looking `status: "converging"`.
 //
-// The defect (observed on merlin, 2026-11-09): a loop whose `senior:pr-review` job exhausted its
+// The defect (observed on the engine host, 2026-11-09): a loop whose `senior:pr-review` job exhausted its
 // retries (`JOB_NO_RETRIES`, the agent idle-timeout) sat dead for hours while `/status` reported
 // `status: "converging"`, `openEscalation: null`, `activeWorker: null` — indistinguishable from a
 // healthy queued run. `pollIncidents` mirrored the incident onto `incident_key`/`incident_message`
@@ -18,7 +18,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { withTrackingViews } from "../test/trackingViews.ts";
-import { activeDeliveries, activePrs } from "./service.ts";
+import { activeDeliveries, activePrs } from "./prProjection.ts";
 
 function memTable(rows: any[], key: string) {
   return {

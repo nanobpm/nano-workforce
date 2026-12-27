@@ -17,10 +17,16 @@
 import { acknowledgeVia } from "../app/acknowledge.ts";
 import { ACK_SURFACES } from "../app/ackSurfaces.ts";
 import { pickKey } from "../app/apiShape.ts";
+import { declaredAgentOf } from "../app/declaredAgent.ts";
+import { requireOperator } from "../app/identity.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 
-export default defineOperation("acknowledgeDeliveryGraph", async ({ body }, app) => {
+export default defineOperation("acknowledgeDeliveryGraph", async ({ body, caller, req }, app) => {
+  // Issue #1189: an operator-only command (no-op with auth disabled — the single operator).
+  const operator = requireOperator(caller);
+  if (!operator.ok) return { status: operator.status, body: operator.body };
+
   if (!body || typeof body !== "object") {
     app.log.warn("acknowledge-delivery-graph rejected: missing request body");
     return { status: 400, body: { ok: false, error: "runKey is required" } };
@@ -30,5 +36,5 @@ export default defineOperation("acknowledgeDeliveryGraph", async ({ body }, app)
   const runKey = pickKey(body, "runKey");
   if (!runKey) return { status: 400, body: { ok: false, error: "runKey is required" } };
 
-  return acknowledgeVia(app, ACK_SURFACES.deliveryGraph, runKey);
+  return acknowledgeVia(app, ACK_SURFACES.deliveryGraph, runKey, { caller, declaredAgent: declaredAgentOf(req, app.log) });
 });

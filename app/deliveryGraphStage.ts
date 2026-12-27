@@ -14,12 +14,14 @@
 // semantic validation. Nothing is staged on a rejected compile.
 import type { DataLayer } from "@nanobpm/urban";
 import type { CompileDeliveryGraphErrors, CompileDeliveryGraphStaged } from "../nano-generated/api-io.d.ts";
+import { completionPolicyErrors } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import {
   buildProposalPreview,
   buildProposalRow,
   proposalLogicalKey,
   proposalReviewUrl,
+  type StageCompanion,
   stageProposal,
 } from "./deliveryGraphProposals.ts";
 import { deliveryGraphDigest } from "./deliveryRunner.ts";
@@ -43,6 +45,8 @@ export interface StagedResult {
   superseded: string[];
   /** How many OTHER live staged proposals remain after this stage — potential orphaned siblings. */
   siblingsStaged: number;
+  /** The `stage_seq` this stage wrote (see `StageOutcome.writtenSeq`). */
+  stageSeq: number;
 }
 
 /** A rejected compile — the `CompileDeliveryGraphErrors` body, verbatim from the compiler. */
@@ -67,10 +71,17 @@ export async function compileAndStageDeliveryGraph(
   graph: unknown,
   graphJson: string,
   origin: string,
+  companion?: StageCompanion,
 ): Promise<StagedResult | StageErrors> {
   const result = await compileDeliveryGraphSemantic(graph);
   if (!result.ok) {
     return { ok: false, status: 400, body: result };
+  }
+  // Issue #553: the authoring-time completion-policy gate. Kept OUT of the shared compiler (which the
+  // dispatch/progress/runner paths reuse), so an already-staged or running graph is unaffected.
+  const policyErrors = completionPolicyErrors(graph);
+  if (policyErrors.length > 0) {
+    return { ok: false, status: 400, body: { ok: false, errors: policyErrors.map(({ path, message }) => ({ path, message })) } };
   }
 
   const digest = deliveryGraphDigest(result.semanticBpmn);
@@ -92,6 +103,7 @@ export async function compileAndStageDeliveryGraph(
       sideEffectCount: result.sideEffects.length,
       sideEffecting: result.sideEffects.length > 0,
     }),
+    companion,
   );
 
   return {
@@ -114,5 +126,6 @@ export async function compileAndStageDeliveryGraph(
     sideEffectCount: result.sideEffects.length,
     superseded: outcome.superseded,
     siblingsStaged: outcome.siblingsStaged,
+    stageSeq: outcome.writtenSeq,
   };
 }

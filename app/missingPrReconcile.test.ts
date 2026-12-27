@@ -7,15 +7,10 @@ import type { DataLayer } from "@nanobpm/urban";
 import { memBlackboardSource } from "../test/blackboardDb.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 import { deriveFeatureDelivery } from "./feature.ts";
-import {
-  classifyMissingPrError,
-  derivePlanDelivery,
-  lookupMissingPr,
-  pollFeatureDelivery,
-  MISSING_PR_GRACE_MS,
-  MISSING_PR_RECHECK_MS, type MissingPrLookup,
-  reconcileMissingPrRows,
-} from "./service.ts";
+import { fetchPrHead } from "./github.ts";
+import { derivePlanDelivery, pollFeatureDelivery } from "./deliveryPasses.ts";
+import { classifyMissingPrError, classifyPrLookup, lookupMissingPr, MISSING_PR_GRACE_MS, MISSING_PR_RECHECK_MS, type MissingPrLookup, reconcileMissingPrRows } from "./missingPr.ts";
+import { defaultAdoptHeadReader, ADOPT_HEAD_TIMEOUT_MS } from "./unmanagedPrPass.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   const stores: Record<string, any[]> = {};
@@ -46,8 +41,10 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       async delete() {},
     };
   }
-  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues.
+  // The guarded feature CAS (foldCompletedFeatureRun) is the only raw SQL this reconciler issues (plus
+  // an in-flight submitPr's lock admission).
   const exec = async (sql: string, args: any[]) => {
+    if (/^INSERT INTO "repo_locks"/.test(sql)) return { changed: 1 }; // submitPr's pre-create lock admission (PR #1778 review)
     if (!/^UPDATE "feature_runs"/.test(sql)) throw new Error(`unexpected sql: ${sql}`);
     if (/"process_key" IS NULL/.test(sql)) {
       const [st, lb, ts, fk, prKey, exp, seenAt] = args;
@@ -57,6 +54,18 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       );
       if (k) Object.assign(k, { status: st, delivery_label: lb, updated_at: ts });
       return { changed: k ? 1 : 0 };
+    }
+    // The PR-snapshot-guarded delivery write (writeFeatureDeliveryGuarded, issue #1222 review): the run
+    // incarnation must match and the PR row must still carry the preloaded status/loop key.
+    if (/"pr_key" IS \? AND "process_key" IS \?/.test(sql)) {
+      const [st, lb, ts, fk, exp, runPr, runProc, , , , snapKey, , , snapStatus, snapProc] = args;
+      const pr = (stores.pull_requests ?? []).find((p) => p.pr_key === runPr);
+      const pinned = snapKey == null ? pr == null : pr != null && pr.status === snapStatus && (pr.process_key ?? null) === snapProc;
+      const g = (stores.feature_runs ?? []).find(
+        (row) => row.feature_key === fk && row.status === exp && (row.pr_key ?? null) === runPr && (row.process_key ?? null) === runProc,
+      );
+      if (g && pinned) Object.assign(g, { status: st, delivery_label: lb, updated_at: ts });
+      return { changed: g && pinned ? 1 : 0 };
     }
     const [status, label, at, featureKey, processKey, expect] = args;
     const r = (stores.feature_runs ?? []).find(
@@ -277,7 +286,7 @@ test("a terminal write racing an in-flight submitPr enrollment waits for it (no 
     searchProcessInstances: async () => [],
     setVariables: async () => {},
   } as any;
-  const { submitPr } = await import("./service.ts");
+  const { submitPr } = await import("./prSubmit.ts");
   const prev = process.env.NANO_PR_GITHUB_TRANSPORT;
   const prevFetch = globalThis.fetch;
   process.env.NANO_PR_GITHUB_TRANSPORT = "token";
@@ -329,6 +338,30 @@ test("lookupMissingPr (token): 404 + denied/failed PR-list probe → unknown", a
       assertEquals(await lookupMissingPr("o/r", 1, "t"), null);
     });
   }
+});
+
+test("lookupMissingPr (token): partial/contradictory merge signals are UNKNOWN, never merged or open (#1222)", async () => {
+  for (const body of [
+    { state: "closed", merged: true, merged_at: null },
+    { state: "closed", merged: false, merged_at: "2026-01-01T00:00:00Z" },
+    { state: "open", merged: false, merged_at: "2026-01-01T00:00:00Z" },
+    { state: "open", merged: true, merged_at: "2026-01-01T00:00:00Z" },
+    { merged: false },
+  ]) {
+    await withFetch([{ status: 200, body }], async () => {
+      assertEquals(await lookupMissingPr("o/r", 1, "t"), null, JSON.stringify(body));
+    });
+  }
+});
+
+test("classifyPrLookup: one rule for both lookup transports (#1222)", () => {
+  assertEquals(classifyPrLookup({ state: "MERGED", mergedAt: "2026-01-01T00:00:00Z" }), "merged");
+  assertEquals(classifyPrLookup({ state: "MERGED", mergedAt: null }), null);
+  assertEquals(classifyPrLookup({ state: "OPEN", mergedAt: "2026-01-01T00:00:00Z" }), null);
+  assertEquals(classifyPrLookup({ state: "CLOSED", mergedAt: "2026-01-01T00:00:00Z" }), null);
+  assertEquals(classifyPrLookup({ state: "CLOSED", mergedAt: null }), "closed");
+  assertEquals(classifyPrLookup({ state: "OPEN" }), "open");
+  assertEquals(classifyPrLookup({}), null);
 });
 
 test("lookupMissingPr (token): parses merged / closed-unmerged / open; non-404 error → unknown; no token → unknown", async () => {
@@ -594,4 +627,48 @@ test("a recovered merged slice whose retro already started is not re-driven ever
     await reconcileMissingPrRows(data, "", { lookup: lookupOf("merged"), nowMs: T0 + i, lastChecked: new Map(), engine });
   }
   assertEquals(planGets, 0);
+});
+
+async function withTokenFetch(fetchImpl: any, body: () => Promise<void>): Promise<void> {
+  const prevFetch = globalThis.fetch;
+  const prevT = process.env.NANO_PR_GITHUB_TRANSPORT;
+  const prevTok = process.env.GITHUB_TOKEN;
+  process.env.NANO_PR_GITHUB_TRANSPORT = "token";
+  process.env.GITHUB_TOKEN = "t";
+  globalThis.fetch = fetchImpl;
+  try {
+    await body();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevT === undefined) delete process.env.NANO_PR_GITHUB_TRANSPORT;
+    else process.env.NANO_PR_GITHUB_TRANSPORT = prevT;
+    if (prevTok === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevTok;
+  }
+}
+
+test("fetchPrHead (token): a stalled head read is aborted by its deadline — #1223", async () => {
+  await withTokenFetch(
+    (_u: string, init: any) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(init.signal.reason))),
+    async () => {
+      let threw = false;
+      await fetchPrHead("o/r", 1, "t", { timeoutMs: 20 }).catch(() => { threw = true; });
+      assert(threw, "a stalled read must reject at the deadline");
+    },
+  );
+});
+
+test("Adopt's fork preflight head read carries the adopt deadline — #1223", async () => {
+  let sawSignal = false;
+  await withTokenFetch(
+    async (_u: string, init: any) => {
+      sawSignal = init?.signal instanceof AbortSignal;
+      return new Response(JSON.stringify({ head: { ref: "h", sha: "s", repo: { full_name: "o/r" } }, base: { ref: "main" } }), { status: 200 });
+    },
+    async () => {
+      assert(ADOPT_HEAD_TIMEOUT_MS > 0);
+      assertEquals((await defaultAdoptHeadReader("o/r", 1))?.headRepo, "o/r");
+      assert(sawSignal, "the preflight head read must carry an abort deadline");
+    },
+  );
 });

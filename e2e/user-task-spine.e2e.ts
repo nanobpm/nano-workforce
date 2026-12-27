@@ -23,12 +23,12 @@
 // Run with `npm run e2e` (a dedicated node:test invocation, kept out of the fast unit `npm test`).
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { assertThatResponse, type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 
 // The app root is this repo's root (one level up from `e2e/`) — where nano.app.json + the
 // resources/processes + resources/forms it deploys live.
@@ -36,7 +36,7 @@ const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Provision the app's SQLite in a throwaway temp dir so the test never touches (or leaks into) the
 // repo's real ./app.db, and every run starts from a freshly-migrated, empty schema.
-const DB_DIR = mkdtempSync(join(tmpdir(), "nwf-u0-"));
+const DB_DIR = testTmpDir("nwf-u0-");
 
 // Force the app fully offline (github.ts reads process.env directly, not the harness env overlay):
 // `token` mode with no GITHUB_TOKEN means every best-effort GitHub read short-circuits to null.
@@ -80,7 +80,7 @@ describe("nano-workforce user-task spine (U0 keystone)", () => {
       savedEnv.set(k, process.env[k]);
       process.env[k] = v;
     }
-    app = await bootTestApp(APP_ROOT, { env: HARNESS_ENV });
+    app = await bootPreMigrated(APP_ROOT, { env: HARNESS_ENV });
   });
 
   after(async () => {
@@ -106,7 +106,7 @@ describe("nano-workforce user-task spine (U0 keystone)", () => {
       path: "/tasks/api/tasks",
       query: { processInstanceKey },
     });
-    assert.equal(listed.status, 200, "the taskInbox surface serves the task list");
+    assertThatResponse(listed).hasStatus(200);
     assert.equal(listed.body.length, 1, "exactly the one spine userTask is open");
     const task = listed.body[0];
     assert.equal(task.elementId, "decide", "the open task is the spine's `decide` userTask");
@@ -120,7 +120,7 @@ describe("nano-workforce user-task spine (U0 keystone)", () => {
       path: "/tasks/api/complete",
       body: JSON.stringify({ userTaskKey: task.userTaskKey, variables: { decision: "approve" } }),
     });
-    assert.equal(completed.status, 200, "the completion route accepts the typed form submission");
+    assertThatResponse(completed).hasStatus(200);
     assert.equal(completed.body.ok, true, "the userTask was completed");
 
     // The typed variable resumed the token through the decision gateway: `decision = "approve"`

@@ -15,11 +15,13 @@
 // optional shared-secret guard mirrors the other agentic reads (x-hook-secret when NANO_PR_WEBHOOK_SECRET
 // is set; unset -> open).
 
-import { type AgentInstanceQuery, listAgentInstances } from "../app/agentic/agent-history.ts";
+import { type AgentInstanceQuery, cachedAgentInstanceLister } from "../app/agentic/agent-history.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
+// One engine read per TTL shared by every polling Cockpit tab (issue #1491).
+const listAgentInstances = cachedAgentInstanceLister();
 
 export default defineOperation("listAgentInstances", async ({ query, req }, app) => {
   if (SECRET && req.headers.get("x-hook-secret") !== SECRET) {

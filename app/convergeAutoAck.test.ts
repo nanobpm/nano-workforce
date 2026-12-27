@@ -5,7 +5,7 @@
 // But a block whose SOLE cause is unacknowledged Copilot *suppressed advisories* (no unresolved
 // inline threads) is routine and recoverable: simply re-dispatching the review-round agent posts the
 // missing `nano-ack:` threads and converges. Pulling a human in as the FIRST recovery — before any
-// bounded agent retry — is the defect (#789/#1199 on merlin parked a human for exactly this).
+// bounded agent retry — is the defect (#789/#1199 on the engine host parked a human for exactly this).
 //
 // The fix models a bounded auto-ack retry (mirroring the merge loop's `gw-merge-retry`): an ack-only
 // block re-enters `review-round` up to `ackRetryMax` times, advancing `ackRetryRound` on each
@@ -27,12 +27,17 @@ type Responder = Output | Output[] | ((job: { variables: Record<string, unknown>
 
 const ALL_JOB_TYPES = [
   "senior:pr-review",
+  "lock.acquire",
+  "lock.release",
+  "pr.issue-claim",
   "pr.capture-head",
   "pr.liveness-check",
   "pr.persist-round",
   "pr.progress-check",
   "pr.converge-gate",
   "senior:scope-classify",
+  "pr.scope-rulings",
+  "pr.scope-rulings-check",
   "pr.finalize",
   "pr.persist-escalation",
   "pr.answer-escalation",
@@ -40,11 +45,16 @@ const ALL_JOB_TYPES = [
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
   "senior:pr-review": { status: "converged", summary: "done" },
+  "lock.acquire": { lockGranted: true },
+  "lock.release": {},
+  "pr.issue-claim": { claimOutcome: "ours", claimHolders: "", issueClaimedByUs: false, claimTakeover: false },
   "pr.capture-head": { roundEntryHead: "sha-entry" },
   "pr.liveness-check": { prGone: "" },
   "pr.persist-round": {},
   "pr.progress-check": { progressed: true },
   "senior:scope-classify": { scopeBlocked: false, scopeBlockReason: "" },
+  "pr.scope-rulings": {},
+  "pr.scope-rulings-check": {},
   "pr.finalize": {},
   "pr.persist-escalation": { escalated: true },
   "pr.answer-escalation": {},

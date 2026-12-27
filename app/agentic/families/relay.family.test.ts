@@ -28,6 +28,14 @@ import { composeStreamId } from "@nanobpm/agentic/emit";
 import { noopLog } from "../../../test/log.ts";
 import { CorrelationRegistry, jobStream } from "../correlation.ts";
 import { AgenticCorrelationStore } from "../correlation-store.ts";
+import {
+  type ElementInstanceResolver,
+  firstProcessInstanceOf,
+  type JobPlacement,
+  makeElementInstanceResolver,
+  UnscopedJobLookupError,
+} from "../element-instance.ts";
+import { createLogger } from "@nanobpm/urban/runtime";
 import { createPresenceStore, PresenceRegistry } from "./presence.family.ts";
 import {
   type CorrelationLink,
@@ -39,6 +47,7 @@ import {
   RELAY_FAMILY_NAME,
   RelayTranscriptService,
   sweepIntervalMs,
+  UNSCOPED_RECONCILE_GRACE_MS,
 } from "./relay.family.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -159,7 +168,7 @@ function mkCorrelatedService(
   extra: {
     attributionForInstance?: (instance: string) => { identity?: string; host?: string } | undefined;
     correlationStore?: AgenticCorrelationStore;
-    resolveElementInstance?: (jobKey: string, processInstanceKey?: string) => Promise<string | undefined>;
+    resolveElementInstance?: ElementInstanceResolver;
     isInstanceLive?: (instance: string) => boolean;
     now?: () => string;
   } = {},
@@ -481,7 +490,7 @@ test("#544 element-instance enrichment: link-time resolution keys the completed 
   // The engine resolves job k1's live JOB park to element instance ei-1 (resolution wins the race,
   // i.e. it returns while the job is still live — the common case for a long-lived agent job).
   const resolveElementInstance = (jobKey: string) =>
-    Promise.resolve(jobKey === "k1" ? "ei-1" : undefined);
+    Promise.resolve(jobKey === "k1" ? { elementInstanceKey: "ei-1", processInstanceKey: "pi-1", elementId: "agent" } : undefined);
   const { service, hub } = mkCorrelatedService(registry, db, correlation, byConnection, {
     correlationStore: store,
     resolveElementInstance,
@@ -494,11 +503,16 @@ test("#544 element-instance enrichment: link-time resolution keys the completed 
   await tick();
   // The live correlation context is enriched while the job runs.
   assertEquals(correlation.resolve("k1")?.elementInstanceKey, "ei-1", "the live context carries the element instance");
+  // #948: the live context also carries the owning process instance + element, so the cockpit's
+  // process focus can follow a RUNNING job (the relay's bare link knows neither).
+  assertEquals(correlation.resolve("k1")?.processInstanceKey, "pi-1", "the live context carries the process instance");
+  assertEquals(correlation.resolve("k1")?.elementId, "agent", "the live context carries the element id");
 
   // Superseding with a new job completes k1 → its attribution persists WITH the element-instance key.
   hub.handler?.(produce(composeStreamId("worker-A", "k2"), 1, "job-2 line"), p.conn);
   const durable = store.get("k1");
   assertEquals(durable?.elementInstanceKey, "ei-1", "the completed session is keyed on the element instance");
+  assertEquals(durable?.processInstanceKey, "pi-1", "the completed session is attributed to its process instance");
   service.teardown();
 });
 
@@ -510,8 +524,8 @@ test("#544 element-instance enrichment: a resolution that lands AFTER completion
   const byConnection = new Map([["prod", "worker-A"]]);
   // A deferred resolution the test releases MANUALLY, to force the race where the element-instance
   // key arrives only after the job already completed and released its live correlation.
-  let release: (key: string | undefined) => void = () => {};
-  const pending = new Promise<string | undefined>((resolve) => {
+  let release: (placement: JobPlacement | undefined) => void = () => {};
+  const pending = new Promise<JobPlacement | undefined>((resolve) => {
     release = resolve;
   });
   const { service, hub } = mkCorrelatedService(registry, db, correlation, byConnection, {
@@ -528,9 +542,11 @@ test("#544 element-instance enrichment: a resolution that lands AFTER completion
   assertEquals(correlation.resolve("k1"), undefined, "k1's live correlation was already released");
 
   // The resolution finally lands — it backfills the durable row directly (the live context is gone).
-  release("ei-late");
+  release({ elementInstanceKey: "ei-late", processInstanceKey: "pi-late", elementId: "agent" });
   await tick();
   assertEquals(store.get("k1")?.elementInstanceKey, "ei-late", "the durable row is backfilled after the fact");
+  // #948: the process instance is backfilled too, so the per-process past-session scan finds it.
+  assertEquals(store.get("k1")?.processInstanceKey, "pi-late", "the durable row carries the process instance");
   service.teardown();
 });
 
@@ -715,6 +731,68 @@ test("#661 no-regression: an ordinary (non-lifecycle) chunk never clears a genui
   assertEquals(correlation.jobKeysFor("worker-A"), ["k1"], "a running job stays active across ordinary output");
   assertEquals(correlation.count(), 1);
   assertEquals(service.transcriptOf(composeStreamId("worker-A", "k1")), undefined, "the live job is not completed");
+  service.teardown();
+});
+
+test("#948 reconcile heals a failed link-time placement: a root lookup blip is recovered by the next engine reconcile", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let blip = true;
+  const resolveElementInstance = (jobKey: string) =>
+    blip
+      ? Promise.reject(new Error("engine blip"))
+      : Promise.resolve(
+          jobKey === "k1"
+            ? { elementInstanceKey: "ei-1", processInstanceKey: "child-1", elementId: "task", rootProcessInstanceKey: "root-1" }
+            : undefined,
+        );
+  const { service, hub } = mkCorrelatedService(registry, memoryDb(), correlation, byConnection, {
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "job-1 line"), p.conn);
+  await new Promise((r) => setImmediate(r));
+  assertEquals(correlation.resolve("k1")?.rootProcessInstanceKey, undefined, "the link-time lookup failed");
+  blip = false;
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.resolve("k1")?.rootProcessInstanceKey, "root-1", "reconcile applies the recovered placement");
+  assertEquals(correlation.resolve("k1")?.processInstanceKey, "child-1");
+  assertEquals(correlation.count(), 1, "the active job stays linked");
+  service.teardown();
+});
+
+test("#948 reconcile backfills the durable row when completion wins the delayed engine lookup", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const db = memoryDb();
+  const store = new AgenticCorrelationStore(db);
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let blip = true;
+  let release: (p: JobPlacement | undefined) => void = () => {};
+  const resolveElementInstance = () =>
+    blip
+      ? Promise.reject(new Error("engine blip"))
+      : new Promise<JobPlacement | undefined>((resolve) => {
+          release = resolve;
+        });
+  const { service, hub } = mkCorrelatedService(registry, db, correlation, byConnection, {
+    correlationStore: store,
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  const stream = composeStreamId("worker-A", "k1");
+  hub.handler?.(produce(stream, 1, "job-1 line"), p.conn);
+  await new Promise((r) => setImmediate(r));
+  blip = false;
+  const reconciling = service.reconcileEngineCorrelations();
+  await new Promise((r) => setImmediate(r));
+  service.completeStream(stream);
+  assertEquals(store.get("k1")?.processInstanceKey, undefined, "completion persisted an unkeyed row");
+  release({ elementInstanceKey: "ei-1", processInstanceKey: "child-1", elementId: "task", rootProcessInstanceKey: "root-1" });
+  await reconciling;
+  assertEquals(store.get("k1")?.processInstanceKey, "child-1", "the recovered placement backfills the durable row");
+  assertEquals(store.get("k1")?.elementInstanceKey, "ei-1");
   service.teardown();
 });
 
@@ -1504,4 +1582,148 @@ test("drift guard: migration 024 mirrors the canonical transcript DDL byte-for-b
   );
   assert(ddl.includes("agentic_transcript_stream"));
   assert(ddl.includes("agentic_transcript_chunk"));
+});
+
+test("#1208: env-declared and caller-provided secrets are redacted from the persisted transcript", () => {
+  const registry = new ConnectionRegistry();
+  const db = memoryDb();
+  const hub = capturingHub();
+  const envSecret = "opaque-env-value-q7Zr1xK";
+  const callerSecret = "opaque-caller-value-p3Wm9vL";
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db,
+    log: noopLog(),
+    env: { NANO_AGENTIC_SECRET: envSecret },
+    transcript: { secrets: [callerSecret] },
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce("job-s", 1, `env=${envSecret}`), p.conn);
+  hub.handler?.(produce("job-s", 1, `caller=${callerSecret}`), p.conn);
+  assertEquals(service.completeStream("job-s"), 2);
+  const stored = JSON.stringify(service.reattach("job-s", 0)?.entries ?? []);
+  assert(stored.includes("env="), "the transcript was persisted");
+  assert(!stored.includes(envSecret), "env secret must be redacted");
+  assert(!stored.includes(callerSecret), "caller-provided secret must be redacted");
+  service.teardown();
+});
+
+/** A capturing `Logger` (issue #1874): records each `(level, msg)` the sink receives. */
+function capturingLog(): { log: ReturnType<typeof noopLog>; records: Array<{ level: string; msg: string }> } {
+  const records: Array<{ level: string; msg: string }> = [];
+  return { log: createLogger((level: string, msg: string) => records.push({ level, msg })), records };
+}
+
+test("#1874 a produce frame carrying processInstanceKey scopes the reconcile from the first pass", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  const scopes: Array<string | undefined> = [];
+  const resolveElementInstance: ElementInstanceResolver = (_jobKey, scope) => {
+    scopes.push(scope.processInstanceKey);
+    return Promise.resolve(undefined);
+  };
+  const { service, hub } = mkCorrelatedService(registry, memoryDb(), correlation, byConnection, { resolveElementInstance });
+  const p = connect("prod", registry);
+  const frame = produce(composeStreamId("worker-A", "k1"), 1, "line");
+  hub.handler?.({ ...frame, payload: { ...frame.payload, processInstanceKey: "pi-9" } }, p.conn);
+  await tick();
+  await service.reconcileEngineCorrelations();
+  assertEquals(scopes, ["pi-9", "pi-9"], "link-time and reconcile lookups are scoped by the registration-carried key");
+  service.teardown();
+});
+
+test("#1874 leak case: a job that never reached the ledger and missed its terminal event is released via the keyed lookup", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let parked = true;
+  const reader = {
+    searchElementInstanceWaitStates: (filter?: { processInstanceKey?: string }) =>
+      Promise.resolve(
+        parked && filter?.processInstanceKey === "pi-1"
+          ? [{ elementInstanceKey: "ei-1", processInstanceKey: "pi-1", elementId: "task", waitStateType: "JOB" as const, jobType: "senior:pr-review", jobKey: "k1" }]
+          : [],
+      ),
+  };
+  const resolveElementInstance = makeElementInstanceResolver(reader, {
+    processInstanceOf: firstProcessInstanceOf(
+      async () => undefined, // the attempt ledger never saw this short job
+      async (jobKey) => (jobKey === "k1" ? "pi-1" : undefined), // the keyed engine job lookup
+    ),
+  });
+  const { log, records } = capturingLog();
+  const hub = capturingHub();
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: memoryDb(),
+    log,
+    correlation: () => correlation,
+    instanceForConnection: (id) => byConnection.get(id),
+    resolveElementInstance,
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "line"), p.conn);
+  await tick();
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.count(), 1, "a still-parked job stays live");
+  parked = false; // completed — and its terminal lifecycle event was missed
+  await service.reconcileEngineCorrelations();
+  assertEquals(correlation.count(), 0, "the safety-net pass releases the stream");
+  assertEquals(records.filter((r) => r.level === "warn").length, 0, "no warn for an ordinary fresh job");
+  service.teardown();
+});
+
+test("#1874 an unscoped reconcile rejection is debug inside the grace window and warn after it", async () => {
+  const registry = new ConnectionRegistry();
+  const correlation = new CorrelationRegistry();
+  const byConnection = new Map([["prod", "worker-A"]]);
+  let nowMs = Date.parse("2026-12-22T00:00:00.000Z");
+  const { log, records } = capturingLog();
+  const hub = capturingHub();
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: memoryDb(),
+    log,
+    correlation: () => correlation,
+    instanceForConnection: (id) => byConnection.get(id),
+    resolveElementInstance: () => Promise.reject(new UnscopedJobLookupError("job k1: no process instance known")),
+    now: () => new Date(nowMs).toISOString(),
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, "line"), p.conn);
+  await tick();
+  const reconcileLogs = () => records.filter((r) => r.msg.startsWith("agentic relay engine-reconcile read failed"));
+  nowMs += UNSCOPED_RECONCILE_GRACE_MS - 1_000;
+  await service.reconcileEngineCorrelations();
+  assertEquals(reconcileLogs().map((r) => r.level), ["debug"], "young stream: expected ledger lag → debug");
+  nowMs += 2_000;
+  await service.reconcileEngineCorrelations();
+  assertEquals(reconcileLogs().map((r) => r.level), ["debug", "warn"], "past the grace window: a stuck stream → warn");
+  assertEquals(correlation.count(), 1, "a rejection never releases the stream");
+  service.teardown();
+});
+
+test("#891: relayed output is recorded as progress of the job, under the worker instance that relayed it", () => {
+  const registry = new ConnectionRegistry();
+  const hub = capturingHub();
+  const seen: unknown[][] = [];
+  const service = new RelayTranscriptService({
+    hub,
+    registry,
+    db: undefined,
+    log: noopLog(),
+    correlation: () => new CorrelationRegistry(),
+    instanceForConnection: () => "worker-1",
+    progress: { observe: (...args) => void seen.push(args) },
+    now: () => "2026-01-01T00:00:00.000Z",
+  });
+  const p = connect("prod", registry);
+  hub.handler?.(produce(composeStreamId("worker-1", "4811"), 1, "hello"), p.conn);
+  hub.handler?.(produce("not-a-job", 1, "hello"), p.conn);
+  assertEquals(seen, [["worker-1", "4811", "hello", "2026-01-01T00:00:00.000Z"]]);
+  service.teardown();
 });

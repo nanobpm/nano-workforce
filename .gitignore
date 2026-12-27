@@ -14,3 +14,6 @@ dist/
 
 # macOS
 .DS_Store
+
+# Test scratch dirs (test DBs must live under the project root)
+.test-tmp/

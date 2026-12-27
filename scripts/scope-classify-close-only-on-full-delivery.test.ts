@@ -51,3 +51,8 @@ test("#1108: no pass-when-unsure under autoMerge", () => {
   assert(!/prefer \*\*`scopeBlocked: false`\*\* with a `scopeBlockReason` explaining the uncertainty/i.test(flat), "the old prefer-pass-when-unsure rule must not come back");
   assert(!/a human still reviews the merge\)/.test(flat), "the false 'a human still reviews the merge' rationale must not come back");
 });
+
+test("#1794: when the scopeRulings ledger is supplied it is the only source of operator rulings", () => {
+  assert(/When `scopeRulings` is present it is the ONLY source of operator rulings/.test(flat), "ledger must be the sole ruling source");
+  assert(/Use `scopeAnswer` only when no `scopeRulings` ledger is supplied/.test(flat), "legacy answer must be a fallback only");
+});

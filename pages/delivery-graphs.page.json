@@ -26,6 +26,18 @@
             "page": "home"
           },
           {
+            "label": "Unmanaged PRs",
+            "page": "unmanaged-prs",
+            "badge": {
+              "source": "app",
+              "table": "unmanaged_prs",
+              "filter": [],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Epics",
             "page": "epic"
           },
@@ -63,6 +75,23 @@
             }
           },
           {
+            "label": "Follow-ups",
+            "page": "followups",
+            "badge": {
+              "source": "app",
+              "table": "followups",
+              "filter": [
+                {
+                  "field": "status",
+                  "eq": "review"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Auto-resolutions",
             "page": "auto-resolutions",
             "badge": {
@@ -92,12 +121,33 @@
             "page": "velocity"
           },
           {
+            "label": "Deferred",
+            "page": "deferred",
+            "badge": {
+              "source": "app",
+              "table": "deferred_followups",
+              "filter": [
+                {
+                  "field": "state",
+                  "eq": "open"
+                }
+              ],
+              "tone": "warn",
+              "refreshMs": 30000,
+              "hideWhenZero": true
+            }
+          },
+          {
             "label": "Friction",
             "page": "friction"
           },
           {
             "label": "Triage",
             "page": "triage"
+          },
+          {
+            "label": "Activations",
+            "page": "activations"
           }
         ],
         "sticky": true
@@ -112,18 +162,8 @@
       "type": "text",
       "id": "subtitle",
       "props": {
-        "text": "The human front door for delivery graphs (ADR 0005). An agent composes a delivery-graph JSON and compiles it \u2014 a valid compile is STAGED here as a proposal (issue #460); the agent surface ends there and hands you a proposal to review. Paste a graph below to preview + stage it yourself: SEE the rendered plan \u2014 its mermaid diagram, the human stop-points where it parks on a person, and the side effects it will perform \u2014 and fix any path-qualified validation errors inline. Then DISPATCH is your call: the Staged proposals grid below lists every staged proposal (agent- or operator-composed); review its preview and click Dispatch on the one you approve \u2014 that click IS the approval, content-addressed to the exact graph you previewed. There is no agent dispatch endpoint to replay.",
+        "text": "The human front door for delivery graphs (ADR 0005). An agent composes a delivery-graph JSON and compiles it \u2014 a valid compile is STAGED here as a proposal (issue #460); the agent surface ends there and hands you a proposal to review. Paste a graph into the composer below to preview + stage it yourself: SEE the rendered plan \u2014 its mermaid diagram, the human stop-points where it parks on a person, and the side effects it will perform \u2014 and fix any path-qualified validation errors inline. Then DISPATCH is your call: the Staged proposals list above lists every staged proposal (agent- or operator-composed); review its preview and click Dispatch on the one you approve \u2014 that click IS the approval, content-addressed to the exact graph you previewed. There is no agent dispatch endpoint to replay.",
         "variant": "sub"
-      }
-    },
-    {
-      "type": "appView",
-      "id": "delivery-graphs-compose",
-      "props": {
-        "title": "Compose \u2192 preview \u2192 stage",
-        "embed": "./delivery-graphs/embed.html",
-        "standalone": "./delivery-graphs/standalone.html",
-        "fill": true
       }
     },
     {
@@ -133,7 +173,21 @@
         "title": "Staged proposals",
         "embed": "./delivery-graphs/staged-embed.html",
         "standalone": "./delivery-graphs/staged-standalone.html",
-        "fill": true
+        "height": "content",
+        "collapsible": true,
+        "defaultCollapsed": false
+      }
+    },
+    {
+      "type": "appView",
+      "id": "delivery-graphs-compose",
+      "props": {
+        "title": "Compose \u2192 preview \u2192 stage",
+        "embed": "./delivery-graphs/embed.html",
+        "standalone": "./delivery-graphs/standalone.html",
+        "fill": true,
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {
@@ -143,7 +197,9 @@
         "title": "Library",
         "embed": "./delivery-graphs/library-embed.html",
         "standalone": "./delivery-graphs/library-standalone.html",
-        "fill": true
+        "height": "content",
+        "collapsible": true,
+        "defaultCollapsed": false
       }
     },
     {

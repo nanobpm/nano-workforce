@@ -14,16 +14,16 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import type { DataLayer } from "@nanobpm/urban";
-import { bootTestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { plans } from "./plan.ts";
-import { pollTasklessPlanTermination } from "./service.ts";
+import { pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { withTrackingViews } from "../test/trackingViews.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "nwf-taskless-term-"));
-  const app = await bootTestApp(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  const dir = testTmpDir("nwf-taskless-term-");
+  const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app.db);
   } finally {
@@ -185,4 +185,36 @@ test("pollTasklessPlanTermination skips a derive-only-terminal (TERMINATED) task
   // The regression guard: a base-status scan would re-query the engine here forever.
   assertEquals(called, false);
   assertEquals((await plans(data).get("owner/repo#7"))?.status, "planning");
+});
+
+test("pollTasklessPlanTermination never overwrites an abandonment recorded during its engine read (#1318 review)", async () => {
+  await withData(async (data) => {
+    await seedPlan(data, { status: "planning", task_count: 0, outcome: null });
+    const engine = {
+      searchProcessInstances: async () => {
+        // The operator's lock-drain abandon lands while the pass awaits the engine.
+        await plans(data).update("owner/repo#7", { status: "abandoned", outcome: "abandoned by operator", updated_at: now() });
+        return [{ processInstanceKey: "pi-1", state: "COMPLETED" }];
+      },
+    };
+    await pollTasklessPlanTermination(data, engine as never);
+    const row = await plans(data).get("owner/repo#7");
+    assertEquals(row?.status, "abandoned");
+    assertEquals(row?.outcome, "abandoned by operator");
+  });
+});
+
+test("pollTasklessPlanTermination never folds a resubmitted plan incarnation (process_key changed mid-read)", async () => {
+  await withData(async (data) => {
+    await seedPlan(data, { status: "planning", task_count: 0, outcome: null });
+    const engine = {
+      searchProcessInstances: async () => {
+        await plans(data).update("owner/repo#7", { process_key: "pi-2", updated_at: now() });
+        return [{ processInstanceKey: "pi-1", state: "COMPLETED" }];
+      },
+    };
+    await pollTasklessPlanTermination(data, engine as never);
+    const row = await plans(data).get("owner/repo#7");
+    assertEquals(row?.status, "planning");
+  });
 });

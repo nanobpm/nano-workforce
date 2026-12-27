@@ -24,7 +24,6 @@
 // DocumentLike} subset so a real DOM satisfies it at runtime and an in-memory fake satisfies it for
 // DOM-free Node tests.
 import type { DocumentLike, ElementLike } from "@nanobpm/agentic/cockpit";
-import { createDisplayProjection } from "../transcript-display.ts";
 import {
   type DerivedPermission,
   type DerivedTool,
@@ -39,7 +38,8 @@ import {
   type StoredChunk,
   type TranscriptEvent,
   utf8ByteLength,
-} from "../transcript-events.ts";
+} from "@nanobpm/agentic/transcript";
+import { createDisplayProjection } from "../transcript-display.ts";
 import type { TranscriptDataReport } from "./transcript-render.ts";
 
 /**

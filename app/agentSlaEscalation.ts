@@ -20,9 +20,13 @@
 // The pure `buildAgentSlaEscalationReason` is exhaustively testable; `agentSlaEscalationQuestion` is
 // the thin async wrapper that reads the ledger and calls it.
 import type { DataLayer } from "@nanobpm/urban";
-import { type AgentJobActivation, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { type AgentJobActivation, agentActivations, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
+import { type AgentLimit, agentProgressLimit, judgeAgentJob, OPEN_CALL_PROGRESS_LIMIT, type OpenToolCall } from "./agentBudgets.ts";
+import { type AgentJobProgress, agentJobProgress, observedOpenCall, observedProgressAt } from "./agentProgress.ts";
 import { describeAgentSlaSource } from "./agentSla.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import type { WipCheckpoint } from "./wipCheckpoint.ts";
 
 /** The activation facts the builder needs (a slice of the ledger row), or `null` when the poller never
  * observed the job (activation unknown). */
@@ -134,6 +138,51 @@ export function buildAgentSlaEscalationReason(input: AgentSlaEscalationInput): s
   );
 }
 
+/** Issue #891: the escalation text of a claimed agent job that used up its progress budget or its
+ * ceiling. It names the limit, the evidence (worker, last progress, a repeated call) and the checkpoint. */
+export function buildAgentBudgetReason(input: {
+  limit: Exclude<AgentLimit, "queue">;
+  jobType: string;
+  /** The budget that ran out (ISO-8601 duration). */
+  budget: string;
+  /** Where a ceiling came from (issue #1160). */
+  source?: string | null;
+  activatedAt: string;
+  worker: string | null;
+  progressAt: string | null;
+  repeatedCall: string | null;
+  repeatCount: number;
+  /** The latest tool call, still running without a result. */
+  openCall?: OpenToolCall | null;
+  checkpoint: WipCheckpoint | null;
+  /** The checkpoint could not be checked (unreadable, or the checkout repository is uncertain). */
+  checkpointUnchecked?: boolean;
+  now: string;
+  recovery: string;
+}): string {
+  const span = (from: string): string => humanizeMs(elapsedMs(from, input.now) ?? 0);
+  const who = `The ${input.jobType} agent${input.worker ? ` (worker "${input.worker}")` : ""}`;
+  const budget = `${input.budget} ≈ ${humanizeIsoDuration(input.budget)}`;
+  const loop = input.repeatedCall
+    ? ` It is looping: its last ${input.repeatCount} tool calls only repeated earlier calls with the same results (latest: \`${input.repeatedCall}\`).`
+    : "";
+  const lead = input.limit === "progress"
+    ? `No progress: ${who.charAt(0).toLowerCase()}${who.slice(1)} has made no progress for ~${span(input.progressAt ?? input.activatedAt)} ` +
+      `(progress limit ${budget}). Last progress: ${input.progressAt ?? input.activatedAt}; it started at ${input.activatedAt}. Lease renewals do not count as progress.`
+    : `Ceiling reached: ${who.charAt(0).toLowerCase()}${who.slice(1)} ran for ~${span(input.activatedAt)}, the longest this job may run ` +
+      `(ceiling ${budget}${input.source ? `, ${describeAgentSlaSource(input.source)}` : ""}). It started at ${input.activatedAt}. ` +
+      (input.progressAt ? `Last progress: ${input.progressAt}, ~${span(input.progressAt)} ago.` : "Its progress could not be observed.");
+  const running = input.openCall
+    ? ` Its latest tool call \`${input.openCall.name}\` has been running for ~${span(input.openCall.startedAt)} without a result (since ${input.openCall.startedAt}; a call may run ${OPEN_CALL_PROGRESS_LIMIT} ≈ ${humanizeIsoDuration(OPEN_CALL_PROGRESS_LIMIT)}).`
+    : "";
+  const checkpoint = input.checkpoint
+    ? ` Latest WIP checkpoint: \`${input.checkpoint.ref}\` (${input.checkpoint.sha.slice(0, 10)}${input.checkpoint.committedAt ? `, ${input.checkpoint.committedAt}` : ""}); resume from it.`
+    : input.checkpointUnchecked
+      ? " The WIP checkpoint could not be checked."
+      : " No WIP checkpoint was found.";
+  return `${lead}${loop}${running}${checkpoint} ${input.recovery}`;
+}
+
 /** Read the activation ledger for this job and build the escalation reason — the thin async wrapper the
  * recorder workers call. `processInstanceKey` is the instance the agent job AND its SLA recorder share,
  * so the lookup is by (instance, jobType). An absent ledger row, or a failed lookup ⇒ activation unknown. */
@@ -151,10 +200,16 @@ export async function agentSlaEscalationQuestion(
 ): Promise<string> {
   const now = input.now ?? new Date().toISOString();
   let activation: AgentSlaActivation | null = null;
+  // Issue #891: the check that cancelled the job recorded which limit fired and its evidence.
+  let verdict: string | null = null;
   if (input.processInstanceKey && input.processInstanceKey.length > 0) {
     let row: AgentJobActivation | undefined;
     try {
       row = await getAgentJobActivation(data, input.processInstanceKey, input.jobType);
+      if (row?.job_key) {
+        const alerts = await agentBudgetAlerts(data).find({ job_key: row.job_key });
+        verdict = alerts.sort((a, b) => b.raised_at.localeCompare(a.raised_at))[0]?.question ?? null;
+      }
     } catch {
       // Ledger unavailable ⇒ activation unknown. The escalation must still open (issue #1159): a
       // starvation expiry already cancelled the agent, so throwing here would strand the run.
@@ -168,6 +223,7 @@ export async function agentSlaEscalationQuestion(
       };
     }
   }
+  if (verdict !== null) return `${verdict} ${input.recovery}`;
   return buildAgentSlaEscalationReason({
     jobType: input.jobType,
     sla: input.sla,
@@ -178,6 +234,17 @@ export async function agentSlaEscalationQuestion(
   });
 }
 
+export interface AgentSlaVerdict {
+  expired: boolean;
+  reason: string;
+  /** Issue #891: which budget ran out, when the job was claimed. */
+  limit?: Exclude<AgentLimit, "queue">;
+  /** `reason` without the caller's recovery hint, for the step that records the escalation. */
+  evidence?: string;
+  /** The verified WIP checkpoint the resumed job starts from. */
+  checkpointRef?: string | null;
+}
+
 /** The delivery-graph agent-node work-SLA check (issue #1016). It runs on the node's
  * serial `<slaCheckEvery>` (min(nodeTimeout, AGENT_SLA_CHECK_MAX_INTERVAL)) timer→check loop, so it never cancels the live job itself: it only decides whether the
  * work SLA has elapsed SINCE ACTIVATION (`activated_at + sla <= now`, per the durable activation ledger).
@@ -186,7 +253,7 @@ export async function agentSlaEscalationQuestion(
  * running/queued untouched. A job not yet observed as activated (queued,
  * or leased after the last poll) is NEVER expired — its work SLA has not provably started, and because
  * nothing is cancelled a lease racing this read is harmless (the next cycle sees the activation). Queue
- * time therefore never escalates; queue/capacity alerting is out of scope here (issue #1020). */
+ * time therefore never escalates; queue/capacity alerting is the separate `deliveryNodeQueueWaitCheck` below (issue #1020). */
 export async function deliveryNodeSlaCheck(
   data: DataLayer,
   input: {
@@ -207,9 +274,17 @@ export async function deliveryNodeSlaCheck(
      * never-activated job still escalates instead of parking forever. A provably-activated job is
      * still judged only by its work budget since activation. */
     starved?: boolean;
+    /** Issue #891: the worker the engine reports leasing the current attempt; `null` ⇒ it is unleased.
+     * An observed, unleased job is provably queued and is never expired. Omitted ⇒ unknown. */
+    currentWorker?: string | null;
+    /** Where `sla` came from; named in the ceiling escalation. */
+    source?: string | null;
+    /** The job's WIP checkpoint. A checkpoint newer than the last observed progress IS progress; a
+     * THROW means it could not be read, which defers a no-progress verdict (the ceiling still applies). */
+    checkpoint?: (elementInstanceKey: string) => Promise<WipCheckpoint | null>;
     now?: string;
   },
-): Promise<{ expired: boolean; reason: string }> {
+): Promise<AgentSlaVerdict> {
   const now = input.now ?? new Date().toISOString();
   let ledgerRow: AgentJobActivation | undefined;
   try {
@@ -225,10 +300,15 @@ export async function deliveryNodeSlaCheck(
   const row = ledgerRow && input.currentJobKey !== null && ledgerRow.job_key === input.currentJobKey
     ? ledgerRow
     : undefined;
-  const activatedMs = row?.activated_at ? Date.parse(row.activated_at) : Number.NaN;
-  const slaMs = isoDurationToMs(input.sla, "PT0S");
-  const activated = Number.isFinite(activatedMs);
-  const expired = activated ? Date.parse(now) - activatedMs >= slaMs : input.starved === true;
+  // Issue #891: the engine's live "unleased" answer outranks ledger history: a row kept from an earlier,
+  // lease-timed-out activation (or no row at all) never makes queued work look claimed or starved.
+  const engineQueued = input.currentWorker === null;
+  if (row?.activated_at && !engineQueued) {
+    const verdict = await judgeClaimedJob(data, row, row.activated_at, input, now);
+    if (verdict) return verdict;
+  }
+  // Issue #891: queued work is never cancelled; the watchdog raises the capacity escalation.
+  const expired = !engineQueued && !row?.activated_at && input.starved === true;
   const activation: AgentSlaActivation | null = row
     ? { activatedAt: row.activated_at, firstSeenAt: row.first_seen_at, worker: row.worker }
     : null;
@@ -239,4 +319,193 @@ export async function deliveryNodeSlaCheck(
     expired,
     reason: buildAgentSlaEscalationReason({ jobType: input.jobType, sla: input.sla, activation, now, recovery }),
   };
+}
+
+/** Judge a claimed job on its progress budget and ceiling (issue #891); `null` ⇒ within both. */
+async function judgeClaimedJob(
+  data: DataLayer,
+  row: AgentJobActivation,
+  activatedAt: string,
+  input: {
+    jobType: string;
+    sla: string;
+    source?: string | null;
+    checkpoint?: (elementInstanceKey: string) => Promise<WipCheckpoint | null>;
+  },
+  now: string,
+): Promise<AgentSlaVerdict | null> {
+  let progress: AgentJobProgress | undefined;
+  try {
+    progress = row.job_key ? await agentJobProgress(data).get(row.job_key) : undefined;
+  } catch {
+    progress = undefined; // progress unknown ⇒ only the ceiling bounds the job
+  }
+  const budgets = { queue: "PT0S", progress: agentProgressLimit(), ceiling: input.sla };
+  let progressAt = observedProgressAt(progress, now);
+  const openCall = observedOpenCall(progress, now);
+  const judge = () => judgeAgentJob({ firstSeenAt: row.first_seen_at, activatedAt, progressAt, openCall }, budgets, now);
+  let limit = judge();
+  if (limit === null || limit === "queue") return null;
+  let checkpoint: WipCheckpoint | null = null;
+  let checkpointUnchecked = false;
+  if (input.checkpoint && !progress?.element_instance_key) {
+    // Issue #891: no progress row yet (e.g. before the first complete watchdog sweep) means the
+    // checkpoint's identity is unknown — never reported as "no checkpoint".
+    if (limit === "progress") return null;
+    checkpointUnchecked = true;
+  } else if (progress?.element_instance_key && input.checkpoint) {
+    try {
+      checkpoint = await input.checkpoint(progress.element_instance_key);
+    } catch {
+      // Unknown is never "absent": no no-progress verdict on that basis.
+      if (limit === "progress") return null;
+      checkpointUnchecked = true;
+    }
+    const at = checkpoint?.committedAt ?? null;
+    if (at !== null && progressAt !== null && Date.parse(at) > Date.parse(progressAt)) {
+      progressAt = at;
+      limit = judge();
+      if (limit === null || limit === "queue") return null;
+    }
+  }
+  const evidence = buildAgentBudgetReason({
+    limit,
+    jobType: input.jobType,
+    budget: limit === "progress" ? budgets.progress : budgets.ceiling,
+    source: input.source ?? null,
+    activatedAt,
+    worker: row.worker,
+    progressAt,
+    repeatedCall: progress?.repeated_call ?? null,
+    repeatCount: progress?.repeat_count ?? 0,
+    openCall,
+    checkpoint,
+    checkpointUnchecked,
+    now,
+    recovery: "",
+  }).trimEnd();
+  return {
+    expired: true,
+    reason: `${evidence} Check that run's branch/draft PR for partial work before retrying or reassigning.`,
+    limit,
+    evidence,
+    checkpointRef: checkpoint?.ref ?? null,
+  };
+}
+
+/** Worker capacity for one agent job type (issue #1020), best-effort LOWER BOUNDS: `serving` is how many
+ * distinct workers are on record leasing this job type (the activation ledger keeps only each node's
+ * LATEST attempt, so a queued retry drops the earlier attempt's worker — not full history), `busy` how
+ * many currently hold a live leased job of that type (the engine search returns a single page, so leased
+ * jobs beyond it are not seen). `null` ⇒ unknown. The alert text words both as lower bounds. */
+export interface AgentTypeCapacity {
+  serving: number | null;
+  busy: number | null;
+}
+
+/** Build the capacity-specific queue-wait alert (issue #1020). Pure. It names the job type, how long the
+ * job has waited unclaimed, and the observed worker capacity for the type, so the operator's fix is
+ * obvious (add capacity / reduce concurrent demand) — and it states that the job was NOT cancelled. */
+export function buildQueueWaitAlertReason(input: {
+  jobType: string;
+  /** The queue-wait threshold that elapsed (ISO-8601 duration). */
+  queueWait: string;
+  /** ISO ts the job was first observed queued, or `null` when the poller never observed it. */
+  firstSeenAt: string | null;
+  capacity: AgentTypeCapacity;
+  now: string;
+}): string {
+  const waitedMs = elapsedMs(input.firstSeenAt, input.now);
+  const waited = waitedMs !== null && waitedMs > 0 ? humanizeMs(waitedMs) : humanizeIsoDuration(input.queueWait);
+  const { serving, busy } = input.capacity;
+  const capacity = serving === null
+    ? `worker capacity for ${input.jobType} is unknown`
+    : serving === 0
+      ? `no worker is currently on record serving ${input.jobType}`
+      : `at least ${serving} worker${serving === 1 ? " is" : "s are"} on record serving it, ${busy === null ? "an unknown number" : `at least ${busy}`} ${busy === 1 ? "is" : "are"} busy`;
+  return (
+    `No worker picked up \`${input.jobType}\` for ${waited} (queue-wait threshold ${input.queueWait} ≈ ` +
+    `${humanizeIsoDuration(input.queueWait)}); ${capacity}. The job has NOT been cancelled — it keeps its ` +
+    `queue position and its work SLA only starts once a worker activates it. The likely fix is capacity: ` +
+    `enrol a worker that serves ${input.jobType}, or reduce concurrent demand. Acknowledge this alert to dismiss it.`
+  );
+}
+
+/** The delivery-graph agent-node QUEUE-WAIT check (issue #1020). Runs once on the node's separate,
+ * longer `queueWait` timer inside `<el>_work`. It never cancels the job: it reports `starved: true` only
+ * when the watched job's CURRENT attempt is provably still unclaimed (no activation recorded for that
+ * job key) — then the node raises a non-interrupting capacity alert while the job stays queued. A job
+ * already activated (or already gone, `currentJobKey` null) is never alerted. */
+export async function deliveryNodeQueueWaitCheck(
+  data: DataLayer,
+  input: {
+    processInstanceKey: string;
+    activationJobType: string;
+    jobType: string;
+    queueWait: string;
+    currentJobKey: string | null;
+    /** The worker the engine reports leasing the current attempt, if any — a lease is proof of a claim
+     * even before the poller records the activation in the ledger. */
+    currentWorker?: string | null;
+    capacity: AgentTypeCapacity;
+    now?: string;
+  },
+): Promise<{ starved: boolean; reason: string }> {
+  const now = input.now ?? new Date().toISOString();
+  if (input.currentJobKey === null) return { starved: false, reason: "" };
+  if (typeof input.currentWorker === "string" && input.currentWorker.length > 0) return { starved: false, reason: "" };
+  let row: AgentJobActivation | undefined;
+  try {
+    row = input.processInstanceKey.length > 0
+      ? await getAgentJobActivation(data, input.processInstanceKey, input.activationJobType)
+      : undefined;
+  } catch {
+    row = undefined;
+  }
+  const current = row && row.job_key === input.currentJobKey ? row : undefined;
+  if (current?.activated_at) return { starved: false, reason: "" };
+  return {
+    starved: true,
+    reason: buildQueueWaitAlertReason({
+      jobType: input.jobType,
+      queueWait: input.queueWait,
+      firstSeenAt: current?.first_seen_at ?? null,
+      capacity: input.capacity,
+      now,
+    }),
+  };
+}
+
+/** Observe the worker capacity for a job type (issue #1020), best-effort: distinct workers ever seen
+ * activating it in the ledger (`serving`; a delivery-node row is keyed `<type>@<el>`) and distinct
+ * workers currently leasing a live job of the type (`busy`). Each side degrades to `null` on its OWN
+ * read's failure (a ledger failure leaves `serving` unknown even when `busy` was observed). */
+export async function observeAgentTypeCapacity(
+  data: DataLayer,
+  engine: { searchJobs(filter: { type?: string; state?: string }): Promise<readonly { worker?: string }[]> },
+  jobType: string,
+): Promise<AgentTypeCapacity> {
+  let busyWorkers: Set<string> | null = null;
+  try {
+    const live = await engine.searchJobs({ type: jobType, state: "CREATED" });
+    busyWorkers = new Set(live.map((j) => j.worker ?? "").filter((w) => w.length > 0));
+  } catch {
+    busyWorkers = null;
+  }
+  let serving: number | null = null;
+  try {
+    const rows = await agentActivations(data).find();
+    const workers = new Set(
+      rows
+        .filter((r) => (r.job_type === jobType || r.job_type.startsWith(`${jobType}@`)) && r.worker)
+        .map((r) => r.worker ?? ""),
+    );
+    for (const w of busyWorkers ?? []) workers.add(w);
+    serving = workers.size;
+  } catch {
+    // Without the ledger the historical serving count is unknown — never report it as `busy.size`
+    // (which would claim "no worker has been observed" when the history just could not be read).
+    serving = null;
+  }
+  return { serving, busy: busyWorkers === null ? null : busyWorkers.size };
 }

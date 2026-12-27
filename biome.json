@@ -10,8 +10,8 @@
       "scripts/**/*.ts",
       "main.ts",
       "!**/*.test.ts",
-      "!nano-generated/**",
-      "!node_modules/**"
+      "!nano-generated",
+      "!node_modules"
     ]
   },
   "linter": {

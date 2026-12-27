@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { bootTestApp, type TestApp } from "@nanobpm/urban-testkit";
+import { type TestApp } from "@nanobpm/urban-testkit";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { redactFreeText } from "../app/deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS } from "../app/deliveryGraphRun.ts";
@@ -28,7 +29,7 @@ const HUMAN_ONLY = {
 const SIDE_EFFECTING = {
   name: "release runbook",
   nodes: [
-    { id: "open-b", kind: "agent", agent: { jobType: "senior:demo", prompt: "un-draft + merge #B" } },
+    { id: "open-b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "un-draft + merge #B" } },
     { id: "publish", kind: "human", human: { prompt: "run the manual OTP publish" } },
   ],
   edges: [{ from: "open-b", to: "publish" }],
@@ -110,9 +111,9 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
   const boot = async (): Promise<TestApp> => {
-    const d = mkdtempSync(join(tmpdir(), "nwf-dispatch-"));
+    const d = testTmpDir("nwf-dispatch-");
     dirs.push(d);
-    const app = await bootTestApp(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
+    const app = await bootPreMigrated(APP_ROOT, { env: { ...GITHUB_ENV, NANO_APP_DB_URL: `file:${join(d, "app.db")}` } });
     apps.push(app);
     return app;
   };
@@ -196,7 +197,7 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     const api = app.api;
     const staged = await api.call<{ digest: string }>("compileDeliveryGraph", { body: HUMAN_ONLY });
     const digest = staged.body.digest;
-    // The merlin state: the claim row + identity were written, then the process died before deploy.
+    // The production state: the claim row + identity were written, then the process died before deploy.
     const stale = new Date(Date.now() - LAUNCH_CLAIM_TTL_MS - 60_000).toISOString();
     await deliveryGraphRuns(app.db).insert({
       run_key: digest, process_key: null, process_definition_id: null, digest, status: "running", side_effecting: 0,
@@ -482,7 +483,7 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     const app = await boot();
     assert.ok(app.api);
     const api = app.api;
-    const SECRET = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { jobType: "senior:demo", prompt: "push to https://user:pass@host.example/repo" } }] };
+    const SECRET = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "push to https://user:pass@host.example/repo" } }] };
     const staged = await api.call<{ digest: string }>("compileDeliveryGraph", { body: SECRET });
     // No idempotencyKey in the body — exactly what the staged UI posts.
     const res = await api.call<{ ok: boolean; status: string; runKey: string }>("dispatchDeliveryGraph", {
@@ -503,8 +504,8 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     const api = app.api;
     // Two graphs differing ONLY in a redacted-away credential redact to the SAME `semanticBpmn`, so they
     // share ONE content digest and therefore ONE digest-keyed proposal row.
-    const SECRET_A = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { jobType: "senior:demo", prompt: "push to https://user:AAAsecret@host.example/repo" } }] };
-    const SECRET_B = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { jobType: "senior:demo", prompt: "push to https://user:BBBsecret@host.example/repo" } }] };
+    const SECRET_A = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "push to https://user:AAAsecret@host.example/repo" } }] };
+    const SECRET_B = { name: "deploy", nodes: [{ id: "d", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "push to https://user:BBBsecret@host.example/repo" } }] };
     const a = await api.call<{ digest: string }>("compileDeliveryGraph", { body: SECRET_A });
     // Dispatch A under an explicit shared key — it launches and parks (running).
     const first = await api.call<{ ok: boolean; status: string }>("dispatchDeliveryGraph", {
@@ -641,7 +642,7 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     const NODE_PROVISIONED = {
       name: "cross-repo",
       nodes: [
-        { id: "open-b", kind: "agent", agent: { jobType: "senior:demo", prompt: "implement", repository: "acme/one" } },
+        { id: "open-b", kind: "agent", agent: { land: "none", jobType: "senior:demo", prompt: "implement", repository: "acme/one" } },
         { id: "publish", kind: "human", human: { prompt: "publish" } },
       ],
       edges: [{ from: "open-b", to: "publish" }],

@@ -7,7 +7,7 @@
 // derived, and malformed intake fails loudly at submit.
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { blockedOnWithIssueDependencies, handleOfIssueStateCommand, issueDependencyReadiness, issueStateCommand, mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
+import { BLOCKED_ON_DEFAULT_TIMEOUT, blockedOnWithIssueDependencies, InvalidProbeTimeoutError, parseProbeTimeoutOverride, handleOfIssueStateCommand, issueDependencyReadiness, issueStateCommand, mergeBlockedOn, parseFeatureReadiness, parseIssueDependencies } from "./featureReadiness.ts";
 
 const ENV = { NANO_READINESS_POLL_TIMEOUT: "PT30M", NANO_READINESS_POLL_EVERY_MS: "15000" } as Record<string, string | undefined>;
 
@@ -28,10 +28,11 @@ test("parseFeatureReadiness: blockedOn + consumerPackage ⇒ capability probes w
     target: "github-releases:nanobpm/nano-bpm",
     match: { package: "@nanobpm/engine-wasm", capabilityRef: "nanobpm/nano-bpm#631" },
     onTimeout: "escalate",
+    poll: { timeoutMs: 3 * 86_400_000 },
   });
   assertEquals(out.probes[1].match?.capabilityRef, "nanobpm/nano-bpm#808");
-  // Every derived probe shares the env default, so the bound is that default.
-  assertEquals(out.probeTimeout, "PT30M");
+  // A blockedOn handle waits on upstream WORK landing, so it gets the long default (issue #1375).
+  assertEquals(out.probeTimeout, BLOCKED_ON_DEFAULT_TIMEOUT);
   assertEquals(out.probePollEvery, "PT15S");
 });
 
@@ -42,8 +43,10 @@ test("parseFeatureReadiness: blockedOn without consumerPackage ⇒ command state
     target: issueStateCommand("octo/cat", 7),
     match: { stdoutIncludes: "closed" },
     onTimeout: "escalate",
+    poll: { timeoutMs: 3 * 86_400_000 },
   });
-  assertEquals(out.probeTimeout, "PT30M");
+  // Issue #1375: a blockedOn dispatch without probeTimeout gets the long issue/PR default, not PT30M.
+  assertEquals(out.probeTimeout, "P3D");
   assertEquals(out.probePollEvery, "PT15S");
 });
 
@@ -238,4 +241,68 @@ test("parseIssueDependencies: a case-variant self-reference is dropped and case-
 
 test("mergeBlockedOn: dedupes body handles against explicit ones case-insensitively", () => {
   assertEquals(mergeBlockedOn(["O/R#1"], ["o/r#1", "o/r#2"]), ["O/R#1", "o/r#2"]);
+});
+
+// ── Issue #1375: start-feature sets the readiness probe timeout ──────────────────────────────────
+
+test("parseFeatureReadiness: probeTimeout P2D is carried by EVERY compiled probe and is the bound", () => {
+  const out = parseFeatureReadiness(
+    {
+      probeTimeout: "P2D",
+      blockedOn: ["octo/cat#7"],
+      readiness: [
+        { kind: "http", target: "https://example.com/health" },
+        { kind: "pr", target: "octo/cat#8" },
+      ],
+    },
+    ENV,
+  );
+  assertEquals(out.probes.length, 3);
+  for (const p of out.probes) assertEquals(p.poll?.timeoutMs, 2 * 86_400_000);
+  assertEquals(out.probeTimeout, "P2D");
+});
+
+test("parseFeatureReadiness: a probe's own poll.timeoutMs overrides the request probeTimeout", () => {
+  const out = parseFeatureReadiness(
+    { probeTimeout: "PT1H", readiness: [{ kind: "http", target: "https://example.com/h", poll: { timeoutMs: 7_200_000 } }] },
+    ENV,
+  );
+  assertEquals(out.probes[0].poll?.timeoutMs, 7_200_000);
+  assertEquals(out.probeTimeout, "PT7200S");
+});
+
+test("parseFeatureReadiness: short probes keep the short default; issue/pr waits get the long one", () => {
+  const short = parseFeatureReadiness({ readiness: [{ kind: "http", target: "https://example.com/h" }] }, ENV);
+  assertEquals(short.probeTimeout, "PT30M");
+  assertEquals(short.probes[0].poll?.timeoutMs, 1_800_000);
+  const long = parseFeatureReadiness({ readiness: [{ kind: "issue", target: "octo/cat#9" }] }, ENV);
+  assertEquals(long.probeTimeout, "P3D");
+  // Mixed: the bound is the LONGEST, so the short probe is never cut short.
+  const mixed = parseFeatureReadiness({ blockedOn: ["octo/cat#7"], readiness: [{ kind: "command", target: "make ready" }] }, ENV);
+  assertEquals(mixed.probeTimeout, "P3D");
+  assertEquals(mixed.probes[0].poll?.timeoutMs, 1_800_000); // readiness probes precede blockedOn
+});
+
+test("parseProbeTimeoutOverride: blank/absent ⇒ undefined; valid ⇒ normalised; invalid ⇒ field error", () => {
+  assertEquals(parseProbeTimeoutOverride(undefined), undefined);
+  assertEquals(parseProbeTimeoutOverride(null), undefined);
+  assertEquals(parseProbeTimeoutOverride("  "), undefined);
+  assertEquals(parseProbeTimeoutOverride("p2d"), "P2D");
+  for (const bad of ["2 days", "P", "PT0S", 5, "x".repeat(100)]) {
+    let caught: unknown = null;
+    try {
+      parseProbeTimeoutOverride(bad);
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught instanceof InvalidProbeTimeoutError, `expected InvalidProbeTimeoutError for ${String(bad)}`);
+    if (caught instanceof InvalidProbeTimeoutError) assertEquals(caught.field, "probeTimeout");
+  }
+});
+
+test("parseFeatureReadiness keeps the AUTHORED aggregate probeTimeout (P1W stays P1W; PR #1663)", async () => {
+  const { parseFeatureReadiness } = await import("./featureReadiness.ts");
+  const r = parseFeatureReadiness({ blockedOn: ["acme/up#1"], consumerPackage: "@acme/x", probeTimeout: "P1W" }, {});
+  assertEquals(r.probeTimeout, "P1W");
+  assertEquals(r.probes[0]?.poll?.timeoutMs, 7 * 86_400_000);
 });

@@ -123,6 +123,8 @@ export interface ResolvedTrackedInstance {
   keyField: string;
   derivedStatus: string;
   active: boolean;
+  /** The tracked record itself (its derived-view row), for callers that need its metadata. */
+  row: Record<string, unknown>;
 }
 
 /** Resolve which tracked record (if any) an engine process-instance key belongs to, scanning every
@@ -151,7 +153,7 @@ export async function resolveTrackedInstance(
     // is missing/empty) rather than a silent `?? []` — an empty fallback would misclassify EVERY
     // resolved record as terminal (`active:false`) and let the cancel door report a false success.
     const active = activeStatusesFor(table).some((s) => s === derivedStatus);
-    return { table, keyField, derivedStatus, active };
+    return { table, keyField, derivedStatus, active, row };
   }
   return undefined;
 }
