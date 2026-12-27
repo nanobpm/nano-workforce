@@ -14,7 +14,7 @@ import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
 import { githubCancelSignal } from "../../app/githubTransient.ts";
-import handler, { MERGE_ESCALATION_PREFIX, describeQueueState, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
+import handler, { MERGE_ESCALATION_PREFIX, describeQueueState, landTimeAwaitingRerun, makeHandler, readBackstopWithRetry, phaseCappedTimeoutMs, productionCarry } from "./worker.ts";
 
 // Minimal emulation of the close-intent writes the merge worker issues (issue #1782): settling an intent
 // (`DELETE … WHERE pr_key AND head AND state IN (…)`) and recording the nudged head.
@@ -2267,6 +2267,24 @@ test("#901: a refused merge re-reads checks AFTER the refusal and reports the at
   });
 });
 
+test("#2055: a refused merge whose head has only a check awaiting its re-run retries instead of escalating", async () => {
+  await withGithub(refusingRoutes, async () => {
+    const attempt = async (state: Record<string, unknown>) => {
+      const { app } = fakeApp();
+      const h = makeHandler({
+        readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+        readHeadSha: async () => "reviewedhead",
+        readPrState: async () => ({ checkGateConclusions: {}, headRefOid: "reviewedhead", ...state }) as any,
+      });
+      const job = { variables: { prKey: "acme/widgets#9", repo: "acme/widgets", prNumber: 9 } } as any;
+      return ((await h(job, app)) as Record<string, unknown>).mergeStatus;
+    };
+    assertEquals(await attempt({ failingChecks: 0, failingCheckNames: [], awaitingRerunCheckNames: ["build"] }), "retry");
+    assertEquals(await attempt({ failingChecks: 1, failingCheckNames: ["lint"], awaitingRerunCheckNames: ["build"] }), "blocked");
+    assertEquals(await attempt({ failingChecks: 0, failingCheckNames: [], awaitingRerunCheckNames: [] }), "blocked");
+  });
+});
+
 test("#901: a timed-out post-refusal check read is CANCELLED, not left running past the lock", async () => {
   await withGithub(refusingRoutes, async () => {
     const { app } = fakeApp();
@@ -3691,3 +3709,17 @@ for (const [name, replies, want, reply] of [
     });
   });
 }
+
+// PR #2056 review: a required re-run queued between the ready verdict and the refusal routes to the
+// bounded retry gate, never to a human escalation.
+test("landTimeAwaitingRerun: only a readable, current-head, failure-free read with a pending re-run", () => {
+  const st = { failingChecks: 0, awaitingRerunCheckNames: ["build"], headRefOid: "abc" };
+  assertEquals(landTimeAwaitingRerun(st, "abc"), true);
+  assertEquals(landTimeAwaitingRerun(st, null), true);
+  assertEquals(landTimeAwaitingRerun(st, "def"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, failingChecks: 1 }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, failingChecks: -1 }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, awaitingRerunCheckNames: [] }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun({ ...st, headRefOid: "" }, "abc"), false);
+  assertEquals(landTimeAwaitingRerun(null, "abc"), false);
+});
