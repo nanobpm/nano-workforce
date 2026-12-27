@@ -27,6 +27,25 @@ test("every x-mcp-excluded operation is operator-audience or CLI-excluded", () =
   assert(leaked.length === 0, `x-mcp-excluded but CLI-visible to agents: ${leaked.join(", ")}`);
 });
 
+test("startBatch and sequenceIssues take their issues as separate arguments (issue #2034)", () => {
+  for (const id of ["startBatch", "sequenceIssues"]) {
+    const cli = ops().find((o) => o.operationId === id)?.cli;
+    assert(cli?.variadic === true && cli.positional.join() === "issues", `${id}: x-cli.positional must be [issues...]`);
+  }
+});
+
+test("no operation field shadows the CLI's global --dry-run (issue #2034)", () => {
+  const spec: IdemSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
+  const shadowing = Object.values(spec.paths ?? {})
+    .flatMap((item) => Object.values(item))
+    .filter((op) => {
+      const fields = bodyVariants(spec, op.requestBody?.content?.["application/json"]?.schema).flatMap((v) => Object.keys(v.properties ?? {}));
+      return [...fields, ...(op.parameters ?? []).map((p) => p.name ?? "")].some((f) => /^dry[-_]?run$/i.test(f));
+    })
+    .map((op) => op.operationId);
+  assert(shadowing.length === 0, `name a server-side preview planOnly, not dryRun: ${shadowing.join(", ")}`);
+});
+
 test("the /hooks/* side channels are excluded from the CLI", () => {
   const hooks = ops().filter((op) => op.path.startsWith("/hooks/"));
   assert(hooks.length > 0, "expected /hooks/* operations");
