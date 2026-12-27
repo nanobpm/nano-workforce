@@ -13,6 +13,8 @@
 //                                                   `stopGate: "exhausted"` marker so CI + the reviewer
 //                                                   still catch it — the run never wedges);
 //   - gate infrastructure error (missing command, timeout) → exit 0, state `skipped`, logged as friction.
+//     A 126/127 from INSIDE an existing repo script is reported as such, naming the command that was not
+//     found: that is a setup gap in the repo's script, not an absent gate (issue #2042).
 //
 // The check command is DERIVED, never restated here (derivation over duplication): a repo-owned script
 // ({@link REPO_CHECK_SCRIPTS}, which CI also runs) wins; otherwise nwf's per-repo setting
@@ -107,6 +109,27 @@ export function tailOutput(text: string, lines = STOP_GATE_TAIL_LINES, bytes = S
     out = buf.subarray(buf.length - bytes).toString("utf8").replace(/^\uFFFD+/, "");
   }
   return out;
+}
+
+/** The output line naming the command a shell could not run (`sh: 1: biome: not found`), or `null`. A
+ * `not found` line wins over the other not-runnable diagnostics, which also occur in benign output. */
+export function notRunnableLine(output: string): string | null {
+  const lines = output.split("\n").map((l) => l.trim());
+  const hit =
+    lines.find((l) => /: not found$|command not found/i.test(l)) ??
+    lines.find((l) => /permission denied|cannot execute|no such file or directory/i.test(l));
+  return hit ? hit.slice(0, 300) : null;
+}
+
+/** Why a check run that exited 126/127 could not run. A repo script is only picked when it exists, so
+ * there the missing command is one INSIDE the script. */
+function notRunnableReason(source: CheckCommandSource, status: number, output: string): string {
+  const line = notRunnableLine(output);
+  const what =
+    source === "repo-script"
+      ? `the script exists but a command inside it is not runnable (exit ${status}); are its dependencies installed?`
+      : `check command not runnable (exit ${status})`;
+  return line ? `${what}: ${line}` : what;
 }
 
 export type GateOutcome = "passed" | "failed" | "exhausted" | "skipped" | "no-gate";
@@ -223,7 +246,7 @@ export function runStopGate(opts: RunStopGateOptions): StopGateRun {
     exitCode: r.status,
     durationMs: now().getTime() - started,
   });
-  const infra = r.error ?? (r.status === 126 || r.status === 127 ? `check command not runnable (exit ${r.status})` : undefined);
+  const infra = r.error ?? (r.status === 126 || r.status === 127 ? notRunnableReason(cmd.source, r.status, r.output) : undefined);
   if (infra) {
     const friction = `stop gate skipped: \`${cmd.command}\` — ${infra}`;
     return finish({ exitCode: 0, message: friction, outcome: "skipped", friction }, attempt("skipped"));

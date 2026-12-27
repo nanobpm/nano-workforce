@@ -6,6 +6,27 @@
 # (TypeScript importers, and tests that load a changed BPMN model / prompt / migration).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Exit 126/127 means "the gate itself is not runnable" to the stop gate, which then SKIPS it. This script
+# exists and runs, so a missing tool inside it is a failure to fix, never a reason to skip (issue #2042).
+on_exit() {
+  local rc=$?
+  if ((rc == 126 || rc == 127)); then
+    echo "check.sh: a command it needs is not runnable (exit $rc, see above); run \`npm ci\` and retry" >&2
+    exit 2
+  fi
+}
+trap on_exit EXIT
+# Agent checkouts start without node_modules: install the locked dependencies first. --prefer-offline
+# needs no network when the npm cache is warm; --ignore-scripts because no check needs install scripts.
+for tool in biome tsc urban; do
+  [[ -x "node_modules/.bin/$tool" ]] && continue
+  echo "check.sh: node_modules/.bin/$tool is missing; running npm ci" >&2
+  if ! npm ci --no-audit --no-fund --ignore-scripts --prefer-offline >&2; then
+    echo "check.sh: dependencies are not installed and \`npm ci\` failed (see above); run \`npm ci\` and retry" >&2
+    exit 2
+  fi
+  break
+done
 npm run --silent lint
 npm run --silent typecheck
 npm run --silent check:contracts

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { parseArgs } from "../scripts/stop-gate.ts";
 import { agentNodeRepoEnvelope, repoEnvelopeVars } from "./repoEnvelope.ts";
@@ -64,10 +64,66 @@ test("infra errors (command not found, timeout) skip — never block — and rep
   const r = runStopGate({ workspace: ws, statePath: state });
   assert.equal(r.exitCode, 0);
   assert.equal(r.outcome, "skipped");
-  assert.match(String(r.friction), /not runnable/);
+  assert.match(String(r.friction), /script exists but a command inside it is not runnable \(exit 127\).*definitely-not-a-command-xyz: command not found/);
   const t = runStopGate({ workspace: ws, statePath: `${state}2`, exec: () => ({ status: null, output: "", error: "timed out" }) });
   assert.equal(t.exitCode, 0);
   assert.equal(t.outcome, "skipped");
+});
+
+test("a 127 names the first `not found` line, and a missing setting command is not blamed on a repo script", () => {
+  const { ws, state } = workspace(null);
+  const output = "ls: x: No such file or directory\nsh: 1: biome: not found\nsh: 1: tsc: not found\n";
+  const setting = runStopGate({ workspace: ws, statePath: state, setting: "nope", exec: () => ({ status: 127, output }) });
+  assert.match(String(setting.friction), /`nope` — check command not runnable \(exit 127\): sh: 1: biome: not found$/);
+  writeFileSync(join(ws, "scripts/check.sh"), "exit 0\n");
+  const script = runStopGate({ workspace: ws, statePath: state, exec: () => ({ status: 126, output: "" }) });
+  assert.match(String(script.friction), /`bash scripts\/check.sh` — the script exists but a command inside it is not runnable \(exit 126\)/);
+});
+
+/** Run this repo's real check.sh in a bare checkout, with a stub `npm` whose `ci` runs `ciBody`. Its
+ * `run` behaves like npm without the tool: `sh: biome: not found`, exit 127. */
+function runCheckScript(ciBody: string, installed = false): { status: number | null; stderr: string; calls: string[]; ws: string } {
+  const { ws } = workspace(null);
+  copyFileSync("scripts/check.sh", join(ws, "scripts/check.sh"));
+  const install = "mkdir -p node_modules/.bin; for t in biome tsc urban; do : > node_modules/.bin/$t; chmod +x node_modules/.bin/$t; done";
+  if (installed) spawnSync("bash", ["-c", install], { cwd: ws });
+  const bin = join(ws, "..", "bin");
+  mkdirSync(bin);
+  const log = join(bin, "calls.log");
+  writeFileSync(
+    join(bin, "npm"),
+    `#!/usr/bin/env bash
+echo "$*" >> "${log}"
+install() { ${install}; }
+if [[ "$1" == ci ]]; then ${ciBody}; exit; fi
+[[ -x node_modules/.bin/biome ]] || { echo "sh: 1: biome: not found" >&2; exit 127; }
+`,
+  );
+  chmodSync(join(bin, "npm"), 0o755);
+  const r = spawnSync("bash", ["scripts/check.sh"], { cwd: ws, encoding: "utf8", env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` } });
+  return { status: r.status, stderr: r.stderr, calls: readFileSync(log, "utf8").trim().split("\n"), ws };
+}
+
+test("check.sh without node_modules installs the locked dependencies, then runs the checks", () => {
+  const r = runCheckScript("install");
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.calls[0], /^ci /);
+  assert.ok(r.calls.some((c) => c.includes("lint")));
+  assert.ok(existsSync(join(r.ws, "node_modules/.bin/biome")));
+});
+
+test("check.sh with dependencies present does not reinstall", () => {
+  const r = runCheckScript("exit 1", true);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.calls.some((c) => c.startsWith("ci")));
+});
+
+test("check.sh never exits 127: a failed install or a still-missing tool is a clear exit 2", () => {
+  for (const ci of ["exit 1", "exit 127", "exit 0"]) {
+    const r = runCheckScript(ci);
+    assert.equal(r.status, 2, `npm ci: ${ci}`);
+    assert.match(r.stderr, /run `npm ci` and retry/);
+  }
 });
 
 test("check command derivation: repo script wins, then the setting, then no gate", () => {

@@ -144,7 +144,7 @@ Node is the only runtime (`node --experimental-strip-types`, `node:test`). The g
 list is `.github/workflows/ci.yml` (plus `invariants.yml` and `pr-title-lint.yml`);
 run the same `npm run …` steps locally before pushing.
 
-- Fresh clone: run `npm ci` first. Keep `.npmrc` (`allow-remote=root`), because the
+- Fresh clone: run `npm ci` first (`scripts/check.sh` does it itself when the tools are missing). Keep `.npmrc` (`allow-remote=root`), because the
   remote-tarball dependency `bpmn-auto-layout` fails with `EALLOWREMOTE` without it.
 - `nano-generated/*` is gitignored output of `urban gen`. Never commit it. Run
   `npm run gen` before running a single test file directly, because only the `npm`
