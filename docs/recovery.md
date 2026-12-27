@@ -164,6 +164,7 @@ off, and then nothing detects a second app.
 
 Each start adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
 because a number that is used twice could let two apps start. Do not delete them by hand.
+The active app also keeps one `nwf_app_beat_<id>` variable; the next app removes it when it takes over.
 
 The check needs an engine with cluster variables. On one without them the app logs a warning and starts
 unprotected. An app from a release before this check does not take a lease either, so stop it yourself.

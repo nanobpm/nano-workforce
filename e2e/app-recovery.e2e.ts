@@ -170,7 +170,7 @@ describe("a restored database catches up with the engine (#2041)", () => {
   test("an epic started since the backup is held: suspended and listed", () => {
     const epic = String(row(truth, "plans", "plan_key", "owner/repo#14")?.process_key);
     const held = report?.held.find((h) => h.key === epic);
-    assert.match(held?.detail ?? "", /its record existed only in the app/);
+    assert.match(held?.detail ?? "", /the app has no record of it/);
     assert.ok(suspended.has(epic));
     assert.equal(row(db, "plans", "plan_key", "owner/repo#14"), undefined, "nothing is guessed");
     const hold = row(db, "restore_holds", "root_key", epic);

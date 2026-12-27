@@ -872,7 +872,9 @@ Operator steps: `docs/recovery.md`.
   was not confirmed for its whole lifetime is over: the app replaces its process, which stops every poller and
   worker, and must win a new number through the normal start-up path. Each start
   creates the next numbered lease variable, and none is ever deleted: the engine's reads can be stale, so the
-  atomic create of a never-used number is what proves that no newer lease exists.
+  atomic create of a never-used number is what proves that no newer lease exists. Each holder renews a heartbeat
+  variable of its own, which a contender deletes before it takes the next number: from then on the engine
+  refuses the old holder's renewals, and the new app waits out one lease time before it works.
 - **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
   (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
 - **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore, before workers and pollers.
