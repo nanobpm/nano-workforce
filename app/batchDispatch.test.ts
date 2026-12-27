@@ -75,7 +75,7 @@ const fp = (issue: number, files: string[]) => ({ issue, files, areas: [], confi
 
 test("start batch stages one graph whose waves match the conflict graph", async () => {
   await withApp(stubGithub(), [fp(1, ["src/a.ts"]), fp(2, ["src/a.ts", "src/list.ts"]), fp(5, ["src/list.ts"])], async (app) => {
-    const res = await post(app, { issues: `${REPO}#1 ${REPO}#2,${REPO}#5` });
+    const res = await post(app, { issues: [`${REPO}#1`, `${REPO}#2`, `${REPO}#5`] });
     const started = res.body;
     assertEquals(res.status, 200, JSON.stringify(started));
     assertEquals(started.issues, [1, 2, 5]);
@@ -89,6 +89,13 @@ test("start batch stages one graph whose waves match the conflict graph", async 
     assertEquals(proposals.map((p) => p.status), ["staged"], "staged, not dispatched");
     assertEquals((await call(app, "getBatch")).body.runs.length, 1);
     assertEquals((await call(app, "getBatch", { query: { run: "nope" } })).status, 404);
+  });
+});
+
+test("one quoted argument still names several issues, separated by spaces or commas", async () => {
+  await withApp(stubGithub(), [], async (app) => {
+    const started = await begin(app, { issues: [`${REPO}#1 ${REPO}#2,${REPO}#5`] });
+    assertEquals(started.issues, [1, 2, 5]);
   });
 });
 
@@ -106,7 +113,7 @@ test("planOnly records the waves of a label selection and stages nothing", async
 
 test("an answer without a usable prediction fails the run", async () => {
   await withApp(stubGithub(), "nonsense", async (app) => {
-    const started = (await post(app, { issues: `${REPO}#1` })).body;
+    const started = (await post(app, { issues: [`${REPO}#1`] })).body;
     await app.settle();
     const run = await readBatch(app.db, started.runId);
     assertEquals(run?.status, "failed");
@@ -116,11 +123,11 @@ test("an answer without a usable prediction fails the run", async () => {
 
 test("bad requests are 400 and an unreadable GitHub is 503; neither starts a run", async () => {
   await withApp(stubGithub({ policy: async () => null }), [], async (app) => {
-    for (const body of [{}, { issues: "nope" }, { issues: `${REPO}#1 acme/other#2` }, { issues: `${REPO}#99` }, { label: "ready" }, { issues: `${REPO}#1`, maxParallel: 0 }]) {
+    for (const body of [{}, { issues: ["nope"] }, { issues: [] }, { issues: `${REPO}#1` }, { issues: [`${REPO}#1`, "acme/other#2"] }, { issues: [`${REPO}#99`] }, { label: "ready" }, { issues: [`${REPO}#1`], maxParallel: 0 }]) {
       const res = await post(app, body);
       assertEquals(res.status, 400, JSON.stringify(body));
     }
-    const res = await post(app, { issues: `${REPO}#1` });
+    const res = await post(app, { issues: [`${REPO}#1`] });
     assertEquals(res.status, 503);
     assertEquals(await app.db.open().query("SELECT run_id FROM batch_runs"), []);
   });
@@ -131,7 +138,7 @@ test("a failed process start leaves a failed run, not a planning one", async () 
     const engine = { createInstance: () => Promise.reject(new Error("engine down")) };
     let message = "";
     try {
-      await startBatch({ data: app.db, engine, github: stubGithub(), origin: "http://localhost" }, { issues: `${REPO}#1` });
+      await startBatch({ data: app.db, engine, github: stubGithub(), origin: "http://localhost" }, { issues: [`${REPO}#1`] });
     } catch (err) {
       assert(!(err instanceof BatchInputError));
       message = String(err);
@@ -143,7 +150,7 @@ test("a failed process start leaves a failed run, not a planning one", async () 
 
 /** Leave a run as an app stop inside `startBatch` does: the row exists, its process key was never written. */
 async function interruptedStart(app: TestApp, processStarted: boolean): Promise<{ runId: string; key: string | null }> {
-  const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1` });
+  const { runId, processInstanceKey } = await begin(app, { issues: [`${REPO}#1`] });
   const lostId = processStarted ? runId : `${runId}-lost`;
   await app.db.open().exec("UPDATE batch_runs SET run_id = ?, process_key = NULL WHERE run_id = ?", [lostId, runId]);
   return { runId: lostId, key: processStarted ? processInstanceKey : null };
@@ -219,7 +226,7 @@ test("batches started later are not searched, so they can't keep an interrupted 
     const { runId, key } = await interruptedStart(app, true);
     await ageRuns(app);
     await app.advanceTime(HOUR);
-    await begin(app, { issues: `${REPO}#2` });
+    await begin(app, { issues: [`${REPO}#2`] });
     const searched: (string | undefined)[] = [];
     const engine: Parameters<typeof recoverUnlinkedBatches>[1] = {
       searchProcessInstancesPage: (q) => app.engine.searchProcessInstancesPage(q),
@@ -235,7 +242,7 @@ test("batches started later are not searched, so they can't keep an interrupted 
 
 test("a footprint agent that never answers fails the run at its SLA", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
-    const { runId } = await startBatch({ data: app.db, engine: app.engine, github: stubGithub(), origin: "http://localhost", agentSlaTimeout: "PT5M" }, { issues: `${REPO}#1` });
+    const { runId } = await startBatch({ data: app.db, engine: app.engine, github: stubGithub(), origin: "http://localhost", agentSlaTimeout: "PT5M" }, { issues: [`${REPO}#1`] });
     await app.settle();
     assertEquals((await readBatch(app.db, runId))?.status, "planning");
     await app.advanceTime(6 * 60_000);
@@ -255,7 +262,7 @@ test("the merged PR's files are compared with the prediction, and nwf status rep
     prFiles: async () => ["src/a.ts", "src/new.ts", "ui/x.ts"],
   });
   await withApp(github, [fp(1, ["src/a.ts", "ui/button.ts", "src/gone.ts", "src/gone2.ts"]), fp(2, ["src/b.ts"])], async (app) => {
-    await post(app, { issues: `${REPO}#1 ${REPO}#2` });
+    await post(app, { issues: [`${REPO}#1`, `${REPO}#2`] });
     await app.settle();
     assertEquals(await footprintHitRate(app.db), { compared: 0, hitRate: null, precision: null });
     const t0 = Date.now() + 1000;
@@ -300,7 +307,7 @@ test("the comparison asks for PRs merged after the prediction", async () => {
     },
   });
   await withApp(github, undefined, async (app) => {
-    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    const { runId } = await begin(app, { issues: [`${REPO}#1`] });
     const predictedAt = new Date();
     await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])], predictedAt);
     await pollFootprintActuals(app.db, github, new Date(predictedAt.getTime() + 1000));
@@ -352,16 +359,16 @@ const begin = (app: TestApp, req: Parameters<typeof startBatch>[1]) => startBatc
 test("another handler's rollback never undoes a batch write", async () => {
   const github = stubGithub({ mergedPr: async () => 77, prFiles: async () => ["src/a.ts"] });
   await withApp(github, undefined, async (app) => {
-    const { runId, processInstanceKey } = await duringRollback(app, () => begin(app, { issues: `${REPO}#1`, planOnly: true }));
+    const { runId, processInstanceKey } = await duringRollback(app, () => begin(app, { issues: [`${REPO}#1`], planOnly: true }));
     assertEquals((await readBatch(app.db, runId))?.processInstanceKey, processInstanceKey);
     assertEquals(await duringRollback(app, () => recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])])), "planned");
     assertEquals((await readBatch(app.db, runId))?.status, "planned");
 
-    const failed = await begin(app, { issues: `${REPO}#1` });
+    const failed = await begin(app, { issues: [`${REPO}#1`] });
     await duringRollback(app, () => failBatch(app.db, failed.runId, "boom"));
     assertEquals((await readBatch(app.db, failed.runId))?.error, "boom");
 
-    const staged = await begin(app, { issues: `${REPO}#1` });
+    const staged = await begin(app, { issues: [`${REPO}#1`] });
     await duringRollback(app, () => recordBatchPlan(app.db, staged.runId, [fp(1, ["src/a.ts"])]));
     assertEquals(await duringRollback(app, () => pollFootprintActuals(app.db, github, new Date(Date.now() + 1000))), 1);
     assertEquals(await footprintHitRate(app.db), { compared: 1, hitRate: 1, precision: 1 });
@@ -373,7 +380,7 @@ const proposals = (app: TestApp) => app.db.open().query<{ digest: string; status
 test("a redelivered planning job replays its outcome instead of staging again", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     const answer = [fp(1, ["src/a.ts"])];
-    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    const { runId } = await begin(app, { issues: [`${REPO}#1`] });
     assertEquals(await recordBatchPlan(app.db, runId, answer), "staged");
     const before = await readBatch(app.db, runId);
     assert(before?.digest);
@@ -388,7 +395,7 @@ test("a redelivered planning job replays its outcome instead of staging again", 
 
 test("concurrent deliveries of one planning job stage once", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
-    const { runId } = await begin(app, { issues: `${REPO}#1 ${REPO}#2` });
+    const { runId } = await begin(app, { issues: [`${REPO}#1`, `${REPO}#2`] });
     // Different answers, so each delivery would stage its own digest.
     const got = await Promise.all([recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"]), fp(2, ["src/a.ts"])]), recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"]), fp(2, ["src/b.ts"])])]);
     assertEquals(got, ["staged", "staged"]);
@@ -400,7 +407,7 @@ test("concurrent deliveries of one planning job stage once", async () => {
 
 test("a run that failed is never staged by a late planning job", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
-    const { runId } = await begin(app, { issues: `${REPO}#1` });
+    const { runId } = await begin(app, { issues: [`${REPO}#1`] });
     await failBatch(app.db, runId, "SLA");
     assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "failed");
     assertEquals(await proposals(app), []);
@@ -414,7 +421,7 @@ const terminate = (app: TestApp, key: string) =>
 test("a planning job for a cancelled run stages nothing and keeps the run cancelled", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
     for (const planOnly of [false, true]) {
-      const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1`, planOnly });
+      const { runId, processInstanceKey } = await begin(app, { issues: [`${REPO}#1`], planOnly });
       const cancelled = await call(app, "cancelInstance", { body: { processInstanceKey } });
       assertEquals(cancelled.status, 200, JSON.stringify(cancelled.body));
       assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "abandoned");
@@ -430,7 +437,7 @@ test("a cancel that lands while the job waits to commit wins, whatever the outco
   await withApp(stubGithub(), undefined, async (app) => {
     const cases = [{ planOnly: false, answer: [fp(1, ["src/a.ts"])] }, { planOnly: true, answer: [fp(1, ["src/a.ts"])] }, { planOnly: false, answer: "nonsense" }];
     for (const { planOnly, answer } of cases) {
-      const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1`, planOnly });
+      const { runId, processInstanceKey } = await begin(app, { issues: [`${REPO}#1`], planOnly });
       // The job's first read is queued before the termination, its commit after it.
       const job = recordBatchPlan(app.db, runId, answer);
       await serialTx(app.db.open(), () => terminate(app, processInstanceKey));
@@ -445,7 +452,7 @@ test("a cancel that lands while the job waits to commit wins, whatever the outco
 
 test("the planning job waits for a cancel in progress", async () => {
   await withApp(stubGithub(), undefined, async (app) => {
-    const { runId, processInstanceKey } = await begin(app, { issues: `${REPO}#1` });
+    const { runId, processInstanceKey } = await begin(app, { issues: [`${REPO}#1`] });
     let settled: Promise<unknown> = Promise.resolve();
     await withCancelKeyLock(processInstanceKey, async () => {
       await app.engine.registerWorker("senior:footprint", async () => ({ footprints: [fp(1, ["src/a.ts"])] }));
