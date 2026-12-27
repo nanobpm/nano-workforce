@@ -207,6 +207,10 @@ export interface AgentStepClaimTarget {
  * `nodeInputs.<el>.claim`. */
 export interface AgentStepClaim extends AgentStepClaimTarget {
   targets: AgentStepClaimTarget[];
+  /** The targets this step hands back when it is skipped (issue #2017): those NO other step of the graph
+   * also closes. A shared target has one GitHub assignment, which a sibling may be working under, so it is
+   * left to the run-ended reconcile. Set by {@link seedReleasableClaims}. */
+  releasable?: AgentStepClaimTarget[];
   runKey: string;
 }
 
@@ -217,6 +221,14 @@ export function agentStepClaim(prompt: string, repo: string | null | undefined, 
   const first = targets[0];
   if (!first) return {};
   return { claim: { ...first, targets, runKey: agentStepLockRunKey(runKey, element) } };
+}
+
+/** Seed each step claim's {@link AgentStepClaim.releasable} from the graph's full set of claims (issue #2017). */
+export function seedReleasableClaims(claims: readonly AgentStepClaim[]): void {
+  const keyOf = (t: AgentStepClaimTarget): string => t.issue.toLowerCase();
+  const closers = new Map<string, number>();
+  for (const c of claims) for (const k of new Set(c.targets.map(keyOf))) closers.set(k, (closers.get(k) ?? 0) + 1);
+  for (const c of claims) c.releasable = c.targets.filter((t) => closers.get(keyOf(t)) === 1);
 }
 
 /** Agent node ids that hand their output to a downstream converge connector (PR #1363 review) — the
@@ -528,6 +540,7 @@ export async function prepareDeliveryGraph(
       seededInput.appendPrompt += options.activationGuidance(node.id, lockRepoByNodeId.get(node.id) ?? null, element).text;
     }
   }
+  seedReleasableClaims(Object.values(nodeInputs).flatMap((i) => ("claim" in i && i.claim ? [i.claim] : [])));
   return {
     ok: true,
     prepared: { processDefinitionId, bpmn, nodeInputs, runKey, runNodeTimeout: timeouts.nodeTimeout, layout: compiled.layout },

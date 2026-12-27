@@ -196,7 +196,9 @@ ahead; an exclusive request is granted when it is first in the queue and nothing
 - **Bounded wait (`drainTimeout`).** Each `lock-wait` carries an interrupting timer boundary
   (`lockDrainTimeout`, default `PT6H`). When it fires, a `lock-drain-escalation` asks a human, naming
   the repo: `{ "resolution": "wait" }` waits another round, `{ "resolution": "abandon" }` ends the run
-  (and releases its row).
+  (and releases its row). On a delivery-graph agent step, `abandon` skips only that step: its lock row and the
+  GitHub issue claims it added are released at once, even while other steps wait. An issue another step of
+  the graph also closes stays assigned until the graph ends.
 - **Reconciler (restart safety).** A poller pass (`pollRepoLocks`, `app/repoLockReconciler.ts`)
   tombstones any live row whose run has reached a terminal state in the read model (a run it does
   not know is left alone) and re-runs the grant rule, so an exclusive request is granted on the pass
@@ -1014,7 +1016,7 @@ and nwf never infers a dependency you did not write. The tested example is
 2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
    `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
    show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
-   issue). For the example it returns digest `caebe93a201d`, depth groups
+   issue). For the example it returns digest `ad168347b71f`, depth groups
    `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
    `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
 3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input
