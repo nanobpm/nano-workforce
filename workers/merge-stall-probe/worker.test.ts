@@ -499,3 +499,9 @@ test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506
   assertEquals(out.mergeState, "waiting");
   assertEquals(calls, [["o/r", 1, "h9"]]);
 });
+
+test("merge-stall-probe: a draft kept until review converges defers to the poller (issue #2051)", async () => {
+  const draft = state({ isDraft: true });
+  assertEquals((await run(draft, MERGIFY)).mergeState, "draft");
+  assertEquals((await run(draft, { ...MERGIFY, draftUntilConverged: true })).mergeState, "waiting");
+});
