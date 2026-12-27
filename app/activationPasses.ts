@@ -169,7 +169,10 @@ export async function pollAgentActivationsImpl(
       const gone: string[] = [];
       for (const jobKey of unseen) {
         if (signal?.aborted) break;
-        if ((await engineJobOpen(base, headers, jobKey, signal)) === false) gone.push(jobKey);
+        const open = await engineJobOpen(base, headers, jobKey, signal);
+        if (open === false) gone.push(jobKey);
+        // Live after all: the hourly prune must not take it for an abandoned job (issue #1992).
+        else if (open === true) liveJobKeys.push(jobKey);
       }
       if (gone.length !== unseen.length) openJobsComplete = false;
       if (gone.length > 0) await serialSync(() => markActivationJobsGone(db, gone, now()));
@@ -286,7 +289,7 @@ export function sampleCapacity(
     if (hour !== lastCapacityRollupHour && !rollupCapacity(db, nowMs).deferred) {
       pruneAgentActivationLedger(db, nowMs, liveJobKeys);
       try {
-        pruneJobActivationEvents(db, nowMs);
+        pruneJobActivationEvents(db, nowMs, liveJobKeys);
       } catch (err) {
         console.error(`[poller] activation history prune: ${err}`);
       }
