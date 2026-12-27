@@ -103,6 +103,7 @@ import {
   acceptanceFor,
   assessmentQuestion,
   isAssessmentOnly,
+  postCarriedOnce,
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
@@ -524,7 +525,8 @@ export function makeHandler(deps: {
           comments === null
             ? { kind: "none" }
             : await acceptanceFor(comments, headSha, deps.carry?.reader(ghRepo, ghNumber), await loadStewardGrants(app.data, `${ghRepo}#${ghNumber}`, { head: headSha, reviewBody: review.body }));
-        if (acceptance.kind === "carried" && deps.carry) await deps.carry.post(ghRepo, ghNumber, acceptance.marker);
+        const carry = deps.carry;
+        if (carry) await postCarriedOnce(acceptance, comments, (marker) => carry.post(ghRepo, ghNumber, marker));
         const accepted = acceptance.kind === "exact" || acceptance.kind === "carried";
         // Without a current-head accept, an open agent-only thread keeps the pre-#1179 routing: it
         // takes its ack-only resolution round first; the human is asked once the thread set is clean.

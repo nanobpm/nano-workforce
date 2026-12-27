@@ -448,6 +448,23 @@ export async function acceptanceFor(
   return d.kind === "changed" && d.mergeOnly ? { kind: "conflicts", from: prior.sha, files: d.files } : { kind: "none" };
 }
 
+/** Post a carried acceptance's audit line unless a trusted comment on the PR already records it. An assessor
+ * or steward carry is re-derived on EVERY read (its line is never an acceptance), so the gate, the merge
+ * backstop and their redeliveries would otherwise each repeat it. The line names the source and target
+ * heads, so it is its own dedupe key; a hit only skips the post and never grants anything. */
+export async function postCarriedOnce(
+  acceptance: AssessmentAcceptance,
+  comments: readonly IssueComment[] | null,
+  post: (marker: string) => Promise<void>,
+): Promise<void> {
+  if (acceptance.kind !== "carried") return;
+  const { marker } = acceptance;
+  const recorded = (comments ?? []).some(
+    (c) => isTrustedAuthor(c.association, c.login) && markdownProseLines(c.body ?? "").some((l) => l.trim() === marker),
+  );
+  if (!recorded) await post(marker);
+}
+
 /** Outcome of comparing a head against an earlier (reviewed / accepted) head's PR-side diff. */
 export type HeadDiffCarry =
   | { kind: "carried" }

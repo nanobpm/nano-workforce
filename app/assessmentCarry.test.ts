@@ -10,6 +10,8 @@ import {
   isAssessmentAccepted,
   latestAcceptance,
   normalisePatch,
+  postCarriedOnce,
+  stewardAssessmentMarker,
   prDiffDelta,
   type PrSideDiff,
 } from "./humanAssessment.ts";
@@ -314,4 +316,33 @@ test("PR #1502 review: BoundedCache memoizes successful immutable reads, skips f
   assertEquals(c.size, 2);
   assert(isFullSha("a".repeat(40)));
   assert(!isFullSha("main"));
+});
+
+test("#1994: a re-derived carry posts its audit line once per source/target head", async () => {
+  // A steward carry is never an acceptance on reread, so every gate / merge pass derives it again.
+  const steward = c(`nano-assessment: accept ${ACC.slice(0, 7)}\n\n${stewardAssessmentMarker("42")}\n<!-- nano-agent -->`);
+  const grants = new Map([["42", ACC]]);
+  const comments = [steward];
+  const pass = async (head: string) => {
+    const r = await acceptanceFor(comments, head, reader({ [ACC.slice(0, 7)]: PR, [head]: PR }), grants);
+    assertEquals(r.kind, "carried");
+    await postCarriedOnce(r, comments, async (m) => void comments.push(c(`${m}\n\n<!-- nano-agent -->`)));
+  };
+  await pass(HEAD);
+  await pass(HEAD);
+  assertEquals(comments.length, 2);
+  // Another target head is a different carry.
+  await pass("70b3131000000000000000000000000000000ccc");
+  assertEquals(comments.length, 3);
+});
+
+test("#1994: a quoted or untrusted copy of the audit line does not suppress the post", async () => {
+  const r = await acceptanceFor(accepted, HEAD, reader({ [ACC.slice(0, 7)]: PR, [HEAD]: PR }));
+  assert(r.kind === "carried");
+  let posts = 0;
+  const post = async () => void posts++;
+  await postCarriedOnce(r, [c(`> ${r.marker}`), c(r.marker, "2026-12-02T00:00:00Z", "NONE", "stranger")], post);
+  assertEquals(posts, 1);
+  await postCarriedOnce(r, [c(r.marker)], post);
+  assertEquals(posts, 1);
 });

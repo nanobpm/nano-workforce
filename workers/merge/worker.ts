@@ -91,6 +91,7 @@ import {
   classifyAssessmentAnswer,
   HUMAN_ASSESSMENT_OUTCOME,
   isAssessmentOnly,
+  postCarriedOnce,
   STEWARD_ACCEPTOR,
   verifiedAssessmentAnswer,
 } from "../../app/humanAssessment.ts";
@@ -781,7 +782,7 @@ export function makeHandler(deps: {
       acceptedBefore || decision === "accept" || comments === null
         ? { kind: "none" }
         : await acceptanceFor(comments, headTrimmed, carry.reader(repo, prNumber), await loadStewardGrants(app.data, prKey, { head: headTrimmed, reviewBody: backstopReview.body }));
-    if (acceptance.kind === "carried") await carry.post(repo, prNumber, acceptance.marker);
+    await postCarriedOnce(acceptance, comments, (marker) => carry.post(repo, prNumber, marker));
     const byStewardAcceptance =
       decision === "accept"
         ? answeredBySteward

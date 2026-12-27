@@ -1380,6 +1380,39 @@ test("pr.merge #1994: an assessor acceptance cached after an unreadable audit re
   });
 });
 
+test("pr.merge #1994: an assessor carry the gate already audited is not posted again by the backstop or a gate redelivery", async () => {
+  await withGithub(landRoutes, async () => {
+    const prKey = "acme/widgets#40";
+    const prior = "1f098ba0000000000000000000000000000000aa";
+    const comments = [
+      { id: 9, body: assessorAcceptComment({ prKey, head: prior, reason: "Bounded.", followUpUrl: "https://github.com/acme/widgets/issues/9" }), login: "op", association: "MEMBER", createdAt: "" },
+    ];
+    const posted: string[] = [];
+    const diff = new Map([["a.ts", "@@ -1 +1 @@\n+y"]]);
+    const deps = {
+      readReview: async () => ({ body: CLOSER_LOOK_BODY, commitId: AHEAD }),
+      readHeadSha: async () => AHEAD,
+      readThreads: async () => [],
+      readComments: async () => comments,
+      carry: {
+        reader: () => ({ prSideDiff: async () => diff, mergeOnly: async () => true }),
+        post: async (_r: string, _n: number, m: string) => {
+          posted.push(m);
+          comments.push({ id: 10, body: `${m}\n\n<!-- nano-agent -->`, login: "op", association: "MEMBER", createdAt: "" });
+        },
+      },
+    };
+    const { app } = fakeApp();
+    app.data.source = () => ({ db: { all: () => [{ head_sha: prior, review_hash: reviewBodyHash(CLOSER_LOOK_BODY) }] } });
+    const { makeHandler: makeGate } = await import("../converge-gate/worker.ts");
+    const gate = makeGate(deps);
+    assertEquals((await gate(vars(), app)).convergeBlocked, false);
+    assertEquals((await gate(vars(), app)).convergeBlocked, false);
+    assertEquals(((await makeHandler(deps)(vars(), app)) as Record<string, unknown>).mergeStatus, "merged");
+    assertEquals(posted.length, 1);
+  });
+});
+
 // ── Land-time dependency re-check (issue #1134 human review) ──────────────────────────────────────
 // A dependency recorded AFTER `deps-cleared` (an overlap edge from a sibling's enrollment, an
 // agent-discovered prerequisite) must still hold the PR back at land time, and the check must share
