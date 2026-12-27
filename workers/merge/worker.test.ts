@@ -4,6 +4,7 @@
 // already-merged state and complete the loop directly — NOT re-run the land protocol, which would post a
 // spurious `@mergifyio queue` comment (mergify-queue repos) or a redundant merge call. Forces the
 // token transport and stubs `globalThis.fetch` so the single-PR GET reports `merged: true`.
+import { assessorAcceptComment, reviewBodyHash } from "../../app/closerLookAssessor.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
@@ -1349,6 +1350,33 @@ test("pr.merge #1358: a cached STEWARD acceptance is re-validated on retry — w
     const out = (await assessHandler()(vars(), app)) as Record<string, unknown>;
     assertEquals(out.mergeStatus, "blocked");
     assertEquals(calls.some((c) => /\/pulls\/\d+\/merge$/.test(c.url) && c.method === "PUT"), false);
+  });
+});
+
+test("pr.merge #1994: an assessor acceptance cached after an unreadable audit read keeps its review binding", async () => {
+  await withGithub(landRoutes, async () => {
+    const { app, stores } = fakeApp();
+    const prKey = "acme/widgets#40";
+    app.data.source = () => ({ db: { all: () => [{ head_sha: AHEAD, review_hash: reviewBodyHash(CLOSER_LOOK_BODY) }] } });
+    const body = assessorAcceptComment({ prKey, head: AHEAD, reason: "Bounded.", followUpUrl: "https://github.com/acme/widgets/issues/9" });
+    const run = (reviewBody: string) =>
+      makeHandler({
+        readReview: async () => ({ body: reviewBody, commitId: AHEAD }),
+        readHeadSha: async () => AHEAD,
+        readThreads: async () => [],
+        readComments: async () => [{ id: 9, body, login: "op", association: "MEMBER", createdAt: "" }],
+      })(vars(), app) as Promise<Record<string, unknown>>;
+    // The audit history is unreadable, so the acceptance comes from the assessor's PR comment.
+    const table = app.data.table;
+    app.data.table = (name: string, key: string) =>
+      name === "merges" ? { ...table(name, key), find: () => Promise.reject(new Error("db busy")) } : table(name, key);
+    await run(CLOSER_LOOK_BODY);
+    app.data.table = table;
+    const cached = stores.merges.filter((m) => m.outcome === "assessment-accepted");
+    assertEquals(cached.map((m) => m.method), ["closer-look-assessor"]);
+    // A landing retry honours it for the same review, never for a newer one on the same head.
+    assertEquals((await run(CLOSER_LOOK_BODY.replace("probe exhaustion", "a different concern"))).mergeStatus, "blocked");
+    assertEquals((await run(CLOSER_LOOK_BODY)).mergeStatus, "merged");
   });
 });
 

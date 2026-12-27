@@ -18,6 +18,7 @@
 //     acceptance is ignored, so no other agent can launder a merge through the marker.
 import type { DataLayer } from "@nanobpm/urban";
 import { securityTermIn } from "./autoAccept.ts";
+import { reviewBodyHash } from "./closerLookAssessor.ts";
 import { readEnv } from "./contracts.ts";
 import {
   assessmentHeadFromQuestion,
@@ -231,8 +232,15 @@ function isAcceptJson(json: string | null | undefined): boolean {
  *  first-hand (not auto-applied), unreverted steward-agent completion in the `task_completions` ledger
  *  whose answer is `accept`. The ledger row is written immediately before the engine completion and
  *  rolled back if it fails, so a posted comment whose completion was refused, failed or never ran
- *  authorises nothing. Any read failure yields no grants (fail closed). */
-export async function loadStewardGrants(data: DataLayer, prKey: string): Promise<StewardGrants> {
+ *  authorises nothing. Any read failure yields no grants (fail closed).
+ *  ASSESSOR grants bind to a review body (issue #1994): `current` names the head being gated and its
+ *  current Copilot review, and an acceptance of that head grants only when the host recorded it for that
+ *  exact body. Without `current` no assessor grant is issued (fail closed). */
+export async function loadStewardGrants(
+  data: DataLayer,
+  prKey: string,
+  current: { head: string; reviewBody: string } | null = null,
+): Promise<StewardGrants> {
   const grants = new Map<string, string>();
   try {
     const claims = await data
@@ -296,11 +304,18 @@ export async function loadStewardGrants(data: DataLayer, prKey: string): Promise
   // app/closerLookAssessor.ts writes a pending accept row BEFORE it files the follow-up and posts the
   // acceptance comment, so only a FINISHED row (follow-up recorded + comment finalized) grants (#1524). A
   // read failure here grants no assessor acceptance but keeps the steward grants (fail closed per source).
+  if (current === null) return grants;
+  const currentHead = current.head.trim().toLowerCase();
+  const currentHash = reviewBodyHash(current.reviewBody);
   try {
     const accepted = data
       .source()
-      .db.all<{ head_sha: string }>("SELECT head_sha FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1", [prKey]);
-    for (const a of accepted) grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
+      .db.all<{ head_sha: string; review_hash: string | null }>("SELECT head_sha, review_hash FROM closer_look_assessments WHERE pr_key = ? AND decision = 'accept' AND followup_url IS NOT NULL AND followup_url <> '' AND comment_posted = 1", [prKey]);
+    for (const a of accepted) {
+      // Acceptances of OTHER heads only feed the diff-identity carry, which has its own checks.
+      if (a.head_sha.trim().toLowerCase() === currentHead && a.review_hash !== currentHash) continue;
+      grants.set(assessorGrantKey(prKey, a.head_sha), a.head_sha);
+    }
   } catch {
     // no assessor grants
   }

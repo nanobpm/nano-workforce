@@ -53,35 +53,15 @@ export function reviewBodyHash(body: string): string {
   return createHash("sha256").update(body.replace(/\r\n/g, "\n").trim()).digest("hex").slice(0, 16);
 }
 
-/** The audit/comment token binding an assessor acceptance to the assessed review body. */
-export function reviewBodyToken(body: string): string {
-  return `[review ${reviewBodyHash(body)}]`;
+/** The merge-audit token binding an assessor acceptance to the assessed review body's hash. */
+export function reviewBodyToken(reviewHash: string): string {
+  return `[review ${reviewHash}]`;
 }
 
-/** Pure: the review-body hash a {@link reviewBodyToken} carries in `text`, or null. */
-export function parseReviewBodyHash(text: string | null | undefined): string | null {
-  return /\[review ([0-9a-f]{16})\]/.exec(text ?? "")?.[1] ?? null;
-}
-
-/** Pure: does this assessor acceptance (a PR comment or a `closer-look-assessor` audit detail) bind to
- *  `reviewBody`? A missing token fails CLOSED (a pre-#1994 acceptance cannot prove which review it saw). */
-export function assessorAcceptanceMatchesReview(text: string, reviewBody: string): boolean {
-  return parseReviewBodyHash(text) === reviewBodyHash(reviewBody);
-}
-
-const ASSESSOR_MARKER_RE = /<!-- nwf:closer-look-assessor (\S+)@([0-9a-fA-F]{7,64})(?: [^>]*)? -->/;
-
-/** Pure: drop the assessor's acceptance comments for `head` that were made for a DIFFERENT review body
- *  than `reviewBody` (issue #1994), so the gate's and merge backstop's acceptance reader never lets an
- *  earlier assessment clear a newer closer-look review on the same commit. Human acceptances and the
- *  assessor's acceptances of other heads (the diff-identity carry) are untouched. */
-export function dropStaleAssessorAcceptances<T extends { body: string }>(comments: readonly T[], head: string, reviewBody: string): T[] {
-  const h = head.trim().toLowerCase();
-  return comments.filter((c) => {
-    const m = ASSESSOR_MARKER_RE.exec(c.body);
-    if (!m || m[2].toLowerCase() !== h) return true;
-    return assessorAcceptanceMatchesReview(c.body, reviewBody);
-  });
+/** Pure: does this assessor `assessment-accepted` audit detail bind to `reviewBody`? The token must END the
+ *  detail (earlier text is agent-supplied, so a token inside it proves nothing); a missing one fails CLOSED. */
+export function assessorAuditMatchesReview(detail: string, reviewBody: string): boolean {
+  return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
 }
 
 export type AssessorDecision = "accept" | "send-back" | "escalate";
@@ -223,13 +203,12 @@ export function assessorFollowUpIssue(args: { prKey: string; prUrl: string; head
 
 /** Pure: the acceptance PR comment. Line 1 is the canonical `nano-assessment: accept <sha7> — …`, which
  *  the converge-gate's acceptance reader matches. */
-export function assessorAcceptComment(args: { prKey: string; head: string; reason: string; followUpUrl: string; verdict: string }): string {
+export function assessorAcceptComment(args: { prKey: string; head: string; reason: string; followUpUrl: string }): string {
   const reason = args.reason.replace(/\s+/g, " ").trim();
   return (
     `${assessmentAcceptMarker(args.head.slice(0, 7))} — ${reason} Follow-up: ${args.followUpUrl}\n` +
     `${AUTO_ACCEPT_NOTE_MARKER}\n` +
     `${assessorCommentMarker(args.prKey, args.head)}\n` +
-    `<!-- nwf:closer-look-assessed ${reviewBodyToken(args.verdict)} -->\n` +
     "<!-- nano-agent -->"
   );
 }
@@ -266,6 +245,8 @@ export interface AssessmentRecord {
   instruction: string | null;
   followUpUrl: string | null;
   commentPosted: boolean;
+  /** Hash of the assessed review body ({@link reviewBodyHash}); null on a pre-#1994 row. */
+  reviewHash: string | null;
   createdAt: string;
 }
 
@@ -278,6 +259,7 @@ interface Row {
   instruction: string | null;
   followup_url: string | null;
   comment_posted: number | null;
+  review_hash: string | null;
   created_at: string;
 }
 
@@ -296,6 +278,7 @@ function toRecord(r: Row): AssessmentRecord {
     instruction: r.instruction,
     followUpUrl: r.followup_url,
     commentPosted: r.comment_posted === 1,
+    reviewHash: r.review_hash,
     createdAt: r.created_at,
   };
 }
@@ -306,7 +289,7 @@ export function listAssessments(data: DataLayer, prKey: string): AssessmentRecor
     return data
       .source()
       .db.all<Row>(
-        "SELECT pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, created_at FROM closer_look_assessments WHERE pr_key = ? ORDER BY created_at, head_sha",
+        "SELECT pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, review_hash, created_at FROM closer_look_assessments WHERE pr_key = ? ORDER BY created_at, head_sha",
         [prKey],
       )
       .map(toRecord);
@@ -328,16 +311,16 @@ export function countSendBacks(data: DataLayer, prKey: string, exceptHead?: stri
 /** Upsert the (PR, head) assessment row. */
 export function recordAssessment(
   data: DataLayer,
-  row: { prKey: string; head: string; decision: string; category: string | null; reason: string; instruction: string | null; followUpUrl: string | null; commentPosted: boolean },
+  row: { prKey: string; head: string; decision: string; category: string | null; reason: string; instruction: string | null; followUpUrl: string | null; commentPosted: boolean; reviewHash: string | null },
 ): void {
   const now = new Date().toISOString();
   data
     .source()
     .db.run(
-      "INSERT INTO closer_look_assessments (pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "INSERT INTO closer_look_assessments (pr_key, head_sha, decision, category, reason, instruction, followup_url, comment_posted, review_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(pr_key, head_sha) DO UPDATE SET decision = excluded.decision, category = excluded.category, reason = excluded.reason, instruction = excluded.instruction, " +
-        "followup_url = excluded.followup_url, comment_posted = excluded.comment_posted, updated_at = excluded.updated_at",
-      [row.prKey, row.head, row.decision, row.category, row.reason, row.instruction, row.followUpUrl, row.commentPosted ? 1 : 0, now, now],
+        "followup_url = excluded.followup_url, comment_posted = excluded.comment_posted, review_hash = excluded.review_hash, updated_at = excluded.updated_at",
+      [row.prKey, row.head, row.decision, row.category, row.reason, row.instruction, row.followUpUrl, row.commentPosted ? 1 : 0, row.reviewHash, now, now],
     );
 }
 
@@ -402,13 +385,14 @@ async function applyAssessmentExclusive(
 ): Promise<AssessorResult> {
   const a = normaliseAssessment(ctx.raw);
   const prior = readAssessment(data, ctx.prKey, ctx.head);
+  const assessedHash = reviewBodyHash(ctx.verdict);
   const decided = decideOutcome(a, countSendBacks(data, ctx.prKey, ctx.head), CLOSER_LOOK_SEND_BACK_CAP, ctx.verdict);
   // An undispatchable send-back (budget spent) must reach the human as the canonical, per-head
   // assessor escalation — never as a bare ack-only block the marker resume cannot recognise.
   const outcome: AssessorOutcome = decided.action === "send-back" && ctx.retryBudgetExhausted === true ? { action: "escalate", why: "budget" } : decided;
   const none = { convergeBlockReason: "", convergeAckOnly: false, operatorFeedbackBrief: "", followUpUrl: null };
   if (outcome.action === "escalate") {
-    const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : outcome.why === "budget" ? `ack-retry budget exhausted: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false };
+    const decision = { prKey: ctx.prKey, head: ctx.head, decision: "escalate", category: a.category, reason: outcome.why === "cap" ? `send-back cap reached: ${a.reason}` : outcome.why === "budget" ? `ack-retry budget exhausted: ${a.reason}` : a.reason, instruction: a.instruction || null, followUpUrl: null, commentPosted: false, reviewHash: assessedHash };
     recordAssessment(data, decision);
     // One human escalation per head (#1176): a later same-head gate pass parks instead of re-raising.
     writeCloserLook(data, ctx.prKey, { phase: "escalated", head: ctx.head });
@@ -420,7 +404,7 @@ async function applyAssessmentExclusive(
     };
   }
   if (outcome.action === "send-back") {
-    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "send-back", category: a.category, reason: a.reason, instruction: a.instruction, followUpUrl: null, commentPosted: false });
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "send-back", category: a.category, reason: a.reason, instruction: a.instruction, followUpUrl: null, commentPosted: false, reviewHash: assessedHash });
     return {
       ...none,
       convergeBlocked: true,
@@ -433,8 +417,11 @@ async function applyAssessmentExclusive(
   // accept: file the follow-up first (reused on redelivery), then post the acceptance comment. A write
   // whose response was lost leaves no local trace, so before EITHER write reconcile the remote marker
   // (fail closed: an unreadable lookup throws and the job retries rather than double-posting).
+  // An accept row stays bound to the review it was first recorded for (issue #1994): its follow-up tracks
+  // THAT concern, so a later delivery carrying a different review must not re-bind it to a new one.
+  const reviewHash = (prior?.decision === "accept" ? prior.reviewHash : null) ?? assessedHash;
   const accepted = (followUpUrl: string | null, commentPosted: boolean) =>
-    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted });
+    recordAssessment(data, { prKey: ctx.prKey, head: ctx.head, decision: "accept", category: a.category, reason: a.reason, instruction: null, followUpUrl, commentPosted, reviewHash });
   let followUpUrl = prior?.decision === "accept" ? prior.followUpUrl : null;
   if (!followUpUrl) {
     // Anchor the marker scan: a pending accept row exists BEFORE the issue is created.
@@ -480,9 +467,9 @@ async function applyAssessmentExclusive(
       });
     }
   }
-  if (!(prior?.decision === "accept" && prior.commentPosted)) {
+  if (!(prior?.decision === "accept" && prior.commentPosted && prior.reviewHash !== null)) {
     if (!(await gh.hasCommentWithMarker(ctx.repo, ctx.prNumber, assessorCommentMarker(ctx.prKey, ctx.head)))) {
-      await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl, verdict: ctx.verdict }));
+      await gh.comment(ctx.repo, ctx.prNumber, assessorAcceptComment({ prKey: ctx.prKey, head: ctx.head, reason: a.reason, followUpUrl }));
     }
     accepted(followUpUrl, true);
   }
@@ -492,8 +479,8 @@ async function applyAssessmentExclusive(
   const merges = data.table("merges", "id");
   const priorMerges = await merges.find({ pr_key: ctx.prKey }).catch(() => []);
   const token = reviewHeadToken(ctx.head);
-  const bodyToken = reviewBodyToken(ctx.verdict);
-  if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token) && String(r.detail ?? "").includes(bodyToken))) {
+  const bodyToken = reviewBodyToken(reviewHash);
+  if (!priorMerges.some((r) => String(r.outcome ?? "") === "assessment-accepted" && String(r.detail ?? "").includes(token) && String(r.detail ?? "").endsWith(bodyToken))) {
     await merges.insert({
       pr_key: ctx.prKey,
       outcome: "assessment-accepted",

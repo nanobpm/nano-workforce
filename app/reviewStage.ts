@@ -10,7 +10,7 @@ import { afterAssessmentRelease, type CloserLookState, demoteAssessmentWaitIn, i
 import { loadStewardGrants } from "./closerLookSteward.ts";
 import { makeDefaultReadHead } from "./currentHead.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { type CopilotReviewState, classifyPrLiveness, fetchBranchHead, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, readCopilotReviewState, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
+import { type CopilotReviewState, classifyPrLiveness, fetchBranchHead, fetchLatestCopilotReview, fetchPrHead, fetchPrReviews, fetchPrState, hasCopilotWorkStarted, hasPendingCopilotReviewer, isCopilotReviewInFlight, isNotAPullRequestError, readCopilotReviewState, removeCopilotReviewer, reopenPullRequestWithRetry, requestCopilotReview } from "./github.ts";
 import { githubCancelSignal, withGithubCancel } from "./githubTransient.ts";
 import { isAssessmentAccepted, type StewardGrants } from "./humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "./issuePrLink.ts";
@@ -411,7 +411,14 @@ async function pollReviewWait(data: DataLayer, engine: EngineClient, pr: PullReq
       // Live host-verified steward/assessor grants (issue #1525): a steward acceptance posted before
       // the gate re-parked releases on this poller wakeup instead of waiting for the timer recheck.
       // Poller-only: this wakes the gate, which re-verifies the acceptance itself; it attributes nothing.
-      const trigger = await assessmentTrigger(repo, number, token, assessment.head, { readGrants: () => loadStewardGrants(data, prKey) });
+      const trigger = await assessmentTrigger(repo, number, token, assessment.head, {
+        // Bound to the current review (issue #1994), as in the gate: a stale assessor accept must not keep
+        // waking a gate that rejects it. No readable review ⇒ no assessor grant.
+        readGrants: async () => {
+          const review = await fetchLatestCopilotReview(repo, number, token).catch(() => null);
+          return loadStewardGrants(data, prKey, review === null ? null : { head: assessment.head, reviewBody: review.body });
+        },
+      });
       // Fence the release to the wait we sampled: re-read after the async GitHub reads, and also
       // require the PR row to still be parked (a gate re-entry flips it to converging / re-parks it).
       if (attemptCancelled()) return "ok";
