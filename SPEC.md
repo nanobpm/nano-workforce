@@ -1059,9 +1059,11 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   otherwise it needs a head-current review with no open finding (`headReviewConvergence`; summary-only
   findings go back to convergence) and is marked ready once, recording `fresh_head_run_head` first
   so the fresh-head-run nudge does not start CI twice. The review verdict, that record and the ready
-  mutation are bound to one head and to the run that owns the PR; a pass that lost either re-polls. An unreadable
+  mutation are bound to one head and to the run that owns the PR; a pass that lost either re-polls. The human
+  hold is read again right before each ready mutation, and a fresh CI run (toggle or reopen) is fenced the same way. An unreadable
   policy leaves the draft alone and holds a `ready` verdict, in the poller and in the stall-probe. A review-only run is
-  promoted by `pr.finalize`. For the ready PR, `classifyMergeability` judges only the runs whose
+  promoted by `pr.finalize` before it commits `converged`, only on the head the converge gate approved
+  (`convergeGateHead`); a moved head goes back to the gate (`head_moved`). For the ready PR, `classifyMergeability` judges only the runs whose
   check suite was created after the last `ReadyForReviewEvent`: a draft-era run counts as not yet
   run until the same gate (name, event and app) runs again, a check run of unknown origin counts as
   draft-era, and an unreadable transition is `waiting`. A required check that ran only for another event (push)

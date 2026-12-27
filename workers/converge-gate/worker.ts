@@ -436,6 +436,7 @@ export function makeHandler(deps: {
 
     let result: ConvergeGateResult;
     let operatorFeedbackBrief = "";
+    let gateHead = "";
     try {
       const rawThreads = await deps.readThreads(ghRepo, ghNumber);
       const threadsRead =
@@ -494,6 +495,7 @@ export function makeHandler(deps: {
       // `reviewWaitCutoff` so check-progress can park with `waiting_since` at the cutoff — any
       // review that arrived in the window then satisfies the wait instead of being discarded.
       const headSha = await readHeadSha(ghRepo, ghNumber).catch(() => null);
+      gateHead = headSha ?? "";
       if (isReviewMissingOrStale(review.commitId, headSha)) {
         return {
           convergeBlocked: false,
@@ -835,6 +837,8 @@ export function makeHandler(deps: {
       // the review-round agent before escalating to a human.
       convergeAckOnly: result.ackOnly,
       reviewStale: false,
+      // Issue #2051: the head this pass approved ("" = unreadable). `pr.finalize` marks only that head ready.
+      ...(result.convergeBlocked ? {} : { convergeGateHead: gateHead }),
       // Only emitted when there IS outstanding feedback; an empty brief is set explicitly so a
       // stale brief from an earlier gate run never lingers into the next round's prompt.
       ...(operatorFeedbackBrief !== "" || deps.readOperatorFeedback ? { operatorFeedbackBrief } : {}),

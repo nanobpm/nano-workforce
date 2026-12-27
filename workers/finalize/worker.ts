@@ -4,7 +4,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { abandonTokenFromUrl } from "../../app/abandon.ts";
 import { EngineBackpressureError } from "../../app/engineCreate.ts";
-import { type FirstPushDraftPromotion, promoteConvergedDraft } from "../../app/firstPushPromotion.ts";
+import { type ConvergedDraftPromotion, promoteConvergedDraft } from "../../app/firstPushPromotion.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { withMergePolicyLock } from "../../app/mergePolicyLock.ts";
@@ -41,7 +41,11 @@ function transcriptOf(vars: Record<string, unknown>): string | null {
 /** `finalizeStatus` when the live scope rulings moved since classification: nothing was committed. */
 export const RULINGS_CHANGED = "rulings_changed";
 
-export type ConvergedDraftPromoter = (repo: string, prNumber: number, stillOwns: () => Promise<boolean>) => Promise<FirstPushDraftPromotion>;
+/** `finalizeStatus` when the kept draft moved off the head the converge gate approved (issue #2051): nothing was
+ * committed, and the process goes back to the gate. */
+export const HEAD_MOVED = "head_moved";
+
+export type ConvergedDraftPromoter = (repo: string, prNumber: number, approvedHead: string, stillOwns: () => Promise<boolean>) => Promise<ConvergedDraftPromotion>;
 
 /** Build the handler; `promoteDraft` is injectable so tests never touch GitHub. */
 export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConvergedDraft): AppJobHandler<In> => async (job, app) => {
@@ -50,7 +54,7 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
   // `summary` is left undefined when absent so the write boundary omits it: the
   // nullable `rounds.summary` stays NULL and `pull_requests.outcome` is untouched
   // rather than being coerced to "".
-  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge, scopeRulings, scopeAdvisories } = job.variables;
+  const { prKey, repo, prNumber, prUrl, round, summary, abandonUrl, convergeOnly, autoMerge, scopeRulings, scopeAdvisories, convergeGateHead } = job.variables;
   const now = new Date().toISOString();
   // Ruling fence (issue #1821 review): the classifier decided against `scopeRulings`/`scopeAdvisories`;
   // an operator can correct or revoke a ruling after the `pr.scope-rulings-check` task returned (while
@@ -147,6 +151,12 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
   // the replacement's lock to a merge loop nor overwrite the replacement's bookkeeping.
   const STALE = "stale";
   const NEEDS_PREP = "needs-prep";
+  // A run about to end at `converged` has no merge stage to promote its kept draft (issue #2051), so it is
+  // promoted BEFORE that commit, outside the locks (slow GitHub calls): a moved head can still go back to
+  // the gate. At most one attempt per job.
+  const NEEDS_PROMOTION = "needs-promotion";
+  let promotionTried = false;
+  let startFailed = false;
   const handoff = async (): Promise<string> => {
     const prRow = await readPolicyRow();
     if ((prRow?.process_key != null ? String(prRow.process_key) : null) !== ownerKey) return STALE;
@@ -169,6 +179,7 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
     if (await rulingsMoved()) return RULINGS_CHANGED;
     const status = await decide(prRow);
     if (status === NEEDS_PREP || status === RULINGS_CHANGED) return status;
+    if (status === "converged" && !promotionTried) return NEEDS_PROMOTION;
     // Bookkeeping stays INSIDE the repo mutex (issue #1366 review): released first, a queued
     // cancel/resubmit could re-own the PR before this write and have its status overwritten.
     // Converged bookkeeping is recorded in both modes; `outcome`/`converged_at` capture the review
@@ -194,7 +205,7 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
       prRow?.merge_requested != null
         ? prRow.merge_requested === 1
         : autoMerge === true || (autoMerge == null && convergeOnly !== true);
-    if (!(AUTO_MERGE && mergeRequested) || prepFailed) return "converged";
+    if (!(AUTO_MERGE && mergeRequested) || prepFailed || startFailed) return "converged";
     // Policy turned on after the unlocked pre-read (issue #1366 review): never prepare (slow GitHub
     // reads) while holding the locks — release them, prepare outside, and re-check.
     if (prep === undefined) return NEEDS_PREP;
@@ -229,6 +240,7 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
         err: String(err),
       });
     }
+    startFailed = true; // The pass after the draft promotion must not start a second one.
     return "converged";
   };
   // Lock ORDER (issue #1366): the repo mutex BEFORE the owner's policy lock — the order `submitPr`'s
@@ -243,30 +255,56 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
   const repoLocked = () =>
     withRepoLocksOf(app.data, repo, affectedKeys, () => (ownerKey != null ? withMergePolicyLock(ownerKey, handoff) : handoff()), "finalize-handoff");
   const lockedHandoff = () => (ownerKey != null ? withCancelKeyLock(ownerKey, repoLocked) : repoLocked());
+  const promoteKeptDraft = async (): Promise<boolean> => {
+    // Unset on a process definition older than the gate output, which has no way back to the gate either.
+    if (!convergeGateHead) {
+      app.log.warn("finalize: no gate-approved head; if the PR is still a draft, mark it ready by hand", { prKey });
+      return true;
+    }
+    const stillOwns = async () => {
+      const row = await readPolicyRow();
+      if ((row?.process_key != null ? String(row.process_key) : null) !== ownerKey || row?.status === "abandoned" || row?.status === "merged") return false;
+      return ownerKey == null || (await readRunCancellation(app.data, ownerKey)) === undefined;
+    };
+    const promoted = await promoteDraft(repo, prNumber, convergeGateHead, stillOwns);
+    if (promoted === "promoted") app.log.info("finalize: converged draft marked ready", { prKey });
+    if (promoted === "failed") app.log.warn("finalize: could not mark the converged draft ready; mark it ready by hand", { prKey });
+    return promoted !== "head-moved";
+  };
   let status = await lockedHandoff();
-  // Bounded: one unlocked preparation, then one re-check. A policy that flips again between them
-  // leaves the PR `converged` (a human/operator can start the merge) rather than preparing under lock.
-  if (status === NEEDS_PREP) {
-    try {
-      prep = await prepareMergeStart(app.data, app.engine, mergeInput);
-    } catch (err) {
-      prepFailed = true;
-      app.log.error(`finalize: could not prepare merge-loop for ${prKey}; leaving PR converged`, { err: String(err) });
+  // Bounded: one unlocked preparation and one draft promotion, each followed by one re-check. After a
+  // preparation attempt `prep` or `prepFailed` is set, so NEEDS_PREP can't recur.
+  while (status === NEEDS_PREP || status === NEEDS_PROMOTION) {
+    if (status === NEEDS_PROMOTION) {
+      promotionTried = true;
+      if (!(await promoteKeptDraft())) {
+        status = HEAD_MOVED;
+        break;
+      }
+    } else {
+      try {
+        prep = await prepareMergeStart(app.data, app.engine, mergeInput);
+      } catch (err) {
+        prepFailed = true;
+        app.log.error(`finalize: could not prepare merge-loop for ${prKey}; leaving PR converged`, { err: String(err) });
+      }
     }
     status = await lockedHandoff();
   }
-  // Unreachable after a preparation attempt (`prep` set or `prepFailed`), kept fail-safe.
-  if (status === NEEDS_PREP) status = "converged";
-  if (status === RULINGS_CHANGED) {
-    app.log.warn(`finalize: ${prKey} scope rulings changed since classification; reclassifying instead of committing convergence`);
-    // Withdraw this run's provisional converged round: the PR has not converged on the live rulings.
+  if (status === RULINGS_CHANGED || status === HEAD_MOVED) {
+    app.log.warn(
+      status === HEAD_MOVED
+        ? `finalize: ${prKey} moved off the head the converge gate approved; re-checking instead of committing convergence`
+        : `finalize: ${prKey} scope rulings changed since classification; reclassifying instead of committing convergence`,
+    );
+    // Withdraw this run's provisional converged round: the PR has not converged on the live rulings / head.
     if (runKey != null) {
       // Through the shared queue (#1821 review): never join, and roll back with, another handler's open tx.
       await serialSection(() =>
         app.data.open().exec(`DELETE FROM "rounds" WHERE "pr_key" = ? AND "round_no" = ? AND "status" = 'converged' AND "process_instance_key" = ?`, [prKey, round, runKey]),
       );
     }
-    return { finalizeStatus: RULINGS_CHANGED };
+    return { finalizeStatus: status };
   }
   if (status === STALE) {
     app.log.warn(`finalize: ${prKey} was re-owned or cancelled while finalizing; skipping the stale handoff and bookkeeping`);
@@ -279,13 +317,6 @@ export const makeHandler = (promoteDraft: ConvergedDraftPromoter = promoteConver
   // is still in flight. So fire the retro trigger only when this PR actually reached its terminal
   // state in finalize. Best-effort: must never fail the finalize job.
   if (status === "converged") {
-    const stillOwns = async () => {
-      const row = await readPolicyRow();
-      return row?.status === "converged" && (row.process_key != null ? String(row.process_key) : null) === ownerKey;
-    };
-    const promoted = await promoteDraft(repo, prNumber, stillOwns);
-    if (promoted === "promoted") app.log.info("finalize: converged draft marked ready", { prKey });
-    if (promoted === "failed") app.log.warn("finalize: could not mark the converged draft ready; mark it ready by hand", { prKey });
     await maybeStartRetro(app.data, app.engine, prKey, app.log);
   }
 

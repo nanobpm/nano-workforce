@@ -4408,8 +4408,9 @@ export async function ensureFreshHeadRun(
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
   onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed, beforeMutate));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -4428,12 +4429,16 @@ async function ensureFreshHeadRunUnfenced(
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
   onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
+  // Ready/toggle only (issue #2051): re-checked right before the FIRST mutation; `false` → nothing changed.
+  // A reopen is vetoed by `onClosing` instead. Never re-checked after a convert, which must be undone.
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
   const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
+      if (beforeMutate && !(await beforeMutate())) return false;
       await gh(["pr", "ready", n, "--repo", repo]);
     } else if (action === "toggle") {
       // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
@@ -4454,6 +4459,7 @@ async function ensureFreshHeadRunUnfenced(
         }
       };
       if ((await readIsDraft()) !== false) return "held";
+      if (beforeMutate && !(await beforeMutate())) return false;
       // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
       // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
       // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two

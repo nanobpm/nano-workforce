@@ -755,15 +755,30 @@ test("issue #2051: a run that ends at `converged` promotes the kept draft; a mer
     const run = async (vars: Record<string, unknown>) => {
       const { app } = fakeApp();
       const owned: boolean[] = [];
-      const promote: ConvergedDraftPromoter = async (_repo, _n, stillOwns) => {
+      const promote: ConvergedDraftPromoter = async (_repo, _n, head, stillOwns) => {
+        assertEquals(head, "h1");
         owned.push(await stillOwns());
         return "promoted";
       };
       // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
-      await makeHandler(promote)({ variables: { ...BASE_VARS, ...vars } } as never, app as never);
+      await makeHandler(promote)({ variables: { ...BASE_VARS, convergeGateHead: "h1", ...vars } } as never, app as never);
       return owned;
     };
     assertEquals(await run({ autoMerge: false }), [true]);
     assertEquals(await run({ autoMerge: true }), []);
+    assertEquals(await run({ autoMerge: false, convergeGateHead: null }), [], "no approved head: never promote blindly");
+  });
+});
+
+test("issue #2051: a head that moved before the promotion goes back to the converge gate and commits nothing", async () => {
+  await withRetroOff(async () => {
+    const { app, stores } = fakeApp();
+    stores.pull_requests.push({ pr_key: BASE_VARS.prKey, status: "converging", process_key: "77" });
+    // biome-ignore lint/plugin: constructing the framework's job envelope for the handler under test
+    const job = { processInstanceKey: "77", variables: { ...BASE_VARS, autoMerge: false, convergeGateHead: "h1" } } as never;
+    const out = await makeHandler(async () => "head-moved")(job, app as never);
+    assertEquals((out as { finalizeStatus?: string }).finalizeStatus, "head_moved");
+    assertEquals(stores.pull_requests[0].status, "converging");
+    assertEquals(stores.rounds.length, 0);
   });
 });

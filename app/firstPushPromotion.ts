@@ -1,8 +1,12 @@
 // nano-workforce: when the implement agent's first-push draft is marked ready, by merge-protocol policy
 // (issues #846, #2051). Both helpers are best-effort and never throw.
 import { keepsDraftUntilConverged } from "./draftUntilConverged.ts";
-import { type FirstPushDraftPromotion, promoteFirstPushDraft } from "./github.ts";
+import { type FirstPushDraftPromotion, fetchDraftHold, promoteFirstPushDraft } from "./github.ts";
 import { loadMergeProtocolChecked, type MergeProtocol } from "./mergeProtocol.ts";
+import { readCurrentHead } from "./reviewStage.ts";
+
+/** Outcome of {@link promoteConvergedDraft}. `head-moved`: the PR is on a head the converge gate did not approve. */
+export type ConvergedDraftPromotion = FirstPushDraftPromotion | "head-moved";
 
 export type { FirstPushDraftPromotion } from "./github.ts";
 
@@ -24,12 +28,32 @@ export const promoteUnlessKeptDraft = async (
 
 /** Issue #2051: a review-only run ends here with no merge stage to promote its first-push draft, so promote
  * it now. That holds under any policy: an opted-in repo kept the draft on purpose, and an ordinary repo's is
- * still a draft only when the park could not promote it. A no-op on a ready PR or a human hold. Never throws. */
+ * still a draft only when the park could not promote it. A no-op on a ready PR or a human hold. Only
+ * `approvedHead`, the head the converge gate approved, is ever marked ready: the hold, the live head and the
+ * run's ownership are read again right before the mutation. Never throws. */
 export async function promoteConvergedDraft(
   repo: string,
   prNumber: number,
+  approvedHead: string,
   stillOwns: () => Promise<boolean>,
-  promote: typeof promoteFirstPushDraft = promoteFirstPushDraft,
-): Promise<FirstPushDraftPromotion> {
-  return promote(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns).catch((): FirstPushDraftPromotion => "failed");
+  deps: {
+    promote?: typeof promoteFirstPushDraft;
+    readHold?: (repo: string, number: number, token: string) => Promise<boolean | null>;
+    readHead?: (repo: string, number: number, token: string) => Promise<string | null>;
+  } = {},
+): Promise<ConvergedDraftPromotion> {
+  const { promote = promoteFirstPushDraft, readHold = fetchDraftHold, readHead = readCurrentHead } = deps;
+  const token = process.env.GITHUB_TOKEN ?? "";
+  let refused: "head-moved" | "failed" | null = null;
+  const mayPromote = async (): Promise<boolean> => {
+    const hold = await readHold(repo, prNumber, token).catch(() => null);
+    if (hold === true) return false;
+    const head = hold === null ? null : await readHead(repo, prNumber, token).catch(() => null);
+    if (!(await stillOwns())) return false;
+    if (head === approvedHead) return true;
+    refused = head ? "head-moved" : "failed";
+    return false;
+  };
+  const out = await promote(repo, prNumber, token, 30_000, mayPromote).catch((): FirstPushDraftPromotion => "failed");
+  return out === "promoted" ? out : (refused ?? out);
 }

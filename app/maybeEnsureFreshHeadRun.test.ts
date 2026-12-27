@@ -621,3 +621,59 @@ for (const [name, marker, state, draftOk] of [
     assertEquals(supersessions(), 1);
   });
 }
+
+test("issue #2051: a fenced toggle never starts CI on a head pushed after the review check", async () => {
+  const st = draftState({ isDraft: false, mergeStateStatus: "BLOCKED" });
+  const run = async (current: boolean[]) => {
+    const { data, row } = memData(prRow({ fresh_head_run_head: "h0" }));
+    const markers: unknown[] = [];
+    let mutated = 0;
+    const ok = await maybeEnsureFreshHeadRun(
+      data, "o/r", 1, "o/r#1", READY, "waiting", st, prRow({ fresh_head_run_head: "h0" }),
+      async (_r, _n, _a, _c, _v, _cl, _o, _cd, beforeMutate) => {
+        markers.push(row().fresh_head_run_head);
+        if (beforeMutate && !(await beforeMutate())) return false;
+        mutated++;
+        return true;
+      },
+      async () => false,
+      async () => 0,
+      async () => false,
+      async () => true,
+      async () => current.shift() ?? false,
+    );
+    return { ok, mutated, markers, marker: row().fresh_head_run_head };
+  };
+  assertEquals(await run([true, true]), { ok: true, mutated: 1, markers: [togglePendingMarker("h1", 0)], marker: "h1" });
+  assertEquals(await run([false]), { ok: false, mutated: 0, markers: [], marker: "h0" }, "moved before the marker");
+  assertEquals(await run([true, false]), { ok: false, mutated: 0, markers: [togglePendingMarker("h1", 0)], marker: "h0" }, "moved before the mutation");
+});
+
+test("issue #2051: the toggle marker waits for another handler's open transaction, so its rollback can't lose it", async () => {
+  const { serialTx } = await import("./serialTx.ts");
+  const { data, row } = memData(prRow());
+  let release = (): void => {};
+  const gate = new Promise<void>((r) => (release = r));
+  let open = false;
+  const tx = serialTx({ tx: async <T>(fn: (h: null) => Promise<T>) => fn(null) }, async () => {
+    open = true;
+    await gate;
+    open = false;
+  });
+  let ensuredWhileOpen: boolean | null = null;
+  const nudge = maybeEnsureFreshHeadRun(
+    data, "o/r", 1, "o/r#1", READY, "waiting", draftState({ isDraft: false, mergeStateStatus: "BLOCKED" }), prRow(),
+    async () => {
+      ensuredWhileOpen = open;
+      return true;
+    },
+    async () => false,
+    async () => 0,
+  );
+  await new Promise((r) => setImmediate(r));
+  assertEquals(row().fresh_head_run_head, null, "nothing written into the open transaction");
+  release();
+  await tx;
+  assertEquals(await nudge, true);
+  assertEquals(ensuredWhileOpen, false);
+});

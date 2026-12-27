@@ -81,8 +81,33 @@ test("the review park promotes by default, keeps the draft when opted in, and le
 });
 
 test("a review-only run promotes the kept draft on convergence and never throws", async () => {
-  assertEquals(await promoteConvergedDraft("o/r", 1, async () => true, async () => "promoted"), "promoted");
-  assertEquals(await promoteConvergedDraft("o/r", 1, async () => true, () => Promise.reject(new Error("down"))), "failed");
+  assertEquals(await promoteConvergedDraft("o/r", 1, "h1", async () => true, { promote: async () => "promoted" }), "promoted");
+  assertEquals(await promoteConvergedDraft("o/r", 1, "h1", async () => true, { promote: () => Promise.reject(new Error("down")) }), "failed");
+});
+
+test("a review-only run marks only the gate-approved head ready, re-reading hold, head and owner before the mutation", async () => {
+  const run = async (o: { hold?: boolean | null; heads?: (string | null)[]; owns?: boolean }) => {
+    const heads = [...(o.heads ?? ["h1"])];
+    let mutated = 0;
+    const out = await promoteConvergedDraft("o/r", 1, "h1", async () => o.owns ?? true, {
+      readHold: async () => (o.hold === undefined ? false : o.hold),
+      readHead: async () => (heads.length > 1 ? heads.shift() : heads[0]) ?? null,
+      // Like the real one: checked before the ID lookup and again before the mutation.
+      promote: async (_r, _n, _t, _ms, may) => {
+        for (let i = 0; i < 2; i++) if (may && !(await may())) return "not-applicable";
+        mutated++;
+        return "promoted";
+      },
+    });
+    return [out, mutated];
+  };
+  assertEquals(await run({}), ["promoted", 1]);
+  assertEquals(await run({ heads: ["h2"] }), ["head-moved", 0]);
+  assertEquals(await run({ heads: ["h1", "h2"] }), ["head-moved", 0], "a push during the ID lookup");
+  assertEquals(await run({ heads: [null] }), ["failed", 0]);
+  assertEquals(await run({ hold: true }), ["not-applicable", 0]);
+  assertEquals(await run({ hold: null }), ["failed", 0]);
+  assertEquals(await run({ owns: false, heads: ["h2"] }), ["not-applicable", 0], "a superseded run decides nothing");
 });
 
 test("a draft-era skipped run does not satisfy the merge gate; the post-ready run does", async () => {
@@ -164,11 +189,15 @@ test("the draft verdict ignores skipped, absent and pending checks but routes re
 
 test("the merge stage promotes a converged draft once, and never past a hold or a stale review", async () => {
   const st = await state([], { isDraft: true, readyAt: null, merge: "BLOCKED" });
-  const run = async (o: { hold?: boolean | null; review?: "converged" | "findings" | "stale" | "unknown"; ok?: boolean; st?: PrState; current?: boolean[]; owned?: boolean }) => {
+  const run = async (o: { hold?: boolean | null; holdAtMutation?: boolean | null; review?: "converged" | "findings" | "stale" | "unknown"; ok?: boolean; st?: PrState; current?: boolean[]; owned?: boolean }) => {
     const calls: string[] = [];
     const current = [...(o.current ?? [])];
+    let holdReads = 0;
     const out = await routeConvergedDraft("o/r", 1, o.st ?? st, ON, {
-      readDraftHold: async () => (o.hold === undefined ? false : o.hold),
+      readDraftHold: async () => {
+        const hold = holdReads++ > 0 && o.holdAtMutation !== undefined ? o.holdAtMutation : o.hold;
+        return hold === undefined ? false : hold;
+      },
       review: async () => o.review ?? "converged",
       askReview: async () => calls.push("ask"),
       stillCurrent: async () => current.shift() ?? true,
@@ -189,6 +218,9 @@ test("the merge stage promotes a converged draft once, and never past a hold or 
   assertEquals(await run({ current: [false] }), ["repoll"]);
   assertEquals(await run({ owned: false }), ["repoll", "record"]);
   assertEquals(await run({ current: [true, false] }), ["repoll", "record"]);
+  // A person re-drafts the PR during the review reads: same head and owner, but now a hold.
+  assertEquals(await run({ holdAtMutation: true }), ["repoll", "record"]);
+  assertEquals(await run({ holdAtMutation: null }), ["repoll", "record"]);
 
   // The recorded head stops a second ready transition while the new CI run is still registering.
   const promoted = await state([]);
