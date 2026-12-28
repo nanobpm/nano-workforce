@@ -405,7 +405,9 @@ it `nwf status` shows a warning, and an opted-in PR waits and then escalates.
 
 If CI does not start within 5 minutes of the PR being marked ready, the app starts it once, as `freshHeadRun` says.
 A check triggered in the same second as the ready transition can't be ordered, so the app starts one more
-run, even with `"freshHeadRun": "none"`. The key is off by default, and repos without it behave as before.
+run, even with `"freshHeadRun": "none"`. It starts at most one run per head; if that one can't be ordered
+either, the PR waits and then escalates. With `reopen` or `ready-or-reopen` the extra run comes from a close
+and reopen, which can't tie again, so CI should also run on `reopened`. The key is off by default, and repos without it behave as before.
 
 ### The friction sweep (opt-in)
 

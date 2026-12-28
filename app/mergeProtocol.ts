@@ -493,7 +493,7 @@ export interface FreshHeadRunAttempt {
   /** Head commit for which this landing attempt already produced a synthetic run. */
   lastActionHeadRefOid?: string | null;
   /** Issue #2063: a required run is tied with the ready transition, so only one more run can prove it. It
-   * overrides an existing run, an earlier nudge of this head, and `freshHeadRun: "none"`. */
+   * overrides an existing run and `freshHeadRun: "none"`, but not the one nudge per head. */
   tiedRun?: boolean;
 }
 
@@ -560,9 +560,11 @@ export function freshHeadRunAction(
 ): FreshHeadRunAction | null {
   if (verdict !== "waiting" && verdict !== "draft") return null; // ready = go land; blocked/conflict = other arms
   if (attempt.tiedRun === true && !isDraft) {
-    if (protocol.freshHeadRun !== "reopen") return "toggle"; // a new ready transition, so the old tie is gone
-    // A reopen keeps the transition, so the tie stands until its run registers: once per head.
-    return attempt.headRefOid && attempt.headRefOid === attempt.lastActionHeadRefOid ? null : "reopen";
+    // Once per head in every mode, so a tie that repeats waits and escalates instead of buying CI runs forever.
+    if (!attempt.headRefOid || attempt.headRefOid === attempt.lastActionHeadRefOid) return null;
+    // A reopen leaves the ready transition where it is, so its run can't tie again. A toggle moves it and can,
+    // but it is all that a repo which doesn't allow a reopen offers.
+    return protocol.freshHeadRun === "reopen" || protocol.freshHeadRun === "ready-or-reopen" ? "reopen" : "toggle";
   }
   if (protocol.freshHeadRun === "none") return null;
   if (headRunCount !== 0) return null; // required run already present (or unknown in token mode) → wait

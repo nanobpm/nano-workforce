@@ -784,3 +784,21 @@ test("issue #2063: a close and reopen checks head and owner before it closes any
     assertEquals(/head or owner/.test(String(vetoed)), !current);
   }
 });
+
+test("issue #2063: a replacement run that ties with its own ready event is not replaced again", async () => {
+  const tiedState = draftState({
+    isDraft: false,
+    mergeStateStatus: "BLOCKED",
+    postReadyChecks: { totalChecks: 0, failingChecks: 0, failingCheckNames: [], presentCheckNames: [], pendingCheckNames: [], checkGateConclusions: {}, awaitedGates: [{ name: "build", tied: true }], headRunNames: [] },
+  });
+  for (const mode of ["none", "ready"]) {
+    const protocol = parseMergeProtocol({ draftUntilConverged: true, freshHeadRun: mode, requiredChecks: ["build"] });
+    const { data, row } = memData(prRow({ fresh_head_run_head: promotedMarker("h1", Date.now() - PROMOTION_RUN_GRACE_MS - 1) }));
+    const actions: string[] = [];
+    const poll = () =>
+      maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", protocol, "waiting", tiedState, prRow({ ...row() }), async (_r, _n, a) => (actions.push(a), true), async () => false, async () => 0);
+    // Every poll sees a tie: the toggled run started in the same second as the new ready event.
+    assertEquals([await poll(), await poll(), await poll()], [true, false, false], mode);
+    assertEquals(actions, ["toggle"], mode);
+  }
+});

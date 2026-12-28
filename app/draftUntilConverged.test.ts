@@ -404,14 +404,16 @@ test("issue #2063: only proven post-ready pull-request CI is a head run, so the 
   assertEquals(nudge(byApp, await state([dco])), null);
 });
 
-test("issue #2063: a run tied with the ready transition gets one more run, whatever the mode or an earlier nudge", async () => {
+test("issue #2063: a run tied with the ready transition gets one more run per head in every mode", async () => {
   const st = await state([{ createdAt: READY_AT }]);
   assertEquals(tiedPostReadyChecks(st, ON), ["build"]);
   const act = (freshHeadRun: MergeProtocol["freshHeadRun"], last: string) =>
     freshHeadRunAction({ ...ON, freshHeadRun }, "waiting", 0, false, { headRefOid: "h1", lastActionHeadRefOid: last, tiedRun: true });
-  for (const mode of ["none", "ready", "ready-or-reopen"] as const) assertEquals([act(mode, "h0"), act(mode, "h1")], ["toggle", "toggle"], mode);
-  // A reopen leaves the transition where it is, so it is not repeated while its run registers.
-  assertEquals([act("reopen", "h0"), act("reopen", "h1")], ["reopen", null]);
+  for (const mode of ["none", "ready"] as const) assertEquals([act(mode, "h0"), act(mode, "h1")], ["toggle", null], mode);
+  // A reopen leaves the transition where it is, so its run can't tie again: preferred where the mode allows it.
+  for (const mode of ["reopen", "ready-or-reopen"] as const) assertEquals([act(mode, "h0"), act(mode, "h1")], ["reopen", null], mode);
+  // With no head to record, the run could not be bounded.
+  assertEquals(freshHeadRunAction(ON, "waiting", 0, false, { headRefOid: null, tiedRun: true }), null);
   for (const runs of [[{}], [{ createdAt: BEFORE }], [{ createdAt: READY_AT }, {}], [{ createdAt: READY_AT, event: "push" }]] as Run[][]) assertEquals(tiedPostReadyChecks(await state(runs), ON), []);
   // The converge gate leaves a tie to the merge stage, although another required check already ran.
   const two: MergeProtocol = { ...ON, freshHeadRun: "none", requiredChecks: [BUILD, { name: "lint", acceptedConclusions: ["success"] }] };

@@ -532,13 +532,10 @@ export async function maybeEnsureFreshHeadRun(
   }
   const nudge = readNudgeMarker(lastAction, st.headRefOid, Date.now());
   if (nudge.holdOff) return false;
-  const tiedRun = tiedPostReadyChecks(st, protocol).length > 0;
-  // A tie overrides the once-per-head rule, but only by a toggle: a repeated close+reopen could loop.
-  const repeatedTie = tiedRun && st.headRefOid !== null && nudge.nudgedHead === st.headRefOid;
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
     lastActionHeadRefOid: nudge.nudgedHead,
-    tiedRun,
+    tiedRun: tiedPostReadyChecks(st, protocol).length > 0,
   });
   if (!action) return false;
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
@@ -635,7 +632,7 @@ export async function maybeEnsureFreshHeadRun(
   let applied: FreshHeadRunAction = action;
   if (action === "reopen") result = await runReopen();
   // Issue #1478: a refused draft toggle falls back to close+reopen where the protocol allows it.
-  if (result === false && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen" && !repeatedTie) {
+  if (result === false && action === "toggle" && protocol.freshHeadRun === "ready-or-reopen") {
     applied = "reopen";
     result = await runReopen();
   }
