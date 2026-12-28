@@ -19,7 +19,7 @@ interface RunAgentSlaRow {
 
 const table = (data: DataLayer) => data.table<RunAgentSlaRow>("run_agent_sla", "subject_key");
 
-const asSource = (s: string): AgentSlaSource =>
+export const asSource = (s: string): AgentSlaSource =>
   s === "explicit" ? "explicit" : s.startsWith("label:") ? `label:${s.slice("label:".length)}` : "default";
 
 /** Upsert the effective SLA for a run (keyed `owner/repo#N`). `implement` is the implement job's own

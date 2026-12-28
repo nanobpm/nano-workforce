@@ -22,9 +22,12 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { DataLayer, EngineClient, HostContext, ProcessInstanceSnapshot, UserTaskSummary } from "@nanobpm/urban";
 import { createUrbanApp, paginate } from "@nanobpm/urban/runtime";
+import { resetAdjudications } from "./adjudications.ts";
+import { recordAutoResolveEscalationsSource } from "./autoResolveEscalations.ts";
 import { readCloserLook, retireAssessmentWait } from "./closerLook.ts";
 import { fetchFullVariableValue } from "./engineVariable.ts";
-import { featureEscalations, featureRuns, recordFeatureEscalation } from "./feature.ts";
+import { featureEscalations, featureRuns, recordFeatureEscalation, snapshotPriorEpicMembership } from "./feature.ts";
+import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { classifyPrLiveness, fetchPrState } from "./github.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor } from "./instanceTracking.ts";
 import { parseDependsOn, parsePr } from "./prParse.ts";
@@ -32,6 +35,7 @@ import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
 import { isCoveredByHeldLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
 import { endedInstances, engineSuspension, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, treeOf, unseenHeldInstance } from "./restoreHolds.ts";
+import { asSource, recordRunAgentSla } from "./runAgentSla.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 
 export interface CatchUpItem {
@@ -219,9 +223,10 @@ class CatchUp {
     this.report[kind].push({ table, key, detail });
   }
 
-  /** Insert the row, or correct it when it differs. `fresh` holds what only an insert may set: an existing
-   *  row's own values are newer or better than what the instance was started with. */
-  private async upsert(table: string, pk: string, key: string, facts: Vars, fresh: Vars): Promise<void> {
+  /** Insert the row, or correct it when it differs. `fresh` holds what the instance was started with: a row of
+   *  this very instance has newer or better values. A row of an EARLIER run says nothing about this one, so it
+   *  takes `fresh` too, and `reset` clears what else that run left behind. */
+  private async upsert(table: string, pk: string, key: string, facts: Vars, fresh: Vars, reset: Vars): Promise<void> {
     const rows = this.deps.data.table<Vars>(table, pk);
     const existing = await rows.get(key);
     if (!existing) {
@@ -231,8 +236,20 @@ class CatchUp {
       return;
     }
     if (Object.entries(facts).every(([k, v]) => existing[k] === v)) return;
-    await rows.update(key, { ...facts, updated_at: this.at() });
+    const replaced = existing.process_key !== facts.process_key;
+    await rows.update(key, { ...(replaced ? { ...reset, ...fresh } : {}), ...facts, updated_at: this.at() });
     this.note("rebuilt", table, key, `updated from its live process instance (${String(existing.status)} -> ${String(facts.status)})`);
+  }
+
+  /** The settings of a run the app has no record of, which are kept beside its row. */
+  private async runSettings(subject: string, kind: "pr" | "feature", vars: Vars): Promise<void> {
+    const sla = (timeout: string | null, source: unknown) => (timeout === null ? null : { timeout, source: asSource(text(source) ?? "default") });
+    const run = sla(text(vars.agentSlaTimeout), vars.agentSlaSource);
+    if (run !== null) await recordRunAgentSla(this.deps.data, subject, run, sla(text(vars.implementAgentSlaTimeout), vars.implementAgentSlaSource));
+    // A merge loop does not carry the next one.
+    if (typeof vars.autoResolveEscalations !== "boolean") return;
+    // Without a source it counts as the operator's explicit choice, which nothing overrides.
+    await recordAutoResolveEscalationsSource(this.deps.data, `${kind}:${subject}`, vars.autoResolveEscalationsSource === "default" ? "default" : "explicit");
   }
 
   /** Hold the run `root`, already suspended: one hold for the root (with its row, when `of` names one) and one
@@ -282,15 +299,13 @@ class CatchUp {
   }
 
   /** The repo lock a run must have but which the database does not show it to have. Null when it is there, when
-   *  another run's lock covers this one, or when the run has not come past its lock step and asks for it itself. */
-  private async missingLock(processId: string, key: string, vars: Vars, repo: string): Promise<NeededLock | null> {
+   *  another run's lock covers this one, or when the run is seen at a step from which it still asks for the lock
+   *  itself. A search that shows no such step proves nothing: it may be out of date. */
+  private async missingLock(processId: string, key: string, vars: Vars, parked: ReadonlySet<string>, repo: string): Promise<NeededLock | null> {
     const runKey = lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
     if (runKey === null) return null;
     const merging = processId === MERGE_PROCESS_ID;
-    if (!merging) {
-      const steps = await this.deps.engine.searchElementInstances({ processInstanceKey: key, elementId: "lock-wait" });
-      if (steps.some((e) => e.state === "ACTIVE") || !steps.some((e) => e.state === "COMPLETED")) return null;
-    }
+    if ((BEFORE_LOCK[processId] ?? []).some((e) => parked.has(e))) return null;
     const [row] = await this.deps.data
       .open()
       .query<{ state: string; process_key: string | null }>("SELECT state, process_key FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?", [normaliseRepo(repo), runKey]);
@@ -327,10 +342,11 @@ class CatchUp {
       const reasons: string[] = [];
       const before = await prs(data).get(pr.prKey);
       // Only a run that is known never to merge goes on without its dependencies.
-      if (merging || vars.autoMerge !== false || before?.merge_requested === 1) reasons.push("it may merge, and a dependency recorded since the backup would be missing: check the PR for prerequisites");
+      if (merging || vars.autoMerge !== false || (before?.process_key === key && before.merge_requested === 1)) reasons.push("it may merge, and a dependency recorded since the backup would be missing: check the PR for prerequisites");
+      if (merging && before?.process_key !== key) reasons.push("its merge stage does not say how many rounds, which human approval and which answers to escalations it was submitted with: check these settings");
       if (ASSESSMENT_WAIT.some((e) => parked.has(e))) reasons.push("it waits for a human assessment that was recorded only in the app");
       if (text(vars.readinessWaitKey) !== null) reasons.push("it waits for a readiness check that was recorded only in the app");
-      lock = await this.missingLock(processId, key, vars, pr.repo);
+      lock = await this.missingLock(processId, key, vars, parked, pr.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
       return reasons;
     });
@@ -342,29 +358,42 @@ class CatchUp {
     const status = livePrStatus(processId, parked);
     const at = this.at();
     const before = await prs(data).get(pr.prKey);
-    const round = int(vars.round) ?? before?.current_round ?? 1;
+    const same = before?.process_key === key;
+    const round = int(vars.round) ?? (same ? before?.current_round : null) ?? 1;
     const facts: Vars = { status: held ? HELD_STATUS : status, process_key: key, current_round: round };
-    if (before && (before.status !== status || before.process_key !== key)) facts.outcome = null;
+    if (before && (before.status !== status || !same)) facts.outcome = null;
     // A merge loop only starts for a converged PR whose merge was requested.
-    if (merging) Object.assign(facts, { converged_at: before?.converged_at ?? at, merge_requested: before?.merge_requested ?? 1 });
+    if (merging) Object.assign(facts, { converged_at: (same ? before?.converged_at : null) ?? at, merge_requested: (same ? before?.merge_requested : null) ?? 1 });
     // A PR that no longer waits for an assessment must not be taken for one that does.
     if (!ASSESSMENT_WAIT.some((e) => parked.has(e)) && readCloserLook(data, pr.prKey)?.phase === "awaiting") retireAssessmentWait(data, pr.prKey, null);
-    if (status === "waiting_review" && before?.status !== status) facts.waiting_since = at;
-    if (status === "waiting_deps" && before?.status !== status) facts.waiting_deps_since = at;
-    await this.upsert("pull_requests", "pr_key", pr.prKey, facts, {
+    if (status === "waiting_review" && (!same || before?.status !== status)) facts.waiting_since = at;
+    if (status === "waiting_deps" && (!same || before?.status !== status)) facts.waiting_deps_since = at;
+    if (!same) {
+      await resetAdjudications(data, pr.prKey);
+      await this.runSettings(pr.prKey, "pr", vars);
+    }
+    const fresh: Vars = {
       repo: pr.repo,
       number: pr.number,
       url: text(vars.prUrl) ?? canonicalPrUrl(pr.repo, pr.number),
-      title: text(vars.title),
+      title: text(vars.title) ?? before?.title ?? null,
       abandon_token: urlToken(vars.abandonUrl) ?? crypto.randomUUID(),
       root_request_key: text(vars.rootRequestKey),
-      max_rounds: int(vars.maxRounds),
       merge_requested: flag(vars.autoMerge),
-      merge_human_approval: flag(vars.humanApproval),
-      auto_resolve_escalations: flag(vars.autoResolveEscalations),
+      // The merge stage does not carry these. Its key is new whether the backup's run went on to it or a later
+      // run did, so the backup's values stay, and the hold tells the operator to check them.
+      ...(merging && before
+        ? {}
+        : {
+            max_rounds: int(vars.maxRounds),
+            merge_human_approval: flag(vars.humanApproval),
+            human_approval_submitted: flag(vars.humanApproval),
+            auto_resolve_escalations: flag(vars.autoResolveEscalations),
+          }),
       custom_instructions: text(vars.customInstructions) === null ? 0 : 1,
       custom_instructions_text: text(vars.customInstructions),
-    });
+    };
+    await this.upsert("pull_requests", "pr_key", pr.prKey, facts, fresh, PRIOR_PR_RUN);
     const waitKey = text(vars.readinessWaitKey);
     if (status === "waiting_review" && waitKey !== null) await armReadinessWait(data, pr.prKey, waitKey);
     await this.declaredDependencies(pr.prKey, vars.dependsOn);
@@ -429,7 +458,7 @@ class CatchUp {
       if (!issue) return ["the live instance carries no readable featureKey"];
       const reasons: string[] = [];
       if ([...parked].some((e) => FEATURE_READINESS.test(e))) reasons.push("it waits for a prerequisite or a readiness check that was recorded only in the app");
-      lock = await this.missingLock("feature", key, vars, issue.repo);
+      lock = await this.missingLock("feature", key, vars, parked, issue.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
       return reasons;
     });
@@ -450,7 +479,18 @@ class CatchUp {
     const status = pr !== null && parkedStatus === "running" ? (vars.converge === true ? "converging" : "opened") : parkedStatus;
     const before = await featureRuns(this.deps.data).get(issue.prKey);
     const held = reasons.length > 0;
-    const facts: Vars = { status: held ? HELD_STATUS : status, process_key: key, pr_key: pr?.prKey ?? before?.pr_key ?? null };
+    const same = before?.process_key === key;
+    if (!same) {
+      // As a dispatch does before it reuses the row: keep what follow-ups of the earlier run's PR need.
+      if (before) {
+        await freezeFollowUpPolicyOntoPr(this.deps.data, issue.prKey, before.pr_key);
+        await recordPriorRunPr(this.deps.data, { ...before, feature_key: issue.prKey });
+        await snapshotPriorEpicMembership(this.deps.data, issue.prKey, before.pr_key, this.at());
+        await this.deps.data.open().exec("DELETE FROM epic_member_runs WHERE feature_key = ?", [issue.prKey]);
+      }
+      await this.runSettings(issue.prKey, "feature", vars);
+    }
+    const facts: Vars = { status: held ? HELD_STATUS : status, process_key: key, pr_key: pr?.prKey ?? (same ? before?.pr_key : null) ?? null };
     await this.upsert("feature_runs", "feature_key", issue.prKey, facts, {
       repo: issue.repo,
       issue_number: issue.number,
@@ -462,7 +502,7 @@ class CatchUp {
       auto_resolve_escalations: flag(vars.autoResolveEscalations),
       custom_instructions: text(vars.customInstructions),
       launched_at: text(vars.launchedAt),
-    });
+    }, PRIOR_FEATURE_RUN);
     if (held) await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumeStatus: status, lock });
   }
 
@@ -483,9 +523,10 @@ class CatchUp {
       return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["the app has no record of it, so it can only be cancelled"], resumeStatus: null });
     }
     const reasons = ["what it recorded in the app since the backup is lost"];
-    const resumeStatus = await this.otherStatus(table, row, vars, await this.parked(key));
+    const parked = await this.parked(key);
+    const resumeStatus = await this.otherStatus(table, row, vars, parked);
     if (resumeStatus === null) reasons.push("it needs those records to go on, so it can only be cancelled");
-    const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, repo) : null;
+    const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, parked, repo) : null;
     if (lock !== null) reasons.push(LOCK_REASON);
     await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumeStatus, lock });
   }
@@ -593,10 +634,12 @@ class CatchUp {
       }
       case "feature_runs": {
         for (const end of FEATURE_ABANDON_ENDS) if (await this.reached(process, end)) return await hold("its run was cancelled or abandoned after the backup");
-        // The poller folds a completed `running` row from its PR; give it both.
-        const pr = deliveredPr(await this.variables(process));
+        // The poller folds a completed `running` row from its PR; give it both. It takes a run without one for
+        // a run that had nothing to do, and one with a PR for a success: neither is known here.
+        const vars = await this.variables(process);
+        const pr = deliveredPr(vars);
+        if (vars.featureStatus === "blocked" || (!pr && !row.pr_key)) return await hold("its run completed without a PR or was blocked, and how it ended was recorded only in the app: check the issue, then cancel this run or submit it again");
         if (row.status !== "running" || (pr && !row.pr_key)) await set("running", "its run completed; the delivery poller settles it", { pr_key: pr?.prKey ?? row.pr_key ?? null, updated_at: at });
-        if (!pr && !row.pr_key) this.note("notRecoverable", table, key, "whether the completed run opened a PR");
         return;
       }
       default:
@@ -630,6 +673,33 @@ class CatchUp {
 
 const LOCK_REASON = "it is past its lock step, but the database does not show its repo lock: check what else runs in the repository";
 
+/** The steps of a run from which it can only go on by asking for its repo lock (again), so it has none to miss (a
+ *  test holds them to the models). A step that is not here counts as past the lock. */
+export const BEFORE_LOCK: Record<string, readonly string[]> = {
+  [PROCESS_ID]: ["pr-claim", "issue-claim-escalation", "pr-claim-wait", "lock-wait", "lock-drain-escalation"],
+  feature: ["readiness-preflight", "issue-claim", "issue-claim-escalation", "claim-wait", "prerequisite-wait", "lock-wait", "lock-drain-escalation"],
+  "plan-fanout": ["readiness-preflight", "issue-claim-call", "lock-wait", "lock-drain-escalation"],
+};
+
+/** What an earlier run left on its row, cleared as a dispatch (`startFeature`) and a reopen (`submitPr`) do. */
+const PRIOR_FEATURE_RUN: Vars = { active_worker: null, lease_until: null, outcome: null, delivery_label: null, acknowledged_at: null, engine_completed_at: null };
+const PRIOR_PR_RUN: Vars = {
+  waiting_since: null,
+  last_review_id: null,
+  last_nudge_at: null,
+  last_round_head: null,
+  last_progress_agent_watermark: null,
+  last_progress_job_key: null,
+  last_progress_result: null,
+  churn_escalated_round: null,
+  termination_reason: null,
+  termination_process_key: null,
+  acknowledged_at: null,
+  outcome: null,
+  converged_at: null,
+  merged_at: null,
+};
+
 /** The end events of a feature run that a human abandoned. */
 export const FEATURE_ABANDON_ENDS = ["EndReadinessAbandoned", "EndClaimCancelled", "EndLockAbandoned"] as const;
 
@@ -657,7 +727,8 @@ const TABLE_OF: Record<string, string> = {
   retro: "plan_conformance",
 };
 
-const tableOf = (processId: string): string | undefined => (processId.startsWith("delivery-graph-") ? "delivery_graph_runs" : TABLE_OF[processId]);
+/** The table that tracks the runs of a process. */
+export const tableOf = (processId: string): string | undefined => (processId.startsWith("delivery-graph-") ? "delivery_graph_runs" : TABLE_OF[processId]);
 
 const KEY_COLUMN: Record<string, string> = {
   pull_requests: "pr_key",

@@ -15,6 +15,7 @@ import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
+import { tableOf } from "../app/restoreCatchUp.ts";
 import { closeCancelledHold, engineSuspension, openHolds, type RestoreHold, resumeHeld, withHold } from "../app/restoreHolds.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
@@ -25,10 +26,17 @@ const NOT_HELD = "no held run with this process instance key";
 
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
+/** The repositories a held run works on. A run without a row is known by the process its hold names: a delivery
+ *  graph spans several repositories, and only the check for graphs finds them all. */
+export async function heldRunRepos(app: AppApi, key: string, holds: readonly Pick<RestoreHold, "process_key" | "process_id">[]): Promise<string[] | undefined> {
+  const table = tableOf(holds.find((h) => h.process_key === key)?.process_id ?? "");
+  return await runRepos(app, key, (await resolveTrackedInstance(app.data, key)) ?? (table === undefined ? null : { table, row: {} }));
+}
+
 /** Why a verified user may not decide about this run: they need write access to every repo it works on. */
-async function denied(app: AppApi, key: string, caller: Caller | undefined) {
+async function denied(app: AppApi, key: string, holds: readonly RestoreHold[], caller: Caller | undefined) {
   if (caller?.kind !== "user") return null;
-  const repos = await runRepos(app, key, (await resolveTrackedInstance(app.data, key)) ?? null);
+  const repos = await heldRunRepos(app, key, holds);
   if (repos === undefined) return { status: 403 as const, body: { error: "Insufficient permissions: could not establish the run's repository to verify write access" } };
   for (const repo of repos) {
     const access = await repoAccess.check(caller, repo);
@@ -81,7 +89,7 @@ export default defineOperation("resolveRestoreHold", async ({ req, body, caller 
   return await withHold(key, async () => {
     const holds = await openHolds(app.data, key);
     if (holds.length === 0) return { status: 404, body: { error: NOT_HELD } };
-    const no = await denied(app, key, caller);
+    const no = await denied(app, key, holds, caller);
     if (no) return no;
     if (action === "resume") {
       const res = await resumeHeld(app.data, app.engine, { rootKey: key, exclusive: field("exclusive") === true, by });

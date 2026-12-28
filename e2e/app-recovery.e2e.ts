@@ -155,15 +155,28 @@ describe("a restored database catches up with the engine (#2041)", () => {
     for (const [table, pk, key] of [
       ["pull_requests", "pr_key", "owner/repo#1"], // asked a question since the backup
       ["pull_requests", "pr_key", "owner/repo#3"], // unchanged
-      ["pull_requests", "pr_key", "owner/repo#4"], // started since
-      ["pull_requests", "pr_key", "owner/repo#5"], // started and asked since
       ["feature_runs", "feature_key", "owner/repo#12"],
-      ["feature_runs", "feature_key", "owner/repo#13"],
     ] as const) {
       const want = row(truth, table, pk, key);
       const got = row(db, table, pk, key);
       assert.ok(want && got, `${table} ${key}`);
       assert.deepEqual({ status: got.status, process_key: got.process_key }, { status: want.status, process_key: want.process_key }, `${table} ${key}`);
+    }
+  });
+
+  // The WASM engine lists only the active elements of a run, not the lock step it has completed. The restored
+  // database has no lock for these runs, and nothing shows that they never took one.
+  test("a run started since the backup is held while its repo lock is unknown", () => {
+    for (const [table, pk, key] of [
+      ["pull_requests", "pr_key", "owner/repo#4"],
+      ["pull_requests", "pr_key", "owner/repo#5"], // also asked a question
+      ["feature_runs", "feature_key", "owner/repo#13"], // also asked a question
+    ] as const) {
+      const run = String(row(truth, table, pk, key)?.process_key);
+      const got = row(db, table, pk, key);
+      assert.deepEqual({ status: got?.status, process_key: got?.process_key }, { status: "held", process_key: run }, key);
+      assert.match(report?.held.find((h) => h.key === run)?.detail ?? "", /repo lock/, key);
+      assert.ok(suspended.has(run), key);
     }
   });
 
@@ -204,12 +217,11 @@ describe("a restored database catches up with the engine (#2041)", () => {
   });
 
   // A run that also ENDED since the backup is covered by e2e/gateway/app-recovery.gateway.ts: finding it
-  // needs start dates, which the WASM engine does not report. So are the repo locks: that engine lists only
-  // the active elements of a run, not the lock steps it has completed.
+  // needs start dates, which the WASM engine does not report.
   test("the catch-up is recorded and runs once", async () => {
     assert.ok(report);
     assert.deepEqual(report.notRecoverable, []);
-    assert.match(describeCatchUp(report).summary, /2 held, 0 not recoverable/);
+    assert.match(describeCatchUp(report).summary, /5 held, 0 not recoverable/);
     assert.equal(row(db, "app_restores", "id", "1")?.report, JSON.stringify(report));
     assert.equal(await catchUpBeforeStart({ host: selectHost({ cwd: APP_ROOT }), engine: app.engine, dbPath: restored, root: APP_ROOT }), null);
   });

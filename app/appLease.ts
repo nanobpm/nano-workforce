@@ -338,7 +338,9 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
       }
       let window = 0;
       // A restart after a crash or a hard stop: same database, same machine, and the process is gone.
-      const ownCrash = seen !== null && history.held(seen.value.holder) && processIsGone(seen.value);
+      // Never for a restored database: its holder ids came with the backup, so they say nothing about this
+      // machine, and another one can have the same host name while its app still runs.
+      const ownCrash = seen !== null && !history.mayTakeOver && history.held(seen.value.holder) && processIsGone(seen.value);
       if (seen && !seen.value.released && !ownCrash) {
         log.info(`app lease: held by ${describe(seen)}; checking whether it is alive`);
         window = Math.max(ttlMs, seen.value.ttlMs);

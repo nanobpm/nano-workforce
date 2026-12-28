@@ -118,6 +118,8 @@ test("a restart after a hard stop does not wait: same database, same machine, pr
   assert.ok((await waitFor({ host: here, pid: process.pid }, history(false, "other"))) >= TTL, "still running");
   assert.ok((await waitFor({ host: "other.example.com", pid: gone }, history(false, "other"))) >= TTL, "another machine");
   assert.ok((await waitFor({ host: here, pid: gone }, history(true))) >= TTL, "another database");
+  // A restored backup brings the old holder's id with it, and another machine can have the same host name.
+  assert.ok((await waitFor({ host: here, pid: gone }, history(true, "other"))) >= TTL, "restored");
 });
 
 test("the longer of the two TTLs counts", async () => {

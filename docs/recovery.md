@@ -73,10 +73,10 @@ It rebuilds only what the engine states plainly, and holds every other run inste
 
 | At the time of the loss | After the restore |
 |---|---|
-| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, even if it started after the backup. It is never marked orphaned |
+| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, if the database shows its repo lock or it has yet to ask for one. A new run of an issue or PR the backup knows takes its own settings, not those of the earlier run. It is never marked orphaned |
 | Open question | Open again with its text, and can be answered. If its run is held, resume that first |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
-| Feature or PR run that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
+| PR run, or feature run with a PR, that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
 | Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
 | Run that started **and** ended since the backup | Reported, not recreated. Its result is on GitHub |
 | Run terminated on the engine since the backup | Marked abandoned: the engine states that plainly |
@@ -100,8 +100,9 @@ These runs are held:
 | A PR run that may merge (auto-merge, or already in the merge stage) | A dependency recorded since the backup would be missing, and it could merge too early |
 | A PR run waiting for a human assessment | The assessment was recorded only in the app |
 | A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
-| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself |
+| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes most runs that started after the backup, unless the engine shows them at a step before the lock |
 | A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
+| A feature run that completed since the backup without a PR, or blocked | The app cannot tell "nothing to do" from "blocked" |
 | A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
 | Every epic, batch, delivery-graph, triage, release-gate and retrospective run | Their tasks, steps and requests are recorded only in the app |
 | Every run of any other kind | What it did since the backup may be missing. One that started after the backup can only be cancelled |
@@ -116,7 +117,7 @@ nwf holds resolve <processInstanceKey> cancel
 ```
 
 - **Resume** once you have checked the reason. For a PR that may merge, look for prerequisites that were added
-  since the backup and wait until they have merged. The run takes its repo lock if that was missing, and goes on
+  since the backup and wait until they have merged. If the reason names settings to check, compare them with what you submitted. The run takes its repo lock if that was missing, and goes on
   from where it stood. Add `--exclusive=true` if it had the repo to itself. If another run holds a lock that excludes
   it, the resume is refused: try again when that run has ended. If a resume fails half-way, for example because the
   engine cannot be reached or does not confirm every process instance of the run, the run stays on the list: resume
@@ -126,7 +127,9 @@ nwf holds resolve <processInstanceKey> cancel
 - Some runs are listed as not resumable: they have already ended, or need records that are gone. Cancel those.
 
 A run leaves the list only when you decide about it, or when the engine reports that it has ended. A run that the
-engine's search merely does not show stays held.
+engine's search merely does not show stays held. If it went on
+and completed on the engine without your decision here, it stays on the list, not resumable, because how it ended is
+not known: check its result, then cancel it.
 
 An exclusive run is resumed only when no other run is active in its repository, including one that has no lock.
 
@@ -146,7 +149,8 @@ The app therefore takes a lease on the engine before it deploys, works or serves
 - **The old machine comes back:** its app exits with `this database is out of date`, even if the new app is
   stopped at that moment. Retire that database. To move back to the old machine on purpose, take a backup of
   the current database and restore it there.
-- **The app is restarted on the same machine:** the next start does not wait, even after a crash.
+- **The app is restarted on the same machine:** the next start does not wait, even after a crash. The first start after
+  a restore does wait, unless the old app released the lease when it stopped.
 
 ### If two apps overlap anyway
 
