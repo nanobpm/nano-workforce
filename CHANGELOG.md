@@ -1,3 +1,9 @@
+## [0.358.2](https://github.com/nanobpm/nano-workforce/compare/v0.358.1...v0.358.2) (2026-12-28)
+
+### Bug Fixes
+
+* **merge:** ignore a cancelled check that is provably not required ([#2065](https://github.com/nanobpm/nano-workforce/issues/2065)) ([63a6ccd](https://github.com/nanobpm/nano-workforce/commit/63a6ccdc1434cb9fa99eca1897b2eb317c5facba))
+
 ## [0.358.1](https://github.com/nanobpm/nano-workforce/compare/v0.358.0...v0.358.1) (2026-12-27)
 
 ### Bug Fixes
