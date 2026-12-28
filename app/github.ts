@@ -1909,7 +1909,7 @@ function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
 /** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
 function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
   if (lastReadyAt === undefined) return {};
-  const { kept, awaited, headRunNames } = splitAtReady(rollup, lastReadyAt, checkKey);
+  const { kept, awaited, headRunNames } = splitAtReady(rollup, lastReadyAt, checkKey, pendingRuns);
   return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited, headRunNames } };
 }
 
@@ -2270,23 +2270,19 @@ export function failingCheckNames(rollup: RollupEntry[]): string[] {
  * run has not yet concluded (a pending run has no failing conclusion, so it would otherwise slip
  * through). */
 export function pendingCheckNames(rollup: RollupEntry[]): string[] {
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const c of latestRunPerCheck(rollup)) {
+  return [...new Set(pendingRuns(rollup).map(checkKey))];
+}
+
+/** The newest run per gate that has not concluded; {@link pendingCheckNames} lists their names. */
+function pendingRuns(rollup: RollupEntry[]): RollupEntry[] {
+  return latestRunPerCheck(rollup).filter((c) => {
     const status = (c.status || "").toUpperCase();
-    const name = checkKey(c);
-    const pending =
-      status !== ""
-        ? // CheckRun: anything other than COMPLETED is still running/queued.
-          status !== "COMPLETED"
-        : // Legacy StatusContext: PENDING/EXPECTED are not-yet-concluded.
-          (c.state || "").toUpperCase() === "PENDING" || (c.state || "").toUpperCase() === "EXPECTED";
-    if (pending && !seen.has(name)) {
-      seen.add(name);
-      names.push(name);
-    }
-  }
-  return names;
+    // CheckRun: anything other than COMPLETED is still running/queued.
+    if (status !== "") return status !== "COMPLETED";
+    // Legacy StatusContext: PENDING/EXPECTED are not-yet-concluded.
+    const state = (c.state || "").toUpperCase();
+    return state === "PENDING" || state === "EXPECTED";
+  });
 }
 
 /** Names of every head check present, regardless of state. Covers both the CheckRun shape

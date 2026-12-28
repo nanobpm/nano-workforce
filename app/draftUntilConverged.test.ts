@@ -9,6 +9,7 @@ import { classifyMergeability, outstandingRequiredChecks, type PrState, prStateF
 import { DEFAULT_MERGE_PROTOCOL, freshHeadRunAction, headRunPresenceCount, type MergeProtocol, parseMergeProtocol } from "./mergeProtocol.ts";
 import { routeConvergedDraft } from "./mergeStage.ts";
 import { parseSnapshot } from "./prSnapshot.ts";
+import { headCiGreen } from "./rebaseReviewCarry.ts";
 
 const BUILD = { name: "build", acceptedConclusions: ["success", "skipped"] };
 const OFF: MergeProtocol = { ...DEFAULT_MERGE_PROTOCOL, requiredChecks: [BUILD], freshHeadRun: "ready" };
@@ -340,4 +341,31 @@ test("auto-accept leaves a ready head with no pull-request run to the merge gate
   assertEquals(requiredChecksGate(await state([]), { ...strict, draftUntilConverged: undefined })?.failingChecks, 1);
   assertEquals(requiredChecksGate(await state([{ conclusion: null }]), strict)?.failingChecks, 1);
   assertEquals(requiredChecksGate(await state([{ event: "push", conclusion: "FAILURE" }]), strict)?.failingChecks, 1);
+});
+
+test("without a required list, a post-ready pull-request run counts only once it has finished", async () => {
+  const open: MergeProtocol = { ...ON, requiredChecks: [] };
+  const byGithub: MergeProtocol = { ...open, githubRequiredChecks: [{ name: "build", appId: 1 }] };
+  const skipped: Run = { conclusion: "SKIPPED", createdAt: BEFORE, appId: 1 };
+  const running: Run = { conclusion: null, appId: 1 };
+  for (const merge of ["UNSTABLE", "CLEAN"]) {
+    for (const runs of [[skipped, running], [running]]) {
+      for (const protocol of [open, byGithub]) {
+        const st = await state(runs, { merge });
+        assertEquals(classifyMergeability(st, protocol), "waiting", merge);
+        assertEquals(outstandingRequiredChecks(st, protocol), ["build"]);
+        assertEquals(headCiGreen(st, "h1", protocol), false, "nor at the landing re-check");
+      }
+      assertEquals(classifyMergeability(await state(runs, { merge }), { ...open, draftUntilConverged: undefined }), "ready", "unchanged without the key");
+    }
+  }
+  // Between two dependent jobs, every reported job is complete but the workflow run is not.
+  const between = await state([skipped, { appId: 1, running: true }]);
+  assertEquals(classifyMergeability(between, open), "waiting");
+  assertEquals(classifyMergeability(between, byGithub), "ready", "a named required check needs only its own job");
+  assertEquals(classifyMergeability(between, ON), "ready");
+  // Finished, or running for something other than the pull request.
+  assertEquals(classifyMergeability(await state([skipped, { appId: 1 }]), open), "ready");
+  assertEquals(classifyMergeability(await state([{}, { name: "deploy", event: "push", conclusion: null, running: true }], { merge: "UNSTABLE" }), open), "ready");
+  assertEquals(classifyMergeability(await state([{ appId: 1 }, { name: "optional", conclusion: null }], { merge: "UNSTABLE" }), byGithub), "ready");
 });

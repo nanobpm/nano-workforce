@@ -26,9 +26,12 @@ export interface DatedRun {
   /** `checkSuite.createdAt`: when the workflow run was TRIGGERED. A rerun keeps its suite, and with it
    * the draft-era event payload, so this (not `startedAt`) tells which PR state the run saw. */
   suiteCreatedAt?: string;
+  /** The status of the whole workflow run; between two dependent jobs it is unfinished though every reported job
+   * is complete. */
+  runStatus?: string;
 }
 
-/** A check gate with no pull-request run that counts yet. */
+/** A check gate with no finished pull-request run that counts yet. */
 export interface AwaitedGate {
   name: string;
   appId?: number;
@@ -37,7 +40,7 @@ export interface AwaitedGate {
   otherEventOnly?: boolean;
 }
 
-/** Awaited when the head has no pull-request run at all. It matches no check name, so it counts only for a repo
+/** Awaited when the head has no pull-request run at all, or one still between two jobs. It matches no check name, so it counts only for a repo
  * that names no required checks; a named check with no run already waits as absent. */
 const ANY_PR_RUN: AwaitedGate = { name: "pull-request CI" };
 
@@ -92,12 +95,15 @@ export function isPreReadyRun(run: DatedRun, lastReadyAt: string | null): boolea
 /** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run of a known event counts). `awaited`
  * are the draft-era gates with no post-ready run of the same name, event and app, plus the gates that ran only
  * for another event (push), which never stands in for the pull-request run. The latter also covers a new head,
- * which has no draft-era run to remember the gate by. `headRunNames` are the checks the pull request's own CI
+ * which has no draft-era run to remember the gate by. A post-ready pull-request run is awaited until it has
+ * finished: GitHub calls a PR mergeable while a check it doesn't require is still running. `unfinished` picks the
+ * runs still in flight. `headRunNames` are the checks the pull request's own CI
  * has reported on this head, before or after the transition. */
 export function splitAtReady<R extends DatedRun>(
   runs: R[],
   lastReadyAt: string | null,
   nameOf: (run: R) => string,
+  unfinished: (runs: R[]) => R[],
 ): { kept: R[]; awaited: AwaitedGate[]; headRunNames: string[] } {
   const preReady = (r: R): boolean => isPreReadyRun(r, lastReadyAt);
   const gateOf = (r: R): AwaitedGate => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) });
@@ -112,8 +118,10 @@ export function splitAtReady<R extends DatedRun>(
     .filter((r) => isOtherEventRun(r) && !own.some((k) => nameOf(k) === nameOf(r) && agree(k.appId, r.appId)))
     .map((r) => ({ ...gateOf(r), otherEventOnly: true }));
   const headRunNames = [...new Set(runs.filter((r) => !isOtherEventRun(r)).map(nameOf))];
-  const noRun = replacements.length === 0 && draftEra.length === 0 ? [ANY_PR_RUN] : [];
-  return { kept, awaited: [...draftEra, ...otherEvent, ...noRun], headRunNames };
+  const inFlight = unfinished(replacements).map(gateOf);
+  const betweenJobs = inFlight.length === 0 && replacements.some((r) => (r.runStatus ?? "COMPLETED").toUpperCase() !== "COMPLETED");
+  const noRun = (replacements.length === 0 && draftEra.length === 0) || betweenJobs ? [ANY_PR_RUN] : [];
+  return { kept, awaited: [...draftEra, ...otherEvent, ...inFlight, ...noRun], headRunNames };
 }
 
 /** Pure: the state the merge gate judges. For a repo without the policy, and for a draft, it is `s` itself.
@@ -127,7 +135,7 @@ export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: Merg
   return { ...s, ...checks };
 }
 
-/** Pure: the checks whose post-ready pull-request run is still missing. Only the required ones count when the repo (or
+/** Pure: the checks whose post-ready pull-request run is still missing or running. Only the required ones count when the repo (or
  * GitHub) names them; with no such list every check that ran on the draft is expected to run again, and a head
  * with no pull-request run at all is untested. */
 export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
