@@ -18,11 +18,10 @@
 // The debt is a row in `app_restores` with no `caught_up_at`. An engine read that fails throws: the row
 // stays owed and the app must not start on data it could not check. Every step is safe to repeat.
 import type { DataLayer, EngineClient, HostContext, ProcessInstanceSnapshot, UserTaskSummary } from "@nanobpm/urban";
-import { createUrbanApp, paginate } from "@nanobpm/urban/runtime";
+import { createUrbanApp } from "@nanobpm/urban/runtime";
 import { resetAdjudications } from "./adjudications.ts";
 import { recordAutoResolveEscalationsSource } from "./autoResolveEscalations.ts";
 import { readCloserLook, retireAssessmentWait } from "./closerLook.ts";
-import { fetchFullVariableValue } from "./engineVariable.ts";
 import { featureEscalations, featureRuns, recordFeatureEscalation, snapshotPriorEpicMembership } from "./feature.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { classifyPrLiveness, fetchPrState } from "./github.ts";
@@ -31,9 +30,10 @@ import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
 import { isCoveredByFeatureLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
-import { engineSuspension, recordHold, rootsOf, type SetSuspension, searchInstances, suspendAll, treeOf } from "./restoreHolds.ts";
+import { deliveredPr, engineReadsCurrent, engineSuspension, processVariables, recordHold, rootsOf, type SetSuspension, searchInstances, suspendAll, treeOf } from "./restoreHolds.ts";
 import { restorePending } from "./restoreSwitch.ts";
 import { asSource, recordRunAgentSla } from "./runAgentSla.ts";
+import { serialTx } from "./serialTx.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 
 export interface CatchUpItem {
@@ -60,6 +60,8 @@ export interface CatchUpDeps {
   engine: Pick<EngineClient, "searchProcessInstancesPage" | "searchElementInstances" | "searchVariablesPage" | "openUserTasks">;
   /** Suspends the runs that are held. */
   suspension?: SetSuspension;
+  /** Waits until the engine's reads show everything that happened before. */
+  readsCurrent?: () => Promise<void>;
   /** GitHub's view of a PR whose run ended while the app was away. */
   prLiveness?: (repo: string, number: number) => Promise<PrLiveness>;
   /** The full value of a variable the engine's search clipped. */
@@ -79,8 +81,6 @@ const int = (v: unknown): number | null => (typeof v === "number" && Number.isIn
 const repoOf = (v: unknown): string | null => (text(v)?.match(/^[^/\s#]+\/[^/\s#]+$/) ? text(v) : null);
 const flag = (v: unknown): number => (v === true ? 1 : 0);
 const record = (v: unknown): Vars => (typeof v === "object" && v !== null && !Array.isArray(v) ? { ...v } : {});
-/** The PR a feature run delivered. `record-feature` returns a PR it recovered itself as `prKey`. */
-const deliveredPr = (vars: Vars): ReturnType<typeof parsePr> => parsePr(vars.prKey) ?? parsePr(vars.pr);
 /** The key a run takes its repo lock under. */
 const lockKeyOf = (vars: Vars): string | null => lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
 /** The capability token in one of the URLs an agent was handed, so the rebuilt row keeps honouring it. */
@@ -130,15 +130,18 @@ async function owedRestores(data: DataLayer): Promise<{ id: number; backup_at: s
 export async function catchUpAfterRestore(deps: CatchUpDeps): Promise<CatchUpReport | null> {
   const owed = await owedRestores(deps.data);
   if (owed.length === 0) return null;
+  await (deps.readsCurrent ?? engineReadsCurrent)();
   const run = new CatchUp(deps, owed[0].backup_at);
   const report = await run.run();
-  // Before the debt is settled: a PR that is not on this list is started again as soon as the switch is cleared.
-  for (const item of report.notRecoverable.filter((i) => i.table === "pull_requests")) {
-    await deps.data.open().exec("INSERT OR IGNORE INTO restore_lost_prs (pr_key) VALUES (?)", [item.key]);
-  }
-  await deps.data
-    .open()
-    .exec("UPDATE app_restores SET caught_up_at = ?, report = ? WHERE caught_up_at IS NULL", [run.at(), JSON.stringify(report)]);
+  // In one step: a row that is closed here is not looked at again, so a catch-up cut short must not leave one closed
+  // without its report and its place on the lost list. A PR missing there is started again once the switch is cleared.
+  await serialTx(deps.data.open(), async (q) => {
+    for (const { sql, params } of run.closures) await q.exec(sql, params);
+    for (const item of report.notRecoverable.filter((i) => i.table === "pull_requests")) {
+      await q.exec("INSERT OR IGNORE INTO restore_lost_prs (pr_key) VALUES (?)", [item.key]);
+    }
+    await q.exec("UPDATE app_restores SET caught_up_at = ?, report = ? WHERE caught_up_at IS NULL", [run.at(), JSON.stringify(report)]);
+  });
   return report;
 }
 
@@ -148,6 +151,8 @@ class CatchUp {
   private live = new Map<string, ProcessInstanceSnapshot>();
   /** The live instances the backup cannot know. */
   private startedSince = new Set<string>();
+  /** The rows without a run to close, written together with the report. */
+  readonly closures: { sql: string; params: (string | number)[] }[] = [];
 
   private readonly deps: CatchUpDeps;
   private readonly backupAt: string;
@@ -171,7 +176,9 @@ class CatchUp {
     // A decision made before the backup says nothing about the run now. An undecided hold stays: its run is suspended,
     // also when the search does not show it.
     await this.deps.data.open().exec("DELETE FROM restore_holds WHERE resolution IS NOT NULL");
-    this.live = await suspendAll(this.deps.engine, this.deps.suspension ?? engineSuspension);
+    // The runs the backup knows are suspended by key, so none of them counts as over because a search missed it.
+    const known = (await this.activeRows()).flatMap(({ keyField, rows }) => rows.map((r) => String(r[keyField] ?? "")).filter((k) => k !== ""));
+    this.live = await suspendAll(this.deps.engine, this.deps.suspension ?? engineSuspension, known);
     for (const state of ["ACTIVE", "SUSPENDED"]) {
       for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } })) this.startedSince.add(i.processInstanceKey);
     }
@@ -191,21 +198,8 @@ class CatchUp {
     return this.report;
   }
 
-  /** The instance's own (process-scope) variables, with clipped values read in full. */
   private async variables(key: string): Promise<Vars> {
-    const out: Vars = {};
-    const filter = { processInstanceKey: key, scopeKey: key };
-    for await (const v of paginate((page) => this.deps.engine.searchVariablesPage({ filter, ...(page ? { page } : {}) }))) {
-      const raw = v.isTruncated ? await (this.deps.fullVariable ?? fetchFullVariableValue)(v.variableKey) : v.value;
-      // Rebuilding from half a plan would be worse than not starting: the catch-up stays owed.
-      if (raw === undefined) throw new Error(`could not read the variable ${v.name} of process instance ${key}`);
-      try {
-        out[v.name] = JSON.parse(raw);
-      } catch {
-        out[v.name] = raw;
-      }
-    }
-    return out;
+    return await processVariables(this.deps.engine, key, this.deps.fullVariable);
   }
 
   private async parked(key: string): Promise<Set<string>> {
@@ -520,19 +514,28 @@ class CatchUp {
     }
   }
 
+  /** The rows of each table that look active. */
+  private async activeRows(): Promise<{ table: string; keyField: string; statusField: string; rows: Vars[] }[]> {
+    const out: { table: string; keyField: string; statusField: string; rows: Vars[] }[] = [];
+    for (const { table, keyField, activeStatuses } of engineBackedBindings()) {
+      if (table === "delivery_units") continue; // a projection, kept by triggers on the other tables
+      const statusField = baseStatusFieldFor(table);
+      const active = activeStatuses ?? [];
+      const rows = await this.deps.data
+        .open()
+        .query<Vars>(`SELECT rowid AS _row, * FROM "${table}" WHERE "${statusField}" IN (${active.map(() => "?").join(", ")})`, [...active]);
+      out.push({ table, keyField, statusField, rows });
+    }
+    return out;
+  }
+
   /** Settle EVERY row that still looks active although no live instance has it: finish what plainly completed, and
    *  hold the rest. No active row is skipped, because a poller would take it for a start to make up for. */
   private async finishEndedRows(): Promise<void> {
     const { data } = this.deps;
-    for (const b of engineBackedBindings()) {
-      if (b.table === "delivery_units") continue; // a projection, kept by triggers on the tables above
-      const statusField = baseStatusFieldFor(b.table);
-      const active = b.activeStatuses ?? [];
-      const rows = await data
-        .open()
-        .query<Vars>(`SELECT rowid AS _row, * FROM "${b.table}" WHERE "${statusField}" IN (${active.map(() => "?").join(", ")})`, [...active]);
+    for (const { statusField, rows, ...b } of await this.activeRows()) {
       const keyless = (r: Vars) => (r[b.keyField] ?? "") === "";
-      for (const row of rows.filter(keyless)) await this.settleKeyless(b.table, statusField, row);
+      for (const row of rows.filter(keyless)) this.settleKeyless(b.table, statusField, row);
       const ended = rows.filter((r) => !keyless(r) && !this.live.has(String(r[b.keyField])));
       for (let n = 0; n < ended.length; n += 100) {
         const chunk = ended.slice(n, n + 100);
@@ -554,9 +557,9 @@ class CatchUp {
 
   /** The backup caught this row between its insert and the start of its run. No live run has claimed it, and there
    *  is no instance to hold: it ends here, and only the operator starts it again. */
-  private async settleKeyless(table: string, statusField: string, row: Vars): Promise<void> {
+  private settleKeyless(table: string, statusField: string, row: Vars): void {
     const status = trackingBindingFor(table).onTerminated?.set?.[statusField] ?? "abandoned";
-    await this.deps.data.open().exec(`UPDATE "${table}" SET "${statusField}" = ? WHERE rowid = ?`, [status, row._row]);
+    this.closures.push({ sql: `UPDATE "${table}" SET "${statusField}" = ? WHERE rowid = ?`, params: [String(status), Number(row._row)] });
     this.note("notRecoverable", table, String(row[keyColumn(table)] ?? row._row), `${String(row[statusField])} -> ${status}: the backup was made while its run was being started, and no live run has it: submit it again if you still want it`);
   }
 
@@ -564,7 +567,6 @@ class CatchUp {
   private async holdEnded(table: string, row: Vars, reason: string): Promise<void> {
     const process = String(row[keyFieldFor(table)]);
     const key = String(row[keyColumn(table)] ?? row._row);
-    // Were it live after all, app/restoreHolds.ts suspends it by this key.
     await recordHold(this.deps.data, { root_key: process, process_id: "", table_name: table, row_key: key, repo: null, lock_run_key: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: this.at() });
     this.note("held", table, process, `${key}: ${reason}`);
   }
@@ -721,7 +723,7 @@ export function keepOpen(engine: EngineClient): EngineClient {
 
 /** The boot step (`main.ts`): catch up on a data-only mount of the app, which migrates the database but
  *  deploys nothing, activates no job and serves nothing. */
-export async function catchUpBeforeStart(opts: { host: HostContext; engine: EngineClient; dbPath: string; root?: string; suspension?: SetSuspension }): Promise<CatchUpReport | null> {
+export async function catchUpBeforeStart(opts: { host: HostContext; engine: EngineClient; dbPath: string; root?: string; suspension?: SetSuspension; readsCurrent?: () => Promise<void> }): Promise<CatchUpReport | null> {
   if (!restorePending(opts.dbPath)) return null;
   const app = await createUrbanApp({
     host: opts.host,
@@ -732,7 +734,7 @@ export async function catchUpBeforeStart(opts: { host: HostContext; engine: Engi
   await app.start();
   try {
     if (!app.data) throw new Error("the catch-up after a restore needs the app database, but the app has none");
-    return await catchUpAfterRestore({ data: app.data, engine: opts.engine, suspension: opts.suspension });
+    return await catchUpAfterRestore({ data: app.data, engine: opts.engine, suspension: opts.suspension, readsCurrent: opts.readsCurrent });
   } finally {
     await app.stop();
   }

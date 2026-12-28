@@ -122,7 +122,11 @@ describe("a restored database catches up with the engine (#2041)", () => {
       engine: withSuspension(app.engine, suspended),
       dbPath: restored,
       root: APP_ROOT,
+      readsCurrent: () => Promise.resolve(), // the WASM engine's reads are never behind
       suspension: async (key, action) => {
+        // As the engine answers: it has no live instance with the key of a run that ended.
+        const { items } = await app.engine.searchProcessInstancesPage({ filter: { processInstanceKeys: [key] } });
+        if (items[0]?.state !== "ACTIVE") return false;
         if (action === "suspension") suspended.add(key);
         else suspended.delete(key);
         return true;

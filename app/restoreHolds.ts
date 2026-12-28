@@ -5,20 +5,29 @@
 // already works on is revoked, which ends that agent. `restore_holds` has one row per run, with what the operator
 // needs to decide and what a resume needs to do. The app's own rows keep their true status: nothing acts on them.
 //
+// The engine's reads can be out of date, so none of them proves on its own that a run is over or that no agent holds a
+// job. Its answers to commands do: a suspension says whether the run is live, and a refused revocation that a job has no
+// lease. The reads follow the journal of a partition in order, so once they show the effect of a command, they also show
+// everything from before it. The app lists runs and jobs only after such a command.
+//
 // Only the operator ends a hold, by resuming or cancelling the run (operations/resolveRestoreHold.ts).
+import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient, ProcessInstanceSnapshot } from "@nanobpm/urban";
 import { paginate } from "@nanobpm/urban/runtime";
 import { engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
+import { fetchFullVariableValue } from "./engineVariable.ts";
 import { baseStatusFieldFor, trackingBindingFor } from "./instanceTracking.ts";
+import { parsePr } from "./prParse.ts";
 import { resumeRepoLock } from "./repoLockStore.ts";
 import { serialTx } from "./serialTx.ts";
+import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 
 export type SuspensionAction = "suspension" | "resumption";
 /** Bring one instance into this state; no error when it is in it already. False when the engine has no live
  *  instance with this key. */
 export type SetSuspension = (processInstanceKey: string, action: SuspensionAction) => Promise<boolean>;
-export type HoldEngine = Pick<EngineClient, "searchProcessInstancesPage">;
+export type HoldEngine = Pick<EngineClient, "searchProcessInstancesPage" | "searchVariablesPage">;
 
 export interface RestoreHold {
   root_key: string;
@@ -38,6 +47,47 @@ export interface RestoreHold {
 
 const engineBase = (): string => resolveEngineAddress().restAddress.replace(/\/+$/, "");
 
+/** Wait until the engine's reads show everything from before this call, runs the backup cannot know included: write a
+ *  marker, and wait until it can be read. With several partitions it only speaks for its own, and an engine without
+ *  cluster variables has none (docs/recovery.md, "What the recovery guarantees"). */
+export async function engineReadsCurrent(): Promise<void> {
+  const name = `nwf_restore_read_${randomUUID()}`;
+  const call = (method: string, path: string, body?: unknown) =>
+    engineFetch(`${engineBase()}/cluster-variables/global${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  const created = await call("POST", "", { name, value: "1" });
+  if (created.status === 404) return;
+  if (!created.ok) throw new Error(`the engine did not take the read marker: HTTP ${created.status}`);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (attempt > 0) await new Promise<void>((r) => setTimeout(r, 250));
+    const res = await call("GET", `/${name}`);
+    if (res.ok) {
+      await call("DELETE", `/${name}`).catch(() => {}); // only tidies up
+      return;
+    }
+    if (res.status !== 404) throw new Error(`the engine did not show the read marker: HTTP ${res.status}`);
+  }
+  throw new Error("the engine's reads are behind, so they may not show every live run: start the app again in a moment");
+}
+
+/** Wait until the engine's reads show the suspension. False when they show that the instance has ended. */
+async function suspensionShown(key: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if (attempt > 0) await new Promise<void>((r) => setTimeout(r, 250));
+    const res = await engineFetch(`${engineBase()}/process-instances/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(10_000) });
+    if (res.status === 404) continue; // not visible yet
+    if (!res.ok) throw new Error(`the engine did not show process instance ${key}: HTTP ${res.status}`);
+    const { state }: { state?: string } = await res.json();
+    if (state === "SUSPENDED") return true;
+    if (state === "COMPLETED" || state === "TERMINATED") return false;
+  }
+  throw new Error(`the engine's reads do not show the suspension of process instance ${key}: try again in a moment`);
+}
+
 /** Take the jobs of a suspended instance away from the agents that hold them. A suspension alone does not: the
  *  engine goes on renewing a lease, and the agent could still push. Without a lease the renewal is refused for
  *  good, so the worker stops the agent; the job is handed out again once the run is resumed. Every job is revoked:
@@ -51,16 +101,26 @@ async function revokeLeases(key: string): Promise<void> {
   });
   if (!res.ok) throw new Error(`the engine did not list the jobs of process instance ${key}: HTTP ${res.status}`);
   const body: { items?: { jobKey: string }[] } = await res.json();
-  for (const job of body.items ?? []) {
-    const revoked = await engineFetch(`${engineBase()}/jobs/${encodeURIComponent(job.jobKey)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ changeset: { timeout: 0 } }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    // Refused: the job has ended, or has no lease.
-    if (!revoked.ok && ![400, 404, 409].includes(revoked.status)) throw new Error(`the engine did not revoke the lease of job ${job.jobKey}: HTTP ${revoked.status}`);
+  let leased = (body.items ?? []).map((j) => j.jobKey);
+  // An accepted revocation proves nothing yet: the lease ends at the engine's next expiry check, and an agent can still
+  // renew it before that. The engine's refusal is the proof, because only a job without a lease is refused.
+  for (let attempt = 0; attempt < 40 && leased.length > 0; attempt++) {
+    if (attempt > 0) await new Promise<void>((r) => setTimeout(r, 250));
+    const accepted: string[] = [];
+    for (const job of leased) {
+      const revoked = await engineFetch(`${engineBase()}/jobs/${encodeURIComponent(job)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ changeset: { timeout: 0 } }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (revoked.ok) accepted.push(job);
+      // Refused: the job has ended, or has no lease.
+      else if (![400, 404, 409].includes(revoked.status)) throw new Error(`the engine did not revoke the lease of job ${job}: HTTP ${revoked.status}`);
+    }
+    leased = accepted;
   }
+  if (leased.length > 0) throw new Error(`the engine still lets an agent hold job ${leased[0]} of process instance ${key}: try again in a moment`);
 }
 
 /** The engine's own suspend and resume, which the urban client does not expose. A suspension also revokes the
@@ -71,7 +131,10 @@ export const engineSuspension: SetSuspension = async (key, action) => {
   // Refused because of the state it is in: already suspended, or already running. Our own reads of that state
   // can be out of date, so this answer is what counts.
   if (!res.ok && res.status !== 409) throw new Error(`the engine refused the ${action} of process instance ${key}: HTTP ${res.status}`);
-  if (action === "suspension") await revokeLeases(key);
+  if (action === "suspension") {
+    if (!(await suspensionShown(key))) return false;
+    await revokeLeases(key);
+  }
   return true;
 };
 
@@ -80,6 +143,26 @@ export async function searchInstances(engine: HoldEngine, filter: Record<string,
   for await (const i of paginate((page) => engine.searchProcessInstancesPage({ filter, ...(page ? { page } : {}) }))) out.push(i);
   return out;
 }
+
+/** The instance's own (process-scope) variables, with clipped values read in full. */
+export async function processVariables(engine: HoldEngine, key: string, fullVariable: (variableKey: string) => Promise<string | undefined> = fetchFullVariableValue): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const filter = { processInstanceKey: key, scopeKey: key };
+  for await (const v of paginate((page) => engine.searchVariablesPage({ filter, ...(page ? { page } : {}) }))) {
+    const raw = v.isTruncated ? await fullVariable(v.variableKey) : v.value;
+    // Going on with half of what the run knows would be worse than stopping here.
+    if (raw === undefined) throw new Error(`could not read the variable ${v.name} of process instance ${key}`);
+    try {
+      out[v.name] = JSON.parse(raw);
+    } catch {
+      out[v.name] = raw;
+    }
+  }
+  return out;
+}
+
+/** The PR a feature run delivered. `record-feature` returns a PR it recovered itself as `prKey`. */
+export const deliveredPr = (vars: Record<string, unknown>): ReturnType<typeof parsePr> => parsePr(vars.prKey) ?? parsePr(vars.pr);
 
 /** Every instance that has not ended, suspended ones included. */
 export async function liveInstances(engine: HoldEngine): Promise<Map<string, ProcessInstanceSnapshot>> {
@@ -104,16 +187,21 @@ export const rootsOf = (live: ReadonlyMap<string, ProcessInstanceSnapshot>): str
 export const treeOf = (live: ReadonlyMap<string, ProcessInstanceSnapshot>, root: string): ProcessInstanceSnapshot[] =>
   [...live.values()].filter((i) => rootOf(live, i.processInstanceKey) === root);
 
-/** Suspend everything that is live, and the children a run was only just starting. Returns what is live. */
-export async function suspendAll(engine: HoldEngine, setSuspension: SetSuspension): Promise<Map<string, ProcessInstanceSnapshot>> {
+/** Suspend everything that is live, and the children a run was only just starting. Returns what is live. `known` are
+ *  runs that may be live although the search does not show them: they are suspended by key all the same. */
+export async function suspendAll(engine: HoldEngine, setSuspension: SetSuspension, known: readonly string[] = []): Promise<Map<string, ProcessInstanceSnapshot>> {
   const all = new Map<string, ProcessInstanceSnapshot>();
   const done = new Set<string>();
   const ended = new Set<string>();
   for (let round = 0; round < 10; round++) {
     // Kept from round to round: a search may not show an instance whose state has just changed.
     for (const [key, i] of await liveInstances(engine)) all.set(key, i);
-    const keys = [...new Set([...rootsOf(all), ...all.keys()])].filter((k) => !done.has(k));
-    if (keys.length === 0) return new Map([...all].filter(([k]) => !ended.has(k)));
+    const keys = [...new Set([...rootsOf(all), ...all.keys(), ...known])].filter((k) => !done.has(k));
+    if (keys.length === 0) {
+      const unseen = [...done].find((k) => !ended.has(k) && !all.has(k));
+      if (unseen !== undefined) throw new Error(`process instance ${unseen} is live, but the engine's searches do not show it: start the app again in a moment`);
+      return new Map([...all].filter(([k]) => !ended.has(k)));
+    }
     for (const key of keys) {
       if (!(await setSuspension(key, "suspension"))) ended.add(key);
       done.add(key);
@@ -170,6 +258,16 @@ const instancesOf = (h: RestoreHold): string[] => {
   return Array.isArray(keys) ? keys.map(String) : [];
 };
 
+/** The PR that a run found after the catch-up works on, or delivered without a run of its own. Cancelling the run puts
+ *  it on the lost list. */
+async function prOfFoundRun(data: DataLayer, engine: HoldEngine, processId: string, key: string): Promise<string | null> {
+  const drivesPr = processId === PROCESS_ID || processId === MERGE_PROCESS_ID;
+  if (!drivesPr && processId !== "feature") return null;
+  const pr = deliveredPr(await processVariables(engine, key))?.prKey ?? null;
+  if (pr === null || drivesPr) return pr;
+  return (await data.open().query("SELECT 1 FROM pull_requests WHERE pr_key = ? COLLATE NOCASE", [pr])).length > 0 ? null : pr;
+}
+
 /** Keep every undecided run suspended, and hold a live run that has no hold: the engine's searches can be out of
  *  date, so the catch-up may have missed it. Runs while restore-pending is set, and once more before it ends. */
 export async function enforceHolds(data: DataLayer, engine: HoldEngine, setSuspension: SetSuspension = engineSuspension): Promise<void> {
@@ -178,7 +276,11 @@ export async function enforceHolds(data: DataLayer, engine: HoldEngine, setSuspe
   for (const root of rootsOf(live)) {
     if (known.has(root)) continue;
     const reason = "it was found live after the catch-up, so the app does not know what it lost: it can only be cancelled";
-    await recordHold(data, { root_key: root, process_id: live.get(root)?.processDefinitionId ?? "", table_name: "", row_key: null, repo: null, lock_run_key: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: new Date().toISOString() });
+    const processId = live.get(root)?.processDefinitionId ?? "";
+    // Suspended first, so that its variables are up to date. Cut short here, the next pass finds it again.
+    await setSuspension(root, "suspension");
+    const pr = await prOfFoundRun(data, engine, processId, root);
+    await recordHold(data, { root_key: root, process_id: processId, table_name: "", row_key: pr, repo: null, lock_run_key: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: new Date().toISOString() });
   }
   for (const { root_key: root } of await openHolds(data)) {
     // In turn with the operator's decision: a suspension sent beside a resume could land after it.
@@ -264,6 +366,8 @@ export async function closeCancelledHold(data: DataLayer, hold: RestoreHold, by:
       await q.exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [hold.row_key]);
       await q.exec("INSERT OR IGNORE INTO restore_lost_prs (pr_key) VALUES (?)", [hold.row_key]);
     });
+  } else if (hold.row_key !== null) {
+    await serialTx(data.open(), (q) => q.exec("INSERT OR IGNORE INTO restore_lost_prs (pr_key) VALUES (?)", [hold.row_key]));
   }
   await settle(data, hold.root_key, "cancelled", by);
 }

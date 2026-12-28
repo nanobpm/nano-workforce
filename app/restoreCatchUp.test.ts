@@ -10,7 +10,10 @@ import { readCloserLook, writeCloserLook } from "./closerLook.ts";
 import { serialTx } from "./serialTx.ts";
 import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, livePrStatus } from "./restoreCatchUp.ts";
-import { closeCancelledHold, endRestore, engineSuspension, enforceHolds, type HoldEngine, heldRuns, openHold, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
+import { closeCancelledHold, endRestore, enforceHolds, engineReadsCurrent, engineSuspension, heldRuns, type HoldEngine, openHold, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
+
+/** These fake engines are never behind, unless a test says so. */
+const readsCurrent = (): Promise<void> => Promise.resolve();
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
 
@@ -75,7 +78,7 @@ const suspender =
   };
 
 async function catchUp(data: DataLayer, instances: FakeInstance[], more: Partial<CatchUpDeps> = {}): Promise<CatchUpReport> {
-  const report = await catchUpAfterRestore({ data, engine: fakeEngine(instances), suspension: suspender(instances), prLiveness: async () => "open", ...more });
+  const report = await catchUpAfterRestore({ data, readsCurrent, engine: fakeEngine(instances), suspension: suspender(instances), prLiveness: async () => "open", ...more });
   assert.ok(report);
   return report;
 }
@@ -117,6 +120,7 @@ test("runs that began and ended since the backup are reported; one the backup kn
   const { data, raw } = restored();
   seedPr(raw, 1, "converged");
   const report = await catchUpAfterRestore({
+    readsCurrent,
     data,
     engine: fakeEngine([
       { key: "1", process: "convergence-loop", state: "COMPLETED", startDate: "2025-12-31T23:59:00.000Z", vars: { prKey: "owner/repo#1" } },
@@ -144,15 +148,15 @@ test("a run that is lost is reported although an earlier or unrelated run has th
 test("a clipped variable is read in full; what cannot be read stops the start and keeps the debt", async () => {
   const { data, raw } = restored();
   const engine = fakeEngine([{ key: "1", process: "convergence-loop", vars: { prKey: "owner/repo#1", autoMerge: false }, at: ["round"] }], ["prKey"]);
-  await assert.rejects(catchUpAfterRestore({ data, engine, suspension: async () => true, fullVariable: async () => undefined }), /could not read the variable prKey of process instance 1/);
+  await assert.rejects(catchUpAfterRestore({ data, readsCurrent, engine, suspension: async () => true, fullVariable: async () => undefined }), /could not read the variable prKey of process instance 1/);
   assert.equal(owed(raw), 1);
   assert.equal(statusOf(raw, 1), undefined);
 
-  await assert.rejects(catchUpAfterRestore({ data, suspension: async () => true, engine: { ...engine, searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) } }), /engine down/);
+  await assert.rejects(catchUpAfterRestore({ data, readsCurrent, suspension: async () => true, engine: { ...engine, searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) } }), /engine down/);
   assert.equal(owed(raw), 1);
 
   await lock(data, "owner/repo#1", "1");
-  await catchUpAfterRestore({ data, engine, suspension: async () => true, fullVariable: async () => '"owner/repo#1"' });
+  await catchUpAfterRestore({ data, readsCurrent, engine, suspension: async () => true, fullVariable: async () => '"owner/repo#1"' });
   assert.equal(statusOf(raw, 1), "converging");
   assert.equal(owed(raw), 0);
 });
@@ -167,7 +171,7 @@ test("an assessment wait is woken by the review poller", () => {
 
 test("a delivery graph that began and ended since the backup is reported", async () => {
   const { data } = restored();
-  const report = await catchUpAfterRestore({ data, engine: fakeEngine([{ key: "9", process: "delivery-graph-abc", state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z" }]) });
+  const report = await catchUpAfterRestore({ data, readsCurrent, engine: fakeEngine([{ key: "9", process: "delivery-graph-abc", state: "COMPLETED", startDate: "2026-01-02T00:00:00.000Z" }]) });
   assert.deepEqual(report?.notRecoverable.map((i) => i.table), ["delivery_graph_runs"]);
 });
 
@@ -296,7 +300,7 @@ test("runs that plainly completed are finished; a terminated one is left to inst
   assert.deepEqual([1, 2, 3, 5].map((n) => statusOf(raw, n)), ["merged", "abandoned", "converged", "converging"]);
   assert.deepEqual(rows(raw, "SELECT status, pr_key FROM feature_runs"), [["running", "owner/repo#8"]], "the delivery poller settles it from its PR");
   assert.deepEqual([report.held, owed(raw)], [[], 0]);
-  assert.equal(await catchUpAfterRestore({ data, engine: fakeEngine(instances) }), null, "once");
+  assert.equal(await catchUpAfterRestore({ data, readsCurrent, engine: fakeEngine(instances) }), null, "once");
 });
 
 test("a feature dispatched again after the backup keeps nothing of the run the backup knows", async () => {
@@ -468,16 +472,33 @@ test("held: a run that was cancelled, abandoned or otherwise did not plainly com
   await assertHeld(at, epic, await catchUp(at.data, epic), "1", /completed after the backup/, false);
 });
 
-test("held: a run in the backup that the engine does not show", async () => {
+test("held: a run in the backup that the engine no longer has", async () => {
   const at = restored();
   seedPr(at.raw, 1, "waiting_review");
+  assert.match((await catchUp(at.data, [])).held[0].detail, /does not say how its run ended/);
+});
+
+test("a run in the backup that the searches for live runs miss is suspended by its key, and held once they show it", async () => {
+  // Out of date once: the suspension brings the next search up to date.
+  const once = restored();
+  seedPr(once.raw, 1, "waiting_review");
   const run = loop({ hidden: true });
-  const report = await catchUp(at.data, [run]);
-  assert.match(report.held[0].detail, /does not say how its run ended/);
-  // It was live after all: it is suspended by its key.
-  assert.notEqual(run.state, "SUSPENDED");
-  await enforceHolds(at.data, fakeEngine([run]) as HoldEngine, suspender([run]));
-  assert.equal(run.state, "SUSPENDED");
+  const shows: SetSuspension = async (key, action) => {
+    run.hidden = false;
+    return await suspender([run])(key, action);
+  };
+  const report = await catchUp(once.data, [run], { suspension: shows });
+  await assertHeld(once, [run], report, "1", /recorded since the backup/);
+
+  // Only the search by key shows it: it is suspended, and the start stops with the catch-up still owed.
+  const never = restored();
+  seedPr(never.raw, 1, "waiting_review");
+  const missed = loop();
+  const engine = fakeEngine([missed]);
+  const search = engine.searchProcessInstancesPage;
+  const stale = { ...engine, searchProcessInstancesPage: (async (q: { filter: Record<string, unknown> }) => (q.filter.state === undefined ? await search(q as never) : { items: [], page: { totalItems: 0 } })) as typeof search };
+  await assert.rejects(catchUp(never.data, [missed], { engine: stale }), /process instance 1 is live, but the engine's searches do not show it/);
+  assert.deepEqual([missed.state, owed(never.raw), statusOf(never.raw, 1)], ["SUSPENDED", 1, "waiting_review"]);
 });
 
 test("a live run the catch-up did not see is held by the next pass, and restore-pending cannot end before that", async () => {
@@ -488,6 +509,31 @@ test("a live run the catch-up did not see is held by the next pass, and restore-
   assert.match((await endRestore(data, fakeEngine([run]) as HoldEngine, suspender([run]))) ?? "", /1 held run\(s\) are undecided: resume or cancel 10 first/);
   assert.equal(run.state, "SUSPENDED");
   assert.equal((await heldRuns(data))[0].resumable, false);
+});
+
+test("a PR run, or a feature run with an unknown PR, that is found after the catch-up puts its PR on the lost list when it is cancelled", async () => {
+  for (const [run, lost] of [
+    [loop({ hidden: true }), ["owner/repo#1"]],
+    [feature({ hidden: true, vars: { pr: "https://github.com/owner/repo/pull/2" } }), ["owner/repo#2"]],
+    [feature({ hidden: true }), []],
+  ] as const) {
+    const { data, raw } = restored();
+    await catchUp(data, [run]);
+    run.hidden = false;
+    await enforceHolds(data, fakeEngine([run]) as HoldEngine, suspender([run]));
+    assert.equal((await heldRuns(data))[0].subject, lost[0] ?? null);
+    await cancelRun(data, run.key);
+    assert.deepEqual(lostPrs(raw), lost);
+  }
+  // A PR with a record has a run of its own, which goes on.
+  const { data, raw } = restored();
+  seedPr(raw, 2, "converged");
+  const run = feature({ hidden: true, vars: { pr: "https://github.com/owner/repo/pull/2" } });
+  await catchUp(data, [run]);
+  run.hidden = false;
+  await enforceHolds(data, fakeEngine([run]) as HoldEngine, suspender([run]));
+  await cancelRun(data, run.key);
+  assert.deepEqual(lostPrs(raw), []);
 });
 
 test("a run that drops out of sight while it is suspended is held all the same", async () => {
@@ -523,7 +569,7 @@ test("restore-pending ends only when every held run is decided, and an engine th
   assert.match((await end()) ?? "", /resume or cancel 1 first/);
   instances[0].state = "TERMINATED";
   await cancelRun(data, "1");
-  await assert.rejects(end({ searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) }), /engine down/);
+  await assert.rejects(end({ ...engine, searchProcessInstancesPage: () => Promise.reject(new Error("engine down")) }), /engine down/);
   assert.equal(pending(), 1);
   assert.equal(await end(), null);
   assert.equal(pending(), 0);
@@ -575,8 +621,9 @@ test("a resume that stopped half-way is completed although the engine refuses th
   let broken = true;
   t.mock.method(globalThis, "fetch", async (url: unknown) => {
     if (String(url).endsWith("/jobs/search")) return Response.json({ items: [] });
-    const [, key, action] = String(url).match(/process-instances\/(\w+)\/(\w+)$/) ?? [];
+    const [, key, action] = String(url).match(/process-instances\/(\w+)(?:\/(\w+))?$/) ?? [];
     const i = instances.find((x) => x.key === key);
+    if (i && action === undefined) return Response.json({ state: i.state });
     const want = action === "suspension" ? "SUSPENDED" : "ACTIVE";
     if (!i) return new Response("", { status: 404 });
     if (key === "2" && broken) return new Response("", { status: 503 });
@@ -794,12 +841,15 @@ test("a suspension revokes the lease of every job, whether or not the search nam
   t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
     const path = String(url);
     if (path.endsWith("/suspension")) return new Response("", { status: 409 });
+    if (path.endsWith("/process-instances/1")) return Response.json({ state: "SUSPENDED" });
     if (path.endsWith("/jobs/search")) {
       assert.equal(JSON.parse(String(init?.body)).filter.processInstanceKey, "1");
       return Response.json({ items: [{ jobKey: "7", worker: "agent" }, { jobKey: "8", worker: "" }] });
     }
     assert.deepEqual([init?.method, JSON.parse(String(init?.body))], ["PATCH", { changeset: { timeout: 0 } }]);
-    revoked.push(path.split("/").at(-1) ?? "");
+    const job = path.split("/").at(-1) ?? "";
+    if (revoked.includes(job) && answer === 204) return new Response("", { status: 400 }); // its lease is gone
+    revoked.push(job);
     return new Response(answer === 204 ? null : "", { status: answer });
   });
   assert.equal(await engineSuspension("1", "suspension"), true, "already suspended: its jobs are revoked all the same");
@@ -808,6 +858,91 @@ test("a suspension revokes the lease of every job, whether or not the search nam
   assert.equal(await engineSuspension("1", "suspension"), true, "the job has ended");
   answer = 503;
   await assert.rejects(engineSuspension("1", "suspension"), /did not revoke the lease of job 7: HTTP 503/);
+});
+
+test("the jobs of a suspended instance are listed only once the engine's reads show the suspension", async (t) => {
+  t.mock.method(globalThis, "setTimeout", (fn: () => void) => queueMicrotask(fn));
+  let reads: (string | null)[] = [];
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    const path = String(url);
+    if (path.endsWith("/suspension")) return new Response(null, { status: 204 });
+    if (path.endsWith("/process-instances/1")) {
+      const state = reads.length > 1 ? reads.shift() : reads[0];
+      calls.push(state ?? "none");
+      return state ? Response.json({ state }) : new Response("", { status: 404 });
+    }
+    calls.push(path.endsWith("/jobs/search") ? "jobs" : "revoke");
+    return path.endsWith("/jobs/search") ? Response.json({ items: [{ jobKey: "7" }] }) : new Response("", { status: 400 });
+  });
+  reads = [null, "ACTIVE", "SUSPENDED"];
+  assert.equal(await engineSuspension("1", "suspension"), true);
+  assert.deepEqual(calls, ["none", "ACTIVE", "SUSPENDED", "jobs", "revoke"]);
+  reads = ["COMPLETED"];
+  assert.equal(await engineSuspension("1", "suspension"), false, "it has ended");
+  reads = ["ACTIVE"];
+  calls.length = 0;
+  await assert.rejects(engineSuspension("1", "suspension"), /do not show the suspension of process instance 1/);
+  assert.ok(!calls.includes("jobs"));
+});
+
+test("the catch-up searches only once the engine's reads are up to date, and is still owed when they are not", async () => {
+  const { data, raw } = restored();
+  // It started after the backup, so only a search can tell of it.
+  const run = loop();
+  const engine = fakeEngine([run]);
+  let current = false;
+  const search = engine.searchProcessInstancesPage;
+  engine.searchProcessInstancesPage = async (q) => (current ? await search(q) : { items: [], endCursor: null });
+  await assert.rejects(catchUp(data, [run], { engine, readsCurrent: () => Promise.reject(new Error("the reads are behind")) }), /the reads are behind/);
+  assert.equal(raw.prepare("SELECT caught_up_at FROM app_restores").get()?.caught_up_at, null, "still owed");
+  await catchUp(data, [run], {
+    engine,
+    readsCurrent: async () => {
+      current = true;
+    },
+  });
+  assert.deepEqual((await heldRuns(data)).map((h) => h.processInstanceKey), ["1"]);
+});
+
+test("the engine's reads are up to date once they show a marker written before", async (t) => {
+  t.mock.method(globalThis, "setTimeout", (fn: () => void) => queueMicrotask(fn));
+  let create = 200;
+  let behind = 2;
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    calls.push(String(init?.method));
+    if (init?.method === "POST") return new Response("{}", { status: create });
+    if (init?.method === "GET") return new Response("{}", { status: behind-- > 0 ? 404 : 200 });
+    return new Response(null, { status: 204 });
+  });
+  await engineReadsCurrent();
+  assert.deepEqual(calls, ["POST", "GET", "GET", "GET", "DELETE"]);
+  behind = Number.POSITIVE_INFINITY;
+  await assert.rejects(engineReadsCurrent(), /reads are behind/);
+  create = 503;
+  await assert.rejects(engineReadsCurrent(), /did not take the read marker: HTTP 503/);
+  create = 404;
+  await engineReadsCurrent(); // an engine without cluster variables: docs/recovery.md states the limit
+});
+
+test("a lease counts as revoked only once the engine refuses to change it", async (t) => {
+  t.mock.method(globalThis, "setTimeout", (fn: () => void) => queueMicrotask(fn));
+  // The engine takes a revoked lease away at its next expiry check, and an agent can still renew it before that.
+  let accepted = 2;
+  const tried: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    const path = String(url);
+    if (path.endsWith("/suspension")) return new Response(null, { status: 204 });
+    if (path.endsWith("/process-instances/1")) return Response.json({ state: "SUSPENDED" });
+    if (path.endsWith("/jobs/search")) return Response.json({ items: [{ jobKey: "7" }, { jobKey: "8" }] });
+    tried.push(path.slice(path.lastIndexOf("/") + 1));
+    return path.endsWith("/8") || accepted-- <= 0 ? new Response("", { status: 400 }) : new Response(null, { status: 204 });
+  });
+  assert.equal(await engineSuspension("1", "suspension"), true);
+  assert.deepEqual(tried, ["7", "8", "7", "7"]);
+  accepted = Number.POSITIVE_INFINITY;
+  await assert.rejects(engineSuspension("1", "suspension"), /still lets an agent hold job 7/);
 });
 
 // ── The PRs whose run was lost (what starts them: app/restoreSwitch.test.ts) ─────────────────────
@@ -826,4 +961,25 @@ test("a completed feature run whose PR has no record puts that PR on the lost li
   raw.exec("UPDATE feature_runs SET pr_key = 'owner/repo#1', converge = 1");
   await catchUp(data, [feature({ state: "COMPLETED", steps: [[5, "End"]] })]);
   assert.deepEqual(lostPrs(raw), ["owner/repo#1"]);
+});
+
+test("a catch-up cut short closes no row it did not report, and the next one puts the PR on the lost list", async () => {
+  const { data, raw } = restored();
+  seedPr(raw, 1, "converging");
+  seedFeature(raw, "", "running");
+  raw.exec("UPDATE pull_requests SET process_key = NULL");
+  // The last search of a catch-up: for runs that ended since the backup.
+  const engine = fakeEngine([]);
+  const search = engine.searchProcessInstancesPage;
+  const failing = (async (q: { filter: Record<string, unknown> }) => (q.filter.state === "TERMINATED" ? Promise.reject(new Error("crash")) : await search(q as never))) as typeof search;
+  await assert.rejects(catchUp(data, [], { engine: { ...engine, searchProcessInstancesPage: failing } }), /crash/);
+  assert.equal(statusOf(raw, 1), "converging");
+  // Cut short while it settles.
+  raw.exec("CREATE TRIGGER cut BEFORE UPDATE ON app_restores BEGIN SELECT RAISE(ABORT, 'crash'); END");
+  await assert.rejects(catchUp(data, []), /crash/);
+  assert.deepEqual([statusOf(raw, 1), lostPrs(raw)], ["converging", []]);
+  raw.exec("DROP TRIGGER cut");
+  const report = await catchUp(data, []);
+  assert.deepEqual(report.notRecoverable.map((i) => i.key).sort(), ["owner/repo#1", "owner/repo#5"]);
+  assert.deepEqual([statusOf(raw, 1), lostPrs(raw), owed(raw)], ["abandoned", ["owner/repo#1"], 0]);
 });

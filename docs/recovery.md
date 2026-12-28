@@ -77,6 +77,9 @@ If the engine cannot be read, or its searches disagree about which runs are live
 lost: fix the connection, or wait a moment, and start it again. The app may already have suspended some runs on the
 engine by then; the next start holds them.
 
+The app waits up to 10 seconds for the engine's searches to catch up before it relies on them. It also suspends every
+run that the backup knows by its key, and waits until the engine confirms that no agent holds one of its jobs.
+
 ## What comes back, and what is lost
 
 The backup is older than the engine, so the first start after a restore brings it up to date before any
@@ -123,6 +126,11 @@ When the state of a run is unclear, it is held. So these can happen, and are acc
 - A held run can only be cancelled, and has to be submitted again.
 - The app does not start the first time, and has to be started again.
 - Two independent faults in one recovery break a guarantee.
+- On an engine with several partitions, or without cluster variables, the catch-up can miss a run that started after the
+  backup if the engine's searches are behind. An agent already working on that run can go on until a later search shows
+  it, and the run is then held. The app searches as soon as it has started, then at least every 10 seconds, and once
+  more before the recovery ends. On an engine with one partition, which is the default, the catch-up first waits until
+  the searches are up to date.
 
 ## Restore-pending
 
@@ -140,7 +148,8 @@ once more first, so it can find a live run that the catch-up missed. That run is
 **PRs the restore lost.** These are the PRs that the report names as not recovered, and those whose held run you
 cancelled. Nothing starts or adopts them automatically, also after the recovery has ended, and that includes the
 promotion PR of an epic. Only your explicit submission of the PR does. A feature run that later delivers such a PR
-stops with an incident: submit the PR, then retry the incident.
+stops with an incident: submit the PR, then retry the incident. The same goes for the PR of a run that was found only
+after the catch-up, once you cancel that run.
 
 ## Held runs
 

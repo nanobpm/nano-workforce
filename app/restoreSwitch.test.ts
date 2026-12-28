@@ -185,7 +185,7 @@ test("the switch survives a restart, and a database that was never restored has 
 
 test("only the command ends the recovery, and it refuses while a held run is undecided", async (t) => {
   setEnv(t, { CAMUNDA_REST_ADDRESS: "http://localhost:1/v2" });
-  t.mock.method(globalThis, "fetch", async () => Response.json({ items: [] }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ items: [], state: "SUSPENDED" }));
   const { engine } = engineWith();
   const end = async (db: DataLayer | undefined = data) =>
     await endRestorePending({ req: new Request("http://localhost/"), body: { actor: "me" } } as never, { ...appWith(engine), data: db } as never);
