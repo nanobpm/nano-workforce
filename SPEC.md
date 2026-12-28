@@ -1071,12 +1071,14 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   otherwise it needs a head-current review with no open finding (`headReviewConvergence`; summary-only
   findings go back to convergence) and is marked ready once, recording `fresh_head_run_head` first
   so the fresh-head-run nudge does not start CI twice. The review verdict, that record and the ready
-  mutation are bound to one head and to the run that owns the PR; a pass that lost either re-polls. The human
+  mutation are bound to one head and to the run that owns the PR; a pass that lost either re-polls. GitHub has no
+  conditional mark-ready, so the head is read once more after the mutation: a push that landed during it is reported as
+  moved, and that head needs its own current review and CI run before it can merge (#2063). The human
   hold is read again right before each ready mutation, and a fresh CI run (toggle or reopen) is fenced the same way. An unreadable
   policy leaves the draft alone and holds a `ready` verdict, in the poller and in the stall-probe. A review-only run is
   promoted by `pr.finalize` before it commits `converged`, only on the head the converge gate approved
   (`convergeGateHead`); a moved head goes back to the gate (`head_moved`). For the ready PR, `classifyMergeability` judges only the runs whose
-  check suite was created strictly after the last `ReadyForReviewEvent` (a tie proves nothing): a draft-era run counts as not yet
+  check suite was created strictly after the last `ReadyForReviewEvent` (a tie proves nothing, so the app starts one more run even when `freshHeadRun` is `none`: a close and reopen where the mode allows it, since that leaves the transition in place, else a draft toggle. This uses up the head's one nudge, so a tie that repeats waits and escalates): a draft-era run counts as not yet
   run until the same gate (name, event and app) runs again, a check run whose triggering
   event can't be read never counts, and an unreadable transition is `waiting`. `pr.merge` judges the same gate again
   on the exact head it lands (`headCiGreen`), and takes the bounded merge retry when it is not green. A required check that ran only for another event (push)
@@ -1084,6 +1086,11 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   GitHub reports `UNSTABLE` (mergeable) while a check it does not require is still running. Until the app starts a converged head's run, the converge gate leaves absent
   checks to the merge gate. A post-ready head gets a fresh CI run only
   once its review has converged, and only from the app (never from the fix-ci or rebase agent). The stall-probe defers such a draft as an ordinary stall round.
+  The promotion is recorded in every `freshHeadRun` mode as `promoted:<head>@<ms>`: it holds the nudge off for
+  `PROMOTION_RUN_GRACE_MS` (5 minutes) while its run registers, and a head still without a run then gets its one nudge. Only
+  a proven post-ready pull-request run counts as a head run; another app's check (DCO), a draft-era run and one of
+  unreadable origin don't, and another app's check of the same name never hides a run the merge gate still awaits. The key is refused, with a warning in `nwf status`, unless the descriptor declares `requiredChecks`;
+  a host without the `gh` transport gets a warning too.
 - **Rebase failure classification (#1700)** — every failed or SLA-expired
   `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies
   the failure from worker evidence (`never-activated`, `missing-workspace`,

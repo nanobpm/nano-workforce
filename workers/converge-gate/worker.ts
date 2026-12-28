@@ -71,7 +71,7 @@ import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { TERMINAL_STATUSES } from "../../app/delivery.ts";
-import { keepsDraftUntilConverged, mergeGateState, missingPostReadyChecks } from "../../app/draftUntilConverged.ts";
+import { keepsDraftUntilConverged, mergeGateState, missingPostReadyChecks, tiedPostReadyChecks } from "../../app/draftUntilConverged.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -918,10 +918,12 @@ export function requiredChecksGate<T extends Parameters<typeof requiredChecksVer
   if (state.failingChecks !== 0) return state;
   if (keepsDraftUntilConverged(protocol) && state.isDraft === true) return state;
   const gated = mergeGateState(state, protocol);
-  const awaitsAppRun = keepsDraftUntilConverged(protocol) && protocol.freshHeadRun !== "none" && headRunPresenceCount(protocol, state) === 0;
+  const missing = missingPostReadyChecks(state, protocol);
+  // A run tied with the ready transition (issue #2063) also needs one more run from the app, in every mode.
+  const tied = missing.length > 0 && tiedPostReadyChecks(state, protocol).length === missing.length;
+  const awaitsAppRun = keepsDraftUntilConverged(protocol) && (tied || (protocol.freshHeadRun !== "none" && headRunPresenceCount(protocol, state) === 0));
   if (awaitsAppRun && requiredChecksVerdict(gated ?? state, protocol) !== "blocked") return state;
   if (gated === null) return null;
-  const missing = missingPostReadyChecks(state, protocol);
   if (missing.length === 0 && requiredChecksVerdict(gated, protocol) === "pass") return state;
   const names = protocol.requiredChecks.length > 0 ? protocol.requiredChecks.map((c) => c.name) : missing;
   return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };

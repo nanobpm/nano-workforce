@@ -5,7 +5,7 @@ import { type FirstPushDraftPromotion, fetchDraftHold, promoteFirstPushDraft } f
 import { loadMergeProtocolChecked, type MergeProtocol } from "./mergeProtocol.ts";
 import { readCurrentHead } from "./reviewStage.ts";
 
-/** Outcome of {@link promoteConvergedDraft}. `head-moved`: the PR is on a head the converge gate did not approve. */
+/** Outcome of {@link promoteConvergedDraft}. `head-moved`: the PR is on a head the converge gate did not approve (a push during the mutation included, so the PR may be ready already). */
 export type ConvergedDraftPromotion = FirstPushDraftPromotion | "head-moved";
 
 export type { FirstPushDraftPromotion } from "./github.ts";
@@ -55,5 +55,9 @@ export async function promoteConvergedDraft(
     return false;
   };
   const out = await promote(repo, prNumber, token, 30_000, mayPromote).catch((): FirstPushDraftPromotion => "failed");
-  return out === "promoted" ? out : (refused ?? out);
+  if (out !== "promoted") return refused ?? out;
+  // Issue #2063: GitHub has no conditional "mark ready", so a push can land between the last read and the
+  // mutation. That head is not the approved one: the caller must converge on it, not record this result. An unreadable head proves nothing, so it is checked again too.
+  const after = await readHead(repo, prNumber, token).catch(() => null);
+  return after !== approvedHead ? "head-moved" : out;
 }

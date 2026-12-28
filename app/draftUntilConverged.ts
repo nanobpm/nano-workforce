@@ -38,6 +38,9 @@ export interface AwaitedGate {
   /** The gate only ran for another event (push). It is awaited only where the check is required by name: with
    * no such list, a push-only check is not expected to run for the pull request. */
   otherEventOnly?: boolean;
+  /** Issue #2063: the gate's pull-request run was triggered in the same second as the ready transition, so it
+   * can't be ordered against it. Only a new run can settle it ({@link tiedPostReadyChecks}). */
+  tied?: true;
 }
 
 /** Awaited when the head has no pull-request run at all, or one still between two jobs. It matches no check name, so it counts only for a repo
@@ -92,19 +95,26 @@ export function isPreReadyRun(run: DatedRun, lastReadyAt: string | null): boolea
   return Number.isNaN(triggered) || Number.isNaN(ready) || triggered <= ready;
 }
 
+/** Pure: was this pull-request run triggered in the very second of the ready transition? */
+function isTiedRun(run: DatedRun, lastReadyAt: string | null): boolean {
+  if (!PR_EVENTS.has(eventOf(run)) || lastReadyAt === null) return false;
+  return Date.parse(run.suiteCreatedAt ?? "") === Date.parse(lastReadyAt);
+}
+
 /** Pure: split a rollup at the ready transition (`null` = never marked ready, so every run of a known event counts). `awaited`
  * are the draft-era gates with no post-ready run of the same name, event and app, plus the gates that ran only
  * for another event (push), which never stands in for the pull-request run. The latter also covers a new head,
  * which has no draft-era run to remember the gate by. A post-ready pull-request run is awaited until it has
  * finished: GitHub calls a PR mergeable while a check it doesn't require is still running. `unfinished` picks the
- * runs still in flight. `headRunNames` are the checks the pull request's own CI
- * has reported on this head, before or after the transition. */
+ * runs still in flight. `headRunNames` are the checks PROVEN to be the pull request's own post-ready CI: a
+ * draft-era run, one whose event can't be read and another app's check prove no such run (issue #2063).
+ * `otherAppNames` are the checks no pull-request run is expected for (another app's check, a commit status). */
 export function splitAtReady<R extends DatedRun>(
   runs: R[],
   lastReadyAt: string | null,
   nameOf: (run: R) => string,
   unfinished: (runs: R[]) => R[],
-): { kept: R[]; awaited: AwaitedGate[]; headRunNames: string[] } {
+): { kept: R[]; awaited: AwaitedGate[]; headRunNames: string[]; otherAppNames: string[] } {
   const preReady = (r: R): boolean => isPreReadyRun(r, lastReadyAt);
   const gateOf = (r: R): AwaitedGate => ({ name: nameOf(r), ...(r.appId !== undefined ? { appId: r.appId } : {}) });
   const kept = runs.filter((r) => !preReady(r));
@@ -112,16 +122,17 @@ export function splitAtReady<R extends DatedRun>(
   const draftEra = runs
     .filter(preReady)
     .filter((r) => !replacements.some((k) => replacesName(r, nameOf(r), k, nameOf(k)) && agree(eventOf(k) || undefined, eventOf(r) || undefined) && agree(k.appId, r.appId)))
-    .map(gateOf);
+    .map((r): AwaitedGate => ({ ...gateOf(r), ...(isTiedRun(r, lastReadyAt) ? { tied: true } : {}) }));
   const own = kept.filter((r) => !isOtherEventRun(r));
   const otherEvent = kept
     .filter((r) => isOtherEventRun(r) && !own.some((k) => nameOf(k) === nameOf(r) && agree(k.appId, r.appId)))
     .map((r) => ({ ...gateOf(r), otherEventOnly: true }));
-  const headRunNames = [...new Set(runs.filter((r) => !isOtherEventRun(r)).map(nameOf))];
+  const headRunNames = [...new Set(replacements.map(nameOf))];
+  const otherAppNames = [...new Set(own.filter((r) => !dependsOnDraft(r)).map(nameOf))];
   const inFlight = unfinished(replacements).map(gateOf);
   const betweenJobs = inFlight.length === 0 && replacements.some((r) => (r.runStatus ?? "COMPLETED").toUpperCase() !== "COMPLETED");
   const noRun = (replacements.length === 0 && draftEra.length === 0) || betweenJobs ? [ANY_PR_RUN] : [];
-  return { kept, awaited: [...draftEra, ...otherEvent, ...inFlight, ...noRun], headRunNames };
+  return { kept, awaited: [...draftEra, ...otherEvent, ...inFlight, ...noRun], headRunNames, otherAppNames };
 }
 
 /** Pure: the state the merge gate judges. For a repo without the policy, and for a draft, it is `s` itself.
@@ -131,7 +142,7 @@ export function splitAtReady<R extends DatedRun>(
 export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: MergeProtocol): S | null {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft) return s;
   if (!s.postReadyChecks) return null;
-  const { awaitedGates: _awaited, headRunNames: _names, ...checks } = s.postReadyChecks;
+  const { awaitedGates: _awaited, headRunNames: _names, otherAppNames: _others, ...checks } = s.postReadyChecks;
   return { ...s, ...checks };
 }
 
@@ -139,6 +150,16 @@ export function mergeGateState<S extends Partial<PrState>>(s: S, protocol?: Merg
  * GitHub) names them; with no such list every check that ran on the draft is expected to run again, and a head
  * with no pull-request run at all is untested. */
 export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
+  return [...new Set(countedAwaitedGates(s, protocol).map((g) => g.name))];
+}
+
+/** Pure (issue #2063): the missing checks whose run is tied with the ready transition. Waiting can't settle
+ * them, however green they are: the app has to start one more run. */
+export function tiedPostReadyChecks(s: Partial<PrState>, protocol?: MergeProtocol): string[] {
+  return [...new Set(countedAwaitedGates(s, protocol).filter((g) => g.tied).map((g) => g.name))];
+}
+
+function countedAwaitedGates(s: Partial<PrState>, protocol?: MergeProtocol): AwaitedGate[] {
   if (!keepsDraftUntilConverged(protocol) || s.isDraft || !s.postReadyChecks) return [];
   const declared = protocol?.requiredChecks ?? [];
   const github = protocol?.githubRequiredChecks ?? [];
@@ -147,7 +168,7 @@ export function missingPostReadyChecks(s: Partial<PrState>, protocol?: MergeProt
     if (github.length === 0) return g.otherEventOnly !== true;
     return github.some((c) => c.name === g.name && appCanMeetRequirement(c, g.appId));
   };
-  return [...new Set(s.postReadyChecks.awaitedGates.filter(counts).map((g) => g.name))];
+  return s.postReadyChecks.awaitedGates.filter(counts);
 }
 
 /** The gate conclusions a red check is judged on: those of the required checks when the repo (or GitHub)
