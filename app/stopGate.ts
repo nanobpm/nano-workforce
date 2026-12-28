@@ -121,6 +121,21 @@ export function notRunnableLine(output: string): string | null {
   return hit ? hit.slice(0, 300) : null;
 }
 
+/** The line prefix a check script prints on entering a step (`check.sh: step: typecheck`). */
+export const STOP_GATE_STEP_MARKER = "check.sh: step: ";
+
+/** The step a check run was in when it was cut off: its last {@link STOP_GATE_STEP_MARKER} line, or `null`. */
+export function runningStep(output: string): string | null {
+  const last = output.split("\n").findLast((l) => l.startsWith(STOP_GATE_STEP_MARKER));
+  return last?.slice(STOP_GATE_STEP_MARKER.length).trim().slice(0, 300) || null;
+}
+
+/** An infra error (timeout, killed), naming the step that was running when the output tells. */
+function interruptedReason(error: string, output: string): string {
+  const step = runningStep(output);
+  return step === null ? error : `${error} during step: ${step}`;
+}
+
 /** Why a check run that exited 126/127 could not run. A repo script is only picked when it exists, so
  * there the missing command is one INSIDE the script. */
 function notRunnableReason(source: CheckCommandSource, status: number, output: string): string {
@@ -246,7 +261,12 @@ export function runStopGate(opts: RunStopGateOptions): StopGateRun {
     exitCode: r.status,
     durationMs: now().getTime() - started,
   });
-  const infra = r.error ?? (r.status === 126 || r.status === 127 ? notRunnableReason(cmd.source, r.status, r.output) : undefined);
+  const infra =
+    r.error !== undefined
+      ? interruptedReason(r.error, r.output)
+      : r.status === 126 || r.status === 127
+        ? notRunnableReason(cmd.source, r.status, r.output)
+        : undefined;
   if (infra) {
     const friction = `stop gate skipped: \`${cmd.command}\` — ${infra}`;
     return finish({ exitCode: 0, message: friction, outcome: "skipped", friction }, attempt("skipped"));
