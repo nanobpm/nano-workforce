@@ -15,7 +15,7 @@
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -64,6 +64,18 @@ export interface MergeProtocol {
    * protection), filled by {@link withGithubRequiredChecks} ONLY when the repo declares no
    * `requiredChecks`. Consulted solely by `requiredChecksVerdict` to block on a settled red one. */
   githubRequiredChecks?: GithubRequiredCheck[];
+  /** Issue #2064: `requiredChecks` is the repo's full CURRENT declaration. Set only by
+   * {@link loadMergeProtocolChecked}, for a successful read in which no entry was dropped. Absent on
+   * every fallback (default protocol, stale cache after a failed refresh, malformed list), which still
+   * gates but never proves a check optional. */
+  requiredChecksRead?: true;
+  /** Issue #2064: every check name the repo's descriptor OR GitHub requires, set by
+   * {@link withGithubRequiredChecks} only when EVERY one of those policy reads was complete. A check
+   * outside this list is provably optional (an empty list: every check is). Absent = not proven. */
+  knownRequiredChecks?: string[];
+  /** The branch {@link knownRequiredChecks} was read for; a PR targeting any other base gets no
+   * optional-cancellation filtering. */
+  knownRequiredChecksBranch?: string;
   /** Pointer to the human doc, for escalation messages. */
   doc?: string;
   /** Repo default for the opt-in auto-accept of residual "Needs a closer look" findings after N
@@ -329,10 +341,14 @@ export async function loadMergeProtocolChecked(
   // closer-look assessor) the author may have tried to turn off. Return null — never the cached or
   // default policy — so callers fail closed until the descriptor is fixed.
   let malformed = false;
+  let requiredChecksRead = true;
   const parse = (text: string): MergeProtocol => {
     const raw = parseJsonLoose(text);
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) malformed = true;
-    return parseMergeProtocol(raw);
+    const parsed = parseMergeProtocol(raw);
+    const declared = isRecord(raw) ? raw.requiredChecks : undefined;
+    requiredChecksRead = declared === undefined || (Array.isArray(declared) && declared.length === parsed.requiredChecks.length);
+    return parsed;
   };
   try {
     const agents = await fetchFile(repo, "AGENTS.md", token, opts);
@@ -342,16 +358,22 @@ export async function loadMergeProtocolChecked(
     } else {
       const json = await fetchFile(repo, ".github/merge-protocol.json", token, opts);
       if (json !== null) protocol = parse(json);
+      // A block that is there but could not be extracted (e.g. an unclosed fence) is an unknown declaration.
+      if (agents?.includes("```merge-protocol")) requiredChecksRead = false;
     }
   } catch {
     // Unreadable: keep the last good policy (don't refresh its timestamp, so the next call retries).
-    return hit ? hit.protocol : null;
+    // Stale: still gates, but never proves the CURRENT requirements (issue #2064).
+    if (!hit) return null;
+    const { requiredChecksRead: _unproven, ...stale } = hit.protocol;
+    return stale;
   }
   if (malformed) {
     cache.delete(repo);
     return null;
   }
 
+  if (requiredChecksRead) protocol = { ...protocol, requiredChecksRead: true };
   cache.set(repo, { at: Date.now(), protocol });
   recordPolicyWarnings(repo, protocol);
   return protocol;
@@ -360,18 +382,26 @@ export async function loadMergeProtocolChecked(
 /** Issue #901: complete a loaded protocol with the checks GitHub requires on the default branch,
  * so `classifyMergeability` blocks an `UNSTABLE` PR whose red check a ruleset (or classic branch
  * protection) requires, even on a repo that declares no merge protocol. A protocol that DECLARES
- * `requiredChecks` is returned untouched (the declaration is authoritative); a `null` (unreadable)
- * protocol is completed onto the default one. Never throws: an unreadable GitHub policy adds none. */
+ * `requiredChecks` keeps gating on its declaration alone (it is authoritative) and only learns
+ * `knownRequiredChecks` (issue #2064); a `null` (unreadable) protocol is completed onto the default
+ * one. Never throws: an unreadable GitHub policy adds none. */
 export async function withGithubRequiredChecks(
   protocol: MergeProtocol | null,
   repo: string,
   token: string,
-  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[]> = fetchGithubRequiredChecks,
+  fetchRequired: (repo: string, token: string) => Promise<GithubRequiredCheck[] | GithubRequiredChecksRead> = fetchGithubRequiredChecks,
 ): Promise<MergeProtocol | null> {
-  if (protocol && protocol.requiredChecks.length > 0) return protocol;
-  const names = await fetchRequired(repo, token).catch(() => []);
+  const read = await fetchRequired(repo, token).catch((): GithubRequiredChecksRead => ({ names: [], complete: false }));
+  const { names, complete, branch } = Array.isArray(read) ? { names: read, complete: false, branch: undefined } : read;
+  const declared = protocol?.requiredChecks ?? [];
+  // Without the branch the read covers, completeness proves nothing about a PR.
+  const known =
+    protocol?.requiredChecksRead && complete && branch
+      ? { knownRequiredChecks: [...new Set([...declared, ...names].map((c) => c.name))], knownRequiredChecksBranch: branch }
+      : {};
+  if (protocol && (declared.length > 0 || names.length === 0)) return { ...protocol, ...known };
   if (names.length === 0) return protocol;
-  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names };
+  return { ...(protocol ?? DEFAULT_MERGE_PROTOCOL), githubRequiredChecks: names, ...known };
 }
 
 /** STRICT, uncached protocol read for safety gates (issue #1133 auto-accept): returns null when the

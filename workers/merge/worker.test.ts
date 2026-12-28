@@ -3723,3 +3723,31 @@ test("landTimeAwaitingRerun: only a readable, current-head, failure-free read wi
   assertEquals(landTimeAwaitingRerun({ ...st, headRefOid: "" }, "abc"), false);
   assertEquals(landTimeAwaitingRerun(null, "abc"), false);
 });
+
+// Issue #2064: the post-refusal re-read ignores a cancelled check that is provably not required.
+test("#2064: a refused merge never routes a cancelled non-required check to fix-ci", async () => {
+  const attempt = async (repo: string, rulesReadable: boolean, build: string) => {
+    let out: Record<string, unknown> = {};
+    await withGithub((url) => {
+      const refused = refusingRoutes(url);
+      if (refused) return refused;
+      if (url.endsWith(`/repos/${repo}`)) return new Response(JSON.stringify({ default_branch: "main" }));
+      if (url.includes("/rules/branches/main")) {
+        return rulesReadable ? new Response(JSON.stringify([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "build" }] } }])) : new Response("no", { status: 403 });
+      }
+      if (url.endsWith("/branches/main")) return new Response(JSON.stringify({ protection: { enabled: false } }));
+      return null;
+    }, async () => {
+      const { app } = fakeApp();
+      const failing = build === "SUCCESS" ? ["upgrade"] : ["build", "upgrade"];
+      const state = { failingChecks: failing.length, failingCheckNames: failing, checkGateConclusions: { build: [build], upgrade: ["CANCELLED"] }, headRefOid: "reviewedhead", baseRefName: "main" };
+      const job = { variables: { prKey: `${repo}#9`, repo, prNumber: 9 } } as any;
+      out = (await refusalHandler(async () => state)(job, app)) as Record<string, unknown>;
+    });
+    return [out.mergeStatus, out.blockedByChecks, out.attemptFailingChecksList];
+  };
+  assertEquals(await attempt("acme/cancelled-only", true, "SUCCESS"), ["blocked", false, undefined]);
+  assertEquals(await attempt("acme/cancelled-beside-red", true, "FAILURE"), ["blocked", true, "build"]);
+  assertEquals(await attempt("acme/cancelled-required", true, "CANCELLED"), ["blocked", true, "build"]);
+  assertEquals(await attempt("acme/cancelled-unknown", false, "SUCCESS"), ["blocked", true, "upgrade"]);
+});
