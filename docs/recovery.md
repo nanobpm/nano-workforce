@@ -90,6 +90,27 @@ If the **engine** was lost or reset too, it no longer has the runs in the backup
 app holds each one that was still active. Check its result on GitHub, cancel it, and submit it again if you still
 want it.
 
+## What the recovery guarantees
+
+Recovery is a rare, supervised operation: one operator restores one backup on one machine, reads the restore report
+and decides about the held runs. With at most one fault on the way (one crash, one out-of-date engine read or one
+failed call), it guarantees this, and only this:
+
+1. After a restore, no run merges, pushes or starts work without its lock, its dependencies or your decision.
+2. Two apps do not both act on one engine, beyond the overlap described in
+   [If two apps overlap anyway](#if-two-apps-overlap-anyway).
+3. No run is lost silently: it is live, held, or named in the report.
+4. Nobody can resume or cancel a run in a repository they cannot write to.
+5. Without a restore, the app works as it did before this feature, apart from the [lease](#one-app-per-engine).
+
+When the state of a run is unclear, it is held. So these can happen, and are accepted:
+
+- The report names a wrong reason, or leaves one out.
+- A run is held that could have continued.
+- A held run can only be cancelled, and has to be submitted again.
+- The app does not start the first time, and has to be started again.
+- Two independent faults in one recovery break a guarantee.
+
 ## Held runs
 
 A held run is suspended on the engine and has the status `held` in the app. No poller, worker, timer or agent
