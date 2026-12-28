@@ -16,6 +16,7 @@ npm run backup -- /backups/nano-workforce.db
   is **not** safe.
 - The copy is written to a temporary file, checked, and only then renamed. If a backup fails, the previous
   one stays in place and the command exits non-zero.
+- The destination cannot be the app database itself or one of its `-wal`, `-shm` and `-journal` files.
 - Taking a backup needs Node 22.16 or later (23.8 or later on Node 23). Running the app and restoring do not.
 - It backs up the database in `NANO_APP_DB_URL` (default `file:./app.db`). Run it in the app's directory with
   the app's environment.

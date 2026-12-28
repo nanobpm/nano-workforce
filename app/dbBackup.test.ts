@@ -1,6 +1,6 @@
 // Online backup and restore of the app database (issue #2041).
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -67,6 +67,17 @@ test("a backup refuses a missing source and the database itself as its target", 
   await assert.rejects(backupDatabase(at("nope.db"), at("backup.db")), /no app database/);
   assert.equal(existsSync(at("nope.db")), false);
   await assert.rejects(backupDatabase(at("app.db"), at("app.db")), /the app database itself/);
+});
+
+test("a backup refuses the database's own sidecars, also under another name or before they exist", async () => {
+  symlinkSync(dir, at("alias"));
+  symlinkSync(at("app.db-wal"), at("link.db"));
+  for (const name of ["app.db-wal", "app.db-shm", "app.db-journal", "alias/app.db-wal", "alias/app.db-journal", "link.db"]) {
+    await assert.rejects(backupDatabase(at("app.db"), at(name)), /the app database's own -(wal|shm|journal) file/, name);
+  }
+  await assert.rejects(backupDatabase(at("alias/app.db"), at("app.db-journal")), /own -journal file/);
+  assert.equal(existsSync(at("app.db-journal")), false);
+  assert.deepEqual(values(at("app.db")), [1, 2]);
 });
 
 test("a restore owes a catch-up; the backup itself is untouched", async () => {

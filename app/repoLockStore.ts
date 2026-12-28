@@ -987,7 +987,10 @@ export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Pr
       }
       await data.open().exec(
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'held',?,?,?)
-         ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'held', "requested_at" = excluded."requested_at",
+         ON CONFLICT("repo","run_key") DO UPDATE SET
+           -- A resume cut short may have made it exclusive already: repeating it without the flag keeps that.
+           "mode" = CASE WHEN "repo_locks"."state" = 'held' AND "repo_locks"."mode" = 'exclusive' THEN 'exclusive' ELSE excluded."mode" END,
+           "state" = 'held', "requested_at" = excluded."requested_at",
            "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "park_fence" = NULL, "rev" = COALESCE("repo_locks"."rev", 0) + 1`,
         [repo, lock.runKey, lock.mode, lock.now, lock.now, lock.processKey],
       );

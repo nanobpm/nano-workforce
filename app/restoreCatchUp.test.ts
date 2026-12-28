@@ -797,6 +797,22 @@ test("an exclusive resume checks and upgrades a shared lock that was not missing
   assert.equal(run.state, "SUSPENDED");
 });
 
+test("an exclusive resume that fails half-way keeps its exclusive lock when it is repeated without the flag", async () => {
+  const { data, raw } = restored();
+  const run = loop();
+  await catchUp(data, [run]);
+  trackingViews(raw);
+  const failing: SetSuspension = async (key, action) => {
+    if (action === "resumption") throw new Error("engine down");
+    return await suspender([run])(key, action);
+  };
+  await assert.rejects(resumeHeld(data, fakeEngine([run]) as HoldEngine, { rootKey: "1", exclusive: true, by: "op" }, failing), /engine down/);
+  const locks = () => rows(raw, "SELECT run_key, mode, state FROM repo_locks");
+  assert.deepEqual(locks(), [["owner/repo#1", "exclusive", "held"]]);
+  assert.deepEqual(await resumeRun(data, [run], "1"), { ok: true });
+  assert.deepEqual(locks(), [["owner/repo#1", "exclusive", "held"]]);
+});
+
 test("a child that ended while the run was held does not keep it from being resumed", async () => {
   const { data } = restored();
   const instances: FakeInstance[] = [loop({ vars: { autoMerge: true } }), { key: "2", parent: "1", process: "human-escalation" }];
@@ -858,6 +874,27 @@ test("a suspension revokes the lease of every job, whether or not the search nam
   assert.equal(await engineSuspension("1", "suspension"), true, "the job has ended");
   answer = 503;
   await assert.rejects(engineSuspension("1", "suspension"), /did not revoke the lease of job 7: HTTP 503/);
+});
+
+test("a suspension revokes the leases on every page of the job search", async (t) => {
+  const revoked: string[] = [];
+  const pages: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/suspension")) return new Response(null, { status: 204 });
+    if (path.endsWith("/process-instances/1")) return Response.json({ state: "SUSPENDED" });
+    if (path.endsWith("/jobs/search")) {
+      const { page } = JSON.parse(String(init?.body));
+      pages.push(page);
+      if (page.after === undefined) return Response.json({ items: [{ jobKey: "7" }], page: { totalItems: 2, endCursor: "c1" } });
+      return Response.json({ items: page.after === "c1" ? [{ jobKey: "8" }] : [], page: { totalItems: 2, endCursor: page.after === "c1" ? "c2" : null } });
+    }
+    revoked.push(path.slice(path.lastIndexOf("/") + 1));
+    return new Response("", { status: 400 });
+  });
+  assert.equal(await engineSuspension("1", "suspension"), true);
+  assert.deepEqual(revoked, ["7", "8"]);
+  assert.deepEqual(pages, [{ limit: 1000 }, { after: "c1", limit: 1000 }, { after: "c2", limit: 1000 }]);
 });
 
 test("the jobs of a suspended instance are listed only once the engine's reads show the suspension", async (t) => {

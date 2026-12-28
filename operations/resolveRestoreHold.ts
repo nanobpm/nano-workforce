@@ -51,8 +51,10 @@ async function cancelHeld(app: AppApi, hold: RestoreHold, input: { by: string; r
   // The engine's answer to a command, not a search, tells whether it still has the run. One that it has not (it
   // ended long ago, or the engine was reset) cannot be cancelled there; without this its hold could never end.
   const live = await engineSuspension(key, "suspension");
+  // The row a hold names can belong to another run by now: a PR's row goes from its convergence loop to its merge loop.
+  const tracked = hold.table_name !== "" && (await resolveTrackedInstance(app.data, key)) !== undefined;
   if (live) {
-    if (hold.table_name !== "") {
+    if (tracked) {
       const res = await cancelTrackedRun(app, { processInstanceKey: key, actor: input.by, reason: input.reason }, "/actions/restore/hold", caller, agent);
       if (res.status !== 200) return "error" in res.body && res.body.error ? res.body.error : `the cancel answered ${res.status}`;
     } else {
@@ -60,7 +62,7 @@ async function cancelHeld(app: AppApi, hold: RestoreHold, input: { by: string; r
       if (!res.ok) return res.error ?? "the engine did not end the run";
     }
   }
-  if (!live || hold.table_name === "") {
+  if (!live || !tracked) {
     const lock = await releaseRepoLocksConfirmed(app.data, app.engine, key);
     if (!lock.confirmed) return `the run's repo lock could not be released: ${lock.error ?? "unknown"}`;
   }

@@ -13,7 +13,7 @@
 // Only the operator ends a hold, by resuming or cancelling the run (operations/resolveRestoreHold.ts).
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient, ProcessInstanceSnapshot } from "@nanobpm/urban";
-import { paginate } from "@nanobpm/urban/runtime";
+import { emptySearchPageInfo, paginate, type SearchPageInfo, type SearchPageRequest } from "@nanobpm/urban/runtime";
 import { engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { fetchFullVariableValue } from "./engineVariable.ts";
@@ -93,15 +93,19 @@ async function suspensionShown(key: string): Promise<boolean> {
  *  good, so the worker stops the agent; the job is handed out again once the run is resumed. Every job is revoked:
  *  the engine does not record who holds one, so its search shows a job an agent works on without a worker. */
 async function revokeLeases(key: string): Promise<void> {
-  const res = await engineFetch(`${engineBase()}/jobs/search`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ filter: { processInstanceKey: key, state: "CREATED" }, page: { limit: 1000 } }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) throw new Error(`the engine did not list the jobs of process instance ${key}: HTTP ${res.status}`);
-  const body: { items?: { jobKey: string }[] } = await res.json();
-  let leased = (body.items ?? []).map((j) => j.jobKey);
+  const search = async (page?: SearchPageRequest) => {
+    const res = await engineFetch(`${engineBase()}/jobs/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filter: { processInstanceKey: key, state: "CREATED" }, page }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`the engine did not list the jobs of process instance ${key}: HTTP ${res.status}`);
+    const body: { items?: { jobKey: string }[]; page?: SearchPageInfo } = await res.json();
+    return { items: body.items ?? [], page: body.page ?? emptySearchPageInfo() };
+  };
+  let leased: string[] = [];
+  for await (const job of paginate(search, { limit: 1000 })) leased.push(job.jobKey);
   // An accepted revocation proves nothing yet: the lease ends at the engine's next expiry check, and an agent can still
   // renew it before that. The engine's refusal is the proof, because only a job without a lease is refused.
   for (let attempt = 0; attempt < 40 && leased.length > 0; attempt++) {
@@ -363,6 +367,8 @@ export async function closeCancelledHold(data: DataLayer, hold: RestoreHold, by:
     await serialTx(data.open(), async (q) => {
       await q.exec(`UPDATE "${hold.table_name}" SET "${field}" = ? WHERE "${keyField}" = ? AND "${field}" IN (${active.map(() => "?").join(", ")})`, [onTerminated?.set?.[field] ?? "abandoned", hold.root_key, ...active]);
       if (hold.table_name !== "pull_requests") return;
+      // The PR of another run (its merge loop, say) is not lost, and its questions are not this run's.
+      if ((await q.query("SELECT 1 FROM pull_requests WHERE pr_key = ? AND process_key != ?", [hold.row_key, hold.root_key])).length > 0) return;
       await q.exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [hold.row_key]);
       await q.exec("INSERT OR IGNORE INTO restore_lost_prs (pr_key) VALUES (?)", [hold.row_key]);
     });

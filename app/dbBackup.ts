@@ -144,6 +144,10 @@ export async function backupDatabase(source: string, dest: string, now: Date = n
   }
   const dir = dirname(target);
   mkdirSync(dir, { recursive: true });
+  // A sidecar may not exist yet, so its own name is compared as well as what it links to.
+  const names = [join(realpathSync(dir), basename(target)), ...(existsSync(target) ? [realpathSync(target)] : [])];
+  const sidecar = SIDECARS.find((s) => names.includes(realpathSync(source) + s));
+  if (sidecar !== undefined) throw new Error(`the backup path is the app database's own ${sidecar} file; give another file name`);
   const tmp = join(dir, `.${basename(target)}.${randomUUID()}.partial`);
   const backupAt = now.toISOString();
   try {
