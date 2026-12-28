@@ -30,8 +30,8 @@ import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFo
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
-import { coveringRunFor, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
-import { engineSuspension, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, treeOf } from "./restoreHolds.ts";
+import { isCoveredByHeldLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
+import { endedInstances, engineSuspension, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, treeOf, unseenHeldInstance } from "./restoreHolds.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 
 export interface CatchUpItem {
@@ -63,6 +63,7 @@ export interface CatchUpDeps {
   /** The full value of a variable the engine's search clipped. */
   fullVariable?: (variableKey: string) => Promise<string | undefined>;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 type Vars = Record<string, unknown>;
@@ -150,6 +151,9 @@ class CatchUp {
   async run(): Promise<CatchUpReport> {
     await supersedeHolds(this.deps.data, this.at());
     this.live = await liveInstances(this.deps.engine);
+    // Suspended by an earlier catch-up, perhaps one cut short before it recorded the hold.
+    const unseen = await unseenHeldInstance(this.deps.data, this.deps.suspension ?? engineSuspension, this.live);
+    if (unseen !== null) throw new Error(`process instance ${unseen} was suspended for the operator, but the engine's search does not show it yet`);
     for (const state of ["ACTIVE", "SUSPENDED"]) for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } })) this.startedSince.add(i.processInstanceKey);
     // Merge loops last: a PR whose convergence loop is only just ending belongs to its merge loop.
     const roots = [...this.live.values()]
@@ -171,13 +175,20 @@ class CatchUp {
   }
 
   private async suspend(roots: ReadonlySet<string>): Promise<void> {
-    if (roots.size > 0) await suspendRuns(this.deps.engine, this.deps.suspension ?? engineSuspension, roots);
+    if (roots.size > 0) await suspendRuns(this.deps.data, this.deps.engine, this.deps.suspension ?? engineSuspension, roots);
   }
 
-  /** Suspend one run. False when it ended before it could be: then it is no live run any more. */
+  /** Suspend one run. False when the engine says it ended before it could be: then it is no live run any more. A
+   *  search may not show a run whose state has just changed. One that stays out of sight stops the start: without
+   *  its hold it would be suspended and nobody would know. */
   private async freeze(root: string): Promise<boolean> {
     await this.suspend(new Set([root]));
-    const now = await liveInstances(this.deps.engine);
+    let now = await liveInstances(this.deps.engine);
+    for (let tries = 0; !now.has(root) && !(await endedInstances(this.deps.engine, [root])).has(root); tries++) {
+      if (tries === READ_TRIES) throw new Error(`the engine does not show whether process instance ${root}, just suspended, is live or has ended`);
+      await (this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(READ_PAUSE_MS);
+      now = await liveInstances(this.deps.engine);
+    }
     for (const i of treeOf(this.live, root)) this.live.delete(i.processInstanceKey);
     for (const i of treeOf(now, root)) this.live.set(i.processInstanceKey, i);
     return this.live.has(root);
@@ -224,8 +235,8 @@ class CatchUp {
     this.note("rebuilt", table, key, `updated from its live process instance (${String(existing.status)} -> ${String(facts.status)})`);
   }
 
-  /** Hold the run `root`, already suspended: one hold for the root (with its row, when the app has one) and one
-   *  for every row that belongs to a child. `resumeStatus` null: it can only be cancelled. */
+  /** Hold the run `root`, already suspended: one hold for the root (with its row, when `of` names one) and one
+   *  for every other row that belongs to it or to a child. `resumeStatus` null: it can only be cancelled. */
   private async hold(
     root: string,
     of: { table: string; rowKey: string | null; repo: string | null; reasons: string[]; resumeStatus: string | null; lock?: NeededLock | null },
@@ -236,10 +247,10 @@ class CatchUp {
     const reasons = [...of.reasons];
     const children: { key: string; processId: string; table: string; rowKey: string | null }[] = [];
     for (const i of treeOf(this.live, root)) {
-      if (i.processInstanceKey === root) continue;
-      const own = CHILD_TABLE_OF[i.processDefinitionId ?? ""];
+      const own = i.processInstanceKey === root ? undefined : CHILD_TABLE_OF[i.processDefinitionId ?? ""];
       let known = false;
       for (const table of heldTables()) {
+        if (i.processInstanceKey === root && table === of.table) continue;
         for (const row of await data.table<Vars>(table, keyColumn(table)).find({ [keyFieldFor(table)]: i.processInstanceKey })) {
           known ||= table === own;
           children.push({ key: i.processInstanceKey, processId: i.processDefinitionId ?? "", table, rowKey: text(row[keyColumn(table)]) });
@@ -286,7 +297,7 @@ class CatchUp {
     // A merge loop goes on under the lock of its convergence loop. A lock this very run gave up stays given up.
     if (row?.state === "held" && (merging || row.process_key === key)) return null;
     if (!merging && row?.state === "released" && row.process_key === key) return null;
-    if (text(vars.prKey) !== null && (await coveringRunFor(this.deps.data, repo, runKey)) !== null) return null;
+    if (text(vars.prKey) !== null && (await isCoveredByHeldLock(this.deps.data, repo, runKey))) return null;
     return { runKey, exclusive: lockModeOf(vars.lockMode) === "exclusive" };
   }
 
@@ -541,8 +552,11 @@ class CatchUp {
         const chunk = ended.slice(n, n + 100);
         const states = new Map((await searchInstances(this.deps.engine, { processInstanceKeys: chunk.map((r) => String(r[b.keyField])) })).map((i) => [i.processInstanceKey, i.state]));
         for (const row of chunk) {
+          const state = states.get(String(row[b.keyField]));
+          // Live after all: the search for live runs was out of date, so this run was neither rebuilt nor held.
+          if (state === "ACTIVE" || state === "SUSPENDED") throw new Error(`the engine's searches disagree about whether process instance ${String(row[b.keyField])} is live`);
           // TERMINATED is folded by instance tracking; an unknown instance is app/reconcile.ts's to judge.
-          if (states.get(String(row[b.keyField])) === "COMPLETED") await this.finish(b.table, statusField, row);
+          if (state === "COMPLETED") await this.finish(b.table, statusField, row);
         }
       }
     }
@@ -624,6 +638,10 @@ export const FEATURE_READINESS = /^(pf_|preflight|readiness-escalation-pf$|prere
 
 /** The child processes whose wait is a record in the app: without the record, nothing would ever wake them. */
 const CHILD_TABLE_OF: Record<string, string> = { "prerequisite-wait": "feature_prerequisites" };
+
+/** How long a run that was just suspended may take to show up in the engine's searches. */
+const READ_TRIES = 20;
+const READ_PAUSE_MS = 500;
 
 const CLOCK_SKEW_MS = 5 * 60_000;
 

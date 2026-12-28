@@ -955,6 +955,18 @@ export interface ResumedRepoLock {
   now: string;
 }
 
+/** The run in flight without a lock row that an exclusive resume of `self` would run beside. The same implicit
+ *  holders as every other grant ({@link implicitHoldersFrom}); `self` counts as locked, so neither it nor the runs
+ *  linked to it are in its own way. Neither is a run held for its missing lock: it is suspended, and must get past
+ *  {@link resumeRepoLock} itself before it goes on. */
+async function implicitHolderBeside(data: DataLayer, repo: string, self: ResumedRepoLock, rows: readonly RepoLockRow[]): Promise<string | null> {
+  const own: RepoLockRow = { repo, run_key: self.runKey, mode: self.mode, state: "held", requested_at: self.now, granted_at: self.now, process_key: self.processKey };
+  const waiting = await data.open().query<{ lock_run_key: string }>("SELECT lock_run_key FROM restore_holds WHERE state != 'resolved' AND lock_run_key IS NOT NULL");
+  const suspended = new Set(waiting.map((h) => h.lock_run_key));
+  const holders = implicitHoldersFrom([...rows.filter((r) => r.run_key !== self.runKey), own], await scanTrackedRunsUncached(data, repo));
+  return holders.find((k) => !suspended.has(k)) ?? null;
+}
+
 /** Give a held run its lock back, unless another run holds one that excludes it. The check and the grant are one
  *  step under the repo mutex, so of two runs resumed together only one can get past it. Returns the run in the
  *  way, or null when this run is protected: by its own lock, or by that of the run that handed it its PR. */
@@ -965,8 +977,11 @@ export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Pr
     async () => {
       const cover = await coveringLockFor(data, repo, lock.runKey);
       if (cover?.held && (lock.mode === "shared" || cover.mode === "exclusive")) return null;
-      const other = (await rowsFor(data, repo)).find((l) => l.state === "held" && l.run_key !== lock.runKey && (l.mode === "exclusive" || lock.mode === "exclusive"));
+      const locks = await rowsFor(data, repo);
+      const other = locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && (l.mode === "exclusive" || lock.mode === "exclusive"));
       if (other) return other.run_key;
+      const implicit = lock.mode === "exclusive" ? await implicitHolderBeside(data, repo, lock, locks) : null;
+      if (implicit !== null) return implicit;
       await data.open().exec(
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'held',?,?,?)
          ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'held', "requested_at" = excluded."requested_at",
@@ -2017,6 +2032,11 @@ export async function withLockFence<T>(
  */
 export async function coveringRunFor(data: DataLayer, repo: string, prKey: string): Promise<string | null> {
   return (await coveringLockFor(data, repo, prKey))?.runKey ?? null;
+}
+
+/** Whether another run's HELD lock protects PR run `prKey` now. A queued one protects nothing yet. */
+export async function isCoveredByHeldLock(data: DataLayer, repo: string, prKey: string): Promise<boolean> {
+  return (await coveringLockFor(data, repo, prKey))?.held === true;
 }
 
 /** {@link coveringRunFor} with the covering lock's state. A cover is either the owning feature run

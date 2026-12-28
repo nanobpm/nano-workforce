@@ -889,6 +889,10 @@ Operator steps: `docs/recovery.md`.
   (`resolveRestoreHold`): resume checks for and takes the missing lock in one step, then restores the status,
   then resumes the engine; cancel uses the one cancel implementation. A resume that stopped half-way can be
   repeated. The poll pass that keeps held runs suspended takes turns with these decisions.
+  A protection ends only on positive evidence. An instance missing from the engine's searches, which can be out of
+  date, has not ended: the run stays held. Each instance is recorded in `restore_held_instances` before it is
+  suspended, and a resume finishes only when the engine has confirmed all of them. An exclusive resume counts active
+  runs without a lock row as holders, and only a held lock of a feature run covers its PR.
 
 ## 11. Merge stage (`merge-loop.bpmn`)
 

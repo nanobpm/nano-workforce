@@ -743,16 +743,19 @@ test("review #1392 r5: orphaning one vanished prerequisite edge never touches a 
   );
 });
 
-test("a run held after a restore whose instance has ended is not orphaned: only an operator ends the hold (#2041)", async () => {
+test("a run held after a restore is not orphaned, whether its instance has ended or is only not shown: only an operator ends the hold (#2041)", async () => {
   const { data, raw } = freshData();
   ensureInstanceState(raw);
   seedFeatureRun(raw, "owner/repo#1", "held", "71");
   seedFeatureRun(raw, "owner/repo#2", "running", "72");
+  seedFeatureRun(raw, "owner/repo#3", "held", "73");
   raw.exec(`INSERT INTO restore_holds (root_key, process_key, process_id, table_name, row_key, live, reason, held_at)
-            VALUES ('71', '71', 'feature', 'feature_runs', 'owner/repo#1', 0, 'cancelled after the backup', '2026-01-01')`);
+            VALUES ('71', '71', 'feature', 'feature_runs', 'owner/repo#1', 0, 'cancelled after the backup', '2026-01-01'),
+                   ('73', '73', 'feature', 'feature_runs', 'owner/repo#3', 1, 'its lock may be missing', '2026-01-01')`);
   const res = await reconcileVanishedInstances(data, { now: AT, engineActive: async () => false });
   assertEquals(new Set(res.orphaned.map((o) => o.key)), new Set(["72"]));
   assertEquals(raw.prepare("SELECT status FROM feature_runs WHERE process_key = '71'").get()?.status, "held");
+  assertEquals(raw.prepare("SELECT status FROM feature_runs WHERE process_key = '73'").get()?.status, "held");
   // Once the hold is closed the row is like any other.
   raw.exec("UPDATE restore_holds SET state = 'resolved'");
   assertEquals((await reconcileVanishedInstances(data, { now: AT, engineActive: async () => false })).orphaned.some((o) => o.key === "71"), true);

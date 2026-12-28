@@ -61,7 +61,8 @@ the backup.
    The same report is stored as JSON in the `app_restores` table.
 6. **Decide about each held run** ([Held runs](#held-runs)). They do nothing until you do.
 
-If the engine cannot be read, the app does not start. Nothing is lost: fix the connection and start it again.
+If the engine cannot be read, or its search does not yet show a run the app has just suspended, the app does not
+start. Nothing is lost: fix the connection and start it again.
 
 ## What comes back, and what is lost
 
@@ -118,9 +119,16 @@ nwf holds resolve <processInstanceKey> cancel
   since the backup and wait until they have merged. The run takes its repo lock if that was missing, and goes on
   from where it stood. Add `--exclusive=true` if it had the repo to itself. If another run holds a lock that excludes
   it, the resume is refused: try again when that run has ended. If a resume fails half-way, for example because the
-  engine cannot be reached, the run stays on the list: resume it again to finish.
-- **Cancel** ends the run and marks it abandoned. Submit it again if you still want it.
+  engine cannot be reached or does not confirm every process instance of the run, the run stays on the list: resume
+  it again to finish.
+- **Cancel** ends the run and marks it abandoned. Submit it again if you still want it. This also clears a held run
+  that the engine no longer has.
 - Some runs are listed as not resumable: they have already ended, or need records that are gone. Cancel those.
+
+A run leaves the list only when you decide about it, or when the engine reports that it has ended. A run that the
+engine's search merely does not show stays held.
+
+An exclusive run is resumed only when no other run is active in its repository, including one that has no lock.
 
 While a run is held, **no other run gets a new lock in its repository**, because the held run may be the one that
 had it. For a held delivery-graph run, and for a run that does not say which repository it works on (a batch, for

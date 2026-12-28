@@ -4,9 +4,13 @@
 //   - on the engine, the run's root instance and all its children are suspended, so no job is activated and no
 //     timer or message moves it;
 //   - in the database, each of its rows says `held`. No poller selects that status, and a trigger (migration
-//     304) ignores any other status written over it, so a late poller or worker cannot move it either;
+//     306) ignores any other status written over it, so a late poller or worker cannot move it either;
 //   - in `restore_holds`, the reason and what a resume needs. While the hold of a live run is open, no new lock
 //     is granted in its repository (`regrant`, app/repoLockStore.ts): its own lock may be the missing one.
+//
+// A protection ends only on positive evidence. The engine's searches can be out of date, so an instance that is
+// missing from one is neither ended nor resumed: a hold is dropped only when the engine says the run has ended
+// ({@link endedInstances}), and a resume goes by the instances recorded before they were suspended.
 // Only the operator ends a hold, by resuming or cancelling the run (operations/resolveRestoreHold.ts).
 import type { DataLayer, EngineClient, ProcessInstanceSnapshot } from "@nanobpm/urban";
 import { paginate } from "@nanobpm/urban/runtime";
@@ -14,6 +18,7 @@ import { engineFetch } from "./engineAuth.ts";
 import { resolveEngineAddress } from "./enginePreflight.ts";
 import { baseStatusFieldFor, engineBackedBindings, trackingBindingFor } from "./instanceTracking.ts";
 import { resumeRepoLock } from "./repoLockStore.ts";
+import { serialTx } from "./serialTx.ts";
 
 export const HELD_STATUS = "held";
 
@@ -70,6 +75,38 @@ export async function liveInstances(engine: HoldEngine): Promise<Map<string, Pro
   return out;
 }
 
+/** Which of these instances the engine positively reports as ended. An instance it does not show is not among
+ *  them: the search may be out of date. The opposite is not possible, because an ended instance stays ended. */
+export async function endedInstances(engine: HoldEngine, keys: readonly string[]): Promise<Set<string>> {
+  if (keys.length === 0) return new Set();
+  const found = await searchInstances(engine, { processInstanceKeys: [...keys] });
+  return new Set(found.filter((i) => i.state !== undefined && ENDED_STATES.has(i.state)).map((i) => i.processInstanceKey));
+}
+const ENDED_STATES: ReadonlySet<string> = new Set(["COMPLETED", "TERMINATED", "CANCELED"]);
+
+/** The instances recorded as suspended for the hold of `root`. */
+async function recordedInstances(data: DataLayer, root: string): Promise<string[]> {
+  return (await data.open().query<{ process_key: string }>("SELECT process_key FROM restore_held_instances WHERE root_key = ?", [root])).map((r) => r.process_key);
+}
+
+/** Suspend these instances of the run `root`, after recording them. */
+async function suspendInstances(data: DataLayer, setSuspension: SetSuspension, root: string, keys: readonly string[]): Promise<void> {
+  const at = new Date().toISOString();
+  await serialTx(data.open(), async (q) => {
+    for (const key of keys) {
+      await q.exec("INSERT INTO restore_held_instances (process_key, root_key, recorded_at) VALUES (?, ?, ?) ON CONFLICT (process_key) DO UPDATE SET root_key = excluded.root_key", [key, root, at]);
+    }
+  });
+  for (const key of keys) await setSuspension(key, "suspension");
+}
+
+/** An instance recorded as suspended that the engine still has but `live` does not show, or null. */
+export async function unseenHeldInstance(data: DataLayer, setSuspension: SetSuspension, live: ReadonlyMap<string, unknown>): Promise<string | null> {
+  const recorded = await data.open().query<{ process_key: string }>("SELECT process_key FROM restore_held_instances");
+  for (const r of recorded) if (!live.has(r.process_key) && (await setSuspension(r.process_key, "suspension"))) return r.process_key;
+  return null;
+}
+
 export function rootOf(live: ReadonlyMap<string, ProcessInstanceSnapshot>, key: string): string {
   let at = key;
   const seen = new Set<string>();
@@ -87,14 +124,22 @@ export function treeOf(live: ReadonlyMap<string, ProcessInstanceSnapshot>, root:
   return [...live.values()].filter((i) => rootOf(live, i.processInstanceKey) === root).sort((a, b) => Number(b.processInstanceKey === root) - Number(a.processInstanceKey === root));
 }
 
-/** Suspend whole runs, and the children one of them was only just starting. */
-export async function suspendRuns(engine: HoldEngine, setSuspension: SetSuspension, roots: ReadonlySet<string>): Promise<void> {
+/** Suspend whole runs, and the children one of them was only just starting. Each root gets the command whatever a
+ *  search says about it, and the engine's answer to a command counts, not a search that still shows ACTIVE. */
+export async function suspendRuns(data: DataLayer, engine: HoldEngine, setSuspension: SetSuspension, roots: ReadonlySet<string>): Promise<void> {
+  const done = new Set<string>();
   for (let round = 0; round < 10; round++) {
     const live = await liveInstances(engine);
-    const running = [...live.values()].filter((i) => i.state === "ACTIVE" && roots.has(rootOf(live, i.processInstanceKey)));
-    if (running.length === 0) return;
-    running.sort((a, b) => Number(roots.has(b.processInstanceKey)) - Number(roots.has(a.processInstanceKey)));
-    for (const i of running) await setSuspension(i.processInstanceKey, "suspension");
+    let sent = 0;
+    for (const root of roots) {
+      const tree = treeOf(live, root);
+      const keys = [...new Set([...(round === 0 ? [root] : []), ...tree.map((i) => i.processInstanceKey)])].filter((k) => !done.has(k));
+      if (keys.length === 0) continue;
+      await suspendInstances(data, setSuspension, root, keys);
+      for (const k of keys) done.add(k);
+      sent += keys.length;
+    }
+    if (sent === 0) return;
   }
   throw new Error("a held run could not be suspended: it keeps starting new process instances");
 }
@@ -102,15 +147,17 @@ export async function suspendRuns(engine: HoldEngine, setSuspension: SetSuspensi
 /** Record a hold and set the row it covers to `held`. Repeatable: an existing hold is replaced. */
 export async function recordHold(data: DataLayer, hold: NewHold): Promise<void> {
   const cols = Object.entries(hold);
-  await data.open().exec(
-    `INSERT INTO restore_holds (${cols.map(([c]) => c).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})
-     ON CONFLICT (process_key, table_name) DO UPDATE SET ${cols.map(([c]) => `${c} = excluded.${c}`).join(", ")},
-       state = 'open', resolution = NULL, resolved_by = NULL, resolved_at = NULL`,
-    cols.map(([, v]) => v),
-  );
-  if (hold.table_name === "") return;
-  const { keyField } = trackingBindingFor(hold.table_name);
-  await data.open().exec(`UPDATE "${hold.table_name}" SET "${baseStatusFieldFor(hold.table_name)}" = '${HELD_STATUS}' WHERE "${keyField}" = ?`, [hold.process_key]);
+  await serialTx(data.open(), async (q) => {
+    await q.exec(
+      `INSERT INTO restore_holds (${cols.map(([c]) => c).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})
+       ON CONFLICT (process_key, table_name) DO UPDATE SET ${cols.map(([c]) => `${c} = excluded.${c}`).join(", ")},
+         state = 'open', resolution = NULL, resolved_by = NULL, resolved_at = NULL`,
+      cols.map(([, v]) => v),
+    );
+    if (hold.table_name === "") return;
+    const { keyField } = trackingBindingFor(hold.table_name);
+    await q.exec(`UPDATE "${hold.table_name}" SET "${baseStatusFieldFor(hold.table_name)}" = '${HELD_STATUS}' WHERE "${keyField}" = ?`, [hold.process_key]);
+  });
 }
 
 /** The holds still waiting for the operator, one entry per row. */
@@ -145,17 +192,23 @@ export async function heldRuns(data: DataLayer): Promise<HeldRun[]> {
   return [...runs.values()];
 }
 
-async function settle(data: DataLayer, rootKey: string, resolution: string, by: string | null, at: string): Promise<void> {
-  await data.open().exec("UPDATE restore_holds SET state = 'resolved', resolution = ?, resolved_by = ?, resolved_at = ? WHERE root_key = ? AND state != 'resolved'", [resolution, by, at, rootKey]);
+type Writer = Parameters<Parameters<ReturnType<DataLayer["open"]>["tx"]>[0]>[0];
+
+/** Every write of a hold goes through {@link serialTx}: on its own it could join another handler's open
+ *  transaction and be rolled back with it, after the engine has already acted on it. */
+async function settle(q: Writer, rootKey: string, resolution: string, by: string | null, at: string): Promise<void> {
+  await q.exec("DELETE FROM restore_held_instances WHERE root_key = ?", [rootKey]);
+  await q.exec("UPDATE restore_holds SET state = 'resolved', resolution = ?, resolved_by = ?, resolved_at = ? WHERE root_key = ? AND state != 'resolved'", [resolution, by, at, rootKey]);
 }
 
 /** Before a new catch-up: the holds of an older one are worked out again from the engine. Holds are not the
- *  truth after a second restore, the engine's suspension is. */
+ *  truth after a second restore, the engine's suspension is. The suspended instances stay recorded. */
 export async function supersedeHolds(data: DataLayer, at: string): Promise<void> {
-  await data.open().exec("UPDATE restore_holds SET state = 'resolved', resolution = 'superseded', resolved_at = ? WHERE state != 'resolved'", [at]);
+  await serialTx(data.open(), (q) => q.exec("UPDATE restore_holds SET state = 'resolved', resolution = 'superseded', resolved_at = ? WHERE state != 'resolved'", [at]));
 }
 
-/** Poll pass: keep held runs suspended, and drop the hold of a run that was cancelled some other way. */
+/** Poll pass: keep held runs suspended, and drop the hold of a run that the engine says has ended. A run it does
+ *  not show stays held. */
 export async function maintainRestoreHolds(data: DataLayer, engine: HoldEngine, setSuspension: SetSuspension = engineSuspension): Promise<void> {
   const holds = (await openHolds(data)).filter((h) => h.live === 1);
   if (holds.length === 0) return;
@@ -166,9 +219,13 @@ export async function maintainRestoreHolds(data: DataLayer, engine: HoldEngine, 
     await withHold(root, async () => {
       const now = (await openHolds(data, root)).filter((h) => h.live === 1);
       if (now.length === 0) return;
-      if (!live.has(root)) return await settle(data, root, "ended", null, new Date().toISOString());
+      if (!live.has(root) && (await endedInstances(engine, [root])).has(root)) {
+        return await serialTx(data.open(), (q) => settle(q, root, "ended", null, new Date().toISOString()));
+      }
       if (now.some((h) => h.state !== "open")) return; // a resume cut short: the operator completes it
-      for (const i of treeOf(live, root)) if (i.state === "ACTIVE") await setSuspension(i.processInstanceKey, "suspension");
+      const mine = new Set([...treeOf(live, root).map((i) => i.processInstanceKey), ...(await recordedInstances(data, root))]);
+      const running = [...mine].filter((k) => live.get(k)?.state === "ACTIVE");
+      if (running.length > 0) await suspendInstances(data, setSuspension, root, running);
     });
   }
 }
@@ -189,8 +246,10 @@ export async function withHold<T>(rootKey: string, fn: () => Promise<T>): Promis
 }
 
 /** Let a held run go on. Its lock and its row's status come first, then the engine: a run is never active
- *  without them. A resume cut short is completed by the next one, which asks for every instance again: one that
- *  already runs is no error (see {@link SetSuspension}). Call it in {@link withHold}. */
+ *  without them. Every instance recorded as suspended is resumed, whether a search shows it or not, and the hold
+ *  stays until each one is resumed or known to have ended. A resume cut short is completed by the next one, which
+ *  asks for every instance again: one that already runs is no error (see {@link SetSuspension}). Call it in
+ *  {@link withHold}. */
 export async function resumeHeld(
   data: DataLayer,
   engine: HoldEngine,
@@ -208,33 +267,44 @@ export async function resumeHeld(
     const other = await resumeRepoLock(data, { repo: h.repo, runKey: h.lock_run_key, mode, processKey: h.process_key, now });
     if (other !== null) return { ok: false, status: 409, error: `${other} holds a lock on ${h.repo} that excludes this run: resume it when that one has ended` };
   }
-  await data.open().exec("UPDATE restore_holds SET state = 'resuming' WHERE root_key = ? AND state = 'open'", [input.rootKey]);
-  for (const h of holds) {
-    if (h.table_name === "") continue;
-    const field = baseStatusFieldFor(h.table_name);
-    await data
-      .open()
-      .exec(`UPDATE "${h.table_name}" SET "${field}" = ? WHERE "${trackingBindingFor(h.table_name).keyField}" = ? AND "${field}" = '${HELD_STATUS}'`, [h.resume_status, h.process_key]);
+  await serialTx(data.open(), async (q) => {
+    await q.exec("UPDATE restore_holds SET state = 'resuming' WHERE root_key = ? AND state = 'open'", [input.rootKey]);
+    for (const h of holds) {
+      if (h.table_name === "") continue;
+      const field = baseStatusFieldFor(h.table_name);
+      await q.exec(`UPDATE "${h.table_name}" SET "${field}" = ? WHERE "${trackingBindingFor(h.table_name).keyField}" = ? AND "${field}" = '${HELD_STATUS}'`, [h.resume_status, h.process_key]);
+    }
+  });
+  const shown = treeOf(await liveInstances(engine), input.rootKey).map((i) => i.processInstanceKey);
+  const missing: string[] = [];
+  for (const key of new Set([input.rootKey, ...shown, ...(await recordedInstances(data, input.rootKey))])) if (!(await setSuspension(key, "resumption"))) missing.push(key);
+  const ended = await endedInstances(engine, missing);
+  if (ended.has(input.rootKey)) {
+    await serialTx(data.open(), (q) => settle(q, input.rootKey, "ended", input.by, now));
+    return { ok: false, status: 409, error: "this run has already ended" };
   }
-  for (const i of treeOf(await liveInstances(engine), input.rootKey)) await setSuspension(i.processInstanceKey, "resumption");
-  await settle(data, input.rootKey, "resumed", input.by, now);
+  const unknown = missing.filter((k) => !ended.has(k));
+  if (unknown.length > 0) return { ok: false, status: 409, error: `the engine did not confirm that process instance ${unknown.join(", ")} goes on: the run stays on the list, resume it again or cancel it` };
+  await serialTx(data.open(), (q) => settle(q, input.rootKey, "resumed", input.by, now));
   return { ok: true };
 }
 
-/** After the operator cancelled a held run: close its hold. A run whose instance had already ended leaves
- *  nothing for instance tracking to see, so its rows get their terminated status here. */
-export async function closeCancelledHold(data: DataLayer, rootKey: string, by: string): Promise<void> {
-  const db = data.open();
-  for (const h of await openHolds(data, rootKey)) {
-    if (h.live === 1 || h.table_name === "") continue;
-    const { keyField, onTerminated } = trackingBindingFor(h.table_name);
-    const status = onTerminated?.set?.[baseStatusFieldFor(h.table_name)] ?? "abandoned";
-    // The trigger lets only a terminal status past an open hold; `reviewed` (conformance) is none.
-    await db.exec("UPDATE restore_holds SET state = 'resuming' WHERE hold_id = ?", [h.hold_id]);
-    await db.exec(`UPDATE "${h.table_name}" SET "${baseStatusFieldFor(h.table_name)}" = ? WHERE "${keyField}" = ?`, [status, h.process_key]);
-    if (h.table_name === "pull_requests") await db.exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [h.row_key]);
-  }
-  await settle(data, rootKey, "cancelled", by, new Date().toISOString());
+/** After the operator cancelled a held run: close its hold. A run whose instance had already ended (`gone`: since
+ *  it was held) leaves nothing for instance tracking to see, so its rows get their terminated status here. */
+export async function closeCancelledHold(data: DataLayer, rootKey: string, by: string, gone = false): Promise<void> {
+  const holds = await openHolds(data, rootKey);
+  await serialTx(data.open(), async (q) => {
+    for (const h of holds) {
+      if ((h.live === 1 && !gone) || h.table_name === "") continue;
+      const { keyField, onTerminated } = trackingBindingFor(h.table_name);
+      const status = onTerminated?.set?.[baseStatusFieldFor(h.table_name)] ?? "abandoned";
+      // The trigger lets only a terminal status past an open hold; `reviewed` (conformance) is none.
+      await q.exec("UPDATE restore_holds SET state = 'resuming' WHERE hold_id = ?", [h.hold_id]);
+      await q.exec(`UPDATE "${h.table_name}" SET "${baseStatusFieldFor(h.table_name)}" = ? WHERE "${keyField}" = ?`, [status, h.process_key]);
+      if (h.table_name === "pull_requests") await q.exec("UPDATE escalations SET status = 'stale' WHERE pr_key = ? AND status = 'open'", [h.row_key]);
+    }
+    await settle(q, rootKey, "cancelled", by, new Date().toISOString());
+  });
 }
 
 /** The tables whose rows a hold covers. `delivery_units` is a projection its triggers keep. */

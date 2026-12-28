@@ -252,6 +252,22 @@ test("a frozen holder stops when it wakes, and only the start-up path can give i
   await next.release();
 });
 
+test("the lease ends on time although a renewal hangs and nobody asks", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const a = await holder(t);
+  await a.pass(TTL);
+  a.store.renew = () => new Promise(() => {});
+  await a.pass(TTL / 2);
+  assert.equal(a.lapsed.length, 0);
+  await a.pass(TTL / 2 + 500);
+  assert.deepEqual([a.lapsed.length, a.lost], [1, []]);
+
+  const b = await holder(t);
+  await b.lease.release();
+  await b.pass(2 * TTL);
+  assert.deepEqual([b.lapsed, b.lost], [[], []], "a released lease does not lapse");
+});
+
 test("a renewal that lands only after the lease ran out does not keep it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const a = await holder(t);

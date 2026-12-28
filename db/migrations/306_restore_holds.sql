@@ -1,5 +1,5 @@
--- 306_restore_holds.sql — issue #2041: the runs held after a restore (app/restoreHolds.ts). EXPAND only (one new
--- table, new triggers).
+-- 306_restore_holds.sql — issue #2041: the runs held after a restore (app/restoreHolds.ts). EXPAND only (two new
+-- tables, new triggers).
 --
 -- The runner wraps each file in its own transaction, so this file must NOT contain BEGIN/COMMIT.
 
@@ -26,6 +26,15 @@ CREATE TABLE IF NOT EXISTS restore_holds (
   resolved_at    TEXT,
   UNIQUE (process_key, table_name)
 );
+
+-- Every instance the app suspended for a hold, recorded BEFORE it is suspended. The engine's searches can be out
+-- of date, so a resume goes by this list and not only by what a search shows at that moment.
+CREATE TABLE IF NOT EXISTS restore_held_instances (
+  process_key  TEXT PRIMARY KEY,
+  root_key     TEXT NOT NULL,             -- restore_holds.root_key
+  recorded_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS restore_held_instances_root ON restore_held_instances (root_key);
 
 -- The one guard that keeps every poller and worker off a held row: its status only changes to a terminal one
 -- (the run was cancelled or is gone) until the operator resumes it.

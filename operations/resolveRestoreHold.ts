@@ -15,7 +15,7 @@ import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { repoAccess, requireOperator } from "../app/identity.ts";
 import { engineBackedBindings, resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { releaseRepoLocksConfirmed } from "../app/repoLockStore.ts";
-import { closeCancelledHold, openHolds, type RestoreHold, resumeHeld, withHold } from "../app/restoreHolds.ts";
+import { closeCancelledHold, engineSuspension, openHolds, type RestoreHold, resumeHeld, withHold } from "../app/restoreHolds.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 import { cancelTrackedRun, runRepos } from "./cancelInstance.ts";
@@ -39,8 +39,13 @@ async function denied(app: AppApi, key: string, caller: Caller | undefined) {
 
 /** End the run on the engine and in its record. An error leaves the hold open, so it can be tried again. */
 async function cancelHeld(app: AppApi, holds: RestoreHold[], input: { key: string; by: string; reason: string }, caller: Caller | undefined, agent: string | null): Promise<string | null> {
-  const root = holds.find((h) => h.process_key === input.key) ?? holds[0];
-  if (root.live === 1) {
+  // The root may have a hold without a row beside the one of its row: then the row decides how it is cancelled.
+  const own = holds.filter((h) => h.process_key === input.key);
+  const root = own.find((h) => h.table_name !== "") ?? own[0] ?? holds[0];
+  // The engine's answer to a command, not a search, tells whether it still has the run. One that it has not (it
+  // ended long ago, or the engine was reset) cannot be cancelled there; without this its hold could never end.
+  const live = root.live === 1 && (await engineSuspension(input.key, "suspension"));
+  if (live) {
     if (root.table_name !== "") {
       const res = await cancelTrackedRun(app, { processInstanceKey: input.key, actor: input.by, reason: input.reason }, "/actions/restore/hold", caller, agent);
       if (res.status !== 200) return "error" in res.body && res.body.error ? res.body.error : `the cancel answered ${res.status}`;
@@ -49,11 +54,11 @@ async function cancelHeld(app: AppApi, holds: RestoreHold[], input: { key: strin
       if (!res.ok) return res.error ?? "the engine did not end the run";
     }
   }
-  if (root.live === 0 || root.table_name === "") {
+  if (!live || root.table_name === "") {
     const lock = await releaseRepoLocksConfirmed(app.data, app.engine, input.key);
     if (!lock.confirmed) return `the run's repo lock could not be released: ${lock.error ?? "unknown"}`;
   }
-  await closeCancelledHold(app.data, input.key, input.by);
+  await closeCancelledHold(app.data, input.key, input.by, !live);
   return null;
 }
 

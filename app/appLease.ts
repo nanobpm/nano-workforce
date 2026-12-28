@@ -409,10 +409,16 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   let lost = false;
   let released = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const stopTimers = (): void => {
+    clearTimeout(timer);
+    clearTimeout(watchdog);
+  };
   let renewing: Promise<void> = Promise.resolve();
   const lose = (reason: string): void => {
     if (lost || released) return;
     lost = true;
+    stopTimers();
     opts.onLost(reason);
   };
   /** The lease ran out: another app may have replaced it. So this app never holds it again; it stops and starts
@@ -420,10 +426,18 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   const lapse = (): void => {
     if (lost || released) return;
     lost = true;
-    if (timer) clearTimeout(timer);
+    stopTimers();
     opts.onLapsed(`lease ${epoch} was not confirmed for ${Math.round((now() - confirmedAt) / 1000)}s`);
   };
   const lapsed = (): boolean => now() - confirmedAt >= ttlMs;
+  /** Ends the lease at its deadline, whatever else is going on: a renewal can hang for longer than the lease
+   *  lasts, and workers never ask {@link AppLease.active}. */
+  const watch = (): void => {
+    clearTimeout(watchdog);
+    if (lost || released) return;
+    watchdog = setTimeout(() => (lapsed() ? lapse() : watch()), Math.max(1, confirmedAt + ttlMs - now()));
+    watchdog.unref?.();
+  };
   const active = (): boolean => {
     if (lapsed()) lapse();
     return !lost && !released && now() - confirmedAt < (ttlMs * 2) / 3;
@@ -442,6 +456,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
       else {
         confirmedAt = startedAt;
         failing = false;
+        watch();
       }
     } catch (err) {
       if (lapsed()) return lapse();
@@ -457,6 +472,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     timer.unref?.();
   };
   schedule();
+  watch();
   if (waitOutHolder > 0) {
     log.info("app lease: the previous app stopped without releasing it; waiting until it must have noticed, in case it is only cut off");
     await sleep(waitOutHolder);
@@ -467,7 +483,7 @@ export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
     async release() {
       if (released) return;
       released = true;
-      if (timer) clearTimeout(timer);
+      stopTimers();
       await renewing;
       if (lost) return;
       await store.release({ epoch, value: mine }).catch((err) => log.warn(`app lease: release failed (${message(err)})`));
