@@ -15,7 +15,7 @@ test("a changed worker.ts selects its sibling and its real importers, not every 
   assert.deepEqual(skipped, []);
   assert.ok(selected.includes("workers/merge/worker.test.ts"));
   assert.ok(selected.length < 20, `selected ${selected.length}`);
-  for (const t of selected) assert.match(readFileSync(t, "utf8"), /merge\/worker\.ts|"\.\/worker\.ts"/, t);
+  for (const t of selected) assert.match(readFileSync(t, "utf8"), /merge\/worker\.ts|"\.\/worker\.ts"|"merge"[^]*"worker\.ts"/, t);
 });
 
 test("TypeScript references resolve relative to the test", () => {
@@ -46,6 +46,46 @@ test("a root file is matched by a resolving literal only", () => {
     "app/c.test.ts": 'import "./main.ts"; // main.ts',
   };
   assert.deepEqual(select(repo, ["main.ts"]).selected, ["app/a.test.ts", "app/b.test.ts"]);
+});
+
+test("a shared base name on a directory constant selects the tests that also name the directory", () => {
+  const sources = {
+    "test/template.test.ts": "const DIR = `${ROOT}pages/graphs`; read(`${DIR}/mount.js`);",
+    "test/join.test.ts": 'const DIR = join(ROOT, "pages", "graphs"); read(join(DIR, "mount.js"));',
+    "test/nested-join.test.ts": 'const DIR = join(PAGES, "graphs"); read(join(DIR, "mount.js"));',
+    "test/url.test.ts": 'const DIR = new URL("../pages/graphs/", import.meta.url); read(new URL("./mount.js", DIR));',
+    "test/parent.test.ts": 'const PAGES = join(ROOT, "pages"); read(`${PAGES}/graphs/mount.js`);',
+    "test/segment.test.ts": 'for (const p of ["graphs"]) read(`../pages/${p}/mount.js`);',
+  };
+  const repo = {
+    "pages/graphs/mount.js": "",
+    "pages/board/mount.js": "",
+    ...sources,
+    "test/board.test.ts": "const DIR = `${ROOT}pages/board`; read(`${DIR}/mount.js`);",
+    "test/other-name.test.ts": "const DIR = `${ROOT}pages/graphs`; read(`${DIR}/staged.mount.js`);",
+    "test/other-dir.test.ts": "const DIR = `${ROOT}pages/old-graphs`; read(`${DIR}/mount.js`);",
+  };
+  assert.deepEqual(select(repo, ["pages/graphs/mount.js"]).selected, Object.keys(sources).sort());
+  assert.deepEqual(select(repo, ["pages/board/mount.js"]).selected, ["test/board.test.ts"]);
+});
+
+test("a root file on a root constant is selected", () => {
+  const repo = {
+    "main.ts": "",
+    "app/a.test.ts": 'const ROOT = join(import.meta.dirname, ".."); read(`${ROOT}/main.ts`);',
+    "app/deep/b.test.ts": 'const ROOT = resolve(import.meta.dirname, "..", ".."); read(`${ROOT}/main.ts`);',
+    "app/deep/c.test.ts": 'const APP = resolve(import.meta.dirname, ".."); read(`${APP}/main.ts`);',
+  };
+  assert.deepEqual(select(repo, ["main.ts"]).selected, ["app/a.test.ts", "app/deep/b.test.ts"]);
+});
+
+test("the delivery-graphs tests are selected for the shared file names they load", () => {
+  const files = execFileSync("git", ["ls-files"], { encoding: "utf8" }).split("\n").filter((f) => f !== "" && existsSync(f));
+  for (const name of ["mount.js", "embed.html", "standalone.html"]) {
+    const { selected } = selectTests({ changed: [`pages/delivery-graphs/${name}`], files, read: (f) => readFileSync(f, "utf8") });
+    assert.ok(selected.includes("test/delivery-graphs-import.test.ts"), name);
+    assert.ok(selected.includes("test/delivery-graphs-embed.test.ts"), name);
+  }
 });
 
 test("resources are matched by base name, unless several files share that name", () => {

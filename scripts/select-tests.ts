@@ -8,7 +8,8 @@
  *               specifier, `new URL("./x.ts", …)`, `join(root, "app", "x.ts")`) or by its repo-relative
  *               path. A bare base name counts only for a non-TypeScript file that is loaded by name (a
  *               BPMN model, prompt, migration, page) and only when that name is unique in the repo:
- *               `worker.ts` names dozens of files, so it says nothing about which one a test uses.
+ *               `worker.ts` names dozens of files, so it says nothing about which one a test uses,
+ *               unless the test also names that file's directory (`${DIR}/mount.js`).
  *
  * A selection above {@link MAX_SELECTED_TESTS} keeps only the direct tests and leaves the rest to CI,
  * because a stop gate that times out protects nothing.
@@ -38,10 +39,18 @@ export interface Selection {
 
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** The part of a path literal that is static up to its end: `${DIR}/x.ts` and `./x.ts` give `x.ts`. */
+const staticTail = (spec: string): string => spec.replace(/^.*\}/, "").replace(/^(?:\.{0,2}\/)+/, "");
+const isPathSuffix = (path: string, suffix: string): boolean => path === suffix || path.endsWith(`/${suffix}`);
+
 /** A predicate: does the test `testFile`, with source `source`, name the changed file? */
-function referenceMatcher(changed: string, byName: boolean): (testFile: string, source: string) => boolean {
+function referenceMatcher(changed: string, byName: boolean, existing: ReadonlySet<string>): (testFile: string, source: string) => boolean {
   const name = posix.basename(changed);
+  const changedDir = posix.dirname(changed);
   const literal = new RegExp(`(?<=["'\`])[^"'\`\\n]*${escapeRegExp(name)}(?=["'\`?#])`, "g");
+  // A literal that may name the changed file's directory (for a root file: `..`, `../..`, `../`).
+  const dirEnd = changedDir === "." ? "\\.\\." : escapeRegExp(posix.basename(changedDir));
+  const dirLiteral = new RegExp(`(?<=["'\`])[^"'\`\\n]*${dirEnd}/?(?=["'\`])`, "g");
   // A root file's path IS its base name, so only a resolving literal identifies it.
   const path = changed.includes("/") ? new RegExp(`(?<![\\w.-])${escapeRegExp(changed)}(?![\\w-])`) : null;
   return (testFile, source) => {
@@ -50,13 +59,27 @@ function referenceMatcher(changed: string, byName: boolean): (testFile: string, 
     // A literal is relative to the test (`./x.ts`), to the repo root (`app/x.ts`), or to a
     // directory constant (`join(PAGES, "board/mount.js")`, a suffix with its directory), and
     // `join(root, "app", "x.ts")` spells the path as adjacent literals.
-    const joined = source.replace(/(["'`])\s*,\s*(["'`])/g, "/");
-    if (path !== null && (path.test(source) || path.test(joined))) return true;
+    const texts = [source, source.replace(/(["'`])\s*,\s*(["'`])/g, "/")];
+    if (path !== null && texts.some((text) => path.test(text))) return true;
     const dir = posix.dirname(testFile);
-    return [source, joined].some((text) =>
-      (text.match(literal) ?? []).some(
-        (spec) => posix.join(dir, spec) === changed || spec === changed || (/^[^./].*\//.test(spec) && changed.endsWith(`/${spec}`)),
-      ),
+    const specs = texts.flatMap((text) => text.match(literal) ?? []);
+    if (
+      specs.some((spec) => {
+        const tail = staticTail(spec);
+        return posix.join(dir, spec) === changed || spec === changed || (!spec.startsWith(".") && tail.includes("/") && isPathSuffix(changed, tail));
+      })
+    )
+      return true;
+    // The name alone, on a base this matcher can't resolve (`${DIR}/mount.js`, `join(DIR, "mount.js")`,
+    // `new URL("./mount.js", DIR)`), counts when the test also names the changed file's directory.
+    return (
+      specs.some((spec) => staticTail(spec) === name && !(spec.startsWith(".") && existing.has(posix.join(dir, spec)))) &&
+      texts.some((text) =>
+        (text.match(dirLiteral) ?? []).some((spec) => {
+          const tail = staticTail(spec).replace(/\/$/, "");
+          return posix.join(dir, spec, ".").replace(/(?<=.)\/$/, "") === changedDir || (tail !== "" && isPathSuffix(changedDir, tail));
+        }),
+      )
     );
   };
 }
@@ -75,7 +98,7 @@ export function selectTests({ changed, files, read, max = MAX_SELECTED_TESTS }: 
     if (file.startsWith("db/migrations/") && existing.has(MIGRATION_SMOKE_TEST)) direct.add(MIGRATION_SMOKE_TEST);
     const name = posix.basename(file);
     const byName = !isTs && !files.some((f) => f !== file && posix.basename(f) === name);
-    const matches = referenceMatcher(file, byName);
+    const matches = referenceMatcher(file, byName, existing);
     for (const [test, source] of sources) if (matches(test, source)) references.add(test);
   }
   const all = [...new Set([...direct, ...references])].sort();
