@@ -1,3 +1,15 @@
+## [0.360.0](https://github.com/nanobpm/nano-workforce/compare/v0.359.1...v0.360.0) (2026-12-28)
+
+### Features
+
+* harden draftUntilConverged before the first opt-in ([#2068](https://github.com/nanobpm/nano-workforce/issues/2068)) ([f3ea50c](https://github.com/nanobpm/nano-workforce/commit/f3ea50c6d7ed97880c62b8bb45a6ea4f0a47b8e1))
+
+## [0.359.1](https://github.com/nanobpm/nano-workforce/compare/v0.359.0...v0.359.1) (2026-12-28)
+
+### Bug Fixes
+
+* select stop-gate tests by path instead of base name ([#2067](https://github.com/nanobpm/nano-workforce/issues/2067)) ([d11c803](https://github.com/nanobpm/nano-workforce/commit/d11c803952707ce852fcf4cad11192e71f3601fe))
+
 ## [0.359.0](https://github.com/nanobpm/nano-workforce/compare/v0.358.2...v0.359.0) (2026-12-28)
 
 ### Features

@@ -1821,7 +1821,7 @@ export interface PrState {
   /** Issue #2051: the same check fields derived from the runs triggered since the PR was last marked ready,
    * plus the gates still awaiting such a run and the checks its own CI has reported on this head. Consumed only through `mergeGateState`, for a repo that
    * opted in to `draftUntilConverged`. Absent = the ready transition is unread (always so in token mode). */
-  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[]; headRunNames: string[] };
+  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[]; headRunNames: string[]; otherAppNames?: string[] };
 }
 
 /** The per-check fields {@link headCheckFields} derives from one rollup. */
@@ -1909,8 +1909,8 @@ function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
 /** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
 function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
   if (lastReadyAt === undefined) return {};
-  const { kept, awaited, headRunNames } = splitAtReady(rollup, lastReadyAt, checkKey, pendingRuns);
-  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited, headRunNames } };
+  const { kept, awaited, headRunNames, otherAppNames } = splitAtReady(rollup, lastReadyAt, checkKey, pendingRuns);
+  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited, headRunNames, otherAppNames } };
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -2181,15 +2181,27 @@ export function decidedFailingCheckNames(rollup: RollupEntry[]): string[] {
  * the index-aligned `checkGateApps` too, so no per-gate reader still sees them. Without that proof the
  * cancellation counts as failing, and a real (non-cancelled) failure is always kept. Idempotent. The
  * verdict functions apply it themselves; a caller that also PUBLISHES `failingChecks` / `failingCheckNames` normalises its state first. */
-export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps" | "baseRefName">>(
+export function withoutNonRequiredCancelled<T extends CancelFilterFields & Pick<PrState, "baseRefName"> & Partial<Pick<PrState, "postReadyChecks">>>(
   s: T,
   protocol?: MergeProtocol | null,
 ): T {
-  if (!protocol?.knownRequiredChecks || s.failingChecks <= 0) return s;
+  if (!protocol?.knownRequiredChecks) return s;
   const required = new Set(protocol.knownRequiredChecks);
   // The policy was read for ONE branch; it proves nothing about a PR targeting another (or unread) base.
   const policyBranch = protocol.knownRequiredChecksBranch;
   if (!policyBranch || s.baseRefName !== policyBranch) return s;
+  const out = dropOptionalCancelled(s, required);
+  // Issue #2063: `mergeGateState` judges an opted-in repo on the post-ready fields, so they follow the same rule.
+  if (!out.postReadyChecks) return out;
+  const postReadyChecks = dropOptionalCancelled(out.postReadyChecks, required);
+  return postReadyChecks === out.postReadyChecks ? out : { ...out, postReadyChecks };
+}
+
+type CancelFilterFields = Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps">;
+
+/** The filter of {@link withoutNonRequiredCancelled} over one set of check fields; `s` itself when nothing is dropped. */
+function dropOptionalCancelled<T extends CancelFilterFields>(s: T, required: ReadonlySet<string>): T {
+  if (s.failingChecks <= 0) return s;
   const cancelled = (g: string): boolean => g.toUpperCase() === "CANCELLED";
   const ignored = new Set(
     s.failingCheckNames.filter((name) => {

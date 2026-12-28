@@ -398,12 +398,16 @@ later review round pays for a full CI run. Set `"draftUntilConverged": true` in 
 - The PR merges only on checks that were triggered **after** it was last marked ready. A check that only
   ran, or was skipped, on the draft counts as not yet run, even if the descriptor accepts `skipped`.
 
-The repo's CI must run on `ready_for_review` (a required check that runs only on `push` never counts), and its heavy jobs should skip drafts. List the checks that
-must run in `requiredChecks`; without a list, every check that ran on the draft must run again, and a
-later push needs at least one pull-request run. Without a list, the PR also waits until all its
-pull-request CI has finished. The app
-needs the `gh` transport to read when a check was triggered; without it an opted-in PR waits and then
-escalates. The key is off by default, and repos without it behave as before.
+The repo's CI must run on `ready_for_review` (a required check that runs only on `push` never counts), and its heavy jobs should skip drafts. You must list the checks that
+have to run in `requiredChecks`. Without that list the app ignores the key, keeps the default behaviour and
+shows a warning in `nwf status`. The app also needs the `gh` transport to read when a check was triggered; without
+it `nwf status` shows a warning, and an opted-in PR waits and then escalates.
+
+If CI does not start within 5 minutes of the PR being marked ready, the app starts it once, as `freshHeadRun` says.
+A check triggered in the same second as the ready transition can't be ordered, so the app starts one more
+run, even with `"freshHeadRun": "none"`. It starts at most one run per head; if that one can't be ordered
+either, the PR waits and then escalates. With `reopen` or `ready-or-reopen` the extra run comes from a close
+and reopen, which can't tie again, so CI should also run on `reopened`. The key is off by default, and repos without it behave as before.
 
 ### The friction sweep (opt-in)
 

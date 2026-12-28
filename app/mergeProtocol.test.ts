@@ -9,6 +9,8 @@ import { assertEquals } from "#test-assert";
 import {
   classifyMergeLanding,
   DEFAULT_MERGE_PROTOCOL,
+  DRAFT_NEEDS_GH,
+  DRAFT_NEEDS_REQUIRED_CHECKS,
   type DraftPromotionState,
   draftPromotionReady,
   extractProtocolBlock,
@@ -17,6 +19,7 @@ import {
   loadMergeProtocolChecked,
   headRunPresenceCount,
   type MergeProtocol,
+  mergeProtocolWarnings,
   parseMergeProtocol,
   presentRequiredCheckCount,
 } from "./mergeProtocol.ts";
@@ -456,4 +459,25 @@ test("loadMergeProtocolChecked: every descriptor read (AGENTS.md AND the .json f
   assertEquals(seen.length, 2);
   assertEquals(seen.every((s) => s === ac.signal), true);
   _clearMergeProtocolCache();
+});
+
+test("issue #2063: an unusable draftUntilConverged is reported when the protocol is read", async () => {
+  const saved = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  const warningsFor = async (transport: string, protocol: object) => {
+    process.env["NANO_PR_GITHUB_TRANSPORT"] = transport;
+    _clearMergeProtocolCache();
+    await loadMergeProtocolChecked("o/draft-warn", "", async (_r, path) => (path.endsWith(".json") ? JSON.stringify(protocol) : null));
+    return mergeProtocolWarnings("o/draft-warn");
+  };
+  try {
+    const on = { draftUntilConverged: true, requiredChecks: ["build"] };
+    assertEquals(await warningsFor("token", on), [DRAFT_NEEDS_GH]);
+    assertEquals(await warningsFor("gh", on), []);
+    assertEquals(await warningsFor("token", { draftUntilConverged: true }), [DRAFT_NEEDS_REQUIRED_CHECKS]);
+    assertEquals(await warningsFor("token", { requiredChecks: ["build"] }), []);
+  } finally {
+    if (saved === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = saved;
+    _clearMergeProtocolCache();
+  }
 });

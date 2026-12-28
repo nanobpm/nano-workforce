@@ -14,8 +14,9 @@
 //   2. `.github/merge-protocol.json`.
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
+import { missingPostReadyChecks } from "./draftUntilConverged.ts";
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck, type PrState, useGh } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -90,8 +91,12 @@ export interface MergeProtocol {
    * merged PR — the default when absent), `dispatch` (auto-start, depth/cap guarded) or `off` (listed). */
   followUps?: "task" | "dispatch" | "off";
   /** Issue #2051 (app/draftUntilConverged.ts): keep the first-push draft a draft until review converges,
-   * mark it ready once, and require the CI run that transition starts. Absent/false = off. */
+   * mark it ready once, and require the CI run that transition starts. Absent/false = off. Honoured only with
+   * a declared `requiredChecks` list (issue #2063): without one the app can't tell a complete CI run from a
+   * partial one. */
   draftUntilConverged?: boolean;
+  /** Settings the parser refused, for the operator ({@link mergeProtocolWarnings}). Absent = none. */
+  warnings?: readonly string[];
 }
 
 /** Absent-descriptor behaviour = exactly what the app did before #43: no synthetic head run, a
@@ -169,6 +174,17 @@ function autoAcceptField(v: unknown): { autoAcceptAfterRounds?: number } {
   return typeof v === "number" && Number.isInteger(v) && v > 0 && v <= 100 ? { autoAcceptAfterRounds: v } : {};
 }
 
+export const DRAFT_NEEDS_REQUIRED_CHECKS =
+  "draftUntilConverged is ignored: declare requiredChecks, the checks that must run once the PR is ready";
+export const DRAFT_NEEDS_GH =
+  "draftUntilConverged needs the gh transport to read when CI was triggered; without it every PR waits and then escalates";
+
+/** Issue #2063: refuse the opt-in without a declared check list, so the repo keeps the default behaviour. */
+function draftUntilConvergedField(v: unknown, requiredChecks: RequiredCheck[]): Pick<MergeProtocol, "draftUntilConverged" | "warnings"> {
+  if (v !== true) return {};
+  return requiredChecks.length > 0 ? { draftUntilConverged: true } : { warnings: [DRAFT_NEEDS_REQUIRED_CHECKS] };
+}
+
 /** The `overlap` policy: the `overlap` block plus the top-level `areas` / `editAnywhere` keys (#1293).
  * Absent when the descriptor declares none of them (behaviour unchanged). */
 function overlapField(raw: Record<string, unknown>): { overlap?: OverlapPolicy } {
@@ -186,18 +202,19 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
   const landRaw = isRecord(raw.land) ? raw.land : {};
   const method = oneOf<LandMethod>(landRaw.method, LAND_METHODS) ?? DEFAULT_MERGE_PROTOCOL.land.method;
   const comment = str(landRaw.comment);
+  const requiredChecks = requiredCheckArray(raw.requiredChecks);
   return {
     autoMerge: bool(raw.autoMerge) ?? DEFAULT_MERGE_PROTOCOL.autoMerge,
     freshHeadRun: oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) ?? DEFAULT_MERGE_PROTOCOL.freshHeadRun,
     waitForChecks: bool(raw.waitForChecks) ?? DEFAULT_MERGE_PROTOCOL.waitForChecks,
     land: comment !== undefined ? { method, comment } : { method },
-    requiredChecks: requiredCheckArray(raw.requiredChecks),
+    requiredChecks,
     doc: str(raw.doc),
     ...autoAcceptField(raw.autoAcceptAfterRounds),
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
     ...followUpsField(raw.followUps),
-    ...(raw.draftUntilConverged === true ? { draftUntilConverged: true } : {}),
+    ...draftUntilConvergedField(raw.draftUntilConverged, requiredChecks),
   };
 }
 
@@ -271,12 +288,12 @@ export function _clearMergeProtocolCache(): void {
   policyWarnings.clear();
 }
 
-// Descriptor problems per repo (#1293): invalid area/editAnywhere globs are ignored, and surfaced in
-// `nwf status` so an operator sees why a glob has no effect. Replaced on every successful read.
+// Descriptor problems per repo (#1293): invalid area/editAnywhere globs and a refused or unusable
+// `draftUntilConverged` (#2063), surfaced in `nwf status` so an operator sees why a setting has no effect. Replaced on every successful read.
 const policyWarnings = new Map<string, readonly string[]>();
 
-function recordPolicyWarnings(repo: string, protocol: MergeProtocol): void {
-  const w = protocol.overlap?.warnings ?? [];
+function recordPolicyWarnings(repo: string, protocol: MergeProtocol, ghTransport: boolean): void {
+  const w = [...(protocol.overlap?.warnings ?? []), ...(protocol.warnings ?? []), ...(protocol.draftUntilConverged === true && !ghTransport ? [DRAFT_NEEDS_GH] : [])];
   if (w.length === 0) {
     policyWarnings.delete(repo);
     return;
@@ -379,7 +396,7 @@ export async function loadMergeProtocolChecked(
 
   if (requiredChecksRead) protocol = { ...protocol, requiredChecksRead: true };
   cache.set(repo, { at: Date.now(), protocol });
-  recordPolicyWarnings(repo, protocol);
+  recordPolicyWarnings(repo, protocol, protocol.draftUntilConverged !== true || (await useGh()));
   return protocol;
 }
 
@@ -476,6 +493,9 @@ export interface FreshHeadRunAttempt {
   headRefOid?: string | null;
   /** Head commit for which this landing attempt already produced a synthetic run. */
   lastActionHeadRefOid?: string | null;
+  /** Issue #2063: a required run is tied with the ready transition, so only one more run can prove it. It
+   * overrides an existing run and `freshHeadRun: "none"`, but not the one nudge per head. */
+  tiedRun?: boolean;
 }
 
 /** Count of the protocol's required checks currently present on the head (in any state). This is
@@ -495,15 +515,21 @@ export function presentRequiredCheckCount(protocol: MergeProtocol, presentCheckN
  * never reopens blind. */
 export function headRunPresenceCount(
   protocol: MergeProtocol,
-  state: { totalChecks: number; presentCheckNames: string[]; postReadyChecks?: { headRunNames: string[] } },
+  state: Pick<PrState, "totalChecks" | "presentCheckNames"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>,
 ): number {
   if (state.totalChecks < 0) return -1; // token mode → unknown → conservative
-  // Issue #2051: an opted-in repo needs the pull request's own CI, so a same-named push run is not a head run.
+  // Issue #2051: an opted-in repo needs the pull request's own post-ready CI, so a push run, a draft-era run,
+  // a run of unreadable origin or another app's check (DCO) is not a head run (issue #2063). When other apps
+  // report every required check, no pull-request run is expected, unless the merge gate still awaits one of the
+  // same name (a draft-era Actions `build` next to another app's `build`).
   if (protocol.draftUntilConverged === true && state.postReadyChecks) {
-    const names = state.postReadyChecks.headRunNames;
-    if (protocol.requiredChecks.length > 0) return presentRequiredCheckCount(protocol, names);
-    const github = protocol.githubRequiredChecks ?? [];
-    return github.length > 0 ? github.filter((c) => names.includes(c.name)).length : names.length;
+    const { headRunNames, otherAppNames = [] } = state.postReadyChecks;
+    const required = protocol.requiredChecks.length > 0 ? protocol.requiredChecks : (protocol.githubRequiredChecks ?? []);
+    if (required.length === 0) return headRunNames.length;
+    const own = required.filter((c) => headRunNames.includes(c.name)).length;
+    if (own > 0) return own;
+    if (missingPostReadyChecks(state, protocol).length > 0) return 0;
+    return required.every((c) => otherAppNames.includes(c.name)) ? required.length : 0;
   }
   if (protocol.requiredChecks.length === 0) return state.totalChecks;
   return presentRequiredCheckCount(protocol, state.presentCheckNames);
@@ -535,8 +561,15 @@ export function freshHeadRunAction(
   isDraft: boolean,
   attempt: FreshHeadRunAttempt = {},
 ): FreshHeadRunAction | null {
-  if (protocol.freshHeadRun === "none") return null;
   if (verdict !== "waiting" && verdict !== "draft") return null; // ready = go land; blocked/conflict = other arms
+  if (attempt.tiedRun === true && !isDraft) {
+    // Once per head in every mode, so a tie that repeats waits and escalates instead of buying CI runs forever.
+    if (!attempt.headRefOid || attempt.headRefOid === attempt.lastActionHeadRefOid) return null;
+    // A reopen leaves the ready transition where it is, so its run can't tie again. A toggle moves it and can,
+    // but it is all that a repo which doesn't allow a reopen offers.
+    return protocol.freshHeadRun === "reopen" || protocol.freshHeadRun === "ready-or-reopen" ? "reopen" : "toggle";
+  }
+  if (protocol.freshHeadRun === "none") return null;
   if (headRunCount !== 0) return null; // required run already present (or unknown in token mode) → wait
   if (attempt.headRefOid && attempt.headRefOid === attempt.lastActionHeadRefOid) return null;
   switch (protocol.freshHeadRun) {

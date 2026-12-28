@@ -13,7 +13,7 @@ import { HUMAN_DECISION_TOKEN, reviewBodyHash, reviewBodyToken } from "./humanAs
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 import { headReviewConvergence } from "./prTermination.ts";
-import { pollMerges } from "./mergeStage.ts";
+import { pollMerges, readNudgeMarker } from "./mergeStage.ts";
 import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS } from "./reviewStage.ts";
 
 function memData(): { data: DataLayer; stores: Record<string, any[]> } {
@@ -401,16 +401,19 @@ test("PR #1502 review: an UNRECORDED scoped decision (comment POST fails) defers
   assertEquals(posts.length, 0);
 });
 
+/** Issue #2063: does the row's marker hold the CI nudge off for NEW_HEAD while the promotion's run registers? */
+const marker = (value: string | null) => (readNudgeMarker(value, NEW_HEAD, Date.now()).holdOff ? "holding" : value);
+
 test("#2051: the merge poller asks for a current review on a kept draft, then promotes it exactly once", async () => {
   const { data, stores, engine, messages } = setup();
   Object.assign(stores["pull_requests"][0], { pr_key: "o/kept#1856", repo: "o/kept" });
-  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0, onReady: () => assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD, "recorded before the mutation") };
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0, onReady: () => assertEquals(marker(stores["pull_requests"][0].fresh_head_run_head), "holding", "recorded before the mutation") };
   const posts: string[] = [];
   await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, draft }, () => pollMerges(data, engine, "tok"));
   assertEquals([posts.length, draft.ready], [1, 0]);
   await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, posts, draft }, async () => {
     await pollMerges(data, engine, "tok");
-    assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD);
+    assertEquals(marker(stores["pull_requests"][0].fresh_head_run_head), "holding");
     await pollMerges(data, engine, "tok"); // ready now: waits for the run, no second transition
   });
   assertEquals([posts.length, draft.ready], [1, 1]);
@@ -514,4 +517,42 @@ test("#2051: a pass superseded, or whose head moved, during its reads neither re
       if (at === 1) assertEquals(row.fresh_head_run_head, null, `${name}@${at}`);
     }
   }
+});
+
+test("issue #2063: the promotion marker is written for a reopen repo too, and waits for another handler's open transaction", async () => {
+  const { serialTx } = await import("./serialTx.ts");
+  const { data, stores, engine } = setup();
+  const row = stores["pull_requests"][0];
+  Object.assign(row, { pr_key: "o/kept3#1856", repo: "o/kept3" });
+  let release = (): void => {};
+  const gate = new Promise<void>((r) => (release = r));
+  let open = false;
+  let tx: Promise<unknown> = Promise.resolve();
+  let readyWhileOpen: boolean | null = null;
+  const draft = {
+    protocol: { draftUntilConverged: true, freshHeadRun: "reopen", requiredChecks: ["build"] },
+    ready: 0,
+    onReady: () => {
+      readyWhileOpen = open;
+      assertEquals(marker(row.fresh_head_run_head), "holding");
+    },
+    // The first draft read happens before the marker write: another handler opens a transaction there.
+    onRead: () => {
+      if (open || draft.ready > 0 || readyWhileOpen !== null || released) return;
+      open = true;
+      tx = serialTx({ tx: async <T>(fn: (h: null) => Promise<T>) => fn(null) }, async () => {
+        await gate;
+        open = false;
+      });
+      setTimeout(() => {
+        assertEquals([row.fresh_head_run_head, draft.ready], [null, 0], "nothing written into the open transaction");
+        released = true;
+        release();
+      }, 100);
+    },
+  };
+  let released = false;
+  await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, draft }, () => pollMerges(data, engine, "tok"));
+  await tx;
+  assertEquals([released, readyWhileOpen, draft.ready], [true, false, 1]);
 });

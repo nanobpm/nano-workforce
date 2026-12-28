@@ -24,7 +24,7 @@ import {
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
-import { convergedDraftVerdict, keepsDraftUntilConverged } from "./draftUntilConverged.ts";
+import { convergedDraftVerdict, keepsDraftUntilConverged, tiedPostReadyChecks } from "./draftUntilConverged.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
@@ -338,6 +338,27 @@ export const TOGGLE_PENDING_PREFIX = "toggle-pending:";
  * the convert succeeds, before the mark-ready). Only this phase may bypass the human-hold read. */
 export const TOGGLE_CONVERTED_PREFIX = "toggle-converted:";
 
+/** Prefix recording that the app is marking a converged draft ready on a head (issue #2063):
+ * `promoted:<head>@<epoch ms>`. The promotion itself starts CI, so the fresh-head-run nudge holds off for
+ * {@link PROMOTION_RUN_GRACE_MS} while that run registers. After that, a head still without a run (a repo
+ * whose CI doesn't start on `ready_for_review`) gets its one ordinary nudge. */
+export const PROMOTED_PREFIX = "promoted:";
+export const PROMOTION_RUN_GRACE_MS = 5 * 60_000;
+
+export function promotedMarker(head: string, atMs: number): string {
+  return `${PROMOTED_PREFIX}${head}@${atMs}`;
+}
+
+/** Pure: what a `fresh_head_run_head` value tells the nudge about `head`. `holdOff`: a promotion's run may still
+ * be registering. `nudgedHead`: the head that already got its nudge (a promotion is not one). A marker whose
+ * time is unreadable or in the future never holds off, so it can't block a needed nudge. */
+export function readNudgeMarker(value: string | null | undefined, head: string | null | undefined, nowMs: number): { holdOff: boolean; nudgedHead: string | null } {
+  if (!value?.startsWith(PROMOTED_PREFIX)) return { holdOff: false, nudgedHead: value ?? null };
+  const at = value.lastIndexOf("@");
+  const age = nowMs - Number(at < 0 ? Number.NaN : value.slice(at + 1));
+  return { holdOff: value.slice(PROMOTED_PREFIX.length, at) === head && age >= 0 && age < PROMOTION_RUN_GRACE_MS, nudgedHead: null };
+}
+
 /** Reads a PR's total draft-state transition count, `null` when unreadable (PR #1480 review). */
 export type DraftTransitionCounter = (repo: string, number: number) => Promise<number | null>;
 
@@ -509,9 +530,12 @@ export async function maybeEnsureFreshHeadRun(
       }
     }
   }
+  const nudge = readNudgeMarker(lastAction, st.headRefOid, Date.now());
+  if (nudge.holdOff) return false;
   const action = freshHeadRunAction(protocol, verdict, headRunPresenceCount(protocol, st), st.isDraft, {
     headRefOid: st.headRefOid,
-    lastActionHeadRefOid: lastAction,
+    lastActionHeadRefOid: nudge.nudgedHead,
+    tiedRun: tiedPostReadyChecks(st, protocol).length > 0,
   });
   if (!action) return false;
   // HUMAN DRAFT HOLD (issue #1140, PR #1314 review): a `"ready"` self-heal UN-DRAFTS the PR, so it is a
@@ -1210,11 +1234,8 @@ export async function pollMerges(
           askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
           stillCurrent,
           markReady: (r, n, beforeMutate) => markPullRequestReady(r, n, token, undefined, beforeMutate),
-          recordPromotion: async () => {
-            // A `reopen` repo starts CI by close+reopen only, so its nudge must stay available.
-            if (draftPolicy.freshHeadRun === "reopen") return true;
-            return await recordOwnedMarker(data, prKey, capturedOwner ?? null, st.headRefOid);
-          },
+          recordPromotion: async () =>
+            st.headRefOid !== null && (await recordOwnedMarker(data, prKey, capturedOwner ?? null, promotedMarker(st.headRefOid, Date.now()))),
         });
         console.log(`[poller] draft until converged -> ${routed} -> ${prKey}`);
         if (routed === "repoll") continue;
