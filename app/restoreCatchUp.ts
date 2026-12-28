@@ -147,6 +147,8 @@ class CatchUp {
   private live = new Map<string, ProcessInstanceSnapshot>();
   private readonly heldRoots = new Set<string>();
   private endReads = 0;
+  /** The live instances of the first search, which every run handled here comes from. */
+  private known: ReadonlyMap<string, ProcessInstanceSnapshot> = new Map();
   /** The live instances the backup cannot know. */
   private startedSince = new Set<string>();
 
@@ -171,10 +173,16 @@ class CatchUp {
   async run(): Promise<CatchUpReport> {
     await supersedeHolds(this.deps.data, this.at());
     this.live = await liveInstances(this.deps.engine);
+    this.known = new Map(this.live);
     // Suspended by an earlier catch-up, perhaps one cut short before it recorded the hold.
     const unseen = await unseenHeldInstance(this.deps.data, this.deps.engine, this.deps.suspension ?? engineSuspension, this.live);
     if (unseen !== null) throw new Error(`process instance ${unseen} was suspended for the operator, but the engine's search does not show it yet`);
-    for (const state of ["ACTIVE", "SUSPENDED"]) for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } })) this.startedSince.add(i.processInstanceKey);
+    await this.readLive();
+    for (const state of ["ACTIVE", "SUSPENDED"]) {
+      const since = await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } });
+      this.checkKnown(since);
+      for (const i of since) this.startedSince.add(i.processInstanceKey);
+    }
     // Merge loops last: a PR whose convergence loop is only just ending belongs to its merge loop.
     const roots = [...this.live.values()]
       .filter((i) => rootOf(this.live, i.processInstanceKey) === i.processInstanceKey)
@@ -194,6 +202,21 @@ class CatchUp {
     return this.report;
   }
 
+  /** The first search may have left a run out, and that run would go on unheld and unreported. So every later one is
+   *  checked against it. A new child of a known run is no such run. */
+  private checkKnown(found: readonly ProcessInstanceSnapshot[]): void {
+    const all = new Map(this.known);
+    for (const i of found) all.set(i.processInstanceKey, i);
+    const missed = found.find((i) => !this.known.has(rootOf(all, i.processInstanceKey)));
+    if (missed !== undefined) throw new Error(`process instance ${missed.processInstanceKey} is live, but an earlier search did not show it`);
+  }
+
+  private async readLive(): Promise<Map<string, ProcessInstanceSnapshot>> {
+    const now = await liveInstances(this.deps.engine);
+    this.checkKnown([...now.values()]);
+    return now;
+  }
+
   private async suspend(roots: ReadonlySet<string>): Promise<void> {
     if (roots.size > 0) await suspendRuns(this.deps.data, this.deps.engine, this.deps.suspension ?? engineSuspension, roots);
   }
@@ -203,11 +226,11 @@ class CatchUp {
    *  its hold it would be suspended and nobody would know. */
   private async freeze(root: string): Promise<boolean> {
     await this.suspend(new Set([root]));
-    let now = await liveInstances(this.deps.engine);
+    let now = await this.readLive();
     for (let tries = 0; !now.has(root) && !(await endedInstances(this.deps.engine, [root])).has(root); tries++) {
       if (tries === READ_TRIES) throw new Error(`the engine does not show whether process instance ${root}, just suspended, is live or has ended`);
       await this.pause();
-      now = await liveInstances(this.deps.engine);
+      now = await this.readLive();
     }
     for (const i of treeOf(this.live, root)) this.live.delete(i.processInstanceKey);
     for (const i of treeOf(now, root)) this.live.set(i.processInstanceKey, i);
@@ -319,14 +342,13 @@ class CatchUp {
     this.note("held", of.table || processId, root, `${of.rowKey ?? processId}: ${reason}`);
   }
 
-  /** The repo lock a run must have but which the database does not show it to have. Null when it is there, when
-   *  another run's lock covers this one, or when the run is seen at a step from which it still asks for the lock
-   *  itself. A search that shows no such step proves nothing: it may be out of date. */
-  private async missingLock(processId: string, key: string, vars: Vars, parked: ReadonlySet<string>, repo: string): Promise<NeededLock | null> {
+  /** The repo lock a run must have but which the database does not show it to have. Null when it is there, or
+   *  when another run's lock covers this one. The step a run is seen at proves nothing: the search may be out of date,
+   *  and a run seen waiting for its lock may have got it and gone on. */
+  private async missingLock(processId: string, key: string, vars: Vars, repo: string): Promise<NeededLock | null> {
     const runKey = lockKeyOf(vars);
     if (runKey === null) return null;
     const merging = processId === MERGE_PROCESS_ID;
-    if ((BEFORE_LOCK[processId] ?? []).some((e) => parked.has(e))) return null;
     const [row] = await this.deps.data
       .open()
       .query<{ state: string; process_key: string | null }>("SELECT state, process_key FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?", [normaliseRepo(repo), runKey]);
@@ -368,7 +390,7 @@ class CatchUp {
       if (merging && before?.process_key !== key) reasons.push("its merge stage does not say how many rounds, which human approval and which answers to escalations it was submitted with: check these settings");
       if (ASSESSMENT_WAIT.some((e) => parked.has(e))) reasons.push("it waits for a human assessment that was recorded only in the app");
       if (text(vars.readinessWaitKey) !== null) reasons.push("it waits for a readiness check that was recorded only in the app");
-      lock = await this.missingLock(processId, key, vars, parked, pr.repo);
+      lock = await this.missingLock(processId, key, vars, pr.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
       return reasons;
     });
@@ -486,7 +508,7 @@ class CatchUp {
       const row = await featureRuns(this.deps.data).get(issue.prKey);
       ending = endingFeatureStatus(vars, parked, tasks, row?.process_key === key ? row.pr_key : null);
       if (ending !== null) reasons.push("it is about to end without a PR or as blocked, and how it ended was recorded only in the app: check the issue");
-      lock = await this.missingLock("feature", key, vars, parked, issue.repo);
+      lock = await this.missingLock("feature", key, vars, issue.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
       return reasons;
     });
@@ -553,7 +575,7 @@ class CatchUp {
     const parked = await this.parked(key);
     const resumeStatus = await this.otherStatus(table, row, vars, parked);
     if (resumeStatus === null) reasons.push("it needs those records to go on, so it can only be cancelled");
-    const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, parked, repo) : null;
+    const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, repo) : null;
     if (lock !== null) reasons.push(LOCK_REASON);
     await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumeStatus, lock, runKey: table === "plans" ? lockKeyOf(vars) : null });
   }
@@ -726,15 +748,7 @@ class CatchUp {
   }
 }
 
-const LOCK_REASON = "it is past its lock step, but the database does not show its repo lock: check what else runs in the repository";
-
-/** The steps of a run from which it can only go on by asking for its repo lock (again), so it has none to miss (a
- *  test holds them to the models). A step that is not here counts as past the lock. */
-export const BEFORE_LOCK: Record<string, readonly string[]> = {
-  [PROCESS_ID]: ["pr-claim", "issue-claim-escalation", "pr-claim-wait", "lock-wait", "lock-drain-escalation"],
-  feature: ["readiness-preflight", "issue-claim", "issue-claim-escalation", "claim-wait", "prerequisite-wait", "lock-wait", "lock-drain-escalation"],
-  "plan-fanout": ["readiness-preflight", "issue-claim-call", "lock-wait", "lock-drain-escalation"],
-};
+const LOCK_REASON = "the database does not show its repo lock: check what else runs in the repository";
 
 /** What an earlier run left on its row, cleared as a dispatch (`startFeature`) and a reopen (`submitPr`) do. */
 const PRIOR_FEATURE_RUN: Vars = { active_worker: null, lease_until: null, outcome: null, delivery_label: null, acknowledged_at: null, engine_completed_at: null };

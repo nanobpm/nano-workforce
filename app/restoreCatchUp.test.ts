@@ -9,7 +9,7 @@ import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
 import { serialTx } from "./serialTx.ts";
 import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
-import { BEFORE_LOCK, type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
+import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
 import { closeCancelledHold, engineSuspension, type HoldEngine, heldRuns, maintainRestoreHolds, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
@@ -343,34 +343,45 @@ test("held: a run past its lock step whose repo lock the database does not show"
   const unseen = restored();
   const run = feature({ steps: [], vars: { lockMode: "exclusive" } });
   await assertHeld(unseen, [run], await catchUp(unseen.data, [run]), "10", /repo lock/, "feature_runs");
-  // With its lock, or seen before its lock step, it goes on.
-  for (const [steps, has] of [[PAST_LOCK, true], [[], true], [[[300, "lock-wait", "ACTIVE"]], false], [[[300, "issue-claim", "ACTIVE"]], false]] as [FakeInstance["steps"], boolean][]) {
+  // Nor is a step before the lock, which an out-of-date search may still show, proof that the run did not go on.
+  for (const step of ["lock-wait", "issue-claim"]) {
+    const early = restored();
+    const at = feature({ steps: [[300, step, "ACTIVE"]] });
+    await assertHeld(early, [at], await catchUp(early.data, [at]), "10", /repo lock/, "feature_runs");
+  }
+  // With its lock it goes on.
+  for (const steps of [PAST_LOCK, []] as FakeInstance["steps"][]) {
     const { data } = restored();
-    if (has) await lock(data, "owner/repo#5", "10");
+    await lock(data, "owner/repo#5", "10");
     assert.deepEqual((await catchUp(data, [feature({ steps })])).held, []);
   }
 });
 
-test("a run at a step that counts as before the lock cannot work without asking for it", () => {
-  for (const [process, steps] of Object.entries(BEFORE_LOCK)) {
-    const model = readFileSync(new URL(`../resources/processes/${process}.bpmn`, import.meta.url), "utf8");
-    const next = new Map<string, string[]>();
-    const edge = (from: string, to: string) => next.set(from, [...(next.get(from) ?? []), to]);
-    for (const [tag] of model.matchAll(/<bpmn:sequenceFlow [^>]*>/g)) edge(tag.match(/sourceRef="([^"]+)"/)?.[1] ?? "", tag.match(/targetRef="([^"]+)"/)?.[1] ?? "");
-    for (const [tag] of model.matchAll(/<bpmn:boundaryEvent [^>]*>/g)) edge(tag.match(/attachedToRef="([^"]+)"/)?.[1] ?? "", tag.match(/ id="([^"]+)"/)?.[1] ?? "");
-    const work = next.get("lock-wait")?.filter((e) => e !== "be_lock_drain") ?? [];
-    assert.ok(work.length > 0, process);
-    for (const step of steps) {
-      assert.ok(model.includes(`id="${step}"`), `${process} has no element ${step}`);
-      const seen = new Set<string>();
-      const todo = step === "lock-wait" ? ["be_lock_drain"] : [step];
-      for (let e = todo.pop(); e !== undefined; e = todo.pop()) {
-        if (seen.has(e) || e === "lock-wait") continue;
-        seen.add(e);
-        todo.push(...(next.get(e) ?? []));
-      }
-      assert.deepEqual(work.filter((e) => seen.has(e)), [], `${process}: ${step} reaches the work without the lock`);
-    }
+test("a run that one search for live runs leaves out stops the start when a later one shows it, and the next start holds it", async () => {
+  // `missed`: how many searches for live runs leave it out. The last case shows it only while another run is held.
+  for (const [startDate, process, missed] of [
+    ["2026-01-02T00:00:00.000Z", "feature", 1],
+    ["2025-12-01T00:00:00.000Z", "friction-sweep", 1],
+    ["2025-12-01T00:00:00.000Z", "friction-sweep", 2],
+  ] as const) {
+    const { data, raw } = restored();
+    const other = loop({ vars: { autoMerge: true } });
+    const run = feature({ process, startDate });
+    const engine = fakeEngine([other, run]);
+    let searches = 0;
+    const stale: CatchUpDeps["engine"] = {
+      ...engine,
+      searchProcessInstancesPage: async (q) => {
+        const filter: Record<string, unknown> = { ...q?.filter };
+        const page = await engine.searchProcessInstancesPage(q);
+        if (filter.state !== "ACTIVE" || filter.startDate !== undefined || ++searches > missed) return page;
+        return { ...page, items: page.items.filter((i) => i.processInstanceKey !== run.key) };
+      },
+    };
+    await assert.rejects(catchUp(data, [other, run], { engine: stale }), /process instance 10 is live, but an earlier search did not show it/);
+    assert.equal(owed(raw), 1);
+    const report = await catchUp(data, [other, run]);
+    assert.deepEqual([report.held.some((h) => h.key === "10"), run.state, owed(raw)], [true, "SUSPENDED", 0]);
   }
 });
 

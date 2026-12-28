@@ -61,9 +61,9 @@ the backup.
    The same report is stored as JSON in the `app_restores` table.
 6. **Decide about each held run** ([Held runs](#held-runs)). They do nothing until you do.
 
-If the engine cannot be read, or its search does not yet show a run that the engine still has, the app does not
-start. Nothing is lost: fix the connection, or wait a moment, and start it again. A run it stopped for is suspended
-on the engine, and the next start holds it.
+If the engine cannot be read, or its searches disagree about which runs are live, the app does not start. Nothing is
+lost: fix the connection, or wait a moment, and start it again. The app may already have suspended some runs on the
+engine by then; the next start holds them.
 
 ## What comes back, and what is lost
 
@@ -74,7 +74,7 @@ It rebuilds only what the engine states plainly, and holds every other run inste
 
 | At the time of the loss | After the restore |
 |---|---|
-| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, if the database shows its repo lock or it has yet to ask for one. A new run of an issue or PR the backup knows takes its own settings, not those of the earlier run. It is never marked orphaned |
+| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, if the database shows its repo lock. A new run of an issue or PR the backup knows takes its own settings, not those of the earlier run. It is never marked orphaned |
 | Open question | Open again with its text, and can be answered. If its run is held, resume that first |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
 | PR run, or feature run with a PR, that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
@@ -123,7 +123,7 @@ These runs are held:
 | A PR run that may merge (auto-merge, or already in the merge stage) | A dependency recorded since the backup would be missing, and it could merge too early |
 | A PR run waiting for a human assessment | The assessment was recorded only in the app |
 | A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
-| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes most runs that started after the backup, unless the engine shows them at a step before the lock |
+| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes a run that still waits for its lock, and most runs that started after the backup |
 | A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
 | A feature run that is about to end without a PR, or that is blocked with no open question | How it ended was recorded only in the app |
 | A run in the backup that the engine no longer has | It does not say how the run ended. It can only be cancelled |
