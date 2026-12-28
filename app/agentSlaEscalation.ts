@@ -19,8 +19,8 @@
 // merge-cell, retro) routes through, so the never-started/hung wording can never drift between sites.
 // The pure `buildAgentSlaEscalationReason` is exhaustively testable; `agentSlaEscalationQuestion` is
 // the thin async wrapper that reads the ledger and calls it.
-import type { DataLayer } from "@nanobpm/urban";
-import { type AgentJobActivation, agentActivations, getAgentJobActivation } from "./agentActivationLedger.ts";
+import { type DataLayer, type EngineClient, paginate } from "@nanobpm/urban";
+import { type AgentJobActivation, getAgentJobActivation } from "./agentActivationLedger.ts";
 import { agentBudgetAlerts } from "./agentBudgetAlerts.ts";
 import { type AgentLimit, agentProgressLimit, judgeAgentJob, OPEN_CALL_PROGRESS_LIMIT, type OpenToolCall } from "./agentBudgets.ts";
 import { type AgentJobProgress, agentJobProgress, observedOpenCall, observedProgressAt } from "./agentProgress.ts";
@@ -393,14 +393,39 @@ async function judgeClaimedJob(
   };
 }
 
-/** Worker capacity for one agent job type (issue #1020), best-effort LOWER BOUNDS: `serving` is how many
- * distinct workers are on record leasing this job type (the activation ledger keeps only each node's
- * LATEST attempt, so a queued retry drops the earlier attempt's worker — not full history), `busy` how
- * many currently hold a live leased job of that type (the engine search returns a single page, so leased
- * jobs beyond it are not seen). `null` ⇒ unknown. The alert text words both as lower bounds. */
+/** Worker capacity for one agent job type (issues #1020, #2069). `null` ⇒ unknown. */
 export interface AgentTypeCapacity {
+  /** Current supply: distinct workers known to serve the type that hold a live job or were seen active
+   * (on any type) within the queue-wait window. A lower bound: a worker that never leased the type is not known to serve it. */
   serving: number | null;
+  /** Distinct workers on record for the type, however long ago (ephemeral workers long gone included). */
+  onRecord: number | null;
+  /** How many of `serving` hold a live job of ANY type, i.e. cannot take this one now. */
   busy: number | null;
+  /** The job types those busy workers hold, most workers first. */
+  busyWith: readonly { jobType: string; workers: number }[];
+}
+
+/** How many job types the alert names before it summarises the rest. */
+const BUSY_TYPES_NAMED = 3;
+
+/** The one wording of a type's worker supply, shared by both queue alerts. Pure. */
+export function describeAgentTypeCapacity(jobType: string, capacity: AgentTypeCapacity, window: string): string {
+  const { serving, onRecord, busy, busyWith } = capacity;
+  if (serving === null) return `the worker supply for ${jobType} is unknown`;
+  if (serving === 0) {
+    return onRecord
+      ? `no worker known to serve ${jobType} was active in the last ${humanizeIsoDuration(window)} (${onRecord} on record from earlier)`
+      : `no worker is on record serving ${jobType}`;
+  }
+  const supply = `at least ${serving} recently active worker${serving === 1 ? " serves" : "s serve"} it`;
+  if (busy === null) return `${supply}; how many are busy is unknown`;
+  if (busy === 0) return `${supply}; none of them is busy`;
+  const named = busyWith.slice(0, BUSY_TYPES_NAMED).map((t) => `${t.jobType} ${t.workers}`);
+  const rest = busyWith.length - named.length;
+  if (rest > 0) named.push(`${rest} more type${rest === 1 ? "" : "s"}`);
+  const who = busy < serving ? `${busy} of them ${busy === 1 ? "is" : "are"}` : serving === 1 ? "it is" : `all ${serving} are`;
+  return `${supply}; ${who} busy with other jobs (${named.join(", ")})`;
 }
 
 /** Build the capacity-specific queue-wait alert (issue #1020). Pure. It names the job type, how long the
@@ -417,12 +442,7 @@ export function buildQueueWaitAlertReason(input: {
 }): string {
   const waitedMs = elapsedMs(input.firstSeenAt, input.now);
   const waited = waitedMs !== null && waitedMs > 0 ? humanizeMs(waitedMs) : humanizeIsoDuration(input.queueWait);
-  const { serving, busy } = input.capacity;
-  const capacity = serving === null
-    ? `worker capacity for ${input.jobType} is unknown`
-    : serving === 0
-      ? `no worker is currently on record serving ${input.jobType}`
-      : `at least ${serving} worker${serving === 1 ? " is" : "s are"} on record serving it, ${busy === null ? "an unknown number" : `at least ${busy}`} ${busy === 1 ? "is" : "are"} busy`;
+  const capacity = describeAgentTypeCapacity(input.jobType, input.capacity, input.queueWait);
   return (
     `No worker picked up \`${input.jobType}\` for ${waited} (queue-wait threshold ${input.queueWait} ≈ ` +
     `${humanizeIsoDuration(input.queueWait)}); ${capacity}. The job has NOT been cancelled — it keeps its ` +
@@ -476,36 +496,76 @@ export async function deliveryNodeQueueWaitCheck(
   };
 }
 
-/** Observe the worker capacity for a job type (issue #1020), best-effort: distinct workers ever seen
- * activating it in the ledger (`serving`; a delivery-node row is keyed `<type>@<el>`) and distinct
- * workers currently leasing a live job of the type (`busy`). Each side degrades to `null` on its OWN
- * read's failure (a ledger failure leaves `serving` unknown even when `busy` was observed). */
+/** The live-job facts the capacity observation needs (a slice of the engine's job row). */
+export interface LiveAgentJob {
+  type?: string;
+  worker?: string;
+}
+
+/** Every open job of every type, for {@link observeAgentTypeCapacity}; `null` when it could not be read.
+ * Paged to the end: queued jobs would otherwise crowd leased ones off a single page. */
+export async function readLiveJobs(engine: Pick<EngineClient, "searchJobsPage">): Promise<LiveAgentJob[] | null> {
+  try {
+    const jobs: LiveAgentJob[] = [];
+    for await (const j of paginate((page) => engine.searchJobsPage({ filter: { state: "CREATED" }, page }))) jobs.push(j);
+    return jobs;
+  } catch {
+    return null;
+  }
+}
+
+/** Observe the worker capacity for a job type (issues #1020, #2069), best-effort. The activation history
+ * says which workers serve the type and when each was last active on ANY type; `liveJobs` (all types)
+ * says which are busy now. An unreadable side degrades to `null`. */
 export async function observeAgentTypeCapacity(
   data: DataLayer,
-  engine: { searchJobs(filter: { type?: string; state?: string }): Promise<readonly { worker?: string }[]> },
+  liveJobs: readonly LiveAgentJob[] | null,
   jobType: string,
+  /** `window`: how recently (ISO-8601 duration) a worker must have been active to count as supply. */
+  input: { window: string; now: string },
 ): Promise<AgentTypeCapacity> {
-  let busyWorkers: Set<string> | null = null;
-  try {
-    const live = await engine.searchJobs({ type: jobType, state: "CREATED" });
-    busyWorkers = new Set(live.map((j) => j.worker ?? "").filter((w) => w.length > 0));
-  } catch {
-    busyWorkers = null;
+  const held = new Map<string, Set<string>>();
+  for (const j of liveJobs ?? []) {
+    if (j.worker) held.set(j.worker, (held.get(j.worker) ?? new Set()).add(j.type ?? "unknown"));
   }
-  let serving: number | null = null;
+  let history: { worker: string; last_active_at: string }[];
   try {
-    const rows = await agentActivations(data).find();
-    const workers = new Set(
-      rows
-        .filter((r) => (r.job_type === jobType || r.job_type.startsWith(`${jobType}@`)) && r.worker)
-        .map((r) => r.worker ?? ""),
+    history = await data.open().query<{ worker: string; last_active_at: string }>(
+      `SELECT worker, MAX(at) AS last_active_at FROM (
+         SELECT worker, job_type, activated_at AS at FROM agent_job_attempts WHERE activated_at IS NOT NULL AND worker <> ''
+         UNION ALL
+         SELECT worker, job_type, last_seen_at AS at FROM job_activation_events
+       ) GROUP BY worker HAVING SUM(job_type = ?) > 0`,
+      [jobType],
     );
-    for (const w of busyWorkers ?? []) workers.add(w);
-    serving = workers.size;
   } catch {
-    // Without the ledger the historical serving count is unknown — never report it as `busy.size`
-    // (which would claim "no worker has been observed" when the history just could not be read).
-    serving = null;
+    // Without the history nobody knows who serves the type: never report that as "no worker".
+    return { serving: null, onRecord: null, busy: null, busyWith: [] };
   }
-  return { serving, busy: busyWorkers === null ? null : busyWorkers.size };
+  const since = Date.parse(input.now) - isoDurationToMs(input.window, input.window);
+  const onRecord = new Set(history.map((h) => h.worker));
+  const serving = new Set(history.filter((h) => held.has(h.worker) || Date.parse(h.last_active_at) >= since).map((h) => h.worker));
+  // A lease the poller has not recorded yet also proves its worker serves the type.
+  for (const [worker, types] of held) {
+    if (types.has(jobType)) {
+      onRecord.add(worker);
+      serving.add(worker);
+    }
+  }
+  const perType = new Map<string, number>();
+  let busy = 0;
+  for (const worker of serving) {
+    const types = held.get(worker);
+    if (!types) continue;
+    busy++;
+    for (const t of types) perType.set(t, (perType.get(t) ?? 0) + 1);
+  }
+  return {
+    serving: serving.size,
+    onRecord: onRecord.size,
+    busy: liveJobs === null ? null : busy,
+    busyWith: [...perType]
+      .map(([type, workers]) => ({ jobType: type, workers }))
+      .sort((a, b) => b.workers - a.workers || a.jobType.localeCompare(b.jobType)),
+  };
 }

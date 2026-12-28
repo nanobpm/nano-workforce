@@ -208,6 +208,18 @@ test("#891 unclaimed jobs raise ONE capacity escalation per type, cancel nothing
   assertEquals(w.cancelled, ["ESC1"]);
 });
 
+test("#2069 the capacity escalation says the serving workers are busy on other job types", async () => {
+  const w = world();
+  // Both workers once served fix-ci; one is long gone, the other now runs a review.
+  for (const [worker, key] of [["w1", "OLD1"], ["gone", "OLD2"]]) {
+    await recordAgentJobObservation(w.data, { processInstanceKey: key, jobType: "senior:fix-ci", worker, jobKey: key, now: iso(-600) });
+  }
+  w.jobs = [REVIEW, { ...REVIEW, type: "senior:fix-ci", jobKey: "J2", processInstanceKey: "P2", worker: "" }];
+  await w.run(0, 60);
+  const q = w.created.map((c) => String(c.question)).find((t) => t.includes("Queue limit reached")) ?? "";
+  assertStringIncludes(q, "at least 1 recently active worker serves it; it is busy with other jobs (senior:pr-review 1)");
+});
+
 test("#891 an alert is not withdrawn while a job the sweep skipped still backs it", async () => {
   const w = world();
   const queued = { ...REVIEW, worker: "" };
