@@ -53,6 +53,7 @@ import {
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { keepsDraftUntilConverged } from "../../app/draftUntilConverged.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
@@ -88,7 +89,7 @@ import {
   assessmentFixCompletionId,
   assessmentFixCompletionToken,
   assessmentQuestion,
-  auditRowCoversReview,
+  auditRecordsAcceptance,
   classifyAssessmentAnswer,
   completionStillHumanAccepted,
   HUMAN_ASSESSMENT_OUTCOME,
@@ -764,15 +765,9 @@ export function makeHandler(deps: {
     // assessment (it is no longer the newest row). A new head needs a new decision.
     // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
     // retry re-derives it below against `loadStewardGrants` (review r4958641250).
-    const acceptedBefore = prior.some(
-      (r) =>
-        String(r.outcome ?? "") === "assessment-accepted" &&
-        String(r.method ?? "") !== "steward-assessment" &&
-        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
-        // Issues #1994, #2045: an assessor / auto-accept acceptance binds to the exact review body it was
-        // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
-        auditRowCoversReview(String(r.method ?? ""), String(r.detail ?? ""), backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed)),
-    );
+    // Issues #1994, #2045: an assessor / auto-accept acceptance also binds to the exact review body it was
+    // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
+    const acceptedBefore = auditRecordsAcceptance(prior, headTrimmed, backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed));
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }
@@ -1118,6 +1113,19 @@ export function makeHandler(deps: {
       const detail = `could not read the repo merge protocol within ${lockIoMs} ms; retrying`;
       await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "protocol", detail, at: now });
       return { mergeStatus: "retry", mergeCooldown: false };
+    }
+    // Issue #2051: `merge-ready` carries no SHA, so in an opted-in repo the post-ready CI verdict is judged again
+    // on the head this job lands. A reviewed head pushed since that verdict may have draft-era runs only.
+    if (keepsDraftUntilConverged(protocol)) {
+      const [state, gate] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => (deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }))), lockIoMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), lockIoMs),
+      ]);
+      if (!headCiGreen(state, verifiedHead ?? "", gate)) {
+        const detail = `CI started after the PR was marked ready is not verified green on this head; re-checking before landing ${reviewHeadToken(verifiedHead ?? "")}`;
+        await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "post-ready-ci", detail, at: now });
+        return { mergeStatus: "retry", mergeCooldown: false };
+      }
     }
     const method = protocol.land.method;
 

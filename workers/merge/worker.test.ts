@@ -9,7 +9,7 @@ import { reviewBodyHash } from "../../app/humanAssessment.ts";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
-import { _clearMergeProtocolCache } from "../../app/mergeProtocol.ts";
+import { _clearMergeProtocolCache, DEFAULT_MERGE_PROTOCOL } from "../../app/mergeProtocol.ts";
 import { reviewHeadToken } from "../../app/reviewWait.ts";
 import { noopLog } from "../../test/log.ts";
 import { withDependencyLock } from "../../app/overlapOrdering.ts";
@@ -2418,6 +2418,56 @@ test("#901: a known non-CI refusal (merge conflict) on a red head never routes t
     },
   );
 });
+test("pr.merge #2051: an opted-in repo lands only a head whose own post-ready CI is green", async () => {
+  const skipped = { failingChecks: 0, failingCheckNames: [], totalChecks: 1, presentCheckNames: ["build"], pendingCheckNames: [], checkGateConclusions: { build: ["SKIPPED"] }, checkGateApps: { build: [undefined] } };
+  const none = { failingChecks: 0, failingCheckNames: [], totalChecks: 0, presentCheckNames: [], pendingCheckNames: [], checkGateConclusions: {}, checkGateApps: {} };
+  const base = { merged: false, state: "open", mergeStateStatus: "CLEAN", isDraft: false, headRefOid: "reviewedhead", unresolvedThreads: 0, mergeQueueEntry: null, ...skipped };
+  // The reviewed head's only run is from the draft era, versus one started after the ready transition.
+  const draftEra = { ...base, postReadyChecks: { ...none, awaitedGates: [{ name: "build" }], headRunNames: ["build"] } };
+  const postReady = { ...base, postReadyChecks: { ...skipped, awaitedGates: [], headRunNames: ["build"] } };
+  const run = async (state: unknown, optedIn: boolean, method: "squash" | "mergify-queue") => {
+    let reads = 0;
+    let landed = false;
+    let out: Record<string, unknown> = {};
+    await withGithub(
+      (url, init) => {
+        const write = (init?.method ?? "GET").toUpperCase() !== "GET";
+        if (write && (/\/merge$/.test(url) || /\/comments$/.test(url))) {
+          landed = true;
+          return new Response(JSON.stringify({ merged: true, sha: "m", id: 1, created_at: "2026-01-01T00:00:00Z" }));
+        }
+        if (/\/comments\b/.test(url)) return new Response("[]");
+        return /\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null;
+      },
+      async () => {
+        const h = makeHandler({
+          readReview: async () => ({ body: "lgtm", commitId: "reviewedhead" }),
+          readHeadSha: async () => "reviewedhead",
+          readPrState: async () => (reads++, state as any),
+          enqueueConfirm: { timeoutMs: 1, pollMs: 1, sleep: async () => {} },
+          enqueueRetry: { maxAttempts: 1, sleep: async () => {} },
+          loadProtocol: async () => ({
+            ...DEFAULT_MERGE_PROTOCOL,
+            requiredChecks: [{ name: "build", acceptedConclusions: ["success", "skipped"] }],
+            land: method === "squash" ? DEFAULT_MERGE_PROTOCOL.land : { method, comment: "@mergifyio queue" },
+            ...(optedIn ? { draftUntilConverged: true } : {}),
+          }),
+        });
+        out = (await h({ variables: { prKey: "acme/widgets#51", repo: "acme/widgets", prNumber: 51 } } as any, fakeApp().app)) as Record<string, unknown>;
+      },
+    );
+    return { reads, landed, status: out.mergeStatus, cooldown: out.mergeCooldown };
+  };
+  for (const method of ["squash", "mergify-queue"] as const) {
+    for (const state of [draftEra, base, { ...postReady, headRefOid: "otherhead" }, null]) {
+      assertEquals(await run(state, true, method), { reads: 1, landed: false, status: "retry", cooldown: false });
+    }
+    assertEquals((await run(postReady, true, method)).landed, true);
+    assertEquals((await run(draftEra, false, method)).landed, true);
+  }
+  assertEquals((await run(draftEra, false, "squash")).reads, 0, "no extra read without the key");
+});
+
 test("pr.merge #1246: a hung merge-protocol read inside the lock retries instead of holding the lock", async () => {
   await withGithub(
     (url) => (/\/pulls\/\d+$/.test(url) ? new Response(JSON.stringify({ merged: false, draft: false, mergeable_state: "clean" })) : null),

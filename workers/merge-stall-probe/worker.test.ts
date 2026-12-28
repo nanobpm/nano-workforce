@@ -521,6 +521,21 @@ test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506
   assertEquals(calls, [["o/r", 1, "h9"]]);
 });
 
+test("merge-stall-probe: a draft kept until review converges defers to the poller (issue #2051)", async () => {
+  const draft = state({ isDraft: true });
+  assertEquals((await run(draft, MERGIFY)).mergeState, "draft");
+  assertEquals((await run(draft, { ...MERGIFY, draftUntilConverged: true })).mergeState, "waiting");
+});
+
+test("merge-stall-probe: an unreadable policy holds `ready` and `draft` on the bounded stall budget (issue #2051)", async () => {
+  const clean = state({ mergeStateStatus: "CLEAN" });
+  for (const st of [clean, state({ isDraft: true })]) {
+    const out = await run(st, null);
+    assertEquals([out.mergeState, out.stallRoundsNext, out.pendingHold], ["waiting", 1, false]);
+  }
+  assertEquals((await run(clean, DEFAULT_MERGE_PROTOCOL)).mergeState, "ready");
+});
+
 test("merge-stall-probe: a cancelled non-required check never dispatches fix-ci nor is published as failing (#2064)", async () => {
   const cancelled = { checkGateConclusions: { build: ["SUCCESS"], upgrade: ["CANCELLED"] }, presentCheckNames: ["build", "upgrade"], failingChecks: 1, failingCheckNames: ["upgrade"] };
   const ghMerge: MergeProtocol = { ...MERGIFY, land: { method: "gh-merge" }, knownRequiredChecks: ["build"], knownRequiredChecksBranch: "main" };

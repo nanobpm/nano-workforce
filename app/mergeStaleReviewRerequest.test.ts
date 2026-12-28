@@ -8,8 +8,11 @@ import { assertEquals } from "#test-assert";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
 import { memHeldQuery } from "../test/memHeldQuery.ts";
 import { memStatusCas } from "../test/memStatusCas.ts";
+import { assessorAcceptComment } from "./closerLookAssessor.ts";
+import { HUMAN_DECISION_TOKEN, reviewBodyHash, reviewBodyToken } from "./humanAssessment.ts";
 import { copilotReviewInFlight } from "./github.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
+import { headReviewConvergence } from "./prTermination.ts";
 import { pollMerges } from "./mergeStage.ts";
 import { ensureHeadReviewRequested, POLLER_REVIEW_START_WINDOW_MS } from "./reviewStage.ts";
 
@@ -44,6 +47,8 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
   }
   const data = {
     table: (n: string, pk?: string) => tbl(n, pk),
+    // The finished assessor acceptances `loadStewardGrants` reads.
+    source: () => ({ db: { all: () => stores["closer_look_assessments"] ?? [] } }),
     open: () => ({
       query: async (sql: string, params: any[] = []) => {
         const rows = memHeldQuery(stores, sql, params);
@@ -55,6 +60,12 @@ function memData(): { data: DataLayer; stores: Record<string, any[]> } {
       exec: async (sql: string, params: any[] = []) => {
         // The merge pass takes back a parked PR-run repo-lock hold before any merge work (issue #1316); no lock rows here.
         if (/"repo_locks"/.test(sql)) return { changed: 0 };
+        // The fenced promotion marker (issue #2051).
+        if (/SET "fresh_head_run_head" = \?.*"process_key" IS \? AND "status" = 'waiting_merge' AND "merge_requested" IS NOT 0/.test(sql)) {
+          const hit = (stores["pull_requests"] ?? []).filter((r) => r.pr_key === params[2] && r.process_key === params[3] && r.status === "waiting_merge" && r.merge_requested !== 0);
+          for (const r of hit) Object.assign(r, { fresh_head_run_head: params[0], updated_at: params[1] });
+          return { changed: hit.length };
+        }
         const cas = memStatusCas(stores, sql, params);
         if (cas) return cas;
         throw new Error(`memData.open().exec: unsupported statement: ${sql}`);
@@ -81,11 +92,26 @@ function githubFetch(fx: {
   patches?: Record<string, string>;
   comments?: string[];
   commentPostStatus?: number;
+  /** Issue #2051: serve the PR as an nwf first-push draft and the repo with this merge protocol. */
+  draft?: { protocol: Record<string, unknown> | null; ready: number; onReady?: () => void; onRead?: () => void };
+  reviewBody?: string;
 }) {
   return (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
     const json = (obj: unknown, status = 200) =>
       Promise.resolve(new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } }));
+    if (fx.draft && u.pathname.endsWith("/contents/.github/merge-protocol.json")) return fx.draft.protocol === null ? json({}, 502) : json(fx.draft.protocol);
+    if (fx.draft && u.pathname.endsWith("/contents/AGENTS.md")) return json({}, 404);
+    if (fx.draft && u.pathname === "/graphql") {
+      const q = String(init?.body);
+      if (q.includes("markPullRequestReadyForReview")) {
+        fx.draft.ready++;
+        fx.draft.onReady?.();
+        return json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+      }
+      if (!q.includes("reviewThreads")) fx.draft.onRead?.();
+      if (!q.includes("reviewThreads")) return json({ data: { repository: { pullRequest: { id: "PR_1", body: "x\n<!-- nwf:first-push-draft -->", timelineItems: { nodes: [] } } } } });
+    }
     if (u.pathname === "/graphql") {
       return json({
         data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } },
@@ -118,18 +144,18 @@ function githubFetch(fx: {
         fx.comments.push(String(JSON.parse(String(init.body)).body));
         return json({ id: fx.comments.length }, 201);
       }
-      return json(fx.comments.map((body, i) => ({ id: i + 1, body, user: { login: "x" }, created_at: "2026-11-23T16:00:00Z" })));
+      return json(fx.comments.map((body, i) => ({ id: i + 1, body, user: { login: "x" }, author_association: "OWNER", created_at: "2026-11-23T16:00:00Z" })));
     }
     if (/\/pulls\/\d+\/reviews$/.test(u.pathname)) {
       if (fx.reviewsStatus) return json({}, fx.reviewsStatus);
       return json(
         fx.reviewCommit === null
           ? []
-          : [{ id: 1, user: { login: "copilot-pull-request-reviewer[bot]" }, body: "Approval recommended", commit_id: fx.reviewCommit, state: "COMMENTED" }],
+          : [{ id: 1, user: { login: "copilot-pull-request-reviewer[bot]" }, body: fx.reviewBody ?? "Approval recommended", commit_id: fx.reviewCommit, state: "COMMENTED" }],
       );
     }
     if (/\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(u.pathname)) {
-      return json({ merged: false, merged_at: null, state: "open", mergeable_state: "blocked", draft: false, head: { sha: fx.head }, base: { ref: "main" } });
+      return json({ merged: false, merged_at: null, state: "open", mergeable_state: "blocked", draft: fx.draft !== undefined && fx.draft.ready === 0, head: { sha: fx.head }, base: { ref: "main" } });
     }
     return Promise.resolve(new Response(`unexpected ${u.pathname}`, { status: 500 }));
   };
@@ -373,4 +399,119 @@ test("PR #1502 review: an UNRECORDED scoped decision (comment POST fails) defers
   });
   assertEquals((stores["merges"] ?? []).some((r) => r.outcome === "review-scoped"), false);
   assertEquals(posts.length, 0);
+});
+
+test("#2051: the merge poller asks for a current review on a kept draft, then promotes it exactly once", async () => {
+  const { data, stores, engine, messages } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/kept#1856", repo: "o/kept" });
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0, onReady: () => assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD, "recorded before the mutation") };
+  const posts: string[] = [];
+  await withGithub({ reviewCommit: OLD_HEAD, head: NEW_HEAD, posts, draft }, () => pollMerges(data, engine, "tok"));
+  assertEquals([posts.length, draft.ready], [1, 0]);
+  await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, posts, draft }, async () => {
+    await pollMerges(data, engine, "tok");
+    assertEquals(stores["pull_requests"][0].fresh_head_run_head, NEW_HEAD);
+    await pollMerges(data, engine, "tok"); // ready now: waits for the run, no second transition
+  });
+  assertEquals([posts.length, draft.ready], [1, 1]);
+  assertEquals(messages.length, 0);
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge");
+});
+
+test("#2051: an unreadable policy leaves the draft alone", async () => {
+  const { data, stores, engine, messages } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/unread#1856", repo: "o/unread" });
+  const draft = { protocol: null, ready: 0 };
+  await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, draft }, () => pollMerges(data, engine, "tok"));
+  assertEquals([draft.ready, messages.length], [0, 0]);
+  assertEquals(stores["pull_requests"][0].status, "waiting_merge");
+});
+
+test("#2051: a head-current review converges only without open findings or with an acceptance for this head", async () => {
+  const { data, stores } = setup();
+  const read = (reviewBody: string, over = {}) =>
+    withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, reviewBody, comments: [], ...over }, () => headReviewConvergence(data, "o/r#1856", "o/r", 1856, "tok", NEW_HEAD));
+  const LOOK = "### \u{1F535} Needs a closer look";
+  assertEquals(await read("Approval recommended"), "converged");
+  assertEquals(await read("### \u{1F7E1} Changes recommended"), "findings");
+  assertEquals(await read("Approval recommended", { reviewCommit: OLD_HEAD }), "stale");
+  assertEquals(await read("Approval recommended", { reviewsStatus: 502 }), "unknown");
+  assertEquals(await read("Approval recommended", { head: OLD_HEAD, reviewCommit: OLD_HEAD }), "unknown", "a clean review of another head proves nothing here");
+  assertEquals(await read(LOOK), "findings");
+  const row = (method: string, head: string) => ({ id: 1, pr_key: "o/r#1856", outcome: "assessment-accepted", method, detail: `accepted [head ${head}]` });
+  stores["merges"] = [row("human-assessment", OLD_HEAD)];
+  assertEquals(await read(LOOK), "findings");
+  stores["merges"] = [row("steward-assessment", NEW_HEAD)];
+  assertEquals(await read(LOOK), "findings", "a steward's grant is re-read, not cached");
+  stores["merges"] = [row("human-assessment", NEW_HEAD)];
+  assertEquals(await read(LOOK), "findings", "an unstamped row may cache an auto-accept (#2045)");
+  stores["merges"] = [{ ...row("human-assessment", NEW_HEAD), detail: `accepted [head ${NEW_HEAD}] ${HUMAN_DECISION_TOKEN}` }];
+  assertEquals(await read(LOOK), "converged");
+});
+
+test("#2051: an assessor acceptance clears only the review body it assessed, and carries over a clean rebase", async () => {
+  const LOOK = "### \u{1F535} Needs a closer look\n\nThe retry may double-write.";
+  const NEWER = "### \u{1F535} Needs a closer look\n\nThe cache is never invalidated.";
+  const KEY = "o/r#1856";
+  const read = (data: DataLayer, reviewBody: string, over = {}) =>
+    withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, reviewBody, comments: [], ...over }, () => headReviewConvergence(data, KEY, "o/r", 1856, "tok", NEW_HEAD));
+  const audit = setup();
+  audit.stores["merges"] = [{ id: 1, pr_key: KEY, outcome: "assessment-accepted", method: "closer-look-assessor", detail: `accepted [head ${NEW_HEAD}] ${reviewBodyToken(reviewBodyHash(LOOK))}` }];
+  assertEquals(await read(audit.data, LOOK), "converged");
+  assertEquals(await read(audit.data, NEWER), "findings", "a newer review on the same commit is a new verdict");
+
+  const accept = (head: string) => assessorAcceptComment({ prKey: KEY, head, reason: "Bounded cost.", followUpUrl: "https://github.com/o/r/issues/1" });
+  const exact = setup();
+  exact.stores["closer_look_assessments"] = [{ head_sha: NEW_HEAD, review_hash: reviewBodyHash(LOOK) }];
+  assertEquals(await read(exact.data, LOOK, { comments: [accept(NEW_HEAD)] }), "converged");
+  assertEquals(await read(exact.data, NEWER, { comments: [accept(NEW_HEAD)] }), "findings");
+
+  const carried = setup();
+  carried.stores["closer_look_assessments"] = [{ head_sha: OLD_HEAD, review_hash: reviewBodyHash(LOOK) }];
+  const same = "@@ -1 +1 @@\n-x\n+y";
+  const from = OLD_HEAD.slice(0, 7); // the acceptance line names the short sha
+  assertEquals(await read(carried.data, LOOK, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "converged");
+  assertEquals(await read(carried.data, NEWER, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: same } }), "findings", "a carry is bound to the assessed review too (#2045)");
+  assertEquals(await read(carried.data, LOOK, { comments: [accept(OLD_HEAD)], patches: { [from]: same, [NEW_HEAD]: `${same}2` } }), "findings");
+});
+
+test("#2051: summary-only findings on a kept draft go back to convergence, never to promotion", async () => {
+  const { data, stores, engine } = setup();
+  Object.assign(stores["pull_requests"][0], { pr_key: "o/kept2#1856", repo: "o/kept2" });
+  const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0 };
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    await withGithub({ reviewCommit: NEW_HEAD, head: NEW_HEAD, draft, reviewBody: "### \u{1F7E1} Changes recommended" }, () => pollMerges(data, engine, "tok"));
+  } finally {
+    console.log = log;
+  }
+  assertEquals(draft.ready, 0);
+  assertEquals(lines.some((l) => l.includes("draft until converged -> review-findings")), true);
+});
+
+test("#2051: a pass superseded, or whose head moved, during its reads neither records nor promotes", async () => {
+  const variants: [string, (row: any, fx: any) => void][] = [
+    ["resubmitted", (row) => void (row.process_key = "merge-live-2")],
+    ["cancelled", (row) => void (row.status = "abandoned")],
+    ["intent withdrawn", (row) => void (row.merge_requested = 0)],
+    ["head moved", (_row, fx) => void Object.assign(fx, { head: OLD_HEAD, reviewCommit: OLD_HEAD })],
+  ];
+  // Read 1 is the hold; read 2 is the ready mutation's own lookup, after the marker was written.
+  for (const at of [1, 2]) {
+    for (const [i, [name, change]] of variants.entries()) {
+      const { data, stores, engine } = setup();
+      const repo = `o/fence${at}${i}`;
+      const row = stores["pull_requests"][0];
+      Object.assign(row, { pr_key: `${repo}#1856`, repo });
+      let reads = 0;
+      const draft = { protocol: { draftUntilConverged: true, freshHeadRun: "ready", requiredChecks: ["build"] }, ready: 0, onRead: () => void (++reads === at && change(row, fx)) };
+      const fx = { reviewCommit: NEW_HEAD, head: NEW_HEAD, posts: [], draft };
+      await withGithub(fx, () => pollMerges(data, engine, "tok"));
+      assertEquals(reads >= at, true, `${name}@${at}: the change happened`);
+      assertEquals(draft.ready, 0, `${name}@${at}`);
+      if (at === 1) assertEquals(row.fresh_head_run_head, null, `${name}@${at}`);
+    }
+  }
 });

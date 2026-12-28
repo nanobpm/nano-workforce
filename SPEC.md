@@ -1064,6 +1064,26 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   measured from the first probe that saw the head's checks pending), and escalates
   naming the pending checks and how long they've been pending. Both the stall
   rounds and the pending clock reset whenever the PR head moves (#1215).
+- **Draft until converged (#2051, opt-in)** — with `draftUntilConverged: true` in the merge
+  protocol (`app/draftUntilConverged.ts`), `pr.progress-check` does not promote the first-push
+  draft at the review park. The merge poller routes that draft (`routeConvergedDraft`): a human
+  hold parks it; a conflict, a red required check or an open thread takes its ordinary arm;
+  otherwise it needs a head-current review with no open finding (`headReviewConvergence`; summary-only
+  findings go back to convergence) and is marked ready once, recording `fresh_head_run_head` first
+  so the fresh-head-run nudge does not start CI twice. The review verdict, that record and the ready
+  mutation are bound to one head and to the run that owns the PR; a pass that lost either re-polls. The human
+  hold is read again right before each ready mutation, and a fresh CI run (toggle or reopen) is fenced the same way. An unreadable
+  policy leaves the draft alone and holds a `ready` verdict, in the poller and in the stall-probe. A review-only run is
+  promoted by `pr.finalize` before it commits `converged`, only on the head the converge gate approved
+  (`convergeGateHead`); a moved head goes back to the gate (`head_moved`). For the ready PR, `classifyMergeability` judges only the runs whose
+  check suite was created strictly after the last `ReadyForReviewEvent` (a tie proves nothing): a draft-era run counts as not yet
+  run until the same gate (name, event and app) runs again, a check run whose triggering
+  event can't be read never counts, and an unreadable transition is `waiting`. `pr.merge` judges the same gate again
+  on the exact head it lands (`headCiGreen`), and takes the bounded merge retry when it is not green. A required check that ran only for another event (push)
+  on the head is also not yet run. With no required-check list, every post-ready pull-request run must also have finished, since
+  GitHub reports `UNSTABLE` (mergeable) while a check it does not require is still running. Until the app starts a converged head's run, the converge gate leaves absent
+  checks to the merge gate. A post-ready head gets a fresh CI run only
+  once its review has converged, and only from the app (never from the fix-ci or rebase agent). The stall-probe defers such a draft as an ordinary stall round.
 - **Rebase failure classification (#1700)** — every failed or SLA-expired
   `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies
   the failure from worker evidence (`never-activated`, `missing-workspace`,

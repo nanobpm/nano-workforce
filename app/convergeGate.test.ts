@@ -634,7 +634,7 @@ test("converge-gate: a clean PR is allowed to converge", async () => {
     readReviewBody: async () => "## Overview\nNo suppressed block.",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "", convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: an unresolved thread blocks convergence", async () => {
@@ -720,7 +720,7 @@ test("converge-gate: an acknowledged advisory (resolved ack thread) is allowed",
     readReviewBody: async () => SAMPLE_REVIEW_BODY,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "", convergeTransient: false, transientRetryRound: 0 });
 });
 
 // WIRING regression guard (through makeHandler, not a local re-implementation of the filter): an
@@ -840,7 +840,7 @@ test("converge-gate: a non-string prKey does not throw — resolves from repo/pr
     readReviewBody: async () => "",
   });
   const out = await handler({ variables: { repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "", convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate: FAILS CLOSED (no throw) when prKey is non-string and repo/prNumber are absent", async () => {
@@ -981,7 +981,7 @@ test("converge-gate #923: a missing review with an UNREADABLE head still fails s
     headSha: null,
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "", convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── NON-GATING shadow persistence wiring (issue #811, through the handler) ────
@@ -1584,7 +1584,7 @@ test("converge-gate #923: a head-current CLEAN review with no findings still con
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "headsha4444444444444444444444444444444444", convergeTransient: false, transientRetryRound: 0 });
 });
 
 // ── Live reconciliation of the frozen review summary (issue #1018) ───────────
@@ -1637,7 +1637,7 @@ test("converge-gate #1018: a head-current 'Changes recommended' review whose fin
     headSha: "headsha4444444444444444444444444444444444",
   });
   const out = await handler({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, {} as any);
-  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeTransient: false, transientRetryRound: 0 });
+  assertEquals(out, { convergeBlocked: false, convergeBlockReason: "", convergeAckOnly: false, reviewStale: false, convergeGateHead: "headsha4444444444444444444444444444444444", convergeTransient: false, transientRetryRound: 0 });
 });
 
 test("converge-gate #1018: the same review with one finding's thread still open blocks", async () => {

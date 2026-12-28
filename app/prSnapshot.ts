@@ -40,6 +40,8 @@ export interface SnapshotRollupEntry {
   /** Producing GitHub App (`checkSuite.app.databaseId`) — issue #901: an app-pinned required check
    * must not be masked by a same-named run from another app. */
   appId?: number;
+  /** When the run was triggered (`checkSuite.createdAt`), issue #2051. */
+  suiteCreatedAt?: string;
   /** Issue #2055: the workflow's id and its run's number, attempt and status — see `RollupEntry` in `app/github.ts`. */
   workflowId?: number;
   runNumber?: number;
@@ -73,6 +75,8 @@ export interface PrSnapshot {
   mergeQueueEntry: boolean | null;
   /** Unresolved review threads, or `null` when more than one capped page exists (unverifiable). */
   unresolvedThreads: number | null;
+  /** When the PR was last marked ready for review (issue #2051): `null` = never, absent = unread. */
+  lastReadyAt?: string | null;
 }
 
 /** Contexts per head read in one page (latest run per context is derived downstream). */
@@ -92,13 +96,24 @@ export const PR_FINGERPRINT_FIELDS =
   `fpStates:contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion checkSuite{status}} ` +
   "... on StatusContext{context state}}}}}}}";
 
+/** The PR's last ready-for-review transition (issue #2051), read by the snapshot and the paged read. */
+export const LAST_READY_FIELD = "lastReady:timelineItems(last:1,itemTypes:[READY_FOR_REVIEW_EVENT]){nodes{... on ReadyForReviewEvent{createdAt}}}";
+
+/** Parse {@link LAST_READY_FIELD} off a PR node: `null` = never marked ready, `undefined` = unread. */
+export function parseLastReadyAt(pr: unknown): string | null | undefined {
+  const nodes = obj(obj(pr)?.lastReady)?.nodes;
+  if (!Array.isArray(nodes)) return undefined;
+  if (nodes.length === 0) return null;
+  return str(obj(nodes[nodes.length - 1])?.createdAt) ?? undefined;
+}
+
 /** The full snapshot fragment (a superset of the fingerprint, so one full read also yields it). */
 export const PR_SNAPSHOT_FIELDS =
-  `number state mergedAt isDraft ${PR_FINGERPRINT_FIELDS} ` +
+  `number state mergedAt isDraft ${LAST_READY_FIELD} ${PR_FINGERPRINT_FIELDS} ` +
   `reviewThreads(first:${SNAPSHOT_THREADS_CAP}){pageInfo{hasNextPage} nodes{isResolved}} ` +
   `commits(last:1){nodes{commit{statusCheckRollup{contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{` +
   "__typename ... on CheckRun{databaseId name status conclusion startedAt completedAt detailsUrl " +
-  "checkSuite{status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId name}}}} ... on StatusContext{context state createdAt}}}}}}}";
+  "checkSuite{createdAt status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId name}}}} ... on StatusContext{context state createdAt}}}}}}}";
 
 export interface GraphqlContext {
   /** Call-site label for per-site quota instrumentation (issue #1345). */
@@ -194,6 +209,8 @@ function toRollupEntry(node: unknown): SnapshotRollupEntry | null {
   if (typeof n.databaseId === "number") e.databaseId = n.databaseId;
   const appId = obj(obj(n.checkSuite)?.app)?.databaseId;
   if (typeof appId === "number") e.appId = appId;
+  const suiteCreatedAt = str(obj(n.checkSuite)?.createdAt);
+  if (suiteCreatedAt !== null) e.suiteCreatedAt = suiteCreatedAt;
   const run = obj(obj(n.checkSuite)?.workflowRun);
   const event = str(run?.event);
   if (event !== null && event.trim() !== "") e.event = event;
@@ -218,6 +235,7 @@ export function parseSnapshot(repo: string, number: number, pr: Record<string, u
   const threadNodes = Array.isArray(threads?.nodes) ? threads.nodes : null;
   const threadsComplete = threadNodes !== null && obj(threads?.pageInfo)?.hasNextPage !== true;
   const probed = mergeQueue !== undefined;
+  const lastReadyAt = parseLastReadyAt(pr);
   return {
     repo,
     number,
@@ -237,6 +255,7 @@ export function parseSnapshot(repo: string, number: number, pr: Record<string, u
     // Same semantics as `fetchMergeQueueMembership`: no native queue on the base → indeterminate.
     mergeQueueEntry: !probed || obj(mergeQueue) === null ? null : obj(pr.mergeQueueEntry) !== null,
     unresolvedThreads: threadsComplete && threadNodes ? threadNodes.filter((t) => obj(t)?.isResolved !== true).length : null,
+    ...(lastReadyAt !== undefined ? { lastReadyAt } : {}),
   };
 }
 

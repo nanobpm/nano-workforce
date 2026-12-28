@@ -71,6 +71,7 @@ import { resolveConvergedThreads } from "../../app/convergedThreads.ts";
 import { type ConvergeGateResult, evaluateConvergeGate } from "../../app/convergeGate.ts";
 import { scheduleConvergeShadow } from "../../app/convergeShadow.ts";
 import { TERMINAL_STATUSES } from "../../app/delivery.ts";
+import { keepsDraftUntilConverged, mergeGateState, missingPostReadyChecks } from "../../app/draftUntilConverged.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import {
   describeGhTransportProblem,
@@ -85,6 +86,7 @@ import {
   fetchReviewThreads,
   isAckThread,
   isSummaryThreadBacked,
+  type PrState,
   parseAckedAdvisories,
   parseSuppressedAdvisories,
   type ReviewThread,
@@ -110,7 +112,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { parseIssue } from "../../app/issueParse.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
-import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { closerLookAssessorEnabled, DEFAULT_MERGE_PROTOCOL, headRunPresenceCount, loadMergeProtocolOutcome, type MergeProtocol } from "../../app/mergeProtocol.ts";
 import {
   deriveOperatorFeedback,
   type FeedbackThread,
@@ -437,6 +439,7 @@ export function makeHandler(deps: {
 
     let result: ConvergeGateResult;
     let operatorFeedbackBrief = "";
+    let gateHead = "";
     try {
       const rawThreads = await deps.readThreads(ghRepo, ghNumber);
       const threadsRead =
@@ -495,6 +498,7 @@ export function makeHandler(deps: {
       // `reviewWaitCutoff` so check-progress can park with `waiting_since` at the cutoff — any
       // review that arrived in the window then satisfies the wait instead of being discarded.
       const headSha = await readHeadSha(ghRepo, ghNumber).catch(() => null);
+      gateHead = headSha ?? "";
       if (isReviewMissingOrStale(review.commitId, headSha)) {
         return {
           convergeBlocked: false,
@@ -836,6 +840,8 @@ export function makeHandler(deps: {
       // the review-round agent before escalating to a human.
       convergeAckOnly: result.ackOnly,
       reviewStale: false,
+      // Issue #2051: the head this pass approved ("" = unreadable). `pr.finalize` marks only that head ready.
+      ...(result.convergeBlocked ? {} : { convergeGateHead: gateHead }),
       // Only emitted when there IS outstanding feedback; an empty brief is set explicitly so a
       // stale brief from an earlier gate run never lingers into the next round's prompt.
       ...(operatorFeedbackBrief !== "" || deps.readOperatorFeedback ? { operatorFeedbackBrief } : {}),
@@ -904,12 +910,20 @@ export function checkStateForHead<T extends { headRefOid: string | null }>(state
  *  check's accepted conclusions) into the failing-check count the classifier gates on. A rollup whose
  *  required checks are not all satisfied (e.g. a SKIPPED/NEUTRAL `build` under a success-only protocol,
  *  or an absent/pending required check) is treated as failing; an unreadable protocol is treated as
- *  unreadable checks (fail closed). */
-export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] }>(state: T | null, protocol: MergeProtocol | null): T | null {
+ *  unreadable checks (fail closed). Issue #2051: a draft that the repo keeps until review converges has no
+ *  full CI yet, so skipped, absent or pending checks are left to the merge gate; a red one still fails. The same
+ *  holds for a ready head of such a repo with no CI run yet, when the app starts that run after convergence. */
+export function requiredChecksGate<T extends Parameters<typeof requiredChecksVerdict>[0] & { failingCheckNames: string[] } & Pick<PrState, "totalChecks"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>>(state: T | null, protocol: MergeProtocol | null): T | null {
   if (state === null || protocol === null) return null;
   if (state.failingChecks !== 0) return state;
-  if (requiredChecksVerdict(state, protocol) === "pass") return state;
-  const names = protocol.requiredChecks.map((c) => c.name);
+  if (keepsDraftUntilConverged(protocol) && state.isDraft === true) return state;
+  const gated = mergeGateState(state, protocol);
+  const awaitsAppRun = keepsDraftUntilConverged(protocol) && protocol.freshHeadRun !== "none" && headRunPresenceCount(protocol, state) === 0;
+  if (awaitsAppRun && requiredChecksVerdict(gated ?? state, protocol) !== "blocked") return state;
+  if (gated === null) return null;
+  const missing = missingPostReadyChecks(state, protocol);
+  if (missing.length === 0 && requiredChecksVerdict(gated, protocol) === "pass") return state;
+  const names = protocol.requiredChecks.length > 0 ? protocol.requiredChecks.map((c) => c.name) : missing;
   return { ...state, failingChecks: Math.max(1, names.length), failingCheckNames: names };
 }
 

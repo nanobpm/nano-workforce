@@ -68,6 +68,8 @@ until the PR merges, so it hangs. Commit your fix and let the convergence loop o
    section in `AGENTS.md` / `CONTRIBUTING.md` / `MERGING.md`) says pushes don't re-run CI, produce a
    fresh head run as it documents (e.g. `gh pr ready <prNumber> --repo <repo>` on a draft the app
    opened, or close+reopen). Never mark ready a draft a person converted: that is a merge hold.
+   If the block sets `draftUntilConverged: true`, skip this step, draft or not: the app starts CI once
+   the new head is reviewed.
 
 ## Return contract
 
