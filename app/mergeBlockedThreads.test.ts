@@ -728,3 +728,50 @@ test("#1606 poller (control): without a fork-CI approval this pass the same stal
   assert(ready.length > 0, "the control pass publishes merge-ready — proves the hold, not the stub, suppresses it");
   assertEquals(ready[0].variables.mergeState, "blocked", "the stale ACTION_REQUIRED rollup is a blocked verdict");
 });
+
+// Issue #2064: the poller's `merge-ready` payload and verdict never carry a cancelled check that is
+// provably not required. Each run uses its own repo: the policy reads are cached per repo.
+async function pollCancelled(repo: string, rulesReadable: boolean, buildConclusion: string) {
+  const { data, stores } = memData();
+  const { engine, messages } = recordingEngine();
+  stores["pull_requests"] = [{ ...waitingMergeRow(`${repo}#100`, 100), repo }];
+  const rollup = [["build", buildConclusion], ["upgrade", "CANCELLED"]].map(([name, conclusion]) => ({ name, status: "COMPLETED", conclusion }));
+  const view = { state: "OPEN", mergedAt: null, mergeStateStatus: "BLOCKED", statusCheckRollup: rollup, isDraft: false, headRefOid: "deadbeef", baseRefName: "main" };
+  const rules = [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "build" }] } }];
+  const bin = await mkdtemp(join(tmpdir(), "gh-stub-"));
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *"pr view"*) echo '${JSON.stringify(view)}' ;;
+  *graphql*) echo '${graphqlThreads(0)}' ;;
+  *"repo view"*) echo '{"defaultBranchRef":{"name":"main"}}' ;;
+  *rules/branches/main*) ${rulesReadable ? `echo '${JSON.stringify(rules)}'` : "echo 'gh: boom (HTTP 403)' >&2; exit 1"} ;;
+  *protection/required_status_checks*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *branches/main*) echo '{"protected":true,"protection":{"enabled":false,"required_status_checks":{"contexts":[],"checks":[]}}}' ;;
+  *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
+`;
+  await writeFile(join(bin, "gh"), script, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env.PATH = `${bin}:${prevPath ?? ""}`;
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "gh";
+  try {
+    await pollMerges(data, engine, "tok");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevMode === undefined) delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+    else process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    await rm(bin, { recursive: true, force: true });
+  }
+  return messages.filter((m) => m.name === "merge-ready").map((m) => [m.variables.mergeState, m.variables.failingChecksList]);
+}
+
+test("#2064 poller: a cancelled non-required check neither publishes `blocked` nor is listed", async () => {
+  assertEquals(await pollCancelled("o/cancelled-only", true, "SUCCESS"), []);
+  assertEquals(await pollCancelled("o/cancelled-beside-red", true, "FAILURE"), [["blocked", "build"]]);
+  assertEquals(await pollCancelled("o/cancelled-required", true, "CANCELLED"), [["blocked", "build"]]);
+  // One unreadable policy source: the cancellation still counts as failing.
+  assertEquals(await pollCancelled("o/cancelled-unknown", false, "SUCCESS"), [["blocked", "upgrade"]]);
+});

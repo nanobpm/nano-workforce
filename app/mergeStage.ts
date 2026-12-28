@@ -28,7 +28,7 @@ import { convergedDraftVerdict, keepsDraftUntilConverged } from "./draftUntilCon
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
-import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry, withoutNonRequiredCancelled } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
@@ -1071,7 +1071,7 @@ export async function pollMerges(
       // `required_conversation_resolution`) surface as the `review-threads` verdict below instead
       // of polling as "waiting" until the mergeable-wait timer escalates the misleading
       // "mergeability never settled". One extra GraphQL read per pass per waiting PR.
-      const st = await fetchPrState(repo, number, token, { withReviewThreads: true });
+      let st = await fetchPrState(repo, number, token, { withReviewThreads: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal (merged/closed) → the shared pre-check publishes `merge-ready {ready}`,
       // routing through `gw-mergeable → attempt-merge` whose idempotent already-merged check completes
@@ -1143,8 +1143,11 @@ export async function pollMerges(
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
       const policy = await loadMergeProtocolChecked(repo, token).catch(() => null);
-      const protocol = await withGithubRequiredChecks(policy ?? DEFAULT_MERGE_PROTOCOL, repo, token);
-      let verdict = classifyMergeability(st, protocol ?? undefined);
+      // An unreadable descriptor gates like the default one, but proves no check optional (issue #2064).
+      const protocol = (await withGithubRequiredChecks(policy, repo, token)) ?? DEFAULT_MERGE_PROTOCOL;
+      // Issue #2064: the `merge-ready` payload must not list a cancelled check that is not required.
+      st = withoutNonRequiredCancelled(st, protocol);
+      let verdict = classifyMergeability(st, protocol);
       // Issue #1465: a person's pending queue removal takes precedence over EVERY mergeability-specific
       // remedy (branch update, fix-ci, rebase, waiting) — escalate, never act behind them. Check-failure
       // routes stay `ready`-only (below).
@@ -1186,7 +1189,7 @@ export async function pollMerges(
       }
       // Issue #2051: a repo that keeps drafts until review converges promotes on review state, not on the
       // draft-era checks. A pending app-owned toggle keeps the ordinary arm, which proves and restores it.
-      const draftPolicy = protocol !== null && keepsDraftUntilConverged(protocol) ? protocol : null;
+      const draftPolicy = keepsDraftUntilConverged(protocol) ? protocol : null;
       const headReview = () => headReviewConvergence(data, prKey, repo, Number(number), token, st.headRefOid);
       // GitHub mutations are fenced on the CAPTURED owner: a pass superseded mid-way (cancelled,
       // resubmitted, merge intent withdrawn) must not act with app credentials.

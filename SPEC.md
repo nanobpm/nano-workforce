@@ -919,6 +919,11 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     workflow's same-named one, never collapsed with it, and a red one blocks a required check
     whatever that other one says. An unknown workflow id, run number or attempt leaves the
     workflow to the collapse above.
+    A cancelled check that is provably **not required** is ignored (issue #2064): it neither blocks,
+    escalates nor appears in the failing-checks list. The proof needs a complete, current read of the
+    repo's merge-protocol descriptor and of every GitHub required-check policy (rulesets and classic
+    protection) for the branch the PR targets. If any part is unreadable, malformed or stale, or the PR
+    targets another branch, the cancellation counts as failing.
   - **Agent verdict** — when `fix-ci` pushes nothing because the failing checks are
     stale/transient (head already green), it returns `status: "reattempt"` (with
     `pushed: false`). That routes to `arm-merge` — the merge is simply re-queued from

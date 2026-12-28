@@ -79,6 +79,7 @@ import {
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
   updatePrBase,
+  withoutNonRequiredCancelled,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -1630,6 +1631,15 @@ export function makeHandler(deps: {
     // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
     // than silently falling through to the "blocked" branch.
     const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
+    // Issue #2064: a cancelled check that is not required must not turn the refusal into a CI-fix round.
+    // The two reads share one budget; without proof every cancelled check still counts as failing.
+    const readLandTimeChecks = async (): Promise<PrState | null> => {
+      const [st, completed] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), holdBudgetMs),
+      ]);
+      return st === null ? null : withoutNonRequiredCancelled(st, completed);
+    };
     return await matchTags(tag(outcome, { detail }), {
       queued: async () => {
         await app.data.table("pull_requests", "pr_key").update(prKey, {
@@ -1645,9 +1655,7 @@ export function makeHandler(deps: {
       retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
       // blocked → hand the escalation machinery a concrete question.
       blocked: async (o) => {
-        const landChecks = checksRefusal
-          ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
-          : null;
+        const landChecks = checksRefusal ? await readLandTimeChecks() : null;
         // PR #2056 review: a check re-run queued between the ready verdict and the refusal is CI still
         // running, not a human decision — re-enter the bounded retry gate instead of escalating.
         if (landTimeAwaitingRerun(landChecks, verifiedHead)) return { mergeStatus: "retry", mergeCooldown: cooldown };
