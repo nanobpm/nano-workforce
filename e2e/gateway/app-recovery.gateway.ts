@@ -308,6 +308,14 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     await reaches(1, "converged");
     assert.equal(query(newDb, "SELECT status FROM escalations")[0]?.status, "answered");
 
+    // The agent that worked on PR 3 when it was held cannot renew its lease, so its worker stops it.
+    const renewed = await fetch(`http://127.0.0.1:${gatewayPort}/v2/jobs/${await reviewOf("owner/repo#3")}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ changeset: { timeout: 600_000 } }),
+    });
+    assert.ok([400, 404, 409].includes(renewed.status), `the lease was renewed: HTTP ${renewed.status}`);
+
     // Neither GitHub nor an agent moves a held run: PR 2 is merged, and the agent of PR 3 hands in its result.
     merged.add(2);
     await answerReview("owner/repo#3", { status: "converged", summary: "all good" });

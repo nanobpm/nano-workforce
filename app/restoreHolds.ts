@@ -2,7 +2,8 @@
 //
 // The catch-up (app/restoreCatchUp.ts) rebuilds only what the engine states plainly. Every other run is HELD:
 //   - on the engine, the run's root instance and all its children are suspended, so no job is activated and no
-//     timer or message moves it;
+//     timer or message moves it. The lease of every job an agent already works on is revoked, which ends that
+//     agent, and its cancel check says `abandoned` (app/abandon.ts);
 //   - in the database, each of its rows says `held`. No poller selects that status, and a trigger (migration
 //     306) ignores any other status written over it, so a late poller or worker cannot move it either;
 //   - in `restore_holds`, the reason and what a resume needs. While the hold of a live run is open, no new lock
@@ -51,15 +52,42 @@ export interface RestoreHold {
 
 export type NewHold = Omit<RestoreHold, "hold_id" | "state" | "resolution" | "resolved_by" | "resolved_at">;
 
-/** The engine's own suspend and resume, which the urban client does not expose. */
+const engineBase = (): string => resolveEngineAddress().restAddress.replace(/\/+$/, "");
+
+/** Take the jobs of a suspended instance away from the agents that hold them. A suspension alone does not: the
+ *  engine goes on renewing a lease, and the agent could still push. Without a lease the renewal is refused for
+ *  good, so the worker stops the agent; the job is handed out again once the run is resumed. */
+async function revokeLeases(key: string): Promise<void> {
+  const res = await engineFetch(`${engineBase()}/jobs/search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ filter: { processInstanceKey: key, state: "CREATED" }, page: { limit: 1000 } }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`the engine did not list the jobs of process instance ${key}: HTTP ${res.status}`);
+  const body: { items?: { jobKey: string; worker?: string | null }[] } = await res.json();
+  for (const job of body.items ?? []) {
+    if (!job.worker) continue; // nobody holds it
+    const revoked = await engineFetch(`${engineBase()}/jobs/${encodeURIComponent(job.jobKey)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ changeset: { timeout: 0 } }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    // Refused: the job has ended, or has no lease any more.
+    if (!revoked.ok && ![400, 404, 409].includes(revoked.status)) throw new Error(`the engine did not revoke the lease of job ${job.jobKey}: HTTP ${revoked.status}`);
+  }
+}
+
+/** The engine's own suspend and resume, which the urban client does not expose. A suspension also revokes the
+ *  leases of the instance's jobs. */
 export const engineSuspension: SetSuspension = async (key, action) => {
-  const base = resolveEngineAddress().restAddress.replace(/\/+$/, "");
-  const res = await engineFetch(`${base}/process-instances/${encodeURIComponent(key)}/${action}`, { method: "POST", signal: AbortSignal.timeout(10_000) });
+  const res = await engineFetch(`${engineBase()}/process-instances/${encodeURIComponent(key)}/${action}`, { method: "POST", signal: AbortSignal.timeout(10_000) });
   if (res.status === 404) return false;
   // Refused because of the state it is in: already suspended, or already running. Our own reads of that state
   // can be out of date, so this answer is what counts.
-  if (res.status === 409) return true;
-  if (!res.ok) throw new Error(`the engine refused the ${action} of process instance ${key}: HTTP ${res.status}`);
+  if (!res.ok && res.status !== 409) throw new Error(`the engine refused the ${action} of process instance ${key}: HTTP ${res.status}`);
+  if (action === "suspension") await revokeLeases(key);
   return true;
 };
 
@@ -280,8 +308,9 @@ export async function maintainRestoreHolds(data: DataLayer, engine: HoldEngine, 
       }
       if (now.some((h) => h.state !== "open")) return; // a resume cut short: the operator completes it
       const mine = new Set([...treeOf(live, root).map((i) => i.processInstanceKey), ...(await recordedInstances(data, root))]);
-      const running = [...mine].filter((k) => live.get(k)?.state === "ACTIVE");
-      if (running.length > 0) await suspendInstances(data, setSuspension, root, running);
+      // All of them, whatever a search says: an earlier one may have missed a job that an agent still holds.
+      const ended = await endedInstances(engine, [...mine].filter((k) => !live.has(k)));
+      await suspendInstances(data, setSuspension, root, [...mine].filter((k) => !ended.has(k)));
     });
   }
 }

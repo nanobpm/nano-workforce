@@ -29,7 +29,7 @@ import { fetchFullVariableValue } from "./engineVariable.ts";
 import { featureEscalations, featureRuns, recordFeatureEscalation, snapshotPriorEpicMembership } from "./feature.ts";
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { classifyPrLiveness, fetchPrState } from "./github.ts";
-import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor } from "./instanceTracking.ts";
+import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor, trackingBindingFor } from "./instanceTracking.ts";
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
@@ -627,8 +627,8 @@ class CatchUp {
     }
   }
 
-  /** Settle the rows that still look active although their instance is not live: finish what plainly completed, and
-   *  hold the rest. */
+  /** Settle EVERY row that still looks active although no live instance has it: finish what plainly completed, and
+   *  hold the rest. No active row is skipped, because a poller would take it for a start to make up for. */
   private async finishEndedRows(): Promise<void> {
     const { data } = this.deps;
     for (const b of engineBackedBindings()) {
@@ -637,18 +637,46 @@ class CatchUp {
       const active = b.activeStatuses ?? [];
       const rows = await data
         .open()
-        .query<Vars>(`SELECT rowid AS _row, * FROM "${b.table}" WHERE "${statusField}" IN (${active.map(() => "?").join(", ")}) AND "${b.keyField}" IS NOT NULL`, [...active]);
-      const ended = rows.filter((r) => !this.live.has(String(r[b.keyField])));
+        .query<Vars>(`SELECT rowid AS _row, * FROM "${b.table}" WHERE "${statusField}" IN (${active.map(() => "?").join(", ")})`, [...active]);
+      const keyless = (r: Vars) => (r[b.keyField] ?? "") === "";
+      for (const row of rows.filter(keyless)) await this.settleKeyless(b.table, statusField, row);
+      const ended = rows.filter((r) => !keyless(r) && !this.live.has(String(r[b.keyField])));
       for (let n = 0; n < ended.length; n += 100) {
         const chunk = ended.slice(n, n + 100);
         const states = await this.endStates(chunk.map((r) => String(r[b.keyField])));
-        // TERMINATED is folded by instance tracking.
         for (const row of chunk) {
           const state = states.get(String(row[b.keyField]));
           if (state !== "TERMINATED") await this.finish(b.table, statusField, row, state === "COMPLETED");
+          // Instance tracking folds the row. Who ended it, and why, is lost.
+          else this.note("notRecoverable", b.table, String(row[keyColumn(b.table)] ?? row._row), "its run was terminated: submit it again if you still want it");
         }
       }
     }
+    // The delivery poller submits the PR of a `converging` feature run that has no row, and its run may have come
+    // and gone since the backup.
+    const unlinked = await data
+      .open()
+      .query<Vars>("SELECT rowid AS _row, * FROM feature_runs f WHERE status = 'converging' AND pr_key IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.pr_key = f.pr_key)");
+    for (const row of unlinked) {
+      if (text(row.process_key) === null) await this.settleKeyless("feature_runs", "status", row);
+      else if (!this.live.has(String(row.process_key))) await this.holdEnded("feature_runs", row, `the database has no record of its PR ${String(row.pr_key)}, whose run may have ended since the backup: check the PR, then cancel this run and submit the PR again if you still want it`);
+    }
+  }
+
+  /** The backup caught this row between its insert and the start of its run. No live run has claimed it, and there
+   *  is no instance to hold: it ends here, and only the operator starts it again. */
+  private async settleKeyless(table: string, statusField: string, row: Vars): Promise<void> {
+    const status = trackingBindingFor(table).onTerminated?.set?.[statusField] ?? "abandoned";
+    await this.deps.data.open().exec(`UPDATE "${table}" SET "${statusField}" = ? WHERE rowid = ?`, [status, row._row]);
+    this.note("notRecoverable", table, String(row[keyColumn(table)] ?? row._row), `${String(row[statusField])} -> ${status}: the backup was made while its run was being started, and no live run has it: submit it again if you still want it`);
+  }
+
+  /** Its instance is over, so there is nothing to suspend or resume: the operator closes it. */
+  private async holdEnded(table: string, row: Vars, reason: string): Promise<void> {
+    const process = String(row[keyFieldFor(table)]);
+    const key = String(row[keyColumn(table)] ?? row._row);
+    await recordHold(this.deps.data, { root_key: process, process_key: process, process_id: "", table_name: table, row_key: key, repo: null, live: 0, lock_run_key: null, run_key: null, exclusive: 0, reason, resume_status: null, held_at: this.at() });
+    this.note("held", table, process, `${key}: ${reason}`);
   }
 
   /** How these instances, which no search for live runs showed, ended. One the engine reports no state for may still
@@ -689,11 +717,7 @@ class CatchUp {
       await data.open().exec(`UPDATE "${table}" SET ${cols.map((c) => `"${c}" = ?`).join(", ")} WHERE rowid = ?`, [...cols.map((c) => patch[c]), row._row]);
       this.note("finished", table, key, `${String(row[statusField])} -> ${status}: ${detail}`);
     };
-    /** Its instance is over, so there is nothing to suspend or resume: the operator closes it. */
-    const hold = async (reason: string) => {
-      await recordHold(data, { root_key: process, process_key: process, process_id: "", table_name: table, row_key: key, repo: null, live: 0, lock_run_key: null, run_key: null, exclusive: 0, reason, resume_status: null, held_at: at });
-      this.note("held", table, process, `${key}: ${reason}`);
-    };
+    const hold = (reason: string) => this.holdEnded(table, row, reason);
     if (!completed) return await hold("the engine no longer has its run and does not say how it ended: check its result, then cancel it or submit it again");
     switch (table) {
       case "pull_requests": {
@@ -873,4 +897,15 @@ export function describeCatchUp(report: CatchUpReport): { summary: string; warni
       ...report.notRecoverable.map((i) => `not recovered: ${i.table} ${i.key}: ${i.detail}`),
     ],
   };
+}
+
+/** The PRs whose run or its outcome was lost in a restore, or that the operator cancelled afterwards. Nothing starts
+ *  them automatically: what they depended on may be lost as well. */
+export async function prsLostInRestore(data: DataLayer): Promise<string[]> {
+  const found = await data.open().query<{ k: string }>(
+    `SELECT json_extract(i.value, '$.key') AS k FROM app_restores r, json_each(r.report, '$.notRecoverable') i
+      WHERE r.report IS NOT NULL AND json_extract(i.value, '$.table') = 'pull_requests'
+     UNION SELECT row_key FROM restore_holds WHERE table_name = 'pull_requests' AND row_key IS NOT NULL AND resolution = 'cancelled'`,
+  );
+  return found.map((r) => r.k);
 }

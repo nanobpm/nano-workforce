@@ -8,6 +8,8 @@ import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
 import { serialTx } from "./serialTx.ts";
+import { pollFeatureDelivery } from "./deliveryPasses.ts";
+import { unmanagedTrackedIndex } from "./unmanagedPrPass.ts";
 import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
 import { closeCancelledHold, engineSuspension, type HoldEngine, heldRuns, maintainRestoreHolds, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
@@ -868,4 +870,79 @@ test("a held run the engine no longer has can be cancelled", async () => {
   await closeCancelledHold(data, "1", "op", true);
   assert.equal(statusOf(raw, 1), "abandoned");
   assert.deepEqual(await heldRuns(data), []);
+});
+
+// ── Nothing the catch-up leaves behind is started again, and no agent works on a held run ───────
+
+/** The delivery poller, with an engine that counts what it starts. */
+async function startedByDelivery(at: { data: DataLayer; raw: DatabaseSync }): Promise<number> {
+  trackingViews(at.raw);
+  let started = 0;
+  const engine = { searchProcessInstances: async () => [], createInstance: async () => ({ processInstanceKey: `new-${++started}` }) };
+  await pollFeatureDelivery(at.data, engine as unknown as Parameters<typeof pollFeatureDelivery>[1]);
+  return started;
+}
+const linkFeature = (raw: DatabaseSync) => raw.exec("UPDATE feature_runs SET pr_key = 'owner/repo#1', auto_merge = 1");
+
+test("a PR the backup caught before its run was started is closed and reported, and nothing starts it again", async () => {
+  const at = restored();
+  seedPr(at.raw, 1, "converging");
+  at.raw.exec("UPDATE pull_requests SET process_key = NULL");
+  seedFeature(at.raw, "10", "converging");
+  linkFeature(at.raw);
+  const report = await catchUp(at.data, [feature({ state: "COMPLETED", steps: [[5, "End"]] })]);
+  assert.equal(statusOf(at.raw, 1), "abandoned");
+  assert.deepEqual(report.notRecoverable.map((i) => i.key), ["owner/repo#1"]);
+  assert.equal(await startedByDelivery(at), 0);
+  assert.ok((await unmanagedTrackedIndex(at.data, "owner/repo")).released?.has("owner/repo#1"), "not adopted automatically either");
+});
+
+test("a keyless row that a live run claims is rebuilt, not closed", async () => {
+  const at = restored();
+  seedPr(at.raw, 1, "converging");
+  at.raw.exec("UPDATE pull_requests SET process_key = NULL");
+  await lock(at.data, "owner/repo#1", "1");
+  await catchUp(at.data, [loop()]);
+  assert.deepEqual(rows(at.raw, "SELECT status, process_key FROM pull_requests"), [["waiting_review", "1"]]);
+});
+
+test("a feature run whose PR has no record is held, and its PR is not submitted again", async () => {
+  const at = restored();
+  seedFeature(at.raw, "10", "converging");
+  linkFeature(at.raw);
+  const instances = [feature({ state: "COMPLETED", steps: [[5, "End"]] })];
+  await assertHeld(at, instances, await catchUp(at.data, instances), "10", /no record of its PR owner\/repo#1/, "feature_runs");
+  assert.equal(await startedByDelivery(at), 0);
+});
+
+test("a suspension revokes the lease of each job an agent holds, and fails when it cannot", async (t) => {
+  let answer = 204;
+  const revoked: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/suspension")) return new Response("", { status: 409 });
+    if (path.endsWith("/jobs/search")) {
+      assert.equal(JSON.parse(String(init?.body)).filter.processInstanceKey, "1");
+      return Response.json({ items: [{ jobKey: "7", worker: "agent" }, { jobKey: "8", worker: "" }] });
+    }
+    assert.deepEqual([init?.method, JSON.parse(String(init?.body))], ["PATCH", { changeset: { timeout: 0 } }]);
+    revoked.push(path.split("/").at(-1) ?? "");
+    return new Response(answer === 204 ? null : "", { status: answer });
+  });
+  assert.equal(await engineSuspension("1", "suspension"), true, "already suspended: its jobs are revoked all the same");
+  assert.deepEqual(revoked, ["7"], "a job nobody holds is left alone");
+  answer = 409;
+  assert.equal(await engineSuspension("1", "suspension"), true, "the job has ended");
+  answer = 503;
+  await assert.rejects(engineSuspension("1", "suspension"), /did not revoke the lease of job 7: HTTP 503/);
+});
+
+test("the poll pass revokes again for a run that is already suspended, but not for a child that has ended", async () => {
+  const { data } = restored();
+  const instances: FakeInstance[] = [loop({ vars: { autoMerge: true } }), { key: "2", parent: "1", process: "human-escalation" }];
+  await catchUp(data, instances);
+  instances[1].state = "COMPLETED";
+  const asked: string[] = [];
+  await maintainRestoreHolds(data, fakeEngine(instances) as HoldEngine, async (key) => asked.push(key) > 0);
+  assert.deepEqual(asked, ["1"]);
 });

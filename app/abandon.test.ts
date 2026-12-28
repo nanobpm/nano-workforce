@@ -163,6 +163,12 @@ test("abandonStatusForToken derives abandoned from the row status", async () => 
   assertEquals(await abandonStatusForToken(data, "nope"), undefined);
 });
 
+test("abandonStatusForToken stops the agent of a run that is held after a restore (issue #2041)", async () => {
+  const data = memData();
+  await seedPr(data, "o/r#3", "tok", "held");
+  assertEquals(await abandonStatusForToken(data, "tok"), { prKey: "o/r#3", status: "held", abandoned: true });
+});
+
 test("abandonStatusForToken aborts a MERGED PR whose owning run was terminated (owner_terminated)", async () => {
   // derived_status reports a landed PR as `merged` even when its run was terminated (#959), so the
   // cancellation signal rides the separate owner_terminated column — terminating a redundant
