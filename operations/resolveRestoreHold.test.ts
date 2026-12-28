@@ -35,7 +35,7 @@ test("the hold of a convergence loop whose PR row went to its merge loop can be 
   raw.prepare("INSERT INTO escalations (pr_key, round_no, kind, question, status, asked_at) VALUES ('owner/repo#1', 1, 'question', 'Which one?', 'open', ?)").run(AT);
   await resumeRepoLock(data as never, { repo: "owner/repo", runKey: "owner/repo#1", mode: "shared", processKey: "1", now: AT });
   for (const [root_key, process_id] of [["1", "convergence-loop"], ["2", "merge-loop"]]) {
-    await recordHold(data as never, { root_key, process_id, table_name: "pull_requests", row_key: "owner/repo#1", repo: "owner/repo", lock_run_key: null, run_key: "owner/repo#1", exclusive: 0, reason: "why", resumable: 1, instances: "[]", held_at: AT });
+    await recordHold(data as never, { root_key, process_id, table_name: "pull_requests", row_key: "owner/repo#1", repo: "owner/repo", run_key: "owner/repo#1", exclusive: 0, reason: "why", resumable: 1, instances: "[]", held_at: AT });
   }
   const cancelled: string[] = [];
   const engine = {

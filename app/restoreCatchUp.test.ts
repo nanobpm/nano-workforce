@@ -8,7 +8,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
 import { serialTx } from "./serialTx.ts";
-import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
+import { acquireRepoLock, admitRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, livePrStatus } from "./restoreCatchUp.ts";
 import { closeCancelledHold, endRestore, enforceHolds, engineReadsCurrent, engineSuspension, heldRuns, type HoldEngine, openHold, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
 
@@ -344,25 +344,23 @@ test("held: every live run, whatever it is and wherever it is, its children incl
   assert.equal(report.held.length, runs.length, "one hold per run");
 });
 
-test("held: a run whose repo lock the database does not show has to take it first", async () => {
+test("held: a run whose repo lock the database does not show takes it when it is resumed", async () => {
   // Nothing the engine shows of its steps proves that it has the lock, or that it has not.
   for (const steps of [PAST_LOCK, [], [[300, "lock-wait", "ACTIVE"]]] as FakeInstance["steps"][]) {
     const at = restored();
     const instances = [loop({ steps }), feature({ steps })];
     const report = await catchUp(at.data, instances);
-    await assertHeld(at, instances, report, "1", /repo lock/);
-    await assertHeld(at, instances, report, "10", /repo lock/);
+    await assertHeld(at, instances, report, "1", /check the PR/);
+    await assertHeld(at, instances, report, "10", /check the issue/);
+    for (const key of ["1", "10"]) assert.deepEqual(await resumeRun(at.data, instances, key), { ok: true });
+    assert.deepEqual(rows(at.raw, "SELECT run_key, state, process_key FROM repo_locks ORDER BY run_key"), [["owner/repo#1", "held", "1"], ["owner/repo#5", "held", "10"]]);
   }
-  const { data } = restored();
-  await lock(data, "owner/repo#5", "10");
-  await catchUp(data, [feature()]);
-  assert.doesNotMatch((await heldRuns(data))[0].reason, /repo lock/);
 });
 
 test("held: an exclusive run; once it is resumed, its lock protects it", async () => {
   const at = restored();
   const instances = [feature({ steps: PAST_LOCK, vars: { lockMode: "exclusive" } })];
-  await assertHeld(at, instances, await catchUp(at.data, instances), "10", /repo lock/);
+  await assertHeld(at, instances, await catchUp(at.data, instances), "10", /check the issue/);
   trackingViews(at.raw);
   const ask = () => acquireRepoLock(at.data, fakeEngine(instances) as never, { repo: "owner/repo", runKey: "owner/repo#4", mode: "shared", processKey: "40", jobKey: "400" });
   assert.equal((await ask()).granted, false, "no lock is granted before the recovery ends");
@@ -380,7 +378,9 @@ test("held: a queued lock of the feature run does not protect its PR run", async
   await lock(at.data, "owner/repo#5", "10");
   at.raw.prepare("UPDATE repo_locks SET mode = 'exclusive', state = 'queued', granted_at = NULL").run();
   const run = loop({ steps: PAST_LOCK });
-  await assertHeld(at, [run], await catchUp(at.data, [run]), "1", /repo lock/);
+  await assertHeld(at, [run], await catchUp(at.data, [run]), "1", /check the PR/);
+  const resumed = await resumeRun(at.data, [run], "1");
+  assert.deepEqual([resumed.ok, rows(at.raw, "SELECT run_key FROM repo_locks WHERE state = 'held'")], [true, [["owner/repo#1"]]], "it takes its own");
 });
 
 test("held: a run waiting for prerequisites the app has no record of can only be cancelled", async () => {
@@ -842,13 +842,49 @@ test("held: a PR covered only by its epic's lock; resumed, it has its own lock w
     await releaseRepoLock(at.data, null, { repo: "owner/repo", runKey: "owner/repo#1" });
     await lock(at.data, "plan:owner/repo#14", "14", mode);
     const run = loop();
-    await assertHeld(at, [run], await catchUp(at.data, [run]), "1", /lock/);
+    await assertHeld(at, [run], await catchUp(at.data, [run]), "1", /check the PR/);
     assert.deepEqual(await resumeRun(at.data, [run], "1"), { ok: true });
     await releaseRepoLock(at.data, null, { repo: "owner/repo", runKey: "plan:owner/repo#14" });
     assert.deepEqual(rows(at.raw, "SELECT run_key, process_key FROM repo_locks WHERE state = 'held'"), [["owner/repo#1", "1"]]);
     const other = await acquireRepoLock(at.data, null, { repo: "owner/repo", runKey: "owner/repo#9", mode: "exclusive" });
     assert.equal(other.granted, false);
   }
+});
+
+test("a PR whose feature run's lock covered it only until the catch-up unlinked them takes its own lock when it is resumed", async () => {
+  const { data, raw } = restored();
+  trackingViews(raw);
+  // In the backup, the feature run holds its lock and is linked to its PR, whose own row is only admitted.
+  seedFeature(raw, "10", "converging");
+  raw.prepare("UPDATE feature_runs SET pr_key = 'owner/repo#1'").run();
+  seedPr(raw, 1, "converging");
+  await lock(data, "owner/repo#5", "10");
+  await admitRepoLock(data, { repo: "owner/repo", runKey: "owner/repo#1" });
+  // Both ended. Then the feature run was dispatched again, without that PR, and the PR was submitted again.
+  const pr = loop({ key: "2" });
+  const instances = [pr, feature({ key: "30" })];
+  await catchUp(data, instances);
+  assert.deepEqual(await resumeRun(data, instances, "2"), { ok: true });
+  assert.deepEqual(rows(raw, "SELECT state, process_key FROM repo_locks WHERE run_key = 'owner/repo#1'"), [["held", "2"]]);
+  await cancelRun(data, "30");
+  await releaseRepoLock(data, null, { repo: "owner/repo", runKey: "owner/repo#5" });
+  assert.equal(await lock(data, "owner/repo#9", "90", "exclusive"), "owner/repo#1", "no exclusive run goes on beside it");
+});
+
+test("a resumed exclusive epic keeps the lock it has although its own PRs hold theirs", async () => {
+  const { data, raw } = restored();
+  trackingViews(raw);
+  seedPlan(raw, "14");
+  seedPr(raw, 1, "converging");
+  seedRow(raw, "plan_tasks", { plan_key: "owner/repo#14", task_id: "a", task_index: 0, title: "a", status: "opened", pr_key: "owner/repo#1" });
+  await lock(data, "owner/repo#1", "1");
+  await lock(data, "plan:owner/repo#14", "14");
+  raw.exec("UPDATE repo_locks SET mode = 'exclusive' WHERE run_key = 'plan:owner/repo#14'");
+  const instances: FakeInstance[] = [loop(), { key: "14", process: "plan-fanout", vars: { planKey: "owner/repo#14", repo: "owner/repo", lockMode: "exclusive", waveCount: 1 } }];
+  await catchUp(data, instances);
+  assert.deepEqual(await resumeRun(data, instances, "1"), { ok: true });
+  assert.deepEqual(await resumeRun(data, instances, "14"), { ok: true });
+  assert.deepEqual(rows(raw, "SELECT run_key, mode, state FROM repo_locks ORDER BY run_key"), [["owner/repo#1", "shared", "held"], ["plan:owner/repo#14", "exclusive", "held"]]);
 });
 
 test("a suspension revokes the lease of every job, whether or not the search names its worker, and fails when it cannot", async (t) => {

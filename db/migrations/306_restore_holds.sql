@@ -11,8 +11,7 @@ CREATE TABLE IF NOT EXISTS restore_holds (
   table_name    TEXT NOT NULL DEFAULT '',  -- '': the app has no row for it
   row_key       TEXT,
   repo          TEXT,
-  lock_run_key  TEXT,                      -- set: resuming must first take this repo lock
-  run_key       TEXT,                      -- the run's lock identity, for a resume that asks for an exclusive lock
+  run_key       TEXT,                      -- what it takes its repo lock under; every resume checks that lock. NULL: it takes none
   exclusive     INTEGER NOT NULL DEFAULT 0,
   reason        TEXT NOT NULL,
   resumable     INTEGER NOT NULL,          -- 0: it can only be cancelled

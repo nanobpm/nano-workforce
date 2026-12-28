@@ -949,17 +949,17 @@ export interface ResumedRepoLock {
 
 /** The run in flight without a lock row that an exclusive resume of `self` would run beside. The same implicit
  *  holders as every other grant ({@link implicitHoldersFrom}); `self` counts as locked, so neither it nor the runs
- *  linked to it are in its own way. Neither is a run held for its missing lock: it is suspended, and must get past
+ *  linked to it are in its own way. Neither is a held run: it is suspended, and must get past
  *  {@link resumeRepoLock} itself before it goes on. */
 async function implicitHolderBeside(data: DataLayer, repo: string, self: ResumedRepoLock, rows: readonly RepoLockRow[]): Promise<string | null> {
   const own: RepoLockRow = { repo, run_key: self.runKey, mode: self.mode, state: "held", requested_at: self.now, granted_at: self.now, process_key: self.processKey };
-  const waiting = await data.open().query<{ lock_run_key: string }>("SELECT lock_run_key FROM restore_holds WHERE resolution IS NULL AND lock_run_key IS NOT NULL");
-  const suspended = new Set(waiting.map((h) => h.lock_run_key));
+  const waiting = await data.open().query<{ run_key: string }>("SELECT run_key FROM restore_holds WHERE resolution IS NULL AND run_key IS NOT NULL");
+  const suspended = new Set(waiting.map((h) => h.run_key));
   const holders = implicitHoldersFrom([...rows.filter((r) => r.run_key !== self.runKey), own], await scanTrackedRunsUncached(data, repo));
   return holders.find((k) => !suspended.has(k)) ?? null;
 }
 
-/** Give a held run its lock back, unless another run holds one that excludes it. The check and the grant are one
+/** Make sure a held run has its lock, unless another run holds one that excludes it. The check and the grant are one
  *  step under the repo mutex, so of two runs resumed together only one can get past it. Returns the run in the
  *  way, or null when this run is protected: by its own lock, or by that of the feature run that handed it its PR.
  *  An epic's lock does not stand in for it: it ends with the epic, which may be before this run does. */
@@ -976,12 +976,14 @@ export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Pr
       // The shared lock of the feature run that handed over this PR becomes the exclusive one. That of an epic
       // cannot: it also covers the epic's other PRs, so it stays in the way of an exclusive resume.
       const upgrade = cover?.held && !byPlan ? cover.runKey : null;
+      // A lock it still holds, strong enough, already kept every other run out: only its owner is brought up to date.
+      const kept = locks.some((l) => l.state === "held" && l.run_key === lock.runKey && (lock.mode === "shared" || l.mode === "exclusive"));
       const beside = covered ? cover.runKey : upgrade; // the run's own parent, which is not in its way
-      const other = locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && l.run_key !== beside && (l.mode === "exclusive" || lock.mode === "exclusive"));
+      const other = kept ? undefined : locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && l.run_key !== beside && (l.mode === "exclusive" || lock.mode === "exclusive"));
       if (other) return other.run_key;
-      const implicit = lock.mode === "exclusive" ? await implicitHolderBeside(data, repo, { ...lock, runKey: upgrade ?? lock.runKey }, locks) : null;
+      const implicit = lock.mode === "exclusive" && !kept ? await implicitHolderBeside(data, repo, { ...lock, runKey: upgrade ?? lock.runKey }, locks) : null;
       if (implicit !== null) return implicit;
-      if (upgrade !== null) {
+      if (upgrade !== null && !kept) {
         await data.open().exec(`UPDATE "repo_locks" SET "mode" = 'exclusive', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'held'`, [repo, upgrade]);
         return null;
       }
@@ -2038,13 +2040,6 @@ export async function withLockFence<T>(
  */
 export async function coveringRunFor(data: DataLayer, repo: string, prKey: string): Promise<string | null> {
   return (await coveringLockFor(data, repo, prKey))?.runKey ?? null;
-}
-
-/** Whether the HELD lock of the feature run that handed over PR run `prKey` protects it, for as long as it runs. A
- *  queued lock protects nothing yet, and an epic's may end before the PR run does: that one needs its own row. */
-export async function isCoveredByFeatureLock(data: DataLayer, repo: string, prKey: string): Promise<boolean> {
-  const cover = await coveringLockFor(data, repo, prKey);
-  return cover?.held === true && !cover.runKey.startsWith(PLAN_RUN_KEY_PREFIX);
 }
 
 /** {@link coveringRunFor} with the covering lock's state. A cover is either the owning feature run

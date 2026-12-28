@@ -887,8 +887,8 @@ Operator steps: `docs/recovery.md`.
   plainly completed. If the engine cannot be read, the app does not start and the catch-up stays owed.
 - **Held runs** (`app/restoreHolds.ts`). Every live run, and every run that ended without a known result, is held: its
   instances are suspended on the engine, the leases of its jobs are revoked, and `restore_holds` has the reason. Its
-  row keeps its true status. Only an operator ends a hold (`resolveRestoreHold`): resume takes a missing lock, then
-  resumes the engine, and can be repeated if it stopped half-way; cancel uses the one cancel implementation.
+  row keeps its true status. Only an operator ends a hold (`resolveRestoreHold`): resume checks the run's lock and takes a
+  missing one, then resumes the engine, and can be repeated if it stopped half-way; cancel uses the one cancel implementation.
 - **Lost PRs** (`restore_lost_prs`) outlast the switch: only the explicit submission of such a PR starts a run for it.
 
 ## 11. Merge stage (`merge-loop.bpmn`)

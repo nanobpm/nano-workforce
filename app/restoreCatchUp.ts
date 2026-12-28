@@ -29,7 +29,7 @@ import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFo
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
-import { isCoveredByFeatureLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
+import { lockModeOf, lockRunKeyOf } from "./repoLockStore.ts";
 import { deliveredPr, engineReadsCurrent, engineSuspension, processVariables, recordHold, rootsOf, type SetSuspension, searchInstances, suspendAll, treeOf } from "./restoreHolds.ts";
 import { restorePending } from "./restoreSwitch.ts";
 import { asSource, recordRunAgentSla } from "./runAgentSla.ts";
@@ -70,19 +70,17 @@ export interface CatchUpDeps {
 }
 
 type Vars = Record<string, unknown>;
-/** A repo lock a held run must take before it goes on. */
-interface NeededLock {
-  runKey: string;
-  exclusive: boolean;
-}
 
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
 const int = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) ? v : null);
 const repoOf = (v: unknown): string | null => (text(v)?.match(/^[^/\s#]+\/[^/\s#]+$/) ? text(v) : null);
 const flag = (v: unknown): number => (v === true ? 1 : 0);
 const record = (v: unknown): Vars => (typeof v === "object" && v !== null && !Array.isArray(v) ? { ...v } : {});
-/** The key a run takes its repo lock under. */
-const lockKeyOf = (vars: Vars): string | null => lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
+/** The repo lock a run goes on under. Whether it has it is not recorded: only the resume can tell. */
+const lockOf = (vars: Vars) => ({
+  runKey: lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) }),
+  exclusive: lockModeOf(vars.lockMode) === "exclusive",
+});
 /** The capability token in one of the URLs an agent was handed, so the rebuilt row keeps honouring it. */
 function urlToken(v: unknown): string | null {
   const url = text(v);
@@ -242,11 +240,10 @@ class CatchUp {
   /** Hold the suspended run `root`. */
   private async hold(
     root: string,
-    of: { table: string; rowKey: string | null; repo: string | null; reasons: string[]; resumable: boolean; lock?: NeededLock | null; runKey?: string | null },
+    of: { table: string; rowKey: string | null; repo: string | null; reasons: string[]; resumable: boolean; lock?: ReturnType<typeof lockOf> },
   ): Promise<void> {
     let { resumable } = of;
     const reasons = [...of.reasons];
-    if (of.lock) reasons.push(LOCK_REASON);
     const tree = treeOf(this.live, root);
     for (const i of tree) {
       if (i.processDefinitionId !== "prerequisite-wait") continue;
@@ -263,8 +260,7 @@ class CatchUp {
       table_name: of.table,
       row_key: of.rowKey,
       repo: of.repo,
-      lock_run_key: of.lock?.runKey ?? null,
-      run_key: of.runKey ?? null,
+      run_key: of.lock?.runKey ?? null,
       exclusive: of.lock?.exclusive === true ? 1 : 0,
       reason,
       resumable: resumable ? 1 : 0,
@@ -272,23 +268,6 @@ class CatchUp {
       held_at: this.at(),
     });
     this.note("held", of.table || processId, root, `${of.rowKey ?? processId}: ${reason}`);
-  }
-
-  /** The repo lock a run must have but which the database does not show it to have. Null when it is there, or
-   *  when the lock of its feature run covers this one. The step a run is seen at proves nothing: the search may be out of date,
-   *  and a run seen waiting for its lock may have got it and gone on. */
-  private async missingLock(processId: string, key: string, vars: Vars, repo: string): Promise<NeededLock | null> {
-    const runKey = lockKeyOf(vars);
-    if (runKey === null) return null;
-    const merging = processId === MERGE_PROCESS_ID;
-    const [row] = await this.deps.data
-      .open()
-      .query<{ state: string; process_key: string | null }>("SELECT state, process_key FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?", [normaliseRepo(repo), runKey]);
-    // A merge loop goes on under the lock of its convergence loop. A lock this very run gave up stays given up.
-    if (row?.state === "held" && (merging || row.process_key === key)) return null;
-    if (!merging && row?.state === "released" && row.process_key === key) return null;
-    if (text(vars.prKey) !== null && (await isCoveredByFeatureLock(this.deps.data, repo, runKey))) return null;
-    return { runKey, exclusive: lockModeOf(vars.lockMode) === "exclusive" };
   }
 
   private async rebuildPr(processId: string, key: string): Promise<void> {
@@ -342,7 +321,7 @@ class CatchUp {
     await this.declaredDependencies(pr.prKey, vars.dependsOn);
     await this.prEscalations(pr.prKey, round, status === "escalated", vars);
     const reasons = [merging ? `${PR_REASON}; check also its rounds, its human approval and the answers to its escalations` : PR_REASON];
-    await this.hold(key, { table: "pull_requests", rowKey: pr.prKey, repo: pr.repo, reasons, resumable: true, lock: await this.missingLock(processId, key, vars, pr.repo), runKey: lockKeyOf(vars) });
+    await this.hold(key, { table: "pull_requests", rowKey: pr.prKey, repo: pr.repo, reasons, resumable: true, lock: lockOf(vars) });
   }
 
   /** The PRs this one was submitted to wait for travel with the instance. As in `unionDependencies`, a declared
@@ -441,7 +420,7 @@ class CatchUp {
     // Its hand-over would start that PR without its dependencies.
     const unlinked = vars.converge === true && prKey !== null && !(await prs(this.deps.data).get(prKey));
     const reasons = [unlinked ? `the database has no record of its PR ${prKey}, so it can only be cancelled: check the PR and submit it yourself` : FEATURE_REASON];
-    await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumable: !unlinked, lock: await this.missingLock("feature", key, vars, issue.repo), runKey: lockKeyOf(vars) });
+    await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumable: !unlinked, lock: lockOf(vars) });
   }
 
   /** Every other kind of run keeps records only the app has (tasks, needs, steps, requests): held as it is. */
@@ -463,8 +442,7 @@ class CatchUp {
     const status = await this.otherStatus(table, row, vars, parked);
     if (status === null) reasons.push("it needs those records to go on, so it can only be cancelled");
     else await this.deps.data.open().exec(`UPDATE "${table}" SET "${baseStatusFieldFor(table)}" = ? WHERE "${keyFieldFor(table)}" = ?`, [status, key]);
-    const lock = table === "plans" && repo !== null ? await this.missingLock(processId, key, vars, repo) : null;
-    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumable: status !== null, lock, runKey: table === "plans" ? lockKeyOf(vars) : null });
+    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumable: status !== null, ...(table === "plans" ? { lock: lockOf(vars) } : {}) });
   }
 
   /** The status a held run of another kind has when it goes on; null when the app lacks what it needs. */
@@ -567,7 +545,7 @@ class CatchUp {
   private async holdEnded(table: string, row: Vars, reason: string): Promise<void> {
     const process = String(row[keyFieldFor(table)]);
     const key = String(row[keyColumn(table)] ?? row._row);
-    await recordHold(this.deps.data, { root_key: process, process_id: "", table_name: table, row_key: key, repo: null, lock_run_key: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: this.at() });
+    await recordHold(this.deps.data, { root_key: process, process_id: "", table_name: table, row_key: key, repo: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: this.at() });
     this.note("held", table, process, `${key}: ${reason}`);
   }
 
@@ -647,7 +625,6 @@ class CatchUp {
 
 const PR_REASON = "a dependency, an assessment or a readiness wait recorded since the backup would be missing: check the PR for prerequisites";
 const FEATURE_REASON = "a prerequisite, or how it is ending, recorded since the backup would be missing: check the issue";
-const LOCK_REASON = "the database does not show its repo lock: check what else runs in the repository";
 
 /** What an earlier run left on its row, cleared as a dispatch (`startFeature`) and a reopen (`submitPr`) do. */
 const PRIOR_FEATURE_RUN: Vars = { active_worker: null, lease_until: null, outcome: null, delivery_label: null, acknowledged_at: null, engine_completed_at: null };

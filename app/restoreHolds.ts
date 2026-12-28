@@ -35,7 +35,6 @@ export interface RestoreHold {
   table_name: string;
   row_key: string | null;
   repo: string | null;
-  lock_run_key: string | null;
   run_key: string | null;
   exclusive: number;
   reason: string;
@@ -284,7 +283,7 @@ export async function enforceHolds(data: DataLayer, engine: HoldEngine, setSuspe
     // Suspended first, so that its variables are up to date. Cut short here, the next pass finds it again.
     await setSuspension(root, "suspension");
     const pr = await prOfFoundRun(data, engine, processId, root);
-    await recordHold(data, { root_key: root, process_id: processId, table_name: "", row_key: pr, repo: null, lock_run_key: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: new Date().toISOString() });
+    await recordHold(data, { root_key: root, process_id: processId, table_name: "", row_key: pr, repo: null, run_key: null, exclusive: 0, reason, resumable: 0, instances: "[]", held_at: new Date().toISOString() });
   }
   for (const { root_key: root } of await openHolds(data)) {
     // In turn with the operator's decision: a suspension sent beside a resume could land after it.
@@ -341,10 +340,10 @@ export async function resumeHeld(
   if (hold === undefined) return { ok: false, status: 404, error: "no held run with this process instance key" };
   if (hold.resumable !== 1) return { ok: false, status: 409, error: `this run cannot be resumed, only cancelled: ${hold.reason}` };
   const exclusive = input.exclusive === true;
-  // The operator's request is never dropped: a run whose lock was not missing is checked and upgraded as well.
-  const runKey = exclusive ? hold.run_key : hold.lock_run_key;
+  const runKey = hold.run_key;
   if (exclusive && (runKey === null || hold.repo === null)) return { ok: false, status: 409, error: "this run takes no repo lock of its own, so it cannot be resumed as an exclusive one" };
   if (!(await setSuspension(input.rootKey, "suspension"))) return { ok: false, status: 409, error: "the engine no longer has this run: cancel it" };
+  // Always, whatever the catch-up saw: the lock that covered this run then may be gone by now.
   if (runKey !== null && hold.repo !== null) {
     const mode = exclusive || hold.exclusive === 1 ? "exclusive" : "shared";
     const other = await resumeRepoLock(data, { repo: hold.repo, runKey, mode, processKey: input.rootKey, now: new Date().toISOString() });

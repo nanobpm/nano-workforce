@@ -168,8 +168,8 @@ nwf holds resolve <processInstanceKey> cancel
 ```
 
 - **Resume** once you have checked the reason. For a PR, look for prerequisites that were added since the backup and
-  wait until they have merged; look also at its assessment and its approval. The run takes its repo lock if the database
-  does not show it. Agents can work on the run from then on, but the app's own steps wait until you end the recovery.
+  wait until they have merged; look also at its assessment and its approval. Every resume checks the
+  repo lock of the run and takes it if it is missing. Agents can work on the run from then on, but the app's own steps wait until you end the recovery.
   Add `--exclusive=true` if the run had the repo to itself: its lock becomes exclusive, and a run that takes no repo
   lock is refused. If another run holds a lock that excludes it, the resume is refused: decide about that run first. A
   resume that fails half-way leaves the run on the list: resume it again.
