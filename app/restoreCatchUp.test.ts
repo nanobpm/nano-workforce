@@ -3,15 +3,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { type TestContext, test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
+import convergeFeature from "../workers/converge-feature/worker.ts";
+import { resetDefaultBranchCache } from "./github.ts";
 import { serialTx } from "./serialTx.ts";
 import { pollFeatureDelivery } from "./deliveryPasses.ts";
+import { pollPromotion } from "./gatePasses.ts";
 import { unmanagedTrackedIndex } from "./unmanagedPrPass.ts";
 import { acquireRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
-import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
+import { awaitsResubmit, type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, FEATURE_READINESS, livePrStatus } from "./restoreCatchUp.ts";
 import { closeCancelledHold, engineSuspension, type HoldEngine, heldRuns, maintainRestoreHolds, resumeHeld, type SetSuspension, withHold } from "./restoreHolds.ts";
 
 const BACKUP_AT = "2026-01-01T00:00:00.000Z";
@@ -913,6 +916,102 @@ test("a feature run whose PR has no record is held, and its PR is not submitted 
   const instances = [feature({ state: "COMPLETED", steps: [[5, "End"]] })];
   await assertHeld(at, instances, await catchUp(at.data, instances), "10", /no record of its PR owner\/repo#1/, "feature_runs");
   assert.equal(await startedByDelivery(at), 0);
+});
+
+test("held: a live feature run whose PR has no record; one whose PR run is live goes on", async () => {
+  for (const at of ["lock-release", "converge-feature"]) {
+    const db = restored();
+    seedFeature(db.raw, "10", "running");
+    await lock(db.data, "owner/repo#5", "10");
+    const instances = [
+      feature({ at: [at], vars: { featureStatus: "opened", prKey: "owner/repo#1", converge: true, autoMerge: true } }),
+      loop({ state: "TERMINATED", startDate: "2026-01-02T00:00:00.000Z" }),
+    ];
+    await assertHeld(db, instances, await catchUp(db.data, instances), "10", /no record of its PR owner\/repo#1/, "feature_runs");
+    assert.equal(await startedByDelivery(db), 0);
+    const resumed = await resumeRun(db.data, instances, "10");
+    assert.ok(!resumed.ok, "it can only be cancelled");
+  }
+  const { data, raw } = restored();
+  await lock(data, "owner/repo#5", "10");
+  await lock(data, "owner/repo#1", "1");
+  const report = await catchUp(data, [feature({ at: ["lock-release"], vars: { featureStatus: "opened", prKey: "owner/repo#1", converge: true } }), loop()]);
+  assert.deepEqual(report.held, []);
+  assert.deepEqual(rows(raw, "SELECT status FROM feature_runs"), [["converging"]]);
+});
+
+/** GitHub is read with `fetch`, which the test replaces, and never with `gh`. */
+function noGithub(t: TestContext): void {
+  const before = { NANO_PR_GITHUB_TRANSPORT: process.env.NANO_PR_GITHUB_TRANSPORT, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+  Object.assign(process.env, { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "" });
+  t.after(() => {
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+/** A database whose restore lost the run of owner/repo#1. */
+async function lostPr(): Promise<{ data: DataLayer; raw: DatabaseSync }> {
+  const at = restored();
+  await catchUp(at.data, [loop({ state: "TERMINATED", startDate: "2026-01-02T00:00:00.000Z" })]);
+  assert.equal(await awaitsResubmit(at.data, "Owner/Repo#1"), true);
+  assert.equal(await awaitsResubmit(at.data, "owner/repo#2"), false);
+  return at;
+}
+
+test("the promotion pass does not submit a promotion PR whose run was lost, recorded on the epic or found on GitHub", async (t) => {
+  noGithub(t);
+  for (const [recorded, number, want] of [["owner/repo#1", 1, 0], [null, 1, 0], ["owner/repo#2", 2, 1], [null, 2, 1]] as const) {
+    const at = await lostPr();
+    seedPlan(at.raw, "14", "done");
+    at.raw.prepare("UPDATE plans SET base_branch = 'epic/x', promotion_pr = ?").run(recorded);
+    seedPr(at.raw, 7, "merged");
+    seedRow(at.raw, "plan_tasks", { plan_key: "owner/repo#14", task_id: "a", task_index: 0, title: "a", status: "opened", pr_key: "owner/repo#7" });
+    trackingViews(at.raw);
+    resetDefaultBranchCache();
+    t.mock.method(globalThis, "fetch", async (url: unknown) => {
+      const { pathname } = new URL(String(url));
+      if (pathname === "/repos/owner/repo") return Response.json({ default_branch: "main" });
+      if (pathname === "/repos/owner/repo/pulls") return Response.json([{ number, html_url: "https://example.com", state: "open", base: { ref: "main" } }]);
+      return new Response("", { status: 404 });
+    });
+    let started = 0;
+    const engine = { searchProcessInstances: async () => [], createInstance: async () => ({ processInstanceKey: `new-${++started}` }) };
+    await pollPromotion(at.data, engine as unknown as Parameters<typeof pollPromotion>[1], "token");
+    t.mock.restoreAll();
+    assert.equal(rows(at.raw, "SELECT promotion_pr FROM plans")[0][0], `owner/repo#${number}`);
+    assert.equal(started, want, `${recorded} ${number}`);
+  }
+});
+
+test("a feature run does not hand over a PR whose run was lost until the operator has submitted it again", async (t) => {
+  noGithub(t);
+  t.mock.method(globalThis, "fetch", async () => new Response("", { status: 404 }));
+  const at = await lostPr();
+  seedFeature(at.raw, "10", "opened");
+  let started = 0;
+  const app = { data: at.data, engine: { createInstance: async () => ({ processInstanceKey: `new-${++started}` }) }, log: { info() {}, warn() {}, error() {} } };
+  const job = { variables: { featureKey: "owner/repo#5", prKey: "owner/repo#1", autoMerge: true } };
+  const run = () => convergeFeature(job as unknown as Parameters<typeof convergeFeature>[0], app as unknown as Parameters<typeof convergeFeature>[1]);
+  await assert.rejects(async () => run(), /was lost in a restore/);
+  assert.deepEqual([started, rows(at.raw, "SELECT status FROM feature_runs")], [0, [["opened"]]]);
+  seedPr(at.raw, 1, "converging");
+  at.raw.prepare("UPDATE pull_requests SET updated_at = ?").run(new Date(Date.now() + 1000).toISOString());
+  trackingViews(at.raw);
+  await run();
+  assert.deepEqual([started, rows(at.raw, "SELECT status FROM feature_runs")], [0, [["converging"]]], "the operator's run is adopted");
+});
+
+test("a PR whose held run was cancelled waits for the operator until it has a new run", async () => {
+  const { data, raw } = restored();
+  await catchUp(data, [loop()]);
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), false);
+  raw.exec("UPDATE restore_holds SET state = 'resolved', resolution = 'cancelled'");
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), true);
+  raw.exec("UPDATE pull_requests SET process_key = '2'");
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), false);
 });
 
 test("a suspension revokes the lease of each job an agent holds, and fails when it cannot", async (t) => {

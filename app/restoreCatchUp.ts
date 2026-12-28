@@ -183,10 +183,12 @@ class CatchUp {
       this.checkKnown(since);
       for (const i of since) this.startedSince.add(i.processInstanceKey);
     }
-    // Merge loops last: a PR whose convergence loop is only just ending belongs to its merge loop.
+    // Merge loops after convergence loops: a PR whose convergence loop is only just ending belongs to its merge
+    // loop. Every other run last: whether a feature run's PR has a record is only known once the live PRs have theirs.
+    const rank = (i: ProcessInstanceSnapshot) => (i.processDefinitionId === PROCESS_ID ? 0 : i.processDefinitionId === MERGE_PROCESS_ID ? 1 : 2);
     const roots = [...this.live.values()]
       .filter((i) => rootOf(this.live, i.processInstanceKey) === i.processInstanceKey)
-      .sort((a, b) => Number(a.processDefinitionId === MERGE_PROCESS_ID) - Number(b.processDefinitionId === MERGE_PROCESS_ID));
+      .sort((a, b) => rank(a) - rank(b));
     for (const i of roots) {
       const id = i.processDefinitionId ?? "";
       const key = i.processInstanceKey;
@@ -499,6 +501,7 @@ class CatchUp {
     let lock: NeededLock | null = null;
     let tasks = new Set<string | undefined>();
     let ending: string | null = null;
+    let unlinked = false;
     const seen = await this.examine(key, async (vars, parked) => {
       tasks = new Set((await this.openTasksOf(key)).map((t) => t.elementId));
       const issue = parsePr(vars.featureKey);
@@ -506,7 +509,12 @@ class CatchUp {
       const reasons: string[] = [];
       if ([...parked].some((e) => FEATURE_READINESS.test(e))) reasons.push("it waits for a prerequisite or a readiness check that was recorded only in the app");
       const row = await featureRuns(this.deps.data).get(issue.prKey);
-      ending = endingFeatureStatus(vars, parked, tasks, row?.process_key === key ? row.pr_key : null);
+      const knownPr = row?.process_key === key ? row.pr_key : null;
+      const prKey = deliveredPr(vars)?.prKey ?? knownPr;
+      // Its hand-over, or the delivery poller, would start that PR without its dependencies.
+      unlinked = vars.converge === true && prKey !== null && !(await prs(this.deps.data).get(prKey));
+      if (unlinked) reasons.push(unlinkedReason(String(prKey)));
+      ending = endingFeatureStatus(vars, parked, tasks, knownPr);
       if (ending !== null) reasons.push("it is about to end without a PR or as blocked, and how it ended was recorded only in the app: check the issue");
       lock = await this.missingLock("feature", key, vars, issue.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
@@ -552,7 +560,7 @@ class CatchUp {
       custom_instructions: text(vars.customInstructions),
       launched_at: text(vars.launchedAt),
     }, PRIOR_FEATURE_RUN);
-    if (held) await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumeStatus: status, lock, runKey: lockKeyOf(vars) });
+    if (held) await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumeStatus: unlinked ? null : status, lock, runKey: lockKeyOf(vars) });
   }
 
   /** Every other kind of run keeps records only the app has (tasks, needs, steps, requests): held as it is. */
@@ -659,7 +667,7 @@ class CatchUp {
       .query<Vars>("SELECT rowid AS _row, * FROM feature_runs f WHERE status = 'converging' AND pr_key IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.pr_key = f.pr_key)");
     for (const row of unlinked) {
       if (text(row.process_key) === null) await this.settleKeyless("feature_runs", "status", row);
-      else if (!this.live.has(String(row.process_key))) await this.holdEnded("feature_runs", row, `the database has no record of its PR ${String(row.pr_key)}, whose run may have ended since the backup: check the PR, then cancel this run and submit the PR again if you still want it`);
+      else if (!this.live.has(String(row.process_key))) await this.holdEnded("feature_runs", row, unlinkedReason(String(row.pr_key)));
     }
   }
 
@@ -771,6 +779,9 @@ class CatchUp {
     }
   }
 }
+
+const unlinkedReason = (prKey: string): string =>
+  `the database has no record of its PR ${prKey}, whose run may have ended since the backup: check the PR, then cancel this run and submit the PR again if you still want it`;
 
 const LOCK_REASON = "the database does not show its repo lock: check what else runs in the repository";
 
@@ -908,4 +919,18 @@ export async function prsLostInRestore(data: DataLayer): Promise<string[]> {
      UNION SELECT row_key FROM restore_holds WHERE table_name = 'pull_requests' AND row_key IS NOT NULL AND resolution = 'cancelled'`,
   );
   return found.map((r) => r.k);
+}
+
+/** Whether `prKey` was lost in a restore and the operator has not submitted it again since. Each step that starts a PR
+ *  nobody asked for just now checks this first: on such a PR it would drop the dependencies that were lost. */
+export async function awaitsResubmit(data: DataLayer, prKey: string): Promise<boolean> {
+  const [found] = await data.open().query<{ n: number }>(
+    `SELECT 1 AS n FROM app_restores r, json_each(r.report, '$.notRecoverable') i
+      WHERE r.report IS NOT NULL AND json_extract(i.value, '$.table') = 'pull_requests' AND json_extract(i.value, '$.key') = ?1 COLLATE NOCASE
+        AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.pr_key = ?1 COLLATE NOCASE AND p.updated_at > r.caught_up_at)
+     UNION SELECT 1 FROM restore_holds h JOIN pull_requests p ON p.pr_key = h.row_key AND p.process_key = h.root_key
+      WHERE h.table_name = 'pull_requests' AND h.resolution = 'cancelled' AND h.row_key = ?1 COLLATE NOCASE`,
+    [prKey],
+  );
+  return found !== undefined;
 }

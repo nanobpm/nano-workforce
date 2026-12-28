@@ -132,14 +132,15 @@ These runs are held:
 | A run in the backup that the engine no longer has | It does not say how the run ended. It can only be cancelled |
 | A feature run that completed since the backup without a PR, or blocked | The app cannot tell "nothing to do" from "blocked" |
 | A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
-| A feature run that handed over its PR, when the database has no record of that PR | The PR's run may have ended since the backup, and would be started again without its dependencies |
+| A feature run that hands over its PR, still active or not, when the database has no record of that PR | The PR's run may have ended since the backup, and would be started again without its dependencies. It can only be cancelled |
 | Every epic, batch, delivery-graph, triage, release-gate and retrospective run | Their tasks, steps and requests are recorded only in the app |
 | Every run of any other kind | What it did since the backup may be missing. One that started after the backup can only be cancelled |
 | A run that was already suspended on the engine | Somebody stopped it |
 
 A run that the backup caught while it was being started, and that the engine does not have, is not held: it is marked
 abandoned and named in the report. No PR that the report names as not recovered, or whose held run you cancelled, is
-started or adopted automatically. Submit it again if you still want it.
+started or adopted automatically, and that includes the promotion PR of an epic. Submit it again if you still want it. A
+feature run that later delivers such a PR stops with an incident: submit the PR, then retry the incident.
 
 List them with their reasons, then resume or cancel each one:
 
