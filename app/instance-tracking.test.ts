@@ -32,9 +32,6 @@ function bindingFor(all: Binding[], table: string): Binding {
   return b;
 }
 
-/** A run held after a restore (app/restoreHolds.ts) keeps its suspended instance, so a cancel must settle its row. */
-const HELD = "held";
-
 test("instanceTracking: pull_requests activeStatuses excludes every terminal status", async () => {
   const b = bindingFor(await bindings(), "pull_requests");
   for (const terminal of TERMINAL_STATUSES) {
@@ -76,7 +73,7 @@ test("instanceTracking: plans activeStatuses excludes every terminal status", as
 });
 
 test("instanceTracking: plans activeStatuses covers every in-flight status", async () => {
-  const inFlight = ["planning", "dispatched", HELD];
+  const inFlight = ["planning", "dispatched"];
   const b = bindingFor(await bindings(), "plans");
   assertEquals([...(b.activeStatuses ?? [])].sort(), [...inFlight].sort());
 });
@@ -111,7 +108,7 @@ test("instanceTracking: feature_runs activeStatuses excludes every terminal stat
 // `awaiting_operator` forever and blocks re-dispatch (the drift Copilot flagged on #238).
 test("instanceTracking: feature_runs activeStatuses covers every in-flight status", async () => {
   // `waiting_lock` (issue #1315): a run parked on the repo lock is alive on its `gw-wait-lock` race.
-  const inFlight = ["running", "escalated", "awaiting_operator", "waiting_lock", HELD];
+  const inFlight = ["running", "escalated", "awaiting_operator", "waiting_lock"];
   const b = bindingFor(await bindings(), "feature_runs");
   assertEquals([...(b.activeStatuses ?? [])].sort(), [...inFlight].sort());
 });
@@ -130,9 +127,9 @@ test("FEATURE_ACTIVE_STATUSES is derived from the manifest binding (no drift)", 
 // the two can't drift: if a future change adds a new in-flight status but forgets the manifest, a
 // terminated retro instance would strand in `review_status='reviewing'` and never clear (issue #96
 // class of drift — the exact gap Copilot flagged on this binding).
-test("instanceTracking: plan_conformance activeStatuses is exactly the reviewing and held statuses (no drift)", async () => {
+test("instanceTracking: plan_conformance activeStatuses is exactly the reviewing status (no drift)", async () => {
   const b = bindingFor(await bindings(), "plan_conformance");
-  assertEquals([...(b.activeStatuses ?? [])].sort(), [CONFORMANCE_REVIEWING_STATUS, HELD].sort());
+  assertEquals([...(b.activeStatuses ?? [])].sort(), [CONFORMANCE_REVIEWING_STATUS]);
 });
 
 // The settled status the reconciler flips a terminated row to (`onTerminated.set.review_status`)
@@ -149,7 +146,7 @@ test("instanceTracking: plan_conformance onTerminated status is not active", asy
 
 // The delivery_graph_runs binding tracks ONLY the engine-instance-backed status. Unlike PR/plan/
 // feature bindings, its active set is DELIBERATELY narrower than the code's DISPLAY active set
-// (DELIVERY_GRAPH_ACTIVE_STATUSES = awaiting-approval + running + held): a parked `awaiting-approval` run
+// (DELIVERY_GRAPH_ACTIVE_STATUSES = awaiting-approval + running): a parked `awaiting-approval` run
 // has a null `process_key`, so the `process_key`-keyed reconciler cannot track it. Tie the manifest
 // to that invariant so a future change can't silently (a) list a terminal status active — the
 // reconciler would clobber a settled run — or (b) add `awaiting-approval`, which would make the
@@ -162,9 +159,9 @@ test("instanceTracking: delivery_graph_runs activeStatuses excludes every termin
   }
 });
 
-test("instanceTracking: delivery_graph_runs activeStatuses is exactly the instance-backed statuses (running, held)", async () => {
+test("instanceTracking: delivery_graph_runs activeStatuses is exactly the instance-backed status (running)", async () => {
   const b = bindingFor(await bindings(), "delivery_graph_runs");
-  assertEquals([...(b.activeStatuses ?? [])].sort(), [HELD, "running"]);
+  assertEquals([...(b.activeStatuses ?? [])].sort(), ["running"]);
   // A parked run has no engine instance (process_key NULL) — it must NOT be reconciled by this binding.
   assert(!b.activeStatuses?.includes("awaiting-approval"), "awaiting-approval (null process_key) must not be instance-tracked");
 });

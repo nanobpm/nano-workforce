@@ -10,7 +10,7 @@
 // now thin ADAPTERS that evaluate that declaration's compiled functions (`fnFor`) — they do NOT
 // re-express the CASE/EXISTS logic in TypeScript, so the SQL and TS lowerings cannot drift (the former
 // hand-written parity test becomes the framework-owned `assertReadModelParity` regression guard). The
-// mapping remains TOTAL and DETERMINISTIC over all FEATURE_RUN_STATUSES. Do NOT duplicate it
+// mapping remains TOTAL and DETERMINISTIC over all 11 FEATURE_RUN_STATUSES. Do NOT duplicate it
 // anywhere (not in SQL, not in the page, not in each poller/worker): every reader flows through the
 // VIEW or these adapters, both sourced from the one declaration.
 
@@ -87,7 +87,7 @@ function evalDerived<T>(column: FeatureReadModelDerivedColumn, baseRow: Record<s
 }
 
 /** Derive the canonical pipeline stage, its render state, its not-in-path set, and its attention badge
- * for one feature run. Pure and read-only — TOTAL over all statuses (never returns undefined). The
+ * for one feature run. Pure and read-only — TOTAL over all 11 statuses (never returns undefined). The
  * four columns are evaluated from the ONE `featureReadModel` declaration (app/featureReadModel.ts), so
  * this façade and the SQLite VIEW compute byte-identical values by construction. */
 export function deriveStage(run: StageInput): DerivedStage {

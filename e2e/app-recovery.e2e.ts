@@ -3,7 +3,7 @@
 // One app runs against the engine; a backup is taken with the real `backupDatabase`; more work starts,
 // moves on and finishes; then the backup is restored with the real `restoreDatabase` and caught up through
 // the step `main.ts` runs at boot, against the SAME engine. The restored database must agree with the
-// engine: live runs active, finished ones finished, open questions open, and the rest held or reported.
+// engine (live runs, finished ones, open questions), and every live run is held for the operator.
 
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
@@ -17,6 +17,7 @@ import { backupDatabase, restoreDatabase } from "../app/dbBackup.ts";
 import { pollFeatureDelivery } from "../app/deliveryPasses.ts";
 import { reconcileVanishedInstances } from "../app/reconcile.ts";
 import { type CatchUpReport, catchUpBeforeStart, describeCatchUp, keepOpen } from "../app/restoreCatchUp.ts";
+import { gateStarts, restorePending } from "../app/restoreSwitch.ts";
 import { admitGithubState, installAdmitGithub } from "./support/github-admit.ts";
 import { settleFully } from "./support/time.ts";
 
@@ -151,60 +152,45 @@ describe("a restored database catches up with the engine (#2041)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  test("a live run is active again, at the point it has reached", () => {
+  test("every live run has its true state again, and is held: suspended, and listed until the operator decides", () => {
     for (const [table, pk, key] of [
       ["pull_requests", "pr_key", "owner/repo#1"], // asked a question since the backup
       ["pull_requests", "pr_key", "owner/repo#3"], // unchanged
+      ["pull_requests", "pr_key", "owner/repo#4"], // started since the backup
+      ["pull_requests", "pr_key", "owner/repo#5"], // the same, and asked a question
       ["feature_runs", "feature_key", "owner/repo#12"],
+      ["feature_runs", "feature_key", "owner/repo#13"], // started since the backup, and asked a question
     ] as const) {
       const want = row(truth, table, pk, key);
       const got = row(db, table, pk, key);
       assert.ok(want && got, `${table} ${key}`);
-      assert.deepEqual({ status: got.status, process_key: got.process_key }, { status: want.status, process_key: want.process_key }, `${table} ${key}`);
-    }
-  });
-
-  // The WASM engine lists only the active elements of a run, not the lock step it has completed. The restored
-  // database has no lock for these runs, and nothing shows that they never took one.
-  test("a run started since the backup is held while its repo lock is unknown", () => {
-    for (const [table, pk, key] of [
-      ["pull_requests", "pr_key", "owner/repo#4"],
-      ["pull_requests", "pr_key", "owner/repo#5"], // also asked a question
-      ["feature_runs", "feature_key", "owner/repo#13"], // also asked a question
-    ] as const) {
-      const run = String(row(truth, table, pk, key)?.process_key);
-      const got = row(db, table, pk, key);
-      assert.deepEqual({ status: got?.status, process_key: got?.process_key }, { status: "held", process_key: run }, key);
-      assert.match(report?.held.find((h) => h.key === run)?.detail ?? "", /repo lock/, key);
+      const run = String(want.process_key);
+      assert.deepEqual({ status: got.status, process_key: got.process_key }, { status: want.status, process_key: run }, `${table} ${key}`);
       assert.ok(suspended.has(run), key);
+      assert.equal(row(db, "restore_holds", "root_key", run)?.resolution, null, key);
+      assert.ok(report?.held.some((h) => h.key === run), key);
     }
   });
 
-  test("an epic started since the backup is held: suspended and listed", () => {
+  test("an epic started since the backup is held, and nothing is guessed", () => {
     const epic = String(row(truth, "plans", "plan_key", "owner/repo#14")?.process_key);
-    const held = report?.held.find((h) => h.key === epic);
-    assert.match(held?.detail ?? "", /the app has no record of it/);
+    assert.match(report?.held.find((h) => h.key === epic)?.detail ?? "", /the app has no record of it/);
     assert.ok(suspended.has(epic));
-    assert.equal(row(db, "plans", "plan_key", "owner/repo#14"), undefined, "nothing is guessed");
+    assert.equal(row(db, "plans", "plan_key", "owner/repo#14"), undefined);
     const hold = row(db, "restore_holds", "root_key", epic);
-    assert.deepEqual({ state: hold?.state, repo: hold?.repo }, { state: "open", repo: "owner/repo" });
+    assert.deepEqual({ resolution: hold?.resolution, repo: hold?.repo }, { resolution: null, repo: "owner/repo" });
   });
 
   // The WASM engine does not list the end event a run has reached, so this one is not known to have converged.
   // e2e/gateway/app-recovery.gateway.ts covers the run that is.
   test("a run that ended since the backup, without proof of how, is held", () => {
-    assert.equal(row(db, "pull_requests", "pr_key", "owner/repo#2")?.status, "held");
+    const hold = db.prepare("SELECT resolution, resumable FROM restore_holds WHERE row_key = 'owner/repo#2'").get();
+    assert.deepEqual({ ...hold }, { resolution: null, resumable: 0 });
   });
 
-  test("the delivery poller settles a feature run that ended since the backup", async () => {
-    const at = (from: DatabaseSync) => {
-      const r = row(from, "feature_runs", "feature_key", "owner/repo#11");
-      return { status: r?.status, pr_key: r?.pr_key };
-    };
-    assert.deepEqual(at(db), { status: "running", pr_key: "owner/repo#111" });
-    assert.ok(restoredData);
-    await pollFeatureDelivery(restoredData, app.engine, { github: false });
-    assert.deepEqual(at(db), at(truth));
+  test("the restored app is restore-pending: it starts nothing", async () => {
+    assert.equal(restorePending(restored), true);
+    await assert.rejects(gateStarts(app.engine, restored).createInstance({ processDefinitionId: "feature", variables: {} }), /starts nothing/);
   });
 
   test("open questions are open again", () => {
@@ -221,9 +207,20 @@ describe("a restored database catches up with the engine (#2041)", () => {
   test("the catch-up is recorded and runs once", async () => {
     assert.ok(report);
     assert.deepEqual(report.notRecoverable, []);
-    assert.match(describeCatchUp(report).summary, /5 held, 0 not recoverable/);
+    assert.match(describeCatchUp(report).summary, /8 held, 0 not recoverable/);
     assert.equal(row(db, "app_restores", "id", "1")?.report, JSON.stringify(report));
     assert.equal(await catchUpBeforeStart({ host: selectHost({ cwd: APP_ROOT }), engine: app.engine, dbPath: restored, root: APP_ROOT }), null);
+  });
+
+  test("once the recovery has ended, the delivery poller settles a feature run that ended since the backup", async () => {
+    const at = (from: DatabaseSync) => {
+      const r = row(from, "feature_runs", "feature_key", "owner/repo#11");
+      return { status: r?.status, pr_key: r?.pr_key };
+    };
+    assert.deepEqual(at(db), { status: "running", pr_key: "owner/repo#111" });
+    assert.ok(restoredData);
+    await pollFeatureDelivery(restoredData, app.engine, { github: false });
+    assert.deepEqual(at(db), at(truth));
   });
 
   test("the vanished-instance reconcile orphans none of the live runs", async () => {
@@ -234,7 +231,9 @@ describe("a restored database catches up with the engine (#2041)", () => {
       now: () => new Date(Date.now() + 30 * 24 * 3_600_000), // long past the grace window
       engineActive: async (key) => (await app.engine.searchProcessInstances({ processInstanceKeys: [key] })).some((i) => i.state === "ACTIVE"),
     });
-    assert.equal(res.orphanedCount, 0, JSON.stringify(res.orphaned));
-    assert.deepEqual(statuses(), before);
+    // PR 2 has ended. The operator must decide about its hold before any reconcile runs in the app.
+    assert.deepEqual(res.orphaned.map((o) => o.pk), ["owner/repo#2"]);
+    const live = (rows: ReturnType<typeof statuses>) => rows.filter((r) => r.pr_key !== "owner/repo#2");
+    assert.deepEqual(live(statuses()), live(before));
   });
 });

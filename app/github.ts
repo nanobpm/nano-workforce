@@ -33,6 +33,7 @@ import { isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
 import { fetchPrSnapshot, type GraphqlPost, LAST_READY_FIELD, type PrRef, type PrSnapshot, PrSnapshotStore, parseLastReadyAt, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
+import { assertRestoreEnded } from "./restoreSwitch.ts";
 import { isNitBody, isReviewGuideDeclineBody } from "./reviewGuide.ts";
 import { isScopeLimitBody, type ReviewFinding, type ReviewFindingHistory } from "./roundChurn.ts";
 import { listingIncomplete, type PrRunJob, type PrWorkflowRun, runsForChecks, selectTrialRuns, type TrialCheck, type TrialMergeResult, trialMergeFromPrRuns } from "./trialMerge.ts";
@@ -2881,8 +2882,10 @@ export const prSnapshots = new PrSnapshotStore();
 
 /** Run a GitHub write to one PR under the snapshot write fence (#1344): the cached snapshot is
  * dropped before the write AND after it settles, and no read overlapping the write may cache its
- * (possibly pre-write) result. The ONE path every PR-mutating helper goes through. */
+ * (possibly pre-write) result. The ONE path every PR-mutating helper goes through, so it is also where
+ * a restored app refuses them (issue #2041). */
 export async function withPrWrite<T>(repo: string, number: number | string, write: () => Promise<T>): Promise<T> {
+  assertRestoreEnded();
   const end = prSnapshots.beginWrite(repo, number);
   try {
     return await write();

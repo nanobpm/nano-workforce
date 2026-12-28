@@ -21,7 +21,7 @@ type TxFn = (fn: (q: { exec: ExecFn }) => Promise<unknown>) => Promise<unknown>;
 export function memOpenWithDepsTx(
   stores: Record<string, MemStore | undefined>,
   exec?: ExecFn,
-): () => { exec: ExecFn; tx: TxFn; query: () => Promise<never[]> } {
+): () => { exec: ExecFn; tx: TxFn } {
   const txExec: ExecFn = async (sql, params = []) => {
     if (/^DELETE FROM "pr_dependencies" WHERE "pr_key" = \?$/.test(sql)) {
       const store = stores.pr_dependencies;
@@ -49,7 +49,5 @@ export function memOpenWithDepsTx(
       exec ??
       ((sql: string) => (/^INSERT INTO "repo_locks"/.test(sql) ? Promise.resolve({ changed: 1 }) : Promise.reject(new Error(`unexpected exec: ${sql}`)))),
     tx: (fn) => fn({ exec: txExec }),
-    // Nothing was lost in a restore (`awaitsResubmit`).
-    query: async () => [],
   });
 }

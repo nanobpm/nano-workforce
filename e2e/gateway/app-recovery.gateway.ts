@@ -5,8 +5,8 @@
 // (a local server behind `github-redirect.ts`).
 //
 //   start runs -> back up -> make progress -> kill the app, lose its database -> restore elsewhere ->
-//   start -> the open question carries on; the runs the app would have to guess about are held, and go on
-//   or end when the operator says so.
+//   start -> every run is held and the app starts nothing, also after a restart -> the operator resumes the
+//   runs and ends the recovery -> they go on from where they stood.
 //
 // Then the old machine comes back: it is refused, and so is any second app; if two overlap anyway,
 // the older one starts over and is refused too.
@@ -283,30 +283,22 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     assert.match(current.log, /caught up with the engine after a restore/);
     assert.match(current.log, /not recovered: pull_requests owner\/repo#4: started and completed after the backup/);
     assert.equal(status(4), undefined, "reported, not guessed");
-    assert.equal(status(1), "escalated");
-    // PR 2 may merge, and PR 3 took its repo lock after the backup: both are held.
-    const keyOf = (n: number) => String(query(newDb, "SELECT process_key FROM pull_requests WHERE pr_key = ?", `owner/repo#${n}`)[0]?.process_key);
-    const suspended = async (n: number) => (await engine("GET", `/process-instances/${keyOf(n)}`)).state === "SUSPENDED";
-    const listed = await (await fetch(`http://127.0.0.1:${current.port}/app/api/restore/holds`)).json();
-    assert.deepEqual(new Set(listed.items.map((h: Json) => `${h.subject} ${h.resumable}`)), new Set(["owner/repo#2 true", "owner/repo#3 true"]));
-    for (const n of [2, 3]) {
-      assert.equal(status(n), "held");
-      assert.ok(await suspended(n), `PR ${n} is suspended`);
-      assert.match(current.log, new RegExp(`held until an operator resumes or cancels it: pull_requests ${keyOf(n)}: owner/repo#${n}`));
-    }
+    assert.deepEqual([1, 2, 3].map((n) => status(n)), ["escalated", "waiting_merge", "converging"], "the rows say where each run stands");
     assert.deepEqual(query(newDb, "SELECT pr_key, status, question FROM escalations").map((r) => ({ ...r })), [
       { pr_key: "owner/repo#1", status: "open", question: "Which retry cap?" },
     ]);
 
-    // The question can be answered, and the run goes on to its end.
-    const task = await waitFor("the open user task", async () => {
-      const res = await engine("POST", "/user-tasks/search", { filter: { elementId: "wait-answer", state: "CREATED" } });
-      return Array.isArray(res.items) && res.items.length === 1 ? res.items[0] : undefined;
-    });
-    await engine("POST", `/user-tasks/${task.userTaskKey}/completion`, { variables: { answer: "three" } });
-    await answerReview("owner/repo#1", { status: "converged", summary: "three it is" });
-    await reaches(1, "converged");
-    assert.equal(query(newDb, "SELECT status FROM escalations")[0]?.status, "answered");
+    const keyOf = (n: number) => String(query(newDb, "SELECT process_key FROM pull_requests WHERE pr_key = ?", `owner/repo#${n}`)[0]?.process_key);
+    const suspended = async (n: number) => (await engine("GET", `/process-instances/${keyOf(n)}`)).state === "SUSPENDED";
+    const post = async (path: string, body: Json) => {
+      const res = await fetch(`http://127.0.0.1:${current.port}/app/api/actions/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, text: await res.text() };
+    };
+    for (const n of [1, 2, 3]) assert.match(current.log, new RegExp(`held until an operator resumes or cancels it: pull_requests ${keyOf(n)}: owner/repo#${n}`));
 
     // The agent that worked on PR 3 when it was held cannot renew its lease, so its worker stops it.
     const renewed = await fetch(`http://127.0.0.1:${gatewayPort}/v2/jobs/${await reviewOf("owner/repo#3")}`, {
@@ -319,29 +311,55 @@ describe("the app is recovered on another machine (real gateway, real app)", { s
     // Neither GitHub nor an agent moves a held run: PR 2 is merged, and the agent of PR 3 hands in its result.
     merged.add(2);
     await answerReview("owner/repo#3", { status: "converged", summary: "all good" });
-    await new Promise((r) => setTimeout(r, 5_000)); // ten poll intervals
-    for (const n of [2, 3]) {
-      assert.equal(status(n), "held");
-      assert.ok(await suspended(n));
+    // Restore-pending is durable: the second start is a crash and a restart on the same database.
+    for (const start of [1, 2]) {
+      if (start === 2) {
+        current.proc.kill("SIGKILL");
+        await current.exit;
+        current = await launch(newDb);
+        await serving(current);
+        assert.match(current.log, /nothing starts or merges until an operator ends the recovery/);
+      }
+      await new Promise((r) => setTimeout(r, 5_000)); // ten poll intervals
+      assert.deepEqual([1, 2, 3].map((n) => status(n)), ["escalated", "waiting_merge", "converging"]);
+      for (const n of [1, 2, 3]) assert.ok(await suspended(n), `PR ${n} is suspended`);
+      const listed = await (await fetch(`http://127.0.0.1:${current.port}/app/api/restore/holds`)).json();
+      assert.deepEqual(new Set(listed.items.map((h: Json) => `${h.subject} ${h.resumable}`)), new Set(["owner/repo#1 true", "owner/repo#2 true", "owner/repo#3 true"]));
+      const refused = await post("restore/end", {});
+      assert.equal(refused.status, 409, refused.text);
+      assert.doesNotMatch(current.log, /worker registered/);
     }
 
-    const locks = (db: string) =>
-      query(db, "SELECT run_key, mode, process_key FROM repo_locks WHERE run_key = 'owner/repo#3' AND state = 'held'").map((r) => ({ ...r }));
-    assert.deepEqual(locks(newDb), [], "the lock is missing, which is why it is held");
-    const resolve = async (n: number, action: "resume" | "cancel") => {
-      const res = await fetch(`http://127.0.0.1:${current.port}/app/api/actions/restore/hold`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ processInstanceKey: keyOf(n), action }),
-      });
-      assert.equal(res.status, 200, await res.text());
-    };
-    // Resumed, each goes on from where it stood.
-    await resolve(3, "resume");
+    // Resumed, a run waits for the app, which hosts no worker until the recovery has ended.
+    for (const n of [1, 2, 3]) {
+      const res = await post("restore/hold", { processInstanceKey: keyOf(n), action: "resume" });
+      assert.equal(res.status, 200, res.text);
+      assert.equal(await suspended(n), false);
+    }
+    const locks = query(newDb, "SELECT run_key FROM repo_locks WHERE run_key = 'owner/repo#3' AND state = 'held'");
+    assert.equal(locks.length, 1, "it took the lock the backup did not show");
+    assert.notEqual((await post("start/convergence-loop", { pr: "owner/repo#6", convergeOnly: true })).status, 201, "still restore-pending");
+    const ending = await post("restore/end", {});
+    assert.equal(ending.status, 200, ending.text);
+    await waitFor("the app to start over", () => (current.log.split("nano-workforce serving on").length > 2 ? true : undefined));
+
+    // Each run goes on from where it stood, and the question can be answered.
     await reaches(3, "converged");
-    assert.equal(query(newDb, "SELECT resolution FROM restore_holds WHERE row_key = 'owner/repo#3'")[0]?.resolution, "resumed");
-    await resolve(2, "resume");
     await reaches(2, "merged");
+    const task = await waitFor("the open user task", async () => {
+      const res = await engine("POST", "/user-tasks/search", { filter: { elementId: "wait-answer", state: "CREATED" } });
+      return Array.isArray(res.items) && res.items.length === 1 ? res.items[0] : undefined;
+    });
+    await engine("POST", `/user-tasks/${task.userTaskKey}/completion`, { variables: { answer: "three" } });
+    await answerReview("owner/repo#1", { status: "converged", summary: "three it is" });
+    await reaches(1, "converged");
+    assert.equal(query(newDb, "SELECT status FROM escalations")[0]?.status, "answered");
+
+    // The restore lost PR 4. Only its explicit submission starts it again.
+    assert.equal(status(4), undefined);
+    await startPr(4, true);
+    await answerReview("owner/repo#4", { status: "converged", summary: "all good" });
+    await reaches(4, "converged");
   });
 
   test("the old machine, and any second app, is refused", async () => {

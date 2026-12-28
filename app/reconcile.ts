@@ -452,9 +452,7 @@ async function selectVanishedCandidates(
     const rows = await src.query<OrphanCandidate>(
       `SELECT ${q(shape.pkCol)} AS __pk, ${q(shape.keyField)} AS __key, ${q(shape.statusField)} AS __status${updatedSel} ` +
         `FROM ${q(shape.table)} b WHERE ${q(shape.statusField)} IN (${placeholders}) AND ${q(shape.keyField)} IS NOT NULL ` +
-        `AND NOT EXISTS (SELECT 1 FROM ${q(INSTANCE_STATE_TABLE)} s WHERE s.process_instance_key = b.${q(shape.keyField)}) ` +
-        // A run held after a restore waits for the operator, whether the engine shows it or not (app/restoreHolds.ts).
-        `AND NOT EXISTS (SELECT 1 FROM restore_holds h WHERE h.process_key = b.${q(shape.keyField)} AND h.state != 'resolved')`,
+        `AND NOT EXISTS (SELECT 1 FROM ${q(INSTANCE_STATE_TABLE)} s WHERE s.process_instance_key = b.${q(shape.keyField)})`,
       [...shape.active],
     );
     for (const row of rows) {

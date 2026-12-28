@@ -206,7 +206,7 @@ export function restoreDatabase(backupPath: string, dest: string, opts: { force?
         db.prepare("INSERT INTO app_restores (backup_at) VALUES (?)").run(backupAt);
       }
       db.prepare(
-        "UPDATE app_restores SET restored_at = ?, caught_up_at = NULL WHERE id = (SELECT MAX(id) FROM app_restores)",
+        "UPDATE app_restores SET restored_at = ?, caught_up_at = NULL, ended_at = NULL WHERE id = (SELECT MAX(id) FROM app_restores)",
       ).run(restoredAt);
     });
     verifyDatabase(tmp);

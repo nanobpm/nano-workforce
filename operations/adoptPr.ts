@@ -10,6 +10,7 @@ import { withProcessInstanceKey } from "../app/apiShape.ts";
 import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
+import { asSubmission } from "../app/restoreSwitch.ts";
 import { adoptUnmanagedPr, defaultAdoptHeadReader, defaultAdoptMergedReader } from "../app/unmanagedPrPass.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -24,7 +25,7 @@ export default defineOperation("adoptPr", async ({ body, caller, req }, app) => 
   // caller recorded as the run's submitter / escalation owner (auth off → unchanged).
   const access = await admitSubmitter(caller, parsed.repo);
   if (!access.ok) return { status: access.status, body: access.body };
-  const result = await adoptUnmanagedPr(app.data, app.engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, false, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log)));
+  const result = await asSubmission(parsed.prKey, () => adoptUnmanagedPr(app.data, app.engine, parsed, autoMerge, defaultAdoptHeadReader, defaultAdoptMergedReader, false, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log))));
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
   app.log.info("unmanaged PR adopted", { prKey: parsed.prKey, alreadyRunning });
   return { status: 202, body: withProcessInstanceKey(result) };

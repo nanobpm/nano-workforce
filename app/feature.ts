@@ -367,7 +367,6 @@ export const FEATURE_RUN_STATUSES = [
   "abandoned", // reconciled: the handed-off PR was abandoned (pollFeatureDelivery), or the process
   // instance itself was cancelled (set by instanceTracking.onTerminated)
   "waiting_lock", // NON-terminal: parked on the per-repo lock before implementing (lock.acquire, issue #1315)
-  "held", // NON-terminal: held after a restore until an operator resumes or cancels it (app/restoreHolds.ts, issue #2041)
 ] as const;
 export type FeatureRunStatus = typeof FEATURE_RUN_STATUSES[number];
 

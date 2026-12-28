@@ -20,8 +20,7 @@
       "keyField": "process_key",
       "statusField": "state",
       "activeStatuses": [
-        "parked",
-        "held"
+        "parked"
       ],
       "onTerminated": {
         "set": {
@@ -42,8 +41,7 @@
         "waiting_merge",
         "waiting_lane",
         "queued",
-        "merging",
-        "held"
+        "merging"
       ],
       "onTerminated": {
         "set": {
@@ -58,8 +56,7 @@
       "statusField": "status",
       "activeStatuses": [
         "planning",
-        "dispatched",
-        "held"
+        "dispatched"
       ],
       "onTerminated": {
         "set": {
@@ -76,8 +73,7 @@
         "running",
         "escalated",
         "awaiting_operator",
-        "waiting_lock",
-        "held"
+        "waiting_lock"
       ],
       "onTerminated": {
         "set": {
@@ -91,8 +87,7 @@
       "keyField": "process_key",
       "statusField": "review_status",
       "activeStatuses": [
-        "reviewing",
-        "held"
+        "reviewing"
       ],
       "onTerminated": {
         "set": {
@@ -106,8 +101,7 @@
       "keyField": "process_key",
       "statusField": "status",
       "activeStatuses": [
-        "running",
-        "held"
+        "running"
       ],
       "onTerminated": {
         "set": {
@@ -138,8 +132,7 @@
         "triaging",
         "awaiting_author",
         "recording",
-        "awaiting_review",
-        "held"
+        "awaiting_review"
       ],
       "onTerminated": {
         "set": {
@@ -153,8 +146,7 @@
       "keyField": "process_key",
       "statusField": "status",
       "activeStatuses": [
-        "planning",
-        "held"
+        "planning"
       ],
       "onTerminated": {
         "set": {
@@ -169,8 +161,7 @@
       "statusField": "status",
       "activeStatuses": [
         "collecting",
-        "awaiting_approval",
-        "held"
+        "awaiting_approval"
       ],
       "onTerminated": {
         "set": {

@@ -16,7 +16,6 @@ import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { EnrollmentUnauthorizedError, recordedOwnership } from "../../app/identity.ts";
 import { parsePr } from "../../app/prParse.ts";
 import { submitPr } from "../../app/prSubmit.ts";
-import { awaitsResubmit } from "../../app/restoreCatchUp.ts";
 import { MAX_ROUNDS } from "../../app/serviceConfig.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -35,11 +34,6 @@ const handler: AppJobHandler<In, Record<string, never>> = async (job, app) => {
     app.log.warn("converge-feature: no parseable PR key, skipping hand-off", { featureKey, prKey });
     await featureRuns(app.data).update(featureKey, { status: "opened", updated_at: new Date().toISOString() });
     return {};
-  }
-  // The PR's own run was lost in a restore, with the dependencies it had (issue #2041). Fail before anything is
-  // written: the incident stays until the operator has submitted the PR, and a retry then adopts that run.
-  if (await awaitsResubmit(app.data, parsed.prKey)) {
-    throw new Error(`converge-feature: the run of ${parsed.prKey} was lost in a restore; check the PR, submit it again, then retry this incident`);
   }
   // Write `converging` BEFORE enrolling the PR (issue #808 / PR #809 review). The old order —
   // `submitPr` then the status write — left an `opened` + `converge=1` + `pr_key` window spanning an

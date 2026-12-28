@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, test } from "node:test";
 import { backupDatabase, fileUrlToDbPath, onlineBackup, restoreDatabase, verifyDatabase } from "./dbBackup.ts";
-import { catchUpOwed } from "./restoreCatchUp.ts";
+import { restorePending } from "./restoreSwitch.ts";
 
 let dir = "";
 let live: DatabaseSync;
@@ -75,8 +75,8 @@ test("a restore owes a catch-up; the backup itself is untouched", async () => {
   const r = restoreDatabase(at("backup.db"), at("new/app.db"));
   assert.deepEqual([r.backupAt, r.replaced, r.unknownMigrations], [backupAt, null, []]);
   assert.deepEqual(values(r.path), [1, 2]);
-  assert.equal(catchUpOwed(r.path), true);
-  assert.equal(catchUpOwed(at("app.db")), false);
+  assert.equal(restorePending(r.path), true);
+  assert.equal(restorePending(at("app.db")), false);
   assert.deepEqual(readFileSync(at("backup.db")), before);
 });
 
@@ -118,7 +118,7 @@ test("a hand-made copy still owes a catch-up, and a newer release's backup is fl
   live.close();
   live = new DatabaseSync(":memory:");
   const r = restoreDatabase(at("app.db"), at("new.db"));
-  assert.equal(catchUpOwed(r.path), true);
+  assert.equal(restorePending(r.path), true);
   assert.deepEqual(r.unknownMigrations, ["999_from_the_future.sql"]);
 });
 

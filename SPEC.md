@@ -877,22 +877,19 @@ Operator steps: `docs/recovery.md`.
   refuses the old holder's renewals, and the new app waits out one lease time before it works.
 - **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
   (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
-- **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore, before workers and pollers.
-  It rebuilds only what the engine states plainly: live feature and PR runs with their keys and PR link, open
-  questions, and feature and PR runs that plainly completed. It never marks a run orphaned. If the engine cannot
-  be read, the app does not start and the catch-up stays owed.
-- **Held runs** (`app/restoreHolds.ts`). Every other run is held, never guessed: its instances are suspended on
-  the engine, its rows say `held`, a trigger ignores any non-terminal status written over that, and
-  `restore_holds` has the reason. That includes every run that may merge, or whose lock, dependencies,
-  assessment or readiness records may be missing. While a live run is held, no new repo lock is granted in its
-  repository, or in any repository when the run does not name one. Only an operator ends a hold
-  (`resolveRestoreHold`): resume checks for and takes the missing lock in one step, then restores the status,
-  then resumes the engine; cancel uses the one cancel implementation. A resume that stopped half-way can be
-  repeated. The poll pass that keeps held runs suspended takes turns with these decisions.
-  A protection ends only on positive evidence. An instance missing from the engine's searches, which can be out of
-  date, has not ended: the run stays held. Each instance is recorded in `restore_held_instances` before it is
-  suspended, and a resume finishes only when the engine has confirmed all of them. An exclusive resume counts active
-  runs without a lock row as holders, and only a held lock of a feature run covers its PR.
+- **Restore-pending** (`app/restoreSwitch.ts`) is one durable switch: an `app_restores` row without `ended_at`. While
+  it is set, `main.ts` hosts no worker and runs no poller, and two places refuse: the engine client's
+  `createInstance`, which every start of a run uses, and `withPrWrite` (`app/github.ts`), which every write to a PR
+  uses, a merge above all. Callers have no guard of their own. Only an operator clears it (`endRestorePending`), and
+  not while a held run is undecided; the app then replaces its process with a normal one.
+- **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore. It rebuilds only what the engine
+  states plainly: live feature and PR runs with their keys and PR link, open questions, and feature and PR runs that
+  plainly completed. If the engine cannot be read, the app does not start and the catch-up stays owed.
+- **Held runs** (`app/restoreHolds.ts`). Every live run, and every run that ended without a known result, is held: its
+  instances are suspended on the engine, the leases of its jobs are revoked, and `restore_holds` has the reason. Its
+  row keeps its true status. Only an operator ends a hold (`resolveRestoreHold`): resume takes a missing lock, then
+  resumes the engine, and can be repeated if it stopped half-way; cancel uses the one cancel implementation.
+- **Lost PRs** (`restore_lost_prs`) outlast the switch: only the explicit submission of such a PR starts a run for it.
 
 ## 11. Merge stage (`merge-loop.bpmn`)
 

@@ -50,7 +50,6 @@ import { prsTracking } from "./prSubmit.ts";
 import { currentReleaseGateGithub } from "./releaseGate.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
 import { withTrackedRunsScanMemo } from "./repoLockStore.ts";
-import { maintainRestoreHolds } from "./restoreHolds.ts";
 import { pollReviews } from "./reviewStage.ts";
 import { deliverySettleState, isSplitRunCurrent, listMergedSplitRuns, pollSplitParents, splitParentStore } from "./splitParents.ts";
 import { currentTriageGithub, pollTriageReplies } from "./triage.ts";
@@ -273,8 +272,6 @@ async function pollOncePass(
       ),
     );
   }
-  // Runs held after a restore stay suspended until the operator decides (issue #2041).
-  await maintainRestoreHolds(data, engine).catch((err) => console.warn(`[restore] held runs: ${err}`));
   await pollWaitGate(data);
   if (github) {
     await withGithubStage("missing-pr", () => reconcileMissingPrRows(data, token, { engine }));

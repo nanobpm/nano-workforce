@@ -7206,6 +7206,20 @@ components:
         processInstanceKey: { type: string }
         resolution: { type: string, enum: [resumed, cancelled] }
         actor: { type: string }
+    RestoreEndIntent:
+      type: object
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+          description: Who decides (audited). Defaults to `operator`.
+    RestoreEndResult:
+      type: object
+      additionalProperties: false
+      required: [ended, actor]
+      properties:
+        ended: { type: boolean }
+        actor: { type: string }
     RepoLockReleaseIntent:
       type: object
       additionalProperties: false
@@ -7333,7 +7347,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, held, awaiting-approval, running, done, failed, parked]
+              enum: [converging, waiting_review, escalated, waiting_deps, waiting_merge, merging, waiting_lane, queued, converged, merged, abandoned, incident, orphaned, awaiting-approval, running, done, failed, parked]
           description: "Only rows in this status (repeatable)."
         - name: hasEscalation
           in: query
@@ -7609,6 +7623,56 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: No data layer, or repository access could not be checked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/restore/end:
+    post:
+      operationId: endRestorePending
+      x-cli:
+        command: [holds, end]
+        audience: operator
+      # x-mcp exclusion: only an operator can say that the recovery is over.
+      x-mcp:
+        exclude: true
+      summary: "End the recovery after a restore (issue #2041): the app starts and merges again. Refused while a held run is undecided."
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestoreEndIntent"
+      responses:
+        "200":
+          description: The recovery is over; the app restarts itself.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreEndResult"
+        "401":
+          description: "Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          description: "The caller is not an operator."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "409":
+          description: "A held run is undecided, the catch-up has not finished, or no recovery is pending."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "503":
+          description: "No data layer."
           content:
             application/json:
               schema:

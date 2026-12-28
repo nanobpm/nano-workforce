@@ -669,14 +669,6 @@ export function regrantRepoLocks(data: DataLayer, engine: EngineClient | null, r
   });
 }
 
-/** Whether a run held after a restore (app/restoreHolds.ts, issue #2041) is waiting for the operator in `repo`. */
-export async function heldAfterRestore(data: DataLayer, repo: string): Promise<boolean> {
-  const held = await data
-    .open()
-    .query("SELECT 1 FROM restore_holds WHERE state != 'resolved' AND live = 1 AND (repo = '*' OR repo = ? COLLATE NOCASE) LIMIT 1", [normaliseRepo(repo)]);
-  return held.length > 0;
-}
-
 /** Bound on {@link regrant} restarts caused by concurrent admissions (issue #1366 review). */
 const MAX_DECISION_ATTEMPTS = 8;
 
@@ -717,8 +709,8 @@ async function regrant(
       queued = rows.some((r) => r.state === "queued");
     }
     if (!quiet()) continue;
-    // A run held after a restore may be the one whose lock row is missing: nothing new starts beside it.
-    if (queued && (await heldAfterRestore(data, repo))) break;
+    // After a restore, a held run may be the one whose lock row is missing: nothing is granted beside it (#2041).
+    if (queued && (await data.open().query("SELECT 1 FROM app_restores WHERE ended_at IS NULL")).length > 0) break;
     const live = rows.filter((r) => isLive(r.state));
     const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
     let restart = false;
@@ -961,7 +953,7 @@ export interface ResumedRepoLock {
  *  {@link resumeRepoLock} itself before it goes on. */
 async function implicitHolderBeside(data: DataLayer, repo: string, self: ResumedRepoLock, rows: readonly RepoLockRow[]): Promise<string | null> {
   const own: RepoLockRow = { repo, run_key: self.runKey, mode: self.mode, state: "held", requested_at: self.now, granted_at: self.now, process_key: self.processKey };
-  const waiting = await data.open().query<{ lock_run_key: string }>("SELECT lock_run_key FROM restore_holds WHERE state != 'resolved' AND lock_run_key IS NOT NULL");
+  const waiting = await data.open().query<{ lock_run_key: string }>("SELECT lock_run_key FROM restore_holds WHERE resolution IS NULL AND lock_run_key IS NOT NULL");
   const suspended = new Set(waiting.map((h) => h.lock_run_key));
   const holders = implicitHoldersFrom([...rows.filter((r) => r.run_key !== self.runKey), own], await scanTrackedRunsUncached(data, repo));
   return holders.find((k) => !suspended.has(k)) ?? null;

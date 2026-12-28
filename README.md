@@ -677,8 +677,9 @@ npm run backup -- /backups/nano-workforce.db    # safe while the app runs
 npm run restore -- /backups/nano-workforce.db   # on the new machine, then npm start
 ```
 
-After a restore the app catches up with the engine on its first start: active runs, open questions and
-merges carry on. [docs/recovery.md](docs/recovery.md) has the full steps and what is lost. Run only one app
+After a restore the app catches up with the engine on its first start and holds every active run. Nothing starts or
+merges until you have decided about each one (`nwf holds list`, `nwf holds resolve`) and ended the recovery
+(`nwf holds end`). [docs/recovery.md](docs/recovery.md) has the full steps and what is lost. Run only one app
 per engine; a second one refuses to start.
 
 ### Purge

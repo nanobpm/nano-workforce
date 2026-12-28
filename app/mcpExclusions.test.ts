@@ -52,6 +52,7 @@ const EXPECTED_EXCLUDED = [
   // #2041: a run held after a restore: what its lost records said is for the operator to judge.
   "listRestoreHolds",
   "resolveRestoreHold",
+  "endRestorePending",
   "acknowledgeDone",
   "acknowledgeEpic",
   "acknowledgePr",

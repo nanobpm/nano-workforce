@@ -15,7 +15,6 @@ import { lookupMissingPr } from "./missingPr.ts";
 import { ingestLeaveAnswers, sqlPrReleaseStore } from "./orphanPrSweep.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { prsTracking, submitPr } from "./prSubmit.ts";
-import { prsLostInRestore } from "./restoreCatchUp.ts";
 import { MAX_ROUNDS, SUBMIT_META_TIMEOUT_MS } from "./serviceConfig.ts";
 import { deleteUnmanagedRows, identityOf, scanUnmanagedPrs, type TrackedIndex } from "./unmanagedPrs.ts";
 
@@ -41,7 +40,6 @@ export async function unmanagedTrackedIndex(data: DataLayer, repo: string): Prom
   // never auto-adopted — only an explicit operator re-entry clears that decision.
   // Fold any not-yet-ingested `leave:` answer first, so a pending answer is honoured here too.
   const released = new Set([...(await ingestLeaveAnswers(sqlPrReleaseStore(data.open())))].map(identityOf));
-  for (const key of await prsLostInRestore(data)) released.add(identityOf(key));
   const cancelled = await committedCancellationKeys(data);
   for (const p of await prsTracking(data).find({})) {
     if (identityOf(p.repo) !== want) continue;

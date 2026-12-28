@@ -13,5 +13,6 @@ CREATE TABLE IF NOT EXISTS app_restores (
   backup_at     TEXT NOT NULL,  -- when the backup was taken
   restored_at   TEXT,           -- when `npm run restore` put it in place (NULL: copied by hand)
   caught_up_at  TEXT,           -- when the boot catch-up finished (NULL: still owed)
+  ended_at      TEXT,           -- when an operator ended restore-pending (NULL: the app starts and merges nothing)
   report        TEXT            -- JSON CatchUpReport: what was rebuilt, finished, held, and not recoverable
 );

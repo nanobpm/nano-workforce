@@ -16,7 +16,6 @@ import { parsePr } from "./prParse.ts";
 import { prsTracking, submitPr } from "./prSubmit.ts";
 import { abandonClosedPr, classifyWaveTarget } from "./prTermination.ts";
 import { defaultProbeExec, type ProbeExec, probeOnce, type ReadinessProbe, readinessPollEvery, readinessTimeout } from "./readiness.ts";
-import { awaitsResubmit } from "./restoreCatchUp.ts";
 import { MAX_ROUNDS, now } from "./serviceConfig.ts";
 import { deriveWaitGate } from "./waitGate.ts";
 import { waveMergeTargets } from "./waves.ts";
@@ -571,8 +570,7 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
           // Thread the epic's escalation-steward opt-in (issue #889 review) so a re-enrolled
           // promotion PR inherits the parent epic's enrolment rather than dropping to the `false`
           // default (which would also overwrite a previously persisted opt-in with 0).
-          // A PR lost in a restore is only submitted again by the operator (issue #2041).
-          if (parsed && !(await awaitsResubmit(data, parsed.prKey))) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1);
+          if (parsed) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1);
         }
         continue;
       }
@@ -611,7 +609,7 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
       const parsed = parsePr(promotionPrKey);
       // Thread the epic's escalation-steward opt-in (issue #889 review) so the freshly opened
       // promotion PR is enrolled with the parent epic's enrolment, not the `false` default.
-      if (parsed && !(await awaitsResubmit(data, parsed.prKey))) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1);
+      if (parsed) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1);
       console.log(
         `[poller] promotion PR ${result.created ? "opened" : "reused"} ${promotionPrKey} (${base} -> ${target})`,
       );

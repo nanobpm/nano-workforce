@@ -81,7 +81,6 @@ export interface DeliveryGraphRun {
 export const DELIVERY_GRAPH_RUN_STATUSES = [
   "awaiting-approval",
   "running",
-  "held", // after a restore, until an operator resumes or cancels it (app/restoreHolds.ts)
   "done",
   "failed",
   "abandoned",
@@ -91,13 +90,12 @@ export type DeliveryGraphRunStatus = typeof DELIVERY_GRAPH_RUN_STATUSES[number];
 /** The ACTIVE statuses — a run in one of these is still in flight and shows in the cockpit's active
  * grid (`pages/overview.page.json`'s "Active Delivery Graphs" filter). Note this is the DISPLAY set,
  * broader than the instanceTracking binding: only `running` is backed by a live engine instance
- * (non-null `process_key`), as is a run `held` after a restore, so only those two are instance-tracked (nano.app.json). A parked
+ * (non-null `process_key`), so ONLY `running` is instance-tracked (nano.app.json). A parked
  * `awaiting-approval` run has no instance (`process_key` NULL) — it is shown here but not reconciled
  * by the `process_key`-keyed reconciler. */
 export const DELIVERY_GRAPH_ACTIVE_STATUSES: readonly DeliveryGraphRunStatus[] = [
   "awaiting-approval",
   "running",
-  "held",
 ];
 
 /** The terminal statuses — a run in one of these is done and drops out of the active grid. Mirrors

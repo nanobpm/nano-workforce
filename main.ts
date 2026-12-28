@@ -44,6 +44,8 @@ import { ESCALATION_SLA_TIMEOUT } from "./app/plan.ts";
 import { registerPullRequestTrackingReadModel } from "./app/prTrackingReadModel.ts";
 import { runEngineReconcile } from "./app/reconcile.ts";
 import { catchUpBeforeStart, describeCatchUp } from "./app/restoreCatchUp.ts";
+import { enforceHolds } from "./app/restoreHolds.ts";
+import { gateStarts, guardPrWrites, restorePending } from "./app/restoreSwitch.ts";
 import { pollReviews } from "./app/reviewStage.ts";
 import { pollOnce } from "./app/service.ts";
 import { MAX_ROUNDS } from "./app/serviceConfig.ts";
@@ -101,7 +103,9 @@ const requestedTransport = process.env.CAMUNDA_TRANSPORT ?? "auto";
 // sweep's paged reads then charge transport-measured `responseBytes`, not a JSON estimate (#1536).
 // Issue #1727: every worker's failed `complete` is classified (lock-expired / not-found / conflict /
 // transport) and counted at urban's completion seam.
-const engine = withCompleteFailureClassifier(
+const DB_PATH = fileUrlToDbPath(process.env.NANO_APP_DB_URL ?? DEFAULT_APP_DB_URL);
+// After a restore this client starts nothing until an operator ends the recovery (#2041).
+const engine = gateStarts(withCompleteFailureClassifier(
   await createNanoSdkEngineClient({
   restAddress: engineAddress.restAddress,
   log: host.log,
@@ -110,7 +114,8 @@ const engine = withCompleteFailureClassifier(
     createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
   }),
   host.log,
-);
+), DB_PATH);
+guardPrWrites(DB_PATH);
 await announceEngine(engineAddress, {
   info: (msg) => host.log("info", msg),
   warn: (msg) => host.log("warn", msg),
@@ -126,7 +131,7 @@ if (leaseTtlMs === 0) {
   try {
     lease = await acquireAppLease({
       store: engineLeaseStore({ restAddress: engineAddress.restAddress }),
-      history: databaseLeaseHistory(fileUrlToDbPath(process.env.NANO_APP_DB_URL ?? DEFAULT_APP_DB_URL)),
+      history: databaseLeaseHistory(DB_PATH),
       ttlMs: leaseTtlMs,
       // No drain: every further write would race the app that took over. The engine hands the jobs this
       // process was working on to that app when they time out.
@@ -151,7 +156,7 @@ if (leaseTtlMs === 0) {
 // Issue #2041: a restored database is older than the engine. Bring it up to date before the runtime hosts a
 // worker or a poller acts on it. An engine that cannot be read aborts the start; the catch-up stays owed.
 try {
-  const report = await catchUpBeforeStart({ host, engine, dbPath: fileUrlToDbPath(process.env.NANO_APP_DB_URL ?? DEFAULT_APP_DB_URL) });
+  const report = await catchUpBeforeStart({ host, engine, dbPath: DB_PATH });
   if (report) {
     const { summary, warnings } = describeCatchUp(report);
     host.log("info", summary);
@@ -162,9 +167,14 @@ try {
   throw err;
 }
 
+// Issue #2041: until an operator ends the recovery, this process only serves the pages and the API. It hosts no
+// worker and runs no poller or collector: each of them is started below only when this is false.
+const recovering = restorePending(DB_PATH);
+if (recovering) host.log("warn", "restored from a backup: every run is held and nothing starts or merges until an operator ends the recovery (docs/recovery.md)");
+
 // Manage our own shutdown so the poller is stopped and the process exits (the runtime
 // signal handler would only stop the HTTP server, leaving the poller keeping us alive).
-const app = await runFromEnv({ engine, host, port: PORT, handleSignals: false });
+const app = await runFromEnv({ engine, host, port: PORT, handleSignals: false, ...(recovering ? { mount: { workers: false, triggers: false, instanceTracking: false } } : {}) });
 const stopTransportWatch = watchWorkerTransport((msg) => host.log("info", msg), { requested: requestedTransport });
 
 // Agentic visibility channel (ADR 0056, epic #142). Ride the app's OWN HTTP server so the channel
@@ -263,7 +273,7 @@ if (httpServer instanceof Server) {
 // which the epoch signal alone can't catch — BEFORE the pollers below start projecting off stale,
 // dead instances. Guarded: an unreachable engine / an absent projection is a no-op (never orphans
 // live work), and any failure degrades to a warn so reconcile can never block boot.
-if (app.data) {
+if (app.data && !recovering) {
   try {
     const reconciled = await runEngineReconcile(
       app.data,
@@ -338,14 +348,14 @@ async function pollLoop(): Promise<void> {
 // POLL_MS. The Feature Runs grid/tabs now filter the `feature_read_model` VIEW's derived `stage`/
 // `list_bucket` (issue #439), computed from each row's own `status`, so no boot-time backfill of a
 // stored projection is required.
-if (app.data) void pollLoop();
+if (app.data && !recovering) void pollLoop();
 
 // Issue #1717: the shared open-agent-job scan (activation ledger + capacity/pipeline samples) has ONE
 // independent owner with an immediate first scan and a fixed 60s start-to-start cadence, so a slow
 // reconciliation pass can no longer stretch the sample cadence past the Board's two-minute staleness
 // threshold. `pollOnce` no longer runs it. Single-flight, bounded, and stopped on shutdown.
 // Issue #891: the same scan drives the agent queue / progress / ceiling budgets.
-const agentWatchdog = app.data
+const agentWatchdog = app.data && !recovering
   ? createAgentWatchdog({
     data: app.data,
     engine,
@@ -357,7 +367,7 @@ const agentWatchdog = app.data
   })
   : undefined;
 const activationCollector = startActivationCollector(
-  app.data
+  app.data && !recovering
     ? {
       scan: (signal) => {
         const data = app.data;
@@ -402,7 +412,7 @@ async function reviewLoop(): Promise<void> {
   }
   if (!shuttingDown) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
 }
-if (app.data && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
+if (app.data && !recovering && Number.isFinite(REVIEW_POLL_MS) && REVIEW_POLL_MS > 0) reviewTimer = setTimeout(() => void reviewLoop(), REVIEW_POLL_MS);
 
 // Issue #1479: the escalation inbox has its OWN engine-only reconcile loop, independent of the main
 // pass. The main pass runs the GitHub-consuming stages first, so a pass wedged on GitHub timeouts used
@@ -418,7 +428,7 @@ async function escalationReconcileLoop(): Promise<void> {
   }
   if (!shuttingDown) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
 }
-if (app.data) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
+if (app.data && !recovering) escalationTimer = setTimeout(() => void escalationReconcileLoop(), POLL_MS);
 
 // Issue #1555: compute-usage collection — its OWN loop, on by default, independent of the friction
 // sweep and off the workflow critical path. Reads Agent History (bounded) into a SQLite projection.
@@ -431,15 +441,33 @@ async function computeCollectLoop(): Promise<void> {
   }
   if (!shuttingDown) computeTimer = setTimeout(() => void computeCollectLoop(), COMPUTE_COLLECT_INTERVAL_MS);
 }
-if (app.data && computeCollectEnabled()) computeTimer = setTimeout(() => void computeCollectLoop(), COMPUTE_COLLECT_INTERVAL_MS);
+if (app.data && !recovering && computeCollectEnabled()) computeTimer = setTimeout(() => void computeCollectLoop(), COMPUTE_COLLECT_INTERVAL_MS);
 
-async function drainAndExit(): Promise<void> {
+// Issue #2041: the only loop of a restored app. It keeps the held runs suspended, and starts the process over as a
+// normal one once the operator has ended the recovery.
+let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+async function recoveryLoop(): Promise<void> {
+  try {
+    if (!restorePending(DB_PATH)) {
+      host.log("info", "the recovery has ended: starting over with workers and pollers");
+      return await drainAndExit(restartProcess);
+    }
+    if (app.data && lease.active()) await enforceHolds(app.data, engine);
+  } catch (err) {
+    console.error("recovery error:", err);
+  }
+  if (!shuttingDown) recoveryTimer = setTimeout(() => void recoveryLoop(), Math.min(POLL_MS, 10_000));
+}
+if (recovering) void recoveryLoop();
+
+async function drainAndExit(exit: () => never = () => process.exit(0)): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (pollTimer) clearTimeout(pollTimer);
   if (reviewTimer) clearTimeout(reviewTimer);
   if (escalationTimer) clearTimeout(escalationTimer);
   if (computeTimer) clearTimeout(computeTimer);
+  if (recoveryTimer) clearTimeout(recoveryTimer);
   try {
     await activationCollector?.stop();
   } catch { /* best-effort collector shutdown */ }
@@ -467,7 +495,7 @@ async function drainAndExit(): Promise<void> {
   } catch { /* already stopped */ }
   // Last: the next app may start the moment the lease is free.
   await lease.release();
-  process.exit(0);
+  exit();
 }
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => void drainAndExit());

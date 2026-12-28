@@ -11,12 +11,12 @@ const app = (vars: Record<string, unknown>): AppApi => {
 };
 
 test("a delivery graph without a row is checked against every repository it works on, not its repo variable", async () => {
-  const holds = [{ process_key: "1", process_id: "delivery-graph-abc" }];
+  const hold = { root_key: "1", process_id: "delivery-graph-abc" };
   const nodeInputs = { a: { lock: { repo: "acme/api" } }, b: { lock: { repo: "acme/web" } } };
-  assert.deepEqual((await heldRunRepos(app({ repo: "acme/api", nodeInputs }), "1", holds))?.sort(), ["acme/api", "acme/web"]);
-  assert.equal(await heldRunRepos(app({ repo: "acme/api" }), "1", holds), undefined, "an unreadable graph is refused");
+  assert.deepEqual((await heldRunRepos(app({ repo: "acme/api", nodeInputs }), hold))?.sort(), ["acme/api", "acme/web"]);
+  assert.equal(await heldRunRepos(app({ repo: "acme/api" }), hold), undefined, "an unreadable graph is refused");
 });
 
 test("another run without a row is checked against its own repository", async () => {
-  assert.deepEqual(await heldRunRepos(app({ repo: "acme/api" }), "1", [{ process_key: "1", process_id: "friction-sweep" }]), ["acme/api"]);
+  assert.deepEqual(await heldRunRepos(app({ repo: "acme/api" }), { root_key: "1", process_id: "friction-sweep" }), ["acme/api"]);
 });

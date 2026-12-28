@@ -50,16 +50,28 @@ the backup.
    The restore refuses to overwrite an existing database. `--force` moves the old one aside first and prints
    where it went.
 5. Read the start-up log. After a crash the app may first wait up to 50 seconds for the old app's lease to
-   run out. Then it logs one summary line, plus a warning for each run it holds and each thing it could not recover:
+   run out. Then it logs one summary line, plus a warning for each run it holds and each thing it could not recover.
+   From then on it is [restore-pending](#restore-pending): it serves its pages and starts nothing.
 
    ```
-   caught up with the engine after a restore (backup of 2026-01-01T12:00:00.000Z): 5 rebuilt, 2 finished, 1 held, 1 not recoverable
-   held until an operator resumes or cancels it: pull_requests 2251799813685249: owner/repo#2: it may merge, and a dependency recorded since the backup would be missing: check the PR for prerequisites
+   caught up with the engine after a restore (backup of 2026-01-01T12:00:00.000Z): 3 rebuilt, 2 finished, 1 held, 1 not recoverable
+   held until an operator resumes or cancels it: pull_requests 2251799813685249: owner/repo#2: a dependency, an assessment or a readiness wait recorded since the backup would be missing: check the PR for prerequisites
    not recovered: pull_requests owner/repo#4: started and completed after the backup: its history is lost
    ```
 
    The same report is stored as JSON in the `app_restores` table.
-6. **Decide about each held run** ([Held runs](#held-runs)). They do nothing until you do.
+6. **Decide about each held run** ([Held runs](#held-runs)):
+
+   ```sh
+   nwf holds list
+   nwf holds resolve <processInstanceKey> resume   # or: cancel
+   ```
+7. **End the recovery.** The app then restarts itself, with its workers and pollers:
+
+   ```sh
+   nwf holds end
+   ```
+8. Submit again what the report names as not recovered and what you cancelled, if you still want it.
 
 If the engine cannot be read, or its searches disagree about which runs are live, the app does not start. Nothing is
 lost: fix the connection, or wait a moment, and start it again. The app may already have suspended some runs on the
@@ -70,18 +82,19 @@ engine by then; the next start holds them.
 The backup is older than the engine, so the first start after a restore brings it up to date before any
 worker or poller runs.
 
-It rebuilds only what the engine states plainly, and holds every other run instead of guessing.
+It rebuilds only what the engine states plainly, and holds every live run for you to decide about.
 
 | At the time of the loss | After the restore |
 |---|---|
-| Feature run, or review-only PR run, still active on the engine | Active again, at the point it has reached, if the database shows its repo lock. A new run of an issue or PR the backup knows takes its own settings, not those of the earlier run. It is never marked orphaned |
-| Open question | Open again with its text, and can be answered. If its run is held, resume that first |
+| Feature run or PR run still active on the engine | **Held**. Its row shows the point it has reached. A new run of an issue or PR the backup knows takes its own settings, not those of the earlier run |
+| Any other run still active on the engine | **Held** |
+| Open question | Open again with its text. It can be answered once its run is resumed |
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
 | PR run, or feature run with a PR, that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
-| Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
-| Run that started **and** ended since the backup | Reported, not recreated, unless a later run of the same issue or PR is active. Its result is on GitHub |
+| Run that ended since the backup in any other way | **Held**, and can only be cancelled |
 | Run terminated on the engine since the backup | Marked abandoned: the engine states that plainly |
-| Any other run | **Held** |
+| Run that started **and** ended since the backup | Reported, not recreated, unless a later run of the same issue or PR is active. Its result is on GitHub |
+| Run that was being started when the backup was made, and that the engine does not have | Marked abandoned and reported |
 
 Always lost, for the time since the backup: round-by-round history, blackboard entries, usage figures,
 transcripts, and settings changed in the app.
@@ -111,39 +124,32 @@ When the state of a run is unclear, it is held. So these can happen, and are acc
 - The app does not start the first time, and has to be started again.
 - Two independent faults in one recovery break a guarantee.
 
+## Restore-pending
+
+A restored database is restore-pending from its first start until you run `nwf holds end`. Restarting the app does not
+change that. While it lasts:
+
+- Every live run is held.
+- The app hosts no workers and runs no pollers. It serves its pages and the API, and keeps the held runs suspended.
+- Every start of a run is refused, your own submissions included.
+- Every change to a PR is refused: merge, merge queue, reopen, base branch and ready for review.
+
+`nwf holds end` is refused while a held run is undecided, or while the catch-up has not finished. It looks at the engine
+once more first, so it can find a live run that the catch-up missed. That run is then held too, and has to be decided.
+
+**PRs the restore lost.** These are the PRs that the report names as not recovered, and those whose held run you
+cancelled. Nothing starts or adopts them automatically, also after the recovery has ended, and that includes the
+promotion PR of an epic. Only your explicit submission of the PR does. A feature run that later delivers such a PR
+stops with an incident: submit the PR, then retry the incident.
+
 ## Held runs
 
-A held run is suspended on the engine and has the status `held` in the app. No poller, worker, timer or agent
-moves it. An agent that was working on it loses its job: the app revokes the job's lease, so the worker stops the agent
-when it next renews the lease, and the cancel check the agent makes before a push tells it to stop. The job is handed out
-again when you resume the run. A result handed in before that is accepted, but the run does not go on from there. A push
-the agent had already begun cannot be recalled.
+A held run is suspended on the engine. No worker, timer or agent moves it. An agent that was working on it loses its
+job: the app revokes the job's lease, so the worker stops the agent when it next renews the lease. The job is handed
+out again after you resume the run. A result handed in before that is accepted, but the run does not go on from there.
+A push the agent had already begun cannot be recalled.
 
-These runs are held:
-
-| Run | Why |
-|---|---|
-| A PR run that may merge (auto-merge, or already in the merge stage) | A dependency recorded since the backup would be missing, and it could merge too early |
-| A PR run waiting for a human assessment | The assessment was recorded only in the app |
-| A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
-| A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes a run that still waits for its lock, and most runs that started after the backup |
-| A PR run of an epic that has no repo lock of its own | The epic's lock can end before the PR's run does. Resuming gives the run its own lock |
-| A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
-| A feature run that is about to end without a PR, or that is blocked with no open question | How it ended was recorded only in the app |
-| A run in the backup that the engine no longer has | It does not say how the run ended. It can only be cancelled |
-| A feature run that completed since the backup without a PR, or blocked | The app cannot tell "nothing to do" from "blocked" |
-| A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
-| A feature run that hands over its PR, still active or not, when the database has no record of that PR | The PR's run may have ended since the backup, and would be started again without its dependencies. It can only be cancelled |
-| Every epic, batch, delivery-graph, triage, release-gate and retrospective run | Their tasks, steps and requests are recorded only in the app |
-| Every run of any other kind | What it did since the backup may be missing. One that started after the backup can only be cancelled |
-| A run that was already suspended on the engine | Somebody stopped it |
-
-A run that the backup caught while it was being started, and that the engine does not have, is not held: it is marked
-abandoned and named in the report. No PR that the report names as not recovered, or whose held run you cancelled, is
-started or adopted automatically, and that includes the promotion PR of an epic. Submit it again if you still want it. A
-feature run that later delivers such a PR stops with an incident: submit the PR, then retry the incident.
-
-List them with their reasons, then resume or cancel each one:
+List the held runs with their reasons, then resume or cancel each one:
 
 ```sh
 nwf holds list
@@ -151,27 +157,18 @@ nwf holds resolve <processInstanceKey> resume
 nwf holds resolve <processInstanceKey> cancel
 ```
 
-- **Resume** once you have checked the reason. For a PR that may merge, look for prerequisites that were added
-  since the backup and wait until they have merged. If the reason names settings to check, compare them with what you submitted. The run takes its repo lock if that was missing, and goes on
-  from where it stood. Add `--exclusive=true` if it had the repo to itself: its lock becomes exclusive even if it was not missing,
-  and a run that takes no repo lock is refused. If another run holds a lock that excludes
-  it, the resume is refused: try again when that run has ended. If a resume fails half-way, for example because the
-  engine cannot be reached or does not confirm every process instance of the run, the run stays on the list: resume
-  it again to finish.
-- **Cancel** ends the run and marks it abandoned. Submit it again if you still want it. This also clears a held run
-  that the engine no longer has.
-- Some runs are listed as not resumable: they have already ended, or need records that are gone. Cancel those.
+- **Resume** once you have checked the reason. For a PR, look for prerequisites that were added since the backup and
+  wait until they have merged; look also at its assessment and its approval. The run takes its repo lock if the database
+  does not show it. Agents can work on the run from then on, but the app's own steps wait until you end the recovery.
+  Add `--exclusive=true` if the run had the repo to itself: its lock becomes exclusive, and a run that takes no repo
+  lock is refused. If another run holds a lock that excludes it, the resume is refused: decide about that run first. A
+  resume that fails half-way leaves the run on the list: resume it again.
+- **Cancel** ends the run and marks it abandoned. This also clears a held run that the engine no longer has.
+- Some runs are listed as not resumable: they have already ended, or need records that are gone. That includes a
+  feature run whose PR the database does not know, and a run of another kind that the database does not know. Cancel
+  those. For one that has ended, check its result first.
 
-A run leaves the list only when you decide about it, or when the engine reports that it has ended. A run that the
-engine's search merely does not show stays held. If it went on
-and completed on the engine without your decision here, it stays on the list, not resumable, because how it ended is
-not known: check its result, then cancel it.
-
-An exclusive run is resumed only when no other run is active in its repository, including one that has no lock.
-
-While a run is held, **no other run gets a new lock in its repository**, because the held run may be the one that
-had it. For a held delivery-graph run, and for a run that does not say which repository it works on (a batch, for
-example), that applies to every repository. So decide about the held runs soon.
+No run gets a new repo lock from the queue before the recovery has ended, so decide about the held runs soon.
 
 ## One app per engine
 

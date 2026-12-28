@@ -45,7 +45,7 @@ export const TRIAGE_REPLY_MESSAGE = "triage-author-reply";
 export const TRIAGE_COMMENT_MARKER = "<!-- nano-triage -->";
 
 /** Statuses a live run can be in; the rest (`posted`, `stale`, `failed`, `abandoned`) are terminal. */
-export const TRIAGE_ACTIVE_STATUSES: readonly string[] = ["triaging", "awaiting_author", "recording", "awaiting_review", "held"];
+export const TRIAGE_ACTIVE_STATUSES: readonly string[] = ["triaging", "awaiting_author", "recording", "awaiting_review"];
 
 export const DEFAULT_TRIAGE_REPLY_TIMEOUT = "P7D";
 
