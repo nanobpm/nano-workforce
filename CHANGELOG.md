@@ -1,3 +1,9 @@
+## [0.359.1](https://github.com/nanobpm/nano-workforce/compare/v0.359.0...v0.359.1) (2026-12-28)
+
+### Bug Fixes
+
+* select stop-gate tests by path instead of base name ([#2067](https://github.com/nanobpm/nano-workforce/issues/2067)) ([d11c803](https://github.com/nanobpm/nano-workforce/commit/d11c803952707ce852fcf4cad11192e71f3601fe))
+
 ## [0.359.0](https://github.com/nanobpm/nano-workforce/compare/v0.358.2...v0.359.0) (2026-12-28)
 
 ### Features
