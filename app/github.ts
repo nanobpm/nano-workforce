@@ -17,7 +17,7 @@ import { stripVTControlCharacters } from "node:util";
 import { type AwaitedGate, mergeGateState, missingPostReadyChecks, splitAtReady } from "./draftUntilConverged.ts";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
-import { GITHUB_PASSING_CONCLUSIONS, requiredGateConclusions } from "./githubRequiredChecks.ts";
+import { appCanMeetRequirement, GITHUB_PASSING_CONCLUSIONS, requiredGateConclusions } from "./githubRequiredChecks.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
@@ -1776,6 +1776,11 @@ export interface PrState {
   /** Issue #901: the producing app per gate, index-aligned with `checkGateConclusions`
    * ({@link checkGateApps}). Optional: absent in token mode and on older snapshots. */
   checkGateApps?: Record<string, (number | null)[]>;
+  /** Issue #2055: pending checks whose latest result is a cancellation a newer run is replacing. */
+  awaitingRerunCheckNames?: string[];
+  /** Issue #2055: checks with a red result the newest workflow run decided
+   * ({@link decidedFailingCheckNames}). No same-named green run may answer for them. */
+  decidedFailingCheckNames?: string[];
   /** Whether the PR is a draft (a fresh head run is produced by marking it ready, not reopen). */
   isDraft: boolean;
   /** Current head commit. Used to scope one-shot merge-protocol nudges to a landing attempt. */
@@ -1819,7 +1824,7 @@ export interface PrState {
 /** The per-check fields {@link headCheckFields} derives from one rollup. */
 export type HeadCheckFields = Pick<
   PrState,
-  "failingChecks" | "failingCheckNames" | "totalChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps"
+  "failingChecks" | "failingCheckNames" | "totalChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames"
 >;
 
 /** Map GitHub's REST `mergeable_state` (lower-case) onto the GraphQL `mergeStateStatus`
@@ -1866,6 +1871,20 @@ interface RollupEntry {
   appId?: number;
   /** Issue #2051: when the run was triggered (`checkSuite.createdAt`), stamped with `event`. */
   suiteCreatedAt?: string;
+  /** Issue #2055: the workflow run's own number and attempt (GraphQL `WorkflowRun.runNumber` /
+   * `runAttempt`), the ONLY order between runs of one workflow; absent = unknown order. */
+  runNumber?: number;
+  runAttempt?: number;
+  /** The workflow's own id (GraphQL `Workflow.databaseId`). Run numbers count per workflow, so two
+   * workflows sharing a display name must never be ordered against each other. */
+  workflowId?: number;
+  /** The workflow run's status (GraphQL `CheckSuite.status`): a run between two dependent jobs is
+   * still in progress although every job it has reported so far is completed. */
+  runStatus?: string;
+  /** Set by {@link decideByNewestRun} on the pending stand-in for a cancelled gate. */
+  awaitingRerun?: true;
+  /** Set by {@link decideByNewestRun} on every entry it keeps: this result is final for its gate. */
+  decidedByRun?: true;
 }
 
 /** Derive every per-check {@link PrState} field from one rollup. */
@@ -1879,6 +1898,8 @@ function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
     pendingCheckNames: pendingCheckNames(rollup),
     checkGateConclusions: checkGateConclusions(rollup),
     checkGateApps: checkGateApps(rollup),
+    awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+    decidedFailingCheckNames: decidedFailingCheckNames(rollup),
   };
 }
 
@@ -1957,9 +1978,15 @@ function isCancelled(c: RollupEntry): boolean {
  * cancelled-rerun collapse is preserved verbatim. */
 export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
   const newest = new Map<string, RollupEntry>();
+  // Issue #2055: a gate the newest workflow run decides is final. It is retained as its own gate and
+  // never enters the time-based collapse, so no other workflow's same-named check can erase it (or be
+  // erased by it). Everything undecided reads as before.
+  const decided = decideByNewestRun(rollup);
+  const settled = [...decided.values()].filter((c) => c !== null);
+  const entries = dropCancelledDuplicateRuns(rollup).filter((c) => !decided.has(c));
   // Issue #1985: drop provable cancelled duplicates BEFORE the collapse, so a newer cancelled
   // duplicate never shadows its gate's green run and then vanishes, leaving the gate absent.
-  for (const c of dropCancelledDuplicateRuns(rollup)) {
+  for (const c of entries) {
     const key = gateKey(c);
     const prev = newest.get(key);
     if (prev === undefined) {
@@ -1974,7 +2001,7 @@ export function latestRunPerCheck(rollup: RollupEntry[]): RollupEntry[] {
       newest.set(key, c);
     }
   }
-  return [...newest.values()];
+  return [...settled, ...newest.values()];
 }
 
 /** The GitHub Actions workflow-run id a check run belongs to, parsed from its `detailsUrl`
@@ -2066,6 +2093,82 @@ function dropCancelledDuplicateRuns(rollup: RollupEntry[]): RollupEntry[] {
     if (isUnexpandedName(c) && [...byRun].some(([g, green]) => green && (run === null || g === null))) return false;
     return true;
   });
+}
+
+/** Issue #2055: the ONE rule for several runs of a workflow (same workflow, event and app) on one
+ * head. Runs are ordered only by GitHub's run number and attempt, never by job times.
+ *
+ * - Newest run queued or in progress: a gate CANCELLED in an older run reads as PENDING. A failure the
+ *   newest run already reported stays visible, and so does an older run's real failure that is newer
+ *   than the cancellation. No older result is promoted.
+ * - Newest run settled: for every gate it reported, only its own results count, cancellations included.
+ *   A gate it never reported is not decided here, so an older failure can't vanish into a pass.
+ * - Workflow id, run number or attempt unknown for any entry of the workflow: nothing is decided.
+ *
+ * Returns the decided entries only: `null` drops the entry, otherwise the entry to read in its place. */
+function decideByNewestRun(rollup: RollupEntry[]): Map<RollupEntry, RollupEntry | null> {
+  const decided = new Map<RollupEntry, RollupEntry | null>();
+  const groups = new Map<string, RollupEntry[]>();
+  // By workflow NAME: an entry whose event/app could not be read may belong to any group of its workflow.
+  const unordered = new Set<string>();
+  for (const c of rollup) {
+    if (!c.workflowName) continue;
+    if (c.workflowId === undefined || c.runNumber === undefined || c.runAttempt === undefined) unordered.add(c.workflowName);
+    const key = JSON.stringify([c.workflowId ?? null, c.workflowName, (c.event || "").trim().toLowerCase(), c.appId ?? null]);
+    groups.set(key, [...(groups.get(key) ?? []), c]);
+  }
+  const compareRuns = (a: RollupEntry, b: RollupEntry): number => (a.runNumber ?? 0) - (b.runNumber ?? 0) || (a.runAttempt ?? 0) - (b.runAttempt ?? 0);
+  const newestOf = (entries: RollupEntry[]): RollupEntry[] => {
+    const top = entries.reduce((a, b) => (compareRuns(b, a) > 0 ? b : a));
+    return entries.filter((c) => compareRuns(c, top) === 0);
+  };
+  const running = (status?: string): boolean => !!status && status.toUpperCase() !== "COMPLETED";
+  const failed = (c: RollupEntry): boolean => HARD_FAILURE_CONCLUSIONS.has((c.conclusion || c.state || "").toUpperCase());
+  for (const group of groups.values()) {
+    if (unordered.has(group[0].workflowName ?? "")) continue;
+    const newestRun = new Set(newestOf(group));
+    if (newestRun.size === group.length) continue;
+    const inFlight = [...newestRun].some((c) => running(c.runStatus) || running(c.status));
+    for (const key of new Set(group.map(gateKey))) {
+      const gate = group.filter((c) => gateKey(c) === key);
+      const own = gate.filter((c) => newestRun.has(c));
+      const older = gate.filter((c) => !newestRun.has(c));
+      /** Only `keep` is read for this gate. */
+      const decide = (keep: RollupEntry[]): void => {
+        for (const c of gate) decided.set(c, keep.includes(c) ? { ...c, decidedByRun: true } : null);
+      };
+      if (own.length > 0 && (!inFlight || own.some(failed))) {
+        decide(own);
+        continue;
+      }
+      const cancelled = older.find(isCancelled);
+      if (!inFlight || cancelled === undefined) continue;
+      const olderFailure = newestOf(older).filter((c) => failed(c) && !isCancelled(c));
+      if (olderFailure.length > 0 && own.every((c) => running(c.status))) {
+        decide(olderFailure);
+        continue;
+      }
+      decide([]);
+      decided.set(cancelled, { ...cancelled, status: "QUEUED", conclusion: "", state: "", awaitingRerun: true });
+    }
+  }
+  return decided;
+}
+
+/** Names of the checks {@link decideByNewestRun} holds pending in place of a cancellation. */
+export function awaitingRerunCheckNames(rollup: RollupEntry[]): string[] {
+  return [...new Set(latestRunPerCheck(rollup).filter((c) => c.awaitingRerun).map(checkKey))];
+}
+
+/** Names of the checks with a settled, non-passing gate {@link decideByNewestRun} decided. The per-gate
+ * conclusions alone can't tell such a gate from an undecided one, which a same-named green run may answer
+ * for when the requirement's app is unknown ({@link githubRequiredChecksVerdict}). */
+export function decidedFailingCheckNames(rollup: RollupEntry[]): string[] {
+  const red = latestRunPerCheck(rollup).filter((c) => {
+    const conclusion = (c.conclusion || c.state || "").toUpperCase();
+    return c.decidedByRun && conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion);
+  });
+  return [...new Set(red.map(checkKey))];
 }
 
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
@@ -2576,7 +2679,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = { event?: string; databaseId?: number; appId?: number; suiteCreatedAt?: string };
+  type Stamp = Pick<RollupEntry, "event" | "databaseId" | "appId" | "workflowId" | "runNumber" | "runAttempt" | "runStatus" | "suiteCreatedAt">;
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2588,10 +2691,11 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { createdAt?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null } | null } | null;
+      checkSuite?: { createdAt?: string | null; status?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null; runNumber?: number | null; runAttempt?: number | null; workflow?: { databaseId?: number | null } | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
-    const rawEvent = n.checkSuite?.workflowRun?.event;
+    const run = n.checkSuite?.workflowRun;
+    const rawEvent = run?.event;
     const event = typeof rawEvent === "string" && rawEvent.trim() !== "" ? rawEvent : undefined;
     const appId = n.checkSuite?.app?.databaseId;
     // A non-Actions app's run has no workflow event but still has its app identity (PR #1396).
@@ -2601,6 +2705,10 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
       ...(typeof appId === "number" ? { appId } : {}),
       ...(typeof n.checkSuite?.createdAt === "string" ? { suiteCreatedAt: n.checkSuite.createdAt } : {}),
+      ...(typeof run?.workflow?.databaseId === "number" ? { workflowId: run.workflow.databaseId } : {}),
+      ...(typeof run?.runNumber === "number" ? { runNumber: run.runNumber } : {}),
+      ...(typeof run?.runAttempt === "number" ? { runAttempt: run.runAttempt } : {}),
+      ...(typeof n.checkSuite?.status === "string" ? { runStatus: n.checkSuite.status } : {}),
     };
     if (typeof n.detailsUrl === "string" && n.detailsUrl !== "") {
       byUrl.set(n.detailsUrl, byUrl.has(n.detailsUrl) ? null : stamp);
@@ -2612,10 +2720,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
     nodeBuckets.set(bucketKey(name, startedAt), bucket);
   }
   const stampEntry = (entry: RollupEntry, stamp: Stamp): void => {
-    if (stamp.event !== undefined) entry.event = stamp.event;
-    if (stamp.appId !== undefined) entry.appId = stamp.appId;
-    if (stamp.databaseId !== undefined) entry.databaseId = stamp.databaseId;
-    if (stamp.suiteCreatedAt !== undefined) entry.suiteCreatedAt = stamp.suiteCreatedAt;
+    Object.assign(entry, stamp); // a stamp only carries the fields its node had
   };
   const rollupBuckets = new Map<string, RollupEntry[]>();
   for (const entry of rollup) {
@@ -2661,7 +2766,7 @@ export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
   `${LAST_READY_FIELD} ` +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{createdAt app{databaseId} workflowRun{event}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{createdAt status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId}}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -3611,7 +3716,7 @@ export function classifyBlockedCause(s: PrState): BlockedCause {
  * enumerated (`failingChecks < 0`, so the per-check lists are empty), it returns `"pass"` and never
  * newly blocks or waits — repos keep exactly today's behaviour. */
 export function requiredChecksVerdict(
-  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames">,
   protocol?: MergeProtocol,
 ): "blocked" | "waiting" | "pass" {
   const required = protocol?.requiredChecks ?? [];
@@ -3671,23 +3776,32 @@ export interface GithubRequiredCheck {
   appId?: number;
   /** PR #1396: the policy source exposed only the context NAME, so whether it is app-pinned is
    * unknown (distinct from an explicitly unpinned requirement). Such a requirement blocks only when
-   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate. */
+   * no same-named run passes — a green run may be the pinned app's, and GitHub stays the gate — or when
+   * the red result was decided by its workflow's newest run (issue #2055). */
   appUnknown?: boolean;
 }
 
 /** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
  * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
- * It only ever answers `blocked` (a GitHub-required check settled red on the head → fix-ci) or
+ * It answers `blocked` (a GitHub-required check settled red on the head → fix-ci), `waiting` (its
+ * cancelled result is being replaced by a newer run, issue #2055: red until then, never a pass) or
  * `pass`. Absence and pending stay GitHub's call (`mergeStateStatus`): a ruleset check that only
  * runs on `merge_group` is legitimately absent from the head, and waiting on it would wedge the
  * loop. Token mode (`failingChecks < 0`, checks unenumerable) keeps today's behaviour: `pass`. */
 export function githubRequiredChecksVerdict(
-  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps">,
+  s: Pick<PrState, "failingChecks" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames">,
   githubRequired: readonly GithubRequiredCheck[],
-): "blocked" | "pass" {
+): "blocked" | "waiting" | "pass" {
   if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
-  const red = (g: string) => !GITHUB_PASSING_CONCLUSIONS.has(g);
-  return githubRequired.some((req) => requiredGateConclusions(s, req).some(red)) ? "blocked" : "pass";
+  let waiting = false;
+  for (const req of githubRequired) {
+    if (requiredGateConclusions(s, req).some((g) => !GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
+    // A same-named green run doesn't answer for the gate whose cancelled run is being replaced.
+    const apps = s.checkGateApps?.[req.name] ?? [];
+    const pending = (s.checkGateConclusions[req.name] ?? []).some((g, i) => g === "" && appCanMeetRequirement(req, apps[i]));
+    if (pending && s.awaitingRerunCheckNames?.includes(req.name)) waiting = true;
+  }
+  return waiting ? "waiting" : "pass";
 }
 
 /** The OUTSTANDING (absent or still-pending) declared-required check names on this head — the same

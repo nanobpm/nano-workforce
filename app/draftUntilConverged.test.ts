@@ -23,6 +23,9 @@ interface Run {
   createdAt?: string;
   event?: string | null;
   appId?: number;
+  /** The workflow run's number (issue #2055) and whether it is still in progress. */
+  run?: number;
+  running?: boolean;
 }
 
 /** Drive the real snapshot parser and view, so the GraphQL shape is covered too. */
@@ -49,8 +52,13 @@ async function state(runs: Run[], over: { isDraft?: boolean; readyAt?: string | 
           detailsUrl: `https://example.com/${i}`,
           checkSuite: {
             createdAt: r.createdAt ?? AFTER,
+            status: r.running ? "IN_PROGRESS" : "COMPLETED",
             ...(r.appId === undefined ? {} : { app: { databaseId: r.appId } }),
-            workflowRun: r.event === null ? null : { event: r.event ?? "pull_request", workflow: { name: "CI" } },
+            workflowRun: r.event === null ? null : {
+              event: r.event ?? "pull_request",
+              ...(r.run === undefined ? {} : { runNumber: r.run, runAttempt: 1 }),
+              workflow: { name: "CI", ...(r.run === undefined ? {} : { databaseId: 9 }) },
+            },
           },
         })),
       } } } }],
@@ -148,6 +156,24 @@ test("a run with an unreadable event never proves post-ready CI, whatever its ti
     }
     assertEquals(classifyMergeability(await state([unknown]), OFF), "ready");
   }
+});
+
+test("the newest-run rule (#2055) is applied to the post-ready runs only", async () => {
+  // A cancelled post-ready run being replaced is pending, not red.
+  const replaced = await state([{ conclusion: "SKIPPED", createdAt: BEFORE, run: 1 }, { conclusion: "CANCELLED", run: 2 }, { name: "lint", run: 3, running: true }]);
+  assertEquals(classifyMergeability(replaced, ON), "waiting");
+  assertEquals(replaced.postReadyChecks?.awaitingRerunCheckNames, ["build"]);
+  // The newest post-ready run decides: a draft-era green run can't answer for its failure.
+  const red = await state([{ createdAt: BEFORE, run: 1 }, { conclusion: "FAILURE", run: 2 }]);
+  assertEquals(classifyMergeability(red, ON), "blocked");
+  assertEquals(red.postReadyChecks?.decidedFailingCheckNames, []);
+});
+
+test("a red required check the newest run decided keeps the draft, although another workflow's run passes", async () => {
+  const pinUnknown: MergeProtocol = { ...ON, requiredChecks: [], githubRequiredChecks: [{ name: "build", appUnknown: true }] };
+  const s = await state([{ run: 1 }, { conclusion: "FAILURE", run: 2 }, { name: "build", event: null, appId: 7 }], { isDraft: true });
+  assertEquals(s.decidedFailingCheckNames, ["build"]);
+  assertEquals(convergedDraftVerdict(s, pinUnknown), "blocked");
 });
 
 test("without declared checks, every check that ran on the draft must run again", async () => {

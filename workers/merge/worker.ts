@@ -1644,22 +1644,25 @@ export function makeHandler(deps: {
       // remediation agent. The gate caps the attempts so a continuously-moving base still escalates.
       retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
       // blocked → hand the escalation machinery a concrete question.
-      blocked: async (o) => ({
+      blocked: async (o) => {
+        const landChecks = checksRefusal
+          ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
+          : null;
+        // PR #2056 review: a check re-run queued between the ready verdict and the refusal is CI still
+        // running, not a human decision — re-enter the bounded retry gate instead of escalating.
+        if (landTimeAwaitingRerun(landChecks, verifiedHead)) return { mergeStatus: "retry", mergeCooldown: cooldown };
+        return {
         mergeStatus: "blocked",
         status: "blocked",
         // PR #1744 review: ONE derivation for every path — an exhausted draft read (native, enqueue
         // pre-post or enqueue retry) is a read failure, never an operator hold or a Mergify block.
         mergeBlockMethod: o.detail.startsWith(READ_FAILURE_PREFIX) ? "read-failure" : blockMethod,
-        ...landTimeFailingChecks(
-          checksRefusal
-            ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
-            : null,
-          verifiedHead,
-        ),
+        ...landTimeFailingChecks(landChecks, verifiedHead),
         question:
           `Automated merge was blocked: ${o.detail}. ` +
           `Resolve it on GitHub (rebase / fix a required check / grant merge rights), then reply to retry.${docHint}`,
-      }),
+        };
+      },
     });
   });
   };
@@ -1800,6 +1803,18 @@ export function landTimeFailingChecks(
     attemptFailingChecks: st.failingChecks,
     attemptFailingChecksList: st.failingCheckNames.join("\n"),
   };
+}
+
+/** PR #2056 review: a land-time re-read of the ATTEMPTED head with no failing check but a cancelled
+ * check held pending for its re-run ({@link PrState.awaitingRerunCheckNames}). Unreadable, stale-head
+ * or failing state is not this case. */
+export function landTimeAwaitingRerun(
+  st: Pick<PrState, "failingChecks" | "awaitingRerunCheckNames" | "headRefOid"> | null,
+  attemptedHead: string | null | undefined,
+): boolean {
+  if (!st?.headRefOid || st.failingChecks !== 0) return false;
+  if (attemptedHead && st.headRefOid !== attemptedHead) return false;
+  return (st.awaitingRerunCheckNames?.length ?? 0) > 0;
 }
 
 /** The prefix merge-loop.bpmn's `merge-esc-attempt` puts on a worker-provided blocked question

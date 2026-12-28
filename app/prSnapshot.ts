@@ -42,6 +42,11 @@ export interface SnapshotRollupEntry {
   appId?: number;
   /** When the run was triggered (`checkSuite.createdAt`), issue #2051. */
   suiteCreatedAt?: string;
+  /** Issue #2055: the workflow's id and its run's number, attempt and status — see `RollupEntry` in `app/github.ts`. */
+  workflowId?: number;
+  runNumber?: number;
+  runAttempt?: number;
+  runStatus?: string;
 }
 
 export interface PrSnapshot {
@@ -88,7 +93,7 @@ export const PR_FINGERPRINT_FIELDS =
   "headRefOid updatedAt baseRefName mergeStateStatus reviewDecision mergeQueueEntry{id} fpThreads:reviewThreads{totalCount} " +
   "commits(last:1){nodes{commit{oid statusCheckRollup{state fpContexts:contexts(first:1){checkRunCount " +
   "checkRunCountsByState{state count} statusContextCount statusContextCountsByState{state count}} " +
-  `fpStates:contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion} ` +
+  `fpStates:contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion checkSuite{status}} ` +
   "... on StatusContext{context state}}}}}}}";
 
 /** The PR's last ready-for-review transition (issue #2051), read by the snapshot and the paged read. */
@@ -108,7 +113,7 @@ export const PR_SNAPSHOT_FIELDS =
   `reviewThreads(first:${SNAPSHOT_THREADS_CAP}){pageInfo{hasNextPage} nodes{isResolved}} ` +
   `commits(last:1){nodes{commit{statusCheckRollup{contexts(first:${SNAPSHOT_CONTEXTS_CAP}){pageInfo{hasNextPage} nodes{` +
   "__typename ... on CheckRun{databaseId name status conclusion startedAt completedAt detailsUrl " +
-  "checkSuite{createdAt app{databaseId} workflowRun{event workflow{name}}}} ... on StatusContext{context state createdAt}}}}}}}";
+  "checkSuite{createdAt status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId name}}}} ... on StatusContext{context state createdAt}}}}}}}";
 
 export interface GraphqlContext {
   /** Call-site label for per-site quota instrumentation (issue #1345). */
@@ -176,7 +181,7 @@ function contextStates(states: Record<string, unknown> | null): unknown {
   const nodes = Array.isArray(states.nodes) ? states.nodes : [];
   const ids = nodes.map((node) => {
     const n = obj(node);
-    if (n?.__typename === "CheckRun") return `C:${String(n.databaseId)}:${str(n.status)}:${str(n.conclusion)}`;
+    if (n?.__typename === "CheckRun") return `C:${String(n.databaseId)}:${str(n.status)}:${str(n.conclusion)}:${str(obj(n.checkSuite)?.status)}`;
     if (n?.__typename === "StatusContext") return `S:${str(n.context)}:${str(n.state)}`;
     return "?";
   });
@@ -209,6 +214,12 @@ function toRollupEntry(node: unknown): SnapshotRollupEntry | null {
   const run = obj(obj(n.checkSuite)?.workflowRun);
   const event = str(run?.event);
   if (event !== null && event.trim() !== "") e.event = event;
+  const workflowId = obj(run?.workflow)?.databaseId;
+  if (typeof workflowId === "number") e.workflowId = workflowId;
+  if (typeof run?.runNumber === "number") e.runNumber = run.runNumber;
+  if (typeof run?.runAttempt === "number") e.runAttempt = run.runAttempt;
+  const runStatus = str(obj(n.checkSuite)?.status);
+  if (runStatus !== null) e.runStatus = runStatus;
   const wf = str(obj(run?.workflow)?.name);
   if (wf !== null && wf !== "") e.workflowName = wf;
   return e;
