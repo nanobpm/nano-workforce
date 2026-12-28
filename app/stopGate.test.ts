@@ -70,6 +70,13 @@ test("infra errors (command not found, timeout) skip — never block — and rep
   assert.equal(t.outcome, "skipped");
 });
 
+test("a timeout names the step that was running", () => {
+  const { ws, state } = workspace('echo "check.sh: step: lint" >&2\necho "check.sh: step: unit tests (3 files)" >&2\nexec sleep 30\n');
+  const r = runStopGate({ workspace: ws, statePath: state, timeoutMs: 2000 });
+  assert.equal(r.outcome, "skipped");
+  assert.match(String(r.friction), /timed out after 2000ms during step: unit tests \(3 files\)$/);
+});
+
 test("a 127 names the first `not found` line, and a missing setting command is not blamed on a repo script", () => {
   const { ws, state } = workspace(null);
   const output = "ls: x: No such file or directory\nsh: 1: biome: not found\nsh: 1: tsc: not found\n";
@@ -129,6 +136,7 @@ test("check.sh never exits 127: a failed install or a still-missing tool is a cl
 test("check.sh needs no bash 4 builtin (stock macOS bash is 3.2) and still selects the affected tests", () => {
   const { ws } = workspace(null);
   copyFileSync("scripts/check.sh", join(ws, "scripts/check.sh"));
+  for (const f of ["select-tests.ts", "entryPoint.ts"]) copyFileSync(`scripts/${f}`, join(ws, "scripts", f));
   const root = join(ws, "..");
   const bin = join(root, "bin");
   mkdirSync(bin);
@@ -164,6 +172,9 @@ test("check.sh needs no bash 4 builtin (stock macOS bash is 3.2) and still selec
   const changed = check();
   assert.equal(changed.status, 0, changed.stderr);
   assert.match(changed.stdout, /^selected:a b\.test\.ts,importer\.test\.ts$/m);
+  // A broken selector fails the check: it must never read as "no affected tests".
+  writeFileSync(join(ws, "scripts/select-tests.ts"), "process.exit(1);\n");
+  assert.notEqual(check().status, 0);
 });
 
 test("check command derivation: repo script wins, then the setting, then no gate", () => {
