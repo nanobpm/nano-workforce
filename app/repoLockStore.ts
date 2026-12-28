@@ -709,6 +709,8 @@ async function regrant(
       queued = rows.some((r) => r.state === "queued");
     }
     if (!quiet()) continue;
+    // After a restore, a held run may be the one whose lock row is missing: nothing is granted beside it (#2041).
+    if (queued && (await data.open().query("SELECT 1 FROM app_restores WHERE ended_at IS NULL")).length > 0) break;
     const live = rows.filter((r) => isLive(r.state));
     const planned = tracked && queued ? planGrants(live.map(toEntry), implicitHoldersFrom(rows, tracked)) : [];
     let restart = false;
@@ -934,6 +936,70 @@ export async function admitRepoLock(data: DataLayer, input: { repo: string; runK
         [repo, input.runKey, ts],
       );
   }, "admit");
+}
+
+/** The lock a run held after a restore must have before it goes on (issue #2041). */
+export interface ResumedRepoLock {
+  repo: string;
+  runKey: string;
+  mode: LockMode;
+  processKey: string;
+  now: string;
+}
+
+/** The run in flight without a lock row that an exclusive resume of `self` would run beside. The same implicit
+ *  holders as every other grant ({@link implicitHoldersFrom}); `self` counts as locked, so neither it nor the runs
+ *  linked to it are in its own way. Neither is a held run: it is suspended, and must get past
+ *  {@link resumeRepoLock} itself before it goes on. */
+async function implicitHolderBeside(data: DataLayer, repo: string, self: ResumedRepoLock, rows: readonly RepoLockRow[]): Promise<string | null> {
+  const own: RepoLockRow = { repo, run_key: self.runKey, mode: self.mode, state: "held", requested_at: self.now, granted_at: self.now, process_key: self.processKey };
+  const waiting = await data.open().query<{ run_key: string }>("SELECT run_key FROM restore_holds WHERE resolution IS NULL AND run_key IS NOT NULL");
+  const suspended = new Set(waiting.map((h) => h.run_key));
+  const holders = implicitHoldersFrom([...rows.filter((r) => r.run_key !== self.runKey), own], await scanTrackedRunsUncached(data, repo));
+  return holders.find((k) => !suspended.has(k)) ?? null;
+}
+
+/** Make sure a held run has its lock, unless another run holds one that excludes it. The check and the grant are one
+ *  step under the repo mutex, so of two runs resumed together only one can get past it. Returns the run in the
+ *  way, or null when this run is protected: by its own lock, or by that of the feature run that handed it its PR.
+ *  An epic's lock does not stand in for it: it ends with the epic, which may be before this run does. */
+export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Promise<string | null> {
+  const repo = normaliseRepo(lock.repo);
+  return await withRepoLockCommitted(
+    repo,
+    async () => {
+      const cover = await coveringLockFor(data, repo, lock.runKey);
+      const byPlan = cover?.runKey.startsWith(PLAN_RUN_KEY_PREFIX) === true;
+      const covered = cover?.held === true && (lock.mode === "shared" || cover.mode === "exclusive");
+      if (covered && !byPlan) return null;
+      const locks = await rowsFor(data, repo);
+      // The shared lock of the feature run that handed over this PR becomes the exclusive one. That of an epic
+      // cannot: it also covers the epic's other PRs, so it stays in the way of an exclusive resume.
+      const upgrade = cover?.held && !byPlan ? cover.runKey : null;
+      // A lock it still holds, strong enough, already kept every other run out: only its owner is brought up to date.
+      const kept = locks.some((l) => l.state === "held" && l.run_key === lock.runKey && (lock.mode === "shared" || l.mode === "exclusive"));
+      const beside = covered ? cover.runKey : upgrade; // the run's own parent, which is not in its way
+      const other = kept ? undefined : locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && l.run_key !== beside && (l.mode === "exclusive" || lock.mode === "exclusive"));
+      if (other) return other.run_key;
+      const implicit = lock.mode === "exclusive" && !kept ? await implicitHolderBeside(data, repo, { ...lock, runKey: upgrade ?? lock.runKey }, locks) : null;
+      if (implicit !== null) return implicit;
+      if (upgrade !== null && !kept) {
+        await data.open().exec(`UPDATE "repo_locks" SET "mode" = 'exclusive', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'held'`, [repo, upgrade]);
+        return null;
+      }
+      await data.open().exec(
+        `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'held',?,?,?)
+         ON CONFLICT("repo","run_key") DO UPDATE SET
+           -- A resume cut short may have made it exclusive already: repeating it without the flag keeps that.
+           "mode" = CASE WHEN "repo_locks"."state" = 'held' AND "repo_locks"."mode" = 'exclusive' THEN 'exclusive' ELSE excluded."mode" END,
+           "state" = 'held', "requested_at" = excluded."requested_at",
+           "granted_at" = excluded."granted_at", "process_key" = excluded."process_key", "park_fence" = NULL, "rev" = COALESCE("repo_locks"."rev", 0) + 1`,
+        [repo, lock.runKey, lock.mode, lock.now, lock.now, lock.processKey],
+      );
+      return null;
+    },
+    "resume",
+  );
 }
 
 export interface AcquireResult {

@@ -861,6 +861,36 @@ Requires a GitHub token (`GITHUB_TOKEN`) or the host `gh` CLI. One cheap API cal
 per waiting PR per interval (plus at most one reviewer-state check + re-request per
 nudge window).
 
+## 10a. One active app, backup and restore (issue #2041)
+
+Operator steps: `docs/recovery.md`.
+
+- **One active app per engine** (`app/appLease.ts`). Before it deploys, works or serves anything, `main.ts`
+  takes a lease held in the engine's cluster variables. It is refused while another app renews the lease, and
+  when its database is not the last one that held it (unless that database is new or freshly restored). The
+  poll loops skip their pass while the lease is unconfirmed; an app that sees a newer lease exits. A lease that
+  was not confirmed for its whole lifetime is over: the app replaces its process, which stops every poller and
+  worker, and must win a new number through the normal start-up path. Each start
+  creates the next numbered lease variable, and none is ever deleted: the engine's reads can be stale, so the
+  atomic create of a never-used number is what proves that no newer lease exists. Each holder renews a heartbeat
+  variable of its own, which a contender deletes before it takes the next number: from then on the engine
+  refuses the old holder's renewals, and the new app waits out one lease time before it works.
+- **Backup** (`npm run backup`) is an online copy, verified before it takes its final name. **Restore**
+  (`npm run restore`) refuses to overwrite unless forced, and leaves a catch-up owed in `app_restores`.
+- **Restore-pending** (`app/restoreSwitch.ts`) is one durable switch: an `app_restores` row without `ended_at`. While
+  it is set, `main.ts` hosts no worker and runs no poller, and two places refuse: the engine client's
+  `createInstance`, which every start of a run uses, and `withPrWrite` (`app/github.ts`), which every write to a PR
+  uses, a merge above all. Callers have no guard of their own. Only an operator clears it (`endRestorePending`), and
+  not while a held run is undecided; the app then replaces its process with a normal one.
+- **Catch-up** (`app/restoreCatchUp.ts`) runs on the first start after a restore. It rebuilds only what the engine
+  states plainly: live feature and PR runs with their keys and PR link, open questions, and feature and PR runs that
+  plainly completed. If the engine cannot be read, the app does not start and the catch-up stays owed.
+- **Held runs** (`app/restoreHolds.ts`). Every live run, and every run that ended without a known result, is held: its
+  instances are suspended on the engine, the leases of its jobs are revoked, and `restore_holds` has the reason. Its
+  row keeps its true status. Only an operator ends a hold (`resolveRestoreHold`): resume checks the run's lock and takes a
+  missing one, then resumes the engine, and can be repeated if it stopped half-way; cancel uses the one cancel implementation.
+- **Lost PRs** (`restore_lost_prs`) outlast the switch: only the explicit submission of such a PR starts a run for it.
+
 ## 11. Merge stage (`merge-loop.bpmn`)
 
 With `NANO_PR_AUTO_MERGE` on (default), the `pr.finalize` worker does not stop at
@@ -1146,6 +1176,7 @@ queries skip (`merging`), so a slow pass can't double-signal.
 | `PORT` | 8090 | app HTTP port |
 | `NANO_APP_DB_URL` | `file:./app.db` | sqlite |
 | `GITHUB_TOKEN` | — | GitHub API (poller + agent) |
+| `NANO_APP_LEASE_TTL_MS` | 30000 | lifetime of the active app's lease without a renewal (§10a); `0` disables it |
 | `NANO_PR_POLL_MS` | 60000 | poll interval |
 | `NANO_PR_MAX_ROUNDS` | 20 | default round cap (per-submit `maxRounds` override, clamped 1–100) |
 | `NANO_PR_WEBHOOK_SECRET` | — | optional shared secret (`x-hook-secret`) for guarded operations (e.g. `/app/api/agent`, `/app/api/version`, `/app/api/status`) |

@@ -23,11 +23,21 @@ type App = Awaited<ReturnType<typeof bootPreMigrated>>;
 
 async function withApp(fn: (app: App) => Promise<void>): Promise<void> {
   const dir = testTmpDir("nwf-graph-lock-");
+  // Offline: a live GitHub read takes as long as the network does, and the tests wait for a limited time.
+  const env = { NANO_PR_GITHUB_TRANSPORT: process.env.NANO_PR_GITHUB_TRANSPORT, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+  const { fetch } = globalThis;
+  Object.assign(process.env, { NANO_PR_GITHUB_TRANSPORT: "token", GITHUB_TOKEN: "test" });
+  globalThis.fetch = (async () => new Response('{"message":"Not Found"}', { status: 404 })) as typeof globalThis.fetch;
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     await fn(app);
   } finally {
     await app.stop?.();
+    globalThis.fetch = fetch;
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 }

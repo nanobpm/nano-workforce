@@ -24,6 +24,7 @@ import { fetchIssueLabels } from "../app/github.ts";
 import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { parsePr } from "../app/prParse.ts";
 import { submitPr } from "../app/prSubmit.ts";
+import { asSubmission } from "../app/restoreSwitch.ts";
 import { clampRounds } from "../app/rounds.ts";
 import { getRunAgentSla } from "../app/runAgentSla.ts";
 import { MAX_ROUNDS } from "../app/serviceConfig.ts";
@@ -136,7 +137,7 @@ async function startConvergence(...[{ body, caller, req }, app]: Parameters<Hand
       app.data,
       parsed.prKey,
       autoAccept.value,
-      () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log))),
+      () => asSubmission(parsed.prKey, () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log)))),
       (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
     );
     autoAcceptBefore = admitted.before;

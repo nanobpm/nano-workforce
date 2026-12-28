@@ -183,6 +183,9 @@ describe("remote /agentic through a released nano gateway (real app)", { skip, t
         // Pin the app to state the test owns: its own DB inside the (root-confined) project dir, the
         // test gateway's engine, and no engine auth — never an operator DB/engine inherited from a shell.
         NANO_APP_DB_URL: "file:./nwf-gateway-e2e.db",
+        // Each case is a new database on the same engine, and the console stops an app without letting it
+        // release its lease: keep the next case's wait for it short.
+        NANO_APP_LEASE_TTL_MS: "2000",
         CAMUNDA_REST_ADDRESS: `http://127.0.0.1:${gatewayPort}/v2`,
         CAMUNDA_AUTH_STRATEGY: "NONE",
       },

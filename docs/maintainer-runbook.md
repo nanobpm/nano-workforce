@@ -2,6 +2,11 @@
 
 Operator procedures moved out of AGENTS.md (issue #1949).
 
+## Moving or recovering an install
+
+Backing up the app database, restoring it on another machine and running one app per engine are covered in
+[recovery.md](recovery.md).
+
 ## Healing an install wedged by a renamed migration
 
 If a live node fails to boot with `migration "NNN_…sql" failed and was rolled
