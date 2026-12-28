@@ -14,7 +14,7 @@ import { type AgentBudgetAlert, agentBudgetAlerts, openAgentBudgetAlerts, saveAg
 import { type AgentLimit, agentProgressLimit, agentQueueLimit, judgeAgentJob } from "./agentBudgets.ts";
 import { type AgentJobProgress, type AgentProgressTracker, agentJobProgress } from "./agentProgress.ts";
 import { AGENT_SLA_TIMEOUT, agentSlaForJobType, parseAgentSlaOverride, type ResolvedAgentSla } from "./agentSla.ts";
-import { type AgentTypeCapacity, buildAgentBudgetReason, humanizeIsoDuration, humanizeMs, observeAgentTypeCapacity } from "./agentSlaEscalation.ts";
+import { type AgentTypeCapacity, buildAgentBudgetReason, describeAgentTypeCapacity, humanizeIsoDuration, humanizeMs, observeAgentTypeCapacity } from "./agentSlaEscalation.ts";
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { recordFeatureEscalation } from "./feature.ts";
 import { ENGINE_DEFAULT_PAGE_SIZE } from "./friction.ts";
@@ -302,7 +302,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
     return limit;
   }
 
-  async function checkQueue(waiting: readonly JudgedJob[], now: string, keep: Set<string>): Promise<void> {
+  async function checkQueue(waiting: readonly JudgedJob[], sweep: readonly JobSearchItem[], now: string, keep: Set<string>): Promise<void> {
     const queue = agentQueueLimit();
     const byType = new Map<string, JudgedJob[]>();
     for (const j of waiting) {
@@ -325,7 +325,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
           queue,
           waiting: jobs.length,
           longestWaitMs: Date.parse(now) - oldest,
-          capacity: await observeAgentTypeCapacity(data, engine, jobType),
+          capacity: await observeAgentTypeCapacity(data, sweep, jobType, { window: queue, now }),
         }),
         checkpoint_ref: null,
       }, now);
@@ -368,7 +368,7 @@ export function createAgentWatchdog(deps: AgentWatchdogDeps): (jobs: readonly Jo
       }
     }
     try {
-      await checkQueue(waiting, now, keep);
+      await checkQueue(waiting, jobs, now, keep);
     } catch (err) {
       complete = false;
       log(`queue budget: ${errorText(err)}`);
@@ -398,12 +398,7 @@ export function buildQueueLimitReason(input: {
   longestWaitMs: number;
   capacity: AgentTypeCapacity;
 }): string {
-  const { serving, busy } = input.capacity;
-  const supply = serving === null
-    ? "the worker supply for it is unknown"
-    : serving === 0
-      ? "no worker is on record serving it"
-      : `at least ${serving} worker(s) are on record serving it, ${busy === null ? "an unknown number" : `at least ${busy}`} of them busy`;
+  const supply = describeAgentTypeCapacity(input.jobType, input.capacity, input.queue);
   return (
     `Queue limit reached: no worker has claimed ${input.waiting === 1 ? "a job" : `${input.waiting} jobs`} of type ${input.jobType} ` +
     `for up to ~${humanizeMs(input.longestWaitMs)} (queue limit ${input.queue} ≈ ${humanizeIsoDuration(input.queue)}); ${supply}. ` +

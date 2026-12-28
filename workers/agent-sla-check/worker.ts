@@ -16,7 +16,7 @@ import type { AppJobHandler, EngineClient } from "@nanobpm/urban";
 import { deliveryNodeActivationJobType } from "../../app/agentActivationLedger.ts";
 import { recordAgentBudgetVerdict } from "../../app/agentBudgetAlerts.ts";
 import { currentCeiling } from "../../app/agentSla.ts";
-import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapacity } from "../../app/agentSlaEscalation.ts";
+import { deliveryNodeQueueWaitCheck, deliveryNodeSlaCheck, observeAgentTypeCapacity, readLiveJobs } from "../../app/agentSlaEscalation.ts";
 import type { AGENT_QUEUE_WAIT_RESULT_VARS, AGENT_SLA_CHECK_RESULT_VARS } from "../../app/deliveryGraph.ts";
 import { callerInstanceKey } from "../../app/engineCaller.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -136,7 +136,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     if (attempt.status === "inconclusive") {
       throw new Error(`agent-queue-wait-check: could not pin the current attempt of ${watched} in ${pik || "<no instance>"}; retrying`);
     }
-    const capacity = await observeAgentTypeCapacity(app.data, app.engine, jobType);
+    const capacity = await observeAgentTypeCapacity(app.data, await readLiveJobs(app.engine), jobType, { window: queueWait, now });
     const { starved, reason } = await deliveryNodeQueueWaitCheck(app.data, {
       processInstanceKey: pik,
       currentJobKey,
@@ -147,7 +147,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
       capacity,
       now,
     });
-    app.log.info("agent-queue-wait-check", { pik, el, watched, jobType, starved, ...capacity });
+    app.log.info("agent-queue-wait-check", { pik, el, watched, jobType, starved, ...capacity, busyWith: capacity.busyWith.map((t) => `${t.jobType} ${t.workers}`).join(", ") });
     return { agentQueueStarved: starved, agentQueueReason: reason };
   }
   // Issue #891: a fixed-type process that records no provenance (retro, escalation-steward,

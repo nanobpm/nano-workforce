@@ -1220,6 +1220,10 @@ each escalation names the limit that fired:
   rounds, planning, …) are judged by the watchdog, which starts a `human-escalation` instance and leaves
   the job running. Escalations are recorded in `agent_budget_alerts`, once per job and limit, and are
   withdrawn when their cause is gone.
+- **Capacity in the queue alert** (issue #2069). The alert counts only current supply: workers that have
+  leased the type and now hold a live job or were active (on any type) within the queue limit. A worker is
+  busy when it holds a live job of **any** type, and the alert names the types that occupy the most
+  workers. Delivery-graph queue-wait alerts use the same observation and wording.
 - **Limits in flight.** The queue and progress limits are read when judging, and a raised default
   ceiling also applies to running jobs; explicit and label limits stand.
 - **WIP checkpoint.** A harness may push unfinished work to `refs/nano/wip/<elementInstanceKey>`
