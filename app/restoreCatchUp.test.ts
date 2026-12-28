@@ -75,7 +75,7 @@ const suspender =
   };
 
 async function catchUp(data: DataLayer, instances: FakeInstance[], more: Partial<CatchUpDeps> = {}): Promise<CatchUpReport> {
-  const report = await catchUpAfterRestore({ data, engine: fakeEngine(instances), suspension: suspender(instances), prLiveness: async () => "open", ...more });
+  const report = await catchUpAfterRestore({ data, engine: fakeEngine(instances), suspension: suspender(instances), prLiveness: async () => "open", sleep: async () => {}, ...more });
   assert.ok(report);
   return report;
 }
@@ -125,6 +125,20 @@ test("runs that began and ended since the backup are reported; one the backup kn
     ]),
   });
   assert.deepEqual(report?.notRecoverable.map((i) => i.key), ["owner/repo#2"]);
+});
+
+test("a run that is lost is reported although an earlier or unrelated run has the row, not when a later run has it", async () => {
+  const lost: FakeInstance = { key: "20", process: "feature", state: "COMPLETED", startDate: "2026-01-01T01:00:00.000Z", vars: { featureKey: "owner/repo#5" } };
+  const earlier = restored();
+  seedFeature(earlier.raw, "10", "merged");
+  assert.deepEqual((await catchUp(earlier.data, [lost])).notRecoverable.map((i) => i.key), ["owner/repo#5"]);
+  assert.deepEqual(rows(earlier.raw, "SELECT process_key, status FROM feature_runs"), [["10", "merged"]], "not rebuilt");
+
+  const later = restored();
+  seedFeature(later.raw, "10", "merged");
+  await lock(later.data, "owner/repo#5", "30");
+  const report = await catchUp(later.data, [lost, feature({ key: "30", startDate: "2026-01-01T02:00:00.000Z" })]);
+  assert.deepEqual(report.notRecoverable, []);
 });
 
 test("a clipped variable is read in full; what cannot be read stops the start and keeps the debt", async () => {
@@ -240,15 +254,15 @@ test("a live feature run is linked to its PR, and its open questions come back",
   assert.deepEqual(rows(raw, "SELECT feature_key, question FROM feature_escalations"), [["owner/repo#5", "How?"]]);
 });
 
-test("runs that plainly completed are finished; a terminated or unknown one is left to the reconcilers", async () => {
+test("runs that plainly completed are finished; a terminated one is left to instance tracking", async () => {
   const { data, raw } = restored();
-  for (const n of [1, 2, 3, 5, 6]) seedPr(raw, n, "converging");
+  for (const n of [1, 2, 3, 5]) seedPr(raw, n, "converging");
   seedFeature(raw, "10", "waiting_lock");
   const ended = (n: number): FakeInstance => ({ key: String(n), process: "convergence-loop", state: "COMPLETED", steps: [[n, "End"]] });
   const says: Record<number, "merged" | "closed" | "open"> = { 1: "merged", 2: "closed", 3: "open" };
   const instances = [ended(1), ended(2), ended(3), { ...ended(5), state: "TERMINATED" as const }, feature({ state: "COMPLETED", steps: [[9, "End"]], vars: { pr: "owner/repo#8" } })];
   const report = await catchUp(data, instances, { prLiveness: async (_r, n) => says[n] });
-  assert.deepEqual([1, 2, 3, 5, 6].map((n) => statusOf(raw, n)), ["merged", "abandoned", "converged", "converging", "converging"]);
+  assert.deepEqual([1, 2, 3, 5].map((n) => statusOf(raw, n)), ["merged", "abandoned", "converged", "converging"]);
   assert.deepEqual(rows(raw, "SELECT status, pr_key FROM feature_runs"), [["running", "owner/repo#8"]], "the delivery poller settles it from its PR");
   assert.deepEqual([report.held, owed(raw)], [[], 0]);
   assert.equal(await catchUpAfterRestore({ data, engine: fakeEngine(instances) }), null, "once");
@@ -468,6 +482,63 @@ test("held: a run that was cancelled, abandoned or otherwise did not plainly com
   seedPlan(at.raw, "1");
   const epic: FakeInstance[] = [{ key: "1", process: "plan-fanout", state: "COMPLETED" }];
   await assertHeld(at, epic, await catchUp(at.data, epic), "1", /completed after the backup/, "plans");
+});
+
+test("held: a live feature run about to end without a PR or as blocked", async () => {
+  const cases: [string, FakeInstance["vars"], string][] = [
+    ["lock-release", { featureStatus: "blocked" }, "blocked"],
+    ["record-blocked-ack", { featureStatus: "blocked" }, "awaiting_operator"],
+    ["lock-release", { featureStatus: "opened" }, "opened"],
+    ["lock-release", {}, "running"],
+  ];
+  for (const [step, vars, resumed] of cases) {
+    const at = restored();
+    seedFeature(at.raw, "10", "awaiting_operator");
+    await lock(at.data, "owner/repo#5", "10");
+    const run = feature({ at: [step], vars });
+    await assertHeld(at, [run], await catchUp(at.data, [run]), "10", /about to end/, "feature_runs");
+    trackingViews(at.raw);
+    assert.deepEqual(await resumeRun(at.data, [run], "10"), { ok: true });
+    assert.equal(at.raw.prepare("SELECT status FROM feature_runs").get()?.status, resumed);
+  }
+  // The open question, and the PR it delivered, are plain: it goes on.
+  for (const more of [{ at: ["feature-blocked"], tasks: ["feature-blocked"], vars: { featureStatus: "blocked" } }, { at: ["lock-release"], vars: { featureStatus: "opened", prKey: "owner/repo#8" } }]) {
+    const { data } = restored();
+    await lock(data, "owner/repo#5", "10");
+    assert.deepEqual((await catchUp(data, [feature(more)])).held, []);
+  }
+});
+
+test("held: a run in the backup that the engine no longer has; one its searches only miss stops the start", async () => {
+  const gone = restored();
+  seedPr(gone.raw, 1, "waiting_review");
+  await assertHeld(gone, [], await catchUp(gone.data, []), "1", /does not say how it ended/, "pull_requests");
+  assert.equal((await heldRuns(gone.data))[0].resumable, false);
+  assert.deepEqual(rows(gone.raw, "SELECT process_key FROM restore_held_instances"), []);
+
+  const { data, raw } = restored();
+  seedPr(raw, 1, "waiting_review");
+  const run = loop({ hidden: true, vars: { autoMerge: true } });
+  await assert.rejects(catchUp(data, [run]), /process instance 1 is live, but the engine's searches do not show it/);
+  assert.deepEqual([owed(raw), run.state], [1, "SUSPENDED"]);
+  await assert.rejects(catchUp(data, [run]), /process instance 1 was suspended/);
+  run.hidden = false;
+  await assertHeld({ data, raw }, [run], await catchUp(data, [run]), "1", /found suspended/, "pull_requests");
+
+  // It had ended, and the search catches up. The engine may refuse to suspend it as it refuses a suspended one.
+  for (const refuses of [false, true]) {
+    for (const now of [true, false]) {
+      const late = restored();
+      seedPr(late.raw, 1, "converging");
+      const ended: FakeInstance = { key: "1", process: "convergence-loop", state: "COMPLETED", steps: [[5, "End"]], hidden: true };
+      const more: Partial<CatchUpDeps> = { prLiveness: async () => "merged", suspension: async () => refuses };
+      if (!now && refuses) await assert.rejects(catchUp(late.data, [ended], more), /do not show it/);
+      if (!now) ended.hidden = false;
+      const report = await catchUp(late.data, [ended], { ...more, sleep: async () => void (ended.hidden = false) });
+      assert.deepEqual([report.held, statusOf(late.raw, 1)], [[], "merged"]);
+      assert.deepEqual(rows(late.raw, "SELECT process_key FROM restore_held_instances"), now ? [] : refuses ? [["1"]] : []);
+    }
+  }
 });
 
 test("held: a run found suspended, and one with no readable key", async () => {
@@ -700,6 +771,38 @@ test("an exclusive resume waits for an active run that has no lock row", async (
   assert.equal(run.state, "SUSPENDED");
   raw.prepare("UPDATE pull_requests SET status = 'merged' WHERE number = 9").run();
   assert.deepEqual(await resumeRun(data, [run], "10"), { ok: true });
+});
+
+test("an exclusive resume checks and upgrades a shared lock that was not missing, its own or its feature run's", async () => {
+  for (const own of [true, false]) {
+    const { data, raw } = restored();
+    const holder = own ? "owner/repo#1" : "owner/repo#5";
+    if (!own) {
+      seedFeature(raw, "10", "converging");
+      raw.prepare("UPDATE feature_runs SET pr_key = 'owner/repo#1'").run();
+    }
+    await lock(data, holder, own ? "1" : "10");
+    await lock(data, "owner/repo#9", "9");
+    const run = loop({ steps: PAST_LOCK, vars: { autoMerge: true } });
+    const parent = feature({ steps: PAST_LOCK, vars: { prKey: "owner/repo#1", converge: true } });
+    const instances = own ? [run] : [run, parent];
+    await catchUp(data, instances);
+    trackingViews(raw);
+    const exclusive = () => resumeHeld(data, fakeEngine(instances) as HoldEngine, { rootKey: "1", exclusive: true, by: "op" }, suspender(instances));
+    const refused = await exclusive();
+    assert.ok(!refused.ok && refused.status === 409 && /owner\/repo#9 holds a lock/.test(refused.error), JSON.stringify(refused));
+    assert.equal(run.state, "SUSPENDED");
+    await releaseRepoLock(data, fakeEngine(instances) as never, { repo: "owner/repo", runKey: "owner/repo#9", processKey: "9" });
+    assert.deepEqual(await exclusive(), { ok: true });
+    assert.deepEqual(rows(raw, "SELECT run_key, mode FROM repo_locks WHERE state = 'held'"), [[holder, "exclusive"]]);
+  }
+  // A run without a lock of its own cannot promise it.
+  const { data } = restored();
+  const run: FakeInstance = { key: "7", process: "retrospective" };
+  await catchUp(data, [run]);
+  const refused = await resumeHeld(data, fakeEngine([run]) as HoldEngine, { rootKey: "7", exclusive: true, by: "op" }, suspender([run]));
+  assert.ok(!refused.ok && refused.status === 409);
+  assert.equal(run.state, "SUSPENDED");
 });
 
 test("a held run the engine's searches do not show stays held, and is resumed whole", async () => {

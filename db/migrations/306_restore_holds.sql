@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS restore_holds (
   repo           TEXT,                      -- no new lock is granted here while the hold is open ('*': anywhere)
   live           INTEGER NOT NULL,          -- 0: the instance has ended, so the run can only be cancelled
   lock_run_key   TEXT,                      -- set: resuming must first take this repo lock
+  run_key        TEXT,                      -- the run's lock identity, for a resume that asks for an exclusive lock
   exclusive      INTEGER NOT NULL DEFAULT 0,
   reason         TEXT NOT NULL,
   resume_status  TEXT,                      -- the row's status once resumed (NULL: cannot be resumed)

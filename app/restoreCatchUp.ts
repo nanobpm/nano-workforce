@@ -34,7 +34,7 @@ import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
 import { isCoveredByHeldLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
-import { endedInstances, engineSuspension, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, treeOf, unseenHeldInstance } from "./restoreHolds.ts";
+import { endedInstances, engineSuspension, forgetInstances, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, suspendUnseen, treeOf, unseenHeldInstance } from "./restoreHolds.ts";
 import { asSource, recordRunAgentSla } from "./runAgentSla.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
 
@@ -84,6 +84,8 @@ const flag = (v: unknown): number => (v === true ? 1 : 0);
 const record = (v: unknown): Vars => (typeof v === "object" && v !== null && !Array.isArray(v) ? { ...v } : {});
 /** The PR a feature run delivered. `record-feature` returns a PR it recovered itself as `prKey`. */
 const deliveredPr = (vars: Vars): ReturnType<typeof parsePr> => parsePr(vars.prKey) ?? parsePr(vars.pr);
+/** The key a run takes its repo lock under. */
+const lockKeyOf = (vars: Vars): string | null => lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
 /** The capability token in one of the URLs an agent was handed, so the rebuilt row keeps honouring it. */
 function urlToken(v: unknown): string | null {
   const url = text(v);
@@ -105,6 +107,19 @@ export function livePrStatus(processId: string, parked: ReadonlySet<string>): st
   // A review wait and an assessment wait are both woken by the review poller.
   if (["gw-review-wait", "wait-review", ...ASSESSMENT_WAIT].some((e) => parked.has(e))) return "waiting_review";
   return "converging";
+}
+
+/** Pure: the status of a live feature run whose outcome is settled, or about to be, in the app alone. Null when it
+ *  is not that far, still asks the operator, or delivered a PR. Rebuilt as `running`, it would end as "nothing to do". */
+export function endingFeatureStatus(vars: Vars, parked: ReadonlySet<string>, tasks: ReadonlySet<string | undefined>, knownPr: string | null): string | null {
+  const last = parked.has("lock-release");
+  if (vars.featureStatus === "blocked") {
+    if (tasks.has("feature-blocked")) return null;
+    // Before its last step it has yet to ask the operator, or to record the answer.
+    return last ? "blocked" : "awaiting_operator";
+  }
+  if (!last || deliveredPr(vars) !== null || knownPr !== null) return null;
+  return vars.featureStatus === "opened" ? "opened" : "running";
 }
 
 const ASSESSMENT_WAIT = ["gw-assessment-wait", "wait-assessment"];
@@ -131,6 +146,7 @@ class CatchUp {
   /** Live instances by key, child processes included. */
   private live = new Map<string, ProcessInstanceSnapshot>();
   private readonly heldRoots = new Set<string>();
+  private endReads = 0;
   /** The live instances the backup cannot know. */
   private startedSince = new Set<string>();
 
@@ -156,7 +172,7 @@ class CatchUp {
     await supersedeHolds(this.deps.data, this.at());
     this.live = await liveInstances(this.deps.engine);
     // Suspended by an earlier catch-up, perhaps one cut short before it recorded the hold.
-    const unseen = await unseenHeldInstance(this.deps.data, this.deps.suspension ?? engineSuspension, this.live);
+    const unseen = await unseenHeldInstance(this.deps.data, this.deps.engine, this.deps.suspension ?? engineSuspension, this.live);
     if (unseen !== null) throw new Error(`process instance ${unseen} was suspended for the operator, but the engine's search does not show it yet`);
     for (const state of ["ACTIVE", "SUSPENDED"]) for (const i of await searchInstances(this.deps.engine, { state, startDate: { $gte: this.since() } })) this.startedSince.add(i.processInstanceKey);
     // Merge loops last: a PR whose convergence loop is only just ending belongs to its merge loop.
@@ -190,12 +206,16 @@ class CatchUp {
     let now = await liveInstances(this.deps.engine);
     for (let tries = 0; !now.has(root) && !(await endedInstances(this.deps.engine, [root])).has(root); tries++) {
       if (tries === READ_TRIES) throw new Error(`the engine does not show whether process instance ${root}, just suspended, is live or has ended`);
-      await (this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(READ_PAUSE_MS);
+      await this.pause();
       now = await liveInstances(this.deps.engine);
     }
     for (const i of treeOf(this.live, root)) this.live.delete(i.processInstanceKey);
     for (const i of treeOf(now, root)) this.live.set(i.processInstanceKey, i);
     return this.live.has(root);
+  }
+
+  private async pause(): Promise<void> {
+    await (this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(READ_PAUSE_MS);
   }
 
   /** The instance's own (process-scope) variables, with clipped values read in full. */
@@ -256,7 +276,7 @@ class CatchUp {
    *  for every other row that belongs to it or to a child. `resumeStatus` null: it can only be cancelled. */
   private async hold(
     root: string,
-    of: { table: string; rowKey: string | null; repo: string | null; reasons: string[]; resumeStatus: string | null; lock?: NeededLock | null },
+    of: { table: string; rowKey: string | null; repo: string | null; reasons: string[]; resumeStatus: string | null; lock?: NeededLock | null; runKey?: string | null },
   ): Promise<void> {
     const { data } = this.deps;
     const at = this.at();
@@ -288,11 +308,12 @@ class CatchUp {
       table_name: of.table,
       row_key: of.rowKey,
       lock_run_key: of.lock?.runKey ?? null,
+      run_key: of.runKey ?? null,
       exclusive: of.lock?.exclusive === true ? 1 : 0,
       resume_status: resumeStatus,
     });
     for (const c of children) {
-      await recordHold(data, { ...shared, process_key: c.key, process_id: c.processId, table_name: c.table, row_key: c.rowKey, lock_run_key: null, exclusive: 0, resume_status: activeStatusesFor(c.table)[0] });
+      await recordHold(data, { ...shared, process_key: c.key, process_id: c.processId, table_name: c.table, row_key: c.rowKey, lock_run_key: null, run_key: null, exclusive: 0, resume_status: activeStatusesFor(c.table)[0] });
     }
     this.heldRoots.add(root);
     this.note("held", of.table || processId, root, `${of.rowKey ?? processId}: ${reason}`);
@@ -302,7 +323,7 @@ class CatchUp {
    *  another run's lock covers this one, or when the run is seen at a step from which it still asks for the lock
    *  itself. A search that shows no such step proves nothing: it may be out of date. */
   private async missingLock(processId: string, key: string, vars: Vars, parked: ReadonlySet<string>, repo: string): Promise<NeededLock | null> {
-    const runKey = lockRunKeyOf({ featureKey: text(vars.featureKey), planKey: text(vars.planKey), prKey: text(vars.prKey) });
+    const runKey = lockKeyOf(vars);
     if (runKey === null) return null;
     const merging = processId === MERGE_PROCESS_ID;
     if ((BEFORE_LOCK[processId] ?? []).some((e) => parked.has(e))) return null;
@@ -325,7 +346,8 @@ class CatchUp {
       return { vars, parked, reasons: await reasonsOf(vars, parked) };
     };
     const first = await read();
-    if (this.live.get(key)?.state === "SUSPENDED") first.reasons.push("it was found suspended on the engine");
+    // A child too: a catch-up that was cut short may have suspended it alone.
+    if (treeOf(this.live, key).some((i) => i.state === "SUSPENDED")) first.reasons.push("it was found suspended on the engine");
     if (first.reasons.length === 0) return first;
     if (!(await this.freeze(key))) return null;
     const second = await read();
@@ -398,7 +420,7 @@ class CatchUp {
     if (status === "waiting_review" && waitKey !== null) await armReadinessWait(data, pr.prKey, waitKey);
     await this.declaredDependencies(pr.prKey, vars.dependsOn);
     await this.prEscalations(pr.prKey, round, status === "escalated", vars);
-    if (held) await this.hold(key, { table: "pull_requests", rowKey: pr.prKey, repo: pr.repo, reasons, resumeStatus: status, lock });
+    if (held) await this.hold(key, { table: "pull_requests", rowKey: pr.prKey, repo: pr.repo, reasons, resumeStatus: status, lock, runKey: lockKeyOf(vars) });
   }
 
   /** The PRs this one was submitted to wait for travel with the instance. As in `unionDependencies`, a declared
@@ -453,11 +475,17 @@ class CatchUp {
 
   private async rebuildFeature(key: string): Promise<void> {
     let lock: NeededLock | null = null;
+    let tasks = new Set<string | undefined>();
+    let ending: string | null = null;
     const seen = await this.examine(key, async (vars, parked) => {
+      tasks = new Set((await this.openTasksOf(key)).map((t) => t.elementId));
       const issue = parsePr(vars.featureKey);
       if (!issue) return ["the live instance carries no readable featureKey"];
       const reasons: string[] = [];
       if ([...parked].some((e) => FEATURE_READINESS.test(e))) reasons.push("it waits for a prerequisite or a readiness check that was recorded only in the app");
+      const row = await featureRuns(this.deps.data).get(issue.prKey);
+      ending = endingFeatureStatus(vars, parked, tasks, row?.process_key === key ? row.pr_key : null);
+      if (ending !== null) reasons.push("it is about to end without a PR or as blocked, and how it ended was recorded only in the app: check the issue");
       lock = await this.missingLock("feature", key, vars, parked, issue.repo);
       if (lock !== null) reasons.push(LOCK_REASON);
       return reasons;
@@ -466,7 +494,6 @@ class CatchUp {
     const { vars, parked, reasons } = seen;
     const issue = parsePr(vars.featureKey);
     if (!issue) return await this.hold(key, { table: "", rowKey: null, repo: "*", reasons, resumeStatus: null });
-    const tasks = new Set((await this.openTasksOf(key)).map((t) => t.elementId));
     const parkedStatus = tasks.has("escalation")
       ? "escalated"
       : tasks.has("feature-blocked")
@@ -476,7 +503,7 @@ class CatchUp {
           : "running";
     const pr = deliveredPr(vars);
     // The run hands its PR over and stays on that status while its own instance winds down.
-    const status = pr !== null && parkedStatus === "running" ? (vars.converge === true ? "converging" : "opened") : parkedStatus;
+    const status = ending !== null ? ending : pr !== null && parkedStatus === "running" ? (vars.converge === true ? "converging" : "opened") : parkedStatus;
     const before = await featureRuns(this.deps.data).get(issue.prKey);
     const held = reasons.length > 0;
     const same = before?.process_key === key;
@@ -503,7 +530,7 @@ class CatchUp {
       custom_instructions: text(vars.customInstructions),
       launched_at: text(vars.launchedAt),
     }, PRIOR_FEATURE_RUN);
-    if (held) await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumeStatus: status, lock });
+    if (held) await this.hold(key, { table: "feature_runs", rowKey: issue.prKey, repo: issue.repo, reasons, resumeStatus: status, lock, runKey: lockKeyOf(vars) });
   }
 
   /** Every other kind of run keeps records only the app has (tasks, needs, steps, requests): held as it is. */
@@ -528,7 +555,7 @@ class CatchUp {
     if (resumeStatus === null) reasons.push("it needs those records to go on, so it can only be cancelled");
     const lock = table === "plans" && repo !== "*" ? await this.missingLock(processId, key, vars, parked, repo) : null;
     if (lock !== null) reasons.push(LOCK_REASON);
-    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumeStatus, lock });
+    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumeStatus, lock, runKey: table === "plans" ? lockKeyOf(vars) : null });
   }
 
   /** The status a held run of another kind has when it goes on; null when the app lacks what it needs. */
@@ -578,7 +605,8 @@ class CatchUp {
     }
   }
 
-  /** Finish the rows that still look active although their instance has COMPLETED. */
+  /** Settle the rows that still look active although their instance is not live: finish what plainly completed, and
+   *  hold the rest. */
   private async finishEndedRows(): Promise<void> {
     const { data } = this.deps;
     for (const b of engineBackedBindings()) {
@@ -591,19 +619,44 @@ class CatchUp {
       const ended = rows.filter((r) => !this.live.has(String(r[b.keyField])));
       for (let n = 0; n < ended.length; n += 100) {
         const chunk = ended.slice(n, n + 100);
-        const states = new Map((await searchInstances(this.deps.engine, { processInstanceKeys: chunk.map((r) => String(r[b.keyField])) })).map((i) => [i.processInstanceKey, i.state]));
+        const states = await this.endStates(chunk.map((r) => String(r[b.keyField])));
+        // TERMINATED is folded by instance tracking.
         for (const row of chunk) {
           const state = states.get(String(row[b.keyField]));
-          // Live after all: the search for live runs was out of date, so this run was neither rebuilt nor held.
-          if (state === "ACTIVE" || state === "SUSPENDED") throw new Error(`the engine's searches disagree about whether process instance ${String(row[b.keyField])} is live`);
-          // TERMINATED is folded by instance tracking; an unknown instance is app/reconcile.ts's to judge.
-          if (state === "COMPLETED") await this.finish(b.table, statusField, row);
+          if (state !== "TERMINATED") await this.finish(b.table, statusField, row, state === "COMPLETED");
         }
       }
     }
   }
 
-  private async finish(table: string, statusField: string, row: Vars): Promise<void> {
+  /** How these instances, which no search for live runs showed, ended. One the engine reports no state for may still
+   *  be live, because its searches can be out of date. A command is not: the instance is suspended, and when the
+   *  engine neither disowns it nor comes to report that it ended, the start stops, and the next one holds it. */
+  private async endStates(keys: string[]): Promise<Map<string, string>> {
+    const states = new Map<string, string>();
+    const read = async () => {
+      const open = keys.filter((k) => !states.has(k));
+      if (open.length === 0) return 0;
+      for (const i of await searchInstances(this.deps.engine, { processInstanceKeys: open })) {
+        if (i.state === "ACTIVE" || i.state === "SUSPENDED") throw new Error(`the engine's searches disagree about whether process instance ${i.processInstanceKey} is live`);
+        states.set(i.processInstanceKey, i.state);
+      }
+      return open.filter((k) => !states.has(k)).length;
+    };
+    if ((await read()) === 0) return states;
+    const known = await suspendUnseen(this.deps.data, this.deps.suspension ?? engineSuspension, keys.filter((k) => !states.has(k)));
+    // The search may still catch up; one wait serves the whole catch-up.
+    while ((await read()) > 0 && this.endReads < READ_TRIES) {
+      this.endReads++;
+      await this.pause();
+    }
+    const running = known.find((k) => !states.has(k));
+    if (running !== undefined) throw new Error(`process instance ${running} is live, but the engine's searches do not show it`);
+    await forgetInstances(this.deps.data, known);
+    return states;
+  }
+
+  private async finish(table: string, statusField: string, row: Vars, completed: boolean): Promise<void> {
     const { data } = this.deps;
     const process = String(row[keyFieldFor(table)]);
     const key = String(row[keyColumn(table)] ?? row._row);
@@ -616,9 +669,10 @@ class CatchUp {
     };
     /** Its instance is over, so there is nothing to suspend or resume: the operator closes it. */
     const hold = async (reason: string) => {
-      await recordHold(data, { root_key: process, process_key: process, process_id: "", table_name: table, row_key: key, repo: null, live: 0, lock_run_key: null, exclusive: 0, reason, resume_status: null, held_at: at });
+      await recordHold(data, { root_key: process, process_key: process, process_id: "", table_name: table, row_key: key, repo: null, live: 0, lock_run_key: null, run_key: null, exclusive: 0, reason, resume_status: null, held_at: at });
       this.note("held", table, process, `${key}: ${reason}`);
     };
+    if (!completed) return await hold("the engine no longer has its run and does not say how it ended: check its result, then cancel it or submit it again");
     switch (table) {
       case "pull_requests": {
         const live = await (this.deps.prLiveness ?? githubLiveness)(String(row.repo), Number(row.number));
@@ -663,8 +717,9 @@ class CatchUp {
         if ((await this.deps.data.table<Vars>(table, keyColumn(table)).find({ process_key: key })).length > 0) continue;
         const vars = await this.variables(key);
         const subject = text(vars.prKey) ?? text(vars.featureKey) ?? text(vars.planKey) ?? text(vars.triageKey) ?? text(vars.gateKey);
-        // A later run of the same subject already has its row.
-        if (subject !== null && (await this.deps.data.table<Vars>(table, keyColumn(table)).get(subject))) continue;
+        // Its row went to a later run, which goes on. A row of any other run says nothing about this one.
+        const row = subject === null ? undefined : await this.deps.data.table<Vars>(table, keyColumn(table)).get(subject);
+        if (row && this.startedSince.has(String(row.process_key))) continue;
         this.note("notRecoverable", table, subject ?? key, `started and ${state.toLowerCase()} after the backup: its history is lost`);
       }
     }

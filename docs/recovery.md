@@ -61,8 +61,9 @@ the backup.
    The same report is stored as JSON in the `app_restores` table.
 6. **Decide about each held run** ([Held runs](#held-runs)). They do nothing until you do.
 
-If the engine cannot be read, or its search does not yet show a run the app has just suspended, the app does not
-start. Nothing is lost: fix the connection and start it again.
+If the engine cannot be read, or its search does not yet show a run that the engine still has, the app does not
+start. Nothing is lost: fix the connection, or wait a moment, and start it again. A run it stopped for is suspended
+on the engine, and the next start holds it.
 
 ## What comes back, and what is lost
 
@@ -78,15 +79,16 @@ It rebuilds only what the engine states plainly, and holds every other run inste
 | Question answered since the backup | Closed. The answer reached the run, but its text is lost from the history |
 | PR run, or feature run with a PR, that plainly completed since the backup | Finished. For a PR, GitHub decides between merged, closed and converged |
 | Agent working during the outage | Its result is picked up when it reports. If its job timed out, the engine hands the job out again |
-| Run that started **and** ended since the backup | Reported, not recreated. Its result is on GitHub |
+| Run that started **and** ended since the backup | Reported, not recreated, unless a later run of the same issue or PR is active. Its result is on GitHub |
 | Run terminated on the engine since the backup | Marked abandoned: the engine states that plainly |
 | Any other run | **Held** |
 
 Always lost, for the time since the backup: round-by-round history, blackboard entries, usage figures,
 transcripts, and settings changed in the app.
 
-If the **engine** was lost or reset too, there is nothing to catch up with, and the app marks the runs it can
-no longer find as orphaned. Submit those again.
+If the **engine** was lost or reset too, it no longer has the runs in the backup and cannot say how they ended. The
+app holds each one that was still active. Check its result on GitHub, cancel it, and submit it again if you still
+want it.
 
 ## Held runs
 
@@ -102,6 +104,8 @@ These runs are held:
 | A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
 | A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes most runs that started after the backup, unless the engine shows them at a step before the lock |
 | A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
+| A feature run that is about to end without a PR, or that is blocked with no open question | How it ended was recorded only in the app |
+| A run in the backup that the engine no longer has | It does not say how the run ended. It can only be cancelled |
 | A feature run that completed since the backup without a PR, or blocked | The app cannot tell "nothing to do" from "blocked" |
 | A PR run that ended without converging, or converged with its merge still to come, while the PR is open or GitHub could not be read | The same |
 | Every epic, batch, delivery-graph, triage, release-gate and retrospective run | Their tasks, steps and requests are recorded only in the app |
@@ -118,7 +122,8 @@ nwf holds resolve <processInstanceKey> cancel
 
 - **Resume** once you have checked the reason. For a PR that may merge, look for prerequisites that were added
   since the backup and wait until they have merged. If the reason names settings to check, compare them with what you submitted. The run takes its repo lock if that was missing, and goes on
-  from where it stood. Add `--exclusive=true` if it had the repo to itself. If another run holds a lock that excludes
+  from where it stood. Add `--exclusive=true` if it had the repo to itself: its lock becomes exclusive even if it was not missing,
+  and a run that takes no repo lock is refused. If another run holds a lock that excludes
   it, the resume is refused: try again when that run has ended. If a resume fails half-way, for example because the
   engine cannot be reached or does not confirm every process instance of the run, the run stays on the list: resume
   it again to finish.
@@ -176,6 +181,7 @@ off, and then nothing detects a second app.
 
 Each start adds one small cluster variable `nwf_app_lease_<number>` to the engine. They are never removed,
 because a number that is used twice could let two apps start. Do not delete them by hand.
+The lease is timed with a clock that changes to the system time do not affect, and that counts time the machine was suspended.
 The active app also keeps one `nwf_app_beat_<id>` variable; the next app removes it when it takes over.
 
 The check needs an engine with cluster variables. On one without them the app logs a warning and starts

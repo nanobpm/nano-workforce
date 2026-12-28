@@ -38,6 +38,7 @@ export interface RestoreHold {
   repo: string | null;
   live: number;
   lock_run_key: string | null;
+  run_key: string | null;
   exclusive: number;
   reason: string;
   resume_status: string | null;
@@ -89,22 +90,47 @@ async function recordedInstances(data: DataLayer, root: string): Promise<string[
   return (await data.open().query<{ process_key: string }>("SELECT process_key FROM restore_held_instances WHERE root_key = ?", [root])).map((r) => r.process_key);
 }
 
-/** Suspend these instances of the run `root`, after recording them. */
-async function suspendInstances(data: DataLayer, setSuspension: SetSuspension, root: string, keys: readonly string[]): Promise<void> {
+async function recordInstances(data: DataLayer, root: string, keys: readonly string[]): Promise<void> {
   const at = new Date().toISOString();
   await serialTx(data.open(), async (q) => {
     for (const key of keys) {
       await q.exec("INSERT INTO restore_held_instances (process_key, root_key, recorded_at) VALUES (?, ?, ?) ON CONFLICT (process_key) DO UPDATE SET root_key = excluded.root_key", [key, root, at]);
     }
   });
+}
+
+/** Suspend these instances of the run `root`, after recording them. */
+async function suspendInstances(data: DataLayer, setSuspension: SetSuspension, root: string, keys: readonly string[]): Promise<void> {
+  await recordInstances(data, root, keys);
   for (const key of keys) await setSuspension(key, "suspension");
 }
 
-/** An instance recorded as suspended that the engine still has but `live` does not show, or null. */
-export async function unseenHeldInstance(data: DataLayer, setSuspension: SetSuspension, live: ReadonlyMap<string, unknown>): Promise<string | null> {
+/** An instance recorded as suspended that the engine still has but `live` does not show, or null. The engine may
+ *  refuse the command for an instance that has ended as well, so one it reports as ended is not asked about. */
+export async function unseenHeldInstance(data: DataLayer, engine: HoldEngine, setSuspension: SetSuspension, live: ReadonlyMap<string, unknown>): Promise<string | null> {
   const recorded = await data.open().query<{ process_key: string }>("SELECT process_key FROM restore_held_instances");
-  for (const r of recorded) if (!live.has(r.process_key) && (await setSuspension(r.process_key, "suspension"))) return r.process_key;
+  const unseen = recorded.map((r) => r.process_key).filter((k) => !live.has(k));
+  const ended = await endedInstances(engine, unseen);
+  for (const key of unseen) if (!ended.has(key) && (await setSuspension(key, "suspension"))) return key;
   return null;
+}
+
+/** Suspend these instances, which no search shows, and return those the engine did not disown. They stay recorded,
+ *  for the next catch-up to hold, until {@link forgetInstances}. */
+export async function suspendUnseen(data: DataLayer, setSuspension: SetSuspension, keys: readonly string[]): Promise<string[]> {
+  const known: string[] = [];
+  for (const key of keys) {
+    await recordInstances(data, key, [key]);
+    if (await setSuspension(key, "suspension")) known.push(key);
+    else await forgetInstances(data, [key]);
+  }
+  return known;
+}
+
+export async function forgetInstances(data: DataLayer, keys: readonly string[]): Promise<void> {
+  await serialTx(data.open(), async (q) => {
+    for (const key of keys) await q.exec("DELETE FROM restore_held_instances WHERE process_key = ?", [key]);
+  });
 }
 
 export function rootOf(live: ReadonlyMap<string, ProcessInstanceSnapshot>, key: string): string {
@@ -296,10 +322,15 @@ export async function resumeHeld(
     return over;
   }
   const now = new Date().toISOString();
+  // The operator's request is never dropped: a run whose lock was not missing is checked and upgraded as well.
+  if (input.exclusive === true && !holds.some((h) => h.run_key !== null && h.repo !== null && h.repo !== "*")) {
+    return { ok: false, status: 409, error: "this run takes no repo lock of its own, so it cannot be resumed as an exclusive one" };
+  }
   for (const h of holds) {
-    if (h.lock_run_key === null || h.repo === null) continue;
+    const runKey = input.exclusive === true ? h.run_key : h.lock_run_key;
+    if (runKey === null || h.repo === null) continue;
     const mode = input.exclusive === true || h.exclusive === 1 ? "exclusive" : "shared";
-    const other = await resumeRepoLock(data, { repo: h.repo, runKey: h.lock_run_key, mode, processKey: h.process_key, now });
+    const other = await resumeRepoLock(data, { repo: h.repo, runKey, mode, processKey: h.process_key, now });
     if (other !== null) return { ok: false, status: 409, error: `${other} holds a lock on ${h.repo} that excludes this run: resume it when that one has ended` };
   }
   await serialTx(data.open(), async (q) => {

@@ -217,6 +217,26 @@ test("a short failure to renew only pauses the holder; one past the TTL ends its
   assert.equal(a.lapsed.length, 1);
 });
 
+test("setting the system time back while renewals fail does not prolong the lease", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The shipped clock, driven by its two sources; the system time goes back a minute.
+  let ms = 0;
+  const hrtime = process.hrtime.bigint();
+  t.mock.method(process.hrtime, "bigint", () => hrtime + BigInt(ms) * 1_000_000n);
+  t.mock.method(Date, "now", () => 1_000_000_000_000 + ms - (ms > 0 ? 60_000 : 0));
+  const { store } = memoryStore();
+  const lapsed: string[] = [];
+  const lease = await acquireAppLease({ store, history: history(true), ttlMs: TTL, onLost: neverLost, onLapsed: (r) => void lapsed.push(r), log: quiet, sleep: async () => {} });
+  store.renew = () => Promise.reject(new Error("engine unreachable"));
+  for (; ms < TTL + TTL / 3; ) {
+    ms += 500;
+    t.mock.timers.tick(500);
+    await new Promise<void>((r) => setImmediate(r));
+  }
+  assert.equal(lease.active(), false);
+  assert.equal(lapsed.length, 1);
+});
+
 test("a frozen holder stops when it wakes, and only the start-up path can give it a new epoch", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   // The first thing to run after the freeze may be a poller, before any renewal.

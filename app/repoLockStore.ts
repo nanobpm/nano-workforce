@@ -978,10 +978,17 @@ export async function resumeRepoLock(data: DataLayer, lock: ResumedRepoLock): Pr
       const cover = await coveringLockFor(data, repo, lock.runKey);
       if (cover?.held && (lock.mode === "shared" || cover.mode === "exclusive")) return null;
       const locks = await rowsFor(data, repo);
-      const other = locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && (l.mode === "exclusive" || lock.mode === "exclusive"));
+      // The shared lock of the feature run that handed over this PR becomes the exclusive one. That of an epic
+      // cannot: it also covers the epic's other PRs, so it stays in the way.
+      const upgrade = cover?.held && !cover.runKey.startsWith(PLAN_RUN_KEY_PREFIX) ? cover.runKey : null;
+      const other = locks.find((l) => l.state === "held" && l.run_key !== lock.runKey && l.run_key !== upgrade && (l.mode === "exclusive" || lock.mode === "exclusive"));
       if (other) return other.run_key;
-      const implicit = lock.mode === "exclusive" ? await implicitHolderBeside(data, repo, lock, locks) : null;
+      const implicit = lock.mode === "exclusive" ? await implicitHolderBeside(data, repo, { ...lock, runKey: upgrade ?? lock.runKey }, locks) : null;
       if (implicit !== null) return implicit;
+      if (upgrade !== null) {
+        await data.open().exec(`UPDATE "repo_locks" SET "mode" = 'exclusive', "rev" = COALESCE("rev", 0) + 1 WHERE "repo" = ? COLLATE NOCASE AND "run_key" = ? AND "state" = 'held'`, [repo, upgrade]);
+        return null;
+      }
       await data.open().exec(
         `INSERT INTO "repo_locks" ("repo","run_key","mode","state","requested_at","granted_at","process_key") VALUES (?,?,?,'held',?,?,?)
          ON CONFLICT("repo","run_key") DO UPDATE SET "mode" = excluded."mode", "state" = 'held', "requested_at" = excluded."requested_at",

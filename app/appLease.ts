@@ -33,7 +33,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, uptime } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { readEnvOr } from "./contracts.ts";
 import { type EngineAuth, engineFetch } from "./engineAuth.ts";
@@ -270,8 +270,20 @@ export interface AcquireOptions {
    *  may only go on by starting over: `acquireAppLease` then wins a new epoch or is refused. */
   onLapsed: (reason: string) => void;
   log: { info(m: string): void; warn(m: string): void };
+  /** Milliseconds on a clock that never goes back; {@link leaseClock} by default. */
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+const hrtimeMs = (): number => Number(process.hrtime.bigint()) / 1e6;
+const clockStart = { hrtime: hrtimeMs(), uptime: uptime() };
+
+/** Milliseconds since this process started, for the lease's deadlines. Setting the system time does not move it,
+ *  and it counts the time the machine was suspended. On Linux `hrtime` stops during a suspend, but the uptime
+ *  goes on. Elsewhere `hrtime` itself goes on, and the uptime may only have whole seconds. */
+export function leaseClock(): number {
+  const running = hrtimeMs() - clockStart.hrtime;
+  return process.platform === "linux" ? Math.max(running, (uptime() - clockStart.uptime) * 1000) : running;
 }
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -302,7 +314,7 @@ export function restartProcess(): never {
 /** Become the one active app, or throw. Resolves once it is safe to deploy and activate jobs. */
 export async function acquireAppLease(opts: AcquireOptions): Promise<AppLease> {
   const { store, history, ttlMs, log } = opts;
-  const now = opts.now ?? Date.now;
+  const now = opts.now ?? leaseClock;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const step = Math.max(10, Math.floor(ttlMs / 6));
   let mine: LeaseValue = { holder: "", host: hostname(), pid: process.pid, ttlMs, released: false };
