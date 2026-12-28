@@ -14,7 +14,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import type { PrState } from "./github.ts";
 import { execReopenMarkerSql } from "../test/reopenMarkerSql.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
-import { hasPendingToggle, maybeEnsureFreshHeadRun, runWaitingRemedies, togglePendingMarker } from "./mergeStage.ts";
+import { hasPendingToggle, maybeEnsureFreshHeadRun, PROMOTION_RUN_GRACE_MS, promotedMarker, readNudgeMarker, runWaitingRemedies, togglePendingMarker } from "./mergeStage.ts";
 import { type PullRequest } from "./prSubmit.ts";
 
 const READY = parseMergeProtocol({ freshHeadRun: "ready", land: { method: "gh-merge" } });
@@ -733,4 +733,54 @@ test("issue #2051: the toggle marker waits for another handler's open transactio
   await tx;
   assertEquals(await nudge, true);
   assertEquals(ensuredWhileOpen, false);
+});
+
+test("issue #2063: a recorded promotion holds the nudge off while its run registers, then allows exactly one", async () => {
+  const st = draftState({ isDraft: false, mergeStateStatus: "BLOCKED" });
+  for (const mode of ["ready", "reopen", "ready-or-reopen"]) {
+    const run = async (marker: string) => {
+      const seed = prRow({ fresh_head_run_head: marker });
+      const { data } = memData(seed);
+      const actions: string[] = [];
+      await maybeEnsureFreshHeadRun(data, "o/r", 1, "o/r#1", parseMergeProtocol({ freshHeadRun: mode }), "waiting", st, seed, async (_r, _n, a) => (actions.push(a), true), async () => false, async () => 0);
+      return actions;
+    };
+    const nudge = mode === "reopen" ? "reopen" : "toggle";
+    assertEquals(await run(promotedMarker("h1", Date.now())), [], mode);
+    assertEquals(await run(promotedMarker("h1", Date.now() - PROMOTION_RUN_GRACE_MS - 1)), [nudge], mode);
+    assertEquals(await run(promotedMarker("h0", Date.now())), [nudge], `${mode}: a promotion of an older head`);
+    assertEquals(await run("h1"), [], `${mode}: the one nudge ran`);
+  }
+  // An unreadable or future time can't block a needed nudge.
+  for (const bad of ["promoted:h1", "promoted:h1@x", promotedMarker("h1", 2_000)]) assertEquals(readNudgeMarker(bad, "h1", 1_000), { holdOff: false, nudgedHead: null });
+});
+
+test("issue #2063: a close and reopen checks head and owner before it closes anything", async () => {
+  const REOPEN = parseMergeProtocol({ freshHeadRun: "reopen" });
+  for (const current of [true, false]) {
+    const { data } = memData(prRow());
+    let checks = 0;
+    let vetoed: unknown = null;
+    let closing = false;
+    const ok = await maybeEnsureFreshHeadRun(
+      data, "o/r", 1, "o/r#1", REOPEN, "waiting", draftState({ isDraft: false, mergeStateStatus: "BLOCKED" }), prRow(),
+      async (_r, _n, action, _c, _v, onClosing) => {
+        assertEquals(action, "reopen");
+        await onClosing?.().catch((e: unknown) => {
+          vetoed = e;
+          throw e;
+        });
+        closing = true;
+        return true;
+      },
+      async () => false,
+      async () => 0,
+      async () => false,
+      async () => true,
+      async () => (checks++, current),
+    );
+    assertEquals([checks, ok, closing], [1, false, false]);
+    // Past the head/owner check, the store's own fence decides (this fake row owns nothing).
+    assertEquals(/head or owner/.test(String(vetoed)), !current);
+  }
 });

@@ -4,9 +4,9 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { promoteConvergedDraft, promoteUnlessKeptDraft } from "./firstPushPromotion.ts";
 import { requiredChecksGate } from "../workers/converge-gate/worker.ts";
-import { convergedDraftVerdict, isPreReadyRun } from "./draftUntilConverged.ts";
-import { classifyMergeability, outstandingRequiredChecks, type PrState, prStateFromSnapshot } from "./github.ts";
-import { DEFAULT_MERGE_PROTOCOL, freshHeadRunAction, headRunPresenceCount, type MergeProtocol, parseMergeProtocol } from "./mergeProtocol.ts";
+import { convergedDraftVerdict, isPreReadyRun, mergeGateState, tiedPostReadyChecks } from "./draftUntilConverged.ts";
+import { classifyMergeability, outstandingRequiredChecks, type PrState, prStateFromSnapshot, withoutNonRequiredCancelled } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL, DRAFT_NEEDS_REQUIRED_CHECKS, freshHeadRunAction, headRunPresenceCount, type MergeProtocol, parseMergeProtocol } from "./mergeProtocol.ts";
 import { routeConvergedDraft } from "./mergeStage.ts";
 import { parseSnapshot } from "./prSnapshot.ts";
 import { headCiGreen } from "./rebaseReviewCarry.ts";
@@ -73,8 +73,17 @@ async function state(runs: Run[], over: { isDraft?: boolean; readyAt?: string | 
 }
 
 test("the key parses only from a literal true", () => {
-  assertEquals(parseMergeProtocol({ draftUntilConverged: true })?.draftUntilConverged, true);
-  for (const v of [false, "true", 1]) assertEquals(parseMergeProtocol({ draftUntilConverged: v })?.draftUntilConverged, undefined);
+  assertEquals(parseMergeProtocol({ draftUntilConverged: true, requiredChecks: ["build"] })?.draftUntilConverged, true);
+  for (const v of [false, "true", 1]) assertEquals(parseMergeProtocol({ draftUntilConverged: v, requiredChecks: ["build"] })?.draftUntilConverged, undefined);
+});
+
+test("issue #2063: without declared requiredChecks the key is refused with a warning, so the repo keeps the default behaviour", () => {
+  for (const requiredChecks of [undefined, [], [""]]) {
+    const p = parseMergeProtocol({ draftUntilConverged: true, requiredChecks });
+    assertEquals([p.draftUntilConverged, p.warnings], [undefined, [DRAFT_NEEDS_REQUIRED_CHECKS]]);
+  }
+  assertEquals(parseMergeProtocol({ draftUntilConverged: true, requiredChecks: ["build"] }).warnings, undefined);
+  assertEquals(parseMergeProtocol({}).warnings, undefined);
 });
 
 test("the review park promotes by default, keeps the draft when opted in, and leaves it alone on an unreadable policy", async () => {
@@ -90,7 +99,7 @@ test("the review park promotes by default, keeps the draft when opted in, and le
 });
 
 test("a review-only run promotes the kept draft on convergence and never throws", async () => {
-  assertEquals(await promoteConvergedDraft("o/r", 1, "h1", async () => true, { promote: async () => "promoted" }), "promoted");
+  assertEquals(await promoteConvergedDraft("o/r", 1, "h1", async () => true, { promote: async () => "promoted", readHead: async () => "h1" }), "promoted");
   assertEquals(await promoteConvergedDraft("o/r", 1, "h1", async () => true, { promote: () => Promise.reject(new Error("down")) }), "failed");
 });
 
@@ -113,6 +122,8 @@ test("a review-only run marks only the gate-approved head ready, re-reading hold
   assertEquals(await run({}), ["promoted", 1]);
   assertEquals(await run({ heads: ["h2"] }), ["head-moved", 0]);
   assertEquals(await run({ heads: ["h1", "h2"] }), ["head-moved", 0], "a push during the ID lookup");
+  assertEquals(await run({ heads: ["h1", "h1", "h2"] }), ["head-moved", 1], "issue #2063: a push during the mutation itself");
+  assertEquals(await run({ heads: ["h1", "h1", null] }), ["head-moved", 1], "an unreadable head afterwards proves nothing");
   assertEquals(await run({ heads: [null] }), ["failed", 0]);
   assertEquals(await run({ hold: true }), ["not-applicable", 0]);
   assertEquals(await run({ hold: null }), ["failed", 0]);
@@ -214,7 +225,8 @@ test("a same-named push check never stands in for the missing post-ready pull-re
   }
   const st = await state([pre, push]);
   assertEquals(outstandingRequiredChecks(st, ON), ["build"]);
-  assertEquals(requiredChecksGate(st, ON)?.failingChecks, 1);
+  assertEquals(requiredChecksGate(st, { ...ON, freshHeadRun: "none" })?.failingChecks, 1);
+  assertEquals(requiredChecksGate(st, ON)?.failingChecks, 0, "the app starts the missing run (issue #2063)");
 });
 
 test("the draft verdict judges a GitHub-required check by its app", async () => {
@@ -286,8 +298,10 @@ test("auto-accept leaves a kept draft's CI to the merge gate, and still refuses 
   assertEquals(requiredChecksGate(draft, { ...OFF, ...strict })?.failingChecks, 1);
   const red = await state([{ conclusion: "FAILURE" }], { isDraft: true, readyAt: null });
   assertEquals(requiredChecksGate(red, ON)?.failingChecks, 1);
+  // Only a draft-era run: the app starts the post-ready one, and the merge gate waits for it.
   const stale = await state([{ createdAt: BEFORE }]);
-  assertEquals(requiredChecksGate(stale, ON)?.failingChecks, 1);
+  assertEquals(requiredChecksGate(stale, ON)?.failingChecks, 0);
+  assertEquals(requiredChecksGate(stale, { ...ON, freshHeadRun: "none" })?.failingChecks, 1, "nothing would start it");
 });
 
 test("a new head whose required check only ran for a push waits, and still gets its fresh pull-request run", async () => {
@@ -368,4 +382,51 @@ test("without a required list, a post-ready pull-request run counts only once it
   assertEquals(classifyMergeability(await state([skipped, { appId: 1 }]), open), "ready");
   assertEquals(classifyMergeability(await state([{}, { name: "deploy", event: "push", conclusion: null, running: true }], { merge: "UNSTABLE" }), open), "ready");
   assertEquals(classifyMergeability(await state([{ appId: 1 }, { name: "optional", conclusion: null }], { merge: "UNSTABLE" }), byGithub), "ready");
+});
+
+test("issue #2063: only proven post-ready pull-request CI is a head run, so the app starts the missing one", async () => {
+  const dco: Run = { name: "dco", event: null, appId: 7 };
+  const open: MergeProtocol = { ...ON, requiredChecks: [] };
+  const nudge = (protocol: MergeProtocol, st: PrState) =>
+    freshHeadRunAction(protocol, "waiting", headRunPresenceCount(protocol, st), false, { headRefOid: "h2", lastActionHeadRefOid: "h1" });
+  for (const [name, runs] of [["another app's check", [dco]], ["an unreadable event", [{ event: null }]], ["a draft-era run", [{ createdAt: BEFORE }]]] as [string, Run[]][]) {
+    const st = await state(runs);
+    for (const protocol of [ON, open]) {
+      assertEquals(headRunPresenceCount(protocol, st), 0, name);
+      assertEquals(nudge(protocol, st), "toggle", name);
+    }
+    assertEquals(headRunPresenceCount(OFF, await state([{ event: null }])), 1, "unchanged without the key");
+  }
+  assertEquals(headRunPresenceCount(ON, await state([dco, {}])), 1);
+  assertEquals(headRunPresenceCount(ON, await state([{ conclusion: null }])), 1, "a run in progress needs no second one");
+  // Every required check comes from another app: no pull-request run is expected.
+  const byApp: MergeProtocol = { ...ON, requiredChecks: [{ name: "dco", acceptedConclusions: ["success"] }] };
+  assertEquals(nudge(byApp, await state([dco])), null);
+});
+
+test("issue #2063: a run tied with the ready transition gets one more run, whatever the mode or an earlier nudge", async () => {
+  const st = await state([{ createdAt: READY_AT }]);
+  assertEquals(tiedPostReadyChecks(st, ON), ["build"]);
+  const act = (freshHeadRun: MergeProtocol["freshHeadRun"], last: string) =>
+    freshHeadRunAction({ ...ON, freshHeadRun }, "waiting", 0, false, { headRefOid: "h1", lastActionHeadRefOid: last, tiedRun: true });
+  for (const mode of ["none", "ready", "ready-or-reopen"] as const) assertEquals([act(mode, "h0"), act(mode, "h1")], ["toggle", "toggle"], mode);
+  // A reopen leaves the transition where it is, so it is not repeated while its run registers.
+  assertEquals([act("reopen", "h0"), act("reopen", "h1")], ["reopen", null]);
+  for (const runs of [[{}], [{ createdAt: BEFORE }], [{ createdAt: READY_AT }, {}], [{ createdAt: READY_AT, event: "push" }]] as Run[][]) assertEquals(tiedPostReadyChecks(await state(runs), ON), []);
+  // The converge gate leaves a tie to the merge stage, although another required check already ran.
+  const two: MergeProtocol = { ...ON, freshHeadRun: "none", requiredChecks: [BUILD, { name: "lint", acceptedConclusions: ["success"] }] };
+  assertEquals(requiredChecksGate(await state([{ createdAt: READY_AT }, { name: "lint" }]), two)?.failingChecks, 0);
+  assertEquals(requiredChecksGate(await state([{ createdAt: BEFORE }, { name: "lint" }]), two)?.failingChecks, 2);
+});
+
+test("issue #2063: a cancelled check that is not required stays ignored in an opted-in repo", async () => {
+  const known: MergeProtocol = { ...ON, knownRequiredChecks: ["build"], knownRequiredChecksBranch: "main" };
+  const base = { ...(await state([{}, { name: "optional", conclusion: "CANCELLED" }], { merge: "BLOCKED" })), baseRefName: "main" };
+  assertEquals(base.postReadyChecks?.failingCheckNames, ["optional"]);
+  const st = withoutNonRequiredCancelled(base, known);
+  assertEquals([st.failingChecks, st.postReadyChecks?.failingChecks, mergeGateState(st, known)?.failingChecks], [0, 0, 0]);
+  assertEquals(classifyMergeability(st, known) === "blocked", false);
+  // A cancelled required check still fails.
+  const red = { ...(await state([{ conclusion: "CANCELLED" }], { merge: "BLOCKED" })), baseRefName: "main" };
+  assertEquals(mergeGateState(withoutNonRequiredCancelled(red, known), known)?.failingChecks, 1);
 });

@@ -362,3 +362,14 @@ test("(5) cancel the NEW holder right after a handoff grant (door never released
   assertEquals(await reconcile(w, outsideJob), { released: [], granted: [] });
   assertEquals(liveRows(w), [], "no orphaned hold remains");
 });
+
+test("issue #2063: pr.finalize's `head_moved` goes back through the converge gate before the run converges", async () => {
+  const { called, lock, startRun, instance } = await boot({ finalize: { [A]: (n) => ({ finalizeStatus: n === 1 ? "head_moved" : "converged" }) } });
+  const a = await startRun(A, "shared");
+  assertEquals(called("pr.converge-gate", A), 2, "the gate judged the moved head");
+  assertEquals(called("pr.finalize", A), 2);
+  assertEquals(called("senior:pr-review", A), 1, "the gate decides whether another round is needed");
+  assertEquals(called("lock.release", A), 1, "released once, after the second finalize");
+  assertEquals(lock(A)?.state, "released");
+  assertEquals(instance(a)?.completed, true);
+});
