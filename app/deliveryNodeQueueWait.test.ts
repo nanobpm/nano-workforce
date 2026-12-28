@@ -106,6 +106,20 @@ test("capacity: a lease not yet recorded counts; unreadable live jobs leave busy
   assertEquals(await observeAgentTypeCapacity(data, null, "senior:feature", at), cap(1, null));
 });
 
+test("#2069 unreadable live jobs with no recent activity leave the supply unknown, never zero", async () => {
+  const { data } = memDataFor(MIG);
+  const alert = async (live: [] | null) =>
+    buildQueueWaitAlertReason({ jobType: "senior:feature", queueWait: "PT1H", firstSeenAt: null, now: at.now, capacity: await observeAgentTypeCapacity(data, live, "senior:feature", at) });
+  // No history at all: a lease the poller has not recorded yet may exist.
+  assertStringIncludes(await alert(null), "the worker supply for senior:feature is unknown");
+  assertStringIncludes(await alert([]), "no worker is on record serving senior:feature");
+  // Stale history: the worker may still hold a long-running lease.
+  await lease(data, "long-run", "senior:feature", "1", "2026-11-20T00:00:00Z");
+  assertEquals(await observeAgentTypeCapacity(data, null, "senior:feature", at), { serving: null, onRecord: 1, busy: null, busyWith: [] });
+  assertStringIncludes(await alert(null), "the worker supply for senior:feature is unknown");
+  assertStringIncludes(await alert([]), "no worker known to serve senior:feature was active in the last 1h (1 on record from earlier)");
+});
+
 test("#2069 the live jobs are read past the first page; a failed read is unknown, not empty", async () => {
   const job = (worker: string) => ({ jobKey: worker, type: "t", state: "CREATED", processInstanceKey: "P", worker });
   const page = (endCursor: string | null) => ({ totalItems: 2, hasMoreTotalItems: false, startCursor: null, endCursor });

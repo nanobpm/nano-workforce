@@ -561,7 +561,9 @@ export async function observeAgentTypeCapacity(
     for (const t of types) perType.set(t, (perType.get(t) ?? 0) + 1);
   }
   return {
-    serving: serving.size,
+    // Without the live jobs, "nobody recently active" may only mean every worker is on a long lease or
+    // that a new lease is not recorded yet: an unread lease is unknown supply, never zero.
+    serving: liveJobs === null && serving.size === 0 ? null : serving.size,
     onRecord: onRecord.size,
     busy: liveJobs === null ? null : busy,
     busyWith: [...perType]
