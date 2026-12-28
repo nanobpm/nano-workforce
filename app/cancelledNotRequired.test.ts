@@ -146,13 +146,29 @@ test("#2064: a malformed policy element keeps its readable siblings gating but c
   assertEquals(names([], { contexts: ["build"] }, null), [["build"], true]);
   assertEquals(names([], null, branch), [["build", "lint"], true]);
   assertEquals(names([], null, null), [[], false]);
-  assertEquals(names(null, { contexts: ["build"] }, branch), [["build"], false]);
-  assertEquals(names([{ type: null }], { contexts: ["build"] }, branch), [["build"], false]);
+  assertEquals(names(null, { contexts: ["build"] }, branch), [["build", "lint"], false]);
+  assertEquals(names([{ type: null }], { contexts: ["build"] }, branch), [["build", "lint"], false]);
   // A name both sources give keeps the admin source's app identity.
   assertEquals(requiredChecksFromPolicies([], { contexts: [null], checks: [{ context: "build", app_id: 7 }] }, branch).names, [{ name: "build", appId: 7 }, { name: "lint", appUnknown: true }]);
   // A red `build` still blocks when only a sibling element is malformed.
   const st = stateOf([check("build", 1, "FAILURE")], "UNSTABLE");
   assertEquals(classifyMergeability(st, { ...DEFAULT_MERGE_PROTOCOL, githubRequiredChecks: requiredChecksFromPolicies([], { contexts: ["build", null] }, null).names }), "blocked");
+});
+
+// The two classic reads are not atomic: protection edited between them makes both answers valid but different.
+test("#2064: a requirement only one of two disagreeing classic reads names is never dropped", () => {
+  const branchOf = (required_status_checks: unknown) => ({ protection: { enabled: true, required_status_checks } });
+  const adminEmpty = requiredChecksFromPolicies([], { contexts: [], checks: [] }, branchOf({ contexts: ["build"] }));
+  assertEquals(adminEmpty, { names: [{ name: "build", appUnknown: true }], complete: true });
+  assertEquals(requiredChecksFromPolicies([], { contexts: ["build"], checks: [{ context: "build", app_id: 7 }] }, branchOf({ contexts: [] })), { names: [{ name: "build", appId: 7 }], complete: true });
+  // A shared name keeps the admin source's app identity.
+  assertEquals(requiredChecksFromPolicies([], { contexts: ["build"], checks: [{ context: "build", app_id: 7 }] }, branchOf({ contexts: ["build", "lint"] })).names, [{ name: "build", appId: 7 }, { name: "lint", appUnknown: true }]);
+  const st = stateOf([check("build", 1, "CANCELLED")]);
+  assertEquals(withoutNonRequiredCancelled(st, known(adminEmpty.names.map((c) => c.name))).failingCheckNames, ["build"]);
+  // A branch answer that can't be parsed is an unknown requirement even beside a readable admin policy; no answer is not.
+  assertEquals(requiredChecksFromPolicies([], { contexts: [] }, branchOf({ contexts: [null] })).complete, false);
+  assertEquals(requiredChecksFromPolicies([], { contexts: [] }, { protection: null }).complete, false);
+  assertEquals(requiredChecksFromPolicies([], { contexts: [] }, null).complete, true);
 });
 
 test("#2064: a descriptor entry the parser drops keeps the rest gating but never proves the requirements", async () => {

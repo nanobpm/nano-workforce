@@ -6388,11 +6388,10 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
  * `complete` is whether nothing could have been missed, so one unreadable element clears it. */
 export function requiredChecksFromPolicies(rules: unknown, protectionChecks: unknown, branchInfo: unknown): Pick<GithubRequiredChecksRead, "names" | "complete"> {
   const admin = classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } });
-  const adminRead = isClassicChecksPolicy(protectionChecks);
-  // The branch response supplements an unreadable admin policy; a name the admin source already gave
-  // keeps that source's app identity.
+  // The two classic reads are not atomic, so protection edited between them can make them disagree:
+  // always keep both. A name the admin source already gave keeps that source's app identity.
   const adminNames = new Set(admin.map((c) => c.name));
-  const classic = adminRead ? admin : [...admin, ...classicProtectionRequiredCheckNames(branchInfo).filter((c) => !adminNames.has(c.name))];
+  const classic = [...admin, ...classicProtectionRequiredCheckNames(branchInfo).filter((c) => !adminNames.has(c.name))];
   const seen = new Set<string>();
   const names: GithubRequiredCheck[] = [];
   for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
@@ -6401,9 +6400,13 @@ export function requiredChecksFromPolicies(rules: unknown, protectionChecks: unk
     seen.add(key);
     names.push(c);
   }
-  // The branch response proves the classic policy only when the admin endpoint gave no answer at all: an
-  // answer it can't parse is an unknown requirement.
-  const complete = isRulesetChecksReadable(rules) && (adminRead || (protectionChecks === null && isClassicBranchPolicy(branchInfo)));
+  // Either classic read proves the classic policy when the other gave no answer at all; an answer that
+  // can't be parsed is an unknown requirement, whatever the other one says.
+  const classicRead =
+    (protectionChecks !== null || branchInfo !== null) &&
+    (protectionChecks === null || isClassicChecksPolicy(protectionChecks)) &&
+    (branchInfo === null || isClassicBranchPolicy(branchInfo));
+  const complete = isRulesetChecksReadable(rules) && classicRead;
   return { names, complete };
 }
 
