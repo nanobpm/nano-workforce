@@ -14,8 +14,9 @@
 //   2. `.github/merge-protocol.json`.
 // A repo that publishes neither keeps today's behaviour (DEFAULT_MERGE_PROTOCOL).
 
+import { missingPostReadyChecks } from "./draftUntilConverged.ts";
 import { classifyEscalation, type EscalationDisposition } from "./escalationTaxonomy.ts";
-import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck, useGh } from "./github.ts";
+import { fetchGithubRequiredChecks, fetchRepoFileStrict, type GithubRequiredCheck, type GithubRequiredChecksRead, isMergifyQueueCheck, type PrState, useGh } from "./github.ts";
 import { classifyGithubError } from "./githubTransient.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy, parseAreas, parseOverlapPolicy } from "./overlapPolicy.ts";
 
@@ -514,18 +515,20 @@ export function presentRequiredCheckCount(protocol: MergeProtocol, presentCheckN
  * never reopens blind. */
 export function headRunPresenceCount(
   protocol: MergeProtocol,
-  state: { totalChecks: number; presentCheckNames: string[]; postReadyChecks?: { headRunNames: string[]; otherAppNames?: string[] } },
+  state: Pick<PrState, "totalChecks" | "presentCheckNames"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>,
 ): number {
   if (state.totalChecks < 0) return -1; // token mode → unknown → conservative
   // Issue #2051: an opted-in repo needs the pull request's own post-ready CI, so a push run, a draft-era run,
   // a run of unreadable origin or another app's check (DCO) is not a head run (issue #2063). When other apps
-  // report every required check, no pull-request run is expected.
+  // report every required check, no pull-request run is expected, unless the merge gate still awaits one of the
+  // same name (a draft-era Actions `build` next to another app's `build`).
   if (protocol.draftUntilConverged === true && state.postReadyChecks) {
     const { headRunNames, otherAppNames = [] } = state.postReadyChecks;
     const required = protocol.requiredChecks.length > 0 ? protocol.requiredChecks : (protocol.githubRequiredChecks ?? []);
     if (required.length === 0) return headRunNames.length;
     const own = required.filter((c) => headRunNames.includes(c.name)).length;
     if (own > 0) return own;
+    if (missingPostReadyChecks(state, protocol).length > 0) return 0;
     return required.every((c) => otherAppNames.includes(c.name)) ? required.length : 0;
   }
   if (protocol.requiredChecks.length === 0) return state.totalChecks;

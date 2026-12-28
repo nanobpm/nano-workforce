@@ -1089,7 +1089,7 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   The promotion is recorded in every `freshHeadRun` mode as `promoted:<head>@<ms>`: it holds the nudge off for
   `PROMOTION_RUN_GRACE_MS` (5 minutes) while its run registers, and a head still without a run then gets its one nudge. Only
   a proven post-ready pull-request run counts as a head run; another app's check (DCO), a draft-era run and one of
-  unreadable origin don't. The key is refused, with a warning in `nwf status`, unless the descriptor declares `requiredChecks`;
+  unreadable origin don't, and another app's check of the same name never hides a run the merge gate still awaits. The key is refused, with a warning in `nwf status`, unless the descriptor declares `requiredChecks`;
   a host without the `gh` transport gets a warning too.
 - **Rebase failure classification (#1700)** — every failed or SLA-expired
   `SP_rebase` passes through `pr.rebase-failure` before it escalates. It classifies

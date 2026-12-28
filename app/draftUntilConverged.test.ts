@@ -402,6 +402,19 @@ test("issue #2063: only proven post-ready pull-request CI is a head run, so the 
   // Every required check comes from another app: no pull-request run is expected.
   const byApp: MergeProtocol = { ...ON, requiredChecks: [{ name: "dco", acceptedConclusions: ["success"] }] };
   assertEquals(nudge(byApp, await state([dco])), null);
+  // Another app's check of the same name never hides the Actions run the merge gate still waits for.
+  const twoApps: MergeProtocol = { ...ON, requiredChecks: [BUILD, { name: "dco", acceptedConclusions: ["success"] }] };
+  const external: Run = { event: null, appId: 7 };
+  for (const [name, own] of [["draft-era", { createdAt: BEFORE }], ["unreadable event", { event: null }], ["push", { event: "push" }]] as [string, Run][]) {
+    const st = await state([{ ...own, appId: 15368 }, external, dco]);
+    for (const protocol of [ON, twoApps]) {
+      assertEquals(classifyMergeability(st, protocol), "waiting", name);
+      assertEquals(nudge(protocol, st), "toggle", name);
+      assertEquals(requiredChecksGate(st, protocol)?.failingChecks, 0, `${name}: the converge gate leaves the run to the merge stage`);
+    }
+  }
+  assertEquals(nudge(ON, await state([external])), null, "only the external check exists: nothing is awaited");
+  assertEquals(nudge(ON, await state([{ appId: 15368, createdAt: BEFORE }, { appId: 15368 }, external])), null, "the post-ready run exists");
 });
 
 test("issue #2063: a run tied with the ready transition gets one more run per head in every mode", async () => {
