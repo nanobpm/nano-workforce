@@ -18,7 +18,7 @@ import { REPLAN_STATUS, serializeAfter } from "../../app/featurePrerequisite.ts"
 import { fetchPrFiles, fetchPrHead, fetchPrState, headHasRedRequiredChecks, type PrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { deriveExclusions, recordExclusions } from "../../app/mergeExclusion.ts";
-import { loadMergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
+import { DEFAULT_MERGE_PROTOCOL, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY } from "../../app/overlapPolicy.ts";
 import {
   type PlanTask,
@@ -283,10 +283,19 @@ export const makeHandler = (deps: RecordWaveDeps): AppJobHandler<In, Out> => asy
       // Issue #1997 (shift-left): a head with a red required check never enters the trial — the
       // trial would only re-discover that per-PR defect. It still converges below (`openedPrs`),
       // where its own loop routes it to `senior:fix-ci`, exactly as `classifyMergeability` gates it.
-      const gated = (await withGithubRequiredChecks(protocol, repo, token)) ?? protocol;
+      // Each head is judged by its OWN repo's requirements (issue #2064): one repo's policy proves
+      // nothing about another's checks.
+      const gates = new Map<string, Promise<MergeProtocol>>();
+      const gateFor = (r: string): Promise<MergeProtocol> => {
+        const known = gates.get(r);
+        if (known) return known;
+        const read = (async () => (await withGithubRequiredChecks(await loadMergeProtocolChecked(r, token).catch(() => null), r, token)) ?? DEFAULT_MERGE_PROTOCOL)();
+        gates.set(r, read);
+        return read;
+      };
       const { trial, red } = await partitionTrialHeads(waveOpenHeads, async (head) => {
         const state = await deps.fetchHeadState(head.repo, head.prNumber, token);
-        return state ? headHasRedRequiredChecks(state, gated) : null;
+        return state ? headHasRedRequiredChecks(state, await gateFor(head.repo)) : null;
       });
       if (red.length > 0) {
         app.log.info(`record-wave: kept ${red.length} red-required-check head(s) out of the trial merge`, {
