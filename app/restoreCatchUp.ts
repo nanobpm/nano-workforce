@@ -33,7 +33,7 @@ import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFo
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
-import { isCoveredByHeldLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
+import { isCoveredByFeatureLock, lockModeOf, lockRunKeyOf, normaliseRepo } from "./repoLockStore.ts";
 import { endedInstances, engineSuspension, forgetInstances, HELD_STATUS, heldTables, liveInstances, recordHold, rootOf, type SetSuspension, searchInstances, supersedeHolds, suspendRuns, suspendUnseen, treeOf, unseenHeldInstance } from "./restoreHolds.ts";
 import { asSource, recordRunAgentSla } from "./runAgentSla.ts";
 import { MERGE_PROCESS_ID, PROCESS_ID } from "./serviceConfig.ts";
@@ -43,6 +43,9 @@ export interface CatchUpItem {
   key: string;
   /** What was done (`rebuilt`, `finished`), or why it was not (`held`, `notRecoverable`). */
   detail: string;
+  /** A PR in `notRecoverable`: the run its row names after the catch-up (null: none). Only another run in that row
+   *  shows that the PR was submitted again ({@link awaitsResubmit}). */
+  processKey?: string | null;
 }
 
 /** What one catch-up did, stored as JSON on the `app_restores` row and logged at boot. */
@@ -135,6 +138,10 @@ export async function catchUpAfterRestore(deps: CatchUpDeps): Promise<CatchUpRep
   if (owed.length === 0) return null;
   const run = new CatchUp(deps, owed[0].backup_at);
   const report = await run.run();
+  for (const item of report.notRecoverable.filter((i) => i.table === "pull_requests")) {
+    const [row] = await deps.data.open().query<{ process_key: string | null }>("SELECT process_key FROM pull_requests WHERE pr_key = ? COLLATE NOCASE", [item.key]);
+    item.processKey = row?.process_key ?? null;
+  }
   await deps.data
     .open()
     .exec("UPDATE app_restores SET caught_up_at = ?, report = ? WHERE caught_up_at IS NULL", [run.at(), JSON.stringify(report)]);
@@ -345,7 +352,7 @@ class CatchUp {
   }
 
   /** The repo lock a run must have but which the database does not show it to have. Null when it is there, or
-   *  when another run's lock covers this one. The step a run is seen at proves nothing: the search may be out of date,
+   *  when the lock of its feature run covers this one. The step a run is seen at proves nothing: the search may be out of date,
    *  and a run seen waiting for its lock may have got it and gone on. */
   private async missingLock(processId: string, key: string, vars: Vars, repo: string): Promise<NeededLock | null> {
     const runKey = lockKeyOf(vars);
@@ -357,7 +364,7 @@ class CatchUp {
     // A merge loop goes on under the lock of its convergence loop. A lock this very run gave up stays given up.
     if (row?.state === "held" && (merging || row.process_key === key)) return null;
     if (!merging && row?.state === "released" && row.process_key === key) return null;
-    if (text(vars.prKey) !== null && (await isCoveredByHeldLock(this.deps.data, repo, runKey))) return null;
+    if (text(vars.prKey) !== null && (await isCoveredByFeatureLock(this.deps.data, repo, runKey))) return null;
     return { runKey, exclusive: lockModeOf(vars.lockMode) === "exclusive" };
   }
 
@@ -922,12 +929,14 @@ export async function prsLostInRestore(data: DataLayer): Promise<string[]> {
 }
 
 /** Whether `prKey` was lost in a restore and the operator has not submitted it again since. Each step that starts a PR
- *  nobody asked for just now checks this first: on such a PR it would drop the dependencies that were lost. */
+ *  nobody asked for just now checks this first: on such a PR it would drop the dependencies that were lost. Only a new
+ *  run in its row counts as a submission: pollers change the row's other fields. */
 export async function awaitsResubmit(data: DataLayer, prKey: string): Promise<boolean> {
   const [found] = await data.open().query<{ n: number }>(
     `SELECT 1 AS n FROM app_restores r, json_each(r.report, '$.notRecoverable') i
       WHERE r.report IS NOT NULL AND json_extract(i.value, '$.table') = 'pull_requests' AND json_extract(i.value, '$.key') = ?1 COLLATE NOCASE
-        AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.pr_key = ?1 COLLATE NOCASE AND p.updated_at > r.caught_up_at)
+        AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.pr_key = ?1 COLLATE NOCASE AND COALESCE(p.process_key, '') <> ''
+                          AND p.process_key IS NOT json_extract(i.value, '$.processKey'))
      UNION SELECT 1 FROM restore_holds h JOIN pull_requests p ON p.pr_key = h.row_key AND p.process_key = h.root_key
       WHERE h.table_name = 'pull_requests' AND h.resolution = 'cancelled' AND h.row_key = ?1 COLLATE NOCASE`,
     [prKey],

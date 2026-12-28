@@ -127,6 +127,7 @@ These runs are held:
 | A PR run waiting for a human assessment | The assessment was recorded only in the app |
 | A PR or feature run waiting for a readiness check or a prerequisite | What it needs was recorded only in the app |
 | A PR or feature run whose repo lock the database does not show | Another run may exclude it, or it may need the repo for itself. This includes a run that still waits for its lock, and most runs that started after the backup |
+| A PR run of an epic that has no repo lock of its own | The epic's lock can end before the PR's run does. Resuming gives the run its own lock |
 | A feature run that was cancelled or abandoned since the backup | How it ended is not guessed |
 | A feature run that is about to end without a PR, or that is blocked with no open question | How it ended was recorded only in the app |
 | A run in the backup that the engine no longer has | It does not say how the run ended. It can only be cancelled |

@@ -998,10 +998,47 @@ test("a feature run does not hand over a PR whose run was lost until the operato
   await assert.rejects(async () => run(), /was lost in a restore/);
   assert.deepEqual([started, rows(at.raw, "SELECT status FROM feature_runs")], [0, [["opened"]]]);
   seedPr(at.raw, 1, "converging");
-  at.raw.prepare("UPDATE pull_requests SET updated_at = ?").run(new Date(Date.now() + 1000).toISOString());
   trackingViews(at.raw);
   await run();
   assert.deepEqual([started, rows(at.raw, "SELECT status FROM feature_runs")], [0, [["converging"]]], "the operator's run is adopted");
+});
+
+test("only a new run of a lost PR counts as submitted again, not a change to the row the backup had", async () => {
+  const { data, raw } = restored();
+  seedPr(raw, 1, "converged");
+  raw.exec("UPDATE pull_requests SET process_key = 'old', active_worker = 'agent'");
+  await catchUp(data, [loop({ state: "TERMINATED", startDate: "2026-01-02T00:00:00.000Z" })]);
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), true);
+  trackingViews(raw);
+  // The activation poller clears the stale worker, and with it moves `updated_at` on.
+  const later = new Date(Date.now() + 60_000).toISOString();
+  raw.prepare("UPDATE pull_requests SET active_worker = NULL, updated_at = ?").run(later);
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), true);
+  raw.exec("UPDATE pull_requests SET process_key = NULL, status = 'converging'");
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), true, "a submission whose run did not start");
+  raw.exec("UPDATE pull_requests SET process_key = 'new'");
+  assert.equal(await awaitsResubmit(data, "owner/repo#1"), false);
+});
+
+test("held: a PR covered only by its epic's lock; resumed, it has its own lock when that of the epic ends", async () => {
+  for (const mode of ["shared", "exclusive"] as const) {
+    const at = restored();
+    trackingViews(at.raw);
+    seedPr(at.raw, 1, "waiting_review");
+    seedPlan(at.raw, "14", "done");
+    seedRow(at.raw, "plan_tasks", { plan_key: "owner/repo#14", task_id: "a", task_index: 0, title: "a", status: "opened", pr_key: "owner/repo#1" });
+    // The PR's row is left over from an earlier run.
+    await lock(at.data, "owner/repo#1", "old");
+    await releaseRepoLock(at.data, null, { repo: "owner/repo", runKey: "owner/repo#1" });
+    await lock(at.data, "plan:owner/repo#14", "14", mode);
+    const run = loop();
+    await assertHeld(at, [run], await catchUp(at.data, [run]), "1", /lock/);
+    assert.deepEqual(await resumeRun(at.data, [run], "1"), { ok: true });
+    await releaseRepoLock(at.data, null, { repo: "owner/repo", runKey: "plan:owner/repo#14" });
+    assert.deepEqual(rows(at.raw, "SELECT run_key, process_key FROM repo_locks WHERE state = 'held'"), [["owner/repo#1", "1"]]);
+    const other = await acquireRepoLock(at.data, null, { repo: "owner/repo", runKey: "owner/repo#9", mode: "exclusive" });
+    assert.equal(other.granted, false);
+  }
 });
 
 test("a PR whose held run was cancelled waits for the operator until it has a new run", async () => {
@@ -1014,7 +1051,7 @@ test("a PR whose held run was cancelled waits for the operator until it has a ne
   assert.equal(await awaitsResubmit(data, "owner/repo#1"), false);
 });
 
-test("a suspension revokes the lease of each job an agent holds, and fails when it cannot", async (t) => {
+test("a suspension revokes the lease of every job, whether or not the search names its worker, and fails when it cannot", async (t) => {
   let answer = 204;
   const revoked: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
@@ -1029,7 +1066,7 @@ test("a suspension revokes the lease of each job an agent holds, and fails when 
     return new Response(answer === 204 ? null : "", { status: answer });
   });
   assert.equal(await engineSuspension("1", "suspension"), true, "already suspended: its jobs are revoked all the same");
-  assert.deepEqual(revoked, ["7"], "a job nobody holds is left alone");
+  assert.deepEqual(revoked, ["7", "8"], "the engine does not record who holds a job, so its search cannot tell");
   answer = 409;
   assert.equal(await engineSuspension("1", "suspension"), true, "the job has ended");
   answer = 503;

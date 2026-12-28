@@ -56,7 +56,8 @@ const engineBase = (): string => resolveEngineAddress().restAddress.replace(/\/+
 
 /** Take the jobs of a suspended instance away from the agents that hold them. A suspension alone does not: the
  *  engine goes on renewing a lease, and the agent could still push. Without a lease the renewal is refused for
- *  good, so the worker stops the agent; the job is handed out again once the run is resumed. */
+ *  good, so the worker stops the agent; the job is handed out again once the run is resumed. Every job is revoked:
+ *  the engine does not record who holds one, so its search shows a job an agent works on without a worker. */
 async function revokeLeases(key: string): Promise<void> {
   const res = await engineFetch(`${engineBase()}/jobs/search`, {
     method: "POST",
@@ -65,16 +66,15 @@ async function revokeLeases(key: string): Promise<void> {
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`the engine did not list the jobs of process instance ${key}: HTTP ${res.status}`);
-  const body: { items?: { jobKey: string; worker?: string | null }[] } = await res.json();
+  const body: { items?: { jobKey: string }[] } = await res.json();
   for (const job of body.items ?? []) {
-    if (!job.worker) continue; // nobody holds it
     const revoked = await engineFetch(`${engineBase()}/jobs/${encodeURIComponent(job.jobKey)}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ changeset: { timeout: 0 } }),
       signal: AbortSignal.timeout(10_000),
     });
-    // Refused: the job has ended, or has no lease any more.
+    // Refused: the job has ended, or has no lease.
     if (!revoked.ok && ![400, 404, 409].includes(revoked.status)) throw new Error(`the engine did not revoke the lease of job ${job.jobKey}: HTTP ${revoked.status}`);
   }
 }
