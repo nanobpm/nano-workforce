@@ -24,15 +24,16 @@ import {
 import { fileHotspotIssues, recordConflictObservation } from "./conflictHotspots.ts";
 import { resolveConvergedPrThreads, threadHealRoute } from "./convergedThreads.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
+import { convergedDraftVerdict, keepsDraftUntilConverged } from "./draftUntilConverged.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { holdForForkCiApproval } from "./forkPr.ts";
 import { messageSubscriptionOpen } from "./gatePasses.ts";
-import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry } from "./github.ts";
+import { cancelPendingAutoMerge, classifyMergeability, classifyPrLiveness, createIssue, dequeuePr, enqueueViaComment, ensureFreshHeadRun, type FreshHeadRunResult, fetchCommitFailingChecks, fetchDraftHold, fetchDraftTransitionCount, fetchLinkedCheckFailures, fetchMergeGroupFailures, fetchMergeQueueRemovals, fetchPrFiles, fetchPrMeta, fetchPrState, fetchTrialMergeAlone, fetchViewerLogin, findIssuesByMarker, markPullRequestReady, nativeMergeArmed, type PrState, reopenPullRequestWithRetry, withoutNonRequiredCancelled } from "./github.ts";
 import { listIssueComments } from "./issuePrLink.ts";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, hasOutstandingQueueEntry, outstandingQueueEntry, queueObservationGeneration, recordDequeued, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
 import { mergeLanes, readExclusions } from "./mergeExclusion.ts";
 import { type EvictionOutcome, evictAndRecordUnderLock, isManualRemovalVetoed, isMergeGroupPending, MANUAL_DEQUEUE_STATE, MERGE_GROUP_PENDING, pendingSkewRoute, recordManualRemoval, recordMergeGroupEviction, recordUnmetCondition, routedMergeState, routedRow, skewRouteOverride } from "./mergeGroupSkew.ts";
-import { draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocol, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
+import { DEFAULT_MERGE_PROTOCOL, draftPromotionReady, type FreshHeadRunAction, freshHeadRunAction, headRunPresenceCount, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, dequeuedMergeStatus, latestRemovalSince, type QueueRemovalEvent, type QueueRemovalKind } from "./mergeQueueRemoval.ts";
 import { type PrLaneDecision, planPrLane, taskDependencyDepths } from "./mergeTrain.ts";
 import { conflictingFilesAgainstBase } from "./mergeTreeCheck.ts";
@@ -41,11 +42,12 @@ import { firstPendingDependency, newOverlapPassCache, reconcileOverlapLeaders, r
 import { planTaskDeps, planTasks } from "./plan.ts";
 import { nativeArmProbeFor } from "./prProjection.ts";
 import { type PullRequest, prs, prsTracking, submitPr } from "./prSubmit.ts";
-import { retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
+import { headReviewConvergence, retryPendingRetirements, retryPendingRollbacks, terminatePrLoop } from "./prTermination.ts";
 import { evictFromLandingQueue } from "./queueEviction.ts";
 import { transitionWithReadinessWait } from "./readinessWait.ts";
 import { parkPrRunSharedHold, reacquireParkedPrRunLock } from "./repoLockStore.ts";
-import { ensureHeadReviewRequested } from "./reviewStage.ts";
+import { ensureHeadReviewRequested, readCurrentHead } from "./reviewStage.ts";
+import { serialSection } from "./serialTx.ts";
 import { MAX_MERGE_RETRIES, now, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
 
 
@@ -270,6 +272,54 @@ export async function promoteDraftUnlessHeld(
   return (await deps.markReady(repo, number).catch(() => false)) ? "promoted" : "unpromoted";
 }
 
+/** Issue #2051: the merge poller's step for a draft in a repo that keeps drafts until review converges.
+ * `"repoll"`: nothing to do or publish this pass. `"draft"`: the mark-ready was refused, so take the ordinary
+ * draft arm (which escalates). Anything else is the verdict to route while the PR stays a draft;
+ * `"review-findings"` is a head-current review whose summary still reports findings, for convergence.
+ * The human hold is read first and fails closed. The promotion is the ONE ready transition: it needs review
+ * converged on the current head. `recordPromotion` stops the fresh-head-run nudge from toggling the PR again
+ * while the CI run it started is still registering. It is written BEFORE the mutation, so a stop or a lost
+ * response in between can't lose it, and it is kept on a refusal: this step ignores it, so a PR that is still
+ * a draft is promoted on the next pass. Both writes are fenced: a pass whose run was superseded, or whose head
+ * moved, does neither and re-polls. The hold is read again right before the mutation, because a person can
+ * mark the PR ready and draft it again without moving its head. Deps are injectable for tests. */
+export async function routeConvergedDraft(
+  repo: string,
+  number: number,
+  st: PrState,
+  protocol: MergeProtocol,
+  deps: {
+    readDraftHold: DraftHoldReader;
+    review: () => ReturnType<typeof headReviewConvergence>;
+    askReview: () => Promise<unknown>;
+    /** Does this pass's run still own the PR, on the head it read? Re-read right before the mutation. */
+    stillCurrent: () => Promise<boolean>;
+    markReady: (repo: string, number: number, beforeMutate: () => Promise<boolean>) => Promise<boolean>;
+    /** Records the head, only while this run owns the row; `false` = it no longer does. */
+    recordPromotion: () => Promise<boolean>;
+  },
+): Promise<"repoll" | "draft" | "conflict" | "blocked" | "review-threads" | "review-findings"> {
+  if ((await deps.readDraftHold(repo, number)) !== false) return "repoll";
+  const next = convergedDraftVerdict(st, protocol);
+  if (next === "waiting") return "repoll";
+  if (next !== "promote") return next;
+  const review = await deps.review();
+  if (review === "findings") return "review-findings";
+  if (review !== "converged") {
+    if (review === "stale") await deps.askReview();
+    return "repoll";
+  }
+  let current = await deps.stillCurrent();
+  if (!current || !(await deps.recordPromotion())) return "repoll";
+  const beforeMutate = async (): Promise<boolean> =>
+    (current = await deps
+      .readDraftHold(repo, number)
+      .then(async (hold) => hold === false && (await deps.stillCurrent()))
+      .catch(() => false));
+  const marked = await deps.markReady(repo, number, beforeMutate).catch(() => false);
+  return marked || !current ? "repoll" : "draft";
+}
+
 /** Frugal-CI fresh-head-run self-heal, shared by the `"waiting"` and `"draft"` merge verdicts
  * (issue #454). Both verdicts feed the same {@link freshHeadRunAction} decision — when the repo's
  * merge protocol wants a fresh head run and this head has not been nudged yet, produce one
@@ -342,6 +392,31 @@ export async function runWaitingRemedies(
   }
 }
 
+/** Records a `fresh_head_run_head` value for a GitHub mutation this run is ABOUT to make, only while the run
+ * still owns a live row that wants the merge: one conditional write, so a replacement run never inherits a
+ * predecessor's intent. `false` = nothing written, so don't mutate. Queued, so it is committed before the
+ * mutation and can't be rolled back with another handler's suspended transaction. */
+async function recordOwnedMarker(data: DataLayer, prKey: string, owner: string | null, marker: string | null): Promise<boolean> {
+  const written = await serialSection(() =>
+    data
+      .open()
+      .exec(
+        `UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ? AND "status" = 'waiting_merge' AND "merge_requested" IS NOT 0`,
+        [marker, now(), prKey, owner],
+      ),
+  );
+  return written.changed > 0;
+}
+
+/** Moves OUR marker `from` on to `to`, whichever run owns the row now: the marker describes the PR, not the
+ * run, so a resubmission in between must neither keep a dead intent nor lose the proof that the app converted
+ * the PR. A row holding any other value (a replacement's own marker) is left alone. */
+async function replaceMarker(data: DataLayer, prKey: string, from: string, to: string | null): Promise<void> {
+  await serialSection(() =>
+    data.open().exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "fresh_head_run_head" IS ?`, [to, now(), prKey, from]),
+  );
+}
+
 export async function maybeEnsureFreshHeadRun(
   data: DataLayer,
   repo: string,
@@ -357,6 +432,10 @@ export async function maybeEnsureFreshHeadRun(
   reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) => reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
   /** A FRESH read of whether the PR is open, taken after the close intent is sampled (PR #1791 review). */
   readOpen: (repo: string, number: number) => Promise<boolean> = async (r, n) => classifyPrLiveness(await fetchPrState(r, n, process.env.GITHUB_TOKEN ?? "", { fresh: true })) === "open",
+  /** Issue #2051: is the PR still on `st`'s head and owned by this run? Checked before the toggle marker and
+   * right before the first GitHub mutation, so an unreviewed push never gets the CI run meant for `st`'s head.
+   * Not applied to the restore of the app's own convert, which puts back the state the PR was in. */
+  stillCurrent?: () => Promise<boolean>,
 ): Promise<boolean> {
   // APP-OWNED RESTORE INTENT (PR #1480 review): a draft toggle persists `toggle-pending:<head>` BEFORE
   // converting, so a convert whose mark-ready failed is reconciled on a later pass / after a restart —
@@ -398,7 +477,7 @@ export async function maybeEnsureFreshHeadRun(
         const count = pending.before === null ? null : await readTransitionCount(repo, number).catch(() => null);
         if (count === null) return false;
         if (count === pending.before) {
-          await prs(data).update(prKey, { fresh_head_run_head: null, updated_at: now() });
+          if (lastAction) await replaceMarker(data, prKey, lastAction, null);
           lastAction = null;
         } else {
           await recordRecoveredToggle(data, prKey, pendingHead);
@@ -442,6 +521,11 @@ export async function maybeEnsureFreshHeadRun(
     console.log(`[poller] ${verdict} -> fresh head run (ready) refused: draft is on a human hold -> ${prKey}`);
     return false;
   }
+  const beforeMutate = stillCurrent
+    ? async (): Promise<boolean> => (action !== "ready" || !st.isDraft || (await readDraftHold(repo, number)) === false) && (await stillCurrent())
+    : undefined;
+  const owner = pr.process_key ?? null;
+  let intentMarker: string | null = null;
   let toggleUnprovable = false;
   let onConverted: (() => Promise<void>) | undefined;
   let verifyConverted: (() => Promise<boolean | null>) | undefined;
@@ -454,10 +538,17 @@ export async function maybeEnsureFreshHeadRun(
       console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: draft transitions unreadable -> ${prKey}`);
     } else {
       const head = st.headRefOid;
-      await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before), updated_at: now() });
-      onConverted = async () => {
-        await prs(data).update(prKey, { fresh_head_run_head: togglePendingMarker(head, before, true), updated_at: now() });
-      };
+      if (stillCurrent && !(await stillCurrent())) {
+        console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: head or owner changed -> ${prKey}`);
+        return false;
+      }
+      const marker = togglePendingMarker(head, before);
+      if (!(await recordOwnedMarker(data, prKey, owner, marker))) {
+        console.log(`[poller] ${verdict} -> fresh head run (toggle) skipped: run no longer owns the PR -> ${prKey}`);
+        return false;
+      }
+      intentMarker = marker;
+      onConverted = () => replaceMarker(data, prKey, marker, togglePendingMarker(head, before, true));
       // The convert is ours only if it added exactly one transition to the pre-convert snapshot.
       // Unreadable → `null` (unknown, not disproven) so the convert evidence is still persisted.
       verifyConverted = async () => {
@@ -466,7 +557,7 @@ export async function maybeEnsureFreshHeadRun(
       };
     }
   }
-  const first = action === "reopen" ? false : toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted).catch((): FreshHeadRunResult => false);
+  const first = action === "reopen" ? false : toggleUnprovable ? false : await ensure(repo, number, action, onConverted, verifyConverted, undefined, undefined, undefined, beforeMutate).catch((): FreshHeadRunResult => false);
   if (first === "held") {
     // The PR was already draft (or the convert could not be proven ours): a person may be holding it.
     // Never un-draft or reopen it. Closer-look fix: "held" also covers an unreadable/ambiguous gh failure
@@ -487,7 +578,6 @@ export async function maybeEnsureFreshHeadRun(
   // The generation of THIS close attempt (PR #1791 review): a fresh one per attempt, so a same-head retry's
   // intent is never confirmed, settled or reopened on by an earlier attempt's late cleanup.
   let requestId: string | undefined;
-  const owner = pr.process_key ?? null;
   // With no head SHA there is no intent to record, so the destructive close is vetoed outright. A run that
   // lost the row, or is no longer live, vetoes too (checked in the same statement as the intent write).
   const onClosing = !reopenHeadNow
@@ -495,6 +585,7 @@ export async function maybeEnsureFreshHeadRun(
         throw new Error(`reopen refused: no head SHA to record recovery evidence for ${prKey}`);
       }
     : async () => {
+        if (stillCurrent && !(await stillCurrent())) throw new Error(`reopen refused: head or owner of ${prKey} changed`);
         requestId = newCloseRequestId();
         const requested = await requestClose(data, prKey, reopenHeadNow, { owner, requireLiveOwner: LIVE_OWNER, requestId });
         if (!requested) throw new Error(`close intent not recorded: run no longer owns ${prKey}, is no longer live, or another close is pending`);
@@ -545,25 +636,25 @@ export async function maybeEnsureFreshHeadRun(
     return false;
   }
   const ok = result === true;
+  const restoreMarker = async (): Promise<void> => {
+    if (intentMarker !== null) await replaceMarker(data, prKey, intentMarker, lastAction ?? null).catch(() => undefined);
+  };
   // A failed close+reopen keeps its intent (the close may have landed on a timeout).
   if (st.headRefOid && ok && applied === "reopen" && closingStarted && reopenHeadNow) {
     // Settle this operation's intent (either phase) and record the head the nudge ran for.
     // Recorded and settled together, head first (PR #1791 review), bound to this attempt's generation.
     await completeNudge(data, prKey, reopenHeadNow, ["close-requested", "closed-observed"], requestId);
   } else if (st.headRefOid && !ok && action === "toggle" && applied === "reopen" && !closingStarted) {
-    // The reopen fallback never started closing (refused, or VETOED because a resubmission took the row). Restore the pre-toggle value only while this run still owns the row —
-    // never overwrite a replacement's recovery marker.
-    await data
-      .open()
-      .exec(`UPDATE "pull_requests" SET "fresh_head_run_head" = ?, "updated_at" = ? WHERE "pr_key" = ? AND "process_key" IS ?`, [lastAction ?? null, now(), prKey, owner])
-      .catch(() => undefined);
+    // The reopen fallback never started closing (refused, or VETOED because a resubmission took the row). Restore the
+    // pre-toggle value over our own intent only, never over a replacement's recovery marker.
+    await restoreMarker();
   } else if (st.headRefOid && ok) {
     // A completed toggle/ready nudge supersedes any older close attempt (PR #1791 review), so that attempt's
     // delayed confirmation can never resurrect an intent that would overwrite this head.
     await recordRecoveredToggle(data, prKey, st.headRefOid);
   } else if (st.headRefOid && action === "toggle" && applied !== "reopen" && !closingStarted) {
     // A refused toggle (nothing converted) clears the pending intent.
-    await prs(data).update(prKey, { fresh_head_run_head: lastAction ?? null, updated_at: now() });
+    await restoreMarker();
   }
   console.log(`[poller] ${verdict} -> fresh head run (${applied}) ${ok ? "requested" : "skipped"} -> ${prKey}`);
   return ok;
@@ -980,7 +1071,7 @@ export async function pollMerges(
       // `required_conversation_resolution`) surface as the `review-threads` verdict below instead
       // of polling as "waiting" until the mergeable-wait timer escalates the misleading
       // "mergeability never settled". One extra GraphQL read per pass per waiting PR.
-      const st = await fetchPrState(repo, number, token, { withReviewThreads: true });
+      let st = await fetchPrState(repo, number, token, { withReviewThreads: true });
       if (st === null) continue; // no transport → skip this PR (others may still advance)
       // Out-of-band terminal (merged/closed) → the shared pre-check publishes `merge-ready {ready}`,
       // routing through `gw-mergeable → attempt-merge` whose idempotent already-merged check completes
@@ -1051,8 +1142,12 @@ export async function pollMerges(
       // Load the repo's merge protocol ONCE per PR iteration and pass it into the classifier so the
       // protocol-aware backstop (#392) can gate a red DECLARED-required check even when GitHub reports
       // the PR as UNSTABLE. The same handle is reused by the frugal-CI fresh-head-run branch below.
-      const protocol = await withGithubRequiredChecks(await loadMergeProtocol(repo, token).catch(() => null), repo, token);
-      const verdict = classifyMergeability(st, protocol ?? undefined);
+      const policy = await loadMergeProtocolChecked(repo, token).catch(() => null);
+      // An unreadable descriptor gates like the default one, but proves no check optional (issue #2064).
+      const protocol = (await withGithubRequiredChecks(policy, repo, token)) ?? DEFAULT_MERGE_PROTOCOL;
+      // Issue #2064: the `merge-ready` payload must not list a cancelled check that is not required.
+      st = withoutNonRequiredCancelled(st, protocol);
+      let verdict = classifyMergeability(st, protocol);
       // Issue #1465: a person's pending queue removal takes precedence over EVERY mergeability-specific
       // remedy (branch update, fix-ci, rebase, waiting) — escalate, never act behind them. Check-failure
       // routes stay `ready`-only (below).
@@ -1086,6 +1181,51 @@ export async function pollMerges(
           }
         }
       }
+      // Issue #2051: an unreadable policy may be an opted-in one, so neither promote a draft nor land on
+      // checks that may be draft-era. The next pass reads it again; the stall probe bounds the wait.
+      if (policy === null && (verdict === "draft" || verdict === "ready")) {
+        console.warn(`[poller] merge protocol unreadable -> holding ${verdict} -> ${prKey}`);
+        continue;
+      }
+      // Issue #2051: a repo that keeps drafts until review converges promotes on review state, not on the
+      // draft-era checks. A pending app-owned toggle keeps the ordinary arm, which proves and restores it.
+      const draftPolicy = keepsDraftUntilConverged(protocol) ? protocol : null;
+      const headReview = () => headReviewConvergence(data, prKey, repo, Number(number), token, st.headRefOid);
+      // GitHub mutations are fenced on the CAPTURED owner: a pass superseded mid-way (cancelled,
+      // resubmitted, merge intent withdrawn) must not act with app credentials.
+      const capturedOwner = pr.process_key;
+      const stillOwns = async (): Promise<boolean> => {
+        const row = await prs(data).get(prKey);
+        if (row?.status !== "waiting_merge" || row.merge_requested === 0 || row.process_key !== capturedOwner) return false;
+        const tracked = await prsTracking(data).get(prKey);
+        return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
+      };
+      const stillCurrent = async (): Promise<boolean> =>
+        st.headRefOid !== null && (await readCurrentHead(repo, Number(number), token).catch(() => null)) === st.headRefOid && (await stillOwns());
+      const FINDINGS_HANDOFF = "head-current review reports open findings";
+      if (draftPolicy && verdict === "draft" && !hasPendingToggle(draftPolicy, pr.fresh_head_run_head)) {
+        const routed = await routeConvergedDraft(repo, Number(number), st, draftPolicy, {
+          readDraftHold: (r, n) => fetchDraftHold(r, n, token),
+          review: headReview,
+          askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
+          stillCurrent,
+          markReady: (r, n, beforeMutate) => markPullRequestReady(r, n, token, undefined, beforeMutate),
+          recordPromotion: async () => {
+            // A `reopen` repo starts CI by close+reopen only, so its nudge must stay available.
+            if (draftPolicy.freshHeadRun === "reopen") return true;
+            return await recordOwnedMarker(data, prKey, capturedOwner ?? null, st.headRefOid);
+          },
+        });
+        console.log(`[poller] draft until converged -> ${routed} -> ${prKey}`);
+        if (routed === "repoll") continue;
+        if (routed === "review-findings") {
+          await handoffWaitingMergeToConvergence(data, engine, pr, FINDINGS_HANDOFF);
+          continue;
+        }
+        verdict = routed;
+      }
+      // Open threads mean another push, so don't wait for (or start) a CI run on this head first.
+      if (draftPolicy && verdict === "waiting" && st.unresolvedThreads > 0) verdict = "review-threads";
       if (verdict === "draft") {
         // A draft PR is never landable — GitHub refuses the merge outright (issue #454). Three
         // remedies, in order: (1) PROMOTE-AFTER-VALIDATION — a draft that has already passed every
@@ -1113,16 +1253,22 @@ export async function pollMerges(
         // exactly how camunda-schema-bundler#67 was merged out from under its operator.
         // One timeline read per pass, shared by the promotion and the fresh-head-run self-heal.
         let holdRead: Promise<boolean | null> | null = null;
-        const readDraftHold: DraftHoldReader = (r, n) => (holdRead ??= fetchDraftHold(r, n, token));
+        // Issue #2051: an opted-in repo reads it again before each mutation, so a hold set mid-pass counts.
+        const readDraftHold: DraftHoldReader = (r, n) => {
+          if (draftPolicy) return fetchDraftHold(r, n, token);
+          holdRead ??= fetchDraftHold(r, n, token);
+          return holdRead;
+        };
+        const mayMarkReady = async (): Promise<boolean> => (await readDraftHold(repo, Number(number))) === false && (await stillCurrent());
         const promotion = await promoteDraftUnlessHeld(repo, Number(number), st, protocol ?? undefined, {
           readDraftHold,
-          markReady: (r, n) => markPullRequestReady(r, n, token),
+          markReady: (r, n) => markPullRequestReady(r, n, token, undefined, draftPolicy ? mayMarkReady : undefined),
           // Any app-owned pending toggle (even one recorded on an OLDER head, issue #1594) may bypass
           // the hold; `maybeEnsureFreshHeadRun` validates ownership via the transition-count snapshot.
           reconcilePendingToggle: async () =>
             hasPendingToggle(protocol, pr.fresh_head_run_head) &&
             protocol !== null &&
-            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))),
+            (await maybeEnsureFreshHeadRun(data, repo, Number(number), prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token), undefined, undefined, draftPolicy ? stillCurrent : undefined)),
         });
         if (promotion === "held") {
           console.log(`[poller] draft is on a human hold (converted to draft) -> not promoting, not merging -> ${prKey}`);
@@ -1144,7 +1290,7 @@ export async function pollMerges(
         // Not validated, or promotion refused (missing permission / repo policy) — fall through to the
         // actionable escalation rather than looping forever.
         if (protocol) {
-          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token))) {
+          if (await maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, readDraftHold, (r, n) => fetchDraftTransitionCount(r, n, token), undefined, undefined, draftPolicy ? stillCurrent : undefined)) {
             continue; // re-poll: the mark-ready both un-drafts the PR and produces the required run
           }
         }
@@ -1177,9 +1323,16 @@ export async function pollMerges(
         // flip, so every landing gate still runs on the next normal verdict.
         // The CI self-heal runs FIRST and the review ask is isolated (issue #1478): a failing review
         // request must never starve the head run that the required checks are waiting on.
+        // Issue #2051: an opted-in repo starts CI only on a head whose review has converged; summary-only
+        // findings (no thread to route on) go back to convergence instead.
+        const review = draftPolicy ? await headReview() : null;
+        if (review === "findings") {
+          await handoffWaitingMergeToConvergence(data, engine, pr, FINDINGS_HANDOFF);
+          continue;
+        }
         await runWaitingRemedies(prKey, {
-          nudgeCi: protocol
-            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token))
+          nudgeCi: protocol && (review === null || review === "converged")
+            ? () => maybeEnsureFreshHeadRun(data, repo, number, prKey, protocol, verdict, st, pr, ensureFreshHeadRun, (r, n) => fetchDraftHold(r, n, token), (r, n) => fetchDraftTransitionCount(r, n, token), undefined, undefined, draftPolicy ? stillCurrent : undefined)
             : null,
           askReview: () => ensureHeadReviewRequested(data, prKey, repo, number, token),
         });
@@ -1190,15 +1343,7 @@ export async function pollMerges(
         // before handing back. If no unresolved thread remains (resolved by us OR by anyone since the
         // mergeability probe), re-poll next pass instead of re-entering convergence; threads with no
         // recorded disposition still hand off below.
-        // Every mutation is fenced on the CAPTURED owner: a pass superseded mid-loop (cancelled,
-        // resubmitted, merge intent withdrawn) must not resolve conversations with app credentials.
-        const capturedOwner = pr.process_key;
-        const stillOwns = async (): Promise<boolean> => {
-          const row = await prs(data).get(prKey);
-          if (row?.status !== "waiting_merge" || row.merge_requested === 0 || row.process_key !== capturedOwner) return false;
-          const tracked = await prsTracking(data).get(prKey);
-          return !(tracked && TERMINAL_STATUSES.includes(tracked.derived_status));
-        };
+        // Every mutation is fenced on the captured owner (`stillOwns`).
         // A transient GitHub failure re-polls next pass instead of handing off (issue #1661).
         if ((await threadHealRoute(() => resolveConvergedPrThreads(repo, number, token, stillOwns))) === "repoll") continue;
         // BLOCKED by unresolved review threads with every check green (issue #921): the threads are

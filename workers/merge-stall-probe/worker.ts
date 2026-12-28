@@ -18,7 +18,8 @@
 // re-arming forever: once exhausted, `gw-merge-stall` routes to human escalation instead.
 import type { AppJobHandler, DataLayer, EngineClient } from "@nanobpm/urban";
 import { isBehindBaseUpdatePending } from "../../app/behindBaseRemedy.ts";
-import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, type Mergeability, outstandingRequiredChecks, type PrState } from "../../app/github.ts";
+import { keepsDraftUntilConverged } from "../../app/draftUntilConverged.ts";
+import { classifyMergeability, classifyPrLiveness, fetchPrState, type GithubRequiredCheck, type Mergeability, outstandingRequiredChecks, type PrState, withoutNonRequiredCancelled } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { DEFAULT_CHECKS_PENDING_TIMEOUT } from "../../app/mergeableWait.ts";
 import { MANUAL_DEQUEUE_STATE, replayableSkewRoute, routedMergeState, routedRow } from "../../app/mergeGroupSkew.ts";
@@ -228,8 +229,8 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
   // classified by its real cause (issue #921) — unresolved review threads surface as the
   // `review-threads` verdict and route to their own arm instead of re-polling until the budget
   // exhausts into the misleading "mergeability never settled" escalation.
-  const st = await deps.readState(repo, prNumber, token).catch(() => null);
-  if (st === null) {
+  const observed = await deps.readState(repo, prNumber, token).catch(() => null);
+  if (observed === null) {
     // Explicitly clear `updatePending` (PR #953 review): a failed/null read returns `waiting`
     // WITHOUT recomputing the hold, and an omitted field would leave any earlier `true` standing —
     // `gw-merge-stall` would then keep bypassing the stall cap on the stale flag even after the
@@ -237,6 +238,7 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     // bounded hold into an indefinite re-poll.
     return { mergeState: "waiting", updatePending: false, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(null, "waiting", [], true) };
   }
+  let st: PrState = observed;
   // Issue #951: re-read PR liveness BEFORE any verdict. A PR that already MERGED (e.g. a human
   // queued it while the loop waited) or was CLOSED must never reach an escalation: surface `ready`,
   // which `gw-merge-stall` always routes (even past the stall budget) to `attempt-merge`, whose
@@ -274,6 +276,8 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
     return { mergeState: "waiting", updatePending: true, failingChecks: 0, failingChecksList: "", reviewThreads: -1, pendingChecks: 0, ...account(st.headRefOid || null, "waiting", [], false, true) };
   }
   const protocol = await deps.readProtocol(repo, token).catch(() => null);
+  // Issue #2064: as in the poller, neither the verdict nor the fix-ci payload sees a non-required cancellation.
+  st = withoutNonRequiredCancelled(st, protocol);
   let mergeState: Mergeability | typeof MANUAL_DEQUEUE_STATE = classifyMergeability(st, protocol ?? undefined);
 
   // Issue #951 review: a `blocked` verdict on the OLD head while an accepted update-branch is still
@@ -328,6 +332,15 @@ export function makeHandler(deps: StallProbeDeps): AppJobHandler<In, Out> {
       mergeState = "waiting";
       toggleDeferred = true;
     }
+  }
+
+  // Issue #2051: in a repo that keeps drafts until review converges, the poller promotes (or routes) this
+  // draft. Defer to it as an ordinary stall round, so a draft that never moves still escalates. An unreadable
+  // policy may be an opted-in one: hold a `ready` verdict too, as the poller does, because the checks behind it
+  // may be draft-era and `pr.merge` does not judge them again.
+  if ((mergeState === "draft" && keepsDraftUntilConverged(protocol)) || (protocol === null && (mergeState === "draft" || mergeState === "ready"))) {
+    mergeState = "waiting";
+    toggleDeferred = true;
   }
 
   let updatePending = false;

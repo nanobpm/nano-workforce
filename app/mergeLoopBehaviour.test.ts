@@ -29,6 +29,7 @@
 // terminates the whole instance (it stays at the root, not inside a sub-process).
 import { after, test } from "node:test";
 import type { PrState } from "./github.ts";
+import { DEFAULT_MERGE_PROTOCOL } from "./mergeProtocol.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
 import { makeHandler as makeRebaseFailure } from "../workers/rebase-failure/worker.ts";
 import { assert, assertEquals, assertStringIncludes } from "#test-assert";
@@ -2260,7 +2261,7 @@ function pendingState(head: string, pending: string[]): PrState {
 function realProbe(clock: { ms: number }, read: () => PrState): Responder {
   const handler = makeStallProbe({
     readState: () => Promise.resolve(read()),
-    readProtocol: () => Promise.resolve(null),
+    readProtocol: () => Promise.resolve(DEFAULT_MERGE_PROTOCOL), // null would mean unreadable
     isUpdatePending: () => false,
     recordConflict: () => {},
     now: () => clock.ms,

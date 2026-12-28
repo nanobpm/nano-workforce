@@ -12,6 +12,7 @@ import { accountStall, makeHandler, readStallProtocol } from "./worker.ts";
 
 function state(over: Partial<PrState>): PrState {
   return {
+    baseRefName: "main",
     merged: false,
     state: "open",
     mergeStateStatus: "BLOCKED",
@@ -518,4 +519,32 @@ test("a DIRTY head is recorded even when the repo-lock reacquire fails (PR #1506
   const out = (await probe({ variables: { prKey: "o/r#1", repo: "o/r", prNumber: 1 } } as any, { log: noopLog(), data: {}, engine: null } as any)) as Record<string, unknown>;
   assertEquals(out.mergeState, "waiting");
   assertEquals(calls, [["o/r", 1, "h9"]]);
+});
+
+test("merge-stall-probe: a draft kept until review converges defers to the poller (issue #2051)", async () => {
+  const draft = state({ isDraft: true });
+  assertEquals((await run(draft, MERGIFY)).mergeState, "draft");
+  assertEquals((await run(draft, { ...MERGIFY, draftUntilConverged: true })).mergeState, "waiting");
+});
+
+test("merge-stall-probe: an unreadable policy holds `ready` and `draft` on the bounded stall budget (issue #2051)", async () => {
+  const clean = state({ mergeStateStatus: "CLEAN" });
+  for (const st of [clean, state({ isDraft: true })]) {
+    const out = await run(st, null);
+    assertEquals([out.mergeState, out.stallRoundsNext, out.pendingHold], ["waiting", 1, false]);
+  }
+  assertEquals((await run(clean, DEFAULT_MERGE_PROTOCOL)).mergeState, "ready");
+});
+
+test("merge-stall-probe: a cancelled non-required check never dispatches fix-ci nor is published as failing (#2064)", async () => {
+  const cancelled = { checkGateConclusions: { build: ["SUCCESS"], upgrade: ["CANCELLED"] }, presentCheckNames: ["build", "upgrade"], failingChecks: 1, failingCheckNames: ["upgrade"] };
+  const ghMerge: MergeProtocol = { ...MERGIFY, land: { method: "gh-merge" }, knownRequiredChecks: ["build"], knownRequiredChecksBranch: "main" };
+  const out = await run(state(cancelled), ghMerge);
+  assertEquals(out.mergeState, "waiting");
+  assertEquals(out.failingChecks, 0);
+  assertEquals(out.failingChecksList, "");
+  // Beside a real required failure, only the real one is published.
+  const red = await run(state({ ...cancelled, checkGateConclusions: { build: ["FAILURE"], upgrade: ["CANCELLED"] }, failingChecks: 2, failingCheckNames: ["build", "upgrade"] }), ghMerge);
+  assertEquals(red.mergeState, "blocked");
+  assertEquals(red.failingChecksList, "build");
 });

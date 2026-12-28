@@ -728,3 +728,42 @@ test("record-wave skips the trial when fewer than two green heads remain (issue 
   assertEquals(out.trialMergeSkipReason, "red-required-checks");
   assertEquals((out.waveOpenHeads as { prNumber: number }[]).map((h) => h.prNumber), [1]);
 });
+
+// Issue #2064: a cancelled check that is provably not required keeps no head out of the trial, and each
+// head is judged by its OWN repo's policy.
+async function runCancelledWave(repos: string[], unreadable: string[] = []) {
+  const restore = installGithubStub("gh-merge");
+  const stub = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const json = (v: unknown) => Promise.resolve(new Response(JSON.stringify(v)));
+    if (/\/repos\/[^/]+\/[^/]+$/.test(url)) return json({ default_branch: "main" });
+    if (url.includes("/rules/branches/main")) return unreadable.some((r) => url.includes(`/${r}/`)) ? Promise.resolve(new Response("no", { status: 403 })) : json([]);
+    if (url.endsWith("/branches/main")) return json({ protection: { enabled: false } });
+    return stub(input, init);
+  }) as typeof fetch;
+  try {
+    const rows: Row[] = repos.map((_, i) => ({ id: i + 1, plan_key: "owner/repo#2064", task_id: `t${i}`, status: "pending", wave: 0 }));
+    const { app } = fakeApp(rows);
+    const cancelled: PrState = { ...headState(true), checkGateConclusions: { build: ["CANCELLED"] }, baseRefName: "main" };
+    const out = await makeHandler({ fetchHeadState: () => Promise.resolve(cancelled) })({
+      variables: {
+        planKey: "owner/repo#2064",
+        currentWave: 0,
+        waveCount: 1,
+        waveTasks: repos.map((_, i) => ({ id: `t${i}` })),
+        waveResults: repos.map((r, i) => ({ status: "opened", pr: `${r}#${i + 1}` })),
+      },
+    } as any, app as any) as Record<string, unknown>;
+    return [out.waveOpenHeads, out.trialMergeRedHeads].map((hs) => ((hs ?? []) as { prNumber: number }[]).map((h) => h.prNumber));
+  } finally {
+    globalThis.fetch = stub;
+    restore();
+  }
+}
+
+test("record-wave keeps a head whose only red check is a cancelled non-required one in the trial (#2064)", async () => {
+  assertEquals(await runCancelledWave(["owner/optional", "owner/optional"]), [[1, 2], []]);
+  assertEquals(await runCancelledWave(["owner/unknown", "owner/unknown"], ["owner/unknown"]), [[], [1, 2]]);
+  assertEquals(await runCancelledWave(["owner/mixed-a", "owner/mixed-b", "owner/mixed-a"], ["owner/mixed-b"]), [[1, 3], [2]]);
+});

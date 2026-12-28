@@ -53,6 +53,7 @@ import {
 } from "../../app/baseGuard.ts";
 import { loadStewardGrants } from "../../app/closerLookSteward.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
+import { keepsDraftUntilConverged } from "../../app/draftUntilConverged.ts";
 import { findPostedCommand, parseRetryAt, postEnqueueCommentWithRetry, retryAtToken } from "../../app/enqueueComment.ts";
 import { redact } from "../../app/friction.ts";
 import {
@@ -78,6 +79,7 @@ import {
   reopenPullRequestWithRetry,
   reviewVerdictExcerpt,
   updatePrBase,
+  withoutNonRequiredCancelled,
 } from "../../app/github.ts";
 import { retryingGithubWorker, withGithubCancel } from "../../app/githubTransient.ts";
 import {
@@ -87,7 +89,7 @@ import {
   assessmentFixCompletionId,
   assessmentFixCompletionToken,
   assessmentQuestion,
-  auditRowCoversReview,
+  auditRecordsAcceptance,
   classifyAssessmentAnswer,
   completionStillHumanAccepted,
   HUMAN_ASSESSMENT_OUTCOME,
@@ -102,7 +104,7 @@ import {
 } from "../../app/humanAssessment.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { NATIVE_RESERVATION_KEPT_PREFIX, NATIVE_RESERVATION_PREFIX, recordMergedOnce, recordUnlessRepeat } from "../../app/mergeAudit.ts";
-import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol } from "../../app/mergeProtocol.ts";
+import { classifyMergeLanding, DEFAULT_MERGE_PROTOCOL, loadMergeProtocolChecked, type MergeProtocol, withGithubRequiredChecks } from "../../app/mergeProtocol.ts";
 import { awaitMergifyEnqueue, classifyMergifyEnqueue, MERGIFY_ENQUEUE_CONFIRM_TIMEOUT_MS, type MergifyQueueState, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 
 /** The posted command's comment id recorded in an `enqueue-posted` audit detail, if any. */
@@ -763,15 +765,9 @@ export function makeHandler(deps: {
     // assessment (it is no longer the newest row). A new head needs a new decision.
     // A STEWARD acceptance is never cached: its authority is a live, revertible grant, so each landing
     // retry re-derives it below against `loadStewardGrants` (review r4958641250).
-    const acceptedBefore = prior.some(
-      (r) =>
-        String(r.outcome ?? "") === "assessment-accepted" &&
-        String(r.method ?? "") !== "steward-assessment" &&
-        parseReviewHead(typeof r.detail === "string" ? r.detail : null) === headTrimmed &&
-        // Issues #1994, #2045: an assessor / auto-accept acceptance binds to the exact review body it was
-        // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
-        auditRowCoversReview(String(r.method ?? ""), String(r.detail ?? ""), backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed)),
-    );
+    // Issues #1994, #2045: an assessor / auto-accept acceptance also binds to the exact review body it was
+    // decided on, so a newer, different closer-look review on the same commit is not cleared by it.
+    const acceptedBefore = auditRecordsAcceptance(prior, headTrimmed, backstopReview.body, comments !== null && isAssessmentAccepted(comments, headTrimmed));
     if (decision === "fix" && replayFix) {
       return { mergeStatus: "review-findings", assessmentAnswer: String(answer).trim() };
     }
@@ -1117,6 +1113,19 @@ export function makeHandler(deps: {
       const detail = `could not read the repo merge protocol within ${lockIoMs} ms; retrying`;
       await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "protocol", detail, at: now });
       return { mergeStatus: "retry", mergeCooldown: false };
+    }
+    // Issue #2051: `merge-ready` carries no SHA, so in an opted-in repo the post-ready CI verdict is judged again
+    // on the head this job lands. A reviewed head pushed since that verdict may have draft-era runs only.
+    if (keepsDraftUntilConverged(protocol)) {
+      const [state, gate] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => (deps.readPrState ? deps.readPrState(repo, prNumber) : fetchPrState(repo, prNumber, token, { fresh: true, withReviewThreads: true }))), lockIoMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), lockIoMs),
+      ]);
+      if (!headCiGreen(state, verifiedHead ?? "", gate)) {
+        const detail = `CI started after the PR was marked ready is not verified green on this head; re-checking before landing ${reviewHeadToken(verifiedHead ?? "")}`;
+        await app.data.table("merges", "id").insert({ pr_key: prKey, outcome: "retry", method: "post-ready-ci", detail, at: now });
+        return { mergeStatus: "retry", mergeCooldown: false };
+      }
     }
     const method = protocol.land.method;
 
@@ -1622,6 +1631,15 @@ export function makeHandler(deps: {
     // `"merged" | "queued" | "blocked" | "retry"` union becomes a compile error here rather
     // than silently falling through to the "blocked" branch.
     const docHint = protocol?.doc ? ` See the repo's merge protocol (${protocol.doc}).` : "";
+    // Issue #2064: a cancelled check that is not required must not turn the refusal into a CI-fix round.
+    // The two reads share one budget; without proof every cancelled check still counts as failing.
+    const readLandTimeChecks = async (): Promise<PrState | null> => {
+      const [st, completed] = await Promise.all([
+        boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs),
+        boundedRead((signal) => withGithubCancel(signal, () => withGithubRequiredChecks(protocol, repo, token)), holdBudgetMs),
+      ]);
+      return st === null ? null : withoutNonRequiredCancelled(st, completed);
+    };
     return await matchTags(tag(outcome, { detail }), {
       queued: async () => {
         await app.data.table("pull_requests", "pr_key").update(prKey, {
@@ -1637,9 +1655,7 @@ export function makeHandler(deps: {
       retry: async () => ({ mergeStatus: "retry", mergeCooldown: cooldown }),
       // blocked → hand the escalation machinery a concrete question.
       blocked: async (o) => {
-        const landChecks = checksRefusal
-          ? await boundedRead((signal) => withGithubCancel(signal, () => readPrState(repo, prNumber)), holdBudgetMs)
-          : null;
+        const landChecks = checksRefusal ? await readLandTimeChecks() : null;
         // PR #2056 review: a check re-run queued between the ready verdict and the refusal is CI still
         // running, not a human decision — re-enter the bounded retry gate instead of escalating.
         if (landTimeAwaitingRerun(landChecks, verifiedHead)) return { mergeStatus: "retry", mergeCooldown: cooldown };

@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import type { IssueComment } from "./issuePrLink.ts";
 import { ASSESSMENT_ACCEPT_LINE_RE, AUTO_ACCEPT_NOTE_MARKER, hasAgentAttributionLine, isBotLogin, isTrustedAuthor, markdownProseLines } from "./operatorFeedback.ts";
-import { HUMAN_ASSESSMENT_WAIT_OUTCOME } from "./reviewWait.ts";
+import { HUMAN_ASSESSMENT_WAIT_OUTCOME, parseReviewHead } from "./reviewWait.ts";
 import { PR_WAIT_ANSWER_ELEMENT } from "./userTasks.ts";
 
 /** The open-finding label `parseReviewOpenFindings` emits for the 🔵 verdict (app/github.ts). */
@@ -54,6 +54,22 @@ export function auditRowCoversReview(method: string, detail: string, reviewBody:
   }
   if (!Object.hasOwn(REVIEW_BOUND_LABEL, method)) return true;
   return detail.trimEnd().endsWith(reviewBodyToken(reviewBodyHash(reviewBody)));
+}
+
+/** Pure: does a merge-audit row already record an acceptance of `reviewBody` on `head`? THE one rule for the
+ *  merge backstop and the draft-promotion check (issue #2051). A steward's row never counts: its grant is live
+ *  and must be re-read (`loadStewardGrants`). Every other row counts as `auditRowCoversReview` decides. */
+export function auditRecordsAcceptance(rows: readonly Record<string, unknown>[], head: string, reviewBody: string, legacyHumanConfirmed = false): boolean {
+  return rows.some((r) => {
+    const method = String(r.method ?? "");
+    const detail = typeof r.detail === "string" ? r.detail : "";
+    return (
+      String(r.outcome ?? "") === "assessment-accepted" &&
+      method !== "steward-assessment" &&
+      parseReviewHead(detail) === head &&
+      auditRowCoversReview(method, detail, reviewBody, legacyHumanConfirmed)
+    );
+  });
 }
 
 /** The token ending every `human-assessment` acceptance row written since issue #2045: the row records a

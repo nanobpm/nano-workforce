@@ -14,8 +14,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
+import { type AwaitedGate, mergeGateState, missingPostReadyChecks, splitAtReady } from "./draftUntilConverged.ts";
 import type { EnqueuePostAttempt } from "./enqueueComment.ts";
 import { githubHttpClientEnabled, sharedGithubHttpClient } from "./githubHttpClient.ts";
+import { appCanMeetRequirement, GITHUB_PASSING_CONCLUSIONS, requiredGateConclusions } from "./githubRequiredChecks.ts";
 import { classifyGithubError, GithubReadError, githubCancelSignal, githubDeadlineMs, githubFetch, githubHttpError, githubHttpErrorFrom, isReadOnlyGhCommand, recordGithubQuota, recordGithubQuotaFromRateLimit, retryAtFromHeaders, retryTransientGithub, scopedReadRetry, type TransientRetryOpts, throwOnGraphqlErrors } from "./githubTransient.ts";
 import { attributedSite, ghCommandClass, ghCommandPool, graphqlCostOfText, isRateLimited, recordGithubCall, requireSite, withRateLimitCost } from "./githubUsage.ts";
 import { isAmbiguousMergeSignal, isConfirmedMerged, isMergedOnGitHub } from "./mergedTruth.ts";
@@ -29,7 +31,7 @@ import type { FreshHeadRunAction, MergeProtocol } from "./mergeProtocol.ts";
 import type { QueueRemovalEvent } from "./mergeQueueRemoval.ts";
 import { isTrustedAuthor } from "./operatorFeedback.ts";
 import { parsePr } from "./prParse.ts";
-import { fetchPrSnapshot, type GraphqlPost, type PrRef, type PrSnapshot, PrSnapshotStore, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
+import { fetchPrSnapshot, type GraphqlPost, LAST_READY_FIELD, type PrRef, type PrSnapshot, PrSnapshotStore, parseLastReadyAt, type RefreshStats, refreshPrSnapshots } from "./prSnapshot.ts";
 import { normalizePrTitle } from "./prTitle.ts";
 import { isNitBody, isReviewGuideDeclineBody } from "./reviewGuide.ts";
 import { isScopeLimitBody, type ReviewFinding, type ReviewFindingHistory } from "./roundChurn.ts";
@@ -1779,6 +1781,9 @@ export interface PrState {
   /** Issue #2055: checks with a red result the newest workflow run decided
    * ({@link decidedFailingCheckNames}). No same-named green run may answer for them. */
   decidedFailingCheckNames?: string[];
+  /** Issue #2064: the PR's base branch (`null`/absent when unread). A cancelled check is only ever
+   * ignored when it equals the branch whose policy was read ({@link MergeProtocol.knownRequiredChecksBranch}). */
+  baseRefName?: string | null;
   /** Whether the PR is a draft (a fresh head run is produced by marking it ready, not reopen). */
   isDraft: boolean;
   /** Current head commit. Used to scope one-shot merge-protocol nudges to a landing attempt. */
@@ -1813,7 +1818,17 @@ export interface PrState {
    * open, and those threads are REVIEW FINDINGS the convergence loop can act on — not a human
    * problem (issue #921). */
   unresolvedThreads: number;
+  /** Issue #2051: the same check fields derived from the runs triggered since the PR was last marked ready,
+   * plus the gates still awaiting such a run and the checks its own CI has reported on this head. Consumed only through `mergeGateState`, for a repo that
+   * opted in to `draftUntilConverged`. Absent = the ready transition is unread (always so in token mode). */
+  postReadyChecks?: HeadCheckFields & { awaitedGates: AwaitedGate[]; headRunNames: string[] };
 }
+
+/** The per-check fields {@link headCheckFields} derives from one rollup. */
+export type HeadCheckFields = Pick<
+  PrState,
+  "failingChecks" | "failingCheckNames" | "totalChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions" | "checkGateApps" | "awaitingRerunCheckNames" | "decidedFailingCheckNames"
+>;
 
 /** Map GitHub's REST `mergeable_state` (lower-case) onto the GraphQL `mergeStateStatus`
  * vocabulary the classifier speaks, so both transports feed one code path. */
@@ -1857,6 +1872,8 @@ interface RollupEntry {
    * protection can pin a required check to one app, so another app's same-named run neither
    * satisfies nor blocks it. Absent on StatusContext entries and un-enriched payloads. */
   appId?: number;
+  /** Issue #2051: when the run was triggered (`checkSuite.createdAt`), stamped with `event`. */
+  suiteCreatedAt?: string;
   /** Issue #2055: the workflow run's own number and attempt (GraphQL `WorkflowRun.runNumber` /
    * `runAttempt`), the ONLY order between runs of one workflow; absent = unknown order. */
   runNumber?: number;
@@ -1871,6 +1888,29 @@ interface RollupEntry {
   awaitingRerun?: true;
   /** Set by {@link decideByNewestRun} on every entry it keeps: this result is final for its gate. */
   decidedByRun?: true;
+}
+
+/** Derive every per-check {@link PrState} field from one rollup. */
+function headCheckFields(rollup: RollupEntry[]): HeadCheckFields {
+  const names = failingCheckNames(rollup);
+  return {
+    failingChecks: names.length,
+    failingCheckNames: names,
+    totalChecks: rollup.length,
+    presentCheckNames: allCheckNames(rollup),
+    pendingCheckNames: pendingCheckNames(rollup),
+    checkGateConclusions: checkGateConclusions(rollup),
+    checkGateApps: checkGateApps(rollup),
+    awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
+    decidedFailingCheckNames: decidedFailingCheckNames(rollup),
+  };
+}
+
+/** Issue #2051: the check fields over the post-ready runs. Empty when the ready transition is unread. */
+function postReadyFields(rollup: RollupEntry[], lastReadyAt: string | null | undefined): Pick<PrState, "postReadyChecks"> {
+  if (lastReadyAt === undefined) return {};
+  const { kept, awaited, headRunNames } = splitAtReady(rollup, lastReadyAt, checkKey, pendingRuns);
+  return { postReadyChecks: { ...headCheckFields(kept), awaitedGates: awaited, headRunNames } };
 }
 
 /** The canonical identity of a check across its reruns: its name (CheckRun) or context
@@ -2134,6 +2174,45 @@ export function decidedFailingCheckNames(rollup: RollupEntry[]): string[] {
   return [...new Set(red.map(checkKey))];
 }
 
+/** Issue #2064: drop every settled-CANCELLED gate that is provably NOT required. Only when every
+ * required-check policy was read for the PR's base ({@link MergeProtocol.knownRequiredChecks}; an
+ * empty list means no check is required): a check name outside that set whose every failing gate is
+ * `CANCELLED` neither blocks nor is listed, and its cancelled gates leave `checkGateConclusions` and
+ * the index-aligned `checkGateApps` too, so no per-gate reader still sees them. Without that proof the
+ * cancellation counts as failing, and a real (non-cancelled) failure is always kept. Idempotent. The
+ * verdict functions apply it themselves; a caller that also PUBLISHES `failingChecks` / `failingCheckNames` normalises its state first. */
+export function withoutNonRequiredCancelled<T extends Pick<PrState, "failingChecks" | "failingCheckNames" | "checkGateConclusions" | "checkGateApps" | "baseRefName">>(
+  s: T,
+  protocol?: MergeProtocol | null,
+): T {
+  if (!protocol?.knownRequiredChecks || s.failingChecks <= 0) return s;
+  const required = new Set(protocol.knownRequiredChecks);
+  // The policy was read for ONE branch; it proves nothing about a PR targeting another (or unread) base.
+  const policyBranch = protocol.knownRequiredChecksBranch;
+  if (!policyBranch || s.baseRefName !== policyBranch) return s;
+  const cancelled = (g: string): boolean => g.toUpperCase() === "CANCELLED";
+  const ignored = new Set(
+    s.failingCheckNames.filter((name) => {
+      if (required.has(name)) return false;
+      const bad = (s.checkGateConclusions[name] ?? []).filter((g) => HARD_FAILURE_CONCLUSIONS.has(g.toUpperCase()));
+      return bad.length > 0 && bad.every(cancelled);
+    }),
+  );
+  if (ignored.size === 0) return s;
+  // Prototype-free like `checkGateConclusions()`: a check may be named `constructor` or `__proto__`.
+  const gates: Record<string, string[]> = Object.create(null);
+  const apps: Record<string, (number | null)[]> = Object.create(null);
+  for (const [name, all] of Object.entries(s.checkGateConclusions)) {
+    const keep = all.map((g) => !(ignored.has(name) && cancelled(g)));
+    if (!keep.includes(true)) continue;
+    gates[name] = all.filter((_, i) => keep[i]);
+    const nameApps = s.checkGateApps?.[name];
+    if (nameApps) apps[name] = nameApps.filter((_, i) => keep[i] ?? true);
+  }
+  const names = s.failingCheckNames.filter((name) => !ignored.has(name));
+  return { ...s, failingChecks: names.length, failingCheckNames: names, checkGateConclusions: gates, ...(s.checkGateApps ? { checkGateApps: apps } : {}) };
+}
+
 /** Issue #901 (PR #1396): the producing app of every retained gate, keyed by check name and in the
  * SAME order as {@link checkGateConclusions} (both iterate `latestRunPerCheck`), so index `i` of one
  * names the app of index `i` of the other. `null` when the app is unknown (StatusContext /
@@ -2191,23 +2270,19 @@ export function failingCheckNames(rollup: RollupEntry[]): string[] {
  * run has not yet concluded (a pending run has no failing conclusion, so it would otherwise slip
  * through). */
 export function pendingCheckNames(rollup: RollupEntry[]): string[] {
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const c of latestRunPerCheck(rollup)) {
+  return [...new Set(pendingRuns(rollup).map(checkKey))];
+}
+
+/** The newest run per gate that has not concluded; {@link pendingCheckNames} lists their names. */
+function pendingRuns(rollup: RollupEntry[]): RollupEntry[] {
+  return latestRunPerCheck(rollup).filter((c) => {
     const status = (c.status || "").toUpperCase();
-    const name = checkKey(c);
-    const pending =
-      status !== ""
-        ? // CheckRun: anything other than COMPLETED is still running/queued.
-          status !== "COMPLETED"
-        : // Legacy StatusContext: PENDING/EXPECTED are not-yet-concluded.
-          (c.state || "").toUpperCase() === "PENDING" || (c.state || "").toUpperCase() === "EXPECTED";
-    if (pending && !seen.has(name)) {
-      seen.add(name);
-      names.push(name);
-    }
-  }
-  return names;
+    // CheckRun: anything other than COMPLETED is still running/queued.
+    if (status !== "") return status !== "COMPLETED";
+    // Legacy StatusContext: PENDING/EXPECTED are not-yet-concluded.
+    const state = (c.state || "").toUpperCase();
+    return state === "PENDING" || state === "EXPECTED";
+  });
 }
 
 /** Names of every head check present, regardless of state. Covers both the CheckRun shape
@@ -2642,7 +2717,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
    * check start at different instants; two different checks have different names — so the pair
    * singles out one run unless the two reads genuinely disagree (handled by the size check). */
   const bucketKey = (name: string, startedAt: string): string => `${name.length}:${name}${startedAt}`;
-  type Stamp = Pick<RollupEntry, "event" | "databaseId" | "appId" | "workflowId" | "runNumber" | "runAttempt" | "runStatus">;
+  type Stamp = Pick<RollupEntry, "event" | "databaseId" | "appId" | "workflowId" | "runNumber" | "runAttempt" | "runStatus" | "suiteCreatedAt">;
   const nodeBuckets = new Map<string, Stamp[]>();
   const byUrl = new Map<string, Stamp | null>(); // null = duplicate URL → ambiguous, never joined
   for (const node of nodes) {
@@ -2654,7 +2729,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       name?: string;
       startedAt?: string | null;
       detailsUrl?: string | null;
-      checkSuite?: { status?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null; runNumber?: number | null; runAttempt?: number | null; workflow?: { databaseId?: number | null } | null } | null } | null;
+      checkSuite?: { createdAt?: string | null; status?: string | null; app?: { databaseId?: number | null } | null; workflowRun?: { event?: string | null; runNumber?: number | null; runAttempt?: number | null; workflow?: { databaseId?: number | null } | null } | null } | null;
     };
     if (n.__typename !== "CheckRun") continue; // a StatusContext carries no triggering event
     const run = n.checkSuite?.workflowRun;
@@ -2667,6 +2742,7 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
       ...(event !== undefined ? { event } : {}),
       ...(typeof n.databaseId === "number" ? { databaseId: n.databaseId } : {}),
       ...(typeof appId === "number" ? { appId } : {}),
+      ...(typeof n.checkSuite?.createdAt === "string" ? { suiteCreatedAt: n.checkSuite.createdAt } : {}),
       ...(typeof run?.workflow?.databaseId === "number" ? { workflowId: run.workflow.databaseId } : {}),
       ...(typeof run?.runNumber === "number" ? { runNumber: run.runNumber } : {}),
       ...(typeof run?.runAttempt === "number" ? { runAttempt: run.runAttempt } : {}),
@@ -2726,8 +2802,9 @@ export function applyRollupEvents(rollup: RollupEntry[], nodes: unknown[]): void
  * leaves the rollup event-less). */
 export const CHECK_EVENTS_QUERY = withRateLimitCost(
   "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){" +
+  `${LAST_READY_FIELD} ` +
   "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){nodes{" +
-  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId}}}}}" +
+  "__typename ... on CheckRun{databaseId name startedAt detailsUrl checkSuite{createdAt status app{databaseId} workflowRun{event runNumber runAttempt workflow{databaseId}}}}}" +
   "pageInfo{hasNextPage endCursor}}}}}}}}}",
 );
 
@@ -2740,14 +2817,16 @@ export const CHECK_EVENTS_QUERY = withRateLimitCost(
  * read observed the SAME head SHA as the rollup (`headSha`) before stamping — a head that moved
  * between the two reads aborts the stamp rather than joining across heads. Never throws and never
  * blocks the read: any transport/parse failure leaves the rollup event-less (pre-#955 behaviour)
- * rather than wedging the merge loop. Mutates `rollup` in place. */
+ * rather than wedging the merge loop. Mutates `rollup` in place. Returns when the PR was last marked
+ * ready (issue #2051): `null` = never, `undefined` = unread. */
 export async function enrichRollupEvents(
   repo: string,
   number: number | string,
   rollup: RollupEntry[],
   headSha?: string,
-): Promise<void> {
-  if (rollup.length === 0) return;
+): Promise<string | null | undefined> {
+  if (rollup.length === 0) return undefined;
+  let lastReadyAt: string | null | undefined;
   const [owner, name] = repo.split("/");
   const nodes: unknown[] = [];
   let after: string | null = null;
@@ -2763,9 +2842,10 @@ export async function enrichRollupEvents(
       // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
       const payload = JSON.parse(out) as CheckEventsResponse;
       const commit = payload.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
+      lastReadyAt = parseLastReadyAt(payload.data?.repository?.pullRequest);
       // Head-pin: the rollup came from an earlier `gh pr view` read; if the head moved since, these
       // contexts belong to a DIFFERENT head — stamping them would join events across heads.
-      if (typeof headSha === "string" && headSha !== "" && commit?.oid !== undefined && commit.oid !== headSha) return;
+      if (typeof headSha === "string" && headSha !== "" && commit?.oid !== undefined && commit.oid !== headSha) return undefined;
       const contexts = commit?.statusCheckRollup?.contexts;
       nodes.push(...(contexts?.nodes ?? []));
       const pageInfo = contexts?.pageInfo;
@@ -2773,9 +2853,10 @@ export async function enrichRollupEvents(
       after = pageInfo.endCursor;
     }
   } catch {
-    return; // a transport/parse hiccup leaves the rollup event-less (conservative name-only gates)
+    return undefined; // a transport/parse hiccup leaves the rollup event-less (conservative name-only gates)
   }
   applyRollupEvents(rollup, nodes);
+  return lastReadyAt;
 }
 
 // ── Tick-scoped PR snapshot (issue #1344) ─────────────────────────────────────────────────────
@@ -2885,7 +2966,6 @@ export async function prStateFromSnapshot(
   const rollup: RollupEntry[] = snap.rollup;
   if (isAmbiguousMergeSignal({ state: snap.state, mergedAt: snap.mergedAt })) return null;
   const merged = isConfirmedMerged({ state: snap.state, mergedAt: snap.mergedAt });
-  const names = failingCheckNames(rollup);
   let mergeQueueEntry: boolean | null = null;
   if (opts?.withMergeQueue) {
     if (snap.mergeQueueProbed) mergeQueueEntry = snap.mergeQueueEntry;
@@ -2905,15 +2985,9 @@ export async function prStateFromSnapshot(
     merged,
     state: merged ? "merged" : (snap.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
     mergeStateStatus: snap.mergeStateStatus,
-    failingChecks: names.length,
-    failingCheckNames: names,
-    totalChecks: rollup.length,
-    presentCheckNames: allCheckNames(rollup),
-    pendingCheckNames: pendingCheckNames(rollup),
-    checkGateConclusions: checkGateConclusions(rollup),
-    checkGateApps: checkGateApps(rollup),
-    awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
-    decidedFailingCheckNames: decidedFailingCheckNames(rollup),
+    ...headCheckFields(rollup),
+    ...postReadyFields(rollup, snap.lastReadyAt),
+    baseRefName: snap.baseRefName ?? null,
     isDraft: snap.isDraft,
     headRefOid: snap.headRefOid,
     mergeQueueEntry,
@@ -2979,8 +3053,7 @@ async function fetchPrStateGhPaged(
     // raw rollup would take the name-only fallback and a green `push` run would still hide a red
     // `pull_request` run of the same name — leaving #955 unfixed on the real transport. Enrich each
     // entry with its event (GraphQL `CheckRun.checkSuite.workflowRun.event`) before grouping.
-    await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
-    const names = failingCheckNames(rollup);
+    const lastReadyAt = await enrichRollupEvents(repo, number, rollup, j.headRefOid ?? undefined);
     // A partial/contradictory merge signal is an UNKNOWN read, never a closed/open liveness verdict.
     if (isAmbiguousMergeSignal({ state: j.state ?? null, mergedAt: j.mergedAt ?? null })) return null;
     // ONE canonical merge predicate (issue #1222): state MERGED AND a mergedAt.
@@ -2995,15 +3068,9 @@ async function fetchPrStateGhPaged(
       merged,
       state: merged ? "merged" : (j.state ?? "").toUpperCase() === "CLOSED" ? "closed" : "open",
       mergeStateStatus: (j.mergeStateStatus || "UNKNOWN").toUpperCase(),
-      failingChecks: names.length,
-      failingCheckNames: names,
-      totalChecks: rollup.length,
-      presentCheckNames: allCheckNames(rollup),
-      pendingCheckNames: pendingCheckNames(rollup),
-      checkGateConclusions: checkGateConclusions(rollup),
-      checkGateApps: checkGateApps(rollup),
-      awaitingRerunCheckNames: awaitingRerunCheckNames(rollup),
-      decidedFailingCheckNames: decidedFailingCheckNames(rollup),
+      ...headCheckFields(rollup),
+      ...postReadyFields(rollup, lastReadyAt),
+      baseRefName: j.baseRefName ?? null,
       isDraft: !!j.isDraft,
       headRefOid: j.headRefOid ?? null,
       mergeQueueEntry,
@@ -3754,9 +3821,6 @@ export interface GithubRequiredCheck {
   appUnknown?: boolean;
 }
 
-/** Conclusions GitHub itself treats as satisfying a required status check. */
-const GITHUB_PASSING_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
-
 /** Issue #901: the backstop for a repo with NO declared merge protocol, over the checks GitHub
  * requires (rulesets / classic protection on the default branch, {@link fetchGithubRequiredChecks}).
  * It answers `blocked` (a GitHub-required check settled red on the head → fix-ci), `waiting` (its
@@ -3770,30 +3834,12 @@ export function githubRequiredChecksVerdict(
 ): "blocked" | "waiting" | "pass" {
   if (githubRequired.length === 0 || s.failingChecks < 0) return "pass";
   let waiting = false;
-  for (const { name, appId, appUnknown } of githubRequired) {
-    const apps = s.checkGateApps?.[name] ?? [];
-    const gates = s.checkGateConclusions[name] ?? [];
-    const awaiting = s.awaitingRerunCheckNames?.includes(name) ?? false;
-    if (appUnknown && appId === undefined) {
-      // A red result the newest workflow run decided is final: only undecided gates may be answered
-      // for by a same-named green run.
-      if (s.decidedFailingCheckNames?.includes(name)) return "blocked";
-      const settled = gates.map((g) => g.toUpperCase()).filter((g) => g !== "");
-      if (settled.length > 0 && !settled.some((g) => GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
-      // A same-named green run doesn't answer for the gate whose cancelled run is being replaced.
-      if (awaiting && gates.includes("")) waiting = true;
-      continue;
-    }
-    for (let i = 0; i < gates.length; i++) {
-      // An app-pinned requirement is matched by name AND app (PR #1396): a run KNOWN to be another
-      // app's neither satisfies nor blocks it. A run whose app is unknown may be the pinned app's, so a
-      // red one still blocks (fail closed). Every run is checked — no green run ever satisfies it.
-      const app = apps[i];
-      if (appId !== undefined && typeof app === "number" && app !== appId) continue;
-      const conclusion = gates[i].toUpperCase();
-      if (conclusion !== "" && !GITHUB_PASSING_CONCLUSIONS.has(conclusion)) return "blocked";
-      if (conclusion === "" && awaiting) waiting = true;
-    }
+  for (const req of githubRequired) {
+    if (requiredGateConclusions(s, req).some((g) => !GITHUB_PASSING_CONCLUSIONS.has(g))) return "blocked";
+    // A same-named green run doesn't answer for the gate whose cancelled run is being replaced.
+    const apps = s.checkGateApps?.[req.name] ?? [];
+    const pending = (s.checkGateConclusions[req.name] ?? []).some((g, i) => g === "" && appCanMeetRequirement(req, apps[i]));
+    if (pending && s.awaitingRerunCheckNames?.includes(req.name)) waiting = true;
   }
   return waiting ? "waiting" : "pass";
 }
@@ -3804,16 +3850,19 @@ export function githubRequiredChecksVerdict(
  * unknown (no protocol / none declared) or the transport can't enumerate checks, falls back
  * conservatively to every pending check name. */
 export function outstandingRequiredChecks(
-  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions">,
+  s: Pick<PrState, "failingChecks" | "presentCheckNames" | "pendingCheckNames" | "checkGateConclusions"> & Partial<Pick<PrState, "isDraft" | "postReadyChecks">>,
   protocol?: MergeProtocol,
 ): string[] {
+  // Issue #2051: a required check whose only run predates the ready transition is still outstanding.
+  const missing = missingPostReadyChecks(s, protocol);
+  s = mergeGateState(s, protocol) ?? s;
   const required = protocol?.requiredChecks ?? [];
-  if (required.length === 0 || s.failingChecks < 0) return [...s.pendingCheckNames];
+  if (required.length === 0 || s.failingChecks < 0) return [...new Set([...s.pendingCheckNames, ...missing])];
   const present = new Set(s.presentCheckNames);
   const pending = new Set(s.pendingCheckNames);
   const out: string[] = [];
   for (const rc of required) {
-    if (!present.has(rc.name)) {
+    if (!present.has(rc.name) || missing.includes(rc.name)) {
       out.push(rc.name);
       continue;
     }
@@ -3836,7 +3885,8 @@ const SETTLED_OK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED"]);
  *  evaluated ahead of the draft verdict, because a wave's slice PRs are still first-push drafts when
  *  the trial runs. Such a head is a per-PR defect its own convergence loop fixes (`senior:fix-ci`),
  *  so it stays out of the D3 trial merge, which then only sees individually-green heads. */
-export function headHasRedRequiredChecks(state: PrState, protocol?: MergeProtocol): boolean {
+export function headHasRedRequiredChecks(raw: PrState, protocol?: MergeProtocol): boolean {
+  const state = withoutNonRequiredCancelled(raw, protocol);
   if (requiredChecksVerdict(state, protocol) === "blocked") return true;
   return state.mergeStateStatus === "BLOCKED" && classifyBlockedCause(state) === "checks";
 }
@@ -3867,7 +3917,9 @@ export function awaitingMergifyEnqueue(s: PrState, protocol?: MergeProtocol): bo
   return sawMergifyNeutral;
 }
 
-export function classifyMergeability(s: PrState, protocol?: MergeProtocol): Mergeability {
+export function classifyMergeability(raw: PrState, protocol?: MergeProtocol): Mergeability {
+  // Issue #2064: applied here so no caller can reach a verdict off an ignorable cancellation.
+  let s = withoutNonRequiredCancelled(raw, protocol);
   // A draft PR is NEVER landable — GitHub refuses the merge outright, whatever its checks say — so
   // draft outranks every other signal (issue #454). Surface it as a first-class verdict rather than
   // letting a green draft read as `CLEAN` → `"ready"` → an attempted merge that GitHub blocks with an
@@ -3875,6 +3927,13 @@ export function classifyMergeability(s: PrState, protocol?: MergeProtocol): Merg
   // ready. The poller self-heals this (mark-ready) when the repo's protocol wants a fresh head run,
   // else escalates with an actionable message.
   if (s.isDraft) return "draft";
+  // Issue #2051: in an opted-in repo only the runs triggered since the PR was marked ready count. A run from
+  // the draft era (green by skip) reads as "not yet run", and unreadable run times wait. A conflict still
+  // routes, because its rebase is what restarts CI.
+  const gated = mergeGateState(s, protocol);
+  if (gated === null) return s.mergeStateStatus === "DIRTY" ? "conflict" : "waiting";
+  if (s.mergeStateStatus !== "DIRTY" && missingPostReadyChecks(s, protocol).length > 0 && requiredChecksVerdict(gated, protocol) !== "blocked") return "waiting";
+  s = gated;
   // Protocol-aware backstop (issue #392): honour the repo's declared `requiredChecks`
   // against the actual head rollup, so an `UNSTABLE` PR with a red DECLARED-required
   // check is no longer blindly `ready`. This never weakens GitHub branch protection (the switch
@@ -4506,8 +4565,9 @@ export async function ensureFreshHeadRun(
   onClosing?: () => Promise<void>,
   reopenOpts?: ReopenRetryOpts,
   onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
-  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed));
+  return await withPrWrite(repo, number, () => ensureFreshHeadRunUnfenced(repo, number, action, onConverted, verifyConverted, onClosing, reopenOpts, onClosed, beforeMutate));
 }
 
 async function ensureFreshHeadRunUnfenced(
@@ -4526,12 +4586,16 @@ async function ensureFreshHeadRunUnfenced(
   // Reopen only: records that the close LANDED (vs. intent only), so an OPEN PR carrying the intent
   // marker is re-nudged rather than treated as a completed close+reopen.
   onClosed?: (closedSinceMs: number, closedEventId?: number, observedAt?: string) => Promise<void>,
+  // Ready/toggle only (issue #2051): re-checked right before the FIRST mutation; `false` → nothing changed.
+  // A reopen is vetoed by `onClosing` instead. Never re-checked after a convert, which must be undone.
+  beforeMutate?: () => Promise<boolean>,
 ): Promise<FreshHeadRunResult> {
   if (!(await useGh())) return false;
   const n = String(number);
   const gh = (args: string[]) => runGh(args, { site: "github.ensure-fresh-head-run", timeoutMs: FRESH_HEAD_RUN_TIMEOUT_MS });
   try {
     if (action === "ready") {
+      if (beforeMutate && !(await beforeMutate())) return false;
       await gh(["pr", "ready", n, "--repo", repo]);
     } else if (action === "toggle") {
       // Draft toggle (issue #1478): if the convert-to-draft is refused, nothing changed — report failure
@@ -4552,6 +4616,7 @@ async function ensureFreshHeadRunUnfenced(
         }
       };
       if ((await readIsDraft()) !== false) return "held";
+      if (beforeMutate && !(await beforeMutate())) return false;
       // PR #1480 review: operation-specific evidence. `gh pr ready --undo` on a PR that became draft
       // between the pre-read and the call exits 0 WITHOUT converting, reporting `is already "in draft"`
       // on stderr. That draft is someone else's (an aggregate transition count cannot tell the two
@@ -6177,6 +6242,57 @@ export function classicProtectionRequiredCheckNames(branch: unknown): GithubRequ
   return out;
 }
 
+/** One well-formed required-check entry: an object with a non-empty string `context`. */
+function isCheckEntry(c: unknown): boolean {
+  return typeof c === "object" && c !== null && "context" in c && typeof c.context === "string" && c.context !== "";
+}
+
+/** True when `v` is a readable classic `required_status_checks` policy: `contexts` is an array of
+ * non-empty strings and any `checks` list holds only well-formed entries. ANY element the parser
+ * would skip makes the whole policy unreadable, because a skipped element is an unknown requirement. */
+export function isClassicChecksPolicy(v: unknown): v is { contexts: unknown[] } {
+  if (typeof v !== "object" || v === null || !("contexts" in v) || !Array.isArray(v.contexts)) return false;
+  if (!v.contexts.every((c) => typeof c === "string" && c !== "")) return false;
+  if (!("checks" in v) || v.checks === undefined) return true;
+  return Array.isArray(v.checks) && v.checks.every(isCheckEntry);
+}
+
+/** Ruleset rule types known to require no status check. Any other type (an unknown one, or
+ * `workflows` / `code_scanning` / `required_deployments`, whose checks the rule does not name) may
+ * require a check {@link rulesetRequiredCheckNames} can't see. */
+const RULE_TYPES_WITHOUT_CHECKS: ReadonlySet<unknown> = new Set([
+  "creation", "update", "deletion", "non_fast_forward", "required_linear_history", "required_signatures",
+  "pull_request", "merge_queue", "copilot_code_review",
+  "commit_message_pattern", "commit_author_email_pattern", "committer_email_pattern", "branch_name_pattern", "tag_name_pattern",
+  "file_path_restriction", "max_file_path_length", "file_extension_restriction", "max_file_size",
+]);
+
+/** True when a `rules/branches/{b}` list is fully readable: every rule is of a recognized type, and
+ * every `required_status_checks` rule has a `parameters.required_status_checks` array of
+ * well-formed entries. A rule {@link rulesetRequiredCheckNames} would skip is an unknown requirement, so the read is not complete. */
+export function isRulesetChecksReadable(rules: unknown): boolean {
+  if (!Array.isArray(rules)) return false;
+  return rules.every((rule) => {
+    if (typeof rule !== "object" || rule === null || !("type" in rule)) return false;
+    if (rule.type !== "required_status_checks") return RULE_TYPES_WITHOUT_CHECKS.has(rule.type);
+    const params = "parameters" in rule ? rule.parameters : null;
+    if (typeof params !== "object" || params === null || !("required_status_checks" in params)) return false;
+    const checks = params.required_status_checks;
+    return Array.isArray(checks) && checks.every(isCheckEntry);
+  });
+}
+
+/** True when a `branches/{b}` response proves the classic required checks: its required-checks policy
+ * is readable, or it carries none and says protection is disabled. A `protection: null`, or enabled
+ * protection without a readable policy, is NOT evidence. */
+export function isClassicBranchPolicy(v: unknown): boolean {
+  if (typeof v !== "object" || v === null || !("protection" in v)) return false;
+  const prot = v.protection;
+  if (typeof prot !== "object" || prot === null) return false;
+  if ("required_status_checks" in prot) return isClassicChecksPolicy(prot.required_status_checks);
+  return "enabled" in prot && prot.enabled === false;
+}
+
 /** Deadline for one policy read (PR #1396): `pollMerges` awaits these, so an unbounded `gh`/fetch
  * would stall the self-scheduling poll loop. A timeout reads as `null` (unreadable). */
 export const GITHUB_POLICY_READ_TIMEOUT_MS = 15_000;
@@ -6246,21 +6362,30 @@ export async function collectGithubPages(
   return null;
 }
 
+const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[]; complete: boolean; branch: string }>();
+
+/** The required checks read from GitHub, and whether every policy source answered
+ * (only then is a check missing from `names` provably optional). */
+export interface GithubRequiredChecksRead {
+  names: GithubRequiredCheck[];
+  complete: boolean;
+  /** The branch whose policy was read (the default branch); `complete` covers only that branch. */
+  branch?: string;
+}
+
 /** Issue #901: the checks GitHub itself requires on the repo's DEFAULT branch — the branch a PR
  * lands on — from rulesets (`rules/branches/{b}`) plus classic branch protection. Evaluated
  * against the default branch, not the PR's current base: a PR stacked on an unprotected branch
  * reports `UNSTABLE` even when the same checks are required where it will land. Each source that
  * cannot be read contributes nothing (never throws), so an unreadable repo keeps today's behaviour.
  * Deduplicated, order-preserving. */
-const githubRequiredChecksCache = new Map<string, { at: number; names: GithubRequiredCheck[] }>();
-
-export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredCheck[]> {
+export async function fetchGithubRequiredChecks(repo: string, token: string): Promise<GithubRequiredChecksRead> {
   const hit = githubRequiredChecksCache.get(repo);
-  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return hit.names;
+  if (hit && Date.now() - hit.at < DEFAULT_BRANCH_TTL_MS) return { names: hit.names, complete: hit.complete, branch: hit.branch };
   // Bounded like every other policy read (issue #1423): `pollMerges` awaits this, so an unbounded
   // default-branch lookup would stall the self-scheduling poll loop.
   const branch = await fetchDefaultBranch(repo, token, { timeoutMs: GITHUB_POLICY_READ_TIMEOUT_MS }).catch(() => null);
-  if (!branch) return [];
+  if (!branch) return { names: [], complete: false };
   const b = encodeURIComponent(branch);
   const [rules, protectionChecks, branchInfo] = await Promise.all([
     collectGithubPages((page) => readGithubJson(`repos/${repo}/rules/branches/${b}?per_page=100&page=${page}`, token)),
@@ -6269,10 +6394,22 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     readGithubJson(`repos/${repo}/branches/${b}/protection/required_status_checks`, token),
     readGithubJson(`repos/${repo}/branches/${b}`, token),
   ]);
-  const classic =
-    typeof protectionChecks === "object" && protectionChecks !== null && "contexts" in protectionChecks
-      ? classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } })
-      : classicProtectionRequiredCheckNames(branchInfo);
+  const { names, complete } = requiredChecksFromPolicies(rules, protectionChecks, branchInfo);
+  // A caller's cancelled read (the merge worker bounds its own) says nothing about the policy.
+  if (!githubCancelSignal()?.aborted) githubRequiredChecksCache.set(repo, { at: Date.now(), names, complete, branch });
+  return { names, complete, branch };
+}
+
+/** Pure: the required checks the three policy reads (ruleset rules, the admin-only classic endpoint,
+ * the branch response; `null` = unreadable) declare. Two separate questions: `names` is every
+ * requirement ANY element yields, so a malformed sibling never drops a readable one from gating;
+ * `complete` is whether nothing could have been missed, so one unreadable element clears it. */
+export function requiredChecksFromPolicies(rules: unknown, protectionChecks: unknown, branchInfo: unknown): Pick<GithubRequiredChecksRead, "names" | "complete"> {
+  const admin = classicProtectionRequiredCheckNames({ protection: { required_status_checks: protectionChecks } });
+  // The two classic reads are not atomic, so protection edited between them can make them disagree:
+  // always keep both. A name the admin source already gave keeps that source's app identity.
+  const adminNames = new Set(admin.map((c) => c.name));
+  const classic = [...admin, ...classicProtectionRequiredCheckNames(branchInfo).filter((c) => !adminNames.has(c.name))];
   const seen = new Set<string>();
   const names: GithubRequiredCheck[] = [];
   for (const c of [...rulesetRequiredCheckNames(rules), ...classic]) {
@@ -6281,8 +6418,14 @@ export async function fetchGithubRequiredChecks(repo: string, token: string): Pr
     seen.add(key);
     names.push(c);
   }
-  githubRequiredChecksCache.set(repo, { at: Date.now(), names });
-  return names;
+  // Either classic read proves the classic policy when the other gave no answer at all; an answer that
+  // can't be parsed is an unknown requirement, whatever the other one says.
+  const classicRead =
+    (protectionChecks !== null || branchInfo !== null) &&
+    (protectionChecks === null || isClassicChecksPolicy(protectionChecks)) &&
+    (branchInfo === null || isClassicBranchPolicy(branchInfo));
+  const complete = isRulesetChecksReadable(rules) && classicRead;
+  return { names, complete };
 }
 
 /** Max pages (100 runs each) of merge-group runs scanned since an enqueue. */

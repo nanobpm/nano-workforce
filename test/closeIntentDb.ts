@@ -33,7 +33,7 @@ function bind(params: unknown[] | undefined): SQLInputValue[] {
 /** Creates the DB. `seedLegacy` runs between the base schema and the migration, to test its conversion. */
 export function closeIntentDb(rows: PrRowSeed[] = [], seedLegacy?: (db: DatabaseSync) => void): CloseIntentDb {
   const db = new DatabaseSync(":memory:");
-  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, process_key TEXT, status TEXT, fresh_head_run_head TEXT, updated_at TEXT)`);
+  db.exec(`CREATE TABLE pull_requests (pr_key TEXT PRIMARY KEY, process_key TEXT, status TEXT, fresh_head_run_head TEXT, merge_requested INTEGER, updated_at TEXT)`);
   db.exec(`CREATE VIEW pull_requests__tracking AS SELECT *, status AS derived_status FROM pull_requests`);
   for (const r of rows) {
     db.prepare(`INSERT INTO pull_requests (pr_key, process_key, status, fresh_head_run_head, updated_at) VALUES (?, ?, ?, ?, 't0')`).run(r.pr_key, r.process_key ?? null, r.status ?? "waiting_merge", r.fresh_head_run_head ?? null);

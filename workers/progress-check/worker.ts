@@ -19,6 +19,7 @@ import type { AgentInstanceSummary, AppApi, AppJobHandler } from "@nanobpm/urban
 import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { type HeadReader, makeDefaultReadHead } from "../../app/currentHead.ts";
 import { designRulingFile, designRulingKind } from "../../app/designRuling.ts";
+import { promoteUnlessKeptDraft } from "../../app/firstPushPromotion.ts";
 import {
   classifyPrLiveness,
   compareCommits,
@@ -30,7 +31,6 @@ import {
   fetchReviewFindingHistory,
   fetchReviewThreads,
   type PrState,
-  promoteFirstPushDraft,
   updateBranchRef,
 } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -439,8 +439,7 @@ export type DraftPromoter = (
   stillOwns: () => Promise<boolean>,
 ) => Promise<FirstPushDraftPromotion>;
 
-const defaultPromoteDraft: DraftPromoter = (repo, prNumber, stillOwns) =>
-  promoteFirstPushDraft(repo, prNumber, process.env.GITHUB_TOKEN ?? "", 15_000, stillOwns);
+const defaultPromoteDraft: DraftPromoter = (repo, prNumber, stillOwns) => promoteUnlessKeptDraft(repo, prNumber, stillOwns);
 
 /** Build the handler with injectable readers (see {@link HeadReader} / {@link AgentWorkReader}). The
  * default export binds the real GitHub reader; the agent-work reader defaults to the engine's
