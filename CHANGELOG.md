@@ -1,3 +1,9 @@
+## [0.360.1](https://github.com/nanobpm/nano-workforce/compare/v0.360.0...v0.360.1) (2026-12-28)
+
+### Bug Fixes
+
+* report real worker capacity in the queue-wait alert ([#2070](https://github.com/nanobpm/nano-workforce/issues/2070)) ([5a3f1c4](https://github.com/nanobpm/nano-workforce/commit/5a3f1c48b8d3f013db1405a435ae2fdb4842cbbe))
+
 ## [0.360.0](https://github.com/nanobpm/nano-workforce/compare/v0.359.1...v0.360.0) (2026-12-28)
 
 ### Features
