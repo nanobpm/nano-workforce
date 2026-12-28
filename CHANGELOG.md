@@ -1,3 +1,10 @@
+## [0.358.1](https://github.com/nanobpm/nano-workforce/compare/v0.358.0...v0.358.1) (2026-12-27)
+
+### Bug Fixes
+
+* **auto-accept:** bind an auto-accepted closer-look verdict to the review body, not only the commit ([#2061](https://github.com/nanobpm/nano-workforce/issues/2061)) ([441ca46](https://github.com/nanobpm/nano-workforce/commit/441ca46f68e6a8072f74a1669738bac2d1fa6ed5)), closes [#2045](https://github.com/nanobpm/nano-workforce/issues/2045), references [#2045](https://github.com/nanobpm/nano-workforce/issues/2045)
+* **merge:** hold a cancelled CI run pending while its replacement is queued ([#2056](https://github.com/nanobpm/nano-workforce/issues/2056)) ([303a8b2](https://github.com/nanobpm/nano-workforce/commit/303a8b2264bc83208da038d95ec891796f933d6e))
+
 ## [0.358.0](https://github.com/nanobpm/nano-workforce/compare/v0.357.1...v0.358.0) (2026-12-27)
 
 ### Features
