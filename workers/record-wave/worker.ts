@@ -370,7 +370,7 @@ export const makeHandler = (deps: RecordWaveDeps): AppJobHandler<In, Out> => asy
   // Issue #2052: the slices' PRs count by themselves now, so the wave gives its PR slots back.
   try {
     const slotKey = lockRunKeyOf({ planKey });
-    if (slotKey) await releasePrSlot(app.data, slotKey);
+    if (slotKey) await releasePrSlot(app.data, slotKey, String(job.processInstanceKey));
   } catch (err) {
     app.log.error(`record-wave: releasing the PR slots failed for ${planKey}`, { err: String(err) });
   }

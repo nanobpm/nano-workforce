@@ -61,6 +61,19 @@ export function isRawConvergeMergeJobType(jobType: string): boolean {
   return false;
 }
 
+/** Task verbs that work on a PR that is already open. */
+const OPEN_PR_VERBS: ReadonlySet<string> = new Set(["review", "pr-review", "adversarial-review", "fix-ci", "rebase", "integration-fix", "trial-merge", ...RAW_CONVERGE_MERGE_VERBS]);
+
+/** Does this agent step open a NEW PR, so it needs a PR slot (issue #2052)? Enrollment alone can't tell: a
+ * review step may enroll the open PR it works on, and holding that step for a slot would keep that PR open.
+ * `producesPr`: the step enrolls or emits a PR. `receivesPr`: an upstream agent step hands it one, which it then
+ * works on, unless it is a `feature` job. */
+export function opensNewPr(step: { jobType: string; producesPr: boolean; receivesPr: boolean }): boolean {
+  const verb = jobTypeVerb(step.jobType);
+  if (OPEN_PR_VERBS.has(verb)) return false;
+  return verb === "feature" || (step.producesPr && !step.receivesPr);
+}
+
 /** The two levels a `merge` lands at (ADR 0006 §3 two-level merge). `unit` = a delivery UNIT (a
  * feature/slice PR) landing onto its epic/graph base branch; `graph` = the top-of-graph integration
  * landing onto `main`. */

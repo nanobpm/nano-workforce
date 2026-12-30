@@ -6,8 +6,7 @@
 import type { AppJobHandler } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { planTasks } from "../../app/plan.ts";
-import { acquirePrSlot, githubLimitReader } from "../../app/prSlots.ts";
-import { planKeyOfLockRunKey } from "../../app/repoLockStore.ts";
+import { acquirePrSlot, githubLimitReader, slotOwner } from "../../app/prSlots.ts";
 import { envVar } from "../../app/version.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 import { ancestorInstanceOf, engineParentOf } from "../issue-claim/worker.ts";
@@ -18,9 +17,9 @@ const handler: AppJobHandler<In> = async (job, app) => {
   const { repo, prSlotKey } = job.variables;
   if (!repo || !prSlotKey) throw new Error("pr-slot.acquire: repo and prSlotKey are required — the pr-slot-gate dataEnvelope has regressed");
   const processKey = await ancestorInstanceOf(String(job.processInstanceKey), 1, engineParentOf(app.engine), "pr-slot.acquire");
-  const planKey = planKeyOfLockRunKey(prSlotKey);
+  const owner = slotOwner(prSlotKey);
   const want =
-    planKey === null ? 1 : (await planTasks(app.data).find({ plan_key: planKey })).filter((t) => (t.wave ?? 0) === (job.variables.currentWave ?? 0) && t.status === "pending").length;
+    owner.table !== "plans" ? 1 : (await planTasks(app.data).find({ plan_key: owner.key })).filter((t) => (t.wave ?? 0) === (job.variables.currentWave ?? 0) && t.status === "pending").length;
   const { granted, count } = await acquirePrSlot(app.data, githubLimitReader(envVar("GITHUB_TOKEN") ?? ""), { repo, runKey: prSlotKey, want, processKey });
   app.log.info("pr-slot.acquire", { repo, runKey: prSlotKey, want, granted, count });
   return { prSlotGranted: granted, prSlotCount: count };

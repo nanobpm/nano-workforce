@@ -8,10 +8,11 @@
 // slices not tracked yet. An optional second limit holds starts while too many CI runs are queued; when
 // that count cannot be read, only the PR limit applies.
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { fetchQueuedCiRuns } from "./github.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { loadMergeProtocolChecked, type PrLimit } from "./mergeProtocol.ts";
-import { normaliseRepo, planKeyOfLockRunKey } from "./repoLockStore.ts";
+import { graphRunKeyOfLock, normaliseRepo, planKeyOfLockRunKey } from "./repoLockStore.ts";
 import { serialTx } from "./serialTx.ts";
 
 /** Wakes a held start (`resources/processes/pr-slot-gate.bpmn`), correlated on its slot key. */
@@ -84,8 +85,15 @@ export function planSlots(held: readonly HeldSlot[], used: readonly SlotUse[], l
   });
 }
 
-/** A graph step's key is `<run>:<element>:lock`; a feature's is `owner/repo#n`. */
-const isGraphStepKey = (runKey: string): boolean => runKey.endsWith(":lock");
+/** The tracked run behind a slot key: a graph step (`<run>:<element>:lock`), a plan (`plan:<planKey>`) or a
+ *  feature (`owner/repo#n`). The graph shape is tested first, because a graph's own key may start with `plan:`. */
+export function slotOwner(runKey: string): { table: "delivery_graph_runs" | "plans" | "feature_runs"; keyColumn: string; key: string } {
+  const graph = graphRunKeyOfLock(runKey);
+  if (graph !== null) return { table: "delivery_graph_runs", keyColumn: "run_key", key: graph };
+  const plan = planKeyOfLockRunKey(runKey);
+  if (plan !== null) return { table: "plans", keyColumn: "plan_key", key: plan };
+  return { table: "feature_runs", keyColumn: "feature_key", key: runKey };
+}
 const marks = (n: number): string => Array(n).fill("?").join(",");
 const text = (v: unknown): string | null => (v == null ? null : String(v));
 
@@ -107,22 +115,38 @@ function slotRow(r: Record<string, unknown>): PrSlotRow {
 
 const rowsIn = async (q: SlotTx, repo: string): Promise<PrSlotRow[]> => (await q.query(`SELECT * FROM pr_slots WHERE repo = ? ORDER BY id`, [repo])).map(slotRow);
 
-async function trackedStatus(q: SlotTx, table: string, keyColumn: string, key: string): Promise<Record<string, unknown> | undefined> {
-  const { view, statusColumn } = trackingTargetFor(table);
-  const [row] = await q.query(`SELECT *, "${statusColumn}" AS slot_status FROM "${view}" WHERE "${keyColumn}" = ?`, [key]);
-  return row;
+interface OwnerRun {
+  processKey: string | null;
+  prKey: string | null;
+  updatedAt: string;
+  status: string;
+  active: boolean;
 }
 
-/** Is this start over: its run ended, or its PR is counted by itself now? An unknown run is kept. */
+/** The run that owns a slot key now, or undefined when none is tracked. */
+async function ownerRun(q: SlotTx, runKey: string): Promise<OwnerRun | undefined> {
+  const { table, keyColumn, key } = slotOwner(runKey);
+  const { view, statusColumn } = trackingTargetFor(table);
+  const [row] = await q.query(`SELECT *, "${statusColumn}" AS slot_status FROM "${view}" WHERE "${keyColumn}" = ?`, [key]);
+  if (!row) return undefined;
+  const derived = String(row.slot_status);
+  const status = table === "delivery_graph_runs" ? effectiveDeliveryRunStatus({ status: String(row.status), derived_status: derived, engine_mismatch: text(row.engine_mismatch) }) : derived;
+  return { processKey: text(row.process_key), prKey: text(row.pr_key), updatedAt: String(row.updated_at), status, active: activeStatusesFor(table).includes(status) };
+}
+
+/** Does this instance still own the run? A run with no row isn't checked. A relaunched run whose new key is
+ *  not published yet is owned by nobody, so its gate asks again on its re-check timer. */
+const ownsRun = (run: OwnerRun | undefined, processKey: string | null): boolean => run === undefined || processKey === null || run.processKey === processKey;
+
+/** Is this start over: its run ended, replaced by a new instance, or its PR is counted by itself now?
+ *  An unknown run is kept. */
 async function isSettled(q: SlotTx, row: PrSlotRow, now: Date): Promise<boolean> {
-  const planKey = planKeyOfLockRunKey(row.run_key);
-  if (planKey != null) {
-    const plan = await trackedStatus(q, "plans", "plan_key", planKey);
-    return plan !== undefined && !activeStatusesFor("plans").includes(String(plan.slot_status));
-  }
-  if (isGraphStepKey(row.run_key)) {
-    const run = row.process_key ? await trackedStatus(q, "delivery_graph_runs", "process_key", row.process_key) : undefined;
-    if (run && !activeStatusesFor("delivery_graph_runs").includes(String(run.slot_status))) return true;
+  const run = await ownerRun(q, row.run_key);
+  if (!ownsRun(run, row.process_key)) return true;
+  const { table } = slotOwner(row.run_key);
+  if (table === "plans") return run !== undefined && !run.active;
+  if (table === "delivery_graph_runs") {
+    if (run && !run.active) return true;
     if (row.state !== "granted") return false;
     // The step's lock lives as long as its work: it is released at the end, or moved to the PR it opened.
     const [lock] = await q.query(`SELECT state FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?`, [row.repo, row.run_key]);
@@ -130,14 +154,14 @@ async function isSettled(q: SlotTx, row: PrSlotRow, now: Date): Promise<boolean>
     if (live && row.lock_seen === 0) await q.exec(`UPDATE pr_slots SET lock_seen = 1 WHERE repo = ? AND run_key = ?`, [row.repo, row.run_key]);
     return !live && (row.lock_seen === 1 || lock?.state === "released");
   }
-  const run = await trackedStatus(q, "feature_runs", "feature_key", row.run_key);
   if (!run) return false;
-  if (run.pr_key != null) {
-    const [pr] = await q.query(`SELECT 1 AS x FROM pull_requests WHERE pr_key = ?`, [run.pr_key]);
+  if (run.prKey !== null) {
+    const [pr] = await q.query(`SELECT 1 AS x FROM pull_requests WHERE pr_key = ?`, [run.prKey]);
     if (pr) return row.state === "granted";
-    if (now.getTime() - Date.parse(String(run.updated_at)) < HANDOFF_MS) return false;
+    if (now.getTime() - Date.parse(run.updatedAt) < HANDOFF_MS) return false;
   }
-  return !activeStatusesFor("feature_runs").includes(String(run.slot_status));
+  // A blocked run only waits for an operator to acknowledge it: it never goes back to work, so it opens no PR.
+  return !run.active || run.status === "awaiting_operator";
 }
 
 /** Drop settled rows, then read who uses a slot and which starts are held. */
@@ -198,26 +222,28 @@ export interface SlotResult {
 }
 
 /** Ask for a slot. Idempotent: a re-check keeps the start's place, a granted start stays granted. A new
- *  run instance under the same key asks afresh. With an unreadable policy a new start goes ahead and a
- *  held one stays held. */
+ *  run instance under the same key asks afresh, and a replaced one gets nothing. With an unreadable policy a
+ *  new start goes ahead and a held one stays held. */
 export async function acquirePrSlot(data: DataLayer, readLimit: LimitReader, input: { repo: string; runKey: string; want: number; processKey: string | null; now?: Date }): Promise<SlotResult> {
   const repo = normaliseRepo(input.repo);
   const now = input.now ?? new Date();
   const ts = now.toISOString();
   const read = await readLimit(input.repo);
   return await serialTx(data.open(), async (q) => {
-    const drop = () => q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ?`, [repo, input.runKey]);
+    // No limit applies: go, and forget only this instance's own request.
+    if (input.want < 1 || (read !== null && read.limit === undefined)) {
+      await q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ? AND process_key IS ?`, [repo, input.runKey, input.processKey]);
+      return { granted: true, count: null };
+    }
+    // Checked in here, because the run may have been replaced while the policy was read.
+    if (!ownsRun(await ownerRun(q, input.runKey), input.processKey)) return { granted: false, count: 0 };
     const mine = (await rowsIn(q, repo)).find((r) => r.run_key === input.runKey);
     const current = mine !== undefined && mine.process_key === input.processKey;
     if (current && mine.state === "granted") return { granted: true, count: mine.granted };
-    if (input.want < 1 || (read !== null && read.limit === undefined)) {
-      await drop();
-      return { granted: true, count: null };
-    }
     if (read?.limit === undefined) return current ? { granted: false, count: 0 } : { granted: true, count: null };
     if (current) await q.exec(`UPDATE pr_slots SET want = ? WHERE repo = ? AND run_key = ?`, [input.want, repo, input.runKey]);
     else {
-      await drop();
+      await q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ?`, [repo, input.runKey]);
       await q.exec(`INSERT INTO pr_slots (repo, run_key, state, want, process_key, requested_at, updated_at) VALUES (?, ?, 'held', ?, ?, ?, ?)`, [repo, input.runKey, input.want, input.processKey, ts, ts]);
     }
     const { held, used } = await readUse(q, repo, now);
@@ -234,9 +260,9 @@ async function recordDecision(q: SlotTx, repo: string, d: SlotDecision, ts: stri
   else await q.exec(`UPDATE pr_slots SET reason = ?, updated_at = ? WHERE repo = ? AND run_key = ? AND reason IS NOT ?`, [d.reason, ts, repo, d.runKey, d.reason]);
 }
 
-/** Give a slot back (a plan wave whose slices are recorded). */
-export async function releasePrSlot(data: DataLayer, runKey: string): Promise<void> {
-  await serialTx(data.open(), (q) => q.exec(`DELETE FROM pr_slots WHERE run_key = ?`, [runKey]));
+/** Give a slot back (a plan wave whose slices are recorded). Only the instance that asked for it can. */
+export async function releasePrSlot(data: DataLayer, runKey: string, processKey: string): Promise<void> {
+  await serialTx(data.open(), (q) => q.exec(`DELETE FROM pr_slots WHERE run_key = ? AND process_key = ?`, [runKey, processKey]));
 }
 
 async function wake(engine: Pick<EngineClient, "publishMessage">, runKey: string): Promise<void> {

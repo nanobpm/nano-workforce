@@ -11,8 +11,10 @@ import startHeldPrSlot from "../operations/startHeldPrSlot.ts";
 import { world } from "../test/lockWorld.ts";
 import { agentStepLockRunKey, runDeliveryGraph } from "./deliveryRunner.ts";
 import { fetchQueuedCiRuns } from "./github.ts";
+import { opensNewPr } from "./nodePolicy.ts";
 import { _clearMergeProtocolCache, PR_LIMIT_INVALID, parseMergeProtocol } from "./mergeProtocol.ts";
 import { acquirePrSlot, githubLimitReader, heldPrSlots, type LimitReader, planSlots, pollPrSlots, releasePrSlot } from "./prSlots.ts";
+import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { acquireRepoLock, releaseRepoLock } from "./repoLockStore.ts";
 
 const REPO = "o/r";
@@ -129,11 +131,115 @@ test("a plan wave starts as many slices as fit; its opened slices count before t
   w.raw.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('o/r#9', ?, 9, 'u', 'dispatched', 'p-plan:o/r#9', ?, ?)`).run(REPO, NOW, NOW);
   assertEquals(await ask(w, "plan:o/r#9", limitOf(3), 5), { granted: true, count: 2 });
   w.raw.prepare(`INSERT INTO plan_tasks (plan_key, task_index, task_id, prompt, status, pr_key, created_at, updated_at) VALUES ('o/r#9', 0, 'a', 'p', 'opened', 'o/r#21', ?, ?)`).run(NOW, NOW);
-  await releasePrSlot(w.data, "plan:o/r#9");
+  await releasePrSlot(w.data, "plan:o/r#9", "p-plan:o/r#9");
   feature(w.raw, "o/r#30");
   feature(w.raw, "o/r#31");
   assertEquals((await ask(w, "o/r#30", limitOf(3))).granted, true);
   assertEquals((await ask(w, "o/r#31", limitOf(3))).granted, false);
+});
+
+const plan = (raw: DatabaseSync, key: string, processKey: string) =>
+  raw.prepare(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES (?, ?, 9, 'u', 'dispatched', ?, ?, ?)`).run(key, REPO, processKey, NOW, NOW);
+const graphRun = (raw: DatabaseSync, key: string, processKey: string | null, status = "running") => {
+  if (raw.prepare(`UPDATE delivery_graph_runs SET process_key = ?, status = ? WHERE run_key = ?`).run(processKey, status, key).changes > 0) return;
+  raw.prepare(`INSERT INTO delivery_graph_runs (run_key, process_key, digest, status, created_at, updated_at) VALUES (?, ?, 'd', ?, ?, ?)`).run(key, processKey, status, NOW, NOW);
+};
+const slots = (w: W) => w.raw.prepare(`SELECT run_key, process_key, state FROM pr_slots ORDER BY id`).all().map((r) => ({ ...r }));
+
+for (const key of ["deploy", "plan:deploy"]) {
+  const step0 = `${key}:n0:lock`;
+  test(`a relaunched graph's old reservation is dropped before capacity is shared out (${key})`, async () => {
+    for (const next of ["p-new", null]) {
+      const w = slotWorld();
+      graphRun(w.raw, key, `p-${step0}`);
+      pr(w.raw, 1);
+      assertEquals((await ask(w, step0, limitOf(1))).granted, false);
+      feature(w.raw, "o/r#10");
+      await ask(w, "o/r#10", limitOf(1));
+      graphRun(w.raw, key, next);
+      setPr(w.raw, 1, "merged");
+      assertEquals(await poll(w, limitOf(1)), ["o/r#10"]);
+    }
+  });
+  test(`an ended graph run frees its slot (${key})`, async () => {
+    const w = slotWorld();
+    graphRun(w.raw, key, `p-${step0}`);
+    assertEquals((await ask(w, step0, limitOf(1))).granted, true);
+    graphRun(w.raw, key, `p-${step0}`, "failed");
+    await poll(w, limitOf(1));
+    assertEquals(slots(w), []);
+  });
+}
+
+test("a blocked feature waiting for an acknowledgement frees its slot", async () => {
+  const w = slotWorld();
+  feature(w.raw, "o/r#1");
+  feature(w.raw, "o/r#2");
+  await ask(w, "o/r#1", limitOf(1));
+  await ask(w, "o/r#2", limitOf(1));
+  feature(w.raw, "o/r#1", "escalated");
+  assertEquals(await poll(w, limitOf(1)), [], "an escalated run can still open its PR");
+  feature(w.raw, "o/r#1", "awaiting_operator");
+  assertEquals(await poll(w, limitOf(1)), ["o/r#2"]);
+});
+
+test("a replaced instance can neither take nor release its replacement's slot", async () => {
+  const runs: [string, (raw: DatabaseSync) => void][] = [
+    ["o/r#1", (raw) => (feature(raw, "o/r#1"), void raw.prepare(`UPDATE feature_runs SET process_key = 'new'`).run())],
+    ["plan:o/r#9", (raw) => void plan(raw, "o/r#9", "new")],
+    ["plan:deploy:n0:lock", (raw) => void graphRun(raw, "plan:deploy", "new")],
+  ];
+  for (const [runKey, seed] of runs) {
+    const w = slotWorld();
+    seed(w.raw);
+    const as = (processKey: string, read = limitOf(1)) => acquirePrSlot(w.data, read, { repo: REPO, runKey, want: 1, processKey, now: new Date(NOW) });
+    const mine = [{ run_key: runKey, process_key: "new", state: "granted" }];
+    // The old instance is paused at its policy read while the replacement gets the slot.
+    const paused: LimitReader = async (repo) => {
+      assertEquals((await as("new")).granted, true);
+      return await limitOf(1)(repo);
+    };
+    assertEquals(await as("old", paused), { granted: false, count: 0 }, runKey);
+    assertEquals(slots(w), mine);
+    await as("old", async () => ({ limit: undefined, queuedCi: null }));
+    await releasePrSlot(w.data, runKey, "old");
+    assertEquals(slots(w), mine);
+    await releasePrSlot(w.data, runKey, "new");
+    assertEquals(slots(w), []);
+  }
+});
+
+test("without a limit, a run whose instance key is not published yet starts at once", async () => {
+  const w = slotWorld();
+  graphRun(w.raw, "deploy", null);
+  const ask1 = (read: LimitReader) => acquirePrSlot(w.data, read, { repo: REPO, runKey: "deploy:n0:lock", want: 1, processKey: "new", now: new Date(NOW) });
+  assertEquals(await ask1(async () => ({ limit: undefined, queuedCi: null })), { granted: true, count: null });
+  assertEquals(await ask1(limitOf(1)), { granted: false, count: 0 });
+  graphRun(w.raw, "deploy", "new");
+  assertEquals(await ask1(limitOf(1)), { granted: true, count: 1 });
+});
+
+test("a graph step asks for a slot only when it opens a new PR", async () => {
+  const of = (jobType: string, producesPr: boolean, receivesPr = false) => opensNewPr({ jobType, producesPr, receivesPr });
+  assertEquals([of("senior:feature", false), of("feature", false), of("senior:feature", true, true), of("senior:bump", true)], [true, true, true, true]);
+  assertEquals([of("senior:chore", false), of("senior:review", true), of("senior:pr-review", true), of("senior:fix-ci", true), of("senior:chore", true, true)], [false, false, false, false, false]);
+
+  const emits = [{ name: "pr", type: "pr" as const }];
+  const compiled = await compileDeliveryGraphSemantic({
+    nodes: [
+      { id: "a-bump", kind: "agent", agent: { jobType: "senior:bump", prompt: "p" }, emits },
+      { id: "b-land", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a-bump.pr" } } },
+      { id: "c-review", kind: "agent", agent: { jobType: "senior:review", converge: true, prompt: "p" }, emits },
+      { id: "d-polish", kind: "agent", agent: { jobType: "senior:polish", converge: true, prompt: "p" }, emits },
+      { id: "e-chore", kind: "agent", agent: { jobType: "senior:chore", prompt: "p" } },
+    ],
+    edges: [
+      { from: "a-bump.pr", to: "b-land" },
+      { from: "a-bump.pr", to: "d-polish" },
+    ],
+  });
+  assert(compiled.ok, JSON.stringify(compiled));
+  assertEquals([...JSON.stringify(compiled).matchAll(/callActivity id=\\?"(n\d+)_prSlot/g)].map((m) => m[1]).filter((v, i, all) => all.indexOf(v) === i), ["n0"]);
 });
 
 test("a run that holds the repo lock does not wait for work queued on that lock", () => {
@@ -206,6 +312,16 @@ async function withApp(protocol: unknown, fn: (app: App) => Promise<void>): Prom
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("acceptance: a graph whose run key starts with `plan:` still meets the limit", async () => {
+  await withApp({ prLimit: 1 }, async (app) => {
+    app.db.source().db.run(`INSERT INTO pull_requests (pr_key, repo, number, url, status, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'converging', ?, ?)`, [NOW, NOW]);
+    const run = await runDeliveryGraph(app.engine, step("deploy"), { repository: REPO, baseBranch: "main", runKey: "plan:deploy" });
+    assert(run.ok, JSON.stringify(run));
+    await app.engine.drain();
+    assertEquals((await heldPrSlots(app.db)).map((r) => r.run_key), ["plan:deploy:n0:lock"]);
+  });
+});
 
 const step = (name: string, jobType = "senior:feature") => ({ name, nodes: [{ id: "impl", kind: "agent" as const, agent: { jobType, prompt: name } }], edges: [] });
 

@@ -418,6 +418,10 @@ queued. If the queue can't be read, only the PR limit applies.
 
 - Feature runs, plan slices and graph steps that open a PR wait at the `pr-slot-gate` process, before they
   take the repo lock. Fixes, reviews and merges of open PRs never wait.
+- A graph step opens a PR if its job is `…:feature`, or if it emits a `pr` fact or sets `converge`/`merge`.
+  Except for `feature` jobs, a step that receives an agent's `pr` fact works on that PR and never waits.
+  For a step on a PR that is already open, use a job such as `senior:pr-review` or `senior:fix-ci`, which
+  never waits.
 - Held items start in the order they asked, as PRs merge or close. A plan wave starts as many slices as fit
   and runs the rest of the wave later.
 - `nwf status` lists held items under `heldStarts` with the reason, and the Overview page shows them.
@@ -892,7 +896,7 @@ into the next agent:
       "wait": { "kind": "pr", "target": "acme/repo-1#101", "match": { "prState": "merged" },
                 "poll": { "everyMs": 300000, "timeoutMs": 259200000 }, "onTimeout": "escalate" } },
     { "id": "undraft-merge-b", "kind": "agent",
-      "agent": { "jobType": "senior:feature", "repository": "acme/repo-2", "converge": true, "merge": true, "prompt": "Take draft PR acme/repo-2#202 out of draft; converge it to green and land it." } },
+      "agent": { "jobType": "senior:pr-review", "repository": "acme/repo-2", "converge": true, "merge": true, "prompt": "Take draft PR acme/repo-2#202 out of draft; converge it to green and land it." } },
     { "id": "manual-publish", "kind": "human",
       "human": { "prompt": "Run the manual OTP-authenticated `npm publish` for @acme/widget. Record the exact published version." },
       "emits": [ { "name": "publishedVersion", "type": "version" } ] },
