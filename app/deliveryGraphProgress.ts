@@ -30,6 +30,7 @@ import { DELIVERY_HUMAN_PROCESS_ID, deliveryHumanNodeTaskId } from "./deliveryHu
 import { fetchFullVariableValue } from "./engineVariable.ts";
 import { parsePr } from "./prParse.ts";
 import { DEFAULT_PROBE_POLL_EVERY } from "./readiness.ts";
+import { isoDurationToMs } from "./reviewWait.ts";
 
 /** A node's derived lifecycle state. */
 export type DeliveryNodeState = DeliveryGraphNodeProgress["state"];
@@ -39,6 +40,9 @@ export interface ElementInstanceFact {
   elementId: string;
   elementInstanceKey: string;
   state: "ACTIVE" | "COMPLETED" | "TERMINATED";
+  /** When the instance started / ended (ISO 8601); absent when the engine does not serve it. */
+  startDate?: string;
+  endDate?: string;
 }
 /** One variable as the engine reports it (value is serialized JSON). */
 export interface VariableFact {
@@ -316,16 +320,41 @@ export function deriveNodeProgress(input: {
       kind: node.kind,
       element: node.element,
       state,
+      ...nodeTimes(body),
       dependsOn: [...node.dependsOn],
       activeElements: state === "active" || state === "escalated" || state === "failed" ? activeElements : [],
       boundFacts,
       lastProbe,
       ...pollCadence(node, input.pollEveryByNode, input.pollEveryDefaultedNodes),
+      nextPollAt: node.kind === "wait" ? nextPollAt(own, node.element, varsByScope) : null,
       childRunKeys,
       escalation,
       incident,
     };
   });
+}
+
+/** When the node started and finished (issue #1065): the dates of the body instance its state is read from
+ * (ACTIVE, else COMPLETED, else TERMINATED; the newest of those). `null` = not started / not finished, or
+ * the engine does not serve element-instance dates. */
+function nodeTimes(body: readonly ElementInstanceFact[]): Pick<DeliveryNodeProgress, "startedAt" | "finishedAt"> {
+  for (const state of ["ACTIVE", "COMPLETED", "TERMINATED"] as const) {
+    const e = body.filter((b) => b.state === state).sort(byKeyDesc)[0];
+    if (e) return { startedAt: e.startDate ?? null, finishedAt: e.endDate ?? null };
+  }
+  return { startedAt: null, finishedAt: null };
+}
+
+/** When a parked wait polls next (issue #1065): the last probe time plus the CURRENT (backed-off, #1808)
+ * cadence. The poll wait is entered the moment a probe finishes, so its start IS the last probe time.
+ * `null` while a probe is running, once the loop ended, or when either half is unknown. */
+function nextPollAt(own: readonly ElementInstanceFact[], element: string, varsByScope: ReadonlyMap<string, ReadonlyMap<string, string>>): string | null {
+  const poll = own.filter((e) => e.elementId === `${element}_waitPoll` && e.state === "ACTIVE").sort(byKeyDesc)[0];
+  if (poll?.startDate === undefined) return null;
+  const every = parseJson(varsByScope.get(poll.elementInstanceKey)?.get("probePollEvery") ?? "null");
+  const lastProbeAt = Date.parse(poll.startDate);
+  const everyMs = typeof every === "string" ? isoDurationToMs(every, "") : 0;
+  return Number.isNaN(lastProbeAt) || everyMs <= 0 ? null : new Date(lastProbeAt + everyMs).toISOString();
 }
 
 /** A wait node's poll cadence (issue #1080): the seeded one — flagged `pollEveryDefaulted` when the seed
@@ -503,6 +532,8 @@ export const WAIT_PROBE_ELEMENT_SUFFIX: Readonly<Record<string, string>> = {
   "probe-loop": "_probeLoop",
   probe: "_task",
   "wait-poll": "_waitPoll",
+  // Issue #1808: the poll timer races a wake message, so a parked loop's token sits on this gateway.
+  "wait-poll-or-wake": "_waitPoll",
   "probe-last-attempt": "_lastAttempt",
 };
 
@@ -863,6 +894,13 @@ export async function readEngineFacts(
       for (const e of rekeyed) setEl(e);
       const loop = rekeyed.filter((e) => e.elementId === `${el}_probeLoop`).sort(byKeyDesc)[0];
       if (loop !== undefined) addVars(page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: loop.elementInstanceKey }))));
+      // Issue #1065: a not-ready poll writes its backed-off cadence to the child ROOT; re-scope it onto the
+      // parked poll wait it arms, so it is never confused with the node's seeded (un-backed-off) cadence.
+      const poll = rekeyed.filter((e) => e.elementId === `${el}_waitPoll` && e.state === "ACTIVE").sort(byKeyDesc)[0];
+      if (poll !== undefined) {
+        const every = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "probePollEvery" })));
+        addVars(every.map((v) => ({ ...v, scopeKey: poll.elementInstanceKey })));
+      }
       const last = rekeyed.filter((e) => e.elementId === `${el}_lastAttempt`).sort(byKeyDesc)[0];
       if (last !== undefined) {
         // PR #1839 review: read the final-attempt result BY NAME — an unfiltered child-root read also

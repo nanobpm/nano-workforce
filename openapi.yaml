@@ -5430,7 +5430,7 @@ components:
     DeliveryGraphNodeProgress:
       type: object
       additionalProperties: false
-      required: [id, kind, element, state, dependsOn, activeElements, boundFacts, lastProbe, pollEvery, childRunKeys, escalation, incident]
+      required: [id, kind, element, state, startedAt, finishedAt, dependsOn, activeElements, boundFacts, lastProbe, pollEvery, nextPollAt, childRunKeys, escalation, incident]
       properties:
         id:
           type: string
@@ -5443,6 +5443,14 @@ components:
         state:
           type: string
           enum: [pending, active, satisfied, escalated, skipped, failed]
+        startedAt:
+          type: string
+          nullable: true
+          description: When the node started (ISO-8601); null when it has not, or when the engine does not report it.
+        finishedAt:
+          type: string
+          nullable: true
+          description: When the node completed or was withdrawn (ISO-8601); null while it is unfinished, or when the engine does not report it.
         dependsOn:
           type: array
           items:
@@ -5481,6 +5489,10 @@ components:
         pollEveryDefaulted:
           type: boolean
           description: Present (true) when pollEvery is the compiler's default cadence rather than a configured one.
+        nextPollAt:
+          type: string
+          nullable: true
+          description: Wait nodes — when the parked wait polls next (ISO-8601), the last probe time plus the current cadence, which backs off from pollEvery; null when no poll is scheduled or the time is unknown.
         childRunKeys:
           type: array
           items:
