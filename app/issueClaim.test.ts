@@ -126,7 +126,7 @@ test("issueClaimEscalationQuestion names the issue, holders and run, with fallba
 test("feature.bpmn: the claim precedes the repo lock and every escalation answer is routed", () => {
   const xml = readFileSync(new URL("../resources/processes/feature.bpmn", import.meta.url), "utf8");
   const flows = [...xml.matchAll(/<bpmn:sequenceFlow id="[^"]+"[^>]*sourceRef="([^"]+)" targetRef="([^"]+)"/g)].map((m) => `${m[1]}->${m[2]}`);
-  for (const f of ["gw-readiness->issue-claim", "readiness-preflight->issue-claim", "issue-claim->gw-claim", "gw-claim->gw-lock-join", "gw-claim->issue-claim-escalation", "gw-claim-resolution->issue-claim", "gw-claim-resolution->claim-wait", "gw-claim-resolution->record-feature-claim-cancelled", "be_claim_wait->issue-claim-escalation", "claim-wait->gw-lock-join", "gw-blocked->issue-claim-release-blocked", "issue-claim-release-blocked->lock-release-blocked"]) {
+  for (const f of ["gw-readiness->issue-claim", "readiness-preflight->issue-claim", "issue-claim->gw-claim", "gw-claim->gw-pr-slot-needed", "gw-pr-slot-needed->gw-lock-join", "pr-slot-call->gw-lock-join", "gw-claim->issue-claim-escalation", "gw-claim-resolution->issue-claim", "gw-claim-resolution->claim-wait", "gw-claim-resolution->record-feature-claim-cancelled", "be_claim_wait->issue-claim-escalation", "claim-wait->gw-pr-slot-needed", "gw-blocked->issue-claim-release-blocked", "issue-claim-release-blocked->lock-release-blocked"]) {
     assert.ok(flows.includes(f), `missing flow ${f}`);
   }
   assert.ok(!flows.includes("gw-readiness->gw-lock-join"), "the repo lock is never taken before the claim");

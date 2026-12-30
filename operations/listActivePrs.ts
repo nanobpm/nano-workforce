@@ -7,6 +7,7 @@
 // stays HERE (the runtime does not enforce OpenAPI `security`): when NANO_PR_WEBHOOK_SECRET is set,
 // callers must present it via the x-hook-secret header. Unset → open (unchanged default).
 
+import type { AppApi } from "@nanobpm/urban";
 import { listEnvelope, withProcessInstanceKey } from "../app/apiShape.ts";
 import { footprintHitRate } from "../app/batchDispatch.ts";
 import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrerequisite.ts";
@@ -14,6 +15,7 @@ import { frictionSweepLag } from "../app/friction.ts";
 import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
 import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
 import { activeDeliveries, activePrs } from "../app/prProjection.ts";
+import { heldPrSlots } from "../app/prSlots.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -58,8 +60,14 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   const body = activePrsBody(attributed, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data));
   // Issue #1291: how well batch dispatch predicted the files each issue touched.
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
-  return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()), footprints: await footprintHitRate(app.data) } };
+  return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()), footprints: await footprintHitRate(app.data), heldStarts: await heldStarts(app.data) } };
 });
+
+/** Issue #2052: the starts held by a repo's `prLimit`, oldest first per repo (one indexed read). */
+async function heldStarts(data: AppApi["data"]) {
+  const rows = data ? await heldPrSlots(data) : [];
+  return rows.map((r) => ({ repo: r.repo, runKey: r.run_key, reason: r.reason, since: r.requested_at, processInstanceKey: r.process_key }));
+}
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the
  *  #936 1 s to 5 s — the console-proxy timeout is the hard ceiling this must never approach; the

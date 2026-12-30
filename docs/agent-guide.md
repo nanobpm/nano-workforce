@@ -409,6 +409,23 @@ run, even with `"freshHeadRun": "none"`. It starts at most one run per head; if 
 either, the PR waits and then escalates. With `reopen` or `ready-or-reopen` the extra run comes from a close
 and reopen, which can't tie again, so CI should also run on `reopened`. The key is off by default, and repos without it behave as before.
 
+### Limit the PRs in flight (opt-in)
+
+Set `"prLimit": 3` in the repo's `merge-protocol` descriptor to hold **new** work while the repo has three
+active PRs. This keeps a burst of PRs from filling the CI queue. To watch the CI queue as well, use
+`"prLimit": { "inFlight": 3, "queuedCiRuns": 20 }`: new work is also held while 20 or more workflow runs are
+queued. If the queue can't be read, only the PR limit applies.
+
+- Feature runs, plan slices and graph steps that open a PR wait at the `pr-slot-gate` process, before they
+  take the repo lock. Fixes, reviews and merges of open PRs never wait.
+- Held items start in the order they asked, as PRs merge or close. A plan wave starts as many slices as fit
+  and runs the rest of the wave later.
+- `nwf status` lists held items under `heldStarts` with the reason, and the Overview page shows them.
+- An operator starts one past the limit with **Start now** on that page or `nwf held start <repo> <runKey>`.
+
+The key is off by default, and repos without it behave as before. A wrong value is ignored and
+`nwf status` shows a warning.
+
 ### The friction sweep (opt-in)
 
 The friction sweep reviews what agents did since the last sweep and files deduplicated,
@@ -1026,7 +1043,7 @@ and nwf never infers a dependency you did not write. The tested example is
 2. **Preview.** `c8ctl nwf graph plan --body @intent.json` is pure: nothing is stored. Check the
    `roots`, `leaves`, per-issue `after`, `depthGroups` and `longestChain` against the request, and
    show the operator `sideEffects` (one `senior:feature` agent run and one `converge-merge` per
-   issue). For the example it returns digest `ad168347b71f`, depth groups
+   issue). For the example it returns digest `3cb67cb6c246`, depth groups
    `[1552,1553,1554] [1555,1556] [1557,1558] [1559,1560,1561] [1562] [1563]` and longest chain
    `1552 → 1555 → 1557 → 1561 → 1562 → 1563`.
 3. **Correct.** An invalid intent is a `400` whose `errors.items[]` carry a stable `code`, the input

@@ -231,3 +231,15 @@ test("select-wave attaches each dispatched task's capability needs, [] when none
   ]);
   assertEquals(byId.get("b").needs, []);
 });
+
+test("issue #2052: select-wave starts only as many slices as have a PR slot; the rest stay pending", async () => {
+  const rows: Row[] = ["a", "b", "c"].map((task_id, i) => ({ id: i + 1, plan_key: "owner/repo#63", task_id, prompt: "p", status: "pending" as const, wave: 1 }));
+  const run = async (prSlotCount: number | null) => {
+    // biome-ignore lint/suspicious/noExplicitAny: job double.
+    const out = await handler({ variables: { planKey: "owner/repo#63", currentWave: 1, prSlotCount } } as any, fakeApp(rows, []));
+    return (out as { waveTasks: { id: string }[] }).waveTasks.map((t) => t.id);
+  };
+  assertEquals(await run(2), ["a", "b"]);
+  assertEquals(rows.map((r) => r.status), ["pending", "pending", "pending"]);
+  assertEquals(await run(null), ["a", "b", "c"]);
+});

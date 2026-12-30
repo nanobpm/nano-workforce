@@ -13,7 +13,10 @@ export const DELIVERY_CONNECTOR_BPMN_PATH = new URL("../resources/processes/deli
 // Issue #1916: a `human` node parks its task in the shared `delivery-human` cell.
 export const DELIVERY_HUMAN_BPMN_PATH = new URL("../resources/processes/delivery-human.bpmn", import.meta.url);
 
-/** Deploys every shared cell a compiled delivery graph calls (`wait-probe` + `agent-work-sla` + `converge-cell` + `delivery-connector` + `delivery-human`). */
+// Issue #2052: a PR-opening `agent` node waits for a PR slot in the shared `pr-slot-gate`.
+export const PR_SLOT_GATE_BPMN_PATH = new URL("../resources/processes/pr-slot-gate.bpmn", import.meta.url);
+
+/** Deploys every shared cell a compiled delivery graph calls (`wait-probe` + `agent-work-sla` + `converge-cell` + `delivery-connector` + `delivery-human` + `pr-slot-gate`). */
 export async function deployWaitProbeCell(engine: {
   deployResources(resources: { name: string; content: string; contentType: string }[]): Promise<unknown>;
 }): Promise<void> {
@@ -23,6 +26,7 @@ export async function deployWaitProbeCell(engine: {
     ["converge-cell.bpmn", CONVERGE_CELL_BPMN_PATH],
     ["delivery-connector.bpmn", DELIVERY_CONNECTOR_BPMN_PATH],
     ["delivery-human.bpmn", DELIVERY_HUMAN_BPMN_PATH],
+    ["pr-slot-gate.bpmn", PR_SLOT_GATE_BPMN_PATH],
   ] as const) {
     const content = await readFile(path, "utf8");
     await engine.deployResources([{ name, content, contentType: "application/xml" }]);

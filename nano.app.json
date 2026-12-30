@@ -435,6 +435,10 @@
       "handler": "workers/record-plan-abandoned/worker.ts"
     },
     {
+      "taskType": "pr-slot.acquire",
+      "handler": "workers/pr-slot-acquire/worker.ts"
+    },
+    {
       "taskType": "lock.acquire",
       "handler": "workers/lock-acquire/worker.ts"
     },

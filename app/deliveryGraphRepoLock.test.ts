@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
-import { agentLockReleaseFeel, compileDeliveryGraphSemantic, connectorHandoffReleaseFeel, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
+import { agentLockReleaseFeel, prSlotNeededFeel, compileDeliveryGraphSemantic, connectorHandoffReleaseFeel, DELIVERY_LOCK_GRANTED_MESSAGE_ID, LOCK_DRAIN_GATE_PROCESS_ID, LOCK_ACQUIRE_JOB_TYPE, LOCK_RELEASE_JOB_TYPE } from "./deliveryGraphCompiler.ts";
 import { buildDeliveryGraphRunRow, DELIVERY_PHASE, deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS, settleEndedRunningRun } from "./deliveryGraphRun.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import { pollDeliveryGraphPhase } from "./deliveryPasses.ts";
@@ -209,8 +209,10 @@ test("issue #1348: the compiled agent step wires the canonical lock workers and 
   assert(bpmn.includes(`type="${LOCK_ACQUIRE_JOB_TYPE}"`) && bpmn.includes(`type="${LOCK_RELEASE_JOB_TYPE}"`), "lock workers");
   // Issue #1668: the entry runs the issue-claim gate first (skipped when the step closes no issue), then the lock.
   assert(/<bpmn:sequenceFlow id="(\w+)_i0" sourceRef="\1_start" targetRef="\1_clNeed"/.test(bpmn), "entry checks for an issue to claim first");
-  assert(/<bpmn:sequenceFlow id="(\w+)_clSkip" sourceRef="\1_clNeed" targetRef="\1_lock"/.test(bpmn), "no issue: straight to the lock");
-  assert(/<bpmn:sequenceFlow id="(\w+)_clOk" sourceRef="\1_clGw" targetRef="\1_lock"/.test(bpmn), "claimed: then the lock");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clSkip" sourceRef="\1_clNeed" targetRef="\1_psNeed"/.test(bpmn), "no issue: straight to the PR limit (issue #2052)");
+  assert(/<bpmn:sequenceFlow id="(\w+)_clOk" sourceRef="\1_clGw" targetRef="\1_psNeed"/.test(bpmn), "claimed: then the PR limit");
+  assert(/<bpmn:sequenceFlow id="(\w+)_psSkip" sourceRef="\1_psNeed" targetRef="\1_lock"/.test(bpmn), "no repository: straight to the lock");
+  assert(/<bpmn:sequenceFlow id="(\w+)_psDone" sourceRef="\1_prSlot" targetRef="\1_lock"/.test(bpmn), "a PR slot first, then the lock");
   assert(/<bpmn:sequenceFlow id="(\w+)_lk" sourceRef="\1_lock" targetRef="\1_slaArm"/.test(bpmn), "then arms the work SLA");
   assert(/<bpmn:sequenceFlow id="(\w+)_ulDone" sourceRef="\1_unlock" targetRef="\1_end"/.test(bpmn), "release before end");
   // Every flow into the node end comes from the release gateway / release task — no path skips it. A
@@ -952,11 +954,12 @@ test("PR #2019 review: every scope copying nodeInputs.<el>.lock asserts nodeInpu
   const scopes = [...compiled.semanticBpmn.matchAll(/<bpmn:\w+ id="(\w+)"[^>]*>\s*(?:<bpmn:(?:incoming|outgoing)>[^<]*<\/bpmn:\w+>\s*)*<bpmn:extensionElements>(?:(?!<\/bpmn:extensionElements>)[\s\S])*?<zeebe:ioMapping>([\s\S]*?)<\/zeebe:ioMapping>/g)]
     .filter((m) => m[2]!.includes("nodeInputs.n0.lock."));
   const unguarded = scopes.filter((m) => !/^\s*<zeebe:input [^\n]*target="nodeInputsPresent"/.test(m[2]!)).map((m) => m[1]);
-  assertEquals(scopes.map((m) => m[1]).sort(), ["n0_ldPollAcq", "n0_ldReAcq", "n0_ldUnlock", "n0_ldWrap", "n0_lock", "n0_lockDrain", "n0_unlock"]);
+  assertEquals(scopes.map((m) => m[1]).sort(), ["n0_ldPollAcq", "n0_ldReAcq", "n0_ldUnlock", "n0_ldWrap", "n0_lock", "n0_lockDrain", "n0_prSlot", "n0_unlock"]);
   // The called gate activates inside `n0_ldWrap` (guarded) and its start envelope is closed, so it carries no assert.
-  assertEquals(unguarded, ["n0_lockDrain"]);
+  // The PR-slot gate's start envelope is closed too: the gateway right before the call asserts (issue #2052).
+  assertEquals(unguarded.sort(), ["n0_lockDrain", "n0_prSlot"]);
   // Both release gates are read after a durable wait and have no input mapping, so their condition asserts instead.
-  for (const feel of [agentLockReleaseFeel("n0"), connectorHandoffReleaseFeel("n0")]) assert(feel.startsWith("=if (assert(true, is defined(nodeInputs)"), feel);
+  for (const feel of [prSlotNeededFeel("n0"), agentLockReleaseFeel("n0"), connectorHandoffReleaseFeel("n0")]) assert(feel.startsWith("=if (assert(true, is defined(nodeInputs)"), feel);
 });
 
 test("issue #1362: every compiled agent step's lock wait carries the drain boundary into the lock-drain gate", async () => {

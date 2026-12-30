@@ -2664,6 +2664,9 @@ function serviceBodyLines(
   // Issue #962: the lowered converge/merge enrollment (see {@link enrollmentLines}). Computed up front
   // because BOTH escalations' validated resumes route through it.
   const hasEnrollment = isAgent && enrollmentTarget !== null;
+  // Issue #2052: a step that opens a PR (a feature job, or one whose PR is enrolled) asks for a PR slot first.
+  const opensPr = isAgent && (hasEnrollment || taskDefAttr.endsWith(':feature"'));
+  const claimedTarget = opensPr ? `${el}_psNeed` : `${el}_lock`;
   // Issue #1348: an agent's "node end" is the repo-lock release gateway ({@link agentLockReleaseLines}).
   // Issue #1372 (PR #1788 review): a connector's escalation Continue/resume skips its worker, so it would
   // skip the hold-to-end hand-off too — route those paths through the connector's hand-off release.
@@ -2912,8 +2915,9 @@ function serviceBodyLines(
       ...(hasEnrollment && timeoutResumable ? [] : [timeoutResumable ? `${esc}Vok` : `${esc}Rc`]),
       ...((hasEnrollment && contractResumable) || contractRecheck ? [] : [contractResumable ? `${contractEsc}Vok` : `${contractEsc}Rc`]),
     ]),
-    ...agentClaimLines(el, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
-    ...agentLockAcquireLines(el, nodeId, reservedFlagTargets),
+    ...agentClaimLines(el, claimedTarget, reservedFlagTargets, contractMetVar, agentContractProceedCondition(contractGate.requiredEmits, contractGate.guardFacts, contractGate.dataRequired, contractGate.skipExempt, enrollmentTarget !== null, true).replace(/^=/, "")),
+    ...(opensPr ? agentPrSlotLines(el) : []),
+    ...agentLockAcquireLines(el, opensPr ? [`${el}_psSkip`, `${el}_psDone`] : [`${el}_clSkip`, `${el}_clOk`], nodeId, reservedFlagTargets),
     flow(`${el}_i0`, `${el}_start`, `${el}_clNeed`),
     flow(`${el}_lk`, `${el}_lock`, `${el}_slaArm`),
     flow(`${el}_i1`, `${el}_work`, `${el}_cf`),
@@ -2946,6 +2950,42 @@ export const DELIVERY_CONNECTOR_PROCESS_ID = "delivery-connector";
  * activation-anchored SLA check loop (issue #1814). */
 export const AGENT_WORK_SLA_PROCESS_ID = "agent-work-sla";
 
+/** The callable gate of the per-repo limit on PRs in flight (issue #2052). */
+export const PR_SLOT_GATE_PROCESS_ID = "pr-slot-gate";
+
+/** FEEL: whether agent step `el` asks for a PR slot — it has a repository. The gate's start envelope is closed,
+ * so the call can't carry the `nodeInputs` preflight; this condition asserts it instead. */
+export function prSlotNeededFeel(el: string): string {
+  return agentLockNeededFeel(el).replace("=if (", `=if (${nodeInputsAssertExpr(el)} and `);
+}
+
+/** Issue #2052: a PR-opening step asks for a PR slot after its claims and BEFORE its repo lock, so a held
+ * step never blocks the repo. Its slot key is its lock key. */
+function agentPrSlotLines(el: string): string[] {
+  return [
+    `      <bpmn:exclusiveGateway id="${el}_psNeed" name="PR limit gate?" default="${el}_psSkip">`,
+    `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
+    `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_psAsk</bpmn:outgoing>`,
+    `        <bpmn:outgoing>${el}_psSkip</bpmn:outgoing>`,
+    "      </bpmn:exclusiveGateway>",
+    `      <bpmn:callActivity id="${el}_prSlot" name="Wait for a PR slot">`,
+    "        <bpmn:extensionElements>",
+    `          <zeebe:calledElement processId="${PR_SLOT_GATE_PROCESS_ID}" propagateAllParentVariables="false" propagateAllChildVariables="false" />`,
+    "          <zeebe:ioMapping>",
+    `            <zeebe:input source="=nodeInputs.${el}.lock.repo" target="repo" />`,
+    `            <zeebe:input source="=nodeInputs.${el}.lock.runKey" target="prSlotKey" />`,
+    "          </zeebe:ioMapping>",
+    "        </bpmn:extensionElements>",
+    `        <bpmn:incoming>${el}_psAsk</bpmn:incoming>`,
+    `        <bpmn:outgoing>${el}_psDone</bpmn:outgoing>`,
+    "      </bpmn:callActivity>",
+    `      <bpmn:sequenceFlow id="${el}_psAsk" name="ask" sourceRef="${el}_psNeed" targetRef="${el}_prSlot"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(prSlotNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
+    flow(`${el}_psSkip`, `${el}_psNeed`, `${el}_lock`),
+    flow(`${el}_psDone`, `${el}_prSlot`, `${el}_lock`),
+  ];
+}
+
 /** FEEL: whether agent step `el` claims an issue — its runner-seeded `nodeInputs.<el>.claim.targets` is a
  * non-empty list (the step's instruction closes at least one issue). Root-read like
  * {@link agentLockNeededFeel}. */
@@ -2965,7 +3005,7 @@ export function agentClaimNeededFeel(el: string): string {
  * continues to the lock. A SKIPPED step (claim cancel or lock-drain abandon) releases its own claims at once
  * (`<el>_clRel`, issue #2017); every other claim is released by the poller's run-ended reconcile (its run key
  * is the step's lock key). */
-function agentClaimLines(el: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
+function agentClaimLines(el: string, claimedTarget: string, reservedTargets: readonly string[], contractMetVar: string, skippedContract: string): string[] {
   const cancelled = nodeControlVar(el, "claimCancelled", reservedTargets);
   const cancels = nodeControlVar(el, "claimCancels", reservedTargets);
   const item = nodeControlVar(el, "claimItem", reservedTargets);
@@ -3034,9 +3074,9 @@ function agentClaimLines(el: string, reservedTargets: readonly string[], contrac
     `        <bpmn:outgoing>${el}_clNo</bpmn:outgoing>`,
     "      </bpmn:exclusiveGateway>",
     `      <bpmn:sequenceFlow id="${el}_clGo" name="claim" sourceRef="${el}_clNeed" targetRef="${el}_claim"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${escapeXmlText(agentClaimNeededFeel(el))}</bpmn:conditionExpression></bpmn:sequenceFlow>`,
-    flow(`${el}_clSkip`, `${el}_clNeed`, `${el}_lock`),
+    flow(`${el}_clSkip`, `${el}_clNeed`, claimedTarget),
     flow(`${el}_clDone`, `${el}_clAgg`, `${el}_clGw`),
-    flow(`${el}_clOk`, `${el}_clGw`, `${el}_lock`),
+    flow(`${el}_clOk`, `${el}_clGw`, claimedTarget),
     // Issue #2017: both skip paths hand back the claims the step added BEFORE the skip contract can park on a
     // human. The graph stays live while any sibling waits, so the run-ended reconcile would leave the issues
     // looking held to every other login. One `pr.issue-claim-release` per releasable target (an empty list
@@ -3152,13 +3192,12 @@ function agentLockReleaseEntry(el: string): string {
  * inside a `<el>_lock` subProcess that scopes the lock inputs. A step with no resolved repository
  * (`repoless`) skips straight through. Entered by `<el>_i0`, left by `<el>_lk` (to the work SLA arm),
  * so a Retry (which re-enters at `<el>_slaArm`) keeps the lock it already holds. */
-function agentLockAcquireLines(el: string, nodeId: string, reservedTargets: readonly string[]): string[] {
+function agentLockAcquireLines(el: string, entries: readonly string[], nodeId: string, reservedTargets: readonly string[]): string[] {
   const granted = nodeControlVar(el, "lockGranted", reservedTargets);
   const id = (s: string): string => `${el}_lock${s}`;
   return [
     `      <bpmn:subProcess id="${el}_lock" name="Acquire repo lock">`,
-    `        <bpmn:incoming>${el}_clSkip</bpmn:incoming>`,
-    `        <bpmn:incoming>${el}_clOk</bpmn:incoming>`,
+    ...entries.map((f) => `        <bpmn:incoming>${f}</bpmn:incoming>`),
     `        <bpmn:incoming>${el}_ldWait</bpmn:incoming>`,
     `        <bpmn:outgoing>${el}_lk</bpmn:outgoing>`,
     "        <bpmn:extensionElements>",

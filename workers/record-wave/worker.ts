@@ -29,6 +29,8 @@ import {
 } from "../../app/plan.ts";
 import { significantFiles } from "../../app/prOverlap.ts";
 import { parsePr } from "../../app/prParse.ts";
+import { releasePrSlot } from "../../app/prSlots.ts";
+import { lockRunKeyOf } from "../../app/repoLockStore.ts";
 import { parseTaskDelta, readTaskDeltas, recordTaskDelta } from "../../app/taskDelta.ts";
 import { partitionTrialHeads, shouldRunTrialMerge, type TrialMergeHead } from "../../app/trialMerge.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
@@ -363,6 +365,14 @@ export const makeHandler = (deps: RecordWaveDeps): AppJobHandler<In, Out> => asy
         err: String(err),
       });
     }
+  }
+
+  // Issue #2052: the slices' PRs count by themselves now, so the wave gives its PR slots back.
+  try {
+    const slotKey = lockRunKeyOf({ planKey });
+    if (slotKey) await releasePrSlot(app.data, slotKey);
+  } catch (err) {
+    app.log.error(`record-wave: releasing the PR slots failed for ${planKey}`, { err: String(err) });
   }
 
   const nextWave = stillPendingCurrentWave ? currentWave : currentWave + 1;

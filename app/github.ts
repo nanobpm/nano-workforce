@@ -6480,6 +6480,28 @@ function queueFailureReader(token: string): QueueFailureReader {
   };
 }
 
+/** How many workflow runs are queued in the repo (issue #2052). Null without a transport; throws when the read fails. */
+export async function fetchQueuedCiRuns(repo: string, token: string): Promise<number | null> {
+  const path = `repos/${repo}/actions/runs?status=queued&per_page=1`;
+  const site = "github.fetch-queued-ci-runs";
+  let body: string;
+  if (await useGh()) body = await runGh(["api", path], { site, timeoutMs: 30_000 });
+  else {
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      site,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    body = await r.text();
+  }
+  const parsed: unknown = JSON.parse(body);
+  const total = typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, "total_count") : undefined;
+  if (typeof total !== "number") throw new Error(`${repo}: the queued workflow runs response has no total_count`);
+  return total;
+}
+
 /** One failed job's evidence: its failure annotations plus the error-bearing part of its log ("" when
  *  neither is readable). */
 async function jobFailureEvidence(get: QueueFailureReader, repo: string, jobId: number | string | undefined): Promise<string> {

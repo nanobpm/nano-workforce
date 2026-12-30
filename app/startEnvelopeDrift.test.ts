@@ -296,7 +296,7 @@ async function compiledConvergeCellInputs(calls: Map<string, Set<string>>): Prom
   const found = new Map<string, number>();
   for (const ca of r.bpmn.matchAll(/<bpmn:callActivity\b[\s\S]*?<\/bpmn:callActivity>/g)) {
     const called = /<zeebe:calledElement\b[^>]*\bprocessId="([^"]+)"/.exec(ca[0])?.[1];
-    if (called !== "converge-cell" && called !== "lock-drain-gate") continue;
+    if (called !== "converge-cell" && called !== "lock-drain-gate" && called !== "pr-slot-gate") continue;
     found.set(called, (found.get(called) ?? 0) + 1);
     const set = calls.get(called) ?? new Set<string>();
     for (const i of ca[0].matchAll(/<zeebe:input\b[^>]*\btarget="([^"]+)"/g)) set.add(i[1] ?? "");
@@ -304,6 +304,7 @@ async function compiledConvergeCellInputs(calls: Map<string, Set<string>>): Prom
   }
   assert(found.get("converge-cell") === 1, `expected the compiled enrollment to call converge-cell once, got ${found.get("converge-cell") ?? 0}`);
   assert((found.get("lock-drain-gate") ?? 0) >= 1, "expected the compiled agent step to call lock-drain-gate");
+  assert((found.get("pr-slot-gate") ?? 0) >= 1, "expected the compiled agent step to call pr-slot-gate");
 }
 
 const ENVELOPES = startEnvelopes();

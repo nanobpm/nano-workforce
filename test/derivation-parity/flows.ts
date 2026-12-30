@@ -379,6 +379,10 @@ export const PORTS: readonly PortEntry[] = [
     blockedReason: `${MULTI_START_END_BLOCK} (issue-claim-gate: 1 start, 2 ends; also a timer-raced wait subprocess)`,
   },
   {
+    model: "pr-slot-gate",
+    blockedReason: "blocked (event-based gateway, not yet expressible in `defineFlow`): the slot wait races the `pr-slot-granted` message against a re-check timer (issue #2052)",
+  },
+  {
     model: "lock-drain-gate",
     blockedReason:
       "blocked (shared delivery cell, not yet ported): a hand-authored single-start/single-end " +

@@ -46,6 +46,7 @@ import { admitPlan, ESCALATION_SLA_TIMEOUT, plansTracking } from "./plan.ts";
 import { retryStaleOverlapBodies } from "./prOverlap.ts";
 import { parsePr } from "./prParse.ts";
 import { reviewWaiterRefs, trackedPrRefs, workforceOwnedProcessKeys } from "./prProjection.ts";
+import { githubLimitReader, pollPrSlots } from "./prSlots.ts";
 import { prsTracking } from "./prSubmit.ts";
 import { currentReleaseGateGithub } from "./releaseGate.ts";
 import { pollRepoLocks, repoLockDeps } from "./repoLockReconciler.ts";
@@ -307,6 +308,8 @@ async function pollOncePass(
   );
   // Issue #1319: release stale repo locks of ended runs; re-evaluate grants (legacy holders included).
   await pollRepoLocks(data, engine, engineRest);
+  // Issue #2052: start held work, oldest first, as PRs merge or close.
+  if (github) await withGithubStage("pr-slots", () => pollPrSlots(data, engine, githubLimitReader(token)).then(() => undefined));
   // Issue #1511: a merged run whose issue is still open is closed (classifier) or escalated on the run.
   try {
     await pollDeliveredIssueSettle({
