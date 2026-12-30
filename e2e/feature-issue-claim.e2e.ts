@@ -98,7 +98,7 @@ describe("feature.bpmn issue claim (issue #1349)", () => {
     await start();
     assert.deepEqual(state.assignees.get(7), [US]);
     const flows = takenFlows(app);
-    assert.ok(flows.includes("gw-claim->gw-lock-join"), `the claim passes (flows: ${flows.join(", ")})`);
+    assert.ok(flows.includes("gw-claim->gw-pr-slot-needed"), `the claim passes (flows: ${flows.join(", ")})`);
     assert.ok(flows.includes(IMPLEMENTING), "the claimed run implements");
   });
 
@@ -114,7 +114,7 @@ describe("feature.bpmn issue claim (issue #1349)", () => {
     const pik = await start();
     assert.equal((await openClaimTasks(pik)).length, 1, `lock warning raised (flows: ${takenFlows(app).join(", ")})`);
     assert.ok(!takenFlows(app).includes(IMPLEMENTING), "a claimed-elsewhere run never implements");
-    assert.ok(!takenFlows(app).includes("gw-claim->gw-lock-join"), "nor takes the repo lock");
+    assert.ok(!takenFlows(app).includes("gw-claim->gw-pr-slot-needed"), "nor takes the repo lock");
     assert.deepEqual(state.assignees.get(7), [OTHER], "the other login's assignment is untouched");
   });
 
@@ -139,7 +139,7 @@ describe("feature.bpmn issue claim (issue #1349)", () => {
     state.assignees.set(7, []);
     await app.advanceTime(5 * 60_000 + 1_000);
     await app.settle();
-    assert.ok(takenFlows(app).includes("claim-wait->gw-lock-join"), `the wait ends on release (flows: ${takenFlows(app).join(", ")})`);
+    assert.ok(takenFlows(app).includes("claim-wait->gw-pr-slot-needed"), `the wait ends on release (flows: ${takenFlows(app).join(", ")})`);
     assert.deepEqual(state.assignees.get(7), [US], "the released issue is claimed by us");
     assert.ok(takenFlows(app).includes(IMPLEMENTING));
   });

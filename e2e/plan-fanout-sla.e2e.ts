@@ -196,7 +196,7 @@ describe("plan-fanout escalation SLA + assignment (U5)", () => {
           `the SLA boundary auto-revised back to plan (flows: ${flows.join(", ")})`,
         );
         assert.ok(
-          !flows.includes("gw-plan-answer->select-wave"),
+          !flows.includes("gw-plan-answer->gw-pr-slot-needed"),
           "the human proceed-override arm was NOT taken",
         );
       },

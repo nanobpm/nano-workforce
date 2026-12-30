@@ -331,9 +331,10 @@ describe("plan-fanout escalations (U2 — task + plan-review + trial-merge → u
 
         const flows = takenFlows(app);
         assert.ok(
-          flows.includes("gw-plan-answer->select-wave"),
-          `proceed routed to select-wave (flows: ${flows.join(", ")})`,
+          flows.includes("gw-plan-answer->gw-pr-slot-needed"),
+          `proceed routed to the wave (flows: ${flows.join(", ")})`,
         );
+        assert.ok(flows.includes("pr-slot-call->select-wave"), "the PR limit is asked, then the wave runs");
         assert.ok(
           !flows.includes("gw-plan-answer->discover-sub-issues"),
           "the revise (default) flow was NOT taken",
