@@ -176,8 +176,8 @@ function engineStub(opts: { fail?: boolean; runs?: { key: string; at: string; st
       };
     },
     searchAgentInstanceHistoryPage: async (key: string) => ({ items: (opts.runs ?? []).find((r) => r.key === key)?.records ?? [], page: {} }),
-    searchJobs: async () => [],
-    searchIncidents: async () => [],
+    searchJobsPage: async () => ({ items: [], page: {} }),
+    searchIncidentsPage: async () => ({ items: [], page: {} }),
   } as any;
   return { engine, reads: () => reads };
 }
@@ -449,8 +449,8 @@ test("an agent swept while IDLE and completed in a later window is counted once"
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     const first = await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     assertEquals(first.signalCount, 1);
@@ -469,8 +469,8 @@ test("a swept active run that gains new history is re-read, its new signal colle
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [run], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     const first = await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     assertEquals(first.signalCount, 1);
@@ -725,8 +725,8 @@ test("run links are browser-facing cockpit links, never the protected history JS
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A9", processInstanceKey: "P9", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     await collectFriction({ data, engine, sweepKey: "SL", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const row = data.source().db.all<{ run_url: string }>("SELECT run_url FROM friction_signals WHERE sweep_key = 'SL'")[0];
@@ -739,8 +739,8 @@ test("failed-job and incident signals carry cockpit run links for their process 
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J7", type: "t", processInstanceKey: "P7", retries: 0 }] : []),
-      searchIncidents: async () => [{ incidentKey: "I7", processInstanceKey: "P8", errorType: "E", errorMessage: "m" }],
+      searchJobsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({ items: filter?.state === "FAILED" ? [{ jobKey: "J7", type: "t", processInstanceKey: "P7", retries: 0 }] : [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [{ incidentKey: "I7", processInstanceKey: "P8", errorType: "E", errorMessage: "m" }], page: {} }),
     } as any;
     await collectFriction({ data, engine, sweepKey: "SJ", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = data.source().db.all<{ kind: string; run_url: string }>("SELECT kind, run_url FROM friction_signals WHERE sweep_key = 'SJ' ORDER BY kind");
@@ -770,8 +770,8 @@ test("a tool error, failed job and incident of ONE process instance count as one
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
-      searchJobs: async ({ state }: { state: string }) => (state === "FAILED" ? [{ jobKey: "J1", type: "t", processInstanceKey: "P1", retries: 0 }] : []),
-      searchIncidents: async () => [{ incidentKey: "I1", processInstanceKey: "P1", errorType: "E", errorMessage: "m" }],
+      searchJobsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({ items: filter?.state === "FAILED" ? [{ jobKey: "J1", type: "t", processInstanceKey: "P1", retries: 0 }] : [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [{ incidentKey: "I1", processInstanceKey: "P1", errorType: "E", errorMessage: "m" }], page: {} }),
     } as any;
     await collectFriction({ data, engine, sweepKey: "SC", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = data.source().db.all<{ run_key: string }>("SELECT run_key FROM friction_signals WHERE sweep_key = 'SC'");
@@ -895,8 +895,8 @@ test("an escalation and the transcript signals of one execution count as ONE run
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "A1", processInstanceKey: "P1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Error: one"), rec("TOOL_RESULT", "Error: two")], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     await collectFriction({ data, engine, sweepKey: "SX", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = db.all<{ run_key: string; kind: string }>("SELECT run_key, kind FROM friction_signals WHERE sweep_key = 'SX'");
@@ -925,8 +925,8 @@ test("a still-THINKING run is collected by lastUpdatedDate, not deferred until i
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [{ agentInstanceKey: "R1", status: "THINKING", lastUpdatedDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: records, page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     const res = await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     assertEquals(res.signalCount, 1);
@@ -953,8 +953,8 @@ test("an incident created AND resolved between two sweeps is still collected", a
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async (f?: { state?: string }) => incidents.filter((i) => !f?.state || i.state === f.state),
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({ items: incidents.filter((i) => !filter?.state || i.state === filter.state), page: {} }),
     } as any;
     await collectFriction({ data, engine, sweepKey: "IR1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     incidents = [{ incidentKey: "I9", processInstanceKey: "P9", errorType: "E", errorMessage: "m", state: "RESOLVED" }];
@@ -967,6 +967,59 @@ test("an incident created AND resolved between two sweeps is still collected", a
   });
 });
 
+test("collect reads every page of failed jobs and incidents, through an empty last page (#1460)", async () => {
+  await withData(async (data) => {
+    // Per state: a full page, a short overlapping page, a page with no usable rows, one more row, then an empty last page.
+    const keysAt: Record<string, { keys: number[]; next?: string }> = {
+      first: { keys: Array.from({ length: 100 }, (_, i) => i), next: "c1" },
+      c1: { keys: [99, 100], next: "c2" },
+      c2: { keys: [], next: "c3" },
+      c3: { keys: [101], next: "c4" },
+      c4: { keys: [] },
+    };
+    const requests: string[] = [];
+    const pageOf = <T>(kind: string, q: { filter?: { state?: string }; page?: { after?: string } }, row: (key: string) => T) => {
+      const state = q.filter?.state ?? "?";
+      const at = q.page?.after ?? "first";
+      requests.push(`${kind}:${state}:${at}`);
+      const p = keysAt[at];
+      return { items: (p?.keys ?? []).map((n) => row(`${state}-${n}`)), page: { endCursor: p?.next } };
+    };
+    const engine = {
+      searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+      searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
+      searchJobsPage: async (q: { filter?: { state?: string }; page?: { after?: string } }) => pageOf("job", q, (k) => ({ jobKey: k, type: "t", processInstanceKey: `P${k}` })),
+      searchIncidentsPage: async (q: { filter?: { state?: string }; page?: { after?: string } }) =>
+        pageOf("incident", q, (k) => ({ incidentKey: k, processInstanceKey: `P${k}`, errorType: "E", errorMessage: "m" })),
+    } as any;
+    const warnings: string[] = [];
+    const log = { warn: (msg: string) => void warnings.push(msg) };
+    const res = await collectFriction({ data, engine, sweepKey: "PG", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h", log });
+    assertEquals(
+      requests,
+      ["job:FAILED", "job:TIMED_OUT", "incident:ACTIVE", "incident:RESOLVED"].flatMap((s) => ["first", "c1", "c2", "c3", "c4"].map((c) => `${s}:${c}`)),
+    );
+    assertEquals(res.signalCount, 4 * 102, "every row once, the page-boundary overlap not double-counted");
+    const ids = new Set(data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE sweep_key = 'PG'").map((r) => r.id));
+    for (const id of ["failed_job:FAILED-101", "failed_job:TIMED_OUT-101", "incident:ACTIVE-101", "incident:RESOLVED-101"]) assert(ids.has(id), id);
+    assertEquals(warnings, []);
+  });
+});
+
+test("a failure on a later job or incident page fails the collect and leaves the watermark (#1460)", async () => {
+  for (const failing of ["searchJobsPage", "searchIncidentsPage"]) {
+    await withData(async (data) => {
+      const { engine } = engineStub();
+      engine[failing] = async (q: { page?: { after?: string } }) => {
+        if (q.page?.after) throw new Error("engine down");
+        return { items: [], page: { endCursor: "c1" } };
+      };
+      await assertRejects(() => collectFriction({ data, engine, sweepKey: "PF", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" }), Error, "engine down");
+      assertEquals(readWatermark(data), null);
+    });
+  }
+});
+
 test("a job whose lease expired (TIMED_OUT) is collected as a lease-expiry signal", async () => {
   await withData(async (data) => {
     // Fake clock: the job was activated at T with a 5-minute lease; the sweep runs well past expiry,
@@ -977,9 +1030,11 @@ test("a job whose lease expired (TIMED_OUT) is collected as a lease-expiry signa
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async ({ state }: { state: string }) =>
-        state === "TIMED_OUT" && clock.now > activatedAt + leaseMs ? [{ jobKey: "J5", type: "senior:implement", processInstanceKey: "P5", elementId: "impl" }] : [],
-      searchIncidents: async () => [],
+      searchJobsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({
+        items: filter?.state === "TIMED_OUT" && clock.now > activatedAt + leaseMs ? [{ jobKey: "J5", type: "senior:implement", processInstanceKey: "P5", elementId: "impl" }] : [],
+        page: {},
+      }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     // Before expiry: no signal.
     await collectFriction({ data, engine, sweepKey: "LE1", now: new Date(clock.now), config: CONFIG, baseUrl: "http://h" });
@@ -1675,8 +1730,8 @@ function bigEngine(total: number, base: number, opts: { honourFilter?: boolean; 
       return { items, page: { totalItems: matching.length, endCursor: from + limit < matching.length ? String(from + limit) : undefined } };
     },
     searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-    searchJobs: async () => [],
-    searchIncidents: async () => [],
+    searchJobsPage: async () => ({ items: [], page: {} }),
+    searchIncidentsPage: async () => ({ items: [], page: {} }),
   } as any;
   return { engine, requests };
 }
@@ -2193,8 +2248,8 @@ test("already-swept overlap rows are charged against the overlap budget and a tr
         items: key === "LATE" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: late", [], 9)] : [],
         page: {},
       }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     for (let i = 0; i < 5; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
     // Visible only now, AFTER every swept row in the overlap hour.
@@ -2239,8 +2294,8 @@ test("a truncated overlap never holds the watermark: successive sweeps reach lat
         items: key === "TARGET" ? [rec("TOOL_RESULT", "Blocked by nano-coder permissions: target", [], 9)] : [],
         page: {},
       }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     for (let i = 0; i < 8; i++) await collectFriction({ data, engine, sweepKey: `S0-${i}`, now: t0, config: CONFIG, baseUrl: "http://h" });
     // A new region larger than its own ceiling, then the target run after it.
@@ -2275,8 +2330,8 @@ test("a concurrent re-activation of an in-progress sweep waits for it and replay
         return { items: [{ agentInstanceKey: "R1", status: "COMPLETED", completionDate: "2026-01-01T12:00:00.000Z", elementId: "x" }], page: {} };
       },
       searchAgentInstanceHistoryPage: async () => ({ items: [rec("TOOL_RESULT", "Blocked by nano-coder permissions: x")], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     const now = new Date("2026-01-02T00:00:00.000Z");
     const first = collectFriction({ data, engine, sweepKey: "SC1", now, config: CONFIG, baseUrl: "http://h" });
@@ -2308,8 +2363,8 @@ test("a failed in-progress sweep releases its claim so a later re-activation ret
         return { items: [], page: {} };
       },
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as any;
     const now = new Date("2026-01-02T00:00:00.000Z");
     await collectFriction({ data, engine, sweepKey: "SF", now, config: CONFIG, baseUrl: "http://h" }).then(
@@ -2372,8 +2427,8 @@ test("in-progress claims are scoped per data layer — another database's sweep 
           return { items: [], page: {} };
         },
         searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-        searchJobs: async () => [],
-        searchIncidents: async () => [],
+        searchJobsPage: async () => ({ items: [], page: {} }),
+        searchIncidentsPage: async () => ({ items: [], page: {} }),
       } as any;
       const now = new Date("2026-01-02T00:00:00.000Z");
       const a = collectFriction({ data: dataA, engine, sweepKey: "SD", now, config: CONFIG, baseUrl: "http://h" });
