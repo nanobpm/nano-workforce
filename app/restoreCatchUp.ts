@@ -232,15 +232,19 @@ class CatchUp {
     const sla = (timeout: string | null, source: unknown) => (timeout === null ? null : { timeout, source: asSource(text(source) ?? "default") });
     const run = sla(text(vars.agentSlaTimeout), vars.agentSlaSource);
     if (run !== null) await recordRunAgentSla(this.deps.data, subject, run, sla(text(vars.implementAgentSlaTimeout), vars.implementAgentSlaSource));
-    // The live run has the value in force; a stored source still tells where it came from.
-    if (isPriority(vars.priority)) {
-      const source = (await getRunPriority(this.deps.data, subject))?.source ?? "explicit";
-      await recordRunPriority(this.deps.data, subject, { priority: vars.priority, source });
-    }
     // A merge loop does not carry the next one.
     if (typeof vars.autoResolveEscalations !== "boolean") return;
     // Without a source it counts as the operator's explicit choice, which nothing overrides.
     await recordAutoResolveEscalationsSource(this.deps.data, `${kind}:${subject}`, vars.autoResolveEscalationsSource === "default" ? "default" : "explicit");
+  }
+
+  /** The live run has the priority in force, also when the backup knows this very run: it can be changed while the
+   *  run goes on. A stored source still tells where it came from; without one, a PR that another run opened took its
+   *  priority from that run, so a later change of that run must reach it. */
+  private async livePriority(subject: string, vars: Vars, from: string | null = null): Promise<void> {
+    if (!isPriority(vars.priority)) return;
+    const source = (await getRunPriority(this.deps.data, subject))?.source ?? (from !== null && from !== subject ? "inherited" : "explicit");
+    await recordRunPriority(this.deps.data, subject, { priority: vars.priority, source });
   }
 
   /** Hold the suspended run `root`. */
@@ -300,6 +304,7 @@ class CatchUp {
       await resetAdjudications(data, pr.prKey);
       await this.runSettings(pr.prKey, "pr", vars);
     }
+    await this.livePriority(pr.prKey, vars, text(vars.rootRequestKey));
     const fresh: Vars = {
       repo: pr.repo,
       number: pr.number,
@@ -410,6 +415,7 @@ class CatchUp {
       }
       await this.runSettings(issue.prKey, "feature", vars);
     }
+    await this.livePriority(issue.prKey, vars);
     const facts: Vars = { status, process_key: key, pr_key: prKey };
     await this.upsert("feature_runs", "feature_key", issue.prKey, facts, {
       repo: issue.repo,

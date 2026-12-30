@@ -88,6 +88,19 @@ test("acceptance: the priority reaches the jobs of each nested process", () => {
   for (const id of ["implement-cell", "converge-cell", "prerequisite-wait", "integration-fix", "issue-claim-gate", "pr-slot-gate"]) assert(reached.has(id), id);
 });
 
+test("a converge cell that ends with an older priority does not undo a change of its feature run", () => {
+  const e = engine();
+  const root = e.start("feature", { priority: 0, featureKey: "o/r#1", repo: "o/r", prKey: "o/r#2", autoMerge: false, humanApproval: false });
+  e.raw.modify(root, JSON.stringify([{ elementId: "converge" }]), "[]");
+  const [handOff] = e.take("pr.converge-feature");
+  e.raw.setVariables(root, JSON.stringify({ priority: 2 }), true);
+  const priorityOf = (key: string) => e.snapshot().instances.find((i: { key: string }) => String(i.key) === key)?.variables.priority;
+  assertEquals([priorityOf(root), priorityOf(handOff.processInstanceKey)], [2, 0]);
+  e.raw.completeJob(handOff.jobKey, "{}");
+  assertEquals(priorityOf(root), 2);
+  assertEquals(e.take("lock.release").map((j) => [j.processInstanceKey, j.priority]), [[root, 2]]);
+});
+
 test("acceptance: an absent and a null priority both give 0, with no incident", () => {
   const e = engine();
   const absent = e.start("implement-cell", {});

@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
+import { recordRunPriority } from "./priority.ts";
+import { changeRunPriority } from "./priorityPasses.ts";
 import { serialTx } from "./serialTx.ts";
 import { acquireRepoLock, admitRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, livePrStatus } from "./restoreCatchUp.ts";
@@ -324,6 +326,37 @@ test("a row of the very run that is live keeps its settings and its PR", async (
   await lock(data, "owner/repo#5", "10");
   await catchUp(data, [feature({ vars: { converge: false } })]);
   assert.deepEqual(rows(raw, "SELECT pr_key, converge, human_approval FROM feature_runs"), [["owner/repo#8", 1, 1]]);
+});
+
+test("a priority changed since the backup is taken from the live run, and its source is kept", async () => {
+  const { data, raw } = restored();
+  seedFeature(raw, "10", "running");
+  seedPr(raw, 1, "converging");
+  await recordRunPriority(data, "owner/repo#5", { priority: 0, source: "label" });
+  await recordRunPriority(data, "owner/repo#1", { priority: 0, source: "inherited" });
+  await catchUp(data, [feature({ vars: { priority: 2 } }), loop({ vars: { priority: 2 } })]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority, source FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", 2, "inherited"], ["owner/repo#5", 2, "label"]]);
+});
+
+test("a PR started after the backup follows the priority of the run that opened it, not one submitted by itself", async () => {
+  const { data, raw } = restored();
+  seedFeature(raw, "10", "running");
+  await catchUp(data, [
+    feature({ vars: { priority: 0 } }),
+    loop({ vars: { priority: 0, rootRequestKey: "owner/repo#5" } }),
+    loop({ key: "2", vars: { prKey: "owner/repo#2", priority: 0, rootRequestKey: "owner/repo#2" } }),
+  ]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, source FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", "inherited"], ["owner/repo#2", "explicit"], ["owner/repo#5", "explicit"]]);
+  trackingViews(raw);
+  raw.exec("CREATE VIEW batch_runs__tracking AS SELECT *, status AS derived_status FROM batch_runs");
+  const fetched = mock.method(globalThis, "fetch", async () => Response.json({ items: [], page: { totalItems: 0 } }));
+  try {
+    const change = await changeRunPriority(data, { base: "http://localhost", headers: {} }, "owner/repo#5", 2);
+    assert.deepEqual([change?.keys, change?.instances], [["owner/repo#5", "owner/repo#1"], 2]);
+  } finally {
+    fetched.mock.restore();
+  }
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", 2], ["owner/repo#2", 0], ["owner/repo#5", 2]]);
 });
 
 // ── Held, one test per category ──────────────────────────────────────────────────────────────────
