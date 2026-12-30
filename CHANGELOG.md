@@ -1,3 +1,9 @@
+## [0.363.0](https://github.com/nanobpm/nano-workforce/compare/v0.362.1...v0.363.0) (2026-12-30)
+
+### Features
+
+* **delivery-graph:** report node start/finish and next-poll times in graph progress ([#2081](https://github.com/nanobpm/nano-workforce/issues/2081)) ([7dccddb](https://github.com/nanobpm/nano-workforce/commit/7dccddb7ad31e5c3993f8e9462ee445fb1a50863))
+
 ## [0.362.1](https://github.com/nanobpm/nano-workforce/compare/v0.362.0...v0.362.1) (2026-12-30)
 
 ### Bug Fixes
