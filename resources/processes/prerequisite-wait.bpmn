@@ -7,6 +7,7 @@
   </bpmn:message>
   <bpmn:process id="prerequisite-wait" name="Parked: wait for parent PR" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="PrerequisiteWaitStartIn" name="Prerequisite wait — start input">
           <nano:extend name="prerequisitePr" type="string" />

@@ -26,6 +26,7 @@ import { featureEscalations, featureRuns, recordFeatureEscalation, snapshotPrior
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { classifyPrLiveness, fetchPrState } from "./github.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor, trackingBindingFor } from "./instanceTracking.ts";
+import { getRunPriority, isPriority, recordRunPriority } from "./priority.ts";
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
@@ -237,6 +238,15 @@ class CatchUp {
     await recordAutoResolveEscalationsSource(this.deps.data, `${kind}:${subject}`, vars.autoResolveEscalationsSource === "default" ? "default" : "explicit");
   }
 
+  /** The live run has the priority in force, also when the backup knows this very run: it can be changed while the
+   *  run goes on. A stored source still tells where it came from; without one, a PR that another run opened took its
+   *  priority from that run, so a later change of that run must reach it. */
+  private async livePriority(subject: string, vars: Vars, from: string | null = null): Promise<void> {
+    if (!isPriority(vars.priority)) return;
+    const source = (await getRunPriority(this.deps.data, subject))?.source ?? (from !== null && from !== subject ? "inherited" : "explicit");
+    await recordRunPriority(this.deps.data, subject, { priority: vars.priority, source });
+  }
+
   /** Hold the suspended run `root`. */
   private async hold(
     root: string,
@@ -294,6 +304,7 @@ class CatchUp {
       await resetAdjudications(data, pr.prKey);
       await this.runSettings(pr.prKey, "pr", vars);
     }
+    await this.livePriority(pr.prKey, vars, text(vars.rootRequestKey));
     const fresh: Vars = {
       repo: pr.repo,
       number: pr.number,
@@ -404,6 +415,7 @@ class CatchUp {
       }
       await this.runSettings(issue.prKey, "feature", vars);
     }
+    await this.livePriority(issue.prKey, vars);
     const facts: Vars = { status, process_key: key, pr_key: prKey };
     await this.upsert("feature_runs", "feature_key", issue.prKey, facts, {
       repo: issue.repo,
@@ -437,12 +449,15 @@ class CatchUp {
     if (!row) {
       return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["the app has no record of it, so it can only be cancelled"], resumable: false });
     }
+    const rowKey = text(row[keyColumn(table)]);
+    // PRs these runs open later inherit it.
+    if (rowKey !== null && (table === "plans" || table === "delivery_graph_runs")) await this.livePriority(rowKey, vars);
     const reasons = ["what it recorded in the app since the backup is lost"];
     const parked = await this.parked(key);
     const status = await this.otherStatus(table, row, vars, parked);
     if (status === null) reasons.push("it needs those records to go on, so it can only be cancelled");
     else await this.deps.data.open().exec(`UPDATE "${table}" SET "${baseStatusFieldFor(table)}" = ? WHERE "${keyFieldFor(table)}" = ?`, [status, key]);
-    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumable: status !== null, ...(table === "plans" ? { lock: lockOf(vars) } : {}) });
+    await this.hold(key, { table, rowKey, repo, reasons, resumable: status !== null, ...(table === "plans" ? { lock: lockOf(vars) } : {}) });
   }
 
   /** The status a held run of another kind has when it goes on; null when the app lacks what it needs. */

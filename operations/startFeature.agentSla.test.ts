@@ -129,3 +129,27 @@ for (const bad of ["PT9H", "P1D", "2 hours", "PT0S", 7200]) {
     });
   });
 }
+
+// Issue #2053: the run priority goes through the same door.
+test("priority=2 → 202 and the run is seeded with it; without one it is 0", async () => {
+  await withGithub(REPO, async () => {
+    for (const [body, want] of [[{ priority: 2 }, 2], [{}, 0], [{ priority: null }, 0]] as const) {
+      const { app, started } = makeApp();
+      const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE, ...body }), app)) as any;
+      assertEquals(res.status, 202);
+      assertEquals(started[0].variables?.priority, want);
+    }
+  });
+});
+
+for (const bad of [3, -2, 1.5, "1", true]) {
+  test(`priority=${JSON.stringify(bad)} → 400, nothing started`, async () => {
+    await withGithub(REPO, async () => {
+      const { app, started } = makeApp();
+      const res = (await startFeature(input({ issue: `${REPO}#577`, ...GATED_BASE, priority: bad }), app)) as any;
+      assertEquals(res.status, 400);
+      assertEquals(typeof res.body.error === "string" && res.body.error.includes("priority"), true);
+      assertEquals(started.length, 0);
+    });
+  });
+}

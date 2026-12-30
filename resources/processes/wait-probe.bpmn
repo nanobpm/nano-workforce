@@ -8,6 +8,7 @@
   <bpmn:process id="wait-probe" name="Readiness probe cell (poll loop + last attempt)" isExecutable="true">
     <bpmn:documentation>The shared probe half of a readiness wait (issue #1812). Polls pr.readiness-probe every probePollEvery until ready, bounded by probeTimeout; at the bound it runs ONE last attempt and returns. It never escalates: the CALLER owns the not-ready-at-boundary routing (escalate / continue / re-arm), so a delivery-graph wait node keeps its per-node escalation element. requiredFacts lists the probe result vars (mergedSha, prCount, releasedTag, closingPr, resolvedArtifact, detail) a ready verdict must also bind (issue #878 fail-closed); an empty list means ready = true alone. A skipped probe (waitSkipped) bypasses the fact check (issue #1028). The caller also maps a nodeElement variable (its wait element id) that only progress attribution reads, so it is not part of the start envelope.</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="WaitProbeStartIn" name="Wait-probe cell — start input">
           <nano:extend name="gateKey" type="string" />

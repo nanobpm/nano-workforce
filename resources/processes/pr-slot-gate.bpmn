@@ -8,11 +8,13 @@
   <bpmn:process id="pr-slot-gate" name="PR slot gate" isExecutable="true">
     <bpmn:documentation>The ONE callable gate of the per-repo limit on PRs in flight (issue #2052). Every start that will open a PR calls it BEFORE its repo lock: a feature run, a plan wave, a graph feature step. Over the limit it is held until a PR merges or closes, or an operator starts it. There is no upper bound on the wait on purpose: the re-check timer asks again every minute, and held starts are listed in the status. Returns prSlotCount, the number of PRs the caller may open (null = no limit).</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="PrSlotAcquireIn" name="PR slot — input">
           <nano:extend name="repo" type="string" />
           <nano:extend name="prSlotKey" type="string" />
           <nano:extend name="currentWave" type="integer" optional="true" />
+          <nano:extend name="priority" type="integer" optional="true" />
         </nano:shape>
         <nano:shape id="PrSlotAcquireOut" name="PR slot — output">
           <nano:extend name="prSlotGranted" type="boolean" />

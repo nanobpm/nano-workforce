@@ -3,6 +3,7 @@
   <bpmn:process id="issue-claim-gate" name="Issue claim gate" isExecutable="true">
     <bpmn:documentation>The ONE callable issue-assignment claim (issue #1668) for the paths that implement an issue besides feature.bpmn: plan-fanout epics and delivery-graph agent steps that close an issue. Runs the canonical pr.issue-claim worker before any agent work; an issue held only by other logins parks on the issue-claim-escalation user task (take over / wait with a bounded re-check race / cancel). Returns claimCancelled = true when the operator cancelled, so the caller creates no agent job.</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="IssueClaimGateIn" name="Issue claim gate — start input">
           <nano:extend name="repo" type="string" />

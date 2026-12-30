@@ -45,6 +45,7 @@ import {
   validateEpicSet,
 } from "../app/plan.ts";
 import { lowerAdmittedSet } from "../app/planLowering.ts";
+import { parsePriority } from "../app/priority.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 /** One parsed, admission-ready epic member: its parsed issue reference plus the per-epic admission
@@ -57,6 +58,7 @@ interface EpicMember {
   /** Escalation-steward opt-in for this epic (issue #889) — carried through staging to `startPlan`. */
   autoResolveEscalations: boolean;
   autoResolveEscalationsSource: AutoResolveEscalationsSource;
+  priority: number | undefined;
 }
 
 export default defineOperation("startEpicSet", async ({ body, caller, req }, app) => {
@@ -105,7 +107,13 @@ export default defineOperation("startEpicSet", async ({ body, caller, req }, app
       app.log.warn("start-epic-set rejected: unparseable epic reference", { ref });
       return { status: 400, body: { error: `could not parse epic "${ref}" (use owner/repo#123 or an issue URL)` } };
     }
+    const priority = parsePriority(Reflect.get(m, "priority"));
+    if (!priority.ok) {
+      app.log.warn("start-epic-set rejected: invalid priority");
+      return { status: 400, body: { error: `${parsed.planKey}: ${priority.error}` } };
+    }
     members.push({
+      priority: priority.priority,
       parsed,
       baseBranch: typeof m.baseBranch === "string" ? m.baseBranch : "",
       allowSharedBase: m.allowSharedBase === true,
@@ -230,7 +238,7 @@ export default defineOperation("startEpicSet", async ({ body, caller, req }, app
   // DEPENDENT behind its leading capability readiness-gate (seeded from its inbound edges), and
   // materialize the durable `plan_deps` edges. Idempotent — a re-submitted set neither double-starts
   // an epic nor re-seeds a gate nor duplicates an edge (see lowerAdmittedSet).
-  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller, declaredAgentOf(req, app.log));
+  const lowered = await lowerAdmittedSet(app.data, app.engine, planKeys, process.env, caller, declaredAgentOf(req, app.log), new Map(members.map((m) => [m.parsed.planKey, m.priority])));
 
   app.log.info("epic set admitted + lowered", {
     epics: admitted.length,

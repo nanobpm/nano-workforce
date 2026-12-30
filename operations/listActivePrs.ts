@@ -14,6 +14,7 @@ import { type ParkedFeature, readParkedPrerequisites } from "../app/featurePrere
 import { frictionSweepLag } from "../app/friction.ts";
 import { declaredSubmitterOf, submitterOf } from "../app/identity.ts";
 import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } from "../app/listFilters.ts";
+import { runPriorities } from "../app/priority.ts";
 import { activeDeliveries, activePrs } from "../app/prProjection.ts";
 import { heldPrSlots } from "../app/prSlots.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
@@ -53,20 +54,28 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   if (readMs > STATUS_SLOW_MS) {
     app.log.warn("listActivePrs slow", { ms: readMs, prRows: prs.length, deliveryRows: deliveries.length });
   }
+  // Issue #2053: one read for every row; a run without one has the normal priority.
+  const priorityOf = await runPriorities(app.data);
   const attributed = prs.map((p) => {
     const ref = { kind: "pr" as const, subjectKey: p.prKey, processKey: p.processKey };
-    return { ...p, submittedBy: submitterOf(app.data, ref), declaredAgent: declaredSubmitterOf(app.data, ref) };
+    return { ...p, priority: priorityOf(p.prKey), submittedBy: submitterOf(app.data, ref), declaredAgent: declaredSubmitterOf(app.data, ref) };
   });
-  const body = activePrsBody(attributed, deliveries, { version, gitSha }, parsed.filter, readParkedPrerequisites(app.data));
+  const body = activePrsBody(
+    attributed,
+    deliveries.map((d) => ({ ...d, priority: priorityOf(d.runKey) })),
+    { version, gitSha },
+    parsed.filter,
+    readParkedPrerequisites(app.data).map((p) => ({ ...p, priority: priorityOf(p.subjectKey) })),
+  );
   // Issue #1291: how well batch dispatch predicted the files each issue touched.
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
   return { status: 200, body: { ...body, friction: frictionSweepLag(app.data, new Date()), footprints: await footprintHitRate(app.data), heldStarts: await heldStarts(app.data) } };
 });
 
-/** Issue #2052: the starts held by a repo's `prLimit`, oldest first per repo (one indexed read). */
+/** Issue #2052: the starts held by a repo's `prLimit`, per repo in the order they will start. */
 async function heldStarts(data: AppApi["data"]) {
   const rows = data ? await heldPrSlots(data) : [];
-  return rows.map((r) => ({ repo: r.repo, runKey: r.run_key, reason: r.reason, since: r.requested_at, processInstanceKey: r.process_key }));
+  return rows.map((r) => ({ repo: r.repo, runKey: r.run_key, reason: r.reason, since: r.requested_at, processInstanceKey: r.process_key, priority: r.priority, effectivePriority: r.effectivePriority }));
 }
 
 /** The wall-clock budget over which a /status serve is logged as slow (issue #947: raised from the

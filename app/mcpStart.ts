@@ -30,6 +30,7 @@ import { blockedOnWithIssueDependencies, type FeatureReadiness, parseFeatureRead
 import { clearFollowUpPolicy } from "./followUps.ts";
 import { fetchIssueLabels } from "./github.ts";
 import { admitPlan, parseIssue, startPlan } from "./plan.ts";
+import { once, parsePriority, resolvePriority } from "./priority.ts";
 import { parsePr } from "./prParse.ts";
 import { submitPr } from "./prSubmit.ts";
 import { clampRounds } from "./rounds.ts";
@@ -98,6 +99,7 @@ export async function admitFeatureTool(
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Per-run agent SLA (issue #1160): validated by the ONE parser; an invalid/over-cap value throws (→ incident).
   const agentSlaTimeout = parseAgentSlaOverride(variables.agentSlaTimeout);
+  const priority = optionalPriority(variables, tool);
   const allowSharedBase = optionalBool(variables, "allowSharedBase", tool) === true;
   const confirmDefaultBase = optionalBool(variables, "confirmDefaultBase", tool) === true;
   // The intake readiness gate desugars `blockedOn` (+ `consumerPackage`) exactly as the API door
@@ -138,6 +140,7 @@ export async function admitFeatureTool(
         autoResolveEscalations,
         agentSlaTimeout,
         exclusive,
+        { priority },
       ),
     (r) => r.outcome === "started",
   );
@@ -168,6 +171,7 @@ export async function admitPlanTool(
   variables: Record<string, unknown>,
 ): Promise<void> {
   const tool = "start_plan_fanout";
+  const priority = optionalPriority(variables, tool);
   const parsed = parseIssue(requireString(variables, "issue", tool));
   if (!parsed) {
     throw new Error(`${tool}: could not parse issue (use owner/repo#123 or an issue URL)`);
@@ -182,7 +186,7 @@ export async function admitPlanTool(
     confirmDefaultBase,
     selfPlanKey: parsed.planKey,
   });
-  await startPlan(data, engine, parsed, normalizedBase, { autoResolveEscalations });
+  await startPlan(data, engine, parsed, normalizedBase, { autoResolveEscalations, priority });
 }
 
 /** Admit a message-started convergence loop (`start_convergence_loop` tool) through the canonical
@@ -203,8 +207,10 @@ export async function admitConvergenceTool(
   const autoResolveEscalations = optionalBool(variables, "autoResolveEscalations", tool);
   const customInstructions = optionalString(variables, "customInstructions", tool);
   // Same explicit > size-label resolution as the HTTP door (issue #1160); invalid → throws (incident).
-  const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, () =>
-    fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
+  const priority = optionalPriority(variables, tool);
+  const readLabels = once(() => fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
+  const agentSla = await resolveRunAgentSla(variables.agentSlaTimeout, readLabels);
+  const runPriority = resolvePriority(priority, priority === undefined ? await readLabels() : null);
   // The ONE auto-accept policy resolver every entry point admits through (issue #1139): a NEW loop
   // without `autoAcceptAfterRounds` (incl. converge-only) never inherits a stale per-run threshold.
   const autoAccept = parseAutoAcceptAfterRounds(variables.autoAcceptAfterRounds);
@@ -231,11 +237,21 @@ export async function admitConvergenceTool(
       customInstructions,
       agentSla,
       true, // operator door: an explicit autoMerge=true releases a merge hold
+      true,
+      null,
+      runPriority,
     ),
     (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
   );
   if (!("alreadyRunning" in r && r.alreadyRunning === true)) await clearFollowUpPolicy(data, parsed.prKey);
   });
+}
+
+/** Issue #2053: the optional `priority` argument; anything but a known level throws (→ incident). */
+function optionalPriority(variables: Record<string, unknown>, tool: string): number | undefined {
+  const parsed = parsePriority(variables.priority);
+  if (!parsed.ok) throw new Error(`${tool}: ${parsed.error}`);
+  return parsed.priority;
 }
 
 /** An optional tool argument that, when supplied, must be a positive integer (openapi.yaml

@@ -3,6 +3,7 @@
   <bpmn:process id="issue-delivery-settle" name="Settle an issue left open after its feature run delivered" isExecutable="true">
     <bpmn:documentation>Issue #1511. Started by the poller once a single-issue feature run reconciles to merged. If the issue is still open, the scope classifier judges whether the merged PRs delivered its full scope: complete closes the issue with an evidence comment; otherwise the run raises one operator escalation (close it, or name the remaining scope).</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="IssueDeliverySettleStartIn" name="Issue-delivery settle — start input">
           <nano:extend name="featureKey" type="string" />

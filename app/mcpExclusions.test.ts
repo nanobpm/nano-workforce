@@ -51,6 +51,8 @@ const EXPECTED_EXCLUDED = [
   "releaseRepoLockOperator",
   // #2052: starting a held item past its repo's PR limit is the operator's call.
   "startHeldPrSlot",
+  // #2053: whose work goes first while it runs is the operator's call.
+  "setRunPriority",
   // #2041: a run held after a restore: what its lost records said is for the operator to judge.
   "listRestoreHolds",
   "resolveRestoreHold",

@@ -19,6 +19,7 @@ import { flushGithubCalls, recordRateLimitSamples, rollupGithubUsage } from "./g
 import { markActivationJobsGone, pruneJobActivationEvents, recordJobActivationObservation, unseenActivationJobKeys } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { recordPipeline } from "./pipeline.ts";
+import { ageWaitingJobs } from "./priorityPasses.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
@@ -187,6 +188,13 @@ export async function pollAgentActivationsImpl(
   // it so the collector does not advance `lastSuccessAt` over a sample that was never written.
   // Sampled BEFORE the watchdog, so its engine/GitHub I/O never delays or aborts the capacity sample.
   const sampled = sampleCapacity(data, seen, Date.now(), liveJobKeys);
+  // Issue #2053: work that has waited too long moves up. Advisory: a failure is tried again next sweep.
+  try {
+    const raised = await ageWaitingJobs({ base, headers, signal }, openJobs, Date.now());
+    if (raised > 0) console.log(`[poller] raised the priority of ${raised} waiting agent job(s)`);
+  } catch (err) {
+    console.error(`[poller] job aging: ${err}`);
+  }
   if (openJobsComplete) {
     try {
       await onSweep?.(openJobs);

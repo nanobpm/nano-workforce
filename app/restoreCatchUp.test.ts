@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { freshData, sqliteDb } from "../test/reconcileDb.ts";
 import { readCloserLook, writeCloserLook } from "./closerLook.ts";
+import { recordRunPriority } from "./priority.ts";
+import { changeRunPriority } from "./priorityPasses.ts";
 import { serialTx } from "./serialTx.ts";
 import { acquireRepoLock, admitRepoLock, releaseRepoLock, resumeRepoLock } from "./repoLockStore.ts";
 import { type CatchUpDeps, type CatchUpReport, catchUpAfterRestore, FEATURE_ABANDON_ENDS, livePrStatus } from "./restoreCatchUp.ts";
@@ -308,11 +310,12 @@ test("a feature dispatched again after the backup keeps nothing of the run the b
   seedFeature(raw, "9", "merged");
   raw.prepare("UPDATE feature_runs SET pr_key = 'owner/repo#8', converge = 1, auto_merge = 1, human_approval = 0, outcome = 'merged', delivery_label = 'merged', acknowledged_at = ?, engine_completed_at = ?, custom_instructions = 'old'").run(BACKUP_AT, BACKUP_AT);
   await lock(data, "owner/repo#5", "10");
-  await catchUp(data, [feature({ vars: { converge: false, autoMerge: false, humanApproval: true, agentSlaTimeout: "PT3H", agentSlaSource: "explicit", autoResolveEscalations: false, autoResolveEscalationsSource: "default" } })]);
+  await catchUp(data, [feature({ vars: { converge: false, autoMerge: false, humanApproval: true, priority: 2, agentSlaTimeout: "PT3H", agentSlaSource: "explicit", autoResolveEscalations: false, autoResolveEscalationsSource: "default" } })]);
   assert.deepEqual(rows(raw, "SELECT status, process_key, pr_key, converge, auto_merge, human_approval, outcome, delivery_label, acknowledged_at, engine_completed_at, custom_instructions FROM feature_runs"), [
     ["running", "10", null, 0, 0, 1, null, null, null, null, null],
   ]);
   assert.deepEqual(rows(raw, "SELECT timeout, source FROM run_agent_sla WHERE subject_key = 'owner/repo#5'"), [["PT3H", "explicit"]]);
+  assert.deepEqual(rows(raw, "SELECT priority, source FROM run_priorities WHERE subject_key = 'owner/repo#5'"), [[2, "explicit"]]);
   assert.deepEqual(rows(raw, "SELECT source FROM auto_resolve_escalations_sources WHERE subject_key = 'feature:owner/repo#5'"), [["default"]]);
 });
 
@@ -323,6 +326,50 @@ test("a row of the very run that is live keeps its settings and its PR", async (
   await lock(data, "owner/repo#5", "10");
   await catchUp(data, [feature({ vars: { converge: false } })]);
   assert.deepEqual(rows(raw, "SELECT pr_key, converge, human_approval FROM feature_runs"), [["owner/repo#8", 1, 1]]);
+});
+
+test("a priority changed since the backup is taken from the live run, and its source is kept", async () => {
+  const { data, raw } = restored();
+  seedFeature(raw, "10", "running");
+  seedPr(raw, 1, "converging");
+  await recordRunPriority(data, "owner/repo#5", { priority: 0, source: "label" });
+  await recordRunPriority(data, "owner/repo#1", { priority: 0, source: "inherited" });
+  await catchUp(data, [feature({ vars: { priority: 2 } }), loop({ vars: { priority: 2 } })]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority, source FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", 2, "inherited"], ["owner/repo#5", 2, "label"]]);
+});
+
+test("an epic and a delivery graph take their live priority too, and keep its source", async () => {
+  const { data, raw } = restored();
+  seedPlan(raw, "14");
+  seedRow(raw, "delivery_graph_runs", { run_key: "graph-1", digest: "d", status: "running", process_key: "20" });
+  await recordRunPriority(data, "owner/repo#14", { priority: 0, source: "label" });
+  await recordRunPriority(data, "graph-1", { priority: 0, source: "inherited" });
+  await catchUp(data, [
+    { key: "14", process: "plan-fanout", vars: { planKey: "owner/repo#14", repo: "owner/repo", priority: 2 } },
+    { key: "20", process: "delivery-graph-abc", vars: { priority: 2 } },
+  ]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority, source FROM run_priorities ORDER BY subject_key"), [["graph-1", 2, "inherited"], ["owner/repo#14", 2, "label"]]);
+});
+
+test("a PR started after the backup follows the priority of the run that opened it, not one submitted by itself", async () => {
+  const { data, raw } = restored();
+  seedFeature(raw, "10", "running");
+  await catchUp(data, [
+    feature({ vars: { priority: 0 } }),
+    loop({ vars: { priority: 0, rootRequestKey: "owner/repo#5" } }),
+    loop({ key: "2", vars: { prKey: "owner/repo#2", priority: 0, rootRequestKey: "owner/repo#2" } }),
+  ]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, source FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", "inherited"], ["owner/repo#2", "explicit"], ["owner/repo#5", "explicit"]]);
+  trackingViews(raw);
+  raw.exec("CREATE VIEW batch_runs__tracking AS SELECT *, status AS derived_status FROM batch_runs");
+  const fetched = mock.method(globalThis, "fetch", async () => Response.json({ items: [], page: { totalItems: 0 } }));
+  try {
+    const change = await changeRunPriority(data, { base: "http://localhost", headers: {} }, "owner/repo#5", 2);
+    assert.deepEqual([change?.keys, change?.instances], [["owner/repo#5", "owner/repo#1"], 2]);
+  } finally {
+    fetched.mock.restore();
+  }
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", 2], ["owner/repo#2", 0], ["owner/repo#5", 2]]);
 });
 
 // ── Held, one test per category ──────────────────────────────────────────────────────────────────

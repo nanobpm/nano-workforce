@@ -56,8 +56,8 @@ const PRIORITY: Readonly<Record<string, number>> = { critical: 0, urgent: 0, p0:
 const SIZE: Readonly<Record<string, number>> = { xs: 0, small: 1, s: 1, medium: 2, m: 2, large: 3, l: 3, xl: 4 };
 const UNLABELLED = 2;
 
-/** The best (lowest) rank among `<prefix>:<name>` labels (bare names too when `bare`). */
-function labelRank(labels: readonly string[], prefix: string, ranks: Readonly<Record<string, number>>, bare: RegExp | null): number {
+/** The best (lowest) rank among `<prefix>:<name>` labels (bare names too when `bare`), or null without one. */
+function labelRank(labels: readonly string[], prefix: string, ranks: Readonly<Record<string, number>>, bare: RegExp | null): number | null {
   let best: number | null = null;
   for (const raw of labels) {
     const l = raw.trim().toLowerCase();
@@ -66,11 +66,13 @@ function labelRank(labels: readonly string[], prefix: string, ranks: Readonly<Re
     if (name === null || !Object.hasOwn(ranks, name)) continue;
     best = best === null ? ranks[name] : Math.min(best, ranks[name]);
   }
-  return best ?? UNLABELLED;
+  return best;
 }
 
-export const priorityRank = (labels: readonly string[]): number => labelRank(labels, "priority", PRIORITY, /^p[0-3]$/);
-export const sizeRank = (labels: readonly string[]): number => labelRank(labels, "size", SIZE, null);
+/** The rank a priority label asks for, or null when no label does ("normal" is a label too). */
+export const priorityLabelRank = (labels: readonly string[]): number | null => labelRank(labels, "priority", PRIORITY, /^p[0-3]$/);
+const priorityRank = (labels: readonly string[]): number => priorityLabelRank(labels) ?? UNLABELLED;
+export const sizeRank = (labels: readonly string[]): number => labelRank(labels, "size", SIZE, null) ?? UNLABELLED;
 
 type FootprintPolicy = Pick<OverlapPolicy, "ignore" | "areas" | "editAnywhere">;
 

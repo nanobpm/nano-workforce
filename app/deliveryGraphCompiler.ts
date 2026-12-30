@@ -63,6 +63,7 @@ import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVER
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { opensNewPr } from "./nodePolicy.ts";
+import { JOB_PRIORITY_EXPRESSION } from "./priority.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
@@ -1301,6 +1302,8 @@ function renderBpmn(
   }
   const processName = graph.name ?? "Delivery graph";
   lines.push(`  <bpmn:process id="${DELIVERY_GRAPH_PROCESS_ID}" name="${escapeXml(processName)}" isExecutable="true">`);
+  // Issue #2053: every job of the graph carries the run's priority.
+  lines.push(`    <bpmn:extensionElements><zeebe:jobPriorityDefinition priority="${escapeXml(JOB_PRIORITY_EXPRESSION)}" /></bpmn:extensionElements>`);
 
   // Start event.
   lines.push('    <bpmn:startEvent id="Start" name="Graph opened">');
@@ -2971,6 +2974,9 @@ export function prSlotNeededFeel(el: string): string {
   return agentLockNeededFeel(el).replace("=if (", `=if (${nodeInputsAssertExpr(el)} and `);
 }
 
+/** Issue #2053: the gates below copy no parent scope, so the run's priority is mapped into them. */
+const CALLED_GATE_PRIORITY_INPUT = `            <zeebe:input ${attr("source", "=if (is defined(priority)) then priority else null")} target="priority" />`;
+
 /** Issue #2052: a PR-opening step asks for a PR slot after its claims and BEFORE its repo lock, so a held
  * step never blocks the repo. Its slot key is its lock key. */
 function agentPrSlotLines(el: string): string[] {
@@ -2987,6 +2993,7 @@ function agentPrSlotLines(el: string): string[] {
     "          <zeebe:ioMapping>",
     `            <zeebe:input source="=nodeInputs.${el}.lock.repo" target="repo" />`,
     `            <zeebe:input source="=nodeInputs.${el}.lock.runKey" target="prSlotKey" />`,
+    CALLED_GATE_PRIORITY_INPUT,
     "          </zeebe:ioMapping>",
     "        </bpmn:extensionElements>",
     `        <bpmn:incoming>${el}_psAsk</bpmn:incoming>`,
@@ -3388,6 +3395,7 @@ function agentLockDrainLines(el: string, nodeId: string, reservedTargets: readon
     // The gate copies no parent scope (propagateAllParentVariables="false", PR #1981 review), so the
     // task's candidate group is mapped explicitly rather than inherited with the graph-wide `nodeInputs`.
     `            <zeebe:input ${attr("source", "=if (is defined(escalationCandidateGroup)) then escalationCandidateGroup else null")} target="escalationCandidateGroup" />`,
+    CALLED_GATE_PRIORITY_INPUT,
     // An explicit output keeps the gate's form answers (`resolution`, `answer`) out of the node scope.
     `            <zeebe:output ${attr("source", "=if (is defined(lockDrainAbandoned)) then lockDrainAbandoned = true else false")} target="${abandoned}" />`,
     "          </zeebe:ioMapping>",

@@ -1,7 +1,7 @@
 // Issue #1291: the pure batch scheduler — conflict graph, waves, cap and determinism.
 import { test } from "node:test";
 import { assert, assertEquals, assertThrows } from "#test-assert";
-import { type BatchIssue, batchIntent, MAX_BATCH_PARALLEL, priorityRank, scheduleBatch, sizeRank } from "./batchSchedule.ts";
+import { type BatchIssue, batchIntent, MAX_BATCH_PARALLEL, priorityLabelRank, scheduleBatch, sizeRank } from "./batchSchedule.ts";
 import { MAX_INTENT_PREDECESSORS } from "./issueIntent.ts";
 import { previewIssueIntent } from "./issueIntentGraph.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
@@ -58,7 +58,7 @@ test("conflicts run by priority, then size, then age", () => {
   const f = ["src/a.ts"];
   const plan = scheduleBatch([issue(1, f), issue(2, f, ["size:small"]), issue(3, f, ["priority:high", "size:large"]), issue(4, f)], P);
   assertEquals(plan.waves, [[3], [2], [1], [4]]);
-  assertEquals([priorityRank(["P0"]), priorityRank(["priority: low"]), priorityRank(["bug"])], [0, 3, 2]);
+  assertEquals([priorityLabelRank(["P0"]), priorityLabelRank(["priority: low"]), priorityLabelRank(["bug"])], [0, 3, null]);
   assertEquals([sizeRank(["size/XS"]), sizeRank(["s"])], [0, 2], "a bare size word is not a size label");
 });
 

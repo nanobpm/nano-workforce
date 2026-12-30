@@ -32,12 +32,14 @@ import {
   ensureBaseBranch,
   FIRST_PUSH_DRAFT_MARKER,
   fetchDefaultBranch,
+  fetchIssueLabels,
   fetchIssueTitle,
 } from "./github.ts";
 import { bindSubmitterProcess, DEFAULT_ESCALATION_GROUP, type EscalationOwnership, persistSubmitterBeforeLaunch } from "./identity.ts";
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
+import { NORMAL_PRIORITY, recordRunPriority, resolvePriority, withRunStart } from "./priority.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
@@ -970,6 +972,8 @@ export interface StartPlanOptions {
    * epic (`converge-cell`), and auto-merged into the epic base branch unless this is `false`. Default
    * true. */
   autoMerge?: boolean;
+  /** Issue #2053: the priority given at the door; absent = the issue's priority label. */
+  priority?: number;
 }
 
 /** Canonicalise a seeded `probeTimeout` to a form FEEL `duration()` parses (PR #1739 review). FEEL
@@ -996,7 +1000,7 @@ export function canonicalProbeTimeout(raw: string): string {
 export function startPlan(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions = {}) {
   // Serialised on the issue's (lower-cased) launch lock — the same lock automated delivered-issue settlement
   // holds across its ownership check and closure (#1527), so an epic can never be admitted in between.
-  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () => startPlanSerialized(data, engine, parsed, baseBranch, opts));
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () => withRunStart([parsed.planKey], () => startPlanSerialized(data, engine, parsed, baseBranch, opts)));
 }
 
 async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions) {
@@ -1048,6 +1052,8 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     await fetchIssueTitle(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""),
     parsed.planKey,
   );
+  const labels = opts.priority === undefined ? await fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "") : [];
+  const priority = resolvePriority(opts.priority, labels) ?? NORMAL_PRIORITY;
   // Mint (or reuse, on a re-plan) this plan's blackboard capability token, and render the
   // coordination brief that carries its concrete URL. The token is the credential; agents reach
   // the blackboard directly with the URL we seed into `appendPrompt` below (#51).
@@ -1115,6 +1121,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
       updated_at: ts,
     });
   }
+  await recordRunPriority(data, parsed.planKey, priority);
   const seeded = {
     planKey: parsed.planKey,
     // The epic's key at the pr-slot-gate (issue #2052), its lock run key.
@@ -1164,6 +1171,7 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
     // task's interrupting timer boundary evaluates `=agentSlaTimeout` at timer creation, so a hung
     // or looping agent escalates to a human instead of parking forever.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    priority: priority.priority,
     // Issue #1336: the implement job (`senior:feature`) per-type budget (default PT6H), mapped into
     // each slice's implement-cell `agentSlaTimeout` by plan-fanout.bpmn.
     implementAgentSlaTimeout: IMPLEMENT_SLA.timeout,

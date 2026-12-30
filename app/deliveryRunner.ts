@@ -29,6 +29,7 @@ import { GENERIC_HUMAN_FORM, resolveHumanForm } from "./deliveryHuman.ts";
 import type { DeliveryLayoutInfo, LayoutWithFallbackOptions } from "./deliveryLayout.ts";
 import { deriveEffectiveSettings, type EffectiveSettings } from "./effectiveSettings.ts";
 import { renderFrictionNotes } from "./frictionNotes.ts";
+import { DEFAULT_PRIORITY } from "./priority.ts";
 import { parsePr } from "./prParse.ts";
 import { renderPublicArtefactHygiene } from "./publicArtefactHygiene.ts";
 import { renderPushContract } from "./pushContract.ts";
@@ -80,6 +81,8 @@ export interface DeliveryRunTimeouts {
   autoResolveEscalations?: boolean;
   /** Where the resolved opt-in came from (issue #1357); the dispatch door resolves it. */
   autoResolveEscalationsSource?: "explicit" | "default";
+  /** Issue #2053: the run's priority, seeded as the run-root `priority` every job reads. */
+  priority?: number;
 }
 
 export interface DeliveryRunOptions extends DeliveryRunTimeouts {
@@ -132,7 +135,7 @@ export interface DeliveryRunOptions extends DeliveryRunTimeouts {
   activationGuidance?: (nodeId: string, repo: string | null, element: string) => { text: string };
 }
 
-const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "lockDrainTimeout" | "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource">> = {
+const DEFAULTS: Required<Omit<DeliveryRunTimeouts, "lockDrainTimeout" | "escalationAssignee" | "escalationCandidateGroup" | "autoResolveEscalations" | "autoResolveEscalationsSource" | "priority">> = {
   nodeTimeout: DELIVERY_NODE_DEFAULT_TIMEOUT,
   probeTimeout: "PT30M",
   probePollEvery: DEFAULT_PROBE_POLL_EVERY,
@@ -623,6 +626,7 @@ async function deployAndStart(
     // bounds a node's whole retry budget; this seeds the shared `agentSlaTimeout` knob so any
     // agent cell modelled with the fleet-wide SLA boundary resolves it too.
     agentSlaTimeout: AGENT_SLA_TIMEOUT,
+    priority: options.priority ?? DEFAULT_PRIORITY,
     // Opt-in escalation steward (issue #889): seeded as a run-root variable so every node's
     // escalation (and the delivery-connector's `converge*` enrollment) inherits the opt-in. The
     // durable record the steward's eligibility reads is the `delivery_graph_runs` row (dispatch).

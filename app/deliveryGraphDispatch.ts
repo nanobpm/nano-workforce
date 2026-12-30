@@ -38,6 +38,7 @@ import {
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+import { inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority, resolvePriority, withRunStart } from "./priority.ts";
 import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
@@ -116,8 +117,9 @@ async function upsertBranchScope(
 }
 
 /** A pre-launch hook: called with the claimed run key after the claim and approval fence are won and
- *  before the engine instance starts. It may return the escalation ownership to launch with. */
-export type BeforeLaunch = (runKey: string) => Promise<{ escalationAssignee: string | null; escalationCandidateGroup: string | null } | undefined>;
+ *  before the engine instance starts. It may return the escalation ownership to launch with, and the batch
+ *  whose priority the run takes (issue #2053). */
+export type BeforeLaunch = (runKey: string) => Promise<{ escalationAssignee: string | null; escalationCandidateGroup: string | null; batchRunId?: string | null } | undefined>;
 
 /** Dispatch a delivery graph as a running engine-native process — the operator action. Re-validates
  * and re-compiles the (already-staged) graph to derive its content digest + run-row shape, then
@@ -126,7 +128,7 @@ export type BeforeLaunch = (runKey: string) => Promise<{ escalationAssignee: str
 export async function dispatchDeliveryGraphRun(
   app: Pick<AppApi, "data" | "engine" | "log">,
   graph: unknown,
-  options: { runKey?: string | null; title?: string | null; repository?: string | null; baseBranch?: string | null; repoless?: boolean; expectedDigest?: string | null; launchFence?: LaunchFence; beforeLaunch?: BeforeLaunch } & DeliveryRunTimeouts = {},
+  options: { runKey?: string | null; title?: string | null; repository?: string | null; baseBranch?: string | null; repoless?: boolean; expectedDigest?: string | null; launchFence?: LaunchFence; beforeLaunch?: BeforeLaunch; priority?: number } & DeliveryRunTimeouts = {},
 ): Promise<DispatchDeliveryGraphResult> {
   const validationErrors = validateDeliveryGraph(graph);
   if (validationErrors.length > 0) {
@@ -383,20 +385,23 @@ export async function dispatchDeliveryGraphRun(
   // Runs only AFTER a stale re-claim's possibly-live original is reconciled (cancelled) and BEFORE the
   // replacement starts: a failed reconcile reverts to the stale claim with the original's attribution
   // untouched, so a still-live original is never re-attributed to this caller.
+  let batchRunId: string | null = null;
   const runBeforeLaunch = async () => {
     if (!options.beforeLaunch) return;
     // Mandatory (issue #1940): the hook persists the run's authorization scope, so a failure must not
     // launch the run without it. The caller routes the throw through claim-failure recovery.
     const o = await options.beforeLaunch(runKey);
-    if (o) ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
+    if (!o) return;
+    ownership = { escalationAssignee: o.escalationAssignee, escalationCandidateGroup: o.escalationCandidateGroup };
+    batchRunId = o.batchRunId ?? null;
   };
   try {
-    return await launchClaimed();
+    return await withRunStart([runKey], launchClaimed);
   } finally {
     if (options.launchFence && !launchSucceeded) await options.launchFence.release();
   }
 
-  async function launchClaimed(): Promise<DispatchDeliveryGraphResult> {
+  async function launchClaimed(alsoFrom: (key: string) => void): Promise<DispatchDeliveryGraphResult> {
   // On ANY post-claim failure — the identity/patch persistence just below OR the launch further down —
   // flip the claimed row to `failed` so no null-process_key `running` row is ever stranded and later
   // dispatches never short-circuit onto a phantom run.
@@ -462,12 +467,15 @@ export async function dispatchDeliveryGraphRun(
   }
   try {
     await runBeforeLaunch();
+    if (batchRunId) alsoFrom(batchRunId);
   } catch (err) {
     // Fail the claim (never strand a `running` null-key row); the finally releases the approval fence.
     await markClaimFailed();
     app.log.error("dispatch-delivery-graph beforeLaunch hook threw", { runKey, error: String(err) });
     throw err;
   }
+  // Issue #2053: the priority given at dispatch, else that of the batch that staged this revision.
+  let priority: RunPriority = NORMAL_PRIORITY;
   // The claim is ours — persist THIS run's lossless identity so a later same-key short-circuit can prove
   // the running run is this exact graph. Upsert: a relaunch off a persisted (e.g. failed) row under an
   // explicit key may carry a different graph, so overwrite the stored fingerprint. This runs AFTER the
@@ -476,6 +484,7 @@ export async function dispatchDeliveryGraphRun(
   // short-circuit onto that phantom run. Route the failure through the same claim-failure cleanup before
   // rethrowing so the phantom self-heals (issue #778 review — thread deliveryGraphDispatch.ts:229).
   try {
+    priority = resolvePriority(options.priority, null) ?? (await inheritedPriority(app.data, batchRunId)) ?? NORMAL_PRIORITY;
     await upsertRunIdentity(identities, { run_key: runKey, graph_fingerprint: graphFingerprint, created_at: claim.created_at });
     // A relaunch's branch scope was persisted atomically with the launch claim (`claimRunForLaunch`); a
     // fresh run's scope is its run key (the same value a retry derives with no side-row), recorded here.
@@ -484,6 +493,8 @@ export async function dispatchDeliveryGraphRun(
       const { run_key, created_at, ...patch } = claim;
       await runs.update(runKey, patch);
     }
+    // Issue #2053: recorded before the launch, so the PRs the run opens inherit it.
+    await recordRunPriority(app.data, runKey, priority);
   } catch (err) {
     await markClaimFailed();
     app.log.error("dispatch-delivery-graph identity persistence threw", { runKey });
@@ -534,6 +545,7 @@ export async function dispatchDeliveryGraphRun(
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
       autoResolveEscalations: autoResolve.value,
       autoResolveEscalationsSource: autoResolve.source,
+      priority: priority.priority,
       ...(source
         ? {
             activationGuidance: (nodeId: string, repo: string | null, element: string) => {

@@ -16,6 +16,7 @@ import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
 import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
 import { admitPlan, admitPlanErrorResponse, parseIssue, startPlan } from "../app/plan.ts";
+import { parsePriority } from "../app/priority.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 export default defineOperation("startPlanFanout", async ({ body, caller, req }, app) => {
@@ -72,8 +73,14 @@ export default defineOperation("startPlanFanout", async ({ body, caller, req }, 
     app.log.warn("start-plan rejected: autoMerge must be a boolean", { autoMerge: body.autoMerge });
     return { status: 400, body: { error: "autoMerge must be a boolean (true or false)" } };
   }
+  // Issue #2053: anything but an integer level would raise an engine incident, so it is refused here.
+  const priority = parsePriority(Reflect.get(body, "priority"));
+  if (!priority.ok) {
+    app.log.warn("start-plan rejected: invalid priority");
+    return { status: 400, body: { error: priority.error } };
+  }
   const autoMerge = !("autoMerge" in body && body.autoMerge === false);
-  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) });
+  const result = await startPlan(app.data, app.engine, parsed, normalizedBase, { autoResolveEscalations, autoMerge, priority: priority.priority, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) });
   const alreadyRunning = "alreadyRunning" in result && result.alreadyRunning === true;
   app.log.info("plan fan-out started", {
     planKey: parsed.planKey,

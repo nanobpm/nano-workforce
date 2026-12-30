@@ -10,6 +10,7 @@
   </bpmn:message>
   <bpmn:process id="issue-triage" name="Issue triage" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="TriageStartIn" name="Issue triage — start input">
           <nano:extend name="triageKey" type="string" />

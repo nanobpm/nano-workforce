@@ -210,7 +210,13 @@ interface ProcessInstanceSearchItem {
  * BFS. Bounded by a total-instance guard so a pathological/looping hierarchy can neither explode nor
  * spin; best-effort transport — a failed page/level returns what was gathered so far. Deduped so a
  * re-parented row can't be walked twice. */
-export async function searchDescendantInstanceKeys(base: string, headers: EngineHeaderSource, rootKey: string): Promise<{ keys: string[]; complete: boolean }> {
+export async function searchDescendantInstanceKeys(
+  base: string,
+  headers: EngineHeaderSource,
+  rootKey: string,
+  /** `enter` runs on every instance BEFORE its children are searched; false skips them. */
+  options: { enter?: (key: string) => Promise<boolean>; signal?: AbortSignal } = {},
+): Promise<{ keys: string[]; complete: boolean }> {
   const out: string[] = [];
   // `complete` is false when ANY page/level failed (401 during an auth outage, transport error, guard
   // hit): a caller deciding on ABSENCE (e.g. "no escalation task open anywhere in the tree") must not
@@ -223,12 +229,14 @@ export async function searchDescendantInstanceKeys(base: string, headers: Engine
   for (let depth = 0; depth < 64 && frontier.length > 0 && out.length < MAX_INSTANCES; depth++) {
     const next: string[] = [];
     for (const parent of frontier) {
+      if (options.enter && !(await options.enter(parent))) continue;
       let from = 0;
       for (let guard = 0; guard < 1000; guard++) {
         let items: ProcessInstanceSearchItem[];
         try {
           const res = await fetch(`${base}/process-instances/search`, {
             method: "POST",
+            ...(options.signal ? { signal: options.signal } : {}),
             headers: await resolveEngineHeaders(headers),
             body: JSON.stringify({ filter: { parentProcessInstanceKey: parent }, page: { from, limit } }),
           });

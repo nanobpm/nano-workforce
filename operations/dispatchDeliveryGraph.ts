@@ -15,6 +15,7 @@ import type { AppApi } from "@nanobpm/urban";
 import type { Caller } from "@nanobpm/urban/runtime";
 import { explicitAutoResolveEscalations } from "../app/autoResolveEscalations.ts";
 import { isPlausibleBranchName } from "../app/baseBranch.ts";
+import { linkBatchGraph } from "../app/batchDispatch.ts";
 import { isConvergeTarget } from "../app/convergeTargets.ts";
 import { canonicalJson, closingIssuesOf, validateDeliveryGraph } from "../app/deliveryGraph.ts";
 import { agentEnrollmentTarget, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "../app/deliveryGraphCompiler.ts";
@@ -23,6 +24,7 @@ import { getStagedProposal, markProposalDispatched, markProposalExpired, markPro
 import { convergeConnectorRepo, resolveAgentNodeRepos, unresolvedAgentRepoNodes } from "../app/deliveryRunner.ts";
 import { ALREADY_RUNNING_WARNING } from "../app/effectiveSettings.ts";
 import { type EscalationOwnership, ownerlessOwnership, persistSubmitterBeforeLaunch, type RepoAccessChecker, recordedOwnership, recordSubmitter, repoAccess, requireOperator, requiresRepoAuthorization, stagedRun } from "../app/identity.ts";
+import { parsePriority } from "../app/priority.ts";
 import { isResolvableRepo } from "../app/repoEnvelope.ts";
 import { isValidIsoDuration } from "../app/reviewWait.ts";
 import type { DeliveryGraph, DeliveryGraphTextResult } from "../nano-generated/api-io.d.ts";
@@ -222,6 +224,13 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
       return { status: 400, body: { ok: false, error: `\`${field}\` must be an ISO-8601 duration (e.g. \`PT2H\`); got \`${shown}\`` } };
     }
     if (parsed.value !== undefined) timeouts[field] = parsed.value;
+  }
+
+  // Issue #2053: an optional priority for the run; absent, the run takes that of the batch that staged the graph.
+  const priority = parsePriority(body && typeof body === "object" && "priority" in body ? body.priority : undefined);
+  if (!priority.ok) {
+    app.log.warn("dispatch-delivery-graph rejected: invalid priority");
+    return { status: 400, body: { ok: false, error: priority.error } };
   }
 
   // Opt-in escalation steward (issue #889) — when the dispatch body sets `autoResolveEscalations`,
@@ -461,6 +470,7 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
     repoless,
     expectedDigest: digest,
     autoResolveEscalations,
+    priority: priority.priority,
     launchFence,
     ...timeouts,
     escalationCandidateGroup: launchedOwner.escalationCandidateGroup,
@@ -479,7 +489,8 @@ export async function dispatchStagedProposal(app: DispatchApp, body: unknown, ex
       // Mandatory, not best-effort: a launch whose scope was not persisted would enroll PRs ownerless,
       // so a failed write fails the claim (and returns the approval) instead of launching.
       await persistSubmitterBeforeLaunch(app.data, { kind: "delivery", subjectKey: runKey }, launchedOwner, routingRepo);
-      return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup };
+      const batchRunId = await linkBatchGraph(app.data, digest, consumedSeq, runKey);
+      return { escalationAssignee: launchedOwner.escalationAssignee, escalationCandidateGroup: launchedOwner.escalationCandidateGroup, batchRunId };
     },
   });
   if (dispatched.ok && !dispatched.alreadyRunning && dispatched.processInstanceKey) {

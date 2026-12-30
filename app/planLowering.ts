@@ -149,6 +149,8 @@ export async function lowerAdmittedSet(
   caller?: Caller,
   /** Issue #2024: the agent id the request declared (`X-Nano-Agent-Id`); recorded, never trusted. */
   declaredAgent: string | null = null,
+  /** Issue #2053: each member's given priority; a member without one takes its issue's label. */
+  priorities: ReadonlyMap<string, number | undefined> = new Map(),
 ): Promise<LoweringResult> {
   // Read the staged epics (for repo/base/issue) and the staged edges (the DAG) for the set.
   const epicByKey = new Map<string, AdmittedEpic>();
@@ -196,6 +198,7 @@ export async function lowerAdmittedSet(
       // Preserve the staged source (issue #1357): a default-derived 0/1 must not be re-labelled explicit.
       autoResolveEscalationsSource: staged.auto_resolve_escalations_source === "default" ? "default" : "explicit",
       ownership,
+      priority: priorities.get(planKey),
     });
   }
 

@@ -22,6 +22,7 @@ import { type AdoptionRequest, adoptedEffectiveSettings, customInstructionsWarni
 import { clearFollowUpPolicy, parseFollowUpPolicy, setFollowUpPolicy } from "../app/followUps.ts";
 import { fetchIssueLabels } from "../app/github.ts";
 import { admitSubmitter, withDeclaredAgent } from "../app/identity.ts";
+import { once, parsePriority, resolvePriority } from "../app/priority.ts";
 import { parsePr } from "../app/prParse.ts";
 import { submitPr } from "../app/prSubmit.ts";
 import { asSubmission } from "../app/restoreSwitch.ts";
@@ -114,12 +115,18 @@ async function startConvergence(...[{ body, caller, req }, app]: Parameters<Hand
     app.log.warn("start-convergence rejected: invalid autoAcceptAfterRounds", { message: autoAccept.error });
     return { status: 400, body: { error: autoAccept.error } };
   }
+  // Issue #2053: anything but an integer level would raise an engine incident, so it is refused here.
+  const priority = parsePriority(Reflect.get(body, "priority"));
+  if (!priority.ok) {
+    app.log.warn("start-convergence rejected: invalid priority");
+    return { status: 400, body: { error: priority.error } };
+  }
   // Per-run agent SLA (issue #1160): explicit > the PR's size label > (inherited/global default, in
   // submitPr). An invalid / over-cap explicit value is a 400 at the edge.
   let agentSla: ResolvedAgentSla | null;
+  const readLabels = once(() => fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
   try {
-    agentSla = await resolveRunAgentSla(Reflect.get(body, "agentSlaTimeout"), () =>
-      fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
+    agentSla = await resolveRunAgentSla(Reflect.get(body, "agentSlaTimeout"), readLabels);
   } catch (err) {
     if (err instanceof InvalidAgentSlaOverrideError) {
       app.log.warn("start-convergence rejected: invalid agentSlaTimeout", { message: err.message });
@@ -127,6 +134,7 @@ async function startConvergence(...[{ body, caller, req }, app]: Parameters<Hand
     }
     throw err;
   }
+  const runPriority = resolvePriority(priority.priority, priority.priority === undefined ? await readLabels() : null);
   // Policy init/cleanup is serialized with admission per PR (issue #1133 review): otherwise an
   // omitted-field request's post-admission clear could erase a concurrent request's explicit opt-out.
   // ONE policy resolver for every entry point (issue #1139): crash-safe init, cleared for a new loop,
@@ -137,7 +145,7 @@ async function startConvergence(...[{ body, caller, req }, app]: Parameters<Hand
       app.data,
       parsed.prKey,
       autoAccept.value,
-      () => asSubmission(parsed.prKey, () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log)))),
+      () => asSubmission(parsed.prKey, () => submitPr(app.data, app.engine, parsed, dependsOn, maxRounds, false, null, false, autoResolveEscalations, autoMerge, null, null, customInstructions, agentSla, true, true, withDeclaredAgent(access.ownership, declaredAgentOf(req, app.log)), runPriority)),
       (r) => !("alreadyRunning" in r && r.alreadyRunning === true),
     );
     autoAcceptBefore = admitted.before;
@@ -190,6 +198,7 @@ async function startConvergence(...[{ body, caller, req }, app]: Parameters<Hand
     if (customInstructions != null) req.customInstructions = customInstructions;
     if (body.dependsOn !== undefined) req.dependsOn = dependsOn;
     if (autoAccept.value !== undefined) req.autoAcceptAfterRounds = { from: autoAcceptBefore, to: autoAccept.value };
+    if (priority.priority !== undefined) adoptWarnings.push("priority was ignored because the run is already going; change it with `nwf priority set`");
     const slaRequested = Reflect.get(body, "agentSlaTimeout");
     if (typeof slaRequested === "string" && slaRequested.trim() !== "") req.agentSlaTimeout = slaRequested;
     return {

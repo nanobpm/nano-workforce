@@ -1096,7 +1096,7 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   rounds and the pending clock reset whenever the PR head moves (#1215).
 - **PR limit (#2052, opt-in)** — with `prLimit` in the merge protocol, every start that opens a PR
   (feature run, plan wave, graph step that opens a new PR, `opensNewPr` in `app/nodePolicy.ts`) calls `pr-slot-gate` before its repo lock.
-  `planSlots` (`app/prSlots.ts`) grants in FIFO order. In use = active tracked PRs + granted starts whose PR
+  `planSlots` (`app/prSlots.ts`) grants by priority, then age (§12.1, #2053). In use = active tracked PRs + granted starts whose PR
   is not tracked yet + opened plan slices not submitted yet. A plan wave is granted `min(pending, free)`;
   `select-wave` dispatches that many and the rest stay `pending` for the next pass of the same wave. A run
   that holds the repo lock ignores work queued on that lock, since that work can't finish first. Optional
@@ -1291,6 +1291,28 @@ each escalation names the limit that fired:
   source are persisted in `run_agent_sla` (migration 161), seeded as `agentSlaTimeout`/
   `agentSlaSource`, inherited by the feature's PR (convergence + merge loops), shown as **Agent
   SLA** on the feature page, and named in the SLA escalation question.
+- **Priority (issue #2053).** Every start door accepts `priority`, an integer from -1 (low) to 2 (critical);
+  anything else is a `400`. Absent, the issue's or PR's priority label decides, on the batch scheduler's scale
+  (`priorityLabelRank`): `p0`/critical 2, `p1`/high 1, `p2`/medium 0, `p3`/low -1. A batch takes the most
+  urgent label among its issues, and its graph's run takes the batch's: `batch_graphs` links the staged revision
+  to its batch. Without a label, a PR inherits the priority of the run that opened it (0 when that run has none stored) and follows its later changes; otherwise it is 0. `app/priority.ts` owns the
+  levels, the validation and the store (`run_priorities`, migration 312; no row means 0).
+  - Every process model, and every compiled graph, has a process-wide `zeebe:jobPriorityDefinition` that
+    reads the `priority` variable. Absent or null reads as 0, so runs started before this keep going without
+    an incident. Call activities pass the variable on (a graph's isolated gates map it explicitly);
+    `app/priority.test.ts` guards both.
+  - The engine activates the highest job priority first, and the starts held by `prLimit` use the same order.
+  - Nothing starves: waiting 12 h lifts any item to 0, 24 h to 1 and 36 h to 2 (`agedPriority`), and equal
+    priorities go by age. The poller's job sweep raises waiting jobs (`ageWaitingJobs`); held starts are aged
+    when they are sorted. The run's own priority does not change.
+  - Limits: priority orders jobs **within one job type**. It does not choose between job types, interrupt
+    running work, or speed up GitHub's CI queue.
+  - `nwf priority set <key> <priority>` changes a running run: the stored value, its live instances' variable,
+    their open jobs, and the runs that inherited it. It is audited, and it answers `502` when the engine
+    missed a part; repeating it is safe. Changes and aging run one at a time, so the store and the engine agree. A change also
+    waits (up to 30 s) for starts of these runs that are still going on (`withRunStart`), because their instance
+    can't be found until its key is stored; a start that takes longer makes it a `502`. So does a start that ended without a
+    confirmed instance (an active run without an instance key, or a PR with a pending merge creation), until that is settled. `/status` shows each run's priority.
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are
