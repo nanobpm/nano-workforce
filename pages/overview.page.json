@@ -182,6 +182,42 @@
     },
     {
       "type": "dataGrid",
+      "id": "overview-held",
+      "props": {
+        "title": "Held by the PR limit",
+        "collapsible": true,
+        "defaultCollapsed": false,
+        "showCount": true,
+        "rowKey": "id",
+        "refreshMs": 5000,
+        "data": {
+          "kind": "datasource",
+          "source": "app",
+          "table": "pr_slots",
+          "orderBy": { "field": "id", "dir": "asc" },
+          "filter": [{ "field": "state", "eq": "held" }]
+        },
+        "columns": [
+          { "field": "run_key", "header": "Item", "truncate": true, "width": "36%", "link": { "kind": "processExplorer", "keyField": "process_key" } },
+          { "field": "process_key", "header": "Agent", "template": "Transcript", "width": "7rem", "link": { "kind": "page", "page": "cockpit", "keyField": "process_key" } },
+          { "field": "repo", "header": "Repo" },
+          { "field": "reason", "header": "Reason" },
+          { "field": "requested_at", "header": "Waiting since", "width": "9rem", "format": "datetime" }
+        ],
+        "rowActions": [
+          {
+            "label": "Start now",
+            "confirm": "Start this item now, past the repo's PR limit?",
+            "action": {
+              "path": "/app/api/actions/pr-slot/start",
+              "body": { "repo": "{{row.repo}}", "runKey": "{{row.run_key}}" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "dataGrid",
       "id": "overview-prs",
       "props": {
         "title": "Active PR convergences",

@@ -1306,6 +1306,8 @@ async function startFeatureSerialized(
   const prePrBranch = sliceBranchCreate(taskId) ?? `feat/${taskId}`;
   const seeded = {
     featureKey: parsed.planKey,
+    // The start's key at the pr-slot-gate (issue #2052), its lock run key.
+    prSlotKey: parsed.planKey,
     repo: parsed.repo,
     // The parent issue reference (`owner/repo#123`) the agent reads for context (`issueReadCommand`).
     issue: parsed.planKey,

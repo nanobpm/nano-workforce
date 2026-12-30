@@ -1094,6 +1094,15 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   measured from the first probe that saw the head's checks pending), and escalates
   naming the pending checks and how long they've been pending. Both the stall
   rounds and the pending clock reset whenever the PR head moves (#1215).
+- **PR limit (#2052, opt-in)** — with `prLimit` in the merge protocol, every start that opens a PR
+  (feature run, plan wave, graph step that opens a new PR, `opensNewPr` in `app/nodePolicy.ts`) calls `pr-slot-gate` before its repo lock.
+  `planSlots` (`app/prSlots.ts`) grants in FIFO order. In use = active tracked PRs + granted starts whose PR
+  is not tracked yet + opened plan slices not submitted yet. A plan wave is granted `min(pending, free)`;
+  `select-wave` dispatches that many and the rest stay `pending` for the next pass of the same wave. A run
+  that holds the repo lock ignores work queued on that lock, since that work can't finish first. Optional
+  `queuedCiRuns` also holds starts on a long CI queue; an unreadable queue falls back to the PR limit. An
+  unreadable policy lets new starts go and leaves held ones held. The poller (`pollPrSlots`) drops ended,
+  blocked and replaced starts and wakes the next; the gate re-checks every minute. Work on open PRs never passes the gate.
 - **Draft until converged (#2051, opt-in)** — with `draftUntilConverged: true` in the merge
   protocol (`app/draftUntilConverged.ts`), `pr.progress-check` does not promote the first-push
   draft at the review park. The merge poller routes that draft (`routeConvergedDraft`): a human

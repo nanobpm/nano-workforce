@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_pr_slot_gate" targetNamespace="http://nanobpm.io/nano-workforce">
+  <bpmn:message id="Message_prSlotGranted" name="pr-slot-granted">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=prSlotKey" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:process id="pr-slot-gate" name="PR slot gate" isExecutable="true">
+    <bpmn:documentation>The ONE callable gate of the per-repo limit on PRs in flight (issue #2052). Every start that will open a PR calls it BEFORE its repo lock: a feature run, a plan wave, a graph feature step. Over the limit it is held until a PR merges or closes, or an operator starts it. There is no upper bound on the wait on purpose: the re-check timer asks again every minute, and held starts are listed in the status. Returns prSlotCount, the number of PRs the caller may open (null = no limit).</bpmn:documentation>
+    <bpmn:extensionElements>
+      <nano:shapes>
+        <nano:shape id="PrSlotAcquireIn" name="PR slot — input">
+          <nano:extend name="repo" type="string" />
+          <nano:extend name="prSlotKey" type="string" />
+          <nano:extend name="currentWave" type="integer" optional="true" />
+        </nano:shape>
+        <nano:shape id="PrSlotAcquireOut" name="PR slot — output">
+          <nano:extend name="prSlotGranted" type="boolean" />
+          <nano:extend name="prSlotCount" type="integer" optional="true" />
+        </nano:shape>
+      </nano:shapes>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start" name="Slot requested">
+      <bpmn:extensionElements>
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="PrSlotAcquireIn" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>s_toAcquire</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="pr-slot-acquire" name="Ask for a PR slot">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="pr-slot.acquire" />
+        <zeebe:properties>
+          <zeebe:property name="io.nanobpm.dataEnvelope.in" value="PrSlotAcquireIn" />
+          <zeebe:property name="io.nanobpm.dataEnvelope.out" value="PrSlotAcquireOut" />
+        </zeebe:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>s_toAcquire</bpmn:incoming>
+      <bpmn:incoming>s_signalled</bpmn:incoming>
+      <bpmn:incoming>s_recheck</bpmn:incoming>
+      <bpmn:outgoing>s_toGw</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw-pr-slot" name="slot granted?" default="s_held">
+      <bpmn:incoming>s_toGw</bpmn:incoming>
+      <bpmn:outgoing>s_granted</bpmn:outgoing>
+      <bpmn:outgoing>s_held</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:eventBasedGateway id="gw-wait-pr-slot" name="Waiting for a PR slot">
+      <bpmn:incoming>s_held</bpmn:incoming>
+      <bpmn:outgoing>s_toMessage</bpmn:outgoing>
+      <bpmn:outgoing>s_toTimer</bpmn:outgoing>
+    </bpmn:eventBasedGateway>
+    <bpmn:intermediateCatchEvent id="wait-pr-slot" name="Slot granted">
+      <bpmn:incoming>s_toMessage</bpmn:incoming>
+      <bpmn:outgoing>s_signalled</bpmn:outgoing>
+      <bpmn:messageEventDefinition id="med_prSlotGranted" messageRef="Message_prSlotGranted" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="pr-slot-recheck" name="Re-check the slot">
+      <bpmn:incoming>s_toTimer</bpmn:incoming>
+      <bpmn:outgoing>s_recheck</bpmn:outgoing>
+      <bpmn:timerEventDefinition id="ted_prSlotRecheck">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT1M</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="EndGranted" name="Slot granted">
+      <bpmn:incoming>s_granted</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="s_toAcquire" sourceRef="Start" targetRef="pr-slot-acquire" />
+    <bpmn:sequenceFlow id="s_toGw" sourceRef="pr-slot-acquire" targetRef="gw-pr-slot" />
+    <bpmn:sequenceFlow id="s_granted" name="granted" sourceRef="gw-pr-slot" targetRef="EndGranted">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=prSlotGranted = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="s_held" name="held" sourceRef="gw-pr-slot" targetRef="gw-wait-pr-slot" />
+    <bpmn:sequenceFlow id="s_toMessage" sourceRef="gw-wait-pr-slot" targetRef="wait-pr-slot" />
+    <bpmn:sequenceFlow id="s_toTimer" sourceRef="gw-wait-pr-slot" targetRef="pr-slot-recheck" />
+    <bpmn:sequenceFlow id="s_signalled" sourceRef="wait-pr-slot" targetRef="pr-slot-acquire" />
+    <bpmn:sequenceFlow id="s_recheck" sourceRef="pr-slot-recheck" targetRef="pr-slot-acquire" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_pr-slot-gate">
+    <bpmndi:BPMNPlane id="BPMNPlane_pr-slot-gate" bpmnElement="pr-slot-gate">
+      <bpmndi:BPMNShape id="BPMNShape_Start" bpmnElement="Start">
+        <dc:Bounds x="80" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="65" y="143" width="67" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pr-slot-acquire" bpmnElement="pr-slot-acquire">
+        <dc:Bounds x="216" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-pr-slot" bpmnElement="gw-pr-slot" isMarkerVisible="true">
+        <dc:Bounds x="416" y="95" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="411" y="62" width="60" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_gw-wait-pr-slot" bpmnElement="gw-wait-pr-slot" isMarkerVisible="true">
+        <dc:Bounds x="566" y="255" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="550" y="222" width="82" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_wait-pr-slot" bpmnElement="wait-pr-slot">
+        <dc:Bounds x="716" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="691" y="243" width="87" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_pr-slot-recheck" bpmnElement="pr-slot-recheck">
+        <dc:Bounds x="716" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="691" y="389" width="87" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="BPMNShape_EndGranted" bpmnElement="EndGranted">
+        <dc:Bounds x="573" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="143" width="87" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toAcquire" bpmnElement="s_toAcquire">
+        <di:waypoint x="116" y="120" />
+        <di:waypoint x="216" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toGw" bpmnElement="s_toGw">
+        <di:waypoint x="316" y="120" />
+        <di:waypoint x="416" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_granted" bpmnElement="s_granted">
+        <di:waypoint x="466" y="120" />
+        <di:waypoint x="573" y="120" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="493" y="98" width="53" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toMessage" bpmnElement="s_toMessage">
+        <di:waypoint x="616" y="280" />
+        <di:waypoint x="716" y="280" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_signalled" bpmnElement="s_signalled">
+        <di:waypoint x="734" y="298" />
+        <di:waypoint x="734" y="325" />
+        <di:waypoint x="266" y="325" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_held" bpmnElement="s_held">
+        <di:waypoint x="441" y="145" />
+        <di:waypoint x="441" y="280" />
+        <di:waypoint x="566" y="280" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="446" y="206" width="32" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_toTimer" bpmnElement="s_toTimer">
+        <di:waypoint x="591" y="305" />
+        <di:waypoint x="591" y="440" />
+        <di:waypoint x="716" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_s_recheck" bpmnElement="s_recheck">
+        <di:waypoint x="734" y="458" />
+        <di:waypoint x="734" y="478" />
+        <di:waypoint x="266" y="478" />
+        <di:waypoint x="266" y="160" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

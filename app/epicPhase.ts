@@ -112,6 +112,7 @@ const ELEMENT_PHASE: Readonly<Record<string, string>> = {
   "review-plan": EPIC_PHASE.REVIEWING,
   "record-plan-review": EPIC_PHASE.REVIEWING,
   "plan-review-decision": EPIC_PHASE.REVIEWING,
+  "pr-slot-call": EPIC_PHASE.IMPLEMENTING,
   "select-wave": EPIC_PHASE.IMPLEMENTING,
   "implement": EPIC_PHASE.IMPLEMENTING,
   "implement-task": EPIC_PHASE.IMPLEMENTING,

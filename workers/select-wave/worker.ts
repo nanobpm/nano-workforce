@@ -129,7 +129,10 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     });
   }
 
-  return { waveTasks };
+  // Issue #2052: under a PR limit only this many slices start now. The rest stay `pending`, so
+  // `record-wave` keeps this wave open and the loop comes back for them once these PRs merge.
+  const room = job.variables.prSlotCount;
+  return { waveTasks: typeof room === "number" ? waveTasks.slice(0, room) : waveTasks };
 };
 
 export default retryingGithubWorker(handler);

@@ -47,6 +47,13 @@ export interface RequiredCheck {
   acceptedConclusions: string[];
 }
 
+/** The per-repo limit on PRs in flight (issue #2052). */
+export interface PrLimit {
+  inFlight: number;
+  /** Also hold new starts while at least this many CI runs are queued in the repo. */
+  queuedCiRuns?: number;
+}
+
 export interface MergeProtocol {
   /** Does the repo auto-merge a PR once its checks go green? (Informational; the app never relies
    * on auto-merge — it lands deliberately.) */
@@ -95,6 +102,8 @@ export interface MergeProtocol {
    * a declared `requiredChecks` list (issue #2063): without one the app can't tell a complete CI run from a
    * partial one. */
   draftUntilConverged?: boolean;
+  /** Issue #2052 (app/prSlots.ts): hold new starts while the repo has this many PRs in flight. Absent = no limit. */
+  prLimit?: PrLimit;
   /** Settings the parser refused, for the operator ({@link mergeProtocolWarnings}). Absent = none. */
   warnings?: readonly string[];
 }
@@ -185,6 +194,18 @@ function draftUntilConvergedField(v: unknown, requiredChecks: RequiredCheck[]): 
   return requiredChecks.length > 0 ? { draftUntilConverged: true } : { warnings: [DRAFT_NEEDS_REQUIRED_CHECKS] };
 }
 
+export const PR_LIMIT_INVALID = "prLimit is ignored: set a whole number of at least 1, or { inFlight, queuedCiRuns } with such numbers";
+
+/** `prLimit`: `3`, or `{ "inFlight": 3, "queuedCiRuns": 20 }`. */
+function prLimitField(v: unknown): Pick<MergeProtocol, "prLimit" | "warnings"> {
+  if (v === undefined || v === null || v === false) return {};
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1;
+  if (count(v)) return { prLimit: { inFlight: v } };
+  if (!isRecord(v) || !count(v.inFlight)) return { warnings: [PR_LIMIT_INVALID] };
+  if (v.queuedCiRuns === undefined) return { prLimit: { inFlight: v.inFlight } };
+  return count(v.queuedCiRuns) ? { prLimit: { inFlight: v.inFlight, queuedCiRuns: v.queuedCiRuns } } : { prLimit: { inFlight: v.inFlight }, warnings: [PR_LIMIT_INVALID] };
+}
+
 /** The `overlap` policy: the `overlap` block plus the top-level `areas` / `editAnywhere` keys (#1293).
  * Absent when the descriptor declares none of them (behaviour unchanged). */
 function overlapField(raw: Record<string, unknown>): { overlap?: OverlapPolicy } {
@@ -203,6 +224,9 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
   const method = oneOf<LandMethod>(landRaw.method, LAND_METHODS) ?? DEFAULT_MERGE_PROTOCOL.land.method;
   const comment = str(landRaw.comment);
   const requiredChecks = requiredCheckArray(raw.requiredChecks);
+  const draft = draftUntilConvergedField(raw.draftUntilConverged, requiredChecks);
+  const limit = prLimitField(raw.prLimit);
+  const warnings = [...(draft.warnings ?? []), ...(limit.warnings ?? [])];
   return {
     autoMerge: bool(raw.autoMerge) ?? DEFAULT_MERGE_PROTOCOL.autoMerge,
     freshHeadRun: oneOf<FreshHeadRun>(raw.freshHeadRun, FRESH_HEAD_RUNS) ?? DEFAULT_MERGE_PROTOCOL.freshHeadRun,
@@ -214,7 +238,9 @@ export function parseMergeProtocol(raw: unknown): MergeProtocol {
     ...overlapField(raw),
     ...(raw.closerLookAssessor === false ? { closerLookAssessor: false } : {}),
     ...followUpsField(raw.followUps),
-    ...draftUntilConvergedField(raw.draftUntilConverged, requiredChecks),
+    ...draft,
+    ...limit,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

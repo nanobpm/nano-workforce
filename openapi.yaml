@@ -472,6 +472,19 @@ components:
             description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
         page:
           $ref: "#/components/schemas/ListPage"
+        heldStarts:
+          type: array
+          description: "Issue #2052: new work held by its repo's `prLimit`, oldest first per repo."
+          items:
+            type: object
+            additionalProperties: false
+            required: [repo, runKey, reason, since, processInstanceKey]
+            properties:
+              repo: { type: string }
+              runKey: { type: string }
+              reason: { type: [string, "null"], description: "Why it waits." }
+              since: { type: string }
+              processInstanceKey: { type: [string, "null"] }
         footprints:
           type: object
           additionalProperties: false
@@ -7220,6 +7233,29 @@ components:
       properties:
         ended: { type: boolean }
         actor: { type: string }
+    PrSlotStartIntent:
+      type: object
+      additionalProperties: false
+      required: [repo, runKey]
+      properties:
+        repo:
+          type: string
+          description: The owner/repo.
+        runKey:
+          type: string
+          description: The held item's key, as shown in `heldStarts` of the status.
+        actor:
+          type: string
+          description: Who starts it (audited). Defaults to `operator`.
+    PrSlotStartResult:
+      type: object
+      additionalProperties: false
+      required: [repo, runKey, started, actor]
+      properties:
+        repo: { type: string }
+        runKey: { type: string }
+        started: { type: boolean }
+        actor: { type: string }
     RepoLockReleaseIntent:
       type: object
       additionalProperties: false
@@ -7673,6 +7709,63 @@ paths:
                 $ref: "#/components/schemas/ErrorBody"
         "503":
           description: "No data layer."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+  /actions/pr-slot/start:
+    post:
+      operationId: startHeldPrSlot
+      x-cli:
+        command: [held, start]
+        positional: [repo, runKey]
+        audience: operator
+      # x-mcp exclusion: only an operator may go past a repo's PR limit.
+      x-mcp:
+        exclude: true
+      summary: "Operator override (issue #2052): start one item held by the repo's prLimit, past the limit. Audited."
+      security:
+        - hookSecret: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PrSlotStartIntent"
+      responses:
+        "200":
+          description: The held item starts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrSlotStartResult"
+        "400":
+          description: Missing `repo` or `runKey`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "401":
+          description: Missing/invalid shared secret (only when NANO_PR_WEBHOOK_SECRET is set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "403":
+          description: The caller is not an operator.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: No such held item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrSlotStartResult"
+        "503":
+          description: No data layer.
           content:
             application/json:
               schema:

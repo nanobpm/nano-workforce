@@ -338,7 +338,7 @@ describe("issue claim on plan-fanout and delivery-graph agent steps (issue #1668
     assert.ok(run.ok);
     await app.settle();
     assert.equal(ran, 1);
-    assert.ok(takenFlows(app).includes("n0_clNeed->n0_lock"), "skips the claim gate");
+    assert.ok(takenFlows(app).includes("n0_clNeed->n0_psNeed"), "skips the claim gate");
     assert.equal(state.assignees.size, 0);
   });
 

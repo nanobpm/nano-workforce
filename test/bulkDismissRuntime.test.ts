@@ -28,7 +28,9 @@ interface GridNode {
     rowActions: { label: string; showWhenField?: string; action: { path: string } }[];
   };
 }
-const grids: GridNode[] = page.nodes.filter((n: GridNode) => n.type === "dataGrid");
+const allGrids: GridNode[] = page.nodes.filter((n: GridNode) => n.type === "dataGrid");
+// The held starts (issue #2052) are not finished work: that grid has no Dismiss, so no bulk bar.
+const grids = allGrids.filter((g) => g.props.rowActions.some((a) => a.label === "Dismiss"));
 
 /** Each grid's identity field (the subtitle the enhancement keys rows by) and dismiss route. */
 function gridMeta(g: GridNode) {
@@ -129,7 +131,7 @@ test("#1153 the pinned page template serves app.js beside the page and the runti
 
 test("#1153 runtime markup: every bulk section is enhanced, keyed by its subtitle, Dismiss-gated", () => {
   assert.deepEqual(grids.map((g) => g.props.title).sort(), Object.keys(appJs.BULK_SECTIONS).sort());
-  assert.equal(doc.querySelectorAll("section.pc-card table.pc-grid > tbody").length, grids.length);
+  assert.equal(doc.querySelectorAll("section.pc-card table.pc-grid > tbody").length, allGrids.length);
   // No manual enhanceAll: the enhancement mounted itself on import.
   for (const g of grids) {
     const t = g.props.data.table;

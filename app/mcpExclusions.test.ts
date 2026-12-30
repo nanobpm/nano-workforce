@@ -49,6 +49,8 @@ const EXPECTED_EXCLUDED = [
   "cancelPrRun",
   // #1320: `nwf lock release` — the operator-only, audited override for a stuck repo-lock holder.
   "releaseRepoLockOperator",
+  // #2052: starting a held item past its repo's PR limit is the operator's call.
+  "startHeldPrSlot",
   // #2041: a run held after a restore: what its lost records said is for the operator to judge.
   "listRestoreHolds",
   "resolveRestoreHold",

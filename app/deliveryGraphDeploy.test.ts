@@ -95,6 +95,8 @@ async function engineWithFrictionCapture(): Promise<Awaited<ReturnType<typeof cr
   // tests that run against a repository (not repoless) reach the step's work.
   await engine.registerWorker(LOCK_ACQUIRE_JOB_TYPE, async () => ({ lockGranted: true }));
   await engine.registerWorker(LOCK_RELEASE_JOB_TYPE, async () => ({}));
+  // Issue #2052: a PR-opening step asks for a PR slot first; no limit here.
+  await engine.registerWorker("pr-slot.acquire", async () => ({ prSlotGranted: true, prSlotCount: null }));
   return engine;
 }
 

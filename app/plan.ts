@@ -1117,6 +1117,8 @@ async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed
   }
   const seeded = {
     planKey: parsed.planKey,
+    // The epic's key at the pr-slot-gate (issue #2052), its lock run key.
+    prSlotKey: lockRunKeyOf({ planKey: parsed.planKey }),
     repo: parsed.repo,
     issue: parsed.planKey,
     issueNumber: parsed.number,
