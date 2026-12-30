@@ -8,7 +8,7 @@
 // (#744 moot). The token-granular relay stays the LIVE overlay only.
 //
 // Advisory read-only (ADR 0056): observes the engine read model, never gates control flow. Read-as-absence
-// — a blank/unknown key, or an engine with no AgentHistory channel (the testkit WASM double), yields an
+// — a blank/unknown key, or an engine that recorded no history for it, yields an
 // empty history (200), never an error. Shared-secret guard mirrors the other agentic reads.
 
 import { type AgentHistoryQuery, cachedAgentHistoryReader } from "../app/agentic/agent-history.ts";
