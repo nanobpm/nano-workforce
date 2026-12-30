@@ -872,8 +872,10 @@ Each node reports its `state` — `pending` (not reached), `active` (holds a tok
 carry `lastProbe` (`ready`/`detail`/`observed`) and `pollEvery`. `boundFacts` holds the facts a node
 bound (an agent's `pr`, a wait's `mergedSha`); `childRunKeys` lists the PR runs an agent/connector
 node bound. `mermaid` renders the graph with one state class per node. Everything is read live from
-the engine. Element start/finish times and the absolute next-poll time are not reported, because the
-engine's read model doesn't expose them.
+the engine. `startedAt` / `finishedAt` are the node's start and end times. A parked wait's `nextPollAt`
+is its last probe time plus the current cadence, which backs off from the configured `pollEvery`; a
+merge the app observes can wake the wait earlier. Each is `null` when it doesn't apply or the engine
+doesn't report it.
 
 > **Completing a `wait` escalation proceeds *as not-ready*. It does NOT re-arm the gate.** With
 > `onTimeout: "escalate"` (default), an elapsed bound parks a task. Completing it releases the
