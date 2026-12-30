@@ -269,6 +269,45 @@ test("a change that outlasts its wait for a start is stored, and reported as inc
   });
 });
 
+const LOST: { name: string; change: string; start: (data: Data, engine: StartEngine) => Promise<unknown>; before?: (data: Data, engine: StartEngine) => Promise<unknown> }[] = [
+  ...STARTS.filter((s) => s.name !== "an epic"), // a failed create folds the epic to `failed`, so it has no active run
+  { name: "a merge handoff, for the run the PR inherits from", change: "o/r#1", before: STARTS[3].before, start: STARTS[3].start },
+];
+for (const s of LOST) {
+  test(`a change is incomplete while the lost create of ${s.name} is unresolved, and complete after a new start`, async () => {
+    await withGithubOff(() => withFeature(async (data) => {
+      let lost = false;
+      let n = 0;
+      // biome-ignore lint/suspicious/noExplicitAny: only the calls a start makes
+      const starter: any = {
+        createInstance: async () => {
+          if (lost) throw new Error("socket hang up");
+          return { processInstanceKey: `NEW-${++n}` };
+        },
+        cancelInstance: async () => {},
+        searchProcessInstances: async () => [],
+        searchVariables: async () => [],
+      };
+      const e = fakeEngine([]);
+      await withFetch(e.fetch, async () => {
+        await s.before?.(data, starter);
+        lost = true;
+        let failed = false;
+        await s.start(data, starter).catch(() => (failed = true));
+        assert(failed, "the start reports the lost create");
+        const change = await changeRunPriority(data, engine, s.change, 2);
+        assertEquals([change?.complete, (await getRunPriority(data, s.change))?.priority], [false, 2]);
+        // The poller settles a merge intent and a lost feature launch passes its grace; then the run starts again.
+        data.source().db.run("UPDATE pull_requests SET rollback_pending_key = NULL");
+        data.source().db.run("UPDATE feature_runs SET launched_at = NULL WHERE process_key IS NULL");
+        lost = false;
+        await s.start(data, starter);
+        assertEquals([(await changeRunPriority(data, engine, s.change, 1))?.complete, e.variables[`NEW-${n}`]], [true, 1]);
+      });
+    }));
+  });
+}
+
 test("a PR opened by a run without a stored priority inherits 0 and follows later changes", async () => {
   await withGithubOff(() => withFeature(async (data) => {
     assertEquals(await inheritedPriority(data, null), null);

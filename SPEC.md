@@ -1311,7 +1311,8 @@ each escalation names the limit that fired:
     their open jobs, and the runs that inherited it. It is audited, and it answers `502` when the engine
     missed a part; repeating it is safe. Changes and aging run one at a time, so the store and the engine agree. A change also
     waits (up to 30 s) for starts of these runs that are still going on (`withRunStart`), because their instance
-    can't be found until its key is stored; a start that takes longer makes it a `502`. `/status` shows each run's priority.
+    can't be found until its key is stored; a start that takes longer makes it a `502`. So does a start that ended without a
+    confirmed instance (an active run without an instance key, or a PR with a pending merge creation), until that is settled. `/status` shows each run's priority.
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are

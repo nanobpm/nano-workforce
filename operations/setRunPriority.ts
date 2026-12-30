@@ -34,6 +34,6 @@ export default defineOperation("setRunPriority", async ({ req, body, caller }, a
   }
   if (!change) return { status: 404, body: { error: `no run ${key}` } };
   app.log.info(`audit: priority set key=${key} priority=${priority} actor=${actor} jobs=${change.jobs} complete=${change.complete}`);
-  if (!change.complete) return { status: 502, body: { error: "the priority is stored, but not every instance or waiting job could be updated; try again" } };
+  if (!change.complete) return { status: 502, body: { error: "the priority is stored, but not every instance or waiting job could be updated, or a start has not been confirmed yet; try again" } };
   return { status: 200, body: { key, priority, actor, changed: change.keys, instances: change.instances, jobs: change.jobs } };
 });

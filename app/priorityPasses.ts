@@ -95,7 +95,7 @@ export interface PriorityChange {
   keys: string[];
   instances: number;
   jobs: number;
-  /** False when the engine refused or missed a part; repeating the change is safe. */
+  /** False when the engine refused or missed a part, or a start is unresolved; repeating the change is safe. */
   complete: boolean;
 }
 
@@ -131,7 +131,8 @@ export function changeRunPriority(data: DataLayer, access: Omit<EngineAccess, "s
 
 /** Store the priority when no start of these runs is going on: such a start may have read the old value, and
  *  its instance can't be found yet. It is stored before the wait too, so later starts read the new value, and
- *  again after it, because the start wrote its own. `settled` is false when a start outlasts the wait. */
+ *  again after it, because the start wrote its own. `settled` is false when a start outlasts the wait, or
+ *  ended without telling whether its instance exists. */
 async function storeAroundStarts(data: DataLayer, key: string, priority: number, waitMs: number) {
   const deadline = Date.now() + waitMs;
   for (;;) {
@@ -139,7 +140,7 @@ async function storeAroundStarts(data: DataLayer, key: string, priority: number,
     const stored = await serialSection(() => storePriority(data, key, priority));
     if (!stored) return null;
     const starts = runStartsOf(stored.keys);
-    if (starts.length === 0 && runStartsStamp() === stamp) return { ...stored, settled: true };
+    if (starts.length === 0 && runStartsStamp() === stamp) return { ...stored, settled: !stored.unresolved };
     const left = deadline - Date.now();
     if (left <= 0) return { ...stored, settled: false };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -148,9 +149,11 @@ async function storeAroundStarts(data: DataLayer, key: string, priority: number,
   }
 }
 
-/** Store the priority for the run and its inheritors, and find their live instances. Null when no run has
- *  this key. Call it with the shared SQLite queue held. */
-async function storePriority(data: DataLayer, key: string, priority: number): Promise<{ keys: string[]; roots: Set<string> } | null> {
+/** Store the priority for the run and its inheritors, and find their live instances. `unresolved` is true when
+ *  one of them may have an instance whose key isn't stored: an engine create that lost its response, or a host
+ *  that died before the write. It is read from the rows, so it also holds after a restart, and it ends when
+ *  the run's own recovery or its next start settles the row. Null when no run has this key. Call it with the shared SQLite queue held. */
+async function storePriority(data: DataLayer, key: string, priority: number): Promise<{ keys: string[]; roots: Set<string>; unresolved: boolean } | null> {
   const db = data.open();
   let known = false;
   for (const [table, column] of RUN_TABLES) known ||= (await db.query(`SELECT 1 FROM ${table} WHERE ${column} = ? LIMIT 1`, [key])).length > 0;
@@ -159,6 +162,7 @@ async function storePriority(data: DataLayer, key: string, priority: number): Pr
   const keys = new Set([key]);
   for (const k of keys) for (const child of await inheritors(data, k)) keys.add(child);
   const roots = new Set<string>();
+  let unresolved = false;
   for (const k of keys) {
     // Stored first, so an instance started from here on already reads the new value.
     await recordRunPriority(data, k, { priority, source: k === key ? "operator" : "inherited" });
@@ -169,10 +173,15 @@ async function storePriority(data: DataLayer, key: string, priority: number): Pr
         `SELECT ${keyFieldFor(table)} AS p FROM ${view} WHERE ${column} = ? AND ${statusColumn} IN (${active.map(() => "?").join(", ")})`,
         [k, ...active],
       );
-      for (const r of rows) if (r.p) roots.add(r.p);
+      for (const r of rows) {
+        if (r.p) roots.add(r.p);
+        else unresolved = true;
+      }
     }
+    // A merge start keeps its intent here, whatever the PR's status, until the poller settles the new instance.
+    unresolved ||= (await db.query("SELECT 1 FROM pull_requests WHERE pr_key = ? AND rollback_pending_key IS NOT NULL AND rollback_pending_key <> '' LIMIT 1", [k])).length > 0;
   }
-  return { keys: [...keys], roots };
+  return { keys: [...keys], roots, unresolved };
 }
 
 /** How often the instances below a run are walked before the change is reported as incomplete. */
