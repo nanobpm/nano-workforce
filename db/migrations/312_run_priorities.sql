@@ -7,3 +7,15 @@ CREATE TABLE IF NOT EXISTS run_priorities (
   source      TEXT NOT NULL,
   updated_at  TEXT NOT NULL
 );
+
+-- The batch that staged a graph revision, and the run that revision became. Two batches can stage the same
+-- graph, so the digest alone does not name the batch a run takes its priority from.
+CREATE TABLE IF NOT EXISTS batch_graphs (
+  digest       TEXT NOT NULL,
+  stage_seq    INTEGER NOT NULL,
+  batch_run_id TEXT NOT NULL,
+  run_key      TEXT,
+  PRIMARY KEY (digest, stage_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_graphs_batch ON batch_graphs (batch_run_id);
+CREATE INDEX IF NOT EXISTS idx_batch_graphs_run ON batch_graphs (run_key);

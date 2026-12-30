@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { getRunPriority, PRIORITY_AGE_STEP_MS, recordRunPriority } from "./priority.ts";
-import { ageWaitingJobs, type WaitingJob } from "./priorityPasses.ts";
+import { ageWaitingJobs, changeRunPriority, type WaitingJob } from "./priorityPasses.ts";
 
 const HOUR = 3_600_000;
 const engine = { base: "http://localhost/v2", headers: {} };
@@ -25,7 +25,7 @@ function fakeEngine(jobs: FakeJob[], children: Record<string, string[]> = {}, re
     const path = new URL(String(url)).pathname.replace(/^\/v2/, "");
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "/process-instances/search") return reply(200, { items: (children[body.filter.parentProcessInstanceKey] ?? []).map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) });
-    if (path === "/jobs/search") return reply(200, { items: jobs.filter((j) => j.processInstanceKey === body.filter.processInstanceKey).slice(body.page.from, body.page.from + body.page.limit) });
+    if (path === "/jobs/search") return reply(200, { items: jobs.filter((j) => (body.filter.jobKey ? j.jobKey === body.filter.jobKey : j.processInstanceKey === body.filter.processInstanceKey)).slice(body.page.from, body.page.from + body.page.limit) });
     const scope = /^\/element-instances\/(.+)\/variables$/.exec(path);
     if (scope && init?.method === "PUT") {
       variables[scope[1]] = body.variables.priority;
@@ -88,6 +88,77 @@ test("aging updates only jobs that are due, and one refused job does not hold up
   const down = fakeEngine(jobs, {}, { refused: 503 });
   assertEquals(await withFetch(down.fetch, () => ageWaitingJobs(engine, jobs, 36 * HOUR)), 0);
   assertEquals(down.patched, ["refused"], "an engine that is down is not asked for every job");
+});
+
+test("aging starts from the priority a job has now, not from the sweep's copy", async () => {
+  const job: FakeJob = { jobKey: "j", priority: 0, creationTime: new Date(0).toISOString() };
+  const sweep = [{ ...job }];
+  job.priority = 2;
+  const e = fakeEngine([job]);
+  assertEquals(await withFetch(e.fetch, () => ageWaitingJobs(engine, sweep, 24 * HOUR)), 0);
+  assertEquals([job.priority, e.patched], [2, []]);
+});
+
+async function withFeature(fn: (data: Awaited<ReturnType<typeof bootPreMigrated>>["db"]) => Promise<void>): Promise<void> {
+  const dir = testTmpDir("nwf-priority-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const t = "2026-01-01T00:00:00.000Z";
+    app.db.source().db.run(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'running', 'F', ?, ?)`, [t, t]);
+    await fn(app.db);
+  } finally {
+    await app.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("two changes at once leave the store and the engine on the same priority", async () => {
+  await withFeature(async (data) => {
+    const jobs: FakeJob[] = [{ jobKey: "j", processInstanceKey: "F", priority: 0 }];
+    const e = fakeEngine(jobs);
+    let first = true;
+    // The first request to the engine is the slow one.
+    const slow = (async (url: unknown, init?: RequestInit) => {
+      if (first) {
+        first = false;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return e.fetch(url as string, init);
+    }) as typeof globalThis.fetch;
+    await withFetch(slow, () => Promise.all([changeRunPriority(data, engine, "o/r#1", 1), changeRunPriority(data, engine, "o/r#1", 2)]));
+    assertEquals([(await getRunPriority(data, "o/r#1"))?.priority, e.variables.F, jobs[0].priority], [2, 2, 2]);
+  });
+});
+
+test("a child started while the change runs gets the new priority", async () => {
+  await withFeature(async (data) => {
+    const jobs: FakeJob[] = [];
+    const children: Record<string, string[]> = {};
+    const e = fakeEngine(jobs, children);
+    // The child starts just before its parent's variable changes, so it copied the old value.
+    const racing = (async (url: unknown, init?: RequestInit) => {
+      if (String(url).endsWith("/element-instances/F/variables")) {
+        children.F = ["C"];
+        jobs.push({ jobKey: "c", processInstanceKey: "C", priority: 0 });
+      }
+      return e.fetch(url as string, init);
+    }) as typeof globalThis.fetch;
+    const change = await withFetch(racing, () => changeRunPriority(data, engine, "o/r#1", 2));
+    assertEquals([change?.complete, e.variables, jobs[0].priority], [true, { F: 2, C: 2 }, 2]);
+  });
+});
+
+test("a tree that never stops growing is reported as incomplete", async () => {
+  await withFeature(async (data) => {
+    const children: Record<string, string[]> = { F: [] };
+    const e = fakeEngine([], children);
+    const growing = (async (url: unknown, init?: RequestInit) => {
+      const res = await e.fetch(url as string, init);
+      if (String(url).endsWith("/process-instances/search")) children.F.push(`C${children.F.length}`);
+      return res;
+    }) as typeof globalThis.fetch;
+    assertEquals((await withFetch(growing, () => changeRunPriority(data, engine, "o/r#1", 2)))?.complete, false);
+  });
 });
 
 test("an operator changes a running run: its nested instances, waiting jobs and the PR it opened", async () => {

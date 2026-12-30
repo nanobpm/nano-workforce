@@ -2,7 +2,8 @@
 // job priority first) and the starts a repo's `prLimit` holds. This module owns the levels, the
 // validation at every door, the aging rule and the per-run store.
 import type { DataLayer } from "@nanobpm/urban";
-import { priorityRank } from "./batchSchedule.ts";
+import { priorityLabelRank } from "./batchSchedule.ts";
+import { holdsSerialQueue, serialSection } from "./serialTx.ts";
 
 export const MIN_PRIORITY = -1;
 export const MAX_PRIORITY = 2;
@@ -30,9 +31,11 @@ export function parsePriority(v: unknown): { ok: true; priority: number | undefi
   return isPriority(v) ? { ok: true, priority: v } : { ok: false, error: PRIORITY_ERROR };
 }
 
-/** The priority an issue's labels ask for: the batch scheduler's rank (0 = most urgent), turned round. */
-export function priorityFromLabels(labels: readonly string[]): number {
-  return Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, MAX_PRIORITY - priorityRank(labels)));
+/** The priority an issue's labels ask for: the batch scheduler's rank (0 = most urgent), turned round.
+ * Null when no priority label applies, which differs from a label that asks for normal. */
+export function priorityFromLabels(labels: readonly string[]): number | null {
+  const rank = priorityLabelRank(labels);
+  return rank === null ? null : Math.max(MIN_PRIORITY, Math.min(MAX_PRIORITY, MAX_PRIORITY - rank));
 }
 
 /** How long a waiting item takes to reach each next level. */
@@ -50,7 +53,7 @@ export function agedPriority(priority: number, waitingSinceMs: number, nowMs: nu
 export function resolvePriority(explicit: number | undefined, labels: readonly string[] | null): RunPriority | null {
   if (explicit !== undefined) return { priority: explicit, source: "explicit" };
   const priority = priorityFromLabels(labels ?? []);
-  return priority === DEFAULT_PRIORITY ? null : { priority, source: "label" };
+  return priority === null ? null : { priority, source: "label" };
 }
 export const NORMAL_PRIORITY: RunPriority = { priority: DEFAULT_PRIORITY, source: "default" };
 
@@ -64,16 +67,22 @@ const table = (data: DataLayer) => data.table<RunPriorityRow>("run_priorities", 
 
 const SOURCES: readonly PrioritySource[] = ["explicit", "label", "default", "inherited", "operator"];
 
+/** Every access to the store holds the shared SQLite queue, so it never joins (and rolls back with) another
+ * handler's open transaction. A caller that already holds the queue runs straight away. */
+const queued = <T>(fn: () => Promise<T>): Promise<T> => (holdsSerialQueue() ? fn() : serialSection(fn));
+
 export async function recordRunPriority(data: DataLayer, subjectKey: string, p: RunPriority): Promise<void> {
   const row = { priority: p.priority, source: p.source, updated_at: new Date().toISOString() };
-  const t = table(data);
-  if (await t.get(subjectKey)) await t.update(subjectKey, row);
-  else await t.insert({ subject_key: subjectKey, ...row });
+  await queued(async () => {
+    const t = table(data);
+    if (await t.get(subjectKey)) await t.update(subjectKey, row);
+    else await t.insert({ subject_key: subjectKey, ...row });
+  });
 }
 
 export async function getRunPriority(data: DataLayer, subjectKey: string | null | undefined): Promise<RunPriority | null> {
   if (!subjectKey) return null;
-  const row = await table(data).get(subjectKey);
+  const row = await queued(() => table(data).get(subjectKey));
   return row ? { priority: row.priority, source: SOURCES.find((s) => s === row.source) ?? "explicit" } : null;
 }
 
@@ -85,7 +94,7 @@ export async function inheritedPriority(data: DataLayer, from: string | null | u
 
 /** Every stored priority in one read, for the status list. */
 export async function runPriorities(data: DataLayer | undefined): Promise<(subjectKey: string) => number> {
-  const rows = data ? await data.open().query<RunPriorityRow>("SELECT * FROM run_priorities") : [];
+  const rows = data ? await queued(() => data.open().query<RunPriorityRow>("SELECT * FROM run_priorities")) : [];
   const byKey = new Map(rows.map((r) => [r.subject_key, r.priority]));
   return (key) => byKey.get(key) ?? DEFAULT_PRIORITY;
 }

@@ -5,6 +5,7 @@ import { type EngineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { activeStatusesFor, keyFieldFor, trackingTargetFor } from "./instanceTracking.ts";
 import { agedPriority, getRunPriority, recordRunPriority } from "./priority.ts";
+import { serialSection } from "./serialTx.ts";
 
 export interface EngineAccess {
   base: string;
@@ -18,6 +19,19 @@ export interface WaitingJob {
   priority?: number;
   creationTime?: string | null;
 }
+
+let tail: Promise<unknown> = Promise.resolve();
+/** One priority change at a time, from the first read to the last engine update. Without it a slower change
+ *  leaves the engine on its older value, or aging writes over an operator's change. It is not the SQLite
+ *  queue: engine calls must never hold that. */
+function exclusively<T>(fn: () => Promise<T>): Promise<T> {
+  const run = tail.then(fn);
+  tail = run.catch(() => undefined);
+  return run;
+}
+
+/** How long one change may take in the engine, counted from its turn. */
+const CHANGE_TIMEOUT_MS = 60_000;
 
 async function send(engine: EngineAccess, method: string, path: string, body: unknown): Promise<Response> {
   return await fetch(`${engine.base}${path}`, {
@@ -38,16 +52,31 @@ export async function ageWaitingJobs(engine: EngineAccess, jobs: readonly Waitin
   let raised = 0;
   for (const j of jobs) {
     if (engine.signal?.aborted) break;
-    if (!j.jobKey || typeof j.priority !== "number" || !j.creationTime) continue;
-    const target = agedPriority(j.priority, Date.parse(j.creationTime), nowMs);
-    if (target <= j.priority) continue;
-    const res = await send(engine, "PATCH", `/jobs/${j.jobKey}`, { changeset: { priority: target } });
+    if (!isDue(j, nowMs)) continue;
+    const status = await exclusively(() => raiseJob(engine, j.jobKey, nowMs));
     // An engine that can't take updates now (a rolling upgrade) gets the rest on the next pass. One refused
     // job must not hold up the others.
-    if (res.status >= 500) break;
-    if (res.ok) raised++;
+    if (status !== null && status >= 500) break;
+    if (status !== null && status < 300) raised++;
   }
   return raised;
+}
+
+type AgingJob = WaitingJob & { jobKey: string; priority: number; creationTime: string };
+function isDue(j: WaitingJob, nowMs: number): j is AgingJob {
+  return !!j.jobKey && typeof j.priority === "number" && !!j.creationTime && agedPriority(j.priority, Date.parse(j.creationTime), nowMs) > j.priority;
+}
+
+/** Raise one job from the priority it has NOW: an operator may have changed it since the sweep read it.
+ *  Returns the engine's status, or null when there is nothing to raise. */
+async function raiseJob(engine: EngineAccess, jobKey: string, nowMs: number): Promise<number | null> {
+  const found = await send(engine, "POST", "/jobs/search", { filter: { jobKey, state: "CREATED" }, page: { from: 0, limit: 1 } });
+  if (!found.ok) return found.status;
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const job = ((await found.json()) as { items?: WaitingJob[] }).items?.find((j) => j.jobKey === jobKey);
+  if (!job || !isDue(job, nowMs)) return null;
+  const priority = agedPriority(job.priority, Date.parse(job.creationTime), nowMs);
+  return (await send(engine, "PATCH", `/jobs/${jobKey}`, { changeset: { priority } })).status;
 }
 
 /** Where a run key lives. A batch has no tracked instance once planned; its graph carries the work. */
@@ -71,7 +100,7 @@ export interface PriorityChange {
 /** The runs that took their priority from `key`: a batch's graphs, the PRs a run opened and an epic's promotion PR. */
 async function inheritors(data: DataLayer, key: string): Promise<string[]> {
   const rows = await data.open().query<{ k: string }>(
-    `SELECT g.run_key AS k FROM delivery_graph_runs g JOIN batch_runs b ON b.digest = g.digest WHERE b.run_id = ?
+    `SELECT run_key AS k FROM batch_graphs WHERE batch_run_id = ? AND run_key IS NOT NULL
      UNION SELECT pr_key AS k FROM pull_requests WHERE root_request_key = ?
      UNION SELECT promotion_pr AS k FROM plans WHERE plan_key = ? AND promotion_pr IS NOT NULL`,
     [key, key, key],
@@ -83,7 +112,20 @@ async function inheritors(data: DataLayer, key: string): Promise<string[]> {
 
 /** Change a run's priority: the stored value, its live instances' variables and their waiting jobs.
  *  Null when no run has this key. */
-export async function changeRunPriority(data: DataLayer, engine: EngineAccess, key: string, priority: number): Promise<PriorityChange | null> {
+export function changeRunPriority(data: DataLayer, access: Omit<EngineAccess, "signal">, key: string, priority: number): Promise<PriorityChange | null> {
+  return exclusively(async () => {
+    const stored = await serialSection(() => storePriority(data, key, priority));
+    if (!stored) return null;
+    const engine = { ...access, signal: AbortSignal.timeout(CHANGE_TIMEOUT_MS) };
+    const change: PriorityChange = { keys: stored.keys, instances: 0, jobs: 0, complete: true };
+    for (const root of stored.roots) await applyToTree(engine, root, priority, change);
+    return change;
+  });
+}
+
+/** Store the priority for the run and its inheritors, and find their live instances. Null when no run has
+ *  this key. Call it with the shared SQLite queue held. */
+async function storePriority(data: DataLayer, key: string, priority: number): Promise<{ keys: string[]; roots: Set<string> } | null> {
   const db = data.open();
   let known = false;
   for (const [table, column] of RUN_TABLES) known ||= (await db.query(`SELECT 1 FROM ${table} WHERE ${column} = ? LIMIT 1`, [key])).length > 0;
@@ -105,28 +147,50 @@ export async function changeRunPriority(data: DataLayer, engine: EngineAccess, k
       for (const r of rows) if (r.p) roots.add(r.p);
     }
   }
+  return { keys: [...keys], roots };
+}
 
-  const change: PriorityChange = { keys: [...keys], instances: 0, jobs: 0, complete: true };
-  for (const root of roots) {
-    const below = await searchDescendantInstanceKeys(engine.base, engine.headers, root);
-    if (!below.complete) change.complete = false;
-    // Every variable first: a job created after its instance's variable changed is already right.
-    const instances = [root, ...below.keys];
-    for (const instance of instances) {
-      const res = await send(engine, "PUT", `/element-instances/${instance}/variables`, { variables: { priority }, local: true });
-      if (res.ok) change.instances++;
-      else if (res.status !== 404) change.complete = false;
+/** How often the instances below a run are walked before the change is reported as incomplete. */
+const MAX_WALKS = 5;
+
+/** Set the priority on an instance, everything below it, and their open jobs. */
+async function applyToTree(engine: EngineAccess, root: string, priority: number, change: PriorityChange): Promise<void> {
+  /** Every instance visited, and whether it was still there. */
+  const visited = new Map<string, boolean>();
+  // An instance gets the variable BEFORE its children are searched: a child it starts later copies the new
+  // value, and one it started earlier is found.
+  const enter = async (instance: string): Promise<boolean> => {
+    const before = visited.get(instance);
+    if (before !== undefined) return before;
+    const res = await send(engine, "PUT", `/element-instances/${instance}/variables`, { variables: { priority }, local: true });
+    const live = res.status !== 404;
+    visited.set(instance, live);
+    if (res.ok) change.instances++;
+    else if (live) change.complete = false;
+    return live;
+  };
+  // Walk again until nothing new turns up, because the engine's search can trail its writes.
+  let settled = false;
+  for (let walk = 0; walk < MAX_WALKS && !settled; walk++) {
+    const known = visited.size;
+    const below = await searchDescendantInstanceKeys(engine.base, engine.headers, root, { enter, ...(engine.signal ? { signal: engine.signal } : {}) });
+    if (!below.complete) {
+      change.complete = false;
+      break;
     }
-    for (const instance of instances) {
-      const jobs = await openJobKeys(engine, instance);
-      if (!jobs) change.complete = false;
-      for (const jobKey of jobs ?? []) {
-        if (await setJobPriority(engine, jobKey, priority)) change.jobs++;
-        else change.complete = false;
-      }
+    settled = walk > 0 && visited.size === known;
+  }
+  if (!settled) change.complete = false;
+  // Jobs last: one created after its instance's variable changed is already right.
+  for (const [instance, live] of visited) {
+    if (!live) continue;
+    const jobs = await openJobKeys(engine, instance);
+    if (!jobs) change.complete = false;
+    for (const jobKey of jobs ?? []) {
+      if (await setJobPriority(engine, jobKey, priority)) change.jobs++;
+      else change.complete = false;
     }
   }
-  return change;
 }
 
 /** An instance's open jobs, or null when the engine didn't answer. */

@@ -27,6 +27,7 @@ import {
 import { markProposalDismissed } from "./deliveryGraphProposals.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
 import { getRunPriority } from "./priority.ts";
+import { changeRunPriority } from "./priorityPasses.ts";
 import { withCancelKeyLock } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
 import { pollOnce } from "./service.ts";
@@ -508,5 +509,36 @@ test("a batch runs at the most urgent priority label among its issues, unless on
     };
     assertEquals(await start(), 1);
     assertEquals(await start(-1), -1);
+  });
+});
+
+test("a graph takes its priority from the batch that staged it, not from another with the same graph (issue #2053)", async () => {
+  await withApp(stubGithub(), undefined, async (app) => {
+    const batch = async (priority: number) => (await post(app, { issues: [`${REPO}#1`], priority })).body.runId as string;
+    const [critical, low] = [await batch(2), await batch(-1)];
+    const launch = async (runId: string, idempotencyKey: string, extra: object = {}) => {
+      assertEquals(await recordBatchPlan(app.db, runId, [fp(1, ["src/a.ts"])]), "staged");
+      const digest = (await readBatch(app.db, runId))?.digest;
+      const res = await call(app, "dispatchDeliveryGraph", { body: { digest, idempotencyKey, ...extra } });
+      assertEquals(res.status, 202, JSON.stringify(res.body));
+      return digest;
+    };
+    const digest = await launch(low, "run-low");
+    assertEquals(await launch(critical, "run-critical"), digest, "both batches stage the same graph");
+    assertEquals(await getRunPriority(app.db, "run-low"), { priority: -1, source: "inherited" });
+    assertEquals(await getRunPriority(app.db, "run-critical"), { priority: 2, source: "inherited" }, "the older batch staged this one");
+
+    const before = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ items: [] }), { status: 200 });
+    try {
+      const change = await changeRunPriority(app.db, { base: "http://localhost/v2", headers: {} }, critical, 1);
+      assertEquals(change?.keys, [critical, "run-critical"]);
+    } finally {
+      globalThis.fetch = before;
+    }
+    assertEquals((await getRunPriority(app.db, "run-low"))?.priority, -1);
+
+    await launch(await batch(2), "run-given", { priority: 0 });
+    assertEquals(await getRunPriority(app.db, "run-given"), { priority: 0, source: "explicit" }, "the given priority wins");
   });
 });

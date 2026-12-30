@@ -12,6 +12,7 @@
           <nano:extend name="repo" type="string" optional="true" />
           <nano:extend name="nodeElement" type="string" optional="true" />
           <nano:extend name="nodeId" type="string" optional="true" />
+          <nano:extend name="priority" type="integer" optional="true" />
         </nano:shape>
       </nano:shapes>
     </bpmn:extensionElements>

@@ -4863,6 +4863,7 @@ components:
             segment starting with `.` or ending in `.lock`, etc.) is rejected at submit. This pattern
             mirrors the authoritative server-side gate (`isPlausibleBranchName`, app/baseBranch.ts) so the
             documented contract and the door agree.
+        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4919,6 +4920,7 @@ components:
             fields are not members of this variant, so supplying either alongside `repoless: true` fails
             `oneOf` matching and is a 400. To provision a repository, use the repository variant (supply
             `repository` + `baseBranch`) and omit `repoless` entirely.
+        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4968,6 +4970,7 @@ components:
           description: >-
             OPTIONAL run-level ISO-8601 SLA for `human` nodes (#505) before they record an `escalated`
             outcome. Absent → the `P1D` default. An invalid duration is rejected at submit.
+        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -5038,6 +5041,7 @@ components:
           type: boolean
           enum: [true]
           description: EXPLICIT opt-out of repository provisioning (#729) for a checkout-less graph. Mutually exclusive with `repository`/`baseBranch`.
+        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889). Default off."

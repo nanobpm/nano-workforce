@@ -17,6 +17,7 @@ import { bootPreMigrated, testTmpDir } from "#test-boot";
 import { redactFreeText } from "../app/deliveryGraphCompiler.ts";
 import { deliveryGraphProposals } from "../app/deliveryGraphProposals.ts";
 import { deliveryGraphRuns, LAUNCH_CLAIM_TTL_MS } from "../app/deliveryGraphRun.ts";
+import { getRunPriority } from "../app/priority.ts";
 import { isEquivalentReStage, stableProposalRunKey } from "./dispatchDeliveryGraph.ts";
 
 const APP_ROOT = resolve(import.meta.dirname, "..");
@@ -211,6 +212,23 @@ describe("dispatchDeliveryGraph — operator dispatch by staged-proposal digest"
     assert.equal(res.body.alreadyRunning, false, "must not short-circuit onto the phantom run");
     assert.ok(res.body.processInstanceKey, "a real instance was started");
     assert.equal((await deliveryGraphProposals(app.db).get(digest))?.status, "dispatched");
+  });
+
+  test("both doors launch at the given priority, and refuse an invalid one (issue #2053)", async () => {
+    const app = await boot();
+    assert.ok(app.api);
+    const api = app.api;
+    const staged = await api.call<{ digest: string }>("compileDeliveryGraph", { body: HUMAN_ONLY });
+    const { digest } = staged.body;
+    assert.equal((await api.call("dispatchDeliveryGraph", { body: { digest, repoless: true, priority: 3 } })).status, 400);
+    const res = await api.call<{ processInstanceKey: string }>("dispatchDeliveryGraph", { body: { digest, repoless: true, priority: 2, idempotencyKey: "one" } });
+    assert.equal(res.status, 202, JSON.stringify(res.body));
+    assert.deepEqual(await getRunPriority(app.db, "one"), { priority: 2, source: "explicit" });
+    const [variable] = await app.engine.searchVariables({ processInstanceKey: res.body.processInstanceKey, name: "priority" });
+    assert.equal(String(variable?.value), "2");
+    const both = await api.call("compileAndDispatchDeliveryGraph", { body: { graph: SIDE_EFFECTING, dispatch: { repoless: true, priority: -1, idempotencyKey: "two" } } });
+    assert.equal(both.status, 202, JSON.stringify(both.body));
+    assert.deepEqual(await getRunPriority(app.db, "two"), { priority: -1, source: "explicit" });
   });
 
   test("re-dispatching an ALREADY-dispatched digest → 400 (the proposal is consumed; the run shows in the in-flight grid)", async () => {

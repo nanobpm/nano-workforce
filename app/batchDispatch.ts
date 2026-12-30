@@ -21,7 +21,7 @@ import { previewIssueIntent } from "./issueIntentGraph.ts";
 import { parseIssue } from "./issueParse.ts";
 import { loadMergeProtocolChecked } from "./mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
-import { DEFAULT_PRIORITY, getRunPriority, parsePriority, priorityFromLabels, type RunPriority, recordRunPriority } from "./priority.ts";
+import { DEFAULT_PRIORITY, parsePriority, priorityFromLabels, type RunPriority, recordRunPriority } from "./priority.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { serialSection } from "./serialTx.ts";
 
@@ -323,8 +323,9 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   const runId = randomUUID();
   const planOnly = req.planOnly === true;
   // One graph is one run, so its issues share a priority: the most urgent of them.
-  const urgent = Math.max(...issues.map((i) => priorityFromLabels(i.labels)));
-  const priority: RunPriority = given.priority !== undefined ? { priority: given.priority, source: "explicit" } : { priority: urgent, source: urgent === DEFAULT_PRIORITY ? "default" : "label" };
+  const labelled = issues.map((i) => priorityFromLabels(i.labels));
+  const urgent = Math.max(...labelled.map((p) => p ?? DEFAULT_PRIORITY));
+  const priority: RunPriority = given.priority !== undefined ? { priority: given.priority, source: "explicit" } : { priority: urgent, source: labelled.every((p) => p === null) ? "default" : "label" };
   await recordRunPriority(deps.data, runId, priority);
   await serialSection(() => batchRuns(deps.data).insert({
     run_id: runId,
@@ -366,11 +367,17 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   }
 }
 
-/** Issue #2053: the priority of the batch that staged this graph, for the run the graph becomes. */
-export async function batchPriorityFor(data: DataLayer, digest: string): Promise<RunPriority | null> {
-  const [row] = await data.open().query<{ run_id: string }>("SELECT run_id FROM batch_runs WHERE digest = ? ORDER BY created_at DESC LIMIT 1", [digest]);
-  const p = await getRunPriority(data, row?.run_id);
-  return p ? { priority: p.priority, source: "inherited" } : null;
+/** Issue #2053: record that run `runKey` launches this staged revision, and return the batch that staged it.
+ *  Null for any other graph; the run then no longer counts as an earlier batch's. */
+export function linkBatchGraph(data: DataLayer, digest: string, stageSeq: number | null, runKey: string): Promise<string | null> {
+  return serialSection(async () => {
+    const db = data.open();
+    await db.exec("UPDATE batch_graphs SET run_key = NULL WHERE run_key = ?", [runKey]);
+    if (stageSeq === null) return null;
+    await db.exec("UPDATE batch_graphs SET run_key = ? WHERE digest = ? AND stage_seq = ?", [runKey, digest, stageSeq]);
+    const [row] = await db.query<{ batch_run_id: string }>("SELECT batch_run_id FROM batch_graphs WHERE digest = ? AND stage_seq = ?", [digest, stageSeq]);
+    return row?.batch_run_id ?? null;
+  });
 }
 
 /** Settle runs whose start was interrupted between the `batch_runs` insert and the `process_key` write
@@ -522,9 +529,10 @@ export async function recordBatchPlan(data: DataLayer, runId: string, rawFootpri
   if (!preview.ok) return fail(preview.errors);
   const graph = preview.lowered.graph;
   try {
-    const staged = await compileAndStageDeliveryGraph(data, graph, JSON.stringify(graph), row.origin, async (t, digest) => {
+    const staged = await compileAndStageDeliveryGraph(data, graph, JSON.stringify(graph), row.origin, async (t, digest, stageSeq) => {
       const outcome = { ...planned, status: "staged", digest, review_url: proposalReviewUrl(digest, row.origin) };
       if (!(await settleBatch(t, runId, outcome, at))) throw new BatchSettledError(`batch run ${runId} is no longer planning`);
+      await t.exec("INSERT INTO batch_graphs (digest, stage_seq, batch_run_id) VALUES (?, ?, ?)", [digest, stageSeq, runId]);
       for (const f of footprints) {
         await t.exec(
           `INSERT INTO issue_footprints (issue_key, repo, issue_number, run_id, footprint, policy, predicted_at) VALUES (?, ?, ?, ?, ?, ?, ?)

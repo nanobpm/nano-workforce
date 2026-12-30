@@ -27,7 +27,7 @@ export default defineOperation("setRunPriority", async ({ req, body, caller }, a
   const actor = body.actor?.trim() || "operator";
   let change: Awaited<ReturnType<typeof changeRunPriority>>;
   try {
-    change = await changeRunPriority(app.data, { base: ENGINE_BASE, headers: engineHeaderSource({ "content-type": "application/json" }), signal: AbortSignal.timeout(60_000) }, key, priority);
+    change = await changeRunPriority(app.data, { base: ENGINE_BASE, headers: engineHeaderSource({ "content-type": "application/json" }) }, key, priority);
   } catch (err) {
     app.log.warn("setRunPriority: engine update failed", { key, err: String(err) });
     return { status: 502, body: { error: "the priority is stored, but the engine could not be updated; try again" } };

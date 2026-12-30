@@ -21,6 +21,7 @@ import {
   resolvePriority,
   runPriorities,
 } from "./priority.ts";
+import { serialTx } from "./serialTx.ts";
 
 const PROCESSES = resolve(import.meta.dirname, "../resources/processes");
 const models = readdirSync(PROCESSES)
@@ -121,9 +122,11 @@ test("only an integer from -1 to 2 is a priority; absent and null mean not given
 
 test("without a priority the issue's label decides, on the batch scheduler's scale", () => {
   assertEquals(["critical", "high", "medium", "low"].map((l) => priorityFromLabels([`priority:${l}`])), [2, 1, 0, -1]);
-  assertEquals(priorityFromLabels(["bug"]), 0);
+  assertEquals(priorityFromLabels(["bug"]), null);
   assertEquals(resolvePriority(0, ["priority:critical"]), { priority: 0, source: "explicit" });
   assertEquals(resolvePriority(undefined, ["priority:critical"]), { priority: 2, source: "label" });
+  assertEquals(resolvePriority(undefined, ["priority:medium"]), { priority: 0, source: "label" }, "a normal label is not a missing one");
+  assertEquals(resolvePriority(undefined, ["bug"]), null);
   assertEquals(resolvePriority(undefined, null), null);
 });
 
@@ -133,6 +136,37 @@ test("waiting raises a priority step by step, never lowers it and never passes t
   assertEquals([1, 2].map((n) => after(1, n)), [1, 1]);
   assertEquals(agedPriority(0, Number.NaN, 1), 0);
   assertEquals(agedPriority(0, 10, 1), 0);
+});
+
+test("a graph's isolated gates get the run's priority", async () => {
+  const graph = await compileDeliveryGraphSemantic({ name: "g", nodes: [{ id: "a", kind: "agent", agent: { jobType: "senior:feature", prompt: "p", repository: "o/r" }, emits: [{ name: "pr", type: "pr" }] }, { id: "m", kind: "connector", connector: { target: "converge-merge", payload: { pr: "a.pr" } } }], edges: [{ from: "a.pr", to: "m" }] });
+  assert(graph.ok, JSON.stringify(graph));
+  const seen = new Set<string>();
+  for (const [call] of graph.semanticBpmn.matchAll(/<bpmn:callActivity [\s\S]*?<\/bpmn:callActivity>/g)) {
+    const gate = /processId="(pr-slot-gate|lock-drain-gate)"/.exec(call)?.[1];
+    if (!gate) continue;
+    seen.add(gate);
+    assert(/<zeebe:input source="[^"]*priority[^"]*" target="priority"/.test(call), gate);
+  }
+  assert(seen.has("pr-slot-gate"), "the graph asks for a PR slot");
+});
+
+test("a priority write is not rolled back with another handler's transaction", async () => {
+  const { full } = world();
+  let release = () => {};
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const failing = serialTx(full.open(), async () => {
+    await held;
+    throw new Error("rollback");
+  }).catch(() => undefined);
+  await new Promise((r) => setImmediate(r));
+  const write = recordRunPriority(full, "o/r#9", { priority: 2, source: "operator" });
+  await new Promise((r) => setImmediate(r));
+  release();
+  await Promise.all([failing, write]);
+  assertEquals(await getRunPriority(full, "o/r#9"), { priority: 2, source: "operator" });
 });
 
 test("the store keeps one priority per run", async () => {
