@@ -3958,7 +3958,7 @@ components:
         confirmDefaultBase:
           type: boolean
           description: Acknowledge that `baseBranch` names the repository default branch. See `PlanStartByIssue.confirmDefaultBase`.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         autoResolveEscalations:
           type: boolean
           description: Opt this epic (and every child convergence/merge loop it spawns) into escalation-steward auto-resolution. See `PlanStartByIssue.autoResolveEscalations`.
@@ -3984,7 +3984,7 @@ components:
         confirmDefaultBase:
           type: boolean
           description: Acknowledge landing on the default branch. See `PlanStartByIssue.confirmDefaultBase`.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         autoResolveEscalations:
           type: boolean
           description: Opt this epic (and every child convergence/merge loop it spawns) into escalation-steward auto-resolution. See `PlanStartByIssue.autoResolveEscalations`.
@@ -4109,7 +4109,7 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -4153,7 +4153,7 @@ components:
         autoResolveEscalations:
           type: boolean
           description: "Opt this loop's escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -4227,7 +4227,7 @@ components:
             buffer — and fires any merge-to-default side effect per task — so admission will reject
             (400) unless confirmed with true (no effect for a non-default base). Accepted by the schema
             today but currently has no runtime effect.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this epic's (and its child loops') escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4266,7 +4266,7 @@ components:
             Accepted by the schema today but currently has no runtime effect. When implemented it
             will be the required acknowledgement when `baseBranch` names the repository default
             branch. See `PlanStartByIssue.confirmDefaultBase`.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this epic's (and its child loops') escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4863,7 +4863,7 @@ components:
             segment starting with `.` or ending in `.lock`, etc.) is rejected at submit. This pattern
             mirrors the authoritative server-side gate (`isPlausibleBranchName`, app/baseBranch.ts) so the
             documented contract and the door agree.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the batch that staged the graph, else 0. Ignored if already running." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4920,7 +4920,7 @@ components:
             fields are not members of this variant, so supplying either alongside `repoless: true` fails
             `oneOf` matching and is a 400. To provision a repository, use the repository variant (supply
             `repository` + `baseBranch`) and omit `repoless` entirely.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the batch that staged the graph, else 0. Ignored if already running." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -4970,7 +4970,7 @@ components:
           description: >-
             OPTIONAL run-level ISO-8601 SLA for `human` nodes (#505) before they record an `escalated`
             outcome. Absent → the `P1D` default. An invalid duration is rejected at submit.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the batch that staged the graph, else 0. Ignored if already running." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations (and any `converge*` connector's enrolled PR) into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -5041,7 +5041,7 @@ components:
           type: boolean
           enum: [true]
           description: EXPLICIT opt-out of repository provisioning (#729) for a checkout-less graph. Mutually exclusive with `repository`/`baseBranch`.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: that of the batch that staged the graph, else 0. Ignored when the run is already going." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the batch that staged the graph, else 0. Ignored if already running." }
         autoResolveEscalations:
           type: boolean
           description: "Opt this run's escalations into the escalation steward (issue #889). Default off."
@@ -6723,7 +6723,7 @@ components:
           description: >-
             Opt in to sharing a custom integration base branch with another already-active epic. See
             `PlanStartByIssue.allowSharedBase`.
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -6827,7 +6827,7 @@ components:
           type: boolean
           default: false
           description: "Exclusive repo lock (#1315); default shared."
-        priority: { type: integer, minimum: -1, maximum: 2, description: "Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0." }
+        priority: { type: integer, minimum: -1, maximum: 2, description: "-1 (low) to 2 (critical). Omitted: from the label, else 0." }
         agentSlaTimeout:
           type: string
           description: "Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default."
@@ -10301,7 +10301,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
@@ -10351,7 +10351,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
@@ -10443,7 +10443,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this epic's (and its child loops') escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -10475,7 +10475,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     autoResolveEscalations:
                       type: boolean
                       description: "Opt this epic's (and its child loops') escalations into the escalation steward (issue #889) — it reviews each open escalation every 30 min and submits a recommended choice, recorded reviewably in Auto-resolutions. Default off."
@@ -10557,7 +10557,7 @@ paths:
                             type: integer
                             minimum: -1
                             maximum: 2
-                            description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                            description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                           autoResolveEscalations:
                             type: boolean
                             description: Opt this epic (and every child convergence/merge loop it spawns) into escalation-steward auto-resolution. See `PlanStartByIssue.autoResolveEscalations`.
@@ -10586,7 +10586,7 @@ paths:
                             type: integer
                             minimum: -1
                             maximum: 2
-                            description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                            description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                           autoResolveEscalations:
                             type: boolean
                             description: Opt this epic (and every child convergence/merge loop it spawns) into escalation-steward auto-resolution. See `PlanStartByIssue.autoResolveEscalations`.
@@ -12899,7 +12899,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'
@@ -13093,7 +13093,7 @@ paths:
                       type: integer
                       minimum: -1
                       maximum: 2
-                      description: 'Optional priority (#2053), -1 (low) to 2 (critical); higher goes first. Omitted: from the priority label, else 0.'
+                      description: '-1 (low) to 2 (critical). Omitted: from the label, else 0.'
                     agentSlaTimeout:
                       type: string
                       description: 'Per-run agent SLA, ISO-8601, max PT8H (#1160). Omitted: size:large label → PT4H, else the global default.'

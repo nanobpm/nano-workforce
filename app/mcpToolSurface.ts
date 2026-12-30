@@ -294,8 +294,11 @@ export const MCP_TOOL_COUNT_BUDGET = 81;
  *
  * RAISE PROVENANCE — 116_200 → 117_800 (issue 1291): the `startBatch` / `getBatch` doors (see
  * MCP_TOOL_COUNT_BUDGET). Measured 117,561 bytes serialized. Deliberate, documented growth.
+ *
+ * RAISE PROVENANCE — 117_800 → 119_000 (issue 2053): the optional `priority` input on every start door
+ * (no new tool), its description kept short. Measured 118,737 bytes serialized. Deliberate, documented growth.
  */
-export const MCP_SURFACE_BYTES_BUDGET = 117_800;
+export const MCP_SURFACE_BYTES_BUDGET = 119_000;
 
 /**
  * The eagerly-loaded curated subset MUST stay materially smaller than the full surface — otherwise it
