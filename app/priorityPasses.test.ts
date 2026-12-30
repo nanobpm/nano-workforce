@@ -122,6 +122,12 @@ test("an operator changes a running run: its nested instances, waiting jobs and 
     assertEquals((await set({ key: "o/r#404", priority: 1 })).status, 404);
     for (const priority of [3, 1.5, "1", null]) assertEquals((await set({ key: "o/r#1", priority })).status, 400, String(priority));
 
+    // An epic's promotion PR roots on itself, so it is found through the plan.
+    db.run(`INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, promotion_pr, created_at, updated_at) VALUES ('o/r#7', 'o/r', 7, 'u', 'running', 'o/r#3', ?, ?)`, [t, t]);
+    await recordRunPriority(app.db, "o/r#3", { priority: 0, source: "inherited" });
+    assertEquals((await set({ key: "o/r#7", priority: -1 })).status, 200);
+    assertEquals(await getRunPriority(app.db, "o/r#3"), { priority: -1, source: "inherited" });
+
     assert(app.api);
     const status = await app.api.call("listActivePrs", {});
     // biome-ignore lint/suspicious/noExplicitAny: test projection over an untyped response body
