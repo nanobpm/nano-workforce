@@ -1,3 +1,9 @@
+## [0.362.1](https://github.com/nanobpm/nano-workforce/compare/v0.362.0...v0.362.1) (2026-12-30)
+
+### Bug Fixes
+
+* **friction:** read every page of jobs and incidents ([#2080](https://github.com/nanobpm/nano-workforce/issues/2080)) ([90fe5da](https://github.com/nanobpm/nano-workforce/commit/90fe5dae947e454b22646df71a4e7e96855e7187))
+
 ## [0.362.0](https://github.com/nanobpm/nano-workforce/compare/v0.361.1...v0.362.0) (2026-12-30)
 
 ### Features
