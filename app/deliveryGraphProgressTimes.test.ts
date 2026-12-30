@@ -54,10 +54,9 @@ test("nextPollAt is null unless a poll wait is parked with a known start and cad
   assert.equal(derive([{ ...poll, state: "TERMINATED", endDate: T2 }], "PT5M")?.nextPollAt, null, "no poll is scheduled");
 });
 
-test("nextPollAt names the instant the real wait-probe loop polls next, across back-off", async () => {
-  const engine = await createWasmEngineClient();
-  try {
-    const parent = `<?xml version="1.0" encoding="UTF-8"?>
+/** Start a graph whose one wait node runs the real `wait-probe` loop, never ready, and run its first poll. */
+async function startWaitLoop(engine: Awaited<ReturnType<typeof createWasmEngineClient>>) {
+  const parent = `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" targetNamespace="t">
   <bpmn:process id="graph" isExecutable="true">
     <bpmn:startEvent id="Start"><bpmn:outgoing>a</bpmn:outgoing></bpmn:startEvent>
@@ -74,31 +73,38 @@ test("nextPollAt names the instant the real wait-probe loop polls next, across b
     <bpmn:sequenceFlow id="a" sourceRef="Start" targetRef="n0" /><bpmn:sequenceFlow id="b" sourceRef="n0" targetRef="End" />
   </bpmn:process>
 </bpmn:definitions>`;
-    const cell = readFileSync(new URL("../resources/processes/wait-probe.bpmn", import.meta.url), "utf8");
-    await engine.deployResources([
-      { name: "wait-probe.bpmn", content: cell, contentType: "text/xml" },
-      { name: "graph.bpmn", content: parent, contentType: "text/xml" },
-    ]);
-    let polls = 0;
-    // biome-ignore lint/suspicious/noExplicitAny: the testkit job shape is structural.
-    await engine.registerWorker("pr.readiness-probe", (job: any) => {
-      polls++;
-      return { ready: false, detail: `poll ${polls}`, observed: "", probePollEvery: nextPollEvery(job.variables.probePollEvery) };
-    });
-    const { processInstanceKey: pik } = await engine.createInstance({
-      processDefinitionId: "graph",
-      awaitCompletion: false,
-      variables: { gateKey: "g", probe: {}, probeTimeout: "P3D", probePollEvery: "PT15S", requiredFacts: [] },
-    });
-    await engine.advanceTime(0);
-    const view = async () => {
-      const read = await readEngineFacts(engine, pik, [NODE]);
-      const node = deriveNodeProgress({ nodes: [NODE], processInstanceKey: pik, ...read })[0];
-      assert.ok(node);
-      return node;
-    };
+  const cell = readFileSync(new URL("../resources/processes/wait-probe.bpmn", import.meta.url), "utf8");
+  await engine.deployResources([
+    { name: "wait-probe.bpmn", content: cell, contentType: "text/xml" },
+    { name: "graph.bpmn", content: parent, contentType: "text/xml" },
+  ]);
+  let polls = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: the testkit job shape is structural.
+  await engine.registerWorker("pr.readiness-probe", (job: any) => {
+    polls++;
+    return { ready: false, detail: `poll ${polls}`, observed: "", probePollEvery: nextPollEvery(job.variables.probePollEvery) };
+  });
+  const { processInstanceKey: pik } = await engine.createInstance({
+    processDefinitionId: "graph",
+    awaitCompletion: false,
+    variables: { gateKey: "g", probe: {}, probeTimeout: "P3D", probePollEvery: "PT15S", requiredFacts: [] },
+  });
+  await engine.advanceTime(0);
+  const view = async () => {
+    const read = await readEngineFacts(engine, pik, [NODE]);
+    const node = deriveNodeProgress({ nodes: [NODE], processInstanceKey: pik, ...read })[0];
+    assert.ok(node);
+    return node;
+  };
+  return { view, polls: () => polls };
+}
+
+test("nextPollAt names the instant the real wait-probe loop polls next, across back-off", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    const { view, polls } = await startWaitLoop(engine);
     const first = await view();
-    assert.equal(polls, 1);
+    assert.equal(polls(), 1);
     assert.ok(first.startedAt, "the running node has a start time");
     assert.equal(first.finishedAt, null);
     assert.deepEqual(first.activeElements, ["n0_probeLoop", "n0_waitPoll"]);
@@ -107,14 +113,40 @@ test("nextPollAt names the instant the real wait-probe loop polls next, across b
     let next = first.nextPollAt;
     for (const waitMs of [30_000, 60_000, 120_000]) {
       assert.equal(next, new Date(now + waitMs).toISOString());
-      const before = polls;
+      const before = polls();
       await engine.advanceTime(waitMs - 1_000);
-      assert.equal(polls, before, "no poll before the reported time");
+      assert.equal(polls(), before, "no poll before the reported time");
       await engine.advanceTime(1_000);
-      assert.equal(polls, before + 1, "the engine polled at the reported time");
+      assert.equal(polls(), before + 1, "the engine polled at the reported time");
       now += waitMs;
       next = (await view()).nextPollAt;
     }
+  } finally {
+    await engine.close();
+  }
+});
+
+test("nextPollAt is null when the loop moves on between reading the poll wait and its cadence", async () => {
+  const engine = await createWasmEngineClient();
+  try {
+    const { view, polls } = await startWaitLoop(engine);
+    const parked = (await view()).nextPollAt;
+    // The parked poll fires and the next probe writes a longer cadence after the poll wait was read.
+    let raced = false;
+    const search = engine.searchVariables.bind(engine);
+    engine.searchVariables = async (filter) => {
+      if (!raced && filter?.name === "probePollEvery") {
+        raced = true;
+        await engine.advanceTime(30_000);
+      }
+      return search(filter);
+    };
+    const torn = (await view()).nextPollAt;
+    assert.ok(raced);
+    assert.equal(polls(), 2, "the loop advanced one iteration between the reads");
+    assert.equal(torn, null, "the old poll's start is never paired with the new poll's cadence");
+    assert.ok(parked);
+    assert.equal((await view()).nextPollAt, new Date(Date.parse(parked) + 60_000).toISOString(), "the next read is right again");
   } finally {
     await engine.close();
   }

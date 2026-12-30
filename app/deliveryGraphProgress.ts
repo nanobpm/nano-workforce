@@ -899,7 +899,14 @@ export async function readEngineFacts(
       const poll = rekeyed.filter((e) => e.elementId === `${el}_waitPoll` && e.state === "ACTIVE").sort(byKeyDesc)[0];
       if (poll !== undefined) {
         const every = page(await limited(() => engine.searchVariables({ processInstanceKey: ck, scopeKey: ck, name: "probePollEvery" })));
-        addVars(every.map((v) => ({ ...v, scopeKey: poll.elementInstanceKey })));
+        // The loop may have moved on between the two reads, making this a LATER poll's cadence. Only a poll
+        // wait that is still parked now owns it; otherwise leave the next poll time unknown for this read.
+        const still = page(
+          await limited(() => engine.searchElementInstances({ processInstanceKey: ck, elementInstanceKey: poll.elementInstanceKey, state: "ACTIVE" })),
+        );
+        if (still.some((e) => String(e.elementInstanceKey) === poll.elementInstanceKey)) {
+          addVars(every.map((v) => ({ ...v, scopeKey: poll.elementInstanceKey })));
+        }
       }
       const last = rekeyed.filter((e) => e.elementId === `${el}_lastAttempt`).sort(byKeyDesc)[0];
       if (last !== undefined) {
