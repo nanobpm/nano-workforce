@@ -29,10 +29,12 @@ export default defineOperation("setRunPriority", async ({ req, body, caller }, a
   try {
     change = await changeRunPriority(app.data, { base: ENGINE_BASE, headers: engineHeaderSource({ "content-type": "application/json" }) }, key, priority);
   } catch (err) {
-    app.log.warn("setRunPriority: engine update failed", { key, err: String(err) });
-    return { status: 502, body: { error: "the priority is stored, but the engine could not be updated; try again" } };
+    app.log.warn("setRunPriority: the change failed before it reached the engine", { key, err: String(err) });
+    app.log.info(`audit: priority set key=${key} priority=${priority} actor=${actor} stored=unconfirmed complete=false`);
+    return { status: 502, body: { error: "the change failed, and the priority may not be stored; try again" } };
   }
   if (!change) return { status: 404, body: { error: `no run ${key}` } };
+  if (change.error) app.log.warn("setRunPriority: engine update failed", { key, err: change.error });
   app.log.info(`audit: priority set key=${key} priority=${priority} actor=${actor} jobs=${change.jobs} complete=${change.complete}`);
   if (!change.complete) return { status: 502, body: { error: "the priority is stored, but not every instance or waiting job could be updated, or a start has not been confirmed yet; try again" } };
   return { status: 200, body: { key, priority, actor, changed: change.keys, instances: change.instances, jobs: change.jobs } };

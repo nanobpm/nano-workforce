@@ -7876,7 +7876,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
         "502":
-          description: Stored, but the engine was not fully updated; try again.
+          description: Stored, but the engine was not fully updated; or the change failed and may not be stored. The error says which. Try again.
           content:
             application/json:
               schema:

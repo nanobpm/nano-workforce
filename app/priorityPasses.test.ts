@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
+import setRunPriority from "../operations/setRunPriority.ts";
 import { withGithubOff } from "../test/serviceHarness.ts";
 import { startFeature } from "./feature.ts";
 import { startPlan } from "./plan.ts";
@@ -253,6 +254,48 @@ test("an operator changes a running run: its nested instances, waiting jobs and 
     await app.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** Calls the operation with a log that is kept: its answer, and every line it wrote. */
+async function setWithLog(data: Data, fetch: typeof globalThis.fetch) {
+  const lines: string[] = [];
+  const write = (m: string) => lines.push(m);
+  // biome-ignore lint/suspicious/noExplicitAny: only the parts of the app this operation uses
+  const app: any = { data, log: { info: write, warn: write, error: write, debug: write } };
+  // biome-ignore lint/suspicious/noExplicitAny: only the parts of the request this operation uses
+  const input: any = { req: { headers: new Headers() }, body: { key: "o/r#1", priority: 2, actor: "alice" } };
+  const res = await withFetch(fetch, async () => await setRunPriority(input, app));
+  // biome-ignore lint/suspicious/noExplicitAny: test projection over an untyped response body
+  return { status: res.status, error: (res.body as any).error as string, audit: lines.filter((l) => l.startsWith("audit:")) };
+}
+
+test("a change whose engine call fails after the store is audited as incomplete", async () => {
+  // The connection is lost on the first call, or after the instance has already been changed.
+  for (const [path, jobs] of [["/element-instances/F/variables", 0], ["/jobs/b", 1]] as const) {
+    await withFeature(async (data) => {
+      const e = fakeEngine(["a", "b"].map((k) => ({ jobKey: k, processInstanceKey: "F", priority: 0 })));
+      const lost = (async (url: unknown, init?: RequestInit) => {
+        if (String(url).endsWith(path)) throw new Error("socket hang up");
+        return e.fetch(url as string, init);
+      }) as typeof globalThis.fetch;
+      const res = await setWithLog(data, lost);
+      assertEquals([res.status, (await getRunPriority(data, "o/r#1"))?.priority], [502, 2]);
+      assert(res.error.includes("the priority is stored"), res.error);
+      assertEquals(res.audit, [`audit: priority set key=o/r#1 priority=2 actor=alice jobs=${jobs} complete=false`]);
+    });
+  }
+});
+
+test("a change that fails before the store is audited, and not reported as stored", async () => {
+  await withFeature(async (data) => {
+    await recordRunPriority(data, "o/r#1", { priority: 0, source: "label" });
+    data.source().db.run("CREATE TRIGGER refuse_priority BEFORE UPDATE ON run_priorities BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    const e = fakeEngine([]);
+    const res = await setWithLog(data, e.fetch);
+    assertEquals([res.status, (await getRunPriority(data, "o/r#1"))?.priority, e.variables], [502, 0, {}]);
+    assert(!res.error.includes("is stored"), res.error);
+    assertEquals(res.audit, ["audit: priority set key=o/r#1 priority=2 actor=alice stored=unconfirmed complete=false"]);
+  });
 });
 
 const issue = (n: number) => ({ repo: "o/r", number: n, url: `https://github.com/o/r/issues/${n}`, planKey: `o/r#${n}` });

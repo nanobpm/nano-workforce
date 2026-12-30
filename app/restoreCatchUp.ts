@@ -449,12 +449,15 @@ class CatchUp {
     if (!row) {
       return await this.hold(key, { table: "", rowKey: null, repo, reasons: ["the app has no record of it, so it can only be cancelled"], resumable: false });
     }
+    const rowKey = text(row[keyColumn(table)]);
+    // PRs these runs open later inherit it.
+    if (rowKey !== null && (table === "plans" || table === "delivery_graph_runs")) await this.livePriority(rowKey, vars);
     const reasons = ["what it recorded in the app since the backup is lost"];
     const parked = await this.parked(key);
     const status = await this.otherStatus(table, row, vars, parked);
     if (status === null) reasons.push("it needs those records to go on, so it can only be cancelled");
     else await this.deps.data.open().exec(`UPDATE "${table}" SET "${baseStatusFieldFor(table)}" = ? WHERE "${keyFieldFor(table)}" = ?`, [status, key]);
-    await this.hold(key, { table, rowKey: text(row[keyColumn(table)]), repo, reasons, resumable: status !== null, ...(table === "plans" ? { lock: lockOf(vars) } : {}) });
+    await this.hold(key, { table, rowKey, repo, reasons, resumable: status !== null, ...(table === "plans" ? { lock: lockOf(vars) } : {}) });
   }
 
   /** The status a held run of another kind has when it goes on; null when the app lacks what it needs. */

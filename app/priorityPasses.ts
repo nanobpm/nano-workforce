@@ -97,6 +97,8 @@ export interface PriorityChange {
   jobs: number;
   /** False when the engine refused or missed a part, or a start is unresolved; repeating the change is safe. */
   complete: boolean;
+  /** Why an engine call failed after the priority was stored; the rest of the change was not tried. */
+  error?: string;
 }
 
 /** The runs that took their priority from `key`: a batch's graphs, the PRs a run opened and an epic's promotion PR. */
@@ -117,14 +119,20 @@ async function inheritors(data: DataLayer, key: string): Promise<string[]> {
 }
 
 /** Change a run's priority: the stored value, its live instances' variables and their waiting jobs.
- *  Null when no run has this key. */
+ *  Null when no run has this key. It throws only when the priority may not be stored: an engine call that fails
+ *  after that gives an incomplete change, so the caller can say what was done. */
 export function changeRunPriority(data: DataLayer, access: Omit<EngineAccess, "signal">, key: string, priority: number, startWaitMs = START_WAIT_MS): Promise<PriorityChange | null> {
   return exclusively(async () => {
     const engine = { ...access, signal: AbortSignal.timeout(CHANGE_TIMEOUT_MS) };
     const stored = await storeAroundStarts(data, key, priority, startWaitMs);
     if (!stored) return null;
     const change: PriorityChange = { keys: stored.keys, instances: 0, jobs: 0, complete: stored.settled };
-    for (const root of stored.roots) await applyToTree(engine, root, priority, change);
+    try {
+      for (const root of stored.roots) await applyToTree(engine, root, priority, change);
+    } catch (err) {
+      change.complete = false;
+      change.error = String(err);
+    }
     return change;
   });
 }

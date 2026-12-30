@@ -338,6 +338,19 @@ test("a priority changed since the backup is taken from the live run, and its so
   assert.deepEqual(rows(raw, "SELECT subject_key, priority, source FROM run_priorities ORDER BY subject_key"), [["owner/repo#1", 2, "inherited"], ["owner/repo#5", 2, "label"]]);
 });
 
+test("an epic and a delivery graph take their live priority too, and keep its source", async () => {
+  const { data, raw } = restored();
+  seedPlan(raw, "14");
+  seedRow(raw, "delivery_graph_runs", { run_key: "graph-1", digest: "d", status: "running", process_key: "20" });
+  await recordRunPriority(data, "owner/repo#14", { priority: 0, source: "label" });
+  await recordRunPriority(data, "graph-1", { priority: 0, source: "inherited" });
+  await catchUp(data, [
+    { key: "14", process: "plan-fanout", vars: { planKey: "owner/repo#14", repo: "owner/repo", priority: 2 } },
+    { key: "20", process: "delivery-graph-abc", vars: { priority: 2 } },
+  ]);
+  assert.deepEqual(rows(raw, "SELECT subject_key, priority, source FROM run_priorities ORDER BY subject_key"), [["graph-1", 2, "inherited"], ["owner/repo#14", 2, "label"]]);
+});
+
 test("a PR started after the backup follows the priority of the run that opened it, not one submitted by itself", async () => {
   const { data, raw } = restored();
   seedFeature(raw, "10", "running");
