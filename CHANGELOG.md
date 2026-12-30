@@ -1,3 +1,9 @@
+## [0.362.0](https://github.com/nanobpm/nano-workforce/compare/v0.361.1...v0.362.0) (2026-12-30)
+
+### Features
+
+* limit the PRs in flight per repo, with CI-queue backpressure ([#2075](https://github.com/nanobpm/nano-workforce/issues/2075)) ([f18f746](https://github.com/nanobpm/nano-workforce/commit/f18f74630b46881776735b15dcecaef897e2d9c0)), closes [#2052](https://github.com/nanobpm/nano-workforce/issues/2052)
+
 ## [0.361.1](https://github.com/nanobpm/nano-workforce/compare/v0.361.0...v0.361.1) (2026-12-30)
 
 ### Bug Fixes
