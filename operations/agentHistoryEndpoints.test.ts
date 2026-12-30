@@ -2,20 +2,20 @@
 //   GET /agentic/agent-instances                          → listAgentInstances
 //   GET /agentic/agent-instances/{agentInstanceKey}/history → getAgentInstanceHistory
 //
-// These drive the REAL door through `bootTestApp`'s api driver against the WASM EngineClient double.
-// The testkit engine implements the agent read methods as READ-AS-ABSENCE (it records no AgentInstance
-// channel), so a booted app returns an empty list / empty history rather than an error — exactly the
-// contract the production consumer relies on when an engine has no durable agent history yet.
-// Behavioural parity (non-empty history) is validated against a LIVE engine, out of the testkit's scope.
+// These drive the REAL door through `bootPreMigrated`'s api driver against the testkit's `EngineClient`,
+// which runs the `@nanobpm/engine-wasm/readmodel` engine: agent instances and history are recorded and
+// searched by the same pipeline the gateway serves. The read-back test runs one of the app's own
+// `agentType="external"` tasks to completion; an engine with nothing recorded reads as absence (200, empty).
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { AppApi } from "@nanobpm/urban";
-import { assertEquals } from "#test-assert";
+import { assert, assertEquals } from "#test-assert";
 import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
 import type { AgentHistoryReader } from "../app/agentic/agent-history.ts";
+import { agentHistoryView, agentSessionsView } from "../app/agentic/cockpit/agent-history-view.ts";
 import { noopLog } from "../test/log.ts";
 import type { AgentHistory, AgentInstanceList } from "../nano-generated/api-io.d.ts";
 
@@ -50,6 +50,85 @@ test("getAgentInstanceHistory: an unknown key → 200 with an empty history (rea
     assertEquals(res.body.agentInstanceKey, "2251799813685999");
     assertEquals(res.body.page.totalItems, 0);
     assertEquals(res.body.items.length, 0);
+  });
+});
+
+test("a completed external agent job reads back per turn, with metrics, keyed by engine keys (#747)", async () => {
+  await withApp(async (app) => {
+    app.mockWorker("pr.issue-labelling-collect").completeWith({ candidateCount: 1, candidates: ["{}"], agentSlaTimeout: "PT1H" });
+    app.mockWorker("pr.issue-labelling-apply").completeWith({ appliedCount: 0, escalatedCount: 0, rejectedCount: 0 });
+    const { processInstanceKey } = await app.engine.createInstance({ processDefinitionId: "issue-labelling" });
+    await app.settle();
+
+    // The worker harness's side of the contract: lease the job, record its turns, complete it.
+    const job = app.engine.leaseJobs("senior:issue-labelling", 10).find((j) => j.processInstanceKey === processInstanceKey);
+    assert(job, "the external agent task emitted a leasable job");
+    const { elementInstanceKey, jobKey, jobLeaseToken } = job;
+    const attempt = { elementInstanceKey, jobKey, jobLeaseToken };
+    const text = (t: string) => [{ contentType: "TEXT", text: t }];
+    const created = app.engine.createAgentInstance({
+      ...attempt,
+      history: [
+        { historyItemId: "h1", loopIteration: 1, role: "CONFIGURATION", producedAt: "2026-01-01T00:00:00Z", content: [], model: "m", provider: "p", systemPrompt: text("sys") },
+        { historyItemId: "h2", loopIteration: 1, role: "USER", producedAt: "2026-01-01T00:00:01Z", content: text("label these") },
+      ],
+    });
+    const agentInstanceKey = String(created["agentInstanceKey"]);
+    app.engine.updateAgentInstance(agentInstanceKey, {
+      ...attempt,
+      history: [
+        {
+          historyItemId: "h3",
+          loopIteration: 1,
+          role: "ASSISTANT",
+          producedAt: "2026-01-01T00:00:02Z",
+          content: text("reading"),
+          toolCalls: [{ toolCallId: "t1", toolName: "grep", elementId: null, arguments: { q: "bug" } }],
+          metrics: { inputTokens: 100, outputTokens: 20, durationMs: 1500 },
+        },
+        { historyItemId: "h4", loopIteration: 1, role: "TOOL_RESULT", producedAt: "2026-01-01T00:00:03Z", content: text("found"), toolCalls: [{ toolCallId: "t1", toolName: "grep", elementId: null, arguments: null }] },
+        { historyItemId: "h5", loopIteration: 2, role: "ASSISTANT", producedAt: "2026-01-01T00:00:04Z", content: text("done"), metrics: { inputTokens: 50, outputTokens: 5, durationMs: 500 } },
+      ],
+    });
+    await app.engine.completeLeasedJob(job, { proposals: "[]" });
+    await app.settle();
+
+    const list = await app.api.call<AgentInstanceList>("listAgentInstances", { query: { processInstanceKey } });
+    assertEquals(list.status, 200);
+    assertEquals(
+      list.body.items.map((i) => [i.agentInstanceKey, i.processInstanceKey, i.elementId, i.elementInstanceKeys]),
+      [[agentInstanceKey, processInstanceKey, "triage-agent", [elementInstanceKey]]],
+    );
+    assertEquals(agentSessionsView(list.body).sessions[0]?.agentInstanceKey, agentInstanceKey);
+
+    const read = await app.api.call<AgentHistory>("getAgentInstanceHistory", { params: { agentInstanceKey }, query: { elementInstanceKey } });
+    assertEquals(read.status, 200);
+    assertEquals(
+      read.body.items.map((r) => [r.loopIteration, r.role, r.commitStatus, r.jobKey, r.metrics?.inputTokens, r.metrics?.outputTokens, r.metrics?.durationMs]),
+      [
+        [1, "CONFIGURATION", "COMMITTED", jobKey, undefined, undefined, undefined],
+        [1, "USER", "COMMITTED", jobKey, undefined, undefined, undefined],
+        [1, "ASSISTANT", "COMMITTED", jobKey, 100, 20, 1500],
+        [1, "TOOL_RESULT", "COMMITTED", jobKey, undefined, undefined, undefined],
+        [2, "ASSISTANT", "COMMITTED", jobKey, 50, 5, 500],
+      ],
+    );
+    assertEquals(read.body.items[2]?.toolCalls, [{ toolCallId: "t1", toolName: "grep", arguments: { q: "bug" } }]);
+    assertEquals(read.body.instance?.status, "COMPLETED");
+
+    // The Cockpit's settled view renders those turns.
+    const view = agentHistoryView(read.body);
+    assertEquals(
+      view.turns.map((turn) => [turn.role, turn.text, turn.metrics]),
+      [
+        ["CONFIGURATION", "", undefined],
+        ["USER", "label these", undefined],
+        ["ASSISTANT", "reading", "100 in \u00b7 20 out \u00b7 1.5s"],
+        ["TOOL_RESULT", "found", undefined],
+        ["ASSISTANT", "done", "50 in \u00b7 5 out \u00b7 500ms"],
+      ],
+    );
+    assertEquals(view.instance?.metrics, "150 in \u00b7 25 out \u00b7 2 calls \u00b7 1 tools");
   });
 });
 
