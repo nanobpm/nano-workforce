@@ -20,7 +20,7 @@
 //      opens or comments. The agent never writes to GitHub itself.
 
 import { createHash } from "node:crypto";
-import type { AgentHistoryRecord, AgentInstanceSummary, DataLayer, EngineClient } from "@nanobpm/urban";
+import { type AgentHistoryRecord, type AgentInstanceSummary, type DataLayer, type EngineClient, paginate } from "@nanobpm/urban";
 import {
   AGENT_HISTORY_COMMIT_STATUSES,
   AGENT_HISTORY_PAGE_SIZE,
@@ -1196,15 +1196,9 @@ function openFindingLines(issues: readonly FrictionIssue[]): string[] {
   return issues.map((i) => `#${i.number} [${parseFingerprintMarker(i.body) ?? "no-fingerprint"}] ${i.title}`);
 }
 
-/** `searchJobs`/`searchIncidents` still read ONE server page (the Urban adapter pages only the
- *  agent-instance/history searches so far). A result that fills a page may have been truncated:
- *  say so loudly (follow-up #1460). Agent instances are read per window — see {@link listWindowAgentInstances}. */
-export const ENGINE_DEFAULT_PAGE_SIZE = 100;
-function warnIfFullPage(log: CollectDeps["log"], what: string, n: number): void {
-  if (n >= ENGINE_DEFAULT_PAGE_SIZE) {
-    log?.warn(`friction collect: ${what} search returned a full page (${n}); results beyond it may be omitted`, { what, count: n });
-  }
-}
+/** Page size for the job and incident reads, which walk every page (#1460): their rows are small, unlike
+ *  agent instances, which are read per window — see {@link listWindowAgentInstances}. */
+const ENGINE_RECORD_PAGE = { limit: 1000 };
 
 /** Agent-run `keys` already fully read by an earlier sweep (`friction_swept_runs`), mapped to the
  *  run instant they were read at. A run whose CURRENT instant differs has gained history since. */
@@ -1635,9 +1629,7 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
     data.source().db.all<{ id: string }>("SELECT id FROM friction_signals WHERE kind IN ('failed_job','incident') UNION SELECT id FROM friction_expired_signals WHERE kind IN ('failed_job','incident')").map((r) => r.id),
   );
   for (const state of ["FAILED", "TIMED_OUT"]) {
-    const jobs = await engine.searchJobs({ state });
-    warnIfFullPage(deps.log, `jobs (${state})`, jobs.length);
-    for (const job of jobs) {
+    for await (const job of paginate((page) => engine.searchJobsPage({ filter: { state }, page }), ENGINE_RECORD_PAGE)) {
       const id = `failed_job:${job.jobKey}`;
       if (seen.has(id)) continue;
       seen.add(id);
@@ -1656,26 +1648,22 @@ async function collectFrictionOnce(deps: CollectDeps): Promise<CollectResult> {
   }
   // ACTIVE *and* RESOLVED: an incident raised and resolved between two sweeps is still friction, and
   // incidents carry no timestamp to window on — the recorded-id fence (`seen`) stops a re-count.
-  const incidents: Awaited<ReturnType<EngineClient["searchIncidents"]>>[number][] = [];
   for (const state of ["ACTIVE", "RESOLVED"] as const) {
-    const page = await engine.searchIncidents({ state });
-    warnIfFullPage(deps.log, `incidents (${state})`, page.length);
-    incidents.push(...page);
-  }
-  for (const inc of incidents) {
-    const id = `incident:${inc.incidentKey}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const msg = `${inc.errorType ?? "INCIDENT"} ${inc.errorMessage ?? ""}`;
-    signals.push({
-      id,
-      kind: "incident",
-      runKey: canonicalRunKey(inc.processInstanceKey, `incident:${inc.incidentKey}`),
-      runUrl: inc.processInstanceKey ? cockpitUrlFor(deps.baseUrl, String(inc.processInstanceKey)) : null,
-      fingerprint: normaliseMessage(msg),
-      excerpt: redact(`${inc.elementId ?? "?"} (instance ${inc.processInstanceKey}): ${msg}`).slice(0, 400),
-      occurredAt: null, // the engine reports no incident time
-    });
+    for await (const inc of paginate((page) => engine.searchIncidentsPage({ filter: { state }, page }), ENGINE_RECORD_PAGE)) {
+      const id = `incident:${inc.incidentKey}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const msg = `${inc.errorType ?? "INCIDENT"} ${inc.errorMessage ?? ""}`;
+      signals.push({
+        id,
+        kind: "incident",
+        runKey: canonicalRunKey(inc.processInstanceKey, `incident:${inc.incidentKey}`),
+        runUrl: inc.processInstanceKey ? cockpitUrlFor(deps.baseUrl, String(inc.processInstanceKey)) : null,
+        fingerprint: normaliseMessage(msg),
+        excerpt: redact(`${inc.elementId ?? "?"} (instance ${inc.processInstanceKey}): ${msg}`).slice(0, 400),
+        occurredAt: null, // the engine reports no incident time
+      });
+    }
   }
   const db = data.source().db;
   const escalationRows = [

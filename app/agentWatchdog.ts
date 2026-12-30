@@ -17,7 +17,6 @@ import { AGENT_SLA_TIMEOUT, agentSlaForJobType, parseAgentSlaOverride, type Reso
 import { type AgentTypeCapacity, buildAgentBudgetReason, describeAgentTypeCapacity, humanizeIsoDuration, humanizeMs, observeAgentTypeCapacity } from "./agentSlaEscalation.ts";
 import { DELIVERY_GRAPH_PROCESS_ID } from "./deliveryGraphCompiler.ts";
 import { recordFeatureEscalation } from "./feature.ts";
-import { ENGINE_DEFAULT_PAGE_SIZE } from "./friction.ts";
 import type { JobActivationEvent } from "./jobActivationEvents.ts";
 import type { JobSearchItem } from "./mergeStage.ts";
 import { serialSection } from "./serialTx.ts";
@@ -27,6 +26,8 @@ const ESCALATION_PROCESS_ID = "human-escalation";
 /** A longer gap between sweeps means nobody was watching: silence during it proves nothing. */
 export const OBSERVATION_GAP_MS = 5 * 60_000;
 const PROGRESS_RETENTION_MS = 86_400_000;
+/** The rows in one unpaged `searchJobs` read: a result this long may be cut off. */
+const ENGINE_DEFAULT_PAGE_SIZE = 100;
 
 /** `<process>:<element>` of the agent tasks whose own process runs `pr.agent-sla-check` on them
  * (drift-tested against the models). */

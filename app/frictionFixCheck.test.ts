@@ -160,11 +160,14 @@ test("collect persists occurred_at for self-reports, timed-out jobs, escalations
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async ({ state }: { state: string }) =>
-        state === "TIMED_OUT"
-          ? [{ jobKey: "JT", type: "senior:x", processInstanceKey: "P2", deadline: "2026-01-01T09:00:00Z" }]
-          : [{ jobKey: "JF", type: "senior:y", processInstanceKey: "P3" }],
-      searchIncidents: async ({ state }: { state: string }) => (state === "ACTIVE" ? [{ incidentKey: "I1", processInstanceKey: "P4", errorMessage: "x", state }] : []),
+      searchJobsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({
+        items:
+          filter?.state === "TIMED_OUT"
+            ? [{ jobKey: "JT", type: "senior:x", processInstanceKey: "P2", deadline: "2026-01-01T09:00:00Z" }]
+            : [{ jobKey: "JF", type: "senior:y", processInstanceKey: "P3" }],
+        page: {},
+      }),
+      searchIncidentsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({ items: filter?.state === "ACTIVE" ? [{ incidentKey: "I1", processInstanceKey: "P4", errorMessage: "x", state: "ACTIVE" }] : [], page: {} }),
     } as never;
     await collectFriction({ data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" });
     const rows = new Map(data.source().db.all<{ id: string; occurred_at: string | null }>("SELECT id, occurred_at FROM friction_signals").map((r) => [r.id, r.occurred_at]));
@@ -215,9 +218,11 @@ test("an outage-only collection is a noop (no analyst), also on replay; the sign
     const engine = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async ({ state }: { state: string }) =>
-        state === "TIMED_OUT" ? [{ jobKey: "JT", type: "senior:x", processInstanceKey: "P2", deadline: "2026-01-01T09:00:00Z" }] : [],
-      searchIncidents: async () => [],
+      searchJobsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({
+        items: filter?.state === "TIMED_OUT" ? [{ jobKey: "JT", type: "senior:x", processInstanceKey: "P2", deadline: "2026-01-01T09:00:00Z" }] : [],
+        page: {},
+      }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const deps = { data, engine, sweepKey: "S1", now: new Date("2026-01-02T00:00:00.000Z"), config: CONFIG, baseUrl: "http://h" };
     const first = await collectFriction(deps);
@@ -1038,8 +1043,8 @@ test("issue #1623: a sweep left `collected` by an analyst timeout is resumed by 
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     // Sweep T1 collected a post-deploy signal; its analyst SLA elapsed, so it stays `collected`.
     await data
@@ -1086,8 +1091,8 @@ test("issue #1623 review: inactive `collected` sweeps (released pre-upgrade or l
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const insertSweep = (key: string, start: string, end: string) =>
       data
@@ -1133,8 +1138,8 @@ test("issue #1623 review: stranded sweeps are adopted only while the digest stay
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const insertUnanalysed = (key: string, start: string, end: string) =>
       data
@@ -1167,8 +1172,8 @@ test("issue #1623 review: fresh signals filling the budget never starve the olde
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const insertUnanalysed = (key: string, start: string, end: string) =>
       data
@@ -1213,8 +1218,8 @@ test("issue #1623 review: an overflowing stranded sweep does not block a later o
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const insertUnanalysed = (key: string, start: string, end: string) =>
       data
@@ -1241,8 +1246,8 @@ test("issue #1623 review: a stranded sweep failed by an in-flight filing during 
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     await data
       .open()
@@ -1293,8 +1298,8 @@ test("issue #1623 review: a late filed/failed outcome never finalizes a partiall
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     const end = "2026-01-01T01:00:00.000Z";
     await data
@@ -1323,8 +1328,8 @@ test("issue #1623 review: fresh groups pushed out by adopted stranded work stay 
     const empty = {
       searchAgentInstancesPage: async () => ({ items: [], page: {} }),
       searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-      searchJobs: async () => [],
-      searchIncidents: async () => [],
+      searchJobsPage: async () => ({ items: [], page: {} }),
+      searchIncidentsPage: async () => ({ items: [], page: {} }),
     } as never;
     await data
       .open()

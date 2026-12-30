@@ -51,19 +51,19 @@ components:
         repo: { type: string }
         issueNumber: { type: integer }
         issueUrl: { type: string }
-        title: { type: [string, "null"] }
+        title: { type: string, nullable: true }
         status:
           type: string
           description: "triaging | awaiting_author | recording | awaiting_review | posted | stale | failed | abandoned"
-        processInstanceKey: { type: [string, "null"] }
-        missing: { type: [string, "null"], description: The triage agent's questions for the author when incomplete. }
-        summary: { type: [string, "null"] }
-        infoRequestedAt: { type: [string, "null"] }
+        processInstanceKey: { type: string, nullable: true }
+        missing: { type: string, nullable: true, description: The triage agent's questions for the author when incomplete. }
+        summary: { type: string, nullable: true }
+        infoRequestedAt: { type: string, nullable: true }
         replyCount: { type: integer }
-        videoUrl: { type: [string, "null"] }
-        videoSummary: { type: [string, "null"] }
+        videoUrl: { type: string, nullable: true }
+        videoSummary: { type: string, nullable: true }
         videoAttempts: { type: integer }
-        postedUrl: { type: [string, "null"] }
+        postedUrl: { type: string, nullable: true }
         createdAt: { type: string }
         updatedAt: { type: string }
     ValidationError:
@@ -486,9 +486,9 @@ components:
               effectivePriority: { type: integer, description: "That priority, raised by how long it has waited." }
               repo: { type: string }
               runKey: { type: string }
-              reason: { type: [string, "null"], description: "Why it waits." }
+              reason: { type: string, nullable: true, description: "Why it waits." }
               since: { type: string }
-              processInstanceKey: { type: [string, "null"] }
+              processInstanceKey: { type: string, nullable: true }
         footprints:
           type: object
           additionalProperties: false
@@ -1392,9 +1392,11 @@ components:
                     elementId:
                       type: string
                     subjectType:
-                      type: [string, "null"]
+                      type: string
+                      nullable: true
                     subjectKey:
-                      type: [string, "null"]
+                      type: string
+                      nullable: true
                     outcome:
                       type: string
     AutoResolutionList:
@@ -1802,24 +1804,24 @@ components:
         oldestQueuedAgeS: { type: integer }
         idleSlots: { type: number, description: Time-weighted average idle slots. }
         busySlots: { type: number }
-        utilisationPct: { type: [number, "null"] }
+        utilisationPct: { type: number, nullable: true }
         idleWhileQueuedMinutes: { type: number }
-        waitP50S: { type: [integer, "null"] }
-        waitP90S: { type: [integer, "null"] }
+        waitP50S: { type: integer, nullable: true }
+        waitP90S: { type: integer, nullable: true }
     CapacityTiles:
       type: object
       description: Every tile covers the SAME span, coveredFrom → to (issue 1343); the p90 wait is clamped to it.
       required: [pctTimeIdle, pctTimeQueued, pctTimeIdleWhileQueued, utilisationPct, waitP90S, waitP90Approx, deepestQueue, deepestQueueApprox, coveredFrom, coveredMinutes]
       properties:
-        pctTimeIdle: { type: [number, "null"], description: "Time with ANY fleet slot idle (secondary)." }
-        pctTimeQueued: { type: [number, "null"] }
-        pctTimeIdleWhileQueued: { type: [number, "null"], description: Time with work queued AND an idle slot. }
-        utilisationPct: { type: [number, "null"], description: Busy slot-minutes / total slot-minutes over the coverage. }
-        waitP90S: { type: [integer, "null"], description: p90 queue wait of jobs activated within the coverage. }
+        pctTimeIdle: { type: number, nullable: true, description: "Time with ANY fleet slot idle (secondary)." }
+        pctTimeQueued: { type: number, nullable: true }
+        pctTimeIdleWhileQueued: { type: number, nullable: true, description: Time with work queued AND an idle slot. }
+        utilisationPct: { type: number, nullable: true, description: Busy slot-minutes / total slot-minutes over the coverage. }
+        waitP90S: { type: integer, nullable: true, description: p90 queue wait of jobs activated within the coverage. }
         deepestQueue: { type: integer, description: Max total queued across job types at one sample instant. }
         waitP90Approx: { type: boolean, description: "True when part of the span predates the 30-day activation ledger, so older hours contribute their hourly p90 (max), not exact waits." }
         deepestQueueApprox: { type: boolean, description: "True when some hours predate the fleet-wide rollup column, so per-type peaks were summed (an upper bound)." }
-        coveredFrom: { type: [string, "null"], description: First sampled instant in range (ISO-8601); null when there are no samples. }
+        coveredFrom: { type: string, nullable: true, description: First sampled instant in range (ISO-8601); null when there are no samples. }
         coveredMinutes: { type: number, description: Minutes of sampled history the tiles cover. }
     PipelineSummary:
       type: object
@@ -1896,7 +1898,7 @@ components:
         conflicts: { type: integer, description: Conflict episodes on this file in the window. }
         prs: { type: array, items: { type: integer }, description: The PRs the conflicts delayed. }
         lastConflictAt: { type: string, description: Last conflict (ISO-8601). }
-        splitIssueUrl: { type: [string, "null"], description: The refactor issue filed for this file, if any. }
+        splitIssueUrl: { type: string, nullable: true, description: "The refactor issue filed for this file, if any." }
     ConflictHotspots:
       type: object
       description: Files ranked by merge-loop rebase conflicts (issue 1498).
@@ -1913,8 +1915,8 @@ components:
         since: { type: string, enum: ["24h", "7d", "30d", "90d"] }
         from: { type: string }
         to: { type: string }
-        jobType: { type: [string, "null"] }
-        host: { type: [string, "null"] }
+        jobType: { type: string, nullable: true }
+        host: { type: string, nullable: true }
         source: { type: string, enum: [raw, hourly] }
         jobTypes: { type: array, items: { type: string } }
         hosts: { type: array, items: { type: string } }
@@ -1937,11 +1939,11 @@ components:
       properties:
         t: { type: string, description: "Hour start (ISO, UTC)." }
         coveredMinutes: { type: number, description: "Minutes of the hour the pool samples cover." }
-        used: { type: [number, "null"] }
-        limit: { type: [integer, "null"] }
+        used: { type: number, nullable: true }
+        limit: { type: integer, nullable: true }
         nwf: { type: number, description: "Points attributed to nwf's own calls." }
         agent: { type: number, description: "Points attributed to agent calls reported by the broker." }
-        unattributed: { type: [number, "null"], description: "used minus attributed, PER SNAPSHOT (issue 1410) — each sample interval's burn matched only against the calls in that interval (the operator's own gh, other tools, uncosted calls)." }
+        unattributed: { type: number, nullable: true, description: "used minus attributed, PER SNAPSHOT (issue 1410) — each sample interval's burn matched only against the calls in that interval (the operator's own gh, other tools, uncosted calls)." }
         calls: { type: integer }
         uncostedCalls: { type: integer }
     GithubUsageAlert:
@@ -1957,10 +1959,10 @@ components:
       type: object
       required: [used, nwf, agent, unattributed, calls, uncostedCalls]
       properties:
-        used: { type: [number, "null"] }
+        used: { type: number, nullable: true }
         nwf: { type: number }
         agent: { type: number }
-        unattributed: { type: [number, "null"] }
+        unattributed: { type: number, nullable: true }
         calls: { type: integer }
         uncostedCalls: { type: integer }
     GithubUsageCoverage:
@@ -1970,7 +1972,7 @@ components:
       properties:
         sampledMinutes: { type: number }
         rangeMinutes: { type: number }
-        firstSampleAt: { type: [string, "null"] }
+        firstSampleAt: { type: string, nullable: true }
     GithubUsageBreakdown:
       type: object
       required: [nwfBySite, agentByCommand, agentByJobType, agentByHost]
@@ -2001,9 +2003,9 @@ components:
       required: [executions, cpuUs, wallUs, maxRssBytes, coverage]
       properties:
         executions: { type: integer }
-        cpuUs: { type: [integer, "null"] }
-        wallUs: { type: [integer, "null"] }
-        maxRssBytes: { type: [integer, "null"] }
+        cpuUs: { type: integer, nullable: true }
+        wallUs: { type: integer, nullable: true }
+        maxRssBytes: { type: integer, nullable: true }
         coverage: { $ref: "#/components/schemas/ComputeAttributionCoverage" }
     ComputeAttributionBucket:
       description: One keyed bucket of a compute-attribution breakdown.
@@ -2034,10 +2036,10 @@ components:
       properties:
         deliveryId: { type: string }
         kind: { type: string }
-        repo: { type: [string, "null"] }
-        title: { type: [string, "null"] }
-        prKey: { type: [string, "null"] }
-        status: { type: [string, "null"], description: The source status, verbatim. }
+        repo: { type: string, nullable: true }
+        title: { type: string, nullable: true }
+        prKey: { type: string, nullable: true }
+        status: { type: string, nullable: true, description: "The source status, verbatim." }
         state: { type: string, enum: [in_flight, completed] }
     ComputeDeliveryTotals:
       description: A delivery reference with its compute totals.
@@ -2052,8 +2054,8 @@ components:
         completed: { type: integer }
         withExecutions: { type: integer }
         measured: { type: integer }
-        cpuUs: { type: [integer, "null"] }
-        cpuUsPer: { type: [number, "null"] }
+        cpuUs: { type: integer, nullable: true }
+        cpuUsPer: { type: number, nullable: true }
         coverage: { $ref: "#/components/schemas/ComputeAttributionCoverage" }
     ComputeDeliveryReport:
       description: One delivery's compute attribution (issue 1558, app/computeAttribution.ts). `model` is always null (not recorded by any existing identifier).
@@ -2063,7 +2065,7 @@ components:
         - type: object
           required: [model]
           properties:
-            model: { type: "null" }
+            model: { type: string, nullable: true, enum: [null] }
     ComputeAgentReport:
       description: One agent instance's compute attribution (issue 1558) — its breakdown, the deliveries it contributed to, and its unattributed executions. `model` is always null.
       allOf:
@@ -2072,9 +2074,9 @@ components:
           required: [agentInstanceKey, processDefinitionId, elementId, model, deliveries, unattributed]
           properties:
             agentInstanceKey: { type: string }
-            processDefinitionId: { type: [string, "null"] }
-            elementId: { type: [string, "null"] }
-            model: { type: "null" }
+            processDefinitionId: { type: string, nullable: true }
+            elementId: { type: string, nullable: true }
+            model: { type: string, nullable: true, enum: [null] }
             deliveries: { type: array, items: { $ref: "#/components/schemas/ComputeDeliveryTotals" } }
             unattributed: { $ref: "#/components/schemas/ComputeAttributionTotals" }
     ComputeDeliveriesReport:
@@ -2098,11 +2100,11 @@ components:
                 required: [activations, lastExecutionAt]
                 properties:
                   activations: { type: integer }
-                  lastExecutionAt: { type: [string, "null"] }
+                  lastExecutionAt: { type: string, nullable: true }
         unattributed: { $ref: "#/components/schemas/ComputeAttributionTotals" }
         perMergedPr: { $ref: "#/components/schemas/ComputeCohort" }
         perCompletedFeature: { $ref: "#/components/schemas/ComputeCohort" }
-        model: { type: "null" }
+        model: { type: string, nullable: true, enum: [null] }
     GithubUsageSummary:
       type: object
       description: GitHub quota spend for one pool over a range (issue 1345) — pool burn against its limit, split into nwf by site, agents by command/job type/host, and unattributed; top spenders; exhausted / rate-limited hours.
@@ -6512,7 +6514,8 @@ components:
                     required: [issue, nodeId, kind, description]
                     properties:
                       issue:
-                        type: [integer, "null"]
+                        type: integer
+                        nullable: true
                       nodeId:
                         type: string
                       kind:
@@ -6548,7 +6551,8 @@ components:
         ref:
           type: string
         alias:
-          type: [string, "null"]
+          type: string
+          nullable: true
         path:
           type: string
           description: The intent input path of this issue entry.
@@ -7165,8 +7169,8 @@ components:
               runKey: { type: string }
               mode: { type: string, enum: [shared, exclusive] }
               implicit: { type: boolean, description: "A run started before the lock shipped, counted as a shared holder." }
-              since: { type: [string, "null"] }
-              processInstanceKey: { type: [string, "null"] }
+              since: { type: string, nullable: true }
+              processInstanceKey: { type: string, nullable: true }
         queue:
           type: array
           items:
@@ -7178,10 +7182,11 @@ components:
               mode: { type: string, enum: [shared, exclusive] }
               position: { type: integer, description: "1-based FIFO position." }
               since: { type: string }
-              processInstanceKey: { type: [string, "null"] }
+              processInstanceKey: { type: string, nullable: true }
               waitingFor: { type: array, items: { type: string } }
         exclusivePending:
-          type: [string, "null"]
+          type: string
+          nullable: true
         draining:
           type: integer
         summary:
@@ -7194,7 +7199,8 @@ components:
         processInstanceKey: { type: string }
         processDefinitionId: { type: string }
         subject:
-          type: [string, "null"]
+          type: string
+          nullable: true
           description: The PR, issue or run it is about; null when the app has no record of it.
         reason: { type: string }
         resumable:
@@ -7319,7 +7325,7 @@ components:
         released: { type: boolean }
         granted: { type: array, items: { type: string } }
         actor: { type: string }
-        reason: { type: [string, "null"] }
+        reason: { type: string, nullable: true }
     RetryIncidentIntent:
       type: object
       additionalProperties: false

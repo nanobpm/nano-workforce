@@ -30,8 +30,8 @@ const CONFIG: FrictionConfig = { repo: "acme/friction", minOccurrences: 1, minRu
 const empty = {
   searchAgentInstancesPage: async () => ({ items: [], page: {} }),
   searchAgentInstanceHistoryPage: async () => ({ items: [], page: {} }),
-  searchJobs: async () => [],
-  searchIncidents: async () => [],
+  searchJobsPage: async () => ({ items: [], page: {} }),
+  searchIncidentsPage: async () => ({ items: [], page: {} }),
 } as never;
 
 async function withData(fn: (data: DataLayer) => Promise<void>): Promise<void> {
@@ -209,7 +209,7 @@ test("review: an aged-out incident the engine still lists is not re-collected", 
     await data
       .open()
       .exec("INSERT INTO friction_signals (id, sweep_key, kind, run_key, run_url, fingerprint, excerpt, created_at, occurred_at) VALUES ('incident:9', 'OLD#carry', 'incident', 'pi:9', NULL, 'boom', 'x', ?, NULL)", ["2026-01-01T00:00:00.000Z"]);
-    const engine = { ...(empty as object), searchIncidents: async ({ state }: { state: string }) => (state === "ACTIVE" ? [{ incidentKey: "9", processInstanceKey: "9", errorType: "X", errorMessage: "boom", elementId: "e" }] : []) } as never;
+    const engine = { ...(empty as object), searchIncidentsPage: async ({ filter }: { filter?: { state?: string } } = {}) => ({ items: filter?.state === "ACTIVE" ? [{ incidentKey: "9", processInstanceKey: "9", errorType: "X", errorMessage: "boom", elementId: "e" }] : [], page: {} }) } as never;
     const first = await collectFriction({ data, engine, sweepKey: "S0", now, config: CONFIG, baseUrl: "http://h" });
     assertEquals(first.carryExpired, 1);
     await data.open().exec("UPDATE friction_sweeps SET status = 'filed' WHERE sweep_key = 'S0'");
