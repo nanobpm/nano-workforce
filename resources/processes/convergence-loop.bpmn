@@ -22,8 +22,10 @@
   </bpmn:message>
   <bpmn:process id="convergence-loop" name="PR Review Convergence" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="ConvergenceStartIn" name="PR review convergence — start input">
+          <nano:extend name="priority" type="integer" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="prNumber" type="integer" />
           <nano:extend name="prUrl" type="string" />

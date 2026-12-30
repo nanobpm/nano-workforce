@@ -2173,6 +2173,9 @@ export interface JobSearchItem {
   elementInstanceKey?: string;
   /** The owning process definition — identifies a compiled delivery-graph job (issue #1016). */
   processDefinitionId?: string;
+  /** Issue #2053: what the aging of waiting jobs reads. */
+  priority?: number;
+  creationTime?: string | null;
 }
 
 /** Records a COMPLETED toggle/ready nudge's head (PR #1791 review). The ONE path for every completed

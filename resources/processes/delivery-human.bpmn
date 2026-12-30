@@ -3,6 +3,7 @@
   <bpmn:process id="delivery-human" name="Delivery graph — human node (shared cell)" isExecutable="true">
     <bpmn:documentation>The ONE shared human-node cell (issue #1916). A compiled delivery graph calls it once per `human` node (a callActivity, `&lt;el&gt;_humanCell`). The node is identified by the `nodeId`/`nodeElement` inputs on THIS child instance plus its parent (caller) instance — never by a per-node element id: every human node parks on the bare `delivery-human-task`, and `resolveDeliveryHumanTask` (app/deliveryHuman.ts) maps it back to its node for labels, the question and completion routing. The task captures the operator's raw answer into the child root (no output mapping, so a bespoke form's fact-named control comes back too); the caller coerces/validates it to the node's declared emit type. The SLA timer ends the cell with humanOutcome = "escalated".</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="DeliveryHumanEmit" name="Delivery human node — typed emit">
           <nano:extend name="name" type="string" />

@@ -7,6 +7,7 @@
   </bpmn:message>
   <bpmn:process id="wait-gate" name="Readiness wait-gate cell" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="WaitGateStartIn" name="Wait-gate cell — start input">
           <nano:extend name="gateKey" type="string" />

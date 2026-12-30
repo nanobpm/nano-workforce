@@ -494,7 +494,7 @@ export const HUMAN_CELL_WRITTEN_VARS = ["humanOutcome"] as const;
  * assignee — reserved for those kinds (a `human` reserves them via {@link HUMAN_CELL_INPUT_VARS}). */
 export const ESCALATION_ROUTING_VARS = ["escalationAssignee", "escalationCandidateGroup"] as const;
 
-export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent"] as const;
+export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInputsPresent", "priority"] as const;
 
 /** The RESERVED variable names an emitted-fact name must not collide with, **kind-aware** (issue #863
  * review — threads r4181027093 / r4181027147 / r4181322008). A reserved name is one a colliding emit

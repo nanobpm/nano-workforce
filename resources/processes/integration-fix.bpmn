@@ -3,6 +3,7 @@
   <bpmn:process id="integration-fix" name="Integration fix cell (trial-merge auto-remediation)" isExecutable="true">
     <bpmn:documentation>One automatic remediation attempt for a D3 trial merge whose failure the trial agent diagnosed as deterministic (issue #1998). Called by plan-fanout and merge-cell. It runs in its own instance so that the repository envelope pr.prepare-integration-fix emits (the owning PR head, or the epic base) never reaches the caller's later agents. It always returns trialFixed: true only when the fixed branch really gained a commit, so the caller reruns the trial; otherwise the caller parks the human decision.</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="IntegrationFixHead" name="Trial-merged pull request">
           <nano:extend name="repo" type="string" />

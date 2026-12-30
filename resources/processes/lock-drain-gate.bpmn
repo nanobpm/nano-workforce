@@ -3,6 +3,7 @@
   <bpmn:process id="lock-drain-gate" name="Repo lock drain gate" isExecutable="true">
     <bpmn:documentation>The callable repo-lock drain escalation (issue #1362) for delivery-graph agent steps: a step whose repo-lock wait outlived its drain timeout parks here on the SAME human-only lock-drain-escalation user task feature.bpmn, plan-fanout.bpmn and convergence-loop.bpmn raise (issue #1318). Returns lockDrainAbandoned = true when the operator abandoned, so the caller leaves the lock queue and skips the step; keep waiting returns false and the caller re-enters its lock wait.</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="LockDrainGateIn" name="Lock drain gate — start input">
           <nano:extend name="escalationAssignee" type="string" optional="true" />

@@ -63,6 +63,7 @@ import { DELIVERY_CONTRACT_TWIN_SUFFIX, DELIVERY_ESCALATION_TWIN_SUFFIX, DELIVER
 import { type DeliveryLayoutInfo, type DeliveryLayoutResult, type LayoutWithFallbackOptions, layoutWithFallback } from "./deliveryLayout.ts";
 import { ESCALATION_ASSIGNEE_FEEL, ESCALATION_CANDIDATE_GROUPS_FEEL } from "./escalationAssignee.ts";
 import { opensNewPr } from "./nodePolicy.ts";
+import { JOB_PRIORITY_EXPRESSION } from "./priority.ts";
 import { DEFAULT_BACKOFF, DEFAULT_EVERY_MS, DEFAULT_ON_TIMEOUT, DEFAULT_TIMEOUT_MS, isProbeKind, normalizePoll, redactString } from "./readiness.ts";
 // `redactFreeText` now lives in the low-level `redactText.ts` helper (both this compiler and
 // `deliveryHuman.ts` import it there) to break the former `compiler ⇄ deliveryHuman` import cycle
@@ -1301,6 +1302,8 @@ function renderBpmn(
   }
   const processName = graph.name ?? "Delivery graph";
   lines.push(`  <bpmn:process id="${DELIVERY_GRAPH_PROCESS_ID}" name="${escapeXml(processName)}" isExecutable="true">`);
+  // Issue #2053: every job of the graph carries the run's priority.
+  lines.push(`    <bpmn:extensionElements><zeebe:jobPriorityDefinition priority="${escapeXml(JOB_PRIORITY_EXPRESSION)}" /></bpmn:extensionElements>`);
 
   // Start event.
   lines.push('    <bpmn:startEvent id="Start" name="Graph opened">');

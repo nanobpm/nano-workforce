@@ -33,8 +33,10 @@
   <bpmn:error id="Error_readinessAbandoned" name="readiness abandoned" errorCode="readiness-abandoned" />
   <bpmn:process id="plan-fanout" name="Agent Fleet — plan &#38; implement" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="PlanStartIn" name="Plan &#38; implement — start input">
+          <nano:extend name="priority" type="integer" />
           <nano:extend name="planKey" type="string" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="issue" type="string" />

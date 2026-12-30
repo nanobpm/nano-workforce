@@ -37,6 +37,7 @@ import {
   parseIssue,
   SharedBaseError,
 } from "../app/plan.ts";
+import { parsePriority } from "../app/priority.ts";
 import { newStartTimings, startTimingFields, timePhase } from "../app/startTimings.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -314,6 +315,12 @@ async function startFeatureOnce({ body, caller, req }: StartFeatureInput, app: S
       };
     }
   }
+  // Issue #2053: anything but an integer level would raise an engine incident, so it is refused here.
+  const priority = parsePriority(Reflect.get(body, "priority"));
+  if (!priority.ok) {
+    app.log.warn("start-feature rejected: invalid priority");
+    return { status: 400, body: { error: priority.error } };
+  }
   // Per-run agent SLA (issue #1160): an explicit `agentSlaTimeout` is validated (ISO-8601, > 0, at most
   // MAX_AGENT_SLA_OVERRIDE) at the EDGE so a bad value is a 400, never a half-started run. Absent ⇒ the
   // issue's size label, else the global default (resolved in `startFeature`).
@@ -380,7 +387,7 @@ async function startFeatureOnce({ body, caller, req }: StartFeatureInput, app: S
     exclusive,
     // A failed/timed-out metadata read still passes an EMPTY prefetch (title/SLA defaults) so the
     // in-lock path never re-reads GitHub while holding the repo mutex (issue #1723 review).
-    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, timings, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) },
+    { prefetched: issueMeta ? { title: issueMeta.title, labels: issueMeta.labels } : { title: null, labels: [] }, priority: priority.priority, timings, ownership: withDeclaredAgent(admitted.ownership, declaredAgentOf(req, app.log)) },
   ),
     (r) => r.outcome === "started",
   );

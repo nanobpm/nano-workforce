@@ -21,8 +21,10 @@
   <bpmn:error id="Error_readinessCleared" name="readiness cleared while escalated" errorCode="readiness-cleared" />
   <bpmn:process id="feature" name="Single-issue feature run" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="FeatureStartIn" name="Feature run — start input">
+          <nano:extend name="priority" type="integer" />
           <nano:extend name="featureKey" type="string" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="issue" type="string" />

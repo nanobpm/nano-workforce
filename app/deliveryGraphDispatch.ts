@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import type { AppApi } from "@nanobpm/urban";
 import type { DeliveryGraph } from "../nano-generated/api-io.d.ts";
 import { resolveAutoResolveEscalations } from "./autoResolveEscalations.ts";
+import { batchPriorityFor } from "./batchDispatch.ts";
 import { activationGuidanceEnabled, activationGuidanceSource, type GuidanceExposure, recordGuidanceAssignment, recordGuidanceExposures } from "./computeActivationGuidance.ts";
 import { canonicalJson, validateDeliveryGraph } from "./deliveryGraph.ts";
 import { compileDeliveryGraphSemantic, DELIVERY_GRAPH_PROCESS_ID, digestInvisibleRawValues, graphCarriesRedactedSecrets } from "./deliveryGraphCompiler.ts";
@@ -38,6 +39,7 @@ import {
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
+import { NORMAL_PRIORITY, recordRunPriority } from "./priority.ts";
 import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
@@ -490,6 +492,10 @@ export async function dispatchDeliveryGraphRun(
     throw err;
   }
 
+  // Issue #2053: a batch's graph runs at the batch's priority. Recorded first, so the PRs it opens inherit it.
+  const priority = (await batchPriorityFor(app.data, digest)) ?? NORMAL_PRIORITY;
+  await recordRunPriority(app.data, runKey, priority);
+
   // Launch — deploy + start the compiled definition.
   let launched: Awaited<ReturnType<typeof runDeliveryGraph>>;
   // Opt-in activation guidance (issue #1562): null while `NANO_COMPUTE_GUIDANCE` is off (the default),
@@ -534,6 +540,7 @@ export async function dispatchDeliveryGraphRun(
       // escalation inherits it (and the delivery-connector propagates it to any enrolled PR).
       autoResolveEscalations: autoResolve.value,
       autoResolveEscalationsSource: autoResolve.source,
+      priority: priority.priority,
       ...(source
         ? {
             activationGuidance: (nodeId: string, repo: string | null, element: string) => {

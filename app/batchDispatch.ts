@@ -21,6 +21,7 @@ import { previewIssueIntent } from "./issueIntentGraph.ts";
 import { parseIssue } from "./issueParse.ts";
 import { loadMergeProtocolChecked } from "./mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
+import { DEFAULT_PRIORITY, getRunPriority, parsePriority, priorityFromLabels, type RunPriority, recordRunPriority } from "./priority.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { serialSection } from "./serialTx.ts";
 
@@ -218,6 +219,8 @@ export interface BatchRequest {
   name?: string;
   baseBranch?: string;
   maxParallel?: number;
+  /** Issue #2053: for the whole batch. Absent = the most urgent priority label among its issues. */
+  priority?: number;
   /** Show the waves without staging. Not named `dryRun`: the CLI's own `--dry-run` never sends the request. */
   planOnly?: boolean;
 }
@@ -295,6 +298,8 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   if (!Number.isInteger(maxParallel) || maxParallel < 1 || maxParallel > MAX_BATCH_PARALLEL) {
     throw new BatchInputError(`maxParallel must be an integer from 1 to ${MAX_BATCH_PARALLEL}`);
   }
+  const given = parsePriority(req.priority);
+  if (!given.ok) throw new BatchInputError(given.error);
   let repo: string;
   let issues: BatchIssueInfo[];
   let baseBranch: string | null | undefined;
@@ -317,6 +322,10 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   const at = (deps.now ?? (() => new Date()))().toISOString();
   const runId = randomUUID();
   const planOnly = req.planOnly === true;
+  // One graph is one run, so its issues share a priority: the most urgent of them.
+  const urgent = Math.max(...issues.map((i) => priorityFromLabels(i.labels)));
+  const priority: RunPriority = given.priority !== undefined ? { priority: given.priority, source: "explicit" } : { priority: urgent, source: urgent === DEFAULT_PRIORITY ? "default" : "label" };
+  await recordRunPriority(deps.data, runId, priority);
   await serialSection(() => batchRuns(deps.data).insert({
     run_id: runId,
     repo,
@@ -343,6 +352,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
       variables: {
         batchRunId: runId,
         repo,
+        priority: priority.priority,
         agentSlaTimeout: deps.agentSlaTimeout ?? AGENT_SLA_TIMEOUT,
         footprintBrief: footprintBrief(repo, baseBranch, issues, policy),
         ...repoEnvelopeVars(repo, baseBranch),
@@ -354,6 +364,13 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
     await failBatch(deps.data, runId, `could not start the planning process: ${err instanceof Error ? err.message : String(err)}`);
     throw err;
   }
+}
+
+/** Issue #2053: the priority of the batch that staged this graph, for the run the graph becomes. */
+export async function batchPriorityFor(data: DataLayer, digest: string): Promise<RunPriority | null> {
+  const [row] = await data.open().query<{ run_id: string }>("SELECT run_id FROM batch_runs WHERE digest = ? ORDER BY created_at DESC LIMIT 1", [digest]);
+  const p = await getRunPriority(data, row?.run_id);
+  return p ? { priority: p.priority, source: "inherited" } : null;
 }
 
 /** Settle runs whose start was interrupted between the `batch_runs` insert and the `process_key` write

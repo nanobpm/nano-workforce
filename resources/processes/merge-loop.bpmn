@@ -25,8 +25,10 @@
   </bpmn:message>
   <bpmn:process id="merge-loop" name="PR Merge" isExecutable="true">
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="MergeStartIn" name="PR merge — start input">
+          <nano:extend name="priority" type="integer" />
           <nano:extend name="repo" type="string" />
           <nano:extend name="prNumber" type="integer" />
           <nano:extend name="prUrl" type="string" />

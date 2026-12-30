@@ -26,6 +26,7 @@ import {
 } from "./batchDispatch.ts";
 import { markProposalDismissed } from "./deliveryGraphProposals.ts";
 import { DEFAULT_OVERLAP_POLICY } from "./overlapPolicy.ts";
+import { getRunPriority } from "./priority.ts";
 import { withCancelKeyLock } from "./runTerminal.ts";
 import { serialTx } from "./serialTx.ts";
 import { pollOnce } from "./service.ts";
@@ -123,7 +124,7 @@ test("an answer without a usable prediction fails the run", async () => {
 
 test("bad requests are 400 and an unreadable GitHub is 503; neither starts a run", async () => {
   await withApp(stubGithub({ policy: async () => null }), [], async (app) => {
-    for (const body of [{}, { issues: ["nope"] }, { issues: [] }, { issues: `${REPO}#1` }, { issues: [`${REPO}#1`, "acme/other#2"] }, { issues: [`${REPO}#99`] }, { label: "ready" }, { issues: [`${REPO}#1`], maxParallel: 0 }]) {
+    for (const body of [{}, { issues: ["nope"] }, { issues: [] }, { issues: `${REPO}#1` }, { issues: [`${REPO}#1`, "acme/other#2"] }, { issues: [`${REPO}#99`] }, { label: "ready" }, { issues: [`${REPO}#1`], maxParallel: 0 }, { issues: [`${REPO}#1`], priority: 1.5 }]) {
       const res = await post(app, body);
       assertEquals(res.status, 400, JSON.stringify(body));
     }
@@ -494,5 +495,18 @@ test("status and the batch list aggregate in SQL instead of loading every row", 
     assertEquals((await listBatches(counting)).map((r) => r.runId)[0], "r59");
     assertEquals(await footprintHitRate(counting), { compared: 0, hitRate: null, precision: null });
     assertEquals(seen, [50, 1]);
+  });
+});
+
+test("a batch runs at the most urgent priority label among its issues, unless one is given (issue #2053)", async () => {
+  const github = stubGithub({ issue: async (_repo, number) => ({ number, title: `Issue ${number}`, labels: number === 2 ? ["priority:high"] : ["priority:low"], open: true }) });
+  await withApp(github, undefined, async (app) => {
+    const start = async (priority?: number) => {
+      const res = await post(app, { issues: [`${REPO}#1`, `${REPO}#2`], ...(priority === undefined ? {} : { priority }) });
+      assertEquals(res.status, 200, JSON.stringify(res.body));
+      return (await getRunPriority(app.db, res.body.runId))?.priority;
+    };
+    assertEquals(await start(), 1);
+    assertEquals(await start(-1), -1);
   });
 });

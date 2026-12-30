@@ -13,6 +13,7 @@ import { agentStepLockRunKey, runDeliveryGraph } from "./deliveryRunner.ts";
 import { fetchQueuedCiRuns } from "./github.ts";
 import { opensNewPr } from "./nodePolicy.ts";
 import { _clearMergeProtocolCache, PR_LIMIT_INVALID, parseMergeProtocol } from "./mergeProtocol.ts";
+import { recordRunPriority } from "./priority.ts";
 import { acquirePrSlot, githubLimitReader, heldPrSlots, type LimitReader, planSlots, pollPrSlots, releasePrSlot } from "./prSlots.ts";
 import { compileDeliveryGraphSemantic } from "./deliveryGraphCompiler.ts";
 import { acquireRepoLock, releaseRepoLock } from "./repoLockStore.ts";
@@ -70,6 +71,24 @@ test("acceptance: starts beyond the limit are held, and start in order as PRs me
   pr(w.raw, 3);
   assertEquals(await poll(w, limit), []);
   setPr(w.raw, 3, "merged");
+  assertEquals(await poll(w, limit), ["o/r#12"]);
+});
+
+test("held starts go by priority, then age; a long wait raises a start's priority (issue #2053)", async () => {
+  const w = slotWorld();
+  const limit = limitOf(1);
+  pr(w.raw, 1);
+  const prio = (key: string, p: number) => recordRunPriority(w.full, key, { priority: p, source: "explicit" });
+  await prio("o/r#10", -1);
+  await prio("o/r#12", 2);
+  for (const k of ["o/r#10", "o/r#11", "o/r#12", "o/r#13"]) {
+    feature(w.raw, k);
+    await ask(w, k, limit);
+  }
+  const order = async (hours: number) => (await heldPrSlots(w.data, new Date(Date.parse(NOW) + hours * 3_600_000))).map((r) => [r.run_key, r.priority, r.effectivePriority]);
+  assertEquals(await order(0), [["o/r#12", 2, 2], ["o/r#11", 0, 0], ["o/r#13", 0, 0], ["o/r#10", -1, -1]]);
+  assertEquals(await order(36), [["o/r#10", -1, 2], ["o/r#11", 0, 2], ["o/r#12", 2, 2], ["o/r#13", 0, 2]], "after 36 h only the age counts");
+  setPr(w.raw, 1, "merged");
   assertEquals(await poll(w, limit), ["o/r#12"]);
 });
 

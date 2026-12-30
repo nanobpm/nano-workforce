@@ -308,11 +308,12 @@ test("a feature dispatched again after the backup keeps nothing of the run the b
   seedFeature(raw, "9", "merged");
   raw.prepare("UPDATE feature_runs SET pr_key = 'owner/repo#8', converge = 1, auto_merge = 1, human_approval = 0, outcome = 'merged', delivery_label = 'merged', acknowledged_at = ?, engine_completed_at = ?, custom_instructions = 'old'").run(BACKUP_AT, BACKUP_AT);
   await lock(data, "owner/repo#5", "10");
-  await catchUp(data, [feature({ vars: { converge: false, autoMerge: false, humanApproval: true, agentSlaTimeout: "PT3H", agentSlaSource: "explicit", autoResolveEscalations: false, autoResolveEscalationsSource: "default" } })]);
+  await catchUp(data, [feature({ vars: { converge: false, autoMerge: false, humanApproval: true, priority: 2, agentSlaTimeout: "PT3H", agentSlaSource: "explicit", autoResolveEscalations: false, autoResolveEscalationsSource: "default" } })]);
   assert.deepEqual(rows(raw, "SELECT status, process_key, pr_key, converge, auto_merge, human_approval, outcome, delivery_label, acknowledged_at, engine_completed_at, custom_instructions FROM feature_runs"), [
     ["running", "10", null, 0, 0, 1, null, null, null, null, null],
   ]);
   assert.deepEqual(rows(raw, "SELECT timeout, source FROM run_agent_sla WHERE subject_key = 'owner/repo#5'"), [["PT3H", "explicit"]]);
+  assert.deepEqual(rows(raw, "SELECT priority, source FROM run_priorities WHERE subject_key = 'owner/repo#5'"), [[2, "explicit"]]);
   assert.deepEqual(rows(raw, "SELECT source FROM auto_resolve_escalations_sources WHERE subject_key = 'feature:owner/repo#5'"), [["default"]]);
 });
 

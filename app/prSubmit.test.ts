@@ -6,6 +6,7 @@ import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { parsePr } from "./prParse.ts";
 import { persistedMaxRounds } from "./prProjection.ts";
+import { recordRunPriority } from "./priority.ts";
 import { prepareMergeStart, startMerge, submitPr } from "./prSubmit.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { MAX_ACK_RETRIES, MAX_ADVERSARIAL_PASSES, MAX_ROUNDS, PERSISTED_MAX_ROUNDS } from "./serviceConfig.ts";
@@ -1229,6 +1230,22 @@ test("startMerge reads root_request_key off the PR row onto the merge instance",
       round: 2,
     });
     assertEquals(get(), "owner/repo#1");
+  });
+});
+
+test("a PR takes the priority of the run that opened it, and its merge run keeps it (issue #2053)", async () => {
+  await withGithubOff(async () => {
+    const { data, engine, stores, vars } = captureRoot();
+    stores.run_priorities = { rows: [], key: "subject_key" };
+    const pr = { repo: "owner/repo", number: 8, url: "https://github.com/owner/repo/pull/8", prKey: "owner/repo#8" };
+    await recordRunPriority(data, "owner/repo#1", { priority: 2, source: "label" });
+    await submitPr(data, engine, pr, [], 20, false, "owner/repo#1");
+    assertEquals(vars()?.priority, 2);
+    const prep = await prepareMergeStart(data, engine, { ...pr, round: 2 });
+    // An operator's change while the merge was prepared still counts.
+    await recordRunPriority(data, pr.prKey, { priority: 1, source: "operator" });
+    await startMerge(data, engine, { ...pr, round: 2 }, prep);
+    assertEquals(vars()?.priority, 1);
   });
 });
 

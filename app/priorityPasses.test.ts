@@ -1,0 +1,134 @@
+// Issue #2053: raising the jobs that wait too long, and the operator's change on a running run. The
+// in-browser engine has no job search or update, so a small double serves those wire calls; the data
+// layer is the real migrated schema.
+import { rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { assert, assertEquals } from "#test-assert";
+import { bootPreMigrated, testTmpDir } from "#test-boot";
+import { getRunPriority, PRIORITY_AGE_STEP_MS, recordRunPriority } from "./priority.ts";
+import { ageWaitingJobs, type WaitingJob } from "./priorityPasses.ts";
+
+const HOUR = 3_600_000;
+const engine = { base: "http://localhost/v2", headers: {} };
+
+interface FakeJob extends WaitingJob {
+  jobKey: string;
+  processInstanceKey?: string;
+}
+/** The engine calls this feature makes. `refuse` gives a job's update a status of its own. */
+function fakeEngine(jobs: FakeJob[], children: Record<string, string[]> = {}, refuse: Record<string, number> = {}) {
+  const variables: Record<string, unknown> = {};
+  const patched: string[] = [];
+  const reply = (status: number, body: unknown = {}) => new Response(status === 204 ? null : JSON.stringify(body), { status });
+  const fetch = async (url: unknown, init?: RequestInit): Promise<Response> => {
+    const path = new URL(String(url)).pathname.replace(/^\/v2/, "");
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (path === "/process-instances/search") return reply(200, { items: (children[body.filter.parentProcessInstanceKey] ?? []).map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) });
+    if (path === "/jobs/search") return reply(200, { items: jobs.filter((j) => j.processInstanceKey === body.filter.processInstanceKey).slice(body.page.from, body.page.from + body.page.limit) });
+    const scope = /^\/element-instances\/(.+)\/variables$/.exec(path);
+    if (scope && init?.method === "PUT") {
+      variables[scope[1]] = body.variables.priority;
+      return reply(204);
+    }
+    const key = /^\/jobs\/(.+)$/.exec(path)?.[1];
+    if (!key || init?.method !== "PATCH") return reply(404);
+    patched.push(key);
+    if (refuse[key]) return reply(refuse[key]);
+    const job = jobs.find((j) => j.jobKey === key);
+    if (!job) return reply(404);
+    job.priority = body.changeset.priority;
+    return reply(204);
+  };
+  return { variables, patched, fetch: fetch as typeof globalThis.fetch };
+}
+async function withFetch<T>(fetch: typeof globalThis.fetch, fn: () => Promise<T>): Promise<T> {
+  const before = globalThis.fetch;
+  globalThis.fetch = fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = before;
+  }
+}
+
+test("acceptance: a low-priority job is taken in the end, under a steady stream of urgent ones", async () => {
+  const run = async (aging: boolean) => {
+    const at = (h: number) => new Date(h * HOUR).toISOString();
+    const jobs: FakeJob[] = [{ jobKey: "low", priority: -1, creationTime: at(0) }];
+    return await withFetch(fakeEngine(jobs).fetch, async () => {
+      // Each hour two urgent jobs arrive and one worker is free: it takes the highest priority, then the oldest.
+      for (let h = 0; h < 100; h++) {
+        for (const n of [1, 2]) jobs.push({ jobKey: `urgent-${h}-${n}`, priority: 2, creationTime: at(h) });
+        if (aging) await ageWaitingJobs(engine, jobs, h * HOUR);
+        const best = jobs.reduce((a, b) => ((b.priority ?? 0) > (a.priority ?? 0) ? b : a));
+        jobs.splice(jobs.indexOf(best), 1);
+        if (best.jobKey === "low") return h;
+      }
+      return null;
+    });
+  };
+  assertEquals(await run(false), null, "without aging it starves");
+  assertEquals(await run(true), (3 * PRIORITY_AGE_STEP_MS) / HOUR);
+});
+
+test("aging updates only jobs that are due, and one refused job does not hold up the others", async () => {
+  const old = new Date(0).toISOString();
+  const jobs: FakeJob[] = [
+    { jobKey: "no-priority", creationTime: old },
+    { jobKey: "no-time", priority: 0 },
+    { jobKey: "top", priority: 2, creationTime: old },
+    { jobKey: "refused", priority: 0, creationTime: old },
+    { jobKey: "due", priority: 0, creationTime: old },
+  ];
+  const e = fakeEngine(jobs, {}, { refused: 409 });
+  assertEquals(await withFetch(e.fetch, () => ageWaitingJobs(engine, jobs, 24 * HOUR)), 1);
+  assertEquals(e.patched, ["refused", "due"]);
+  assertEquals(jobs[4].priority, 1);
+  const down = fakeEngine(jobs, {}, { refused: 503 });
+  assertEquals(await withFetch(down.fetch, () => ageWaitingJobs(engine, jobs, 36 * HOUR)), 0);
+  assertEquals(down.patched, ["refused"], "an engine that is down is not asked for every job");
+});
+
+test("an operator changes a running run: its nested instances, waiting jobs and the PR it opened", async () => {
+  const dir = testTmpDir("nwf-priority-");
+  const app = await bootPreMigrated(resolve(import.meta.dirname, ".."), { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
+  try {
+    const db = app.db.source().db;
+    const t = "2026-01-01T00:00:00.000Z";
+    db.run(`INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('o/r#1', 'o/r', 1, 'u', 'main', 'running', 'F', ?, ?)`, [t, t]);
+    const addPr = (n: number, key: string) =>
+      db.run(`INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, root_request_key, created_at, updated_at) VALUES (?, 'o/r', ?, 'u', 'converging', ?, 'o/r#1', ?, ?)`, [`o/r#${n}`, n, key, t, t]);
+    addPr(2, "P");
+    addPr(3, "Q");
+    await recordRunPriority(app.db, "o/r#2", { priority: 0, source: "inherited" });
+    await recordRunPriority(app.db, "o/r#3", { priority: -1, source: "explicit" });
+    const jobs: FakeJob[] = ["F", "F-child", "P", "Q"].map((k) => ({ jobKey: `job-${k}`, processInstanceKey: k, priority: 0 }));
+    const e = fakeEngine(jobs, { F: ["F-child"] });
+    const set = async (body: unknown, fetch = e.fetch) => {
+      assert(app.api, "the app exposes its operations");
+      const api = app.api;
+      const res = await withFetch(fetch, () => api.call("setRunPriority", { body }));
+      return { status: res.status, body: res.body };
+    };
+
+    assertEquals(await set({ key: "o/r#1", priority: 2, actor: "alice" }), { status: 200, body: { key: "o/r#1", priority: 2, actor: "alice", changed: ["o/r#1", "o/r#2"], instances: 3, jobs: 3 } });
+    assertEquals(e.variables, { F: 2, "F-child": 2, P: 2 });
+    assertEquals(jobs.map((j) => j.priority), [2, 2, 2, 0], "the PR with its own priority keeps it");
+    assertEquals(await getRunPriority(app.db, "o/r#1"), { priority: 2, source: "operator" });
+    assertEquals(await getRunPriority(app.db, "o/r#2"), { priority: 2, source: "inherited" });
+
+    assertEquals((await set({ key: "o/r#1", priority: 1 }, fakeEngine(jobs, {}, { "job-F": 503 }).fetch)).status, 502, "an incomplete change is reported");
+    assertEquals((await set({ key: "o/r#404", priority: 1 })).status, 404);
+    for (const priority of [3, 1.5, "1", null]) assertEquals((await set({ key: "o/r#1", priority })).status, 400, String(priority));
+
+    assert(app.api);
+    const status = await app.api.call("listActivePrs", {});
+    // biome-ignore lint/suspicious/noExplicitAny: test projection over an untyped response body
+    const items = (status.body as any).items as { prKey?: string; priority: number }[];
+    assertEquals(items.filter((i) => i.prKey).map((i) => [i.prKey, i.priority]).sort(), [["o/r#2", 1], ["o/r#3", -1]]);
+  } finally {
+    await app.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

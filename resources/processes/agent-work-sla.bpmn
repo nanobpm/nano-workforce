@@ -3,6 +3,7 @@
   <bpmn:process id="agent-work-sla" name="Agent work-SLA cell (activation-anchored check loop)" isExecutable="true">
     <bpmn:documentation>The shared work-SLA half of a delivery-graph agent node (issue #1814, option b). A SERIAL slaCheckEvery timer then pr.agent-sla-check loop: at most one check job is ever pending. The check reads the activation ledger for the agent task of the CALLER node (nodeElement names it; the worker resolves the caller instance as this instance's parent) and never cancels the live job. The cell returns only once the work SLA has elapsed since activation (agentSlaExpired = true, with agentSlaReason); the caller owns the agent task (its per-node job type and repo-spec header), the queue-wait capacity alert, the expiry boundary and every escalation. The caller's agent completion terminates its work scope, which cancels this child. The caller also maps nodeElement (its agent element id), jobType and nodeTimeout, which only the pr.agent-sla-check worker reads, so they are not part of the start envelope.</bpmn:documentation>
     <bpmn:extensionElements>
+      <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
         <nano:shape id="AgentWorkSlaStartIn" name="Agent work-SLA cell — start input">
           <nano:extend name="slaCheckEvery" type="string" />

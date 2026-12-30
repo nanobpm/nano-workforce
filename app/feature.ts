@@ -36,6 +36,7 @@ import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
+import { NORMAL_PRIORITY, recordRunPriority, resolvePriority } from "./priority.ts";
 import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
@@ -849,6 +850,8 @@ export { resetFeatureLaunchLocksForRestart, withFeatureLaunchLock };
 export interface StartFeatureOptions {
   /** Issue #1189: who submitted the run and who owns its escalations (from the verified caller). */
   ownership?: EscalationOwnership;
+  /** Issue #2053: the priority given at the door; absent = the issue's priority label. */
+  priority?: number;
   prefetched?: { title: string | null; labels: string[] };
   timings?: StartTimings;
   /** Issue #1409: the epic this run joins (a follow-up dispatched from an epic's run). */
@@ -889,7 +892,7 @@ export function startFeature(
         (await timePhase(opts.timings, "githubReads", async () => {
           const [title, labels] = await Promise.all([
             fetchIssueTitle(parsed.repo, parsed.number, token),
-            agentSlaOverride ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
+            agentSlaOverride && opts.priority !== undefined ? Promise.resolve<string[]>([]) : fetchIssueLabels(parsed.repo, parsed.number, token),
           ]);
           return { title, labels };
         }));
@@ -1179,14 +1182,14 @@ async function startFeatureSerialized(
   // Per-run agent SLA (issue #1160): explicit > issue size label > global default, resolved through the
   // ONE resolver. Validated BEFORE any write so an invalid/over-cap request never leaves a half-started
   // row. The label read is best-effort (no labels ⇒ the default), like the title fetch below.
-  const agentSla = resolveAgentSla({
-    explicit: agentSlaOverride,
-    labels: agentSlaOverride
+  const labels =
+    agentSlaOverride && opts.priority !== undefined
       ? []
       : opts.prefetched
         ? opts.prefetched.labels
-        : await timePhase(opts.timings, "githubReads", () => fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? "")),
-  });
+        : await timePhase(opts.timings, "githubReads", () => fetchIssueLabels(parsed.repo, parsed.number, process.env.GITHUB_TOKEN ?? ""));
+  const agentSla = resolveAgentSla({ explicit: agentSlaOverride, labels });
+  const priority = resolvePriority(opts.priority, labels) ?? NORMAL_PRIORITY;
   const implementSla = agentSlaForJobType(agentSla, "senior:feature");
   const ts = now();
   // Human-readable identity for the feature grids (issue #248): fetch the issue title best-effort
@@ -1373,6 +1376,8 @@ async function startFeatureSerialized(
     // Per-run override (issue #1160): the resolved budget (explicit > size label > default); its source
     // is persisted on `run_agent_sla` (shown on the feature page, named in the SLA escalation).
     agentSlaTimeout: agentSla.timeout,
+    // Issue #2053: every job of the run, and of the processes it calls, takes this as its job priority.
+    priority: priority.priority,
     agentSlaSource: agentSla.source,
     // Issue #1336: the implement job (`senior:feature`) gets its own per-type budget (default PT6H)
     // unless the run's budget is explicit or label-driven. feature.bpmn maps it into the
@@ -1422,6 +1427,7 @@ async function startFeatureSerialized(
     ...requireRepoEnvelopeVars(parsed.repo, base, null, null, prePrBranch),
   };
   await recordRunAgentSla(data, parsed.planKey, agentSla, implementSla);
+  await recordRunPriority(data, parsed.planKey, priority);
   // Issue #1940: attribution is persisted (or cleared) BEFORE the instance exists, then bound to it.
   await persistSubmitterBeforeLaunch(data, { kind: "feature", subjectKey: parsed.planKey }, opts.ownership, parsed.repo);
   const { processInstanceKey } = await timePhase(opts.timings, "engineCreate", () =>

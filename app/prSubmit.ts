@@ -22,6 +22,7 @@ import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
+import { DEFAULT_PRIORITY, getRunPriority, inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority } from "./priority.ts";
 import { enqueueOverlapBodyRefresh, overlapEdgesClosingCycle, refreshOverlapBodies, reverseRetiredOverlapEdges } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { adoptionSnapshotOf, hydrateLegacyMergePolicy, persistedMaxRounds, readLegacyMaxRounds, readMergePolicyVars, worldRestoreSha } from "./prProjection.ts";
@@ -468,6 +469,8 @@ export async function submitPr(
   clearRelease = true,
   /** Issue #1189: the submitter and escalation owner from the verified caller (operator doors only). */
   ownership: EscalationOwnership | null = null,
+  /** Issue #2053: the door's priority (given, or from the PR's label); null inherits the originating run's. */
+  priorityArg: RunPriority | null = null,
 ) {
   // Per-repo admission mutex (PR #1331): held across the check-and-insert/reopen so the lock
   // reconciler can never grant between this admission being decided and being recorded.
@@ -498,7 +501,7 @@ export async function submitPr(
       // Issue #1940: the ONE repository-authorization check at PR enrollment, before anything is written.
       const refusal = enrollmentRepoRefusal(owner, parsed.prKey, parsed.repo);
       if (refusal !== null) throw new EnrollmentUnauthorizedError(refusal);
-      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner);
+      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner, priorityArg);
       const ownerKey = "processKey" in result && typeof result.processKey === "string" && result.processKey !== "" ? result.processKey : null;
       const startedKey = "alreadyRunning" in result && result.alreadyRunning === true ? null : ownerKey;
       if (continuation && ownership == null) {
@@ -545,6 +548,7 @@ async function submitPrCritical(
   agentSlaArg: ResolvedAgentSla | null = null,
   releaseHold = false,
   ownership: EscalationOwnership | null = null,
+  priorityArg: RunPriority | null = null,
 ) {
   // Merge intent (issue #916): `autoMerge` is the CANONICAL positive form end to end — the same name
   // the feature/convergence-loop/plan-fanout doors accept. The legacy inverted `convergeOnly`
@@ -1022,6 +1026,13 @@ async function submitPrCritical(
     (isContinuation ? ((await getRunAgentSla(data, parsed.prKey)) ?? inheritedSla) : inheritedSla) ??
     { timeout: AGENT_SLA_TIMEOUT, source: "default" };
   await recordRunAgentSla(data, parsed.prKey, agentSla);
+  // Issue #2053: the priority follows the same rule as the SLA.
+  const priority: RunPriority =
+    priorityArg ??
+    (isContinuation ? await getRunPriority(data, parsed.prKey) : null) ??
+    (await inheritedPriority(data, effectiveRoot !== parsed.prKey ? effectiveRoot : null)) ??
+    NORMAL_PRIORITY;
+  await recordRunPriority(data, parsed.prKey, priority);
   const conflict = await timeStep("conflict-strategy", () => conflictStrategyVars(parsed.repo, baseRef));
   const seeded = {
     repo: parsed.repo,
@@ -1039,6 +1050,7 @@ async function submitPrCritical(
     // from the same per-run value via `startMerge`, ARE bounded today.)
     agentSlaTimeout: agentSla.timeout,
     agentSlaSource: agentSla.source,
+    priority: priority.priority,
     // Bounded agent auto-ack (issue #796): the convergence loop re-dispatches the review-round
     // agent up to `ackRetryMax` times to ack suppressed advisories when the converge-gate blocks
     // solely on unacked ones, before escalating to a human. `ackRetryRound` counts those passes.
@@ -1527,6 +1539,8 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
   return {
     pr,
     create: async (createTag?: string) => {
+      // Read at creation, so a change made while the merge was prepared still counts.
+      const priority = (await getRunPriority(data, pr.prKey))?.priority ?? DEFAULT_PRIORITY;
       const createRow = await prs(data).get(pr.prKey);
       const rootRequestKey = createRow?.root_request_key ?? fallbackRootRequestKey;
       const runToken = createRow?.abandon_token ?? prepToken;
@@ -1555,6 +1569,7 @@ export async function prepareMergeStart(data: DataLayer, engine: EngineClient, p
       mergeRetryMax: MAX_MERGE_RETRIES,
       agentSlaTimeout: agentSla.timeout,
       agentSlaSource: agentSla.source,
+      priority,
       landedWaitTimeout: MERGE_LANDED_WAIT_TIMEOUT,
       mergeableWaitTimeout: MERGEABLE_WAIT_TIMEOUT,
       depsWaitTimeout: DEPS_WAIT_TIMEOUT,

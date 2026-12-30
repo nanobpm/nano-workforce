@@ -1,8 +1,8 @@
 // The per-repo limit on PRs in flight (issue #2052), set by the merge protocol's `prLimit`.
 //
 // A start that will open a PR (a feature run, a plan wave, a graph feature step) asks for a slot at the
-// `pr-slot-gate` process BEFORE it takes the repo lock. Over the limit it is held, in FIFO order, until a
-// PR merges or closes. Only starts ask: fixes, reviews and merges of open PRs never pass the gate.
+// `pr-slot-gate` process BEFORE it takes the repo lock. Over the limit it is held until a PR merges or closes.
+// Held starts go by priority, then by age (issue #2053). Only starts ask: fixes, reviews and merges of open PRs never pass the gate.
 //
 // In use = the active tracked PRs + the granted starts whose PR is not tracked yet + the opened plan
 // slices not tracked yet. An optional second limit holds starts while too many CI runs are queued; when
@@ -12,6 +12,7 @@ import { effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
 import { fetchQueuedCiRuns } from "./github.ts";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { loadMergeProtocolChecked, type PrLimit } from "./mergeProtocol.ts";
+import { agedPriority, DEFAULT_PRIORITY } from "./priority.ts";
 import { graphRunKeyOfLock, normaliseRepo, planKeyOfLockRunKey } from "./repoLockStore.ts";
 import { serialTx } from "./serialTx.ts";
 
@@ -32,6 +33,12 @@ export interface PrSlotRow {
   started_by: string | null;
   requested_at: string;
   updated_at: string;
+}
+
+/** A held start with its run's priority, and that priority raised by the time it has waited. */
+export interface HeldPrSlot extends PrSlotRow {
+  priority: number;
+  effectivePriority: number;
 }
 
 interface SlotTx {
@@ -61,7 +68,7 @@ export interface SlotDecision {
   reason: string | null;
 }
 
-/** Pure: decide every held start, oldest first. A start that can't go blocks the ones behind it. The one
+/** Pure: decide every held start, in the given order. A start that can't go blocks the ones behind it. The one
  *  exception avoids a deadlock: a run that holds the repo lock neither counts nor waits behind work that
  *  is itself queued on that lock. `queuedCi` null = unreadable, so only the PR limit applies. */
 export function planSlots(held: readonly HeldSlot[], used: readonly SlotUse[], limit: PrLimit, queuedCi: number | null): SlotDecision[] {
@@ -165,6 +172,18 @@ async function isSettled(q: SlotTx, row: PrSlotRow, now: Date): Promise<boolean>
   return !run.active || run.status === "awaiting_operator";
 }
 
+/** Issue #2053: held starts by priority (raised by how long they have waited), then oldest first. */
+async function orderHeld(q: Pick<SlotTx, "query">, rows: readonly PrSlotRow[], now: Date): Promise<HeldPrSlot[]> {
+  const out: HeldPrSlot[] = [];
+  for (const row of rows) {
+    const [p] = await q.query(`SELECT priority FROM run_priorities WHERE subject_key = ?`, [slotOwner(row.run_key).key]);
+    const priority = p ? Number(p.priority) : DEFAULT_PRIORITY;
+    out.push({ ...row, priority, effectivePriority: agedPriority(priority, Date.parse(row.requested_at), now.getTime()) });
+  }
+  // `rows` is oldest first and the sort is stable, so equal priorities keep their age order.
+  return out.sort((a, b) => b.effectivePriority - a.effectivePriority);
+}
+
 /** Drop settled rows, then read who uses a slot and which starts are held. */
 async function readUse(q: SlotTx, repo: string, now: Date): Promise<{ held: HeldSlot[]; used: SlotUse[]; rows: PrSlotRow[] }> {
   const rows: PrSlotRow[] = [];
@@ -190,7 +209,7 @@ async function readUse(q: SlotTx, repo: string, now: Date): Promise<{ held: Held
   );
   return {
     rows,
-    held: rows.filter((r) => r.state === "held").map((r) => ({ runKey: r.run_key, want: r.want, holdsLock: r.process_key != null && holders.has(r.process_key) })),
+    held: (await orderHeld(q, rows.filter((r) => r.state === "held"), now)).map((r) => ({ runKey: r.run_key, want: r.want, holdsLock: r.process_key != null && holders.has(r.process_key) })),
     used: [
       ...[...open, ...slices].map((r) => ({ key: String(r.pr_key), count: 1, lockQueued: queued.some((l) => l.run_key === r.pr_key) })),
       // A replaced instance's queued lock says nothing about its replacement's slot.
@@ -328,7 +347,11 @@ export async function startHeldSlot(data: DataLayer, engine: Pick<EngineClient, 
   return started;
 }
 
-/** The held starts, oldest first per repo. */
-export async function heldPrSlots(data: DataLayer): Promise<PrSlotRow[]> {
-  return (await data.open().query(`SELECT * FROM pr_slots WHERE state = 'held' ORDER BY repo, id`)).map(slotRow);
+/** The held starts per repo, in the order they will start. */
+export async function heldPrSlots(data: DataLayer, now: Date = new Date()): Promise<HeldPrSlot[]> {
+  const db = data.open();
+  const rows = (await db.query(`SELECT * FROM pr_slots WHERE state = 'held' ORDER BY repo, id`)).map(slotRow);
+  const out: HeldPrSlot[] = [];
+  for (const repo of new Set(rows.map((r) => r.repo))) out.push(...(await orderHeld(db, rows.filter((r) => r.repo === repo), now)));
+  return out;
 }

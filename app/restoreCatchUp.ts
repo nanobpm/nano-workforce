@@ -26,6 +26,7 @@ import { featureEscalations, featureRuns, recordFeatureEscalation, snapshotPrior
 import { freezeFollowUpPolicyOntoPr, recordPriorRunPr } from "./followUpPolicy.ts";
 import { classifyPrLiveness, fetchPrState } from "./github.ts";
 import { activeStatusesFor, baseStatusFieldFor, engineBackedBindings, keyFieldFor, trackingBindingFor } from "./instanceTracking.ts";
+import { getRunPriority, isPriority, recordRunPriority } from "./priority.ts";
 import { parseDependsOn, parsePr } from "./prParse.ts";
 import { canonicalPrUrl, prs } from "./prSubmit.ts";
 import { armReadinessWait } from "./readinessWait.ts";
@@ -231,6 +232,11 @@ class CatchUp {
     const sla = (timeout: string | null, source: unknown) => (timeout === null ? null : { timeout, source: asSource(text(source) ?? "default") });
     const run = sla(text(vars.agentSlaTimeout), vars.agentSlaSource);
     if (run !== null) await recordRunAgentSla(this.deps.data, subject, run, sla(text(vars.implementAgentSlaTimeout), vars.implementAgentSlaSource));
+    // The live run has the value in force; a stored source still tells where it came from.
+    if (isPriority(vars.priority)) {
+      const source = (await getRunPriority(this.deps.data, subject))?.source ?? "explicit";
+      await recordRunPriority(this.deps.data, subject, { priority: vars.priority, source });
+    }
     // A merge loop does not carry the next one.
     if (typeof vars.autoResolveEscalations !== "boolean") return;
     // Without a source it counts as the operator's explicit choice, which nothing overrides.
