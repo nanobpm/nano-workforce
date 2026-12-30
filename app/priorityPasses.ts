@@ -4,7 +4,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { type EngineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { activeStatusesFor, keyFieldFor, trackingTargetFor } from "./instanceTracking.ts";
-import { agedPriority, getRunPriority, recordRunPriority } from "./priority.ts";
+import { agedPriority, getRunPriority, recordRunPriority, runStartsOf, runStartsStamp } from "./priority.ts";
 import { serialSection } from "./serialTx.ts";
 
 export interface EngineAccess {
@@ -32,6 +32,8 @@ function exclusively<T>(fn: () => Promise<T>): Promise<T> {
 
 /** How long one change may take in the engine, counted from its turn. */
 const CHANGE_TIMEOUT_MS = 60_000;
+/** The part of that time a change may wait for starts of its runs that are still going on. */
+const START_WAIT_MS = 30_000;
 
 async function send(engine: EngineAccess, method: string, path: string, body: unknown): Promise<Response> {
   return await fetch(`${engine.base}${path}`, {
@@ -106,21 +108,44 @@ async function inheritors(data: DataLayer, key: string): Promise<string[]> {
     [key, key, key],
   );
   const out: string[] = [];
-  for (const { k } of rows) if ((await getRunPriority(data, k))?.source === "inherited") out.push(k);
+  for (const { k } of rows) {
+    const own = await getRunPriority(data, k);
+    // No row: the run started before priorities were stored, so it has none of its own.
+    if (!own || own.source === "inherited") out.push(k);
+  }
   return out;
 }
 
 /** Change a run's priority: the stored value, its live instances' variables and their waiting jobs.
  *  Null when no run has this key. */
-export function changeRunPriority(data: DataLayer, access: Omit<EngineAccess, "signal">, key: string, priority: number): Promise<PriorityChange | null> {
+export function changeRunPriority(data: DataLayer, access: Omit<EngineAccess, "signal">, key: string, priority: number, startWaitMs = START_WAIT_MS): Promise<PriorityChange | null> {
   return exclusively(async () => {
-    const stored = await serialSection(() => storePriority(data, key, priority));
-    if (!stored) return null;
     const engine = { ...access, signal: AbortSignal.timeout(CHANGE_TIMEOUT_MS) };
-    const change: PriorityChange = { keys: stored.keys, instances: 0, jobs: 0, complete: true };
+    const stored = await storeAroundStarts(data, key, priority, startWaitMs);
+    if (!stored) return null;
+    const change: PriorityChange = { keys: stored.keys, instances: 0, jobs: 0, complete: stored.settled };
     for (const root of stored.roots) await applyToTree(engine, root, priority, change);
     return change;
   });
+}
+
+/** Store the priority when no start of these runs is going on: such a start may have read the old value, and
+ *  its instance can't be found yet. It is stored before the wait too, so later starts read the new value, and
+ *  again after it, because the start wrote its own. `settled` is false when a start outlasts the wait. */
+async function storeAroundStarts(data: DataLayer, key: string, priority: number, waitMs: number) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const stamp = runStartsStamp();
+    const stored = await serialSection(() => storePriority(data, key, priority));
+    if (!stored) return null;
+    const starts = runStartsOf(stored.keys);
+    if (starts.length === 0 && runStartsStamp() === stamp) return { ...stored, settled: true };
+    const left = deadline - Date.now();
+    if (left <= 0) return { ...stored, settled: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(starts), new Promise((r) => (timer = setTimeout(r, left)))]);
+    clearTimeout(timer);
+  }
 }
 
 /** Store the priority for the run and its inheritors, and find their live instances. Null when no run has

@@ -21,7 +21,7 @@ import { previewIssueIntent } from "./issueIntentGraph.ts";
 import { parseIssue } from "./issueParse.ts";
 import { loadMergeProtocolChecked } from "./mergeProtocol.ts";
 import { DEFAULT_OVERLAP_POLICY, type OverlapPolicy } from "./overlapPolicy.ts";
-import { DEFAULT_PRIORITY, parsePriority, priorityFromLabels, type RunPriority, recordRunPriority } from "./priority.ts";
+import { DEFAULT_PRIORITY, parsePriority, priorityFromLabels, type RunPriority, recordRunPriority, withRunStart } from "./priority.ts";
 import { repoEnvelopeVars } from "./repoEnvelope.ts";
 import { serialSection } from "./serialTx.ts";
 
@@ -326,6 +326,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
   const labelled = issues.map((i) => priorityFromLabels(i.labels));
   const urgent = Math.max(...labelled.map((p) => p ?? DEFAULT_PRIORITY));
   const priority: RunPriority = given.priority !== undefined ? { priority: given.priority, source: "explicit" } : { priority: urgent, source: labelled.every((p) => p === null) ? "default" : "label" };
+  return await withRunStart([runId], async () => {
   await recordRunPriority(deps.data, runId, priority);
   await serialSection(() => batchRuns(deps.data).insert({
     run_id: runId,
@@ -365,6 +366,7 @@ export async function startBatch(deps: StartBatchDeps, req: BatchRequest): Promi
     await failBatch(deps.data, runId, `could not start the planning process: ${err instanceof Error ? err.message : String(err)}`);
     throw err;
   }
+  });
 }
 
 /** Issue #2053: record that run `runKey` launches this staged revision, and return the batch that staged it.

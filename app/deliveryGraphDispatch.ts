@@ -38,7 +38,7 @@ import {
 import type { DeliveryRunTimeouts } from "./deliveryRunner.ts";
 import { deliveryGraphDigest, freshBranchScope, runDeliveryGraph } from "./deliveryRunner.ts";
 import type { EffectiveSettings } from "./effectiveSettings.ts";
-import { inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority, resolvePriority } from "./priority.ts";
+import { inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority, resolvePriority, withRunStart } from "./priority.ts";
 import { releaseGraphRunLocksConfirmed } from "./repoLockStore.ts";
 
 export { freshBranchScope };
@@ -396,12 +396,12 @@ export async function dispatchDeliveryGraphRun(
     batchRunId = o.batchRunId ?? null;
   };
   try {
-    return await launchClaimed();
+    return await withRunStart([runKey], launchClaimed);
   } finally {
     if (options.launchFence && !launchSucceeded) await options.launchFence.release();
   }
 
-  async function launchClaimed(): Promise<DispatchDeliveryGraphResult> {
+  async function launchClaimed(alsoFrom: (key: string) => void): Promise<DispatchDeliveryGraphResult> {
   // On ANY post-claim failure — the identity/patch persistence just below OR the launch further down —
   // flip the claimed row to `failed` so no null-process_key `running` row is ever stranded and later
   // dispatches never short-circuit onto a phantom run.
@@ -467,6 +467,7 @@ export async function dispatchDeliveryGraphRun(
   }
   try {
     await runBeforeLaunch();
+    if (batchRunId) alsoFrom(batchRunId);
   } catch (err) {
     // Fail the claim (never strand a `running` null-key row); the finally releases the approval fence.
     await markClaimFailed();

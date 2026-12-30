@@ -11,7 +11,7 @@ import { type EngineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { featureRunsTracking } from "./feature.ts";
 import { coalesceTitle, ensurePromotionPr, fetchDefaultBranch } from "./github.ts";
 import { capabilityGates, inboundPlanDeps, plans, planTaskNeeds, planTasks } from "./plan.ts";
-import { inheritedPriority } from "./priority.ts";
+import { inheritedPriority, withRunStart } from "./priority.ts";
 import { derivePromotionState, isEpicIntegrationBranch, isPromotable, promotionPrBody, promotionPrTitle } from "./promotion.ts";
 import { parsePr } from "./prParse.ts";
 import { prsTracking, submitPr } from "./prSubmit.ts";
@@ -571,7 +571,7 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
           // Thread the epic's escalation-steward opt-in (issue #889 review) so a re-enrolled
           // promotion PR inherits the parent epic's enrolment rather than dropping to the `false`
           // default (which would also overwrite a previously persisted opt-in with 0).
-          if (parsed) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1, undefined, null, null, null, null, false, true, null, await inheritedPriority(data, plan.plan_key));
+          if (parsed) await withRunStart([plan.plan_key], async () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1, undefined, null, null, null, null, false, true, null, await inheritedPriority(data, plan.plan_key)));
         }
         continue;
       }
@@ -610,7 +610,7 @@ export async function pollPromotion(data: DataLayer, engine: EngineClient, token
       const parsed = parsePr(promotionPrKey);
       // Thread the epic's escalation-steward opt-in (issue #889 review) so the freshly opened
       // promotion PR is enrolled with the parent epic's enrolment, not the `false` default.
-      if (parsed) await submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1, undefined, null, null, null, null, false, true, null, await inheritedPriority(data, plan.plan_key));
+      if (parsed) await withRunStart([plan.plan_key], async () => submitPr(data, engine, parsed, [], MAX_ROUNDS, false, null, false, plan.auto_resolve_escalations === 1, undefined, null, null, null, null, false, true, null, await inheritedPriority(data, plan.plan_key)));
       console.log(
         `[poller] promotion PR ${result.created ? "opened" : "reused"} ${promotionPrKey} (${base} -> ${target})`,
       );

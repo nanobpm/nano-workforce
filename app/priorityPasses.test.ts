@@ -6,7 +6,11 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import { getRunPriority, PRIORITY_AGE_STEP_MS, recordRunPriority } from "./priority.ts";
+import { withGithubOff } from "../test/serviceHarness.ts";
+import { startFeature } from "./feature.ts";
+import { startPlan } from "./plan.ts";
+import { startMerge, submitPr } from "./prSubmit.ts";
+import { getRunPriority, inheritedPriority, PRIORITY_AGE_STEP_MS, recordRunPriority, withRunStart } from "./priority.ts";
 import { ageWaitingJobs, changeRunPriority, type WaitingJob } from "./priorityPasses.ts";
 
 const HOUR = 3_600_000;
@@ -208,4 +212,75 @@ test("an operator changes a running run: its nested instances, waiting jobs and 
     await app.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const issue = (n: number) => ({ repo: "o/r", number: n, url: `https://github.com/o/r/issues/${n}`, planKey: `o/r#${n}` });
+const pr = { repo: "o/r", number: 2, url: "https://github.com/o/r/pull/2", prKey: "o/r#2" };
+type Data = Parameters<typeof changeRunPriority>[0];
+type StartEngine = Parameters<typeof submitPr>[1];
+const STARTS: { name: string; change: string; start: (data: Data, engine: StartEngine) => Promise<unknown>; before?: (data: Data, engine: StartEngine) => Promise<unknown> }[] = [
+  { name: "a feature", change: "o/r#5", start: (d, e) => startFeature(d, e, issue(5), "main", true, true) },
+  { name: "an epic", change: "o/r#7", start: (d, e) => startPlan(d, e, issue(7), "main") },
+  { name: "a PR run that inherits from the changed feature", change: "o/r#1", start: (d, e) => submitPr(d, e, pr, [], 20, false, "o/r#1") },
+  { name: "a merge handoff", change: "o/r#2", before: (d, e) => submitPr(d, e, pr, [], 20, false, "o/r#1"), start: (d, e) => startMerge(d, e, { ...pr, round: 1 }) },
+];
+for (const s of STARTS) {
+  test(`a change made while the engine creates ${s.name} reaches the new instance`, async () => {
+    await withGithubOff(() => withFeature(async (data) => {
+      const e = fakeEngine([]);
+      let pending: ReturnType<typeof changeRunPriority> | undefined;
+      let racing = false;
+      let n = 0;
+      const seeded: unknown[] = [];
+      // biome-ignore lint/suspicious/noExplicitAny: only the calls a start makes
+      const starter: any = {
+        createInstance: async (req: { variables?: Record<string, unknown> }) => {
+          if (racing) {
+            seeded.push(req.variables?.priority);
+            pending = changeRunPriority(data, engine, s.change, 2);
+            // Time for a change that doesn't wait to finish against the old instances.
+            await Promise.race([pending, new Promise((r) => setTimeout(r, 100))]);
+          }
+          return { processInstanceKey: `NEW-${++n}` };
+        },
+        cancelInstance: async () => {},
+      };
+      await withFetch(e.fetch, async () => {
+        await s.before?.(data, starter);
+        racing = true;
+        await s.start(data, starter);
+        const change = await pending;
+        assertEquals([seeded, change?.complete, e.variables[`NEW-${n}`]], [[0], true, 2]);
+      });
+      assertEquals((await getRunPriority(data, s.change))?.priority, 2);
+    }));
+  });
+}
+
+test("a change that outlasts its wait for a start is stored, and reported as incomplete", async () => {
+  await withFeature(async (data) => {
+    const e = fakeEngine([]);
+    let finish = () => {};
+    const start = withRunStart(["o/r#1"], () => new Promise<void>((r) => (finish = r)));
+    const change = await withFetch(e.fetch, () => changeRunPriority(data, engine, "o/r#1", 2, 20));
+    assertEquals([change?.complete, e.variables.F, (await getRunPriority(data, "o/r#1"))?.priority], [false, 2, 2]);
+    finish();
+    await start;
+  });
+});
+
+test("a PR opened by a run without a stored priority inherits 0 and follows later changes", async () => {
+  await withGithubOff(() => withFeature(async (data) => {
+    assertEquals(await inheritedPriority(data, null), null);
+    // biome-ignore lint/suspicious/noExplicitAny: only the call a start makes
+    const starter: any = { createInstance: async () => ({ processInstanceKey: "P" }) };
+    await submitPr(data, starter, pr, [], 20, false, "o/r#1");
+    assertEquals(await getRunPriority(data, "o/r#2"), { priority: 0, source: "inherited" });
+    // A PR that was itself running at the upgrade has no row either.
+    const t = "2026-01-01T00:00:00.000Z";
+    data.source().db.run(`INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, root_request_key, created_at, updated_at) VALUES ('o/r#3', 'o/r', 3, 'u', 'converging', 'Q', 'o/r#1', ?, ?)`, [t, t]);
+    const e = fakeEngine([]);
+    const change = await withFetch(e.fetch, () => changeRunPriority(data, engine, "o/r#1", 2));
+    assertEquals([change?.keys.sort(), e.variables], [["o/r#1", "o/r#2", "o/r#3"], { F: 2, P: 2, Q: 2 }]);
+  }));
 });

@@ -1295,7 +1295,7 @@ each escalation names the limit that fired:
   anything else is a `400`. Absent, the issue's or PR's priority label decides, on the batch scheduler's scale
   (`priorityLabelRank`): `p0`/critical 2, `p1`/high 1, `p2`/medium 0, `p3`/low -1. A batch takes the most
   urgent label among its issues, and its graph's run takes the batch's: `batch_graphs` links the staged revision
-  to its batch. Without a label, a PR inherits the priority of the run that opened it; otherwise it is 0. `app/priority.ts` owns the
+  to its batch. Without a label, a PR inherits the priority of the run that opened it (0 when that run has none stored) and follows its later changes; otherwise it is 0. `app/priority.ts` owns the
   levels, the validation and the store (`run_priorities`, migration 312; no row means 0).
   - Every process model, and every compiled graph, has a process-wide `zeebe:jobPriorityDefinition` that
     reads the `priority` variable. Absent or null reads as 0, so runs started before this keep going without
@@ -1309,7 +1309,9 @@ each escalation names the limit that fired:
     running work, or speed up GitHub's CI queue.
   - `nwf priority set <key> <priority>` changes a running run: the stored value, its live instances' variable,
     their open jobs, and the runs that inherited it. It is audited, and it answers `502` when the engine
-    missed a part; repeating it is safe. Changes and aging run one at a time, so the store and the engine agree. `/status` shows each run's priority.
+    missed a part; repeating it is safe. Changes and aging run one at a time, so the store and the engine agree. A change also
+    waits (up to 30 s) for starts of these runs that are still going on (`withRunStart`), because their instance
+    can't be found until its key is stored; a start that takes longer makes it a `502`. `/status` shows each run's priority.
 - **Pre-seeded, not yet bounded:** the convergence-loop (`review-round` / `adversarial-review` /
   `classify-scope`) and plan-fanout (`plan` / `review-plan`) agent tasks sit on a back-edge loop
   whose boundary the auto-layouter cannot yet route (#867), so their SLA boundaries are

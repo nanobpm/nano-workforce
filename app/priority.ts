@@ -86,10 +86,50 @@ export async function getRunPriority(data: DataLayer, subjectKey: string | null 
   return row ? { priority: row.priority, source: SOURCES.find((s) => s === row.source) ?? "explicit" } : null;
 }
 
-/** The priority a run takes from the run it came from. */
+/** The priority a run takes from the run it came from, or null when it came from none. An originating run
+ *  without a row (started before #2053) has the normal priority: the new run still inherits it, so a later
+ *  change of that run reaches it. */
 export async function inheritedPriority(data: DataLayer, from: string | null | undefined): Promise<RunPriority | null> {
-  const parent = await getRunPriority(data, from);
-  return parent && { priority: parent.priority, source: "inherited" };
+  if (!from) return null;
+  return { priority: (await getRunPriority(data, from))?.priority ?? DEFAULT_PRIORITY, source: "inherited" };
+}
+
+interface RunStart {
+  keys: Set<string>;
+  settled: Promise<void>;
+}
+const runStarts = new Set<RunStart>();
+let runStartChanges = 0;
+
+/** Every start of a run goes through here, from the read of its priority to the write of its instance key.
+ *  Until that write no priority change can find the new instance, so a change waits for the start instead
+ *  (`changeRunPriority`). `keys` are the run's own key and the run it inherits from; `alsoFrom` adds one
+ *  found later, before its priority is read. A start never waits for a change, so the two can't deadlock. */
+export async function withRunStart<T>(keys: readonly (string | null | undefined)[], fn: (alsoFrom: (key: string) => void) => Promise<T>): Promise<T> {
+  let settle = () => {};
+  const start: RunStart = { keys: new Set(keys.filter((k) => !!k).map(String)), settled: new Promise((r) => (settle = r)) };
+  runStarts.add(start);
+  runStartChanges++;
+  try {
+    return await fn((key) => {
+      start.keys.add(key);
+      runStartChanges++;
+    });
+  } finally {
+    runStarts.delete(start);
+    runStartChanges++;
+    settle();
+  }
+}
+
+/** The starts going on for any of `keys`. */
+export function runStartsOf(keys: readonly string[]): Promise<void>[] {
+  return [...runStarts].filter((s) => keys.some((k) => s.keys.has(k))).map((s) => s.settled);
+}
+
+/** Moves whenever a start begins, ends or gains a key: equal before and after a read means none did meanwhile. */
+export function runStartsStamp(): number {
+  return runStartChanges;
 }
 
 /** Every stored priority in one read, for the status list. */

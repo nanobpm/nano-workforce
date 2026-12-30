@@ -22,7 +22,7 @@ import { withMergePolicyLock } from "./mergePolicyLock.ts";
 import { lookupMissingPr } from "./missingPr.ts";
 import { clearPrRelease, shouldClearReleaseOnSubmit } from "./orphanPrSweep.ts";
 import { detectOverlapsOnSubmit, enrollingByRepo, laneSerialisedPairs, NeedDependencyLocks, withOverlapLock, withPrSubmitLock, withRewriteLocks } from "./overlapOrdering.ts";
-import { DEFAULT_PRIORITY, getRunPriority, inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority } from "./priority.ts";
+import { DEFAULT_PRIORITY, getRunPriority, inheritedPriority, NORMAL_PRIORITY, type RunPriority, recordRunPriority, withRunStart } from "./priority.ts";
 import { enqueueOverlapBodyRefresh, overlapEdgesClosingCycle, refreshOverlapBodies, reverseRetiredOverlapEdges } from "./prOverlap.ts";
 import { type ParsedPr, parsePr } from "./prParse.ts";
 import { adoptionSnapshotOf, hydrateLegacyMergePolicy, persistedMaxRounds, readLegacyMaxRounds, readMergePolicyVars, worldRestoreSha } from "./prProjection.ts";
@@ -501,7 +501,8 @@ export async function submitPr(
       // Issue #1940: the ONE repository-authorization check at PR enrollment, before anything is written.
       const refusal = enrollmentRepoRefusal(owner, parsed.prKey, parsed.repo);
       if (refusal !== null) throw new EnrollmentUnauthorizedError(refusal);
-      const result = await submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner, priorityArg);
+      const root = rootRequestKey ?? (await prs(data).get(parsed.prKey))?.root_request_key;
+      const result = await withRunStart([parsed.prKey, root], () => submitPrCritical(data, engine, parsed, dependsOn, maxRoundsArg, convergeOnly, rootRequestKey, humanApproval, autoResolveEscalations, autoMerge, handoffFrom, headShaOverride, customInstructions, agentSla, releaseHold, owner, priorityArg));
       const ownerKey = "processKey" in result && typeof result.processKey === "string" && result.processKey !== "" ? result.processKey : null;
       const startedKey = "alreadyRunning" in result && result.alreadyRunning === true ? null : ownerKey;
       if (continuation && ownership == null) {
@@ -1701,7 +1702,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
     const row = await prs(data).get(pr.prKey);
     return [pr.prKey, row?.process_key != null ? String(row.process_key) : null];
   };
-  return withRepoLocksOf(data, pr.repo, affectedKeys, async () => {
+  return withRepoLocksOf(data, pr.repo, affectedKeys, () => withRunStart([pr.prKey], async () => {
   // An earlier attempt's successor whose rollback-cancel failed is durably pending retirement (PR #1613
   // review): never create ANOTHER instance until the poller confirms that one is gone.
   const pendingRow = await prs(data).get(pr.prKey);
@@ -1805,7 +1806,7 @@ async function commitMergeStart(data: DataLayer, engine: EngineClient, prep: Mer
   // Issue #1189: the attribution follows the PR's live owner across the handoff (the same submission).
   if (processInstanceKey != null) await rebindSubmitter(data, { kind: "pr", subjectKey: pr.prKey, processKey: predecessorKey }, String(processInstanceKey));
   return { prKey: pr.prKey, mergeProcessKey: processInstanceKey };
-  }, "merge-handoff");
+  }), "merge-handoff");
 }
 
 /** The effective merge policy for a PR run, surfaced on every `/status` row (issue #916). */

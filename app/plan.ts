@@ -39,7 +39,7 @@ import { bindSubmitterProcess, DEFAULT_ESCALATION_GROUP, type EscalationOwnershi
 import { derivedTrackingTable } from "./instanceTracking.ts";
 import { type ParsedIssue, parseIssue } from "./issueParse.ts";
 import { clearExclusions } from "./mergeExclusion.ts";
-import { NORMAL_PRIORITY, recordRunPriority, resolvePriority } from "./priority.ts";
+import { NORMAL_PRIORITY, recordRunPriority, resolvePriority, withRunStart } from "./priority.ts";
 import type { ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
@@ -1000,7 +1000,7 @@ export function canonicalProbeTimeout(raw: string): string {
 export function startPlan(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions = {}) {
   // Serialised on the issue's (lower-cased) launch lock — the same lock automated delivered-issue settlement
   // holds across its ownership check and closure (#1527), so an epic can never be admitted in between.
-  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () => startPlanSerialized(data, engine, parsed, baseBranch, opts));
+  return withFeatureLaunchLock(parsed.planKey.toLowerCase(), () => withRunStart([parsed.planKey], () => startPlanSerialized(data, engine, parsed, baseBranch, opts)));
 }
 
 async function startPlanSerialized(data: DataLayer, engine: EngineClient, parsed: ParsedIssue, baseBranch: string, opts: StartPlanOptions) {

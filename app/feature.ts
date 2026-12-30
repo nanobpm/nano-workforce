@@ -36,7 +36,7 @@ import { CLAIM_WAIT_TIMEOUT } from "./issueClaim.ts";
 import { parseIssue } from "./issueParse.ts";
 import { issueReadCommand } from "./operatorFeedback.ts";
 import { ESCALATION_SLA_TIMEOUT, normalizeBaseBranch, type ParsedIssue, renderBaseBranchBrief } from "./plan.ts";
-import { NORMAL_PRIORITY, recordRunPriority, resolvePriority } from "./priority.ts";
+import { NORMAL_PRIORITY, recordRunPriority, resolvePriority, withRunStart } from "./priority.ts";
 import { ISSUE_CONDITIONS, PR_CONDITIONS, parsePrTarget, type ReadinessProbe } from "./readiness.ts";
 import { requireRepoEnvelopeVars, sliceBranchCreate } from "./repoEnvelope.ts";
 import { LOCK_DRAIN_TIMEOUT } from "./repoLock.ts";
@@ -903,7 +903,7 @@ export function startFeature(
         () => {
           if (opts.timings) opts.timings.phases.lockWait = (opts.timings.phases.lockWait ?? 0) + (Date.now() - lockQueuedAt);
           return timePhase(opts.timings, "admission", () =>
-            startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, { ...opts, prefetched }),
+            withRunStart([parsed.planKey], () => startFeatureSerialized(data, engine, parsed, baseBranch, converge, autoMerge, customInstructions, readiness, humanApproval, autoResolveEscalations, agentSlaOverride, exclusive, { ...opts, prefetched })),
           );
         },
         "start-feature",
