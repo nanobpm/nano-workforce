@@ -10,8 +10,7 @@
 // so the #744 gateway-proxy bug class is moot for settled history. Advisory read-only (ADR 0056): it
 // observes the engine read model, never activates/completes a job or gates a sequence flow.
 //
-// Read-as-absence: the testkit WASM double records no AgentInstance channel (returns an empty list), and
-// a live engine with no matching instance does the same — an empty list is a 200, never an error. The
+// Read-as-absence: an engine with no matching instance returns an empty list — a 200, never an error. The
 // optional shared-secret guard mirrors the other agentic reads (x-hook-secret when NANO_PR_WEBHOOK_SECRET
 // is set; unset -> open).
 

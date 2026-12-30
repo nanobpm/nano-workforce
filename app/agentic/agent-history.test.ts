@@ -1,8 +1,7 @@
 // Pure projection tests for the engine-native AgentInstance/AgentHistory READ path (issue #745/#747).
 // Exercises app/agentic/agent-history.ts against a fake AgentHistoryReader — no engine, no I/O — so the
 // engine→wire projection, keying, ordering, optional-field dropping, and read-as-absence are pinned on
-// Node. Behavioural parity against a LIVE engine is validated separately; the testkit WASM double
-// records nothing (read-as-absence), which the boot test asserts.
+// Node. The read-back against the read-model engine is in operations/agentHistoryEndpoints.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type {

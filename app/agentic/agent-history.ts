@@ -13,9 +13,9 @@
 // The engine reach is the SINGLE engine-read seam — `@nanobpm/urban`'s `EngineClient`
 // (`searchAgentInstances` / `searchAgentInstanceHistory` / `getAgentInstance`, added in urban 0.93 /
 // nanobpm/nano-ide#563). No second broker-REST client, no `orchestration-cluster-api-js` fork: option
-// (a) from the escalation, so the read path is exercised by the testkit WASM double
-// (`@nanobpm/urban-testkit` ≥ 1.4 records none — read-as-absence — while a live engine validates the
-// behavioural parity).
+// (a) from the escalation, and the testkit serves the same reads from the
+// `@nanobpm/engine-wasm/readmodel` engine, so operations/agentHistoryEndpoints.test.ts reads back a
+// completed external agent job through the real endpoints.
 //
 // Invariant fit (ADR 0056): this is an ADVISORY, READ-ONLY engine query. It observes the engine read
 // model to render a visibility view; it NEVER activates/completes a job, publishes a message, or gates
