@@ -171,6 +171,54 @@ for (const key of ["deploy", "plan:deploy"]) {
   });
 }
 
+const lock = (raw: DatabaseSync, runKey: string, processKey: string, state: string) =>
+  raw
+    .prepare(
+      `INSERT INTO repo_locks (repo, run_key, mode, state, requested_at, process_key) VALUES (?, ?, 'shared', ?, ?, ?)
+       ON CONFLICT (repo, run_key) DO UPDATE SET state = excluded.state, process_key = excluded.process_key`,
+    )
+    .run(REPO, runKey, state, NOW, processKey);
+
+test("a relaunched graph step's slot is settled by its own repo lock, never by its predecessor's", async () => {
+  const key = "deploy:n0:lock";
+  // Its own lock settles it, whether or not a pass saw that lock while it was live.
+  for (const seenLive of [true, false]) {
+    const w = slotWorld();
+    graphRun(w.raw, "deploy", `p-${key}`);
+    lock(w.raw, key, "p-old", "released");
+    assertEquals((await ask(w, key, limitOf(1))).granted, true);
+    feature(w.raw, "o/r#10");
+    assertEquals((await ask(w, "o/r#10", limitOf(1))).granted, false, "the old release is not this step's end");
+    for (const old of ["released", "held", "released"]) {
+      lock(w.raw, key, "p-old", old);
+      assertEquals(await poll(w, limitOf(1)), [], `the predecessor's lock is ${old}`);
+    }
+    if (seenLive) {
+      lock(w.raw, key, `p-${key}`, "held");
+      assertEquals(await poll(w, limitOf(1)), []);
+    }
+    lock(w.raw, key, `p-${key}`, "released");
+    assertEquals(await poll(w, limitOf(1)), ["o/r#10"]);
+  }
+});
+
+test("a predecessor's queued repo lock does not exempt its replacement's slot from the limit", async () => {
+  const key = "deploy:n0:lock";
+  for (const [queuedBy, started] of [
+    ["p-old", []],
+    [`p-${key}`, ["o/r#10"]],
+  ] as const) {
+    const w = slotWorld();
+    graphRun(w.raw, "deploy", `p-${key}`);
+    assertEquals((await ask(w, key, limitOf(1))).granted, true);
+    feature(w.raw, "o/r#10");
+    assertEquals((await ask(w, "o/r#10", limitOf(1))).granted, false);
+    lock(w.raw, "o/r#10", "p-o/r#10", "held");
+    lock(w.raw, key, queuedBy, "queued");
+    assertEquals(await poll(w, limitOf(1)), [...started], queuedBy);
+  }
+});
+
 test("a blocked feature waiting for an acknowledgement frees its slot", async () => {
   const w = slotWorld();
   feature(w.raw, "o/r#1");

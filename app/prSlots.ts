@@ -149,7 +149,8 @@ async function isSettled(q: SlotTx, row: PrSlotRow, now: Date): Promise<boolean>
     if (run && !run.active) return true;
     if (row.state !== "granted") return false;
     // The step's lock lives as long as its work: it is released at the end, or moved to the PR it opened.
-    const [lock] = await q.query(`SELECT state FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ?`, [row.repo, row.run_key]);
+    // Only this instance's lock counts: a relaunched graph's step finds its predecessor's released one.
+    const [lock] = await q.query(`SELECT state FROM repo_locks WHERE repo = ? COLLATE NOCASE AND run_key = ? AND process_key IS ?`, [row.repo, row.run_key, row.process_key]);
     const live = lock !== undefined && (lock.state === "held" || lock.state === "queued");
     if (live && row.lock_seen === 0) await q.exec(`UPDATE pr_slots SET lock_seen = 1 WHERE repo = ? AND run_key = ?`, [row.repo, row.run_key]);
     return !live && (row.lock_seen === 1 || lock?.state === "released");
@@ -172,9 +173,8 @@ async function readUse(q: SlotTx, repo: string, now: Date): Promise<{ held: Held
     else rows.push(row);
   }
   const locks = await q.query(`SELECT run_key, state, process_key FROM repo_locks WHERE repo = ? COLLATE NOCASE AND state IN ('held','queued')`, [repo]);
-  const queued = new Set(locks.filter((l) => l.state === "queued").map((l) => String(l.run_key)));
+  const queued = locks.filter((l) => l.state === "queued");
   const holders = new Set(locks.filter((l) => l.state === "held" && l.process_key != null).map((l) => String(l.process_key)));
-  const use = (key: string, count: number): SlotUse => ({ key, count, lockQueued: queued.has(key) });
 
   const prs = trackingTargetFor("pull_requests");
   const active = activeStatusesFor("pull_requests");
@@ -191,7 +191,13 @@ async function readUse(q: SlotTx, repo: string, now: Date): Promise<{ held: Held
   return {
     rows,
     held: rows.filter((r) => r.state === "held").map((r) => ({ runKey: r.run_key, want: r.want, holdsLock: r.process_key != null && holders.has(r.process_key) })),
-    used: [...[...open, ...slices].map((r) => use(String(r.pr_key), 1)), ...rows.filter((r) => r.state === "granted").map((r) => use(r.run_key, r.granted))],
+    used: [
+      ...[...open, ...slices].map((r) => ({ key: String(r.pr_key), count: 1, lockQueued: queued.some((l) => l.run_key === r.pr_key) })),
+      // A replaced instance's queued lock says nothing about its replacement's slot.
+      ...rows
+        .filter((r) => r.state === "granted")
+        .map((r) => ({ key: r.run_key, count: r.granted, lockQueued: queued.some((l) => l.run_key === r.run_key && text(l.process_key) === r.process_key) })),
+    ],
   };
 }
 
