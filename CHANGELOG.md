@@ -1,3 +1,9 @@
+## [0.361.1](https://github.com/nanobpm/nano-workforce/compare/v0.361.0...v0.361.1) (2026-12-30)
+
+### Bug Fixes
+
+* **deps:** update dependency @camunda8/orchestration-cluster-api to v11.0.0-alpha.79 ([#2071](https://github.com/nanobpm/nano-workforce/issues/2071)) ([4a15d22](https://github.com/nanobpm/nano-workforce/commit/4a15d22d11a6fd9b80ae55982666096bccf2b486))
+
 ## [0.361.0](https://github.com/nanobpm/nano-workforce/compare/v0.360.1...v0.361.0) (2026-12-28)
 
 ### Features
