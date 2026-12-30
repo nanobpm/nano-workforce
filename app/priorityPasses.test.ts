@@ -29,7 +29,14 @@ function fakeEngine(jobs: FakeJob[], children: Record<string, string[]> = {}, re
     const path = new URL(String(url)).pathname.replace(/^\/v2/, "");
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "/process-instances/search") return reply(200, { items: (children[body.filter.parentProcessInstanceKey] ?? []).map((k) => ({ processInstanceKey: k, state: "ACTIVE" })) });
-    if (path === "/jobs/search") return reply(200, { items: jobs.filter((j) => (body.filter.jobKey ? j.jobKey === body.filter.jobKey : j.processInstanceKey === body.filter.processInstanceKey)).slice(body.page.from, body.page.from + body.page.limit) });
+    if (path === "/jobs/search") {
+      const { from = 0, after, limit } = body.page;
+      const items = jobs
+        .filter((j) => (body.filter.jobKey ? j.jobKey === body.filter.jobKey : j.processInstanceKey === body.filter.processInstanceKey))
+        .filter((j) => after === undefined || j.jobKey > after)
+        .slice(from, from + limit);
+      return reply(200, { items, page: { endCursor: items.at(-1)?.jobKey ?? null } });
+    }
     const scope = /^\/element-instances\/(.+)\/variables$/.exec(path);
     if (scope && init?.method === "PUT") {
       variables[scope[1]] = body.variables.priority;
@@ -163,6 +170,40 @@ test("a tree that never stops growing is reported as incomplete", async () => {
     }) as typeof globalThis.fetch;
     assertEquals((await withFetch(growing, () => changeRunPriority(data, engine, "o/r#1", 2)))?.complete, false);
   });
+});
+
+/** Waiting jobs of instance F, more than one search page holds, with keys in search order. */
+const manyJobs = (): FakeJob[] => Array.from({ length: 250 }, (_, i) => ({ jobKey: `j${String(i).padStart(3, "0")}`, processInstanceKey: "F", priority: 0 }));
+
+test("a job that is taken between two search pages does not hide another waiting job", async () => {
+  // The second case takes the very job the cursor points at.
+  for (const taken of [0, 199]) {
+    await withFeature(async (data) => {
+      const jobs = manyJobs();
+      const e = fakeEngine(jobs);
+      let searches = 0;
+      const racing = (async (url: unknown, init?: RequestInit) => {
+        const res = await e.fetch(url as string, init);
+        if (String(url).endsWith("/jobs/search") && ++searches === 1) jobs.splice(taken, 1);
+        return res;
+      }) as typeof globalThis.fetch;
+      const change = await withFetch(racing, () => changeRunPriority(data, engine, "o/r#1", 2));
+      assertEquals([searches, jobs.length, jobs.filter((j) => j.priority !== 2), change?.complete], [2, 249, [], true]);
+    });
+  }
+});
+
+test("a full search page without a cursor that advances is reported as incomplete", async () => {
+  for (const page of [undefined, { endCursor: null }, { endCursor: "" }, { endCursor: "j000" }]) {
+    await withFeature(async (data) => {
+      const e = fakeEngine(manyJobs());
+      const broken = (async (url: unknown, init?: RequestInit) => {
+        const res = await e.fetch(url as string, init);
+        return String(url).endsWith("/jobs/search") ? new Response(JSON.stringify({ ...(await res.json()), page })) : res;
+      }) as typeof globalThis.fetch;
+      assertEquals((await withFetch(broken, () => changeRunPriority(data, engine, "o/r#1", 2)))?.complete, false, JSON.stringify(page));
+    });
+  }
 });
 
 test("an operator changes a running run: its nested instances, waiting jobs and the PR it opened", async () => {

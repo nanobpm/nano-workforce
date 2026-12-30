@@ -227,16 +227,23 @@ async function applyToTree(engine: EngineAccess, root: string, priority: number,
   }
 }
 
-/** An instance's open jobs, or null when the engine didn't answer. */
+/** An instance's open jobs, or null when the engine didn't answer or its list can't be read to the end. Read by
+ *  cursor: a job that is taken between two pages would shift an offset past another one. */
 async function openJobKeys(engine: EngineAccess, processInstanceKey: string): Promise<string[] | null> {
   const limit = 200;
   const keys: string[] = [];
+  // Not `paginate`: it ends the same way at the end of the list and on a missing or repeated cursor.
+  let after: string | undefined;
   for (;;) {
-    const res = await send(engine, "POST", "/jobs/search", { filter: { processInstanceKey, state: "CREATED" }, page: { from: keys.length, limit } });
+    const res = await send(engine, "POST", "/jobs/search", { filter: { processInstanceKey, state: "CREATED" }, page: { ...(after ? { after } : {}), limit } });
     if (!res.ok) return null;
     // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const items = ((await res.json()) as { items?: WaitingJob[] }).items ?? [];
+    const body = (await res.json()) as { items?: WaitingJob[]; page?: { endCursor?: string | null } };
+    const items = body.items ?? [];
     keys.push(...items.flatMap((j) => (j.jobKey ? [j.jobKey] : [])));
     if (items.length < limit) return keys;
+    const next = body.page?.endCursor;
+    if (!next || next === after) return null;
+    after = next;
   }
 }
