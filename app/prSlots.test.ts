@@ -286,6 +286,31 @@ test("without a limit, a run whose instance key is not published yet starts at o
   assertEquals(await ask1(limitOf(1)), { granted: true, count: 1 });
 });
 
+test("the caller is looked up only when a limit may apply; a failed lookup takes no slot (issue #2084)", async () => {
+  const w = slotWorld();
+  feature(w.raw, "o/r#1");
+  let lookups = 0;
+  const ask1 = (read: LimitReader) =>
+    acquirePrSlot(w.data, read, {
+      repo: REPO,
+      runKey: "o/r#1",
+      want: 1,
+      now: new Date(NOW),
+      processKey: async () => {
+        lookups++;
+        throw new Error("cannot resolve the caller");
+      },
+    });
+  assertEquals(await ask1(async () => ({ limit: undefined, queuedCi: null })), { granted: true, count: null });
+  assertEquals(lookups, 0);
+  for (const read of [limitOf(1), (async () => null) as LimitReader]) {
+    const err = await ask1(read).catch((e: unknown) => String(e));
+    assert(String(err).includes("cannot resolve the caller"), JSON.stringify(err));
+  }
+  assertEquals(lookups, 2);
+  assertEquals(slots(w), []);
+});
+
 test("a graph step asks for a slot only when it opens a new PR", async () => {
   const of = (jobType: string, producesPr: boolean, receivesPr = false) => opensNewPr({ jobType, producesPr, receivesPr });
   assertEquals([of("senior:feature", false), of("feature", false), of("senior:feature", true, true), of("senior:bump", true)], [true, true, true, true]);
@@ -443,6 +468,38 @@ test("without prLimit nothing is held and nothing is recorded", async () => {
     await app.engine.drain();
     assertEquals(ran, 1);
     assertEquals(app.db.source().db.all(`SELECT * FROM pr_slots`).length, 0);
+  });
+});
+
+test("acceptance: with a limit, a gate instance the search does not show yet is waited for (issue #2084)", async () => {
+  await withApp({ prLimit: 1 }, async (app) => {
+    let hidden = 0;
+    const search = app.engine.searchProcessInstances.bind(app.engine);
+    app.engine.searchProcessInstances = async (filter) => {
+      const rows = await search(filter);
+      // Only the caller lookup reads a single gate instance by key.
+      if (filter?.processInstanceKeys?.length === 1 && rows[0]?.parentProcessInstanceKey && hidden < 3) {
+        hidden++;
+        return [];
+      }
+      return rows;
+    };
+    let ran = 0;
+    await app.engine.registerWorker("senior:feature", async () => {
+      ran++;
+      return { status: "done" };
+    });
+    const run = await runDeliveryGraph(app.engine, step("late"), { repository: REPO, baseBranch: "main" });
+    assert(run.ok, JSON.stringify(run));
+    // The job waits in real time, which `drain` doesn't follow to its end.
+    const deadline = Date.now() + 20_000;
+    while (ran === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      await app.engine.drain();
+    }
+    assertEquals(hidden, 3, "as many misses as the job has retries");
+    assertEquals((await app.engine.searchIncidents()).length, 0);
+    assertEquals(ran, 1);
   });
 });
 
