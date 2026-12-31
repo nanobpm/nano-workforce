@@ -1041,9 +1041,10 @@ interface Enclosure {
   quote: boolean;
 }
 
+/** How far (characters) a quotation looks past an ambiguous `s'` for its closing mark. */
+const POSSESSIVE_WINDOW = 2000;
 /** Where the quotation opened by the mark at `start` ends. An apostrophe inside a word never closes one, and
  * a plural possessive (`the users' PR`) only when no mark in the next `POSSESSIVE_WINDOW` characters can. */
-const POSSESSIVE_WINDOW = 2000;
 function quotationEnd(text: string, start: number): number {
   const close = { "“": "”", "‘": "’" }[text[start]] ?? text[start];
   let depth = 1;
