@@ -1,3 +1,9 @@
+## [0.365.1](https://github.com/nanobpm/nano-workforce/compare/v0.365.0...v0.365.1) (2026-12-31)
+
+### Bug Fixes
+
+* read "closes it" as closing the issue only when it refers to one ([#2090](https://github.com/nanobpm/nano-workforce/issues/2090)) ([eba33c2](https://github.com/nanobpm/nano-workforce/commit/eba33c292469a1fee1f84bd701e201a483c0fbfc))
+
 ## [0.365.0](https://github.com/nanobpm/nano-workforce/compare/v0.364.1...v0.365.0) (2026-12-31)
 
 ### Features
