@@ -290,3 +290,44 @@ test("a withdrawal recorded after the pre-check (classifier returns the replay s
   assertEquals(out.mergeStatus, undefined);
   assertEquals(charges.length, 0);
 });
+
+const withHead = { ...base, headRefOid: "abc" };
+const probeWithCheck = (check: Parameters<typeof probe>[9], comments: Parameters<typeof probe>[4] = noComments) =>
+  probe("a/b", 1, "", fake(withHead), comments, 0, null, null, null, check);
+
+test("landed-probe #2097: a PR Mergify is testing or bisecting extends the wait, never escalates", async () => {
+  for (const pr of [4985, 5026, 5027, 5029]) {
+    const body = readFileSync(new URL(`../../test/fixtures/mergify/queued-${pr}.md`, import.meta.url), "utf8");
+    const out = await probe("a/b", pr, "", fake(base), async () => [mergify(body)]);
+    assertEquals([out.landedVerdict, out.landedExtensions, out.landedQueueSeen], ["queued", 1, true], String(pr));
+  }
+});
+
+test("landed-probe #2097: an in-progress Mergify queue check extends when no comment settles it", async () => {
+  const running = async () => ({ status: "in_progress", title: "Running merge queue checks" });
+  assertEquals((await probeWithCheck(running)).landedVerdict, "queued");
+  assertEquals((await probeWithCheck(running, async () => null)).landedVerdict, "queued");
+  // Mergify's own departure report outranks the check run.
+  assertEquals((await probeWithCheck(running, async () => [mergify("Left the queue · `ci` failed")])).landedVerdict, "waiting");
+});
+
+test("landed-probe #2097: a PR still in GitHub's native queue extends", async () => {
+  assertEquals((await probe("a/b", 1, "", fake({ ...base, mergeQueueEntry: true }), noComments)).landedVerdict, "queued");
+});
+
+test("landed-probe #2097: an unclassifiable status is quoted, and says whether the PR was ever queued", async () => {
+  const dequeued = await probeWithCheck(async () => ({ status: "completed", title: "Dequeued — checks failed" }));
+  assertEquals([dequeued.landedVerdict, dequeued.landedQueueSeen], ["waiting", true]);
+  assertEquals(dequeued.landedDetail, "Mergify's merge-queue check is `completed`: Dequeued — checks failed");
+  const ready = await probeWithCheck(async () => ({ status: "completed", title: "Merge queue is ready" }));
+  assertEquals([ready.landedVerdict, ready.landedQueueSeen], ["waiting", false]);
+  const nothing = await probeWithCheck(async () => null);
+  assertEquals([nothing.landedDetail, nothing.landedQueueSeen], ["neither GitHub nor Mergify reports a merge-queue status for it", false]);
+  const unreadable = await probeWithCheck(
+    async () => {
+      throw new Error("boom");
+    },
+    async () => null,
+  );
+  assertEquals(unreadable.landedDetail, "the PR's comments could not be read; Mergify's merge-queue check could not be read");
+});

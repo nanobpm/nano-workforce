@@ -110,6 +110,8 @@ beforeEach(async () => {
 });
 
 interface Gh {
+  /** Status of Mergify's queue check run on the head (issue #2097). */
+  queueCheck?: string;
   comments: IssueComment[];
   method?: string;
   merged?: boolean;
@@ -144,6 +146,9 @@ async function withGithub<T>(gh: Gh, fn: () => Promise<T>): Promise<T> {
     if (u.pathname.endsWith("/check-runs/159/annotations")) return json([]);
     if (u.pathname.endsWith("/actions/jobs/159/logs")) return new Response("2026-12-25T08:06:01.1Z \u001b[31merror\u001b[0m: Diff in lib.rs\n");
     if (u.pathname.endsWith("/actions/runs/51")) return json({ workflow_id: 7 });
+    if (gh.queueCheck !== undefined && u.searchParams.get("check_name") === "Mergify Merge Queue") {
+      return json({ total_count: 2, check_runs: [{ status: "completed", app: { slug: "someone-else" }, output: { title: "decoy" } }, { status: gh.queueCheck, app: { slug: "mergify" }, output: { title: "Running merge queue checks" } }] });
+    }
     if (u.pathname.endsWith("/check-runs")) return json({ total_count: 0, check_runs: [] });
     if (u.pathname.endsWith("/status")) return json({ state: "success", statuses: [] });
     return json({ message: "Not Found" }, 404);
@@ -311,6 +316,15 @@ test("the landed probe classifies a Mergify eviction the timer observed first", 
   );
   assertEquals([out.landedVerdict, out.mergeStatus], ["evicted", "dequeued:failed_checks"]);
   assertEquals((await evictions()).map((r) => r.decision), ["own-failure"]);
+});
+
+test("the landed probe reads Mergify's queue check run from GitHub when no comment settles the state (#2097)", async () => {
+  const run = (gh: Gh) =>
+    withGithub(gh, () => runLandedProbe(data() as Parameters<typeof runLandedProbe>[0], { repo: REPO, prNumber: NUMBER, prKey: KEY, landedExtensions: 0, jobKey: "j1" }, "tok"));
+  const queued = await run({ comments: [], queueCheck: "in_progress" });
+  assertEquals([queued.landedVerdict, queued.landedDetail], ["queued", "Mergify's merge-queue check is `in_progress`: Running merge queue checks"]);
+  const none = await run({ comments: [] });
+  assertEquals([none.landedVerdict, none.landedQueueSeen], ["waiting", false]);
 });
 
 test("the job log is read through a gh that withholds ANSI escapes unless allowed", async () => {

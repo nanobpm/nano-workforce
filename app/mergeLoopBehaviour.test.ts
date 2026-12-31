@@ -344,6 +344,24 @@ test("a landing timeout on a PR that LEFT the Mergify queue escalates quoting Me
   assertStringIncludes(String(escalation(engine).question ?? ""), "Left the queue · `formal (tlc)` failed");
 });
 
+test("the landing escalation suggests the PR was never enqueued only when nothing shows it in a queue (#2097)", async () => {
+  for (const [landedQueueSeen, suggested] of [[true, false], [false, true], [undefined, true]] as const) {
+    const engine = await boot({
+      responses: {
+        "pr.merge": { mergeStatus: "queued" },
+        "pr.landed-probe": { landedVerdict: "waiting", landedDetail: "Mergify said X", ...(landedQueueSeen === undefined ? {} : { landedQueueSeen }) },
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { mergeState: "ready" } });
+    await engine.advanceTime(LANDED_WAIT_MS + 1);
+    const question = String(escalation(engine).question ?? "");
+    assertStringIncludes(question, "Mergify said X. ");
+    assertStringIncludes(question, "Check its current merge-queue status first");
+    assert(question.includes("may not have actually enqueued it") === suggested, `landedQueueSeen=${landedQueueSeen}: ${question}`);
+  }
+});
+
 test("#1230: a slow merge queue (> 30 min, several landing timeouts) stays queued until it lands — no escalation, no orphan", async () => {
   // Mergify can take well over 30 min. Each timeout re-reads ground truth; while the PR is still
   // queued the wait is re-armed, and when it finally lands the loop completes via mark-merged.

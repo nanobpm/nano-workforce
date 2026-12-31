@@ -6,14 +6,16 @@
 // through this probe and `gw-landed-probe` instead of straight to `merge-esc-landed`:
 //   • landed  → mark-merged (never escalate a landed PR)
 //   • evicted → arm-merge (re-run the mergeable gate, same as a `merge-evicted` message)
-//   • queued  → eg-landed again (issue #1216: Mergify reports the PR still in its queue — a serial
-//               queue legitimately takes > 1 h, so the timeout EXTENDS instead of escalating)
+//   • queued  → eg-landed again (issue #1216: Mergify's comment or check run, or GitHub's native queue,
+//               shows the PR still queued — a serial queue legitimately takes > 1 h, so the timeout
+//               EXTENDS instead of escalating)
 //   • waiting → merge-esc-landed (genuinely never landed — the #556 backstop), with `landedDetail`
-//               quoting Mergify's reason when it reports the PR left the queue
+//               quoting what Mergify last said, and `landedQueueSeen` telling the question whether
+//               the PR was ever seen in a queue (issue #2097)
 // The verdict is derived by the poller's own canonical classifier (`queuedVerdict`) so the probe
 // and the poll pass can never drift. An unreadable PR reads as `waiting` (escalate — conservative).
 import type { AppJobHandler } from "@nanobpm/urban";
-import { fetchPrState } from "../../app/github.ts";
+import { fetchMergifyQueueCheck, fetchPrState } from "../../app/github.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type IssueComment, listIssueComments } from "../../app/issuePrLink.ts";
 import { unpublishedDependencyWithdrawal } from "../../app/mergeAudit.ts";
@@ -22,7 +24,7 @@ import { loadMergeProtocolChecked } from "../../app/mergeProtocol.ts";
 import { dequeuedMergeStatus } from "../../app/mergeQueueRemoval.ts";
 import { applyEvictionEffects, classifyMergeGroupEviction, isWithdrawalReplay, NO_ENTRY_EVICTED_OUTCOME, noEntryEvictionsExhausted, queuedVerdict, RemovalReasonUnreadableError, unexplainedQueueAbsence, type WITHDRAWAL_REPLAY } from "../../app/mergeStage.ts";
 import { type MergifyDeparture, observeMergifyDeparture } from "../../app/mergifyDeparture.ts";
-import { mergifyQueueState } from "../../app/mergifyEnqueue.ts";
+import { isQueuedCheck, type MergifyQueueCheck, mergifyCheckSighting, mergifyCommentSighting, mergifyQueueState } from "../../app/mergifyEnqueue.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
 type In = WorkerInputs["pr.landed-probe"];
@@ -30,6 +32,8 @@ type In = WorkerInputs["pr.landed-probe"];
 interface Verdict {
   landedVerdict: Out["landedVerdict"];
   landedDetail: string;
+  /** Mergify or GitHub showed the PR in a merge queue (issue #2097); implied by a `queued` verdict. */
+  landedQueueSeen?: boolean;
   /** The truthful `dequeued:<reason>` status of an evicted PR (issue #1465). */
   mergeStatus?: string;
 }
@@ -38,6 +42,8 @@ interface Out extends Record<string, unknown> {
   landedVerdict: "landed" | "evicted" | "queued" | "waiting";
   /** Human-readable reason quoted by the `merge-esc-landed` question (never blank). */
   landedDetail: string;
+  /** False when nothing shows the PR ever entered a merge queue, so the question may say so (issue #2097). */
+  landedQueueSeen: boolean;
   /** Consecutive `queued` extensions so far (reset to 0 on any other verdict). */
   landedExtensions: number;
   /** `dequeued:<reason>` on an eviction, so the PR never keeps reporting `queued` (issue #1465). */
@@ -89,13 +95,15 @@ export type OwnWithdrawalCheck = () => Promise<boolean>;
 
 const WITHDRAWAL_REPLAY_VERDICT: Verdict = { landedVerdict: "evicted", landedDetail: "replaying the app's own dependency withdrawal" };
 
+/** Reads Mergify's queue check run on a head commit (issue #2097). */
+type QueueCheckReader = (repo: string, sha: string, token: string) => Promise<MergifyQueueCheck | null>;
 type CommentsReader = (repo: string, prNumber: number, token: string) => Promise<IssueComment[] | null>;
 
 /** Max consecutive "still queued" landing-timeout extensions before escalating anyway (the #556
  * backstop must always eventually fire, so a stale status comment can never park a PR forever). */
 export const MAX_LANDED_EXTENSIONS = 6;
 
-const NO_DETAIL = "no merge-queue status explains it";
+const NO_DETAIL = "neither GitHub nor Mergify reports a merge-queue status for it";
 
 export async function probeLanded(
   repo: string,
@@ -107,14 +115,17 @@ export async function probeLanded(
   recordEviction: EvictionRecorder | null = null,
   budget: RecoveryBudget | null = null,
   ownWithdrawal: OwnWithdrawalCheck | null = null,
+  readQueueCheck: QueueCheckReader | null = null,
 ): Promise<Out> {
-  const r = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget, ownWithdrawal);
+  const v = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget, ownWithdrawal, readQueueCheck);
+  const r = { ...v, landedQueueSeen: v.landedQueueSeen ?? v.landedVerdict === "queued" };
   if (r.landedVerdict !== "queued") return { ...r, landedExtensions: 0 };
   const n = (Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0) + 1;
   if (n > MAX_LANDED_EXTENSIONS) {
     return {
       landedVerdict: "waiting",
       landedDetail: `still reported queued after ${MAX_LANDED_EXTENSIONS} landing-timeout extensions (${r.landedDetail})`,
+      landedQueueSeen: true,
       landedExtensions: 0,
     };
   }
@@ -130,6 +141,7 @@ async function verdict(
   recordEviction: EvictionRecorder | null,
   budget: RecoveryBudget | null,
   ownWithdrawal: OwnWithdrawalCheck | null,
+  readQueueCheck: QueueCheckReader | null,
 ): Promise<Verdict> {
   const st = await fetch(repo, prNumber, token, { withMergeQueue: true }).catch(() => null);
   if (st === null) return { landedVerdict: "waiting", landedDetail: "the PR state could not be read" };
@@ -181,15 +193,33 @@ async function verdict(
     return { landedVerdict: "evicted", landedDetail: "replaying this job's recorded recovery (queue membership now indeterminate)" };
   }
   if (v !== "waiting") return { landedVerdict: v, landedDetail: v };
+  // GitHub itself lists the PR in the native merge queue: extend, exactly as for Mergify's (issue #2097).
+  if (st.mergeQueueEntry === true) return { landedVerdict: "queued", landedDetail: "still in GitHub's native merge queue" };
   // Still open and not merged: ask Mergify's (edited-in-place) status comment whether the PR is
-  // still in its queue (issue #1216). Unreadable → escalate as before (conservative).
+  // still in its queue (issue #1216), then its queue check run when no comment settles it (issue #2097).
+  // Both unreadable → escalate as before (conservative).
   const comments = await readComments(repo, Number(prNumber), token).catch(() => null);
   const q = mergifyQueueState(comments ?? []);
   if (q.kind === "queued") return { landedVerdict: "queued", landedDetail: q.detail };
   // Mergify says merged but GitHub says open/unmerged: contradictory — escalate, never extend.
-  if (q.kind === "merged") return { landedVerdict: "waiting", landedDetail: `Mergify reports merged but GitHub shows the PR unmerged: ${q.detail}` };
-  if (q.kind === "left") return { landedVerdict: "waiting", landedDetail: `Mergify: ${q.detail}` };
-  return { landedVerdict: "waiting", landedDetail: NO_DETAIL };
+  if (q.kind === "merged") return { landedVerdict: "waiting", landedDetail: `Mergify reports merged but GitHub shows the PR unmerged: ${q.detail}`, landedQueueSeen: true };
+  if (q.kind === "left") return { landedVerdict: "waiting", landedDetail: `Mergify: ${q.detail}`, landedQueueSeen: true };
+  let check: MergifyQueueCheck | null = null;
+  let checkUnreadable = false;
+  if (readQueueCheck !== null && st.headRefOid !== null) {
+    check = await readQueueCheck(repo, st.headRefOid, token).catch(() => {
+      checkUnreadable = true;
+      return null;
+    });
+  }
+  const seen = [mergifyCommentSighting(comments ?? []), check === null ? null : mergifyCheckSighting(check)].filter((s) => s !== null);
+  if (check !== null && isQueuedCheck(check)) return { landedVerdict: "queued", landedDetail: mergifyCheckSighting(check).detail };
+  const details = [
+    ...seen.map((s) => s.detail),
+    ...(comments === null ? ["the PR's comments could not be read"] : []),
+    ...(checkUnreadable ? ["Mergify's merge-queue check could not be read"] : []),
+  ];
+  return { landedVerdict: "waiting", landedDetail: details.length > 0 ? details.join("; ") : NO_DETAIL, landedQueueSeen: seen.some((s) => s.queueSeen) };
 }
 
 /** The GitHub reads/effects the composed probe performs — injectable so an integration test can race
@@ -197,13 +227,14 @@ async function verdict(
 export interface LandedProbePorts {
   fetch: typeof fetchPrState;
   readComments: CommentsReader;
+  readQueueCheck?: QueueCheckReader;
   readRemovals?: Parameters<typeof classifyMergeGroupEviction>[4];
   applyEffects: typeof applyEvictionEffects;
   /** The repo's landing policy: only a `mergify-queue` repo reads Mergify's departure (issue #2006). */
   loadProtocol?: typeof loadMergeProtocolChecked;
 }
 
-const GITHUB_PORTS: LandedProbePorts = { fetch: fetchPrState, readComments: listIssueComments, applyEffects: applyEvictionEffects, loadProtocol: loadMergeProtocolChecked };
+const GITHUB_PORTS: LandedProbePorts = { fetch: fetchPrState, readComments: listIssueComments, readQueueCheck: fetchMergifyQueueCheck, applyEffects: applyEvictionEffects, loadProtocol: loadMergeProtocolChecked };
 
 /** The worker's full composition over a `merges` ledger: classifier, recovery budget and own-withdrawal
  *  check, exactly as the job handler wires them (the handler only adds the GitHub ports). */
@@ -241,7 +272,7 @@ export async function runLandedProbe(
   };
   const budget = recoveryBudget(merges, prKey, job.jobKey);
   const ownWithdrawal: OwnWithdrawalCheck = async () => unpublishedDependencyWithdrawal(await merges.find({ pr_key: prKey }));
-  return probeLanded(repo, prNumber, token, fetchObserved, ports.readComments, Number(job.landedExtensions ?? 0), record, budget, ownWithdrawal);
+  return probeLanded(repo, prNumber, token, fetchObserved, ports.readComments, Number(job.landedExtensions ?? 0), record, budget, ownWithdrawal, ports.readQueueCheck ?? null);
 }
 
 const handler: AppJobHandler<In, Out> = async (job, app) => {

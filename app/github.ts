@@ -6480,6 +6480,29 @@ function queueFailureReader(token: string): QueueFailureReader {
   };
 }
 
+/** Mergify's queue check run on commit `sha` (issue #2097). Null without a transport or when there is none;
+ *  throws when the read fails. */
+export async function fetchMergifyQueueCheck(repo: string, sha: string, token: string): Promise<{ status: string; title: string } | null> {
+  const path = `repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent("Mergify Merge Queue")}`;
+  const site = "github.fetch-mergify-queue-check";
+  let body: string;
+  if (await useGh()) body = await runGh(["api", path], { site, timeoutMs: 30_000 });
+  else {
+    if (!token) return null;
+    const r = await githubFetch(`https://api.github.com/${path}`, {
+      site,
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw await githubHttpErrorFrom(r);
+    body = await r.text();
+  }
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const j = JSON.parse(body) as { check_runs?: { status?: string; app?: { slug?: string } | null; output?: { title?: string | null } | null }[] };
+  const run = (j.check_runs ?? []).find((c) => c.app?.slug === "mergify");
+  return run?.status === undefined ? null : { status: run.status, title: run.output?.title ?? "" };
+}
+
 /** How many workflow runs are queued in the repo (issue #2052). Null without a transport; throws when the read fails. */
 export async function fetchQueuedCiRuns(repo: string, token: string): Promise<number | null> {
   const path = `repos/${repo}/actions/runs?status=queued&per_page=1`;

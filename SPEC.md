@@ -1176,6 +1176,12 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   or a repeat, escalates naming the condition. When it gives no readable reason, the
   PR's mergeable state decides: a conflict rebases, a state still being computed waits,
   and only a PR without a conflict is treated as removed by a person.
+- **Landing timeout (#1216, #2097)** — when `landedWaitTimeout` fires, `pr.landed-probe`
+  re-reads the PR. While Mergify's status comment, its `Mergify Merge Queue` check run or
+  GitHub's native queue shows the PR queued (testing and bisecting a batch included), the
+  wait is extended, at most `MAX_LANDED_EXTENSIONS` times in a row. Otherwise the
+  escalation quotes what Mergify last said, and suggests the PR was never enqueued only
+  when nothing shows it in a queue.
 - **Escalation** — a conflict or a failing gate raises the same
   `pr.persist-escalation` worker as the review stage (status `escalated`), answered
   via the native `wait-merge-answer` `userTask` (the same `completeUserTask` door as

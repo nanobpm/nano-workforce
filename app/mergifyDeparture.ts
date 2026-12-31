@@ -11,7 +11,7 @@ import type { IssueComment } from "./issuePrLink.ts";
 import { outstandingQueueEntry } from "./mergeAudit.ts";
 import type { MergeProtocol } from "./mergeProtocol.ts";
 import { classifyQueueRemoval, type QueueRemovalEvent, UNMET_CONDITION_REASON, UNREADABLE_REASON } from "./mergeQueueRemoval.ts";
-import { activeMergifyReports, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot } from "./mergifyEnqueue.ts";
+import { activeMergifyReports, asMap, classifyMergifyReply, echoedCommand, isCommandRefusal, isMergifyBot, mergifyPayload, parseObject } from "./mergifyEnqueue.ts";
 import { MERGIFY_DEQUEUE_COMMAND } from "./queueEviction.ts";
 import { serialSection } from "./serialTx.ts";
 
@@ -35,21 +35,7 @@ export interface MergifyDeparture {
 type AuditRows = readonly { id?: unknown; outcome?: unknown; at?: unknown; detail?: unknown }[];
 
 const MERGIFY_APP_LOGIN = "mergify[bot]";
-const PAYLOAD = /-\*- Mergify Payload -\*-\s*([\s\S]*?)\s*-\*- Mergify Payload End -\*-/;
 const REPORT = /<!--\s*mergify:report\s+(\{[\s\S]*?\})\s*-->/;
-
-function parseObject(text: string | undefined): Map<string, unknown> | null {
-  if (text === undefined) return null;
-  try {
-    return asMap(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
-
-function asMap(v: unknown): Map<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v) ? new Map(Object.entries(v)) : null;
-}
 
 /** Pure: the failing checks, linked through the report where it names the same check. */
 function failingChecks(names: unknown, report: Map<string, unknown> | null): { name: string; url?: string }[] {
@@ -127,7 +113,7 @@ export function parseMergifyDeparture(comments: readonly IssueComment[], enqueue
     .filter((c) => c.login.toLowerCase() === MERGIFY_APP_LOGIN && c.body.includes("-*- Mergify Payload -*-"))
     .sort((a, b) => b.id - a.id)[0];
   if (current === undefined) return null;
-  const payload = parseObject(PAYLOAD.exec(current.body)?.[1]);
+  const payload = mergifyPayload(current.body);
   const reason = asMap(payload?.get("dequeue_reason"));
   const leftAt = payload?.get("left_at");
   const code = reason?.get("code");
