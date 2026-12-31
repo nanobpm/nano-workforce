@@ -73,6 +73,23 @@ export interface AgentInstanceQuery {
   readonly rootProcessInstanceKey?: string;
   readonly status?: string;
   readonly elementId?: string;
+  /** Element-instance keys: an agent run matches when it belongs to ANY of them. An empty list matches nothing. */
+  readonly elementInstanceKeys?: readonly string[];
+}
+
+/** The most element-instance keys one agent-instances search names (newest first). */
+export const AGENT_INSTANCES_MAX_ELEMENT_KEYS = 200;
+
+/**
+ * The element-instance keys of the jobs a worker instance ran, newest first, distinct and bounded: the
+ * join from a worker (which the engine does not record) to its engine agent runs. A row whose engine
+ * placement never resolved has no key and is left out, because it can't be tied to one run.
+ */
+export function workerElementInstanceKeys(
+  store: { elementInstanceKeysByInstance(instance: string, limit: number): string[] } | undefined,
+  instance: string,
+): string[] {
+  return store?.elementInstanceKeysByInstance(instance, AGENT_INSTANCES_MAX_ELEMENT_KEYS) ?? [];
 }
 
 /** The selectors {@link readAgentHistory} understands beyond the required `agentInstanceKey`. */
@@ -170,11 +187,14 @@ export async function listAgentInstances(
   reader: AgentHistoryReader,
   query: AgentInstanceQuery = {},
 ): Promise<WireAgentInstanceList> {
+  // Nothing to match: skip the engine read rather than send an empty `$in`.
+  if (query.elementInstanceKeys?.length === 0) return { generatedAt: new Date().toISOString(), ...listEnvelope([]) };
   const filter: AgentInstanceFilter = {
     ...(present(query.processInstanceKey) ? { processInstanceKey: query.processInstanceKey } : {}),
     ...(present(query.rootProcessInstanceKey) ? { rootProcessInstanceKey: query.rootProcessInstanceKey } : {}),
     ...(present(query.status) ? { status: query.status } : {}),
     ...(present(query.elementId) ? { elementId: query.elementId } : {}),
+    ...(query.elementInstanceKeys !== undefined ? { elementInstanceKeys: [{ $in: [...query.elementInstanceKeys] }] } : {}),
   };
   // Bounded + sorted server-side (#1368): never rely on the engine's default page size.
   const { items: summaries } = await reader.searchAgentInstancesPage({
@@ -237,7 +257,7 @@ export function cachedAgentInstanceLister(
 ): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
   const shared = sharedReads<WireAgentInstanceList>(ttlMs, clock);
   return (reader, query = {}) =>
-    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]), () =>
+    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId, query.elementInstanceKeys]), () =>
       listAgentInstances(reader, query),
     );
 }
@@ -317,12 +337,14 @@ export async function readAgentHistory(
     commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] },
   };
 
-  // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
-  // sibling engine request is still outstanding (#1499 review).
+  // The summary BEFORE the turns, never in parallel: a summary that says the run completed then proves
+  // the turns read after it include the last ones, so a caller may treat that history as final. It also
+  // means no engine request is outstanding when a rejection releases the concurrency slot (#1499 review).
+  const summary = await reader.getAgentInstance(agentInstanceKey);
   // Follow the history cursor (bounded) through the ONE canonical paged reader, so a drilled command
   // beyond the engine's first page stays reachable from its Cockpit link (#1560 review).
   let lastPage: SearchPageInfo | undefined;
-  const paged = readPaged<AgentHistoryRecord>({
+  const paged = await readPaged<AgentHistoryRecord>({
     fetchPage: async (after) => {
       const res = await reader.searchAgentInstanceHistoryPage(agentInstanceKey, {
         filter,
@@ -335,13 +357,8 @@ export async function readAgentHistory(
     budget: readBudget({ bytes: AGENT_HISTORY_VIEW_MAX_BYTES, pages: AGENT_HISTORY_VIEW_MAX_PAGES }),
     charge: "page",
   });
-  const [recordsResult, summaryResult] = await Promise.allSettled([paged, reader.getAgentInstance(agentInstanceKey)]);
-  if (recordsResult.status === "rejected") throw recordsResult.reason;
-  if (summaryResult.status === "rejected") throw summaryResult.reason;
-  const rawRecords = recordsResult.value.items;
-  const partial = recordsResult.value.stop !== "complete";
-  const summary = summaryResult.value;
-  const records = rawRecords.map(toWireRecord).sort((a, b) => {
+  const partial = paged.stop !== "complete";
+  const records = paged.items.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
     return a.historyItemKey.localeCompare(b.historyItemKey);
   });

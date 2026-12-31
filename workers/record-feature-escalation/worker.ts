@@ -71,8 +71,8 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const slaJobType = str(job.variables.agentSlaJobType);
   // Build the escalation question through the single canonical builder (issue #865), ALWAYS — including
   // when the agent raised its own answerable question. Passing the agent's `question` lets the builder
-  // lead with it AND fold in the agent's `summary` + transcript as supporting context (#865 review —
-  // otherwise an `escalated` result's summary/transcript were dropped and only the bare question
+  // lead with it AND fold in the agent's `summary` as supporting context (#865 review —
+  // otherwise an `escalated` result's summary was dropped and only the bare question
   // survived). With no answerable question it synthesises an accurate reason — distinguishing a true
   // no-result (blank status) from a claimed-completion-without-delivery (an affirmative-completion alias
   // such as `completed`) and from a reported non-completion status — never the false "no status was
@@ -93,7 +93,6 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
         status: job.variables.status,
         question: rawQuestion,
         summary: job.variables.summary,
-        transcriptUrl: job.variables.transcriptUrl,
         // Delivery EVIDENCE (#865 review): the preserved PR (an `escalated`/`failed` with a blank
         // question retains it — never claim "opened no pull request") and whether the reconcile step's
         // GitHub lookup actually CONFIRMED the delivery state (only then may the reason say "none was

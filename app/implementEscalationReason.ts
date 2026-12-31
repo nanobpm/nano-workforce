@@ -76,8 +76,7 @@ export function classifyImplementEscalation(status: unknown): ImplementEscalatio
 
 /** What the escalation builder needs from the implement-step outcome. `question` is the agent's OWN
  *  answerable question (when it raised a genuine escalation) — used as the lead when present; `summary`
- *  is the agent's own one-line result (always surfaced when present); `transcriptUrl` is the run's
- *  transcript link (cf. #863).
+ *  is the agent's own one-line result (always surfaced when present).
  *
  *  Delivery EVIDENCE (issue #865 review — never assert an UNVERIFIED delivery claim):
  *  - `pr` is any PR key still in scope. An `escalated`/`failed` result with a blank question RETAINS its
@@ -95,7 +94,6 @@ export interface ImplementEscalationReasonInput {
   status?: unknown;
   question?: unknown;
   summary?: unknown;
-  transcriptUrl?: unknown;
   pr?: unknown;
   deliveryVerified?: unknown;
   /** The reconcile step's lookup evidence for a keyless `opened` (issue #1011) — e.g. "reported opened
@@ -160,23 +158,21 @@ function recoveryTail(pr: string | undefined, deliveryVerified: boolean): string
 
 /** Build the accurate, self-contained escalation reason for an implement-cell slice that reached the
  *  escalation arm. When the agent raised a GENUINE escalation (an answerable `question`), its own
- *  question is the lead and its `summary`/transcript are folded in as the supporting decision context
+ *  question is the lead and its `summary` is folded in as the supporting decision context
  *  (`pollUserTasks` surfaces this — #865 review). Otherwise it synthesises an accurate reason —
  *  distinguishing a true no-result from a claimed-completion-without-delivery and from a reported
- *  non-completion status — folds in the agent's own `summary` and the transcript link when present
- *  (#863), and appends the recovery tail. Pure — the single canonical implementation
+ *  non-completion status — folds in the agent's own `summary` when present (#863), and appends the recovery tail. Pure — the single canonical implementation
  *  `record-feature-escalation` uses so the reason can never drift. */
 export function implementEscalationQuestion(input: ImplementEscalationReasonInput): string {
   const question = str(input.question);
   const summary = str(input.summary);
-  const transcriptUrl = str(input.transcriptUrl);
 
   // The agent declared a genuine, answerable escalation: lead with its own question, then preserve its
-  // summary and transcript so the human has the full supporting context (#865 review — otherwise an
-  // `escalated` result's summary/transcript were dropped and only the bare question survived). No
+  // summary so the human has the full supporting context (#865 review — otherwise an
+  // `escalated` result's summary was dropped and only the bare question survived). No
   // recovery tail here — this is the agent's own decision, not a missing-delivery recovery.
   if (question && hasAnswerableQuestion(question)) {
-    return withContext([question], summary, transcriptUrl).join(" ");
+    return withContext([question], summary).join(" ");
   }
 
   // No answerable question — synthesise an accurate reason by outcome, fold in the context, then append
@@ -193,7 +189,7 @@ export function implementEscalationQuestion(input: ImplementEscalationReasonInpu
     // that evidence.
     const lead =
       `The implementation agent reported status "opened" but its result carried no pull-request key, and it could not be recovered from GitHub (${evidence}).`;
-    const parts = withContext([lead], summary, transcriptUrl);
+    const parts = withContext([lead], summary);
     parts.push(recoveryTail(pr, deliveryVerified));
     return parts.join(" ");
   }
@@ -201,7 +197,7 @@ export function implementEscalationQuestion(input: ImplementEscalationReasonInpu
   const leads = [leadForKind(classifyImplementEscalation(status), status, delivery)];
   // Any other reconcile evidence (e.g. several ambiguous open PRs on the branch) is surfaced verbatim.
   if (evidence) leads.push(`GitHub reconcile: ${evidence}.`);
-  const parts = withContext(leads, summary, transcriptUrl);
+  const parts = withContext(leads, summary);
   parts.push(recoveryTail(pr, deliveryVerified));
   return parts.join(" ");
 }
@@ -220,14 +216,13 @@ function leadForKind(kind: ImplementEscalationKind, status: string | undefined, 
   }
 }
 
-/** Append the agent's own summary and transcript link to an escalation reason when present (#863). */
-function withContext(parts: string[], summary: string | undefined, transcriptUrl: string | undefined): string[] {
+/** Append the agent's own summary to an escalation reason when present (#863). */
+function withContext(parts: string[], summary: string | undefined): string[] {
   if (summary) parts.push(`The agent's own summary: "${summary}".`);
-  if (transcriptUrl) parts.push(`Transcript: ${transcriptUrl}`);
   return parts;
 }
 
-/** The generic no-result question (blank status, no summary, no transcript) — the stable default the
+/** The generic no-result question (blank status, no summary) — the stable default the
  *  escalation recorder emits when the agent left nothing to read. Exported so the recorder and its tests
  *  share one constant. */
 export const NO_RESULT_QUESTION: string = implementEscalationQuestion({});

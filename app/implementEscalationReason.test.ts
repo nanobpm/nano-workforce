@@ -85,20 +85,18 @@ test("implementEscalationQuestion: a reported non-completion status names it acc
   assertEquals(failed.includes("claimed completion"), false);
 });
 
-test("implementEscalationQuestion: an agent's answerable question leads and PRESERVES its summary + transcript context (#865 review)", () => {
-  // The #865-review defect: an `escalated` result carrying a question + summary + transcript persisted
+test("implementEscalationQuestion: an agent's answerable question leads and PRESERVES its summary context (#865 review)", () => {
+  // The #865-review defect: an `escalated` result carrying a question + summary persisted
   // ONLY the question, losing the supporting decision context pollUserTasks surfaces.
   const q = implementEscalationQuestion({
     status: "escalated",
     question: "Should I target the epic base or main?",
     summary: "drafted the migration but the base is ambiguous",
-    transcriptUrl: "http://engine.example.com:3000/t?stream=job%3A777",
   });
   // The agent's own question leads.
   assertEquals(q.startsWith("Should I target the epic base or main?"), true);
-  // Its summary and transcript are preserved as context.
+  // Its summary is preserved as context.
   assertEquals(q.includes('The agent\'s own summary: "drafted the migration but the base is ambiguous".'), true);
-  assertEquals(q.includes("Transcript: http://engine.example.com:3000/t?stream=job%3A777"), true);
   // No synthesised lead / recovery tail when the agent raised its own genuine escalation.
   assertEquals(q.includes("without a machine-readable result"), false);
   assertEquals(q.includes("/tmp/<repo>"), false);
@@ -110,14 +108,12 @@ test("implementEscalationQuestion: a blank/whitespace question does NOT lead —
   assertEquals(q.includes("/tmp/<repo>"), true); // recovery tail present on the synthesised path
 });
 
-test("implementEscalationQuestion: folds in the agent's own summary and the transcript link (#863)", () => {
+test("implementEscalationQuestion: folds in the agent's own summary (#863)", () => {
   const q = implementEscalationQuestion({
     status: "completed",
     summary: "implemented src/pin.rs and supporting changes",
-    transcriptUrl: "http://engine.example.com:3000/app/api/agentic/transcripts?stream=job%3A123",
   });
   assertEquals(q.includes('The agent\'s own summary: "implemented src/pin.rs and supporting changes".'), true);
-  assertEquals(q.includes("Transcript: http://engine.example.com:3000/app/api/agentic/transcripts?stream=job%3A123"), true);
   // The workspace-confinement hint (#865 ask 3) is present.
   assertEquals(q.includes("/tmp/<repo>"), true);
 });

@@ -30,32 +30,16 @@
 import { composeStreamId } from "@nanobpm/agentic/emit";
 
 /**
- * The relay-stream prefix for a jobKey-scoped terminal stream. Retained ONLY for the two surfaces
- * that still address a job by a bare, slash-free stream id — the Explorer Stage-0 transcript URL
- * (`app/agentic/transcript-url.ts`, #543) and the permission control-lane resolution default
- * (`app/agentic/permission-bridge.ts`). The cockpit transcript DATA plane no longer uses it: a job
- * transcript stream is the instance-scoped `composeStreamId(instance, jobKey)` (issue #738), so that
- * producer and consumer share ONE codec (`@nanobpm/agentic/emit`) and never diverge again.
+ * The relay-stream prefix for a jobKey-scoped stream. Retained ONLY for the permission control-lane
+ * resolution default (`app/agentic/permission-bridge.ts`). The cockpit DATA plane does not use it: a
+ * job's stream is the instance-scoped `composeStreamId(instance, jobKey)` (issue #738), so producer and
+ * consumer share ONE codec (`@nanobpm/agentic/emit`).
  */
 export const JOB_STREAM_PREFIX = "job:";
 
 /** The bare, slash-free jobKey-scoped stream id `job:<jobKey>` — see {@link JOB_STREAM_PREFIX}. */
 export function jobStream(jobKey: string): string {
   return `${JOB_STREAM_PREFIX}${jobKey}`;
-}
-
-/**
- * The jobKey encoded in a bare `job:<jobKey>` alias — the Stage-0 transcript URL / permission-lane
- * scheme retained by {@link JOB_STREAM_PREFIX}. Returns undefined for ANY other stream, including an
- * instance-scoped `composeStreamId(instance, jobKey)` data-plane id (decode THAT with `parseStreamId`)
- * and a bare `job:` with no jobKey — keeping the "empty jobKey is invalid" invariant (`link()` ignores
- * empty jobKeys) consistent for callers. This is the READ-path alias decoder ONLY: the write/relay side
- * addresses jobs solely by the instance-scoped id, so it must never route through this.
- */
-export function jobKeyOfJobStream(stream: string): string | undefined {
-  if (!stream.startsWith(JOB_STREAM_PREFIX)) return undefined;
-  const jobKey = stream.slice(JOB_STREAM_PREFIX.length);
-  return jobKey === "" ? undefined : jobKey;
 }
 
 /** One job's engine context — the correlation a terminal is lined up against. */

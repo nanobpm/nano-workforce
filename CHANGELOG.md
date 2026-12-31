@@ -1,3 +1,9 @@
+## [0.364.1](https://github.com/nanobpm/nano-workforce/compare/v0.364.0...v0.364.1) (2026-12-31)
+
+### Bug Fixes
+
+* wait for the slot gate's own instance before resolving its caller ([#2091](https://github.com/nanobpm/nano-workforce/issues/2091)) ([a14bab3](https://github.com/nanobpm/nano-workforce/commit/a14bab39284a5b3abf6bd3d98ca17adebe1fd128))
+
 ## [0.364.0](https://github.com/nanobpm/nano-workforce/compare/v0.363.0...v0.364.0) (2026-12-31)
 
 ### Features

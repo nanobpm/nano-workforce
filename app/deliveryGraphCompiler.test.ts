@@ -87,49 +87,6 @@ test("happy path: a well-formed graph compiles to a full preview with no side ef
   assertEquals(r.sideEffects.length, 2);
 });
 
-test("#543 transcript correlation: only an agent node seeds transcriptUrlBase and emits transcriptUrl", async () => {
-  const r = await compileOk(RELEASE_RUNBOOK);
-  // The agent node's subProcess ioMapping threads the seeded base IN (so the completing worker can
-  // build its own jobKey-scoped URL) and propagates the worker-set transcriptUrl OUT to the instance.
-  assert(
-    /<zeebe:input source="=if \(is defined\(transcriptUrlBase\)\) then transcriptUrlBase else null" target="transcriptUrlBase"/.test(
-      r.bpmn,
-    ),
-    "an agent node seeds transcriptUrlBase",
-  );
-  assert(
-    /<zeebe:output source="=if \(is defined\(transcriptUrl\)\) then transcriptUrl else null" target="transcriptUrl"/.test(r.bpmn),
-    "an agent node propagates the worker-emitted transcriptUrl up to the instance scope",
-  );
-  // RELEASE_RUNBOOK has exactly ONE agent node — wait/human/connector must NOT carry the mapping.
-  // The agent node carries exactly TWO transcriptUrl outputs, BOTH agent-local: the propagate-out
-  // ioMapping (the `=if` source above) and the retry reset's `=null` clear (transcriptUrl is in
-  // AGENT_RESULT_LOCAL_VARS, so the retry reset wipes the previous attempt's value — PR #863). A
-  // non-agent kind carries neither, so splitting the count by source keeps that guarantee sharp.
-  assertEquals(
-    (r.bpmn.match(/<zeebe:output source="=if \(is defined\(transcriptUrl\)\)[^>]*target="transcriptUrl"/g) ?? []).length,
-    // Two, both on the ONE agent node: the agent task → node output (issue #1029 explicit result
-    // propagation) and the node subProcess → instance output.
-    2,
-    "only the agent node propagates transcriptUrl out (non-agent kinds do not)",
-  );
-  assertEquals(
-    (r.bpmn.match(/<zeebe:output source="=null" target="transcriptUrl"/g) ?? []).length,
-    1,
-    "only the agent node's retry reset clears transcriptUrl (non-agent kinds have no reset for it)",
-  );
-  assertEquals(
-    (r.bpmn.match(/<zeebe:output [^>]*target="transcriptUrl"/g) ?? []).length,
-    3,
-    "transcriptUrl outputs are exactly the agent node's task→node + node→instance propagate-out + retry-reset clear",
-  );
-  assertEquals(
-    (r.bpmn.match(/target="transcriptUrlBase"/g) ?? []).length,
-    1,
-    "only the agent node seeds transcriptUrlBase",
-  );
-});
-
 test("determinism: the same JSON always yields byte-identical bpmn/diagram/resolved", async () => {
   const a = await compileOk(RELEASE_RUNBOOK);
   const b = await compileOk(RELEASE_RUNBOOK);
@@ -3803,7 +3760,7 @@ test("node scope: an agent node declares its result vars node-local so parallel 
   const el = elementForNode(r.bpmn, "open");
   const sub = r.bpmn.slice(r.bpmn.indexOf(`<bpmn:subProcess id="${el}"`));
   const io = sub.slice(0, sub.indexOf("</zeebe:ioMapping>"));
-  for (const v of ["status", "summary", "question", "error", "pr", "transcriptUrl", "delta", "decision", "value", "escalationNote"]) {
+  for (const v of ["status", "summary", "question", "error", "pr", "delta", "decision", "value", "escalationNote"]) {
     assert(io.includes(`source="=null" target="${v}"`), `'${v}' is declared node-local on the subProcess`);
   }
   // The plain `note` is declared node-local too — as a plan.md WORKER RESULT field via
@@ -4191,15 +4148,15 @@ test("retry-node: the reset clears the FULL declared agent result set, not only 
   // Regression guard (PR #863 Copilot "Previously missed"): the reset hardcoded only
   // status/summary/question/output/error, while every field in AGENT_RESULT_LOCAL_VARS is declared
   // node-local and persists across attempts. A retried worker that omits an optional result field
-  // (transcriptUrl, agentCheckpoint, a PR alias, exitCode, …) would otherwise let the previous
-  // attempt's value republish downstream (stale transcript/PR) or surface in the next escalation. The
+  // (agentCheckpoint, a PR alias, exitCode, …) would otherwise let the previous
+  // attempt's value republish downstream (stale PR) or surface in the next escalation. The
   // reset must clear the whole declared set — a class fix, not just the five named fields.
   const r = await compileOk(PRODUCER_GATE);
   const el = elementForNode(r.bpmn, "open");
   const reset = r.bpmn.slice(r.bpmn.indexOf(`id="${el}_retry"`), r.bpmn.indexOf("</bpmn:intermediateThrowEvent>", r.bpmn.indexOf(`id="${el}_retry"`)));
   // These are declared in AGENT_RESULT_LOCAL_VARS but are NOT emits of the fixture and NOT among the
   // old five-field hardcode, so each is a field the old reset left stale across a retry.
-  for (const v of ["transcriptUrl", "agentCheckpoint", "prUrl", "pullRequest", "branch", "commits", "exitCode", "next_steps", "issue", "completed", "pushed", "truncated", "delta"]) {
+  for (const v of ["agentCheckpoint", "prUrl", "pullRequest", "branch", "commits", "exitCode", "next_steps", "issue", "completed", "pushed", "truncated", "delta"]) {
     assert(new RegExp(`<zeebe:output source="=null" target="${v}" />`).test(reset), `the reset clears '${v}' from the previous attempt`);
   }
 });
@@ -4314,10 +4271,10 @@ test("escalation forms: service-node escalations attach delivery-escalation (ret
   assert(!humanTask.includes('formId="delivery-escalation"'), "no retry select on a plain human step");
 });
 
-test("contract escalation context: carries the agent's own report, question, error, transcript and how to resolve", async () => {
+test("contract escalation context: carries the agent's own report, question, error and how to resolve", async () => {
   const r = await compileOk(PRODUCER_GATE);
   const esc = escBlockForNodeSuffix(r.bpmn, "open", "contract");
-  for (const s of ["Agent report: ", "Agent question: ", "Error: ", "Transcript: ", "Retry this step", "Continue"]) {
+  for (const s of ["Agent report: ", "Agent question: ", "Error: ", "Retry this step", "Continue"]) {
     assert(esc.includes(s), `the context includes '${s}'`);
   }
 });

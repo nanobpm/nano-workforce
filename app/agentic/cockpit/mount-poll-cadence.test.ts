@@ -19,8 +19,7 @@ const AGENT_MS = 20_000;
 const MAX_MS = 120_000;
 
 interface Env {
-  readonly calls: { supply: number; agents: number; transcripts: number };
-  setTranscriptLatency(ms: number): void;
+  readonly calls: { supply: number; agents: number };
   setAgentLatency(ms: number): void;
   setSupplyLatency(ms: number): void;
   setSupplyResponder(fn: (call: number) => { latency: number; body: unknown }): void;
@@ -34,8 +33,7 @@ function installEnv(): Env {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
   const g = globalThis as Record<string, unknown>;
   const saved = { window: g.window, document: g.document, location: g.location, WebSocket: g.WebSocket, fetch: g.fetch };
-  const calls = { supply: 0, agents: 0, transcripts: 0 };
-  let transcriptLatency = 0;
+  const calls = { supply: 0, agents: 0 };
   let agentLatency = 0;
   let supplyLatency = 0;
   let supplyResponder: ((call: number) => { latency: number; body: unknown }) | undefined;
@@ -62,21 +60,12 @@ function installEnv(): Env {
       if (agentLatency === 0) return Promise.resolve(body);
       return new Promise((resolve) => setTimeout(() => resolve(body), agentLatency));
     }
-    if (url.includes("/transcripts")) {
-      calls.transcripts++;
-      const body = ok({ sessions: [] });
-      if (transcriptLatency === 0) return Promise.resolve(body);
-      return new Promise((resolve) => setTimeout(() => resolve(body), transcriptLatency));
-    }
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   };
   return {
     calls,
     setAgentLatency: (ms) => {
       agentLatency = ms;
-    },
-    setTranscriptLatency: (ms) => {
-      transcriptLatency = ms;
     },
     setSupplyResponder: (fn) => {
       supplyResponder = fn;
@@ -107,7 +96,6 @@ async function advance(ms: number): Promise<void> {
 
 const OPTS = {
   reportUrl: "http://app.test/app/api/agentic/supply",
-  transcriptsUrl: "http://app.test/app/api/agentic/transcripts",
   agentInstancesUrl: "http://app.test/app/api/agentic/agent-instances",
   relayUrl: "ws://app.test/agentic",
   refreshMs: SUPPLY_MS,
@@ -201,21 +189,6 @@ test("a history refresh queued then settled while hidden does not double the vis
     env.setHidden(false);
     await advance(SUPPLY_MS);
     assertEquals(env.calls.agents, before + 1, "returning to the tab performs one list refresh, not two");
-  });
-});
-
-test("a transcript refresh queued then settled while hidden does not double the visibility refresh", async () => {
-  await withCockpit(async (env) => {
-    env.setTranscriptLatency(3_000);
-    await advance(2 * SUPPLY_MS); // a transcripts fetch is in flight and a later supply tick queued another
-    env.setHidden(true);
-    await advance(5_000); // the outstanding fetch settles while hidden, leaving the queued flag set
-    env.setTranscriptLatency(0);
-    const before = env.calls.transcripts;
-    env.setHidden(false);
-    await flush();
-    await flush();
-    assertEquals(env.calls.transcripts, before + 1, "returning to the tab fetches transcripts once, not twice");
   });
 });
 

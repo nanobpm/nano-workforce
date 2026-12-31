@@ -19,7 +19,6 @@
 // Every error carries a JSON-path-qualified `path` (`nodes[2].kind`, `edges[1].from`, …) so the
 // caller can point the author straight at the offending input.
 
-import { TRANSCRIPT_URL_BASE_VAR } from "./agentic/transcript-url.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isEnvKey } from "./contracts.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
@@ -314,7 +313,6 @@ export const AGENT_RESULT_LOCAL_VARS = [
   "pushed",
   "truncated",
   "agentCheckpoint",
-  "transcriptUrl",
   "delta",
   "approved",
   "findings",
@@ -428,7 +426,7 @@ export const ESCALATION_LOCAL_VARS = [ESCALATION_DECISION_VAR, "value", ESCALATI
  * runner's `nodeInputs.<el>`. These live in the SAME node-local subProcess scope the emit's source
  * variable occupies (a service-node fact's source is the fact's own name), so an emit named after one
  * collides with the node's own configuration. */
-export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", "queueWait", TRANSCRIPT_URL_BASE_VAR] as const;
+export const AGENT_CONFIG_VARS = ["jobType", "appendPrompt", "nodeTimeout", "slaCheckEvery", "queueWait"] as const;
 
 /** Issue #1016: the result variables the agent work-SLA check (`pr.agent-sla-check`, inside the agent
  * node's `<el>_work` scope) returns. The engine propagates worker results verbatim, so they land in the
@@ -508,7 +506,7 @@ export const DELIVERY_SCAFFOLDING_VARS = ["boundFacts", "nodeInputs", "nodeInput
  *   • **Config variables** are reserved ONLY for the kind whose own config they are — and only for
  *     `agent`/`connector`, the kinds whose emit source IS the fact's own name ({@link factSourceVar}).
  *     The retry reset clears every declared emit source var, so an `agent` emitting `appendPrompt`/
- *     `jobType`/`nodeTimeout`/`transcriptUrlBase`, or a `connector` emitting `target`/`payload`/
+ *     `jobType`/`nodeTimeout`, or a `connector` emitting `target`/`payload`/
  *     `dedupeKey`/`nodeTimeout`, has its CONFIG nulled without re-entering the input mappings — the
  *     retried node activates unconfigured. An `agent` emitting `target` (a connector-only config var) is
  *     NOT a collision: an agent seeds no `target`. A cross-kind name is therefore allowed.
