@@ -12,7 +12,7 @@ import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
 import { settleEndedQueueEntries } from "./endedQueueEntries.ts";
 import { FeatureStartRefusedError, startFeature } from "./feature.ts";
 import { submitPr } from "./prSubmit.ts";
-import { healFalseMerges, recordMergeVerified } from "./mergedTruth.ts";
+import { healFalseMerges, type PrLanding, recordMergeVerified } from "./mergedTruth.ts";
 import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
 import { configureRepoLockWaitWarning, coalesceLockRows, implicitHolders, type RepoLockWaitWarning, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 import {
@@ -1832,4 +1832,24 @@ test("issue #2099: settling a closed PR never clears an enqueue recorded during 
   await settleEndedQueueEntries(data, async () => (seedQueued(db, "o/r#61"), "closed"), { lastChecked: new Map() });
   const { engine } = fakeEngine();
   assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+});
+
+test("issue #2099: more candidates than the per-pass cap never starve a later PR", async () => {
+  const { data, db } = fresh();
+  for (const n of [70, 71, 72]) {
+    seedPr(db, `o/r#${n}`, "abandoned");
+    seedQueued(db, `o/r#${n}`);
+  }
+  const reads: number[] = [];
+  const read = async (_repo: string, n: number): Promise<PrLanding> => {
+    reads.push(n);
+    return n === 72 ? "merged" : "open";
+  };
+  const opts = { lastChecked: new Map<string, number>(), recheckMs: 1000, maxPerPass: 2 };
+  // Every pass runs after the recheck window, so the earlier, still-open PRs are due again each time.
+  assert.deepEqual(await settleEndedQueueEntries(data, read, { ...opts, nowMs: 10_000 }), []);
+  assert.deepEqual(await settleEndedQueueEntries(data, read, { ...opts, nowMs: 20_000 }), ["o/r#72"]);
+  await settleEndedQueueEntries(data, read, { ...opts, nowMs: 30_000 });
+  // Never-checked first, then least recently checked.
+  assert.deepEqual(reads, [70, 71, 72, 70, 71, 70]);
 });

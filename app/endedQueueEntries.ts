@@ -8,6 +8,7 @@ import type { DataLayer } from "@nanobpm/urban";
 import { activeStatusesFor, trackingTargetFor } from "./instanceTracking.ts";
 import { outstandingQueueEntry, recordDequeued } from "./mergeAudit.ts";
 import { type PrLanding, recordMergeVerified } from "./mergedTruth.ts";
+import { dueLeastRecentlyChecked } from "./pollThrottle.ts";
 import { parsePr } from "./prParse.ts";
 import { queuedPrKeys } from "./runLockLiveness.ts";
 
@@ -15,7 +16,8 @@ import { queuedPrKeys } from "./runLockLiveness.ts";
 const settleLastChecked = new Map<string, number>();
 
 /** Settle ended runs' outstanding queue entries. PRs recorded `merged` are left to `healFalseMerges`,
- *  which verifies them. Each PR is read at most once per `recheckMs`, and at most `maxPerPass` per pass.
+ *  which verifies them. Each PR is read at most once per `recheckMs`, and at most `maxPerPass` per pass,
+ *  least recently read first, so PRs that stay open never starve a later one.
  *  `readState` must be deadline-bounded: the poll loop awaits it. Returns the settled PR keys. */
 export async function settleEndedQueueEntries(
   data: DataLayer,
@@ -37,10 +39,8 @@ export async function settleEndedQueueEntries(
   const outstanding = await queuedPrKeys(data, ended.map((r) => r.pr_key), nowMs);
   const settled: string[] = [];
   let checked = 0;
-  for (const prKey of outstanding) {
+  for (const prKey of dueLeastRecentlyChecked(outstanding, lastChecked, nowMs, recheckMs)) {
     if (checked >= maxPerPass) break;
-    const last = lastChecked.get(prKey);
-    if (last !== undefined && nowMs - last < recheckMs) continue;
     const pr = parsePr(prKey);
     if (!pr) continue;
     checked++;
