@@ -86,15 +86,10 @@ export const AGENT_INSTANCES_MAX_ELEMENT_KEYS = 200;
  * placement never resolved has no key and is left out, because it can't be tied to one run.
  */
 export function workerElementInstanceKeys(
-  store: { byInstance(instance: string): readonly { readonly elementInstanceKey?: string }[] } | undefined,
+  store: { elementInstanceKeysByInstance(instance: string, limit: number): string[] } | undefined,
   instance: string,
 ): string[] {
-  const keys = new Set<string>();
-  for (const row of store?.byInstance(instance) ?? []) {
-    if (present(row.elementInstanceKey)) keys.add(row.elementInstanceKey);
-    if (keys.size >= AGENT_INSTANCES_MAX_ELEMENT_KEYS) break;
-  }
-  return [...keys];
+  return store?.elementInstanceKeysByInstance(instance, AGENT_INSTANCES_MAX_ELEMENT_KEYS) ?? [];
 }
 
 /** The selectors {@link readAgentHistory} understands beyond the required `agentInstanceKey`. */
@@ -342,12 +337,14 @@ export async function readAgentHistory(
     commitStatus: { $in: [...AGENT_HISTORY_COMMIT_STATUSES] },
   };
 
-  // allSettled, not all: a rejection must not return (and so release a concurrency slot) while the
-  // sibling engine request is still outstanding (#1499 review).
+  // The summary BEFORE the turns, never in parallel: a summary that says the run completed then proves
+  // the turns read after it include the last ones, so a caller may treat that history as final. It also
+  // means no engine request is outstanding when a rejection releases the concurrency slot (#1499 review).
+  const summary = await reader.getAgentInstance(agentInstanceKey);
   // Follow the history cursor (bounded) through the ONE canonical paged reader, so a drilled command
   // beyond the engine's first page stays reachable from its Cockpit link (#1560 review).
   let lastPage: SearchPageInfo | undefined;
-  const paged = readPaged<AgentHistoryRecord>({
+  const paged = await readPaged<AgentHistoryRecord>({
     fetchPage: async (after) => {
       const res = await reader.searchAgentInstanceHistoryPage(agentInstanceKey, {
         filter,
@@ -360,13 +357,8 @@ export async function readAgentHistory(
     budget: readBudget({ bytes: AGENT_HISTORY_VIEW_MAX_BYTES, pages: AGENT_HISTORY_VIEW_MAX_PAGES }),
     charge: "page",
   });
-  const [recordsResult, summaryResult] = await Promise.allSettled([paged, reader.getAgentInstance(agentInstanceKey)]);
-  if (recordsResult.status === "rejected") throw recordsResult.reason;
-  if (summaryResult.status === "rejected") throw summaryResult.reason;
-  const rawRecords = recordsResult.value.items;
-  const partial = recordsResult.value.stop !== "complete";
-  const summary = summaryResult.value;
-  const records = rawRecords.map(toWireRecord).sort((a, b) => {
+  const partial = paged.stop !== "complete";
+  const records = paged.items.map(toWireRecord).sort((a, b) => {
     if (a.loopIteration !== b.loopIteration) return a.loopIteration - b.loopIteration;
     return a.historyItemKey.localeCompare(b.historyItemKey);
   });

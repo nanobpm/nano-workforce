@@ -290,3 +290,60 @@ test("clicking a worker name opens its detail page", async () => {
   assert.deepEqual(cockpit.currentRoute, { kind: "worker", instance: "wk-a" });
   assert.equal(r.host.byData("worker-detail", "wk-a").length, 1);
 });
+
+for (const [name, leave] of [
+  ["another worker", (c: ReturnType<typeof bootSupplyCockpit>) => c.openWorker("wk-b")],
+  ["the main page", (c: ReturnType<typeof bootSupplyCockpit>) => c.back()],
+] as const) {
+  test(`leaving a worker's page for ${name} drops its run list, open conversation and in-flight detail read`, async () => {
+    const r = rig();
+    let release: (() => void) | undefined;
+    let hold = false;
+    const cockpit = bootSupplyCockpit({
+      ...r.env,
+      fetchAgentHistory: () =>
+        hold
+          ? new Promise((resolve) => {
+              release = () => resolve(history);
+            })
+          : Promise.resolve(history),
+    });
+    const children = (cls: string) => r.host.byClass(cls)[0]?.children.length;
+    await cockpit.refresh();
+    cockpit.openWorker("wk-a");
+    await flush();
+    await cockpit.viewAgentHistory("ai-old");
+    await flush();
+    assert.equal(children("cockpit-agent-detail-region"), 1, "worker A's conversation is open");
+    hold = true;
+    const late = cockpit.viewAgentHistory("ai-old");
+    leave(cockpit);
+    assert.equal(children("cockpit-agent-detail-region"), 0, "the conversation is gone at once");
+    assert.equal(children("cockpit-agent-region"), 0, "so is the run list");
+    assert.equal(cockpit.currentAgentInstanceKey, undefined);
+    release?.();
+    await late;
+    await flush();
+    assert.equal(children("cockpit-agent-detail-region"), 0, "worker A's late read never renders on the new page");
+    assert.equal(cockpit.currentAgentInstanceKey, undefined);
+  });
+}
+
+test("a slower read of an earlier selection never replaces a newer one", async () => {
+  const r = rig();
+  let releaseOld: (() => void) | undefined;
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    fetchAgentHistory: (key) =>
+      key === "ai-old"
+        ? new Promise((resolve) => {
+            releaseOld = () => resolve(history);
+          })
+        : Promise.resolve({ ...history, agentInstanceKey: key }),
+  });
+  const slow = cockpit.viewAgentHistory("ai-old");
+  await cockpit.viewAgentHistory("ai-new");
+  releaseOld?.();
+  await slow;
+  assert.equal(cockpit.currentAgentInstanceKey, "ai-new");
+});

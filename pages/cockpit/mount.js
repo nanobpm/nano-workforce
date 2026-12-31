@@ -625,6 +625,10 @@ export function mountCockpit(host, opts = {}) {
   let pausedHidden = false;
   let agentRefreshPending = false;
   let shownAgentInstanceKey;
+  // Whether the shown history is final (its run had completed before its turns were read), and its
+  // content, so re-reading an unfinished one redraws only when something changed.
+  let shownHistoryFinal = false;
+  let shownHistoryContent;
   // In-flight guard for an auto-triggered agent-history read, distinct from `shownAgentInstanceKey`.
   // The focus auto-opens the newest run's history once; marking it `shown` only AFTER the read renders
   // (in viewAgentHistory) means a failed/timed-out read leaves `shown` unset so a later poll retries —
@@ -734,8 +738,12 @@ export function mountCockpit(host, opts = {}) {
     } catch (err) {
       onError(err);
     }
-    // The worker page lists that worker's runs. A focus change above already started its own refresh.
-    if (focusGen === previousGen && routeInstance() !== previousInstance) void refreshAgentHistory();
+    // The worker page lists that worker's runs. A focus change above already reset the panels and
+    // started its own refresh.
+    if (focusGen === previousGen && routeInstance() !== previousInstance) {
+      resetAgentPanels();
+      void refreshAgentHistory();
+    }
   }
 
   window.addEventListener("hashchange", onHashChange);
@@ -782,6 +790,19 @@ export function mountCockpit(host, opts = {}) {
     setFocus(undefined);
   }
 
+  // Drop everything the history panels hold for the previous focus or worker route: the list (a click
+  // on a stale row would open its run under the new one, review #834), the detail, the selection, and
+  // any detail read still in flight.
+  function resetAgentPanels() {
+    detailToken++;
+    shownAgentInstanceKey = undefined;
+    autoHistoryKey = undefined;
+    preferredAgentInstanceKey = undefined;
+    userPickedRun = false;
+    agentRegion.replaceChildren();
+    agentDetailRegion.replaceChildren();
+  }
+
   function setFocus(key) {
     // A new focus invalidates every in-flight focus-scoped read (list/scan/detail) and the terminal
     // that was following the old focus. Bump the generation first so any awaited result now resolving
@@ -791,34 +812,29 @@ export function mountCockpit(host, opts = {}) {
     focusKeys = new Set(key == null ? [] : [key]);
     focusAuto = key != null;
     autoDrillStream = undefined;
-    shownAgentInstanceKey = undefined;
-    autoHistoryKey = undefined;
-    preferredAgentInstanceKey = undefined;
-    userPickedRun = false;
-    // Clear the agent-history LIST alongside the detail: leaving the old focus's list up until the new
-    // focus's reads land would let a click on a stale row start a detail read under the new focus's
-    // generation, surfacing A's history beneath B's banner (review #834).
-    agentRegion.replaceChildren();
-    agentDetailRegion.replaceChildren();
+    resetAgentPanels();
     teardownTerminal();
     setMode(undefined);
     renderFocus();
     void focusTick();
   }
 
-  // Follow the focus: drill into a live job of any process in the focused tree. With none running
-  // the terminal is idle and the tree's settled turns are in the agent-history panel.
-  function autoFocusTerminal() {
-    if (!focusAuto || disposed) return;
+  // The running jobs of any process in the focused tree.
+  function focusedLiveJobs() {
     // A job matches on its own process instance OR its call-hierarchy root (#948): the grid link names
     // the root run, while the agent often runs in a callActivity child the engine has no AgentInstance
     // for yet — the server-resolved `rootProcessInstanceKey` is then the only link back to the focus.
     const inFocus = (c) =>
       (c.processInstanceKey != null && focusKeys.has(c.processInstanceKey)) ||
       (c.rootProcessInstanceKey != null && focusKeys.has(c.rootProcessInstanceKey));
-    const matching = (lastReport?.correlations ?? []).filter(
-      (c) => inFocus(c) && typeof c.stream === "string" && c.stream !== "",
-    );
+    return (lastReport?.correlations ?? []).filter((c) => inFocus(c) && typeof c.stream === "string" && c.stream !== "");
+  }
+
+  // Follow the focus: drill into a live job of any process in the focused tree. With none running
+  // the terminal is idle and the tree's settled turns are in the agent-history panel.
+  function autoFocusTerminal() {
+    if (!focusAuto || disposed) return;
+    const matching = focusedLiveJobs();
     // Remember EVERY matching job's process, not just the one drilled into, so a later job of a
     // parallel child still matches the focus.
     for (const c of matching) if (c.processInstanceKey != null) focusKeys.add(c.processInstanceKey);
@@ -1050,8 +1066,12 @@ export function mountCockpit(host, opts = {}) {
       // request stacking on the one already outstanding (#834).
       // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
       // older but still-retained run may be absent from it and must not fall back to an unrelated run.
-      const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
-      if (!isHidden() && key != null && !userPickedRun && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
+      // A shown history that is not final is read again on each refresh once no focused job is live: the
+      // read right after a job ended can still return the server's shared copy from before the last turns.
+      const reread = shownAgentInstanceKey != null && !shownHistoryFinal && focusedLiveJobs().length === 0;
+      const target = reread ? shownAgentInstanceKey : chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
+      const wanted = reread || shownAgentInstanceKey == null;
+      if (!isHidden() && key != null && !userPickedRun && wanted && target != null && autoHistoryKey !== target) {
         autoHistoryKey = target;
         void viewAgentHistory(target);
       }
@@ -1100,10 +1120,16 @@ export function mountCockpit(host, opts = {}) {
     }
     if (disposed || gen !== focusGen || token !== detailToken) return;
     try {
+      const reread = shownAgentInstanceKey === agentInstanceKey;
+      const content = JSON.stringify([report.items, report.page, report.instance]);
+      // An unchanged re-read keeps the DOM, and with it the turns the operator expanded.
+      if (!reread || content !== shownHistoryContent) renderAgentHistory(agentDetailRegion, doc, agentHistoryView(report));
       shownAgentInstanceKey = agentInstanceKey;
-      renderAgentHistory(agentDetailRegion, doc, agentHistoryView(report));
-      // Re-render the list so the just-selected run shows as active (best-effort).
-      void refreshAgentHistory();
+      shownHistoryContent = content;
+      shownHistoryFinal = report.instance?.completionDate != null || report.instance?.status === "COMPLETED";
+      // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
+      // the list refresh is what starts it, so the two would chase each other without a pause.
+      if (!reread) void refreshAgentHistory();
     } catch (err) {
       onError(err);
     } finally {

@@ -187,11 +187,11 @@ test("listAgentInstances: `instance` returns only the runs that worker's attribu
   }
 });
 
-test("workerElementInstanceKeys: distinct, bounded, skips unplaced rows, and is empty without a store", () => {
-  const rows = [{ elementInstanceKey: "a" }, {}, { elementInstanceKey: "a" }, { elementInstanceKey: "b" }];
-  assertEquals(workerElementInstanceKeys({ byInstance: () => rows }, "w"), ["a", "b"]);
-  const many = Array.from({ length: AGENT_INSTANCES_MAX_ELEMENT_KEYS + 5 }, (_, i) => ({ elementInstanceKey: String(i) }));
-  assertEquals(workerElementInstanceKeys({ byInstance: () => many }, "w").length, AGENT_INSTANCES_MAX_ELEMENT_KEYS);
+test("workerElementInstanceKeys: asks the store for a bounded list, and is empty without a store", () => {
+  const asked: unknown[] = [];
+  const store = { elementInstanceKeysByInstance: (...args: [string, number]) => (asked.push(args), ["a"]) };
+  assertEquals(workerElementInstanceKeys(store, "w"), ["a"]);
+  assertEquals(asked, [["w", AGENT_INSTANCES_MAX_ELEMENT_KEYS]]);
   assertEquals(workerElementInstanceKeys(undefined, "w"), []);
 });
 

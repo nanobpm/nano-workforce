@@ -760,3 +760,111 @@ test("a worker's page lists that worker's engine runs as its job history; the ma
     restore();
   }
 });
+
+/** Set the cockpit's own hash and fire the hashchange a real navigation would. */
+function navigate(hash: string): void {
+  (globalThis as { location: { hash: string } }).location.hash = hash;
+  const win = (globalThis as { window: { Event: new (t: string) => unknown; dispatchEvent: (e: unknown) => void } }).window;
+  win.dispatchEvent(new win.Event("hashchange"));
+}
+
+for (const [name, to] of [
+  ["another worker", "#/cockpit/worker/wk-b"],
+  ["the main page", "#/cockpit"],
+] as const) {
+  test(`leaving a worker's page for ${name} drops its run list, open conversation and in-flight detail read`, async () => {
+    const base = focusStub({ correlations: [] });
+    let holdHistory = false;
+    let release: (() => void) | undefined;
+    const restore = installEnv((url) => {
+      const res = base(url);
+      if (holdHistory && url.includes("/history")) {
+        return new Promise((resolve) => {
+          release = () => resolve(res);
+        });
+      }
+      return res;
+    });
+    (globalThis as { location: { hash: string } }).location.hash = "#/cockpit/worker/wk-a";
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      const handle = mountCockpit(document.getElementById("root"), OPTS);
+      const detail = () => document.querySelector(".cockpit-agent-detail-region");
+      try {
+        await settle();
+        await handle.viewAgentHistory("ai-7");
+        await settle();
+        assertEquals(detail()?.childElementCount, 1, "worker A's conversation is open");
+        holdHistory = true;
+        void handle.viewAgentHistory("ai-7");
+        navigate(to);
+        assertEquals(detail()?.childElementCount, 0, "the conversation is gone at once");
+        assertEquals(document.querySelector(".cockpit-agent-region")?.childElementCount, 0, "so is the run list");
+        await settle();
+        release?.();
+        await settle();
+        assertEquals(detail()?.childElementCount, 0, "worker A's late read never renders on the new page");
+      } finally {
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("a stale history read right after the focused job ended is read again until the run is final", async () => {
+  const state = { correlations: [{ jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" }] as unknown[] };
+  const base = mutableFocusStub(state);
+  let served = { text: "still running", instance: FOCUS_INSTANCE as Record<string, unknown> };
+  let reads = 0;
+  const restore = installEnv((url) => {
+    if (!url.includes("/history")) return base(url);
+    reads++;
+    const items = [{ ...FOCUS_HISTORY.items[0], content: [{ contentType: "TEXT", text: served.text }] }];
+    const body = { ...FOCUS_HISTORY, generatedAt: `read-${reads}`, instance: served.instance, items };
+    return Promise.resolve({ ok: true, status: 200, json: async () => body });
+  });
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+    const poll = async () => {
+      mock.timers.tick(1000);
+      await handle.refresh();
+      await settle();
+    };
+    const turn = () => document.querySelector(".cockpit-agent-turn");
+    try {
+      await settle();
+      assertEquals(reads, 1);
+      await poll();
+      assertEquals(reads, 1, "a run whose job is still live is not re-read: the terminal shows it");
+
+      // The job ends, but the server still answers from the copy it shared before the last turns.
+      state.correlations = [];
+      await poll();
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("still running"));
+      const stale = turn();
+      const afterEnd = reads;
+      await settle();
+      assertEquals(reads, afterEnd, "re-reads follow the list refresh, they never chase each other");
+      await poll();
+      assertEquals(reads, afterEnd + 1, "one re-read per list refresh");
+      assert(turn() === stale, "an unchanged re-read keeps the rendered turns");
+
+      served = { text: "the final turn", instance: { ...FOCUS_INSTANCE, status: "COMPLETED", completionDate: "2024-01-01T01:00:00Z" } };
+      await poll();
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("the final turn"));
+      const settled = reads;
+      await poll();
+      assertEquals(reads, settled, "a final history is not read again");
+    } finally {
+      mock.timers.reset();
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});

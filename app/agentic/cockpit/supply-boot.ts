@@ -173,6 +173,9 @@ class SupplyCockpit implements SupplyCockpitHandle {
   #agentRefreshPending = false;
   // The agent instance whose settled history is currently rendered in the detail region, if any.
   #shownAgentInstanceKey: string | undefined;
+  // Identifies the newest detail selection. A newer selection or a route change bumps it, so a slower
+  // read for the previous one is dropped instead of rendering over it.
+  #detailToken = 0;
   #route: CockpitRoute = { kind: "main" };
   #view: SupplyView | undefined;
   // Bumped by every start()/stop() so an in-flight #tick() from a previous start cycle can't
@@ -352,6 +355,25 @@ class SupplyCockpit implements SupplyCockpitHandle {
     });
   }
 
+  /** Move to `route`. A different worker (or none) drops the previous route's list, detail, selection
+   * and in-flight detail read, so one worker's conversation never shows under another's header. */
+  #navigate(route: CockpitRoute): void {
+    const previous = this.#routeInstance();
+    this.#route = route;
+    if (this.#routeInstance() !== previous) {
+      this.#detailToken++;
+      this.#shownAgentInstanceKey = undefined;
+      this.#agentRegion?.replaceChildren();
+      this.#agentDetailRegion?.replaceChildren();
+    }
+    try {
+      this.#renderRoute();
+    } catch (err) {
+      this.#env.onError?.(err);
+    }
+    void this.#refreshAgentHistory();
+  }
+
   /** The worker instance the current route is about, if any. */
   #routeInstance(): string | undefined {
     return this.#route.kind === "worker" ? this.#route.instance : undefined;
@@ -412,6 +434,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
     if (this.#disposed) return;
     const fetchAgentHistory = this.#env.fetchAgentHistory;
     if (fetchAgentHistory === undefined || this.#agentDetailRegion === undefined) return;
+    const token = ++this.#detailToken;
     let report: AgentHistoryReport;
     try {
       report = await this.#bounded(() => fetchAgentHistory(agentInstanceKey), "agent-history");
@@ -420,7 +443,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
       this.#env.onError?.(err);
       return;
     }
-    if (this.#disposed || this.#agentDetailRegion === undefined) return;
+    if (this.#disposed || token !== this.#detailToken) return;
     try {
       this.#shownAgentInstanceKey = agentInstanceKey;
       renderAgentHistory(this.#agentDetailRegion, this.#env.doc, agentHistoryView(report));
@@ -591,24 +614,12 @@ class SupplyCockpit implements SupplyCockpitHandle {
 
   openWorker(instance: string): void {
     if (this.#disposed) return;
-    this.#route = { kind: "worker", instance };
-    try {
-      this.#renderRoute();
-    } catch (err) {
-      this.#env.onError?.(err);
-    }
-    void this.#refreshAgentHistory();
+    this.#navigate({ kind: "worker", instance });
   }
 
   back(): void {
     if (this.#disposed) return;
-    this.#route = { kind: "main" };
-    try {
-      this.#renderRoute();
-    } catch (err) {
-      this.#env.onError?.(err);
-    }
-    void this.#refreshAgentHistory();
+    this.#navigate({ kind: "main" });
   }
 
   dispose(): void {

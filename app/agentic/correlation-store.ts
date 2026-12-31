@@ -13,15 +13,15 @@
 // idempotently on store construction (so unit tests over an in-memory DB have the table). Its
 // EFFECTIVE shape is reproduced by the forward-only migrations `db/migrations/078_agentic_correlation.sql`
 // (base table) + `086_agentic_correlation_element_instance.sql` (#544 expand: the additive, nullable
-// `element_instance_key`). A drift-guard test (`correlation-store.test.ts`) applies those migrations to
-// one DB and the canonical DDL to another and asserts the two schemas are identical, so they can never
+// `element_instance_key`) + `314_agentic_correlation_instance_placed.sql` (the worker
+// job-history index). A drift-guard test (`correlation-store.test.ts`) applies those migrations to one DB and the canonical DDL to another and asserts the two schemas are identical, so they can never
 // diverge (the migrations, once merged, are immutable — the canonical DDL is what evolves).
 
 import { parseStreamId } from "@nanobpm/agentic/emit";
 import type { SqliteDb } from "@nanobpm/agentic/transcript";
 
 /**
- * The canonical DDL for the durable correlation table. The `078_*` + `086_*` migrations reproduce this
+ * The canonical DDL for the durable correlation table. The `078_*` + `086_*` + `314_*` migrations reproduce this
  * effective shape (see the drift-guard test); `element_instance_key` is appended LAST to match the
  * order SQLite gives a column added via `ALTER TABLE ... ADD COLUMN`.
  */
@@ -43,6 +43,7 @@ CREATE INDEX IF NOT EXISTS ix_agentic_correlation_instance ON agentic_correlatio
 CREATE INDEX IF NOT EXISTS ix_agentic_correlation_process_instance ON agentic_correlation (process_instance_key);
 CREATE INDEX IF NOT EXISTS ix_agentic_correlation_plan ON agentic_correlation (plan_key);
 CREATE INDEX IF NOT EXISTS ix_agentic_correlation_element_instance ON agentic_correlation (element_instance_key);
+CREATE INDEX IF NOT EXISTS ix_agentic_correlation_instance_placed ON agentic_correlation (instance, completed_at DESC, job_key DESC, element_instance_key) WHERE element_instance_key > '';
 `;
 
 /** One durable attribution row: which worker ran a job, plus its (best-effort) engine context. */
@@ -195,14 +196,24 @@ export class AgenticCorrelationStore {
     return jobKey === undefined ? undefined : this.get(jobKey);
   }
 
-  /** Every durable attribution recorded for a worker instance, newest completion first. */
-  byInstance(instance: string): DurableCorrelation[] {
+  /**
+   * The distinct element-instance keys a worker instance occupied, newest completion first, at most
+   * `limit`. Rows whose placement never resolved are skipped. The bound is in the query: it walks
+   * `ix_agentic_correlation_instance_placed` newest first and stops at `limit`, so its cost does not
+   * grow with the worker's history. (`+n.instance` keeps the dedupe probe on the element-instance index.)
+   */
+  elementInstanceKeysByInstance(instance: string, limit: number): string[] {
     if (instance === "") return [];
-    const rows = this.#db.all<Row>(
-      "SELECT * FROM agentic_correlation WHERE instance = ? ORDER BY completed_at DESC, job_key DESC",
-      [instance],
+    const rows = this.#db.all<{ element_instance_key: string }>(
+      `SELECT c.element_instance_key FROM agentic_correlation c
+       WHERE c.instance = ? AND c.element_instance_key > '' AND NOT EXISTS (
+         SELECT 1 FROM agentic_correlation n
+         WHERE n.element_instance_key = c.element_instance_key AND +n.instance = c.instance
+           AND (n.completed_at, n.job_key) > (c.completed_at, c.job_key))
+       ORDER BY c.completed_at DESC, c.job_key DESC LIMIT ?`,
+      [instance, limit],
     );
-    return rows.map(fromRow);
+    return rows.map((r) => r.element_instance_key);
   }
 
   /**
