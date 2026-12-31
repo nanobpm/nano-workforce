@@ -34,7 +34,6 @@ import type {
   ResolvedDeliveryEdge,
   ResolvedDeliveryNode,
 } from "../nano-generated/api-io.d.ts";
-import { TRANSCRIPT_URL_BASE_VAR, TRANSCRIPT_URL_VAR } from "./agentic/transcript-url.ts";
 import { CONVERGE_MERGE_TARGET, CONVERGE_TARGET, isConvergeTarget, MERGE_MAIN_TARGET } from "./convergeTargets.ts";
 import { DELIVERY_CONNECTOR_TASK_TYPE } from "./deliveryConnector.ts";
 import {
@@ -2026,11 +2025,6 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
       // Issue #1020: the separate, LONGER queue-wait threshold (runner-derived `agentQueueWait`), falling
       // back to the default so a hand-seeded instance never arms a null (instant) timer.
       inputs.push({ source: `=if (is defined(${cfg("queueWait").slice(1)}) and ${cfg("queueWait").slice(1)} != null) then ${cfg("queueWait").slice(1)} else ${feelStr(AGENT_QUEUE_WAIT_DEFAULT)}`, target: "queueWait" });
-      // Stage 0 transcript correlation (#543): seed the transcript URL base so the completing fleet
-      // worker can append its own jobKey-scoped stream and emit `transcriptUrl` (below). `transcriptUrlBase`
-      // is a top-level launch variable (deliveryRunner) — guarded so a hand-seeded instance without it
-      // threads null rather than raising a FEEL error.
-      inputs.push({ source: guarded(TRANSCRIPT_URL_BASE_VAR), target: TRANSCRIPT_URL_BASE_VAR });
       // Issue #962: the `converge`/`merge` completion policy's connector config (`target`/`dedupeKey`)
       // is deliberately NOT seeded here at subProcess scope — `target`/`dedupeKey` are valid agent emit
       // names, so a subProcess-scoped seed could be overwritten by an agent result (or cleared by the
@@ -2243,12 +2237,7 @@ function ioMappingLines(w: NodeWiring, boundInputs: readonly BoundInput[]): stri
     outputs.push({ source, target: `${el}_${fact.name}` });
   }
 
-  // Stage 0 transcript correlation (#543): propagate the completing worker's `transcriptUrl` (built
-  // from the seeded base + its jobKey) up to the process-instance scope, where Nano Explorer's
-  // variables panel renders it as the link from this run to the agent's transcript. Guarded so a job
-  // completed without it (an older fleet worker) threads null instead of raising a FEEL error.
   if (node.kind === "agent") {
-    outputs.push({ source: guarded(TRANSCRIPT_URL_VAR), target: TRANSCRIPT_URL_VAR });
     // Issue #1028: publish the agent's self-reported status so a consumer bound to its facts can tell a
     // SKIPPED producer (nothing to do, no PR) from an unbound fact and complete as a no-op.
     outputs.push({ source: guarded("status"), target: agentStatusVar(el) });
@@ -2485,7 +2474,7 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
     feel += ` + " Required emit '${f.name}': " + (if ${present} then "present" else "MISSING (null)") + "."`;
   }
   // The node's OWN agent report (node-local since the result vars are declared on the subProcess): what
-  // the agent said it did / why it stopped, its question for the operator, and the transcript link — the
+  // the agent said it did / why it stopped and its question for the operator — the
   // actionable content the bare status line above never carried (171774's three report-less escalations).
   const text = (v: string): string => `(is defined(${v}) and ${v} != null and string(${v}) != "")`;
   // Each fragment reads as its own sentence on the plain-text "Decision context" (terminal period added
@@ -2494,7 +2483,6 @@ function agentContractContextFeel(nodeId: string, descriptor: string, requiredEm
   feel += ` + (if ${text("summary")} then " Agent report: " + ${sentence("summary")} else " Agent report: (the agent returned no summary).")`;
   feel += ` + (if ${text("question")} and (not(${text("summary")}) or string(question) != string(summary)) then " Agent question: " + ${sentence("question")} else "")`;
   feel += ` + (if ${text("error")} then " Error: " + ${sentence("error")} else "")`;
-  feel += ` + (if ${text("transcriptUrl")} then " Transcript: " + string(transcriptUrl) else "")`;
   feel += ` + ${feelStr(escalationResolutionHint(nodeEmits, requiredEmits, true))}`;
   return feel;
 }
@@ -3854,7 +3842,7 @@ function retryRequestedVar(el: string, reservedTargets: readonly string[] = []):
  * scriptTask) clears the node-local decision and the previous attempt's emits (a rerun that succeeds
  * may report no status at all; a stale emit would otherwise be republished downstream) — plus, for an
  * agent, its FULL declared result set (every {@link AGENT_RESULT_LOCAL_VARS} field, so a stale
- * `blocked` status can't fail the contract gate again and a stale `transcriptUrl`/PR alias/other
+ * `blocked` status can't fail the contract gate again and a stale PR alias/other
  * optional field can't republish downstream) — plus each escalation's resume-valid flag
  * (`resumeFlagVars`, so a Retry can never leave a stale `true` that the next Continue's validation gate
  * would read) — and appends the operator's {@link ESCALATION_NOTE_VAR} to the agent prompt as retry
@@ -3866,7 +3854,7 @@ function retryResetLines(el: string, kind: "agent" | "connector", emits: readonl
   // Clear the node's declared emits for ANY emitting kind (agent or connector) so a retry never
   // republishes a stale value; for an agent, also clear the FULL declared result set
   // (AGENT_RESULT_LOCAL_VARS — every field declared node-local, not just the five self-reported status
-  // fields) so a retried worker that omits an optional field (transcriptUrl, agentCheckpoint, a PR
+  // fields) so a retried worker that omits an optional field (agentCheckpoint, a PR
   // alias, exitCode, …) cannot let the previous attempt's value republish downstream or surface in the
   // next escalation. For a connector, clear its fixed result metadata (CONNECTOR_RESULT_LOCAL_VARS) for
   // the same reason. The status/summary fields and prompt-guidance are agent-specific (a connector has

@@ -59,7 +59,6 @@
           <nano:extend name="probePollEvery" type="string" optional="true" />
           <nano:extend name="gateKey" type="string" optional="true" />
           <nano:extend name="resolvedArtifacts" type="string" list="true" optional="true" />
-          <nano:extend name="transcriptUrlBase" type="string" optional="true" />
           <nano:extend name="lockMode" type="string" optional="true" />
           <nano:extend name="lockDrainTimeout" type="string" optional="true" />
           <nano:extend name="prSlotKey" type="string" optional="true" />
@@ -862,7 +861,6 @@
           <zeebe:input source="=if (is defined(baseBranchBrief)) then baseBranchBrief else null" target="baseBranchBrief" />
           <zeebe:input source="=if (is defined(resolvedArtifacts)) then resolvedArtifacts else null" target="resolvedArtifacts" />
           <zeebe:input source="=if (is defined(customInstructions)) then customInstructions else null" target="customInstructions" />
-          <zeebe:input source="=if (is defined(transcriptUrlBase)) then transcriptUrlBase else null" target="transcriptUrlBase" />
           <zeebe:input source="=if (is defined(escalationAssignee)) then escalationAssignee else null" target="escalationAssignee" />
           <zeebe:input source="=escalationSlaTimeout" target="escalationSlaTimeout" />
           <zeebe:input source="=if (is defined(implementAgentSlaTimeout) and implementAgentSlaTimeout != null) then implementAgentSlaTimeout else agentSlaTimeout" target="agentSlaTimeout" />
@@ -879,7 +877,6 @@
           <zeebe:output source="=if (is defined(summary)) then summary else null" target="summary" />
           <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
           <zeebe:output source="=if (is defined(question)) then question else null" target="question" />
-          <zeebe:output source="=if (is defined(transcriptUrl)) then transcriptUrl else null" target="transcriptUrl" />
           <zeebe:output source="=if (is defined(resolution)) then resolution else null" target="cellResolution" />
           <zeebe:output source="=if (is defined(prerequisitePr)) then prerequisitePr else null" target="prerequisitePr" />
           <zeebe:output source="=null" target="prerequisiteQuestion" />
@@ -934,7 +931,6 @@
           <zeebe:output source="=null" target="summary" />
           <zeebe:output source="=null" target="pr" />
           <zeebe:output source="=null" target="question" />
-          <zeebe:output source="=null" target="transcriptUrl" />
           <zeebe:output source="=null" target="cellResolution" />
           <zeebe:output source="=null" target="prerequisitePr" />
         </zeebe:ioMapping>

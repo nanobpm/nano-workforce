@@ -1,18 +1,13 @@
-// Unit tests for the H3 relay ring + transcript store family (ADR 0056, #146).
+// Unit tests for the H3 relay ring family (ADR 0056, #146).
 //
-// Exercises the acceptance surface of the mounted family through {@link RelayTranscriptService}:
+// Exercises the acceptance surface of the mounted family through {@link RelayService}:
 //   - ring resume: a late/reconnecting consumer replays from an offset with no loss or duplication;
 //   - lane priority: a bulk-output storm never head-of-line-blocks a control-lane frame;
-//   - retention-by-lifecycle: an ephemeral stream's transcript is persisted on completion (and swept
-//     after retention); a long-lived stream is checkpointed and stays reattachable, never auto-completed;
-//   - disconnect-driven completion: an ephemeral stream flushes when its producer connection drops.
-// Plus a drift guard proving `db/migrations/024_agentic_transcript.sql` mirrors the package's canonical
-// transcript DDL byte-for-byte.
-import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+//   - completion: an ephemeral stream completes on its terminal event, a superseding job, or its
+//     producer's disconnect, and a completed stream is terminal;
+//   - correlation: linking, release, durable worker attribution and the engine reconcile backstop.
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { ConnectionRegistry } from "@nanobpm/agentic/channel";
 import type { Frame } from "@nanobpm/agentic/protocol";
 import { RELAY_FAMILY } from "@nanobpm/agentic/relay";
@@ -21,7 +16,6 @@ import {
   type SqliteDb,
   TRANSCRIPT_EVENT_MARKER,
   TRANSCRIPT_EVENT_VERSION,
-  TRANSCRIPT_SCHEMA_SQL,
 } from "@nanobpm/agentic/transcript";
 import { assert, assertEquals, assertThrows } from "#test-assert";
 import { composeStreamId } from "@nanobpm/agentic/emit";
@@ -40,17 +34,14 @@ import { createPresenceStore, PresenceRegistry } from "./presence.family.ts";
 import {
   type CorrelationLink,
   createRelayFamily,
-  currentRelayTranscriptService,
+  currentRelayService,
   engineReconcileMs,
   family as relayFamily,
   guardOverlappingPasses,
   RELAY_FAMILY_NAME,
-  RelayTranscriptService,
-  sweepIntervalMs,
+  RelayService,
   UNSCOPED_RECONCILE_GRACE_MS,
 } from "./relay.family.ts";
-
-const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** An in-memory {@link SqliteDb} over `node:sqlite`, matching the store's exec/run/all surface. */
 function memoryDb(): SqliteDb {
@@ -60,27 +51,6 @@ function memoryDb(): SqliteDb {
     run: (sql, params = []) => raw.prepare(sql).run(...params),
     all: <T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] =>
       raw.prepare(sql).all(...params) as T[],
-  };
-}
-
-/** An in-memory {@link SqliteDb} whose exec/run/all can be flipped to throw, to exercise advisory resilience. */
-function flakyDb(): { db: SqliteDb; fail: (on: boolean) => void } {
-  const raw = new DatabaseSync(":memory:");
-  let failing = false;
-  const guard = <T>(fn: () => T): T => {
-    if (failing) throw new Error("sqlite unavailable");
-    return fn();
-  };
-  return {
-    db: {
-      exec: (sql) => guard(() => raw.exec(sql)),
-      run: (sql, params = []) => guard(() => raw.prepare(sql).run(...params)),
-      all: <T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] =>
-        guard(() => raw.prepare(sql).all(...params) as T[]),
-    },
-    fail: (on: boolean) => {
-      failing = on;
-    },
   };
 }
 
@@ -145,11 +115,11 @@ function payloadField(frame: Frame, key: string): unknown {
 }
 
 function mkService(registry: ConnectionRegistry, db: SqliteDb | undefined): {
-  service: RelayTranscriptService;
+  service: RelayService;
   hub: CapturingHub;
 } {
   const hub = capturingHub();
-  const service = new RelayTranscriptService({ hub, registry, db, log: noopLog() });
+  const service = new RelayService({ hub, registry, db, log: noopLog() });
   return { service, hub };
 }
 
@@ -172,9 +142,9 @@ function mkCorrelatedService(
     isInstanceLive?: (instance: string) => boolean;
     now?: () => string;
   } = {},
-): { service: RelayTranscriptService; hub: CapturingHub } {
+): { service: RelayService; hub: CapturingHub } {
   const hub = capturingHub();
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db,
@@ -269,45 +239,13 @@ test("lane priority: a bulk storm never head-of-line-blocks a control frame", ()
   service.teardown();
 });
 
-test("retention: an ephemeral stream's transcript is persisted on completion, then swept", () => {
-  const registry = new ConnectionRegistry();
-  const db = memoryDb();
-  const clock = { t: 1_000_000 };
-  const hub = capturingHub();
-  const service = new RelayTranscriptService({
-    hub,
-    registry,
-    db,
-    log: noopLog(),
-    transcript: { ephemeralRetentionMs: 1000, clock: { now: () => clock.t } },
-  });
-  const p = connect("prod", registry);
-  for (let i = 0; i < 3; i++) hub.handler?.(produce("job-1", 1, `l${i}`), p.conn);
-
-  const flushed = service.completeStream("job-1");
-  assertEquals(flushed, 3);
-  const meta = service.transcriptOf("job-1");
-  assertEquals(meta?.lifecycle, "ephemeral");
-  assertEquals(meta?.status, "completed");
-  assertEquals(service.reattach("job-1", 0)?.entries.length, 3);
-
-  // Before the retention window elapses the sweep keeps it; after, it retires the transcript.
-  clock.t += 500;
-  assertEquals(service.sweep(), []);
-  clock.t += 1000;
-  assertEquals(service.sweep(), ["job-1"]);
-  assertEquals(service.transcriptOf("job-1"), undefined);
-  assert(!service.streams().includes("job-1"), "sweep forgets retired stream state — map stays bounded");
-  service.teardown();
-});
-
-test("retention: a disconnected producer auto-completes its ephemeral stream on the next frame", () => {
+test("completion: a disconnected producer auto-completes its ephemeral stream on the next frame", () => {
   const registry = new ConnectionRegistry();
   const db = memoryDb();
   const { service, hub } = mkService(registry, db);
   const p = connect("prod", registry);
   for (let i = 0; i < 2; i++) hub.handler?.(produce("job-2", 1, `m${i}`), p.conn);
-  assertEquals(service.transcriptOf("job-2"), undefined, "not yet flushed while producer is live");
+  assertEquals(service.isCompleted("job-2"), false, "not yet flushed while producer is live");
 
   // Producer drops (S1 registry removed it on close/timeout). A subsequent inbound frame from any
   // live connection reconciles the dead producer and flushes+completes its ephemeral stream.
@@ -315,40 +253,7 @@ test("retention: a disconnected producer auto-completes its ephemeral stream on 
   const other = connect("cons", registry);
   hub.handler?.(grant(0), other.conn); // any frame drives #reconcile
 
-  const meta = service.transcriptOf("job-2");
-  assertEquals(meta?.status, "completed");
-  assertEquals(service.reattach("job-2", 0)?.entries.length, 2);
-  service.teardown();
-});
-
-test("#486 live fallback: an uncompleted stream's ring is served pre-flush, then yields to the durable store", () => {
-  const registry = new ConnectionRegistry();
-  const hub = capturingHub();
-  const service = new RelayTranscriptService({
-    hub,
-    registry,
-    db: memoryDb(),
-    log: noopLog(),
-    now: () => "2026-03-04T05:06:07.000Z",
-  });
-  const p = connect("prod", registry);
-  for (let i = 0; i < 3; i++) hub.handler?.(produce(jobStream("Lk1"), 1, `r${i}`), p.conn);
-
-  // The job has completed and emitted its transcriptUrl, but this multiplexing worker is still live so
-  // no disconnect/supersede flushed the ring — the durable store still 404s (#486). The live fallback
-  // exposes the captured ring + its opened-at instant so the read path can serve it immediately.
-  assertEquals(service.transcriptOf(jobStream("Lk1")), undefined, "not yet flushed while the worker is live");
-  const live = service.liveFallback(jobStream("Lk1"));
-  assert(live !== undefined, "a live, unflushed stream has a serveable ring");
-  assertEquals(live.createdAt, "2026-03-04T05:06:07.000Z", "createdAt is the stream's opened-at instant");
-  assertEquals(live.ring.since(0).entries.length, 3, "the whole captured window is available");
-  assertEquals(live.ring.nextOffset, 3);
-
-  // Once the stream completes (flushed to durable), the durable store is the source of truth and the
-  // live fallback steps aside so a completed transcript is never double-sourced.
-  service.completeStream(jobStream("Lk1"));
-  assertEquals(service.transcriptOf(jobStream("Lk1"))?.status, "completed");
-  assertEquals(service.liveFallback(jobStream("Lk1")), undefined, "a completed stream no longer falls back to the ring");
+  assertEquals(service.isCompleted("job-2"), true);
   service.teardown();
 });
 
@@ -434,16 +339,13 @@ test("H6 correlation write-side: a worker starting a NEW job over its live conne
   assertEquals(correlation.jobKeysFor("worker-A"), ["k1"], "job 1 is the current job");
 
   // Job 2 begins on the SAME live connection (no disconnect). The worker relaying k2's terminal PROVES
-  // k1 finished (one job at a time) → k1 is superseded: released AND flushed to a durable past session.
+  // k1 finished (one job at a time) → k1 is superseded: released AND completed.
   hub.handler?.(produce(composeStreamId("worker-A", "k2"), 1, "job-2 line"), p.conn);
   assertEquals(correlation.jobKeysFor("worker-A"), ["k2"], "the supply row shows ONLY the current job — no accumulation");
   assertEquals(correlation.resolve("k1"), undefined, "the prior job's correlation is released");
   assertEquals(correlation.count(), 1);
 
-  // The superseded job is not lost — its transcript is flushed and completed, i.e. a replayable past session.
-  const priorMeta = service.transcriptOf(composeStreamId("worker-A", "k1"));
-  assertEquals(priorMeta?.status, "completed", "the superseded job becomes a completed past session");
-  assertEquals(service.reattach(composeStreamId("worker-A", "k1"), 0)?.entries.length, 1, "the past session replays its captured terminal");
+  assertEquals(service.isCompleted(composeStreamId("worker-A", "k1")), true, "the superseded job stream is completed");
   service.teardown();
 });
 
@@ -618,10 +520,7 @@ test("#661 primary release: a terminal lifecycle event clears an idle-but-connec
   assertEquals(row.jobKeys, [], "the supply row shows no active job for the idle worker");
   assert(row.live, "the worker is still connected — the connection persists across jobs");
 
-  // The terminal event itself is captured in the flushed transcript (release runs AFTER the ring append).
-  const meta = service.transcriptOf(composeStreamId("worker-A", "k1"));
-  assertEquals(meta?.status, "completed", "the finished job becomes a completed past session");
-  assertEquals(service.reattach(composeStreamId("worker-A", "k1"), 0)?.entries.length, 2, "the terminal event is part of the transcript");
+  assertEquals(service.isCompleted(composeStreamId("worker-A", "k1")), true, "the finished job stream is completed");
   service.teardown();
 });
 
@@ -645,7 +544,7 @@ test("#661 primary release: an `exited` lifecycle also releases; a non-terminal 
   service.teardown();
 });
 
-test("#710 close release: a job-end `phase:close` marker flushes the durable transcript with ALL bytes (no truncated tail)", () => {
+test("#710 close release: a job-end `phase:close` marker completes the stream and releases the job", () => {
   const registry = new ConnectionRegistry();
   const correlation = new CorrelationRegistry();
   const byConnection = new Map([["prod", "worker-A"]]);
@@ -658,7 +557,7 @@ test("#710 close release: a job-end `phase:close` marker flushes the durable tra
   const N = 4;
   for (let i = 0; i < N; i++) hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, `job-1 line ${i}`), p.conn);
   assertEquals(correlation.jobKeysFor("worker-A"), ["k1"], "the job is active while it runs");
-  assertEquals(service.transcriptOf(composeStreamId("worker-A", "k1")), undefined, "not flushed while the job runs");
+  assertEquals(service.isCompleted(composeStreamId("worker-A", "k1")), false, "not flushed while the job runs");
 
   // The job completes: the harness drains its outbound relay buffer and emits `phase:close` on the SAME
   // live connection, then goes idle. Before #710 this was NOT a flush trigger — the durable transcript
@@ -669,15 +568,7 @@ test("#710 close release: a job-end `phase:close` marker flushes the durable tra
   assertEquals(correlation.jobKeysFor("worker-A"), [], "the finished job is released on the close marker");
   assertEquals(correlation.count(), 0, "no phantom active job after close");
 
-  const meta = service.transcriptOf(composeStreamId("worker-A", "k1"));
-  assertEquals(meta?.status, "completed", "the job becomes a completed past session at close time");
-  // ALL N produced frames PLUS the close marker itself are in the durable transcript — no truncated
-  // tail (the close event rides the ring append before the release, like the #661 terminal path).
-  assertEquals(
-    service.reattach(composeStreamId("worker-A", "k1"), 0)?.entries.length,
-    N + 1,
-    "every relayed byte (and the close marker) is flushed — the tail is not truncated",
-  );
+  assertEquals(service.isCompleted(composeStreamId("worker-A", "k1")), true, "the job stream is completed at close time");
   service.teardown();
 });
 
@@ -690,18 +581,13 @@ test("#710 idempotent: a close then a duplicate close then a producer disconnect
 
   hub.handler?.(produce(jobStream("k1"), 1, "job-1 line"), p.conn);
   hub.handler?.(close(jobStream("k1"), 1), p.conn);
-  const afterClose = service.reattach(jobStream("k1"), 0)?.entries.length;
-  assertEquals(service.transcriptOf(jobStream("k1"))?.status, "completed", "flushed on the first close");
+  assertEquals(service.isCompleted(jobStream("k1")), true, "flushed on the first close");
   assertEquals(correlation.count(), 0, "correlation released on the first close");
 
   // A late DUPLICATE close (a harness retry, or a redelivered frame) is a no-op — the completed stream
   // is terminal, so it neither re-flushes nor throws.
   hub.handler?.(close(jobStream("k1"), 1), p.conn);
-  assertEquals(
-    service.reattach(jobStream("k1"), 0)?.entries.length,
-    afterClose,
-    "a duplicate close does not append or re-flush",
-  );
+  assertEquals(service.isCompleted(jobStream("k1")), true, "still completed");
 
   // The producer later disconnects (the belt-and-suspenders fallback). #reconcile runs on the next
   // inbound frame; the already-completed stream is skipped, so the fallback neither double-flushes nor
@@ -709,12 +595,8 @@ test("#710 idempotent: a close then a duplicate close then a producer disconnect
   registry.remove("prod");
   const q = connect("other", registry);
   hub.handler?.(produce(jobStream("k2"), 1, "unrelated"), q.conn);
-  assertEquals(
-    service.reattach(jobStream("k1"), 0)?.entries.length,
-    afterClose,
-    "the disconnect fallback does not re-flush the already-closed stream",
-  );
-  assertEquals(service.transcriptOf(jobStream("k1"))?.status, "completed", "still exactly one completed past session");
+  assertEquals(service.isCompleted(jobStream("k1")), true, "still completed");
+  assertEquals(service.isCompleted(jobStream("k1")), true, "still completed");
   service.teardown();
 });
 
@@ -730,7 +612,7 @@ test("#661 no-regression: an ordinary (non-lifecycle) chunk never clears a genui
   for (let i = 0; i < 5; i++) hub.handler?.(produce(composeStreamId("worker-A", "k1"), 1, `output ${i}`), p.conn);
   assertEquals(correlation.jobKeysFor("worker-A"), ["k1"], "a running job stays active across ordinary output");
   assertEquals(correlation.count(), 1);
-  assertEquals(service.transcriptOf(composeStreamId("worker-A", "k1")), undefined, "the live job is not completed");
+  assertEquals(service.isCompleted(composeStreamId("worker-A", "k1")), false, "the live job is not completed");
   service.teardown();
 });
 
@@ -980,7 +862,7 @@ test("H6 correlation write-side: a throwing correlation.link() never escapes the
   const { correlation, failLink } = throwingCorrelation(inner);
   const byConnection = new Map([["prod", "worker-L"]]);
   const hub = capturingHub();
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db: undefined,
@@ -1010,7 +892,7 @@ test("H6 correlation write-side: a throwing correlation.releaseJob() never escap
   const { correlation, failRelease } = throwingCorrelation(inner);
   const byConnection = new Map([["prod", "worker-X"]]);
   const hub = capturingHub();
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db: undefined,
@@ -1093,20 +975,20 @@ test("#689 mid-job reconnect: a stale producer whose instance is still live keep
   const other = connect("cons", registry);
   hub.handler?.(grant(0), other.conn);
   assertEquals(correlation.jobKeysFor("worker-L"), ["5749"], "a mid-job reconnect keeps the correlation");
-  assertEquals(service.transcriptOf(composeStreamId("worker-L", "5749")), undefined, "the still-active stream is NOT archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-L", "5749")), false, "the still-active stream is NOT archived");
 
   // The worker resumes producing on the SAME job over its already-open NEW connection → re-attributed,
   // still one job, transcript still live (not terminal).
   hub.handler?.(produce(composeStreamId("worker-L", "5749"), 1, "resumed output"), p2.conn);
   assertEquals(correlation.jobKeysFor("worker-L"), ["5749"], "the resumed producer stays linked to the same job");
-  assertEquals(service.liveFallback(composeStreamId("worker-L", "5749"))?.ring !== undefined, true, "the transcript is still live, not completed");
+  assertEquals(service.isCompleted(composeStreamId("worker-L", "5749")), false, "the transcript is still live, not completed");
 
   // Only once the worker truly EXITS (all its connections gone → isInstanceLive false) does a later
   // reconcile complete the stream and release the correlation.
   registry.remove("conn-new");
   hub.handler?.(grant(0), other.conn);
   assertEquals(correlation.jobKeysFor("worker-L"), [], "a true worker-exit completes + releases the job");
-  assertEquals(service.transcriptOf(composeStreamId("worker-L", "5749"))?.status, "completed", "the exited worker's stream is archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-L", "5749")), true, "the exited worker's stream is archived");
   service.teardown();
 });
 
@@ -1125,7 +1007,7 @@ test("#689 mid-job reconnect: with no isInstanceLive wired, a producer disconnec
   const other = connect("cons", registry);
   hub.handler?.(grant(0), other.conn);
   assertEquals(correlation.jobKeysFor("worker-N"), [], "disconnect completes + releases when liveness is unknown");
-  assertEquals(service.transcriptOf(composeStreamId("worker-N", "kN"))?.status, "completed");
+  assertEquals(service.isCompleted(composeStreamId("worker-N", "kN")), true);
   service.teardown();
 });
 
@@ -1154,8 +1036,8 @@ test("#691 engine-owned disconnect: a mid-job reconnect whose engine job is stil
   hub.handler?.(grant(0), other.conn);
   await tick(); // let the fire-and-forget engine reconcile settle
   assertEquals(correlation.jobKeysFor("worker-E"), ["9001"], "a still-parked job survives the disconnect");
-  assertEquals(service.transcriptOf(composeStreamId("worker-E", "9001")), undefined, "the still-active stream is NOT archived");
-  assertEquals(service.liveFallback(composeStreamId("worker-E", "9001"))?.ring !== undefined, true, "the transcript is still live");
+  assertEquals(service.isCompleted(composeStreamId("worker-E", "9001")), false, "the still-active stream is NOT archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-E", "9001")), false, "the transcript is still live");
 
   // The worker resumes producing on a NEW connection over the same job → re-attributed, still one job.
   byConnection.set("conn-new", "worker-E");
@@ -1167,7 +1049,7 @@ test("#691 engine-owned disconnect: a mid-job reconnect whose engine job is stil
   parked = false;
   await service.reconcileEngineCorrelations();
   assertEquals(correlation.jobKeysFor("worker-E"), [], "the ended job is released");
-  assertEquals(service.transcriptOf(composeStreamId("worker-E", "9001"))?.status, "completed", "and its transcript is archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-E", "9001")), true, "and its transcript is archived");
   service.teardown();
 });
 
@@ -1190,7 +1072,7 @@ test("#691 engine-owned disconnect: a true exit whose engine job is gone complet
   hub.handler?.(grant(0), other.conn);
   await tick(); // the fire-and-forget engine reconcile resolves "gone" → completes
   assertEquals(correlation.jobKeysFor("worker-X"), [], "a truly-ended job is released on disconnect");
-  assertEquals(service.transcriptOf(composeStreamId("worker-X", "kX"))?.status, "completed", "and its transcript is archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-X", "kX")), true, "and its transcript is archived");
   service.teardown();
 });
 
@@ -1221,11 +1103,11 @@ test("#691 engine-owned disconnect: an UNLINKED job stream (register/produce rac
   hub.handler?.(grant(0), other.conn);
   await tick(); // let the fire-and-forget engine reconcile settle
   assertEquals(
-    service.transcriptOf(composeStreamId("worker-R", "7742")),
-    undefined,
+    service.isCompleted(composeStreamId("worker-R", "7742")),
+    false,
     "an unlinked-but-still-parked job is NOT archived on disconnect",
   );
-  assertEquals(service.liveFallback(composeStreamId("worker-R", "7742"))?.ring !== undefined, true, "its transcript is still live");
+  assertEquals(service.isCompleted(composeStreamId("worker-R", "7742")), false, "its transcript is still live");
 
   // The worker resumes on a NEW connection; the instance now resolves → the late link finally lands.
   byConnection.set("conn-new", "worker-R");
@@ -1237,7 +1119,7 @@ test("#691 engine-owned disconnect: an UNLINKED job stream (register/produce rac
   parked = false;
   await service.reconcileEngineCorrelations();
   assertEquals(correlation.jobKeysFor("worker-R"), [], "the ended job is released");
-  assertEquals(service.transcriptOf(composeStreamId("worker-R", "7742"))?.status, "completed", "and its transcript is archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-R", "7742")), true, "and its transcript is archived");
   service.teardown();
 });
 
@@ -1269,8 +1151,8 @@ test("#708 periodic backstop covers an UNLINKED job stream: an unlinked-but-park
   hub.handler?.(grant(0), other.conn);
   await tick();
   assertEquals(
-    service.transcriptOf(composeStreamId("wk", "7708")),
-    undefined,
+    service.isCompleted(composeStreamId("wk", "7708")),
+    false,
     "an unlinked-but-still-parked job is NOT archived on disconnect",
   );
 
@@ -1279,11 +1161,10 @@ test("#708 periodic backstop covers an UNLINKED job stream: an unlinked-but-park
   parked = false;
   await service.reconcileEngineCorrelations();
   assertEquals(
-    service.transcriptOf(composeStreamId("wk", "7708"))?.status,
-    "completed",
+    service.isCompleted(composeStreamId("wk", "7708")),
+    true,
     "the periodic backstop completes an unlinked job stream once the engine park disappears",
   );
-  assertEquals(service.liveFallback(composeStreamId("wk", "7708")), undefined, "and its live ring is retired");
   service.teardown();
 });
 
@@ -1310,14 +1191,14 @@ test("#691 engine-owned disconnect: a transient engine read at disconnect never 
   hub.handler?.(grant(0), other.conn);
   await tick(); // the engine read rejects → the stream must stay linked, not complete
   assertEquals(correlation.jobKeysFor("worker-T"), ["kT"], "a transient engine failure leaves the job linked");
-  assertEquals(service.transcriptOf(composeStreamId("worker-T", "kT")), undefined, "and its transcript is NOT archived");
+  assertEquals(service.isCompleted(composeStreamId("worker-T", "kT")), false, "and its transcript is NOT archived");
 
   // The engine recovers and now reports the job gone: the periodic backstop pass completes it.
   failing = false;
   gone = true;
   await service.reconcileEngineCorrelations();
   assertEquals(correlation.jobKeysFor("worker-T"), [], "the backstop pass releases the ended job");
-  assertEquals(service.transcriptOf(composeStreamId("worker-T", "kT"))?.status, "completed", "and archives its transcript");
+  assertEquals(service.isCompleted(composeStreamId("worker-T", "kT")), true, "and archives its transcript");
   service.teardown();
 });
 
@@ -1342,60 +1223,6 @@ test("H6 correlation write-side: non-job streams are never linked; a link retrie
   service.teardown();
 });
 
-test("retention: a long-lived stream is checkpointed + reattachable and never auto-completed", () => {
-  const registry = new ConnectionRegistry();
-  const db = memoryDb();
-  const { service, hub } = mkService(registry, db);
-  service.declareLifecycle("ctrl", "long-lived");
-  const p = connect("prod", registry);
-  for (let i = 0; i < 4; i++) hub.handler?.(produce("ctrl", 1, `k${i}`), p.conn);
-
-  const n = service.checkpointStream("ctrl");
-  assertEquals(n, 4);
-  assertEquals(service.transcriptOf("ctrl")?.status, "open");
-  assertEquals(service.reattach("ctrl", 2)?.entries.map((e) => e.chunk), ["k2", "k3"]);
-
-  // Producer drop must NOT complete a long-lived stream — it stays open for reattach.
-  registry.remove("prod");
-  const other = connect("cons", registry);
-  hub.handler?.(grant(0), other.conn);
-  assertEquals(service.transcriptOf("ctrl")?.status, "open");
-
-  // The retention sweep never time-retires an open long-lived stream.
-  assertEquals(service.sweep(2_000_000_000_000), []);
-  assertEquals(service.transcriptOf("ctrl")?.status, "open");
-  service.teardown();
-});
-
-test("teardown flushes still-open ephemeral streams so nothing in-flight is lost", () => {
-  const registry = new ConnectionRegistry();
-  const db = memoryDb();
-  const { service, hub } = mkService(registry, db);
-  const p = connect("prod", registry);
-  hub.handler?.(produce("open-job", 1, "z0"), p.conn);
-  assertEquals(service.transcriptOf("open-job"), undefined);
-
-  service.teardown();
-  assertEquals(service.transcriptOf("open-job")?.status, "completed");
-});
-
-test("advisory mode: with no DataLayer the relay still replays; persistence is a no-op", () => {
-  const registry = new ConnectionRegistry();
-  const { service, hub } = mkService(registry, undefined);
-  const p = connect("prod", registry);
-  for (let i = 0; i < 3; i++) hub.handler?.(produce("s", 1, `n${i}`), p.conn);
-
-  const c = connect("cons", registry);
-  hub.handler?.(subscribe("s", 0, 100), c.conn);
-  const data = c.sent.filter((f) => payloadOp(f) === undefined);
-  assertEquals(data.length, 3, "relay replay works without a store — advisory-correct");
-
-  assertEquals(service.completeStream("s"), 0);
-  assertEquals(service.reattach("s", 0), undefined);
-  assertEquals(service.sweep(), []);
-  service.teardown();
-});
-
 test("incarnation fencing: a stale producer cannot overwrite a newer incarnation's stream", () => {
   const registry = new ConnectionRegistry();
   const { service, hub } = mkService(registry, memoryDb());
@@ -1408,204 +1235,6 @@ test("incarnation fencing: a stale producer cannot overwrite a newer incarnation
   hub.handler?.(subscribe("s", 0, 100), c.conn);
   const chunks = c.sent.filter((f) => payloadOp(f) === undefined).map((f) => payloadField(f, "chunk"));
   assertEquals(chunks, ["new-a", "new-b"], "the stale incarnation's chunk never entered the ring");
-  service.teardown();
-});
-
-test("advisory mode: a store that fails to initialize falls back to unpersisted — mount never throws", () => {
-  const registry = new ConnectionRegistry();
-  const { db, fail } = flakyDb();
-  fail(true); // schema application throws during construction
-  const hub = capturingHub();
-  const service = new RelayTranscriptService({ hub, registry, db, log: noopLog() });
-  assertEquals(service.store, undefined, "store setup failure falls back to unpersisted, not a thrown mount");
-
-  // The relay still replays — advisory-correct even with no store.
-  const p = connect("prod", registry);
-  for (let i = 0; i < 3; i++) hub.handler?.(produce("s", 1, `n${i}`), p.conn);
-  const c = connect("cons", registry);
-  hub.handler?.(subscribe("s", 0, 100), c.conn);
-  assertEquals(c.sent.filter((f) => payloadOp(f) === undefined).length, 3);
-  assertEquals(service.completeStream("s"), 0);
-  service.teardown();
-});
-
-test("advisory resilience: a flush failure leaves the ephemeral stream uncompleted and never bubbles", () => {
-  const registry = new ConnectionRegistry();
-  const { db, fail } = flakyDb();
-  const hub = capturingHub();
-  const service = new RelayTranscriptService({ hub, registry, db, log: noopLog() });
-  const p = connect("prod", registry);
-  for (let i = 0; i < 2; i++) hub.handler?.(produce("job", 1, `c${i}`), p.conn);
-
-  fail(true);
-  assertEquals(service.completeStream("job"), 0, "flush failure is swallowed and returns 0");
-
-  // Left uncompleted: once the store recovers, a later completion flushes the whole window.
-  fail(false);
-  assertEquals(service.completeStream("job"), 2);
-  assertEquals(service.transcriptOf("job")?.status, "completed");
-  service.teardown();
-});
-
-test("advisory resilience: a checkpoint flush failure keeps the long-lived stream open and returns 0", () => {
-  const registry = new ConnectionRegistry();
-  const { db, fail } = flakyDb();
-  const hub = capturingHub();
-  const service = new RelayTranscriptService({ hub, registry, db, log: noopLog() });
-  service.declareLifecycle("ctrl", "long-lived");
-  const p = connect("prod", registry);
-  for (let i = 0; i < 3; i++) hub.handler?.(produce("ctrl", 1, `k${i}`), p.conn);
-
-  fail(true);
-  assertEquals(service.checkpointStream("ctrl"), 0, "checkpoint failure is swallowed and returns 0");
-
-  fail(false);
-  assertEquals(service.checkpointStream("ctrl"), 3);
-  assertEquals(service.transcriptOf("ctrl")?.status, "open");
-  service.teardown();
-});
-
-test("mount installs the service singleton for the read path and teardown clears it (#222)", () => {
-  const registry = new ConnectionRegistry();
-  const ctx = {
-    hub: capturingHub() as never,
-    registry: registry as never,
-    transport: undefined as never,
-    data: { source: () => ({ db: memoryDb() }) } as never,
-    log: noopLog(),
-  };
-  const family = createRelayFamily();
-  assertEquals(currentRelayTranscriptService(), undefined, "no singleton before mount");
-  family.mount(ctx);
-  const service = currentRelayTranscriptService();
-  assert(service !== undefined, "mount installs the singleton the read endpoints source");
-  assert(service.store !== undefined, "the mounted service is persisted");
-  family.teardown?.();
-  assertEquals(currentRelayTranscriptService(), undefined, "teardown clears the singleton");
-});
-
-test("mount drives a retention sweep so completed-ephemeral transcripts are retired (#222)", () => {
-  const registry = new ConnectionRegistry();
-  // A tiny retention window + a clock we control: complete an ephemeral stream, advance past retention,
-  // then confirm the family's own sweep surface retires it (the periodic tick calls the same path).
-  let nowMs = 1_000_000;
-  const ctx = {
-    hub: capturingHub() as never,
-    registry: registry as never,
-    transport: undefined as never,
-    data: { source: () => ({ db: memoryDb() }) } as never,
-    log: noopLog(),
-  };
-  const family = createRelayFamily({ transcript: { ephemeralRetentionMs: 10, clock: { now: () => nowMs } } });
-  family.mount(ctx);
-  const service = currentRelayTranscriptService();
-  assert(service !== undefined);
-  service.store?.flush("job:9", { since: () => ({ entries: [{ offset: 0, chunk: "x" }] }), nextOffset: 1 }, "ephemeral");
-  assertEquals(service.transcriptOf("job:9")?.status, "completed");
-  nowMs += 1000; // advance well past the 10ms retention window
-  const retired = service.sweep();
-  assertEquals(retired, ["job:9"], "the completed-ephemeral transcript is retired past retention");
-  assertEquals(service.transcriptOf("job:9"), undefined);
-  family.teardown?.();
-});
-
-test("mount runs an eager retention sweep so a transcript already past retention from a previous run is retired on boot (#222)", () => {
-  const registry = new ConnectionRegistry();
-  // One durable db shared across two mounts models a process restart: the transcript table survives,
-  // so a completed-ephemeral transcript persisted before downtime is still present at the next boot.
-  const db = memoryDb();
-  let nowMs = 1_000_000;
-  const mkCtx = () => ({
-    hub: capturingHub() as never,
-    registry: registry as never,
-    transport: undefined as never,
-    data: { source: () => ({ db }) } as never,
-    log: noopLog(),
-  });
-
-  // First run: persist a completed-ephemeral transcript, then simulate downtime past its retention window.
-  const first = createRelayFamily({ transcript: { ephemeralRetentionMs: 10, clock: { now: () => nowMs } } });
-  first.mount(mkCtx());
-  const s1 = currentRelayTranscriptService();
-  assert(s1 !== undefined);
-  s1.store?.flush("job:stale", { since: () => ({ entries: [{ offset: 0, chunk: "x" }] }), nextOffset: 1 }, "ephemeral");
-  assertEquals(s1.transcriptOf("job:stale")?.status, "completed");
-  first.teardown?.();
-  nowMs += 1000; // downtime elapses well past the 10ms retention window
-
-  // Second run (restart) over the SAME durable db: the eager mount sweep must retire the already-expired
-  // transcript immediately — without waiting for the first periodic tick and without an explicit sweep().
-  const second = createRelayFamily({ transcript: { ephemeralRetentionMs: 10, clock: { now: () => nowMs } } });
-  second.mount(mkCtx());
-  const s2 = currentRelayTranscriptService();
-  assert(s2 !== undefined);
-  assertEquals(
-    s2.transcriptOf("job:stale"),
-    undefined,
-    "the eager mount sweep retires a transcript already past retention from a previous run",
-  );
-  second.teardown?.();
-});
-
-test("sweep cadence: a fraction of the retention window, floored at 1ms and capped at the Node timer max", () => {
-  // A normal retention window derives a quarter-window cadence.
-  assertEquals(sweepIntervalMs(1000), 250);
-  // A tiny/zero window still floors at a live 1ms tick rather than 0.
-  assertEquals(sweepIntervalMs(1), 1);
-  assertEquals(sweepIntervalMs(0), 1);
-  // A very large window (~1 year) would derive a >2^31-1 interval; Node clamps such a delay to 1ms and
-  // busy-loops. Cap it at the 32-bit timer ceiling so the periodic sweep stays a slow tick.
-  const oneYearMs = 365 * 24 * 60 * 60 * 1000;
-  assert(Math.floor(oneYearMs / 4) > 2_147_483_647, "precondition: an unclamped year/4 overflows the timer");
-  assertEquals(sweepIntervalMs(oneYearMs), 2_147_483_647);
-  // A non-finite retention config (NaN, ±Infinity) derives a NaN interval that setInterval() coerces
-  // to a 1ms busy tick. Clamp any non-finite window to the same timer ceiling the overflow case uses,
-  // so a broken config degrades to the slowest safe sweep rather than a busy loop.
-  assertEquals(sweepIntervalMs(Number.NaN), 2_147_483_647);
-  assertEquals(sweepIntervalMs(Number.POSITIVE_INFINITY), 2_147_483_647);
-  assertEquals(sweepIntervalMs(Number.NEGATIVE_INFINITY), 2_147_483_647);
-});
-
-test("drift guard: migration 024 mirrors the canonical transcript DDL byte-for-byte", async () => {
-  const migrationPath = join(HERE, "..", "..", "..", "db", "migrations", "024_agentic_transcript.sql");
-  const raw = await readFile(migrationPath, "utf8");
-  // Strip `-- …` comment lines; the DDL is the remaining statements.
-  const ddl = raw
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("--"))
-    .join("\n");
-  const normalise = (s: string) => s.trim().replace(/\s+/g, " ");
-  assertEquals(
-    normalise(ddl),
-    normalise(TRANSCRIPT_SCHEMA_SQL),
-    "024_agentic_transcript.sql drifted from @nanobpm/agentic/transcript TRANSCRIPT_SCHEMA_SQL",
-  );
-  assert(ddl.includes("agentic_transcript_stream"));
-  assert(ddl.includes("agentic_transcript_chunk"));
-});
-
-test("#1208: env-declared and caller-provided secrets are redacted from the persisted transcript", () => {
-  const registry = new ConnectionRegistry();
-  const db = memoryDb();
-  const hub = capturingHub();
-  const envSecret = "opaque-env-value-q7Zr1xK";
-  const callerSecret = "opaque-caller-value-p3Wm9vL";
-  const service = new RelayTranscriptService({
-    hub,
-    registry,
-    db,
-    log: noopLog(),
-    env: { NANO_AGENTIC_SECRET: envSecret },
-    transcript: { secrets: [callerSecret] },
-  });
-  const p = connect("prod", registry);
-  hub.handler?.(produce("job-s", 1, `env=${envSecret}`), p.conn);
-  hub.handler?.(produce("job-s", 1, `caller=${callerSecret}`), p.conn);
-  assertEquals(service.completeStream("job-s"), 2);
-  const stored = JSON.stringify(service.reattach("job-s", 0)?.entries ?? []);
-  assert(stored.includes("env="), "the transcript was persisted");
-  assert(!stored.includes(envSecret), "env secret must be redacted");
-  assert(!stored.includes(callerSecret), "caller-provided secret must be redacted");
   service.teardown();
 });
 
@@ -1655,7 +1284,7 @@ test("#1874 leak case: a job that never reached the ledger and missed its termin
   });
   const { log, records } = capturingLog();
   const hub = capturingHub();
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db: memoryDb(),
@@ -1683,7 +1312,7 @@ test("#1874 an unscoped reconcile rejection is debug inside the grace window and
   let nowMs = Date.parse("2026-12-22T00:00:00.000Z");
   const { log, records } = capturingLog();
   const hub = capturingHub();
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db: memoryDb(),
@@ -1711,7 +1340,7 @@ test("#891: relayed output is recorded as progress of the job, under the worker 
   const registry = new ConnectionRegistry();
   const hub = capturingHub();
   const seen: unknown[][] = [];
-  const service = new RelayTranscriptService({
+  const service = new RelayService({
     hub,
     registry,
     db: undefined,

@@ -28,29 +28,28 @@ import {
   TerminalSession,
   type TerminalSink,
 } from "@nanobpm/agentic/cockpit";
-import { renderAgentHistory, renderAgentSessions } from "./agent-history-render.ts";
+import { agentHistoryPanelText, renderAgentHistory, renderAgentSessions } from "./agent-history-render.ts";
 import {
   type AgentHistoryReport,
   type AgentInstanceListReport,
   agentHistoryView,
+  agentRunFinished,
+  agentRunRevision,
   agentSessionsView,
+  openHistoryOutdated,
 } from "./agent-history-view.ts";
 import type { CockpitRoute } from "./cockpit-route.ts";
 import { renderSupply } from "./supply-render.ts";
 import type { SupplyReport, SupplyView } from "./supply-view.ts";
 import { supplyView } from "./supply-view.ts";
-import { type RenderDerivedTranscriptOptions, renderDerivedTranscript } from "./transcript-derive.ts";
-import { renderTranscripts, replayTranscript, type TranscriptDataReport } from "./transcript-render.ts";
-import type { TranscriptListReport } from "./transcript-view.ts";
-import { transcriptsView } from "./transcript-view.ts";
 import { renderWorkerDetail } from "./worker-detail-render.ts";
 import { workerDetailView } from "./worker-detail-view.ts";
 
 /** Mounts a terminal into `host` and returns the sink relay output is written to. */
 export type CreateTerminal = (host: ElementLike) => TerminalSink;
 
-/** The terminal region's playback mode: a LIVE relay stream vs a REPLAYED (static) stored transcript. */
-export type TerminalMode = "live" | "replay";
+/** The terminal region's mode. It only ever shows a LIVE relay stream; settled runs are read from the engine. */
+export type TerminalMode = "live";
 
 /** An opaque poll-timer handle (a Node `Timeout` or a browser timer id). */
 export type TimerHandle = unknown;
@@ -63,29 +62,13 @@ export interface SupplyCockpitEnv {
   /** Fetches the latest SUPPLY report (e.g. over HTTP from the app's `/agentic/supply` endpoint). */
   readonly fetchSupply: () => Promise<SupplyReport>;
   /**
-   * Fetches the captured-session list (`GET /agentic/transcripts`) for the "past sessions" history.
-   * Optional: when omitted the past-sessions panel is not rendered (live-only cockpit).
-   */
-  readonly fetchTranscripts?: (instance?: string) => Promise<TranscriptListReport>;
-  /**
-   * Fetches a stored transcript's bytes for static replay. Production wiring hits the proxy-safe
-   * query form `GET /agentic/transcripts?stream=<id>&from=<n>` (#744 — see `transcriptReadUrlFor`
-   * in app/agentic/transcript-url.ts and its browser twin in pages/cockpit/mount.js): a
-   * slash-bearing stream id in a PATH segment (`GET /agentic/transcripts/{stream}`) is split by
-   * gateway proxies that decode %2F before routing, 404ing the read.
-   * Required for the "past sessions" replay to work; must be provided together with {@link fetchTranscripts}.
-   */
-  readonly fetchTranscript?: (stream: string, from?: number) => Promise<TranscriptDataReport>;
-  /**
    * Fetches the engine-native AgentInstance list (`GET /agentic/agent-instances`, served from
-   * `@nanobpm/urban`'s EngineClient `searchAgentInstances`) for the SETTLED "agent history" panel
-   * (issue #745/#747). Optional: when omitted the agent-history panel is not rendered. Must be
-   * provided together with {@link fetchAgentHistory}. This is the CONSUMER read path — settled history
-   * derives from engine truth keyed by agent-instance / process keys, NOT the slash-bearing relay
-   * stream id (so the #744 gateway-proxy bug class is moot); the relay past-sessions panel above stays
-   * the LIVE overlay only.
+   * `@nanobpm/urban`'s EngineClient `searchAgentInstances`) for the "past sessions" panel (issue
+   * #745/#747/#755). On a worker's detail page it is called with that worker's `instance`, and the
+   * panel becomes its "job history". Optional: when omitted the panel is not rendered. Must be
+   * provided together with {@link fetchAgentHistory}.
    */
-  readonly fetchAgentInstances?: (processInstanceKey?: string) => Promise<AgentInstanceListReport>;
+  readonly fetchAgentInstances?: (instance?: string) => Promise<AgentInstanceListReport>;
   /**
    * Fetches one AgentInstance's durable conversation history (turns + per-turn metrics) from engine
    * `searchAgentInstanceHistory` (`GET /agentic/agent-instances/{agentInstanceKey}/history`), for the
@@ -110,23 +93,13 @@ export interface SupplyCockpitEnv {
   /** A live worker idle longer than this (ms) grades `stale`. Default 15000. */
   readonly staleAfterMs?: number;
   /**
-   * Upper bound (ms) on a single "past sessions" transcripts fetch. Default 15000. `#refreshPast` is
-   * single-flight, so a fetch that HANGS (never settles) would otherwise wedge the past panel forever;
+   * Upper bound (ms) on a single engine history fetch. Default 15000. The list refresh is
+   * single-flight, so a fetch that HANGS (never settles) would otherwise wedge the panel forever;
    * this timeout guarantees the wait settles so the flag clears and the next poll retries.
    */
   readonly pastFetchTimeoutMs?: number;
   /** Notified of a fetch/render/relay error (the poll keeps going). */
   readonly onError?: (err: unknown) => void;
-  /**
-   * The seam the wave-2 escalation bridge attaches to: threaded into the STRUCTURED replay view's
-   * {@link RenderDerivedTranscriptOptions.onPermissionResolve}, so a pending escalate-permission
-   * prompt's Allow/Deny click reaches the bridge. Optional (default `undefined`): the structured view
-   * still renders, its prompt buttons just have no handler. NOTE (runtime-layer truth): this is the
-   * TYPED boot/replay path exercised by unit tests + the published package, NOT the operator's live
-   * browser cockpit (`pages/cockpit/mount.js`, a hand-maintained drift twin) — surfacing the prompt
-   * there is a separate follow-up.
-   */
-  readonly onPermissionResolve?: RenderDerivedTranscriptOptions["onPermissionResolve"];
 }
 
 /** The running supply cockpit; dispose to stop polling and tear down the terminal. */
@@ -139,8 +112,6 @@ export interface SupplyCockpitHandle {
   stop(): void;
   /** Drill into a worker's relay stream, opening a resumable LIVE terminal. */
   drill(stream: string): void;
-  /** Replay a captured past session's stored transcript statically into the terminal (no live worker). */
-  replay(stream: string): Promise<void>;
   /** View one engine-native agent instance's settled conversation history in the agent-history panel. */
   viewAgentHistory(agentInstanceKey: string): Promise<void>;
   /** Open a worker's dedicated detail page. */
@@ -149,11 +120,11 @@ export interface SupplyCockpitHandle {
   back(): void;
   /** The current cockpit route. */
   readonly currentRoute: CockpitRoute;
-  /** The stream currently drilled into or replayed, if any. */
+  /** The stream currently drilled into, if any. */
   readonly currentStream: string | undefined;
   /** The agent instance whose settled history is currently shown in the agent-history panel, if any. */
   readonly currentAgentInstanceKey: string | undefined;
-  /** Whether the terminal is showing a LIVE stream or a REPLAYED transcript (undefined when idle). */
+  /** Whether the terminal is showing a LIVE stream (undefined when idle). */
   readonly currentMode: TerminalMode | undefined;
   /** Stop everything and release the terminal connection. */
   dispose(): void;
@@ -174,16 +145,11 @@ interface Drill {
 class SupplyCockpit implements SupplyCockpitHandle {
   readonly #env: SupplyCockpitEnv;
   readonly #listRegion: ElementLike;
-  readonly #pastRegion: ElementLike | undefined;
   // The engine-native SETTLED agent-history panel (issue #745): a list region (the AgentInstance runs)
   // and a detail region (a selected instance's ordered conversation turns + metrics). Present only when
-  // the engine agent-history read endpoints are wired. Distinct from #pastRegion (the relay live overlay).
+  // the engine agent-history read endpoints are wired.
   readonly #agentRegion: ElementLike | undefined;
   readonly #agentDetailRegion: ElementLike | undefined;
-  // A dedicated volatile region the STRUCTURED derived view (messages, rich tool/diff cards, permission
-  // prompts) is mounted into on a replay — beside, and additive to, the byte-level terminal replay
-  // (which is left untouched). Present only when the transcript read endpoints are wired.
-  readonly #structuredRegion: ElementLike | undefined;
   readonly #terminalHost: ElementLike;
   readonly #terminalTitle: ElementLike;
   readonly #terminalNote: ElementLike;
@@ -201,26 +167,25 @@ class SupplyCockpit implements SupplyCockpitHandle {
   // The currently mounted terminal, tracked so switching streams (and dispose) tears down the prior
   // xterm instance instead of leaking it + its listeners.
   #terminal: TerminalSink | undefined;
-  // The terminal region's current playback: a LIVE relay stream or a REPLAYED stored transcript, and
-  // the stream it is showing — so the past-sessions list can highlight the active replay and the
-  // panel title can distinguish live from replayed.
+  // The terminal region's mode and the stream it is showing.
   #mode: TerminalMode | undefined;
   #shownStream: string | undefined;
-  // Bumped by every drill()/replay()/dispose() that takes over the terminal region. replay() is async
-  // (it awaits a transcript fetch); capturing this token before the await and re-checking it after lets
-  // a slow replay drop its result when a newer drill/replay has since claimed the terminal — so a
-  // late-resolving stale fetch can never clobber a newer selection (or leak the newer drill's client).
-  #opToken = 0;
-  // True while a #refreshPast() fetch is in flight, so the supply poll never stacks past-fetches and a
-  // hung transcripts endpoint can't accumulate pending calls.
-  #pastRefreshing = false;
-  #pastRefreshPending = false;
-  // Single-flight latch for the agent-history list refresh (mirrors #pastRefreshing), so the poll can
-  // never stack engine agent-instance fetches against a slow/unresponsive read endpoint.
+  // Single-flight latch for the agent-history list refresh, so the poll can never stack engine
+  // agent-instance fetches against a slow/unresponsive read endpoint.
   #agentRefreshing = false;
   #agentRefreshPending = false;
   // The agent instance whose settled history is currently rendered in the detail region, if any.
   #shownAgentInstanceKey: string | undefined;
+  // Whether the shown history is final (its run had finished before its turns were read), and its
+  // content, so re-reading an unfinished one redraws only when something changed.
+  #shownHistoryFinal = false;
+  #shownHistoryRevision: string | undefined;
+  #shownHistoryContent: string | undefined;
+  // True while the newest detail read is in flight: a list refresh then starts none of its own.
+  #detailReading = false;
+  // Identifies the newest detail selection. A newer selection or a route change bumps it, so a slower
+  // read for the previous one is dropped instead of rendering over it.
+  #detailToken = 0;
   #route: CockpitRoute = { kind: "main" };
   #view: SupplyView | undefined;
   // Bumped by every start()/stop() so an in-flight #tick() from a previous start cycle can't
@@ -248,15 +213,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
     if ((env.setTimer === undefined) !== (env.clearTimer === undefined)) {
       throw new Error("SupplyCockpitEnv.setTimer and clearTimer must be provided together (or neither)");
     }
-    // fetchTranscripts (the past-sessions LIST source) and fetchTranscript (the per-session REPLAY source)
-    // are a matched pair: the past panel is rendered whenever the list source is present, but its replay
-    // buttons route through replay(), which no-ops without the replay source — so a list source without a
-    // replay source surfaces buttons that silently do nothing, and a replay source without a list source
-    // is an unreachable capability. Require both together (or neither) so a half-wired env fails loudly.
-    if ((env.fetchTranscripts === undefined) !== (env.fetchTranscript === undefined)) {
-      throw new Error("SupplyCockpitEnv.fetchTranscripts and fetchTranscript must be provided together (or neither)");
-    }
-    // The engine agent-history LIST source and the per-instance HISTORY source are likewise a matched
+    // The engine agent-history LIST source and the per-instance HISTORY source are a matched
     // pair: the panel renders whenever the list source is present, but its rows route through
     // viewAgentHistory(), which no-ops without the history source. Require both together (or neither).
     if ((env.fetchAgentInstances === undefined) !== (env.fetchAgentHistory === undefined)) {
@@ -270,7 +227,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
           this.#timeouts.delete(id);
           run();
         }, ms);
-        // A pending default timer (poll delay or the past-fetch timeout below) must never keep the
+        // A pending default timer (poll delay or the bounded-fetch timeout below) must never keep the
         // process alive on its own — a no-op in the browser, where timer handles have no `unref`.
         timeout.unref?.();
         this.#timeouts.set(id, timeout);
@@ -287,19 +244,13 @@ class SupplyCockpit implements SupplyCockpitHandle {
         }
       });
 
-    // Build the stable skeleton once: a volatile list region the poll re-renders, an optional volatile
-    // "past sessions" region (rendered only when the transcript read endpoints are wired), and a
-    // PERSISTENT terminal region a refresh never touches (so a drilled-in/replayed terminal survives).
+    // Build the stable skeleton once: a volatile list region the poll re-renders, and a
+    // PERSISTENT terminal region a refresh never touches (so a drilled-in terminal survives).
     env.host.replaceChildren();
     const shell = env.doc.createElement("div");
     shell.className = "cockpit-shell";
     this.#listRegion = env.doc.createElement("div");
     this.#listRegion.className = "cockpit-supply-region";
-    // The past-sessions history list only exists when a transcript list source is injected.
-    if (env.fetchTranscripts !== undefined) {
-      this.#pastRegion = env.doc.createElement("div");
-      this.#pastRegion.className = "cockpit-past-region";
-    }
     // The engine-native agent-history panel: a list region + a detail region, present only when the
     // engine agent-history read endpoints are wired.
     if (env.fetchAgentInstances !== undefined) {
@@ -319,14 +270,6 @@ class SupplyCockpit implements SupplyCockpitHandle {
     this.#terminalHost.className = "cockpit-terminal-host";
     this.#terminalHost.setAttribute("data-terminal", "host");
     this.#terminalPanel.appendChild(this.#terminalHost);
-    // The STRUCTURED derived view is mounted here on a replay, additive beside the byte terminal above.
-    // Only exists when the transcript read endpoints are wired (same pairing as the past-sessions list).
-    if (env.fetchTranscripts !== undefined) {
-      this.#structuredRegion = env.doc.createElement("div");
-      this.#structuredRegion.className = "cockpit-structured-region";
-      this.#structuredRegion.setAttribute("data-structured", "region");
-      this.#terminalPanel.appendChild(this.#structuredRegion);
-    }
     // A status note under the terminal, shown while a LIVE drill has connected but no output has
     // arrived yet (a quiet job between frames): without it the panel is an indistinguishable blank
     // black rectangle, so the operator can't tell "connected, waiting" from "broken". Cleared the
@@ -337,10 +280,9 @@ class SupplyCockpit implements SupplyCockpitHandle {
     this.#terminalPanel.appendChild(this.#terminalNote);
     // Order MUST match the browser twin (pages/cockpit/mount.js) and its tests: the terminal sits
     // directly beneath the supply list, since cockpit.css keys layout off DOM order (no grid areas).
-    // supply list → terminal → past sessions → agent list → agent detail.
+    // supply list → terminal → agent list → agent detail.
     shell.appendChild(this.#listRegion);
     shell.appendChild(this.#terminalPanel);
-    if (this.#pastRegion !== undefined) shell.appendChild(this.#pastRegion);
     if (this.#agentRegion !== undefined) shell.appendChild(this.#agentRegion);
     if (this.#agentDetailRegion !== undefined) shell.appendChild(this.#agentDetailRegion);
     env.host.appendChild(shell);
@@ -362,22 +304,16 @@ class SupplyCockpit implements SupplyCockpitHandle {
     return this.#route;
   }
 
-  /** Reflect the terminal region's playback mode on the panel (title + `data-terminal-mode`). */
+  /** Reflect the terminal region's mode on the panel (title + `data-terminal-mode`). */
   #setMode(mode: TerminalMode | undefined, stream: string | undefined): void {
     this.#mode = mode;
     this.#shownStream = stream;
     this.#terminalPanel.setAttribute("data-terminal-mode", mode ?? "idle");
     if (mode === "live") this.#terminalTitle.textContent = "Worker terminal — live";
-    else if (mode === "replay") this.#terminalTitle.textContent = "Worker terminal — replay (past session)";
     else this.#terminalTitle.textContent = "Worker terminal";
     // Any mode change replaces what's behind the panel, so the prior "waiting for output" note is
     // stale — clear it. A live drill re-arms it (below) once its fresh terminal is mounted.
     this.#setNote(undefined);
-    // The STRUCTURED derived view is only valid alongside a replay. Any non-replay mode (a live drill
-    // or idle) must clear it, or a stale derived transcript / pending permission prompt would linger —
-    // visible and CLICKABLE — over the live terminal, risking an operator action against the wrong
-    // callId. A replay re-mounts it (in replay(), after this #setMode("replay", …)).
-    if (mode !== "replay") this.#structuredRegion?.replaceChildren();
   }
 
   /** Show (or clear) the terminal status note — the "connecting" / "waiting for output" affordance. */
@@ -408,13 +344,8 @@ class SupplyCockpit implements SupplyCockpitHandle {
     } catch (err) {
       this.#env.onError?.(err);
     }
-    // Fire-and-forget: the "past sessions" refresh must never gate the supply poll's next tick. A
-    // transcripts endpoint that hangs (not just rejects) would otherwise stall #refresh() forever and
-    // wedge the live worker list. #refreshPast is single-flight, so a slow fetch can't pile up either.
-    void this.#refreshPast(this.#route.kind === "worker" ? this.#route.instance : undefined);
-    // Same fire-and-forget discipline for the engine agent-history list: a slow/hung read endpoint must
-    // never gate the supply poll's next tick. #refreshAgentHistory is single-flight + bounded. The list
-    // is engine-global (not route-filtered), so it takes no route instance — call it with no argument.
+    // Fire-and-forget: a slow/hung history endpoint must never gate the supply poll's next tick.
+    // #refreshAgentHistory is single-flight + bounded.
     void this.#refreshAgentHistory();
   }
 
@@ -434,54 +365,34 @@ class SupplyCockpit implements SupplyCockpitHandle {
     });
   }
 
-  /** Fetch + render the "past sessions" history list, when a transcript source is wired. Independent
-   * of the supply fetch: a transcript-endpoint fault (or hang) never blocks the live worker list. */
-  async #refreshPast(instance?: string): Promise<void> {
-    const fetchTranscripts = this.#env.fetchTranscripts;
-    if (fetchTranscripts === undefined || this.#pastRegion === undefined) return;
-    // Single-flight: while one past-fetch is outstanding (including a hung one), skip starting another
-    // so the poll can't stack pending fetches against a slow/unresponsive transcripts endpoint.
-    if (this.#pastRefreshing) {
-      this.#pastRefreshPending = true;
-      return;
+  /** Move to `route`. A different worker (or none) drops the previous route's list, detail, selection
+   * and in-flight detail read, so one worker's conversation never shows under another's header. */
+  #navigate(route: CockpitRoute): void {
+    const previous = this.#routeInstance();
+    this.#route = route;
+    if (this.#routeInstance() !== previous) {
+      this.#detailToken++;
+      this.#detailReading = false;
+      this.#shownAgentInstanceKey = undefined;
+      this.#agentRegion?.replaceChildren();
+      this.#agentDetailRegion?.replaceChildren();
     }
-    this.#pastRefreshing = true;
     try {
-      let report: TranscriptListReport;
-      try {
-        report = await this.#bounded(() => fetchTranscripts(instance), "transcripts");
-      } catch (err) {
-        if (this.#disposed) return;
-        this.#env.onError?.(err);
-        return;
-      }
-      if (this.#disposed || this.#pastRegion === undefined) return;
-      const currentInstance = this.#route.kind === "worker" ? this.#route.instance : undefined;
-      if (currentInstance !== instance) {
-        this.#pastRefreshPending = true;
-        return;
-      }
-      try {
-        renderTranscripts(this.#pastRegion, this.#env.doc, transcriptsView(report), {
-          onReplay: (stream) => void this.replay(stream),
-          ...(this.#mode === "replay" && this.#shownStream !== undefined ? { activeStream: this.#shownStream } : {}),
-          ...(instance !== undefined ? { title: "Job history", emptyText: "No captured sessions for this worker yet." } : {}),
-        });
-      } catch (err) {
-        this.#env.onError?.(err);
-      }
-    } finally {
-      this.#pastRefreshing = false;
-      if (this.#pastRefreshPending && !this.#disposed) {
-        this.#pastRefreshPending = false;
-        void this.#refreshPast(this.#route.kind === "worker" ? this.#route.instance : undefined);
-      }
+      this.#renderRoute();
+    } catch (err) {
+      this.#env.onError?.(err);
     }
+    void this.#refreshAgentHistory();
   }
 
-  /** Fetch + render the engine-native SETTLED agent-history list, when the read endpoints are wired.
-   * Single-flight + bounded (mirrors {@link #refreshPast}): an engine read fault/hang never blocks the
-   * live worker list. The list is engine-global (settled AgentInstances), so it is not route-filtered. */
+  /** The worker instance the current route is about, if any. */
+  #routeInstance(): string | undefined {
+    return this.#route.kind === "worker" ? this.#route.instance : undefined;
+  }
+
+  /** Fetch + render the engine-native SETTLED agent runs, when the read endpoints are wired: every run
+   * on the main page ("Past sessions"), the worker's own runs on its detail page ("Job history").
+   * Single-flight + bounded: an engine read fault/hang never blocks the live worker list. */
   async #refreshAgentHistory(): Promise<void> {
     const fetchAgentInstances = this.#env.fetchAgentInstances;
     if (fetchAgentInstances === undefined || this.#agentRegion === undefined) return;
@@ -490,21 +401,37 @@ class SupplyCockpit implements SupplyCockpitHandle {
       return;
     }
     this.#agentRefreshing = true;
+    const instance = this.#routeInstance();
     try {
       let report: AgentInstanceListReport;
       try {
-        report = await this.#bounded(() => fetchAgentInstances(), "agent-instances");
+        report = await this.#bounded(() => fetchAgentInstances(instance), "agent-instances");
       } catch (err) {
         if (this.#disposed) return;
         this.#env.onError?.(err);
         return;
       }
       if (this.#disposed || this.#agentRegion === undefined) return;
+      // The operator navigated while this read was in flight: drop it, and read the new route's runs.
+      if (this.#routeInstance() !== instance) {
+        this.#agentRefreshPending = true;
+        return;
+      }
       try {
-        renderAgentSessions(this.#agentRegion, this.#env.doc, agentSessionsView(report), {
+        const view = agentSessionsView(report);
+        renderAgentSessions(this.#agentRegion, this.#env.doc, view, {
           onSelect: (agentInstanceKey) => void this.viewAgentHistory(agentInstanceKey),
           ...(this.#shownAgentInstanceKey !== undefined ? { activeInstanceKey: this.#shownAgentInstanceKey } : {}),
+          ...agentHistoryPanelText(instance),
         });
+        // The open run finished or parked after its history was read: read it again until that is up to date.
+        const shown = this.#shownAgentInstanceKey;
+        const outdated = openHistoryOutdated(view.sessions, {
+          agentInstanceKey: shown,
+          final: this.#shownHistoryFinal,
+          revision: this.#shownHistoryRevision,
+        });
+        if (shown !== undefined && outdated && !this.#detailReading) void this.viewAgentHistory(shown);
       } catch (err) {
         this.#env.onError?.(err);
       }
@@ -527,6 +454,8 @@ class SupplyCockpit implements SupplyCockpitHandle {
     if (this.#disposed) return;
     const fetchAgentHistory = this.#env.fetchAgentHistory;
     if (fetchAgentHistory === undefined || this.#agentDetailRegion === undefined) return;
+    const token = ++this.#detailToken;
+    this.#detailReading = true;
     let report: AgentHistoryReport;
     try {
       report = await this.#bounded(() => fetchAgentHistory(agentInstanceKey), "agent-history");
@@ -534,13 +463,24 @@ class SupplyCockpit implements SupplyCockpitHandle {
       if (this.#disposed) return;
       this.#env.onError?.(err);
       return;
+    } finally {
+      if (token === this.#detailToken) this.#detailReading = false;
     }
-    if (this.#disposed || this.#agentDetailRegion === undefined) return;
+    if (this.#disposed || token !== this.#detailToken) return;
     try {
+      const reread = this.#shownAgentInstanceKey === agentInstanceKey;
+      const content = JSON.stringify([report.items, report.page, report.instance]);
+      // An unchanged re-read keeps the DOM, and with it the turns the operator expanded.
+      if (!reread || content !== this.#shownHistoryContent) {
+        renderAgentHistory(this.#agentDetailRegion, this.#env.doc, agentHistoryView(report));
+      }
       this.#shownAgentInstanceKey = agentInstanceKey;
-      renderAgentHistory(this.#agentDetailRegion, this.#env.doc, agentHistoryView(report));
-      // Re-render the list so the just-selected run shows as active (best-effort).
-      void this.#refreshAgentHistory();
+      this.#shownHistoryContent = content;
+      this.#shownHistoryFinal = agentRunFinished(report.instance);
+      this.#shownHistoryRevision = agentRunRevision(report.instance);
+      // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
+      // the list refresh is what starts it, so the two would chase each other without a pause.
+      if (!reread) void this.#refreshAgentHistory();
     } catch (err) {
       this.#env.onError?.(err);
     }
@@ -548,12 +488,10 @@ class SupplyCockpit implements SupplyCockpitHandle {
 
   /**
    * Race an injected fetch against a timeout so the returned promise ALWAYS settles, even if the fetch
-   * HANGS (never settles, not merely rejects). Both single-flight callers below — the past-sessions list
-   * refresh and a past-session {@link replay} — depend on this: a hung list fetch would leave
-   * `#pastRefreshing` stuck `true` forever (permanently disabling the past panel), and a hung replay fetch
-   * would leave `replay()` pending forever with the terminal wedged out of live mode. Racing the fetch
-   * against a timeout guarantees the wait settles (here, rejects), so the caller's `finally`/`catch` runs
-   * and the next poll can retry. A hung fetch that resolves late is ignored (the `settled` latch drops it).
+   * HANGS (never settles, not merely rejects). The single-flight list refresh depends on this: a hung
+   * fetch would leave `#agentRefreshing` stuck `true` forever, permanently disabling the panel. The
+   * wait settles (here, rejects), so the caller's `finally`/`catch` runs and the next poll can retry.
+   * A hung fetch that resolves late is ignored (the `settled` latch drops it).
    */
   #bounded<T>(fetch: () => Promise<T>, what: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -627,9 +565,6 @@ class SupplyCockpit implements SupplyCockpitHandle {
   drill(stream: string): void {
     if (this.#disposed) return;
     if (this.#mode === "live" && this.#drill?.stream === stream) return;
-    // Claim the terminal region: bump the op token so any in-flight replay (whose fetch has not yet
-    // resolved) drops its result instead of overwriting this live drill once it lands.
-    this.#opToken++;
     // Close and drop the prior drill up-front so a synchronous failure while building the new one
     // (createTerminal, an invalid TerminalSession credit, or connect throwing) can't leave #drill
     // pointing at an already-closed client. #drill is re-set only once the new client is fully wired.
@@ -697,9 +632,9 @@ class SupplyCockpit implements SupplyCockpitHandle {
     } catch (err) {
       // Building the new terminal failed AFTER the prior drill + terminal were already torn down
       // above. Leaving #mode/#shownStream at their prior value would keep the panel showing a stale
-      // "live"/"replay" indicator backing a terminal that no longer exists, and a partially-built
+      // "live" indicator backing a terminal that no longer exists, and a partially-built
       // #terminal (createTerminal returned before a later step threw) would leak. Reset the region to
-      // idle — symmetric with replay(), which clears mode up-front — before surfacing the error.
+      // idle before surfacing the error.
       this.#drill?.client.close();
       this.#drill = undefined;
       this.#terminal?.dispose?.();
@@ -709,90 +644,19 @@ class SupplyCockpit implements SupplyCockpitHandle {
     }
   }
 
-  /**
-   * Replay a captured PAST session's stored transcript into the terminal region — static playback of a
-   * closed stream with NO live worker and NO relay connection. Tears down any live drill first, fetches
-   * the transcript's bytes, and feeds them through the SAME resume-from-offset {@link TerminalSession}
-   * renderer a live stream uses, so the exited agent's terminal renders faithfully. The panel is marked
-   * `replay` so the operator plainly sees it is a past session, not a live one.
-   */
-  async replay(stream: string): Promise<void> {
-    if (this.#disposed) return;
-    const fetchTranscript = this.#env.fetchTranscript;
-    if (fetchTranscript === undefined) return;
-    // Claim the terminal region under a fresh op token, captured for the post-fetch re-check below.
-    const token = ++this.#opToken;
-    // Drop any live drill and the prior terminal before fetching so a replay never runs alongside a
-    // live stream in the same region.
-    this.#drill?.client.close();
-    this.#drill = undefined;
-    this.#terminal?.dispose?.();
-    this.#terminal = undefined;
-    this.#setMode(undefined, undefined);
-
-    let data: TranscriptDataReport;
-    try {
-      // Bound the transcript fetch: a hung endpoint must not leave replay() pending forever with the
-      // terminal wedged out of live mode. The wait always settles, so this catch runs and mode stays idle.
-      data = await this.#bounded(() => fetchTranscript(stream), "transcript");
-    } catch (err) {
-      // Mirror the success path's guard: a replay superseded by a newer op (or a disposed cockpit) must not
-      // surface its late timeout/rejection — the terminal region no longer belongs to this stale replay.
-      if (this.#disposed || token !== this.#opToken) return;
-      this.#env.onError?.(err);
-      return;
-    }
-    // A newer drill()/replay() (or dispose()) claimed the terminal while this fetch was outstanding —
-    // drop this stale result rather than clobber the newer selection with an out-of-date replay.
-    if (this.#disposed || token !== this.#opToken) return;
-    try {
-      this.#terminalHost.replaceChildren();
-      const sink = this.#env.createTerminal(this.#terminalHost);
-      this.#terminal = sink;
-      const session = new TerminalSession({ stream, sink, send: () => {}, from: data.from });
-      replayTranscript(session, data);
-      this.#setMode("replay", stream);
-      // Additively mount the STRUCTURED derived view beside the byte replay above (the byte replay is
-      // left untouched). The env's onPermissionResolve seam is threaded into the render so a pending
-      // escalate-permission prompt's Allow/Deny click reaches whatever the bridge wires there.
-      if (this.#structuredRegion !== undefined) {
-        renderDerivedTranscript(this.#structuredRegion, this.#env.doc, data, {
-          onPermissionResolve: this.#env.onPermissionResolve,
-        });
-      }
-      // Re-render the past list so the just-selected session shows as active (best-effort).
-      void this.#refreshPast(this.#route.kind === "worker" ? this.#route.instance : undefined);
-    } catch (err) {
-      this.#env.onError?.(err);
-    }
-  }
-
   openWorker(instance: string): void {
     if (this.#disposed) return;
-    this.#route = { kind: "worker", instance };
-    try {
-      this.#renderRoute();
-    } catch (err) {
-      this.#env.onError?.(err);
-    }
-    void this.#refreshPast(instance);
+    this.#navigate({ kind: "worker", instance });
   }
 
   back(): void {
     if (this.#disposed) return;
-    this.#route = { kind: "main" };
-    try {
-      this.#renderRoute();
-    } catch (err) {
-      this.#env.onError?.(err);
-    }
-    void this.#refreshPast();
+    this.#navigate({ kind: "main" });
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#opToken++;
     this.stop();
     this.#drill?.client.close();
     this.#drill = undefined;

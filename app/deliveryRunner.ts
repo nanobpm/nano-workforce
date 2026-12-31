@@ -18,7 +18,6 @@ import { createHash, randomUUID } from "node:crypto";
 import type { EngineClient } from "@nanobpm/urban";
 import type { DeliveryFact, DeliveryGraph, DeliveryNode } from "../nano-generated/api-io.d.ts";
 import { agentQueueLimit } from "./agentBudgets.ts";
-import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { isPlausibleBranchName } from "./baseBranch.ts";
 import { isConvergeTarget } from "./convergeTargets.ts";
@@ -617,11 +616,6 @@ async function deployAndStart(
     // per-node `nodeInputs.<el>.timeout` is null, so a node released without a per-node timeout gets a
     // real SLA instead of a null `=nodeTimeout` that fires the boundary timer instantly.
     runNodeTimeout,
-    // Stage 0 transcript correlation (#543): the transcript-endpoint base every agent node's
-    // completing worker appends its jobKey-scoped stream to, to emit `transcriptUrl` (see the agent
-    // node ioMapping in deliveryGraphCompiler). Seeded once at the run root — the same value for
-    // every node — and read down into each agent job via `=transcriptUrlBase`.
-    [TRANSCRIPT_URL_BASE_VAR]: transcriptUrlBaseFor(),
     // Agent-task liveness SLA (issue #849): the compiled graph's per-node `=nodeTimeout` boundary
     // bounds a node's whole retry budget; this seeds the shared `agentSlaTimeout` knob so any
     // agent cell modelled with the fleet-wide SLA boundary resolves it too.

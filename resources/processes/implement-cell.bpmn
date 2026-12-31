@@ -18,7 +18,6 @@
           <nano:extend name="baseBranchBrief" type="string" optional="true" />
           <nano:extend name="resolvedArtifacts" type="string" list="true" optional="true" />
           <nano:extend name="customInstructions" type="string" optional="true" />
-          <nano:extend name="transcriptUrlBase" type="string" optional="true" />
           <nano:extend name="escalationAssignee" type="string" optional="true" />
           <nano:extend name="escalationSlaTimeout" type="string" />
           <nano:extend name="agentSlaTimeout" type="string" />
@@ -46,7 +45,6 @@
           <nano:extend name="status" type="string" optional="true" />
           <nano:extend name="question" type="string" optional="true" />
           <nano:extend name="summary" type="string" optional="true" />
-          <nano:extend name="transcriptUrl" type="string" optional="true" />
           <nano:extend name="pr" type="string" optional="true" />
           <nano:extend name="deliveryVerified" type="boolean" optional="true" />
           <nano:extend name="reconcileEvidence" type="string" optional="true" />
@@ -173,13 +171,11 @@
             <zeebe:input source="=null" target="friction" />
             <zeebe:input source="=if is defined(implementCheckpoint) then implementCheckpoint else null" target="resumeFromCheckpoint" />
             <zeebe:input source="=&#34;&#10;&#10;---&#10;&#10;&#34; + task.prompt + (if (is defined(baseBranchBrief) and baseBranchBrief != null) then baseBranchBrief else &#34;&#34;) + (if (is defined(blackboardBrief) and blackboardBrief != null) then blackboardBrief else &#34;&#34;) + (if (is defined(resolvedDepsBrief) and resolvedDepsBrief != null) then resolvedDepsBrief else &#34;&#34;) + (if (is defined(resolvedArtifacts) = false or resolvedArtifacts = null or count(resolvedArtifacts[item != null]) = 0) then &#34;&#34; else (&#34;&#10;&#10;---&#10;&#10;**Bound upstream readiness.** Build/install/clone against EXACTLY these resolved published versions (the ones first carrying the awaited capability), and bump the consumer dependency to them — never merely the newest:&#10;&#10;&#34; + string join(resolvedArtifacts[item != null], &#34;&#10;&#34;))) + (if (is defined(customInstructions) = false or customInstructions = null) then &#34;&#34; else &#34;&#10;&#10;---&#10;&#10;## Operator custom instructions&#10;&#10;The operator supplied these instructions for this run — follow them:&#10;&#10;&#34; + customInstructions) + (if (is defined(retryNudge) and retryNudge != null) then retryNudge else &#34;&#34;)" target="appendPrompt" />
-            <zeebe:input source="=if (is defined(transcriptUrlBase)) then transcriptUrlBase else null" target="transcriptUrlBase" />
             <zeebe:input source="=if (is defined(claimIssue)) then claimIssue else null" target="claimIssue" />
             <zeebe:output source="=status" target="status" />
             <zeebe:output source="=question" target="question" />
             <zeebe:output source="=if (is defined(pr)) then pr else null" target="pr" />
             <zeebe:output source="=if (is defined(summary)) then summary else null" target="summary" />
-            <zeebe:output source="=if (is defined(transcriptUrl)) then transcriptUrl else null" target="transcriptUrl" />
             <zeebe:output source="=if (is defined(branch)) then branch else null" target="reportedBranch" />
             <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
             <zeebe:output source="=if (is defined(blockedOnPr)) then blockedOnPr else null" target="blockedOnPr" />
@@ -427,7 +423,6 @@
           <zeebe:output source="=null" target="status" />
           <zeebe:output source="=null" target="question" />
           <zeebe:output source="=null" target="summary" />
-          <zeebe:output source="=null" target="transcriptUrl" />
           <zeebe:output source="=null" target="deliveryVerified" />
           <zeebe:output source="=null" target="reconcileEvidence" />
           <zeebe:output source="=null" target="pr" />

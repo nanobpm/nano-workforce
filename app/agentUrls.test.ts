@@ -7,7 +7,6 @@ import { assertEquals } from "#test-assert";
 import { AGENT_FACING_URLS, abandonUrl, renderAbandonBrief } from "./abandon.ts";
 import { blackboardUrl, renderCoordinationBrief } from "./blackboard.ts";
 import { proposalReviewUrl } from "./deliveryGraphProposals.ts";
-import { transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 
 /** Each URL-producing SYMBOL (`file::function`) that builds from `publicBaseUrl()` and the registry
  * entry it feeds — keyed per producer, not per module, so a second producer in a listed module fails. */
@@ -15,8 +14,6 @@ const MINTERS: Record<string, string> = {
   "app/abandon.ts::abandonUrl": "abandonUrl",
   "app/blackboard.ts::blackboardUrl": "blackboardUrl",
   "app/deliveryGraphProposals.ts::proposalReviewUrl": "proposalReviewUrl",
-  "app/agentic/transcript-url.ts::transcriptUrlBaseFor": "transcriptUrlBase",
-  "app/agentic/transcript-url.ts::transcriptUrlForJob": "transcriptUrlBase",
   "app/friction.ts::frictionAppBaseUrl": "frictionLinks",
   "app/escalationPasses.ts::reconcileEscalationInboxPass": "deliveredIssueEscalationUrl",
 };
@@ -80,7 +77,7 @@ test("app-URL curls are bounded and an inconclusive PR check requires the app ch
 
 test("every minted agent-facing URL is built on the single public base", () => {
   const base = "http://lan-only.local:3000";
-  for (const u of [abandonUrl("t", base), blackboardUrl("t", base), proposalReviewUrl("d", base), transcriptUrlBaseFor(base)]) {
+  for (const u of [abandonUrl("t", base), blackboardUrl("t", base), proposalReviewUrl("d", base)]) {
     assertEquals(u.startsWith(base), true, u);
   }
 });

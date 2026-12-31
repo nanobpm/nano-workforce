@@ -7,9 +7,9 @@
 // half of the durable-agent-transcript work: settled history now derives from engine truth, keyed by
 // AGENT-INSTANCE / PROCESS / ELEMENT-INSTANCE keys — never the slash-bearing `job:<jobKey>` relay
 // stream id (so the #744 gateway-proxy bug class is moot for historical reads). The token-granular
-// relay (`./transcript-view.ts`) stays the LIVE overlay only.
+// relay stays the LIVE overlay only.
 //
-// Like its relay sibling `./transcript-view.ts` and `./supply-view.ts`, it is framework-free and
+// Like its sibling `./supply-view.ts`, it is framework-free and
 // side-effect-free: the same report always yields the same view, so it renders identically embedded
 // (App View) and standalone, and is unit-testable on Node with no browser.
 
@@ -37,6 +37,12 @@ export interface AgentSessionView {
   readonly label: string;
   /** The engine lifecycle status (a bare string, e.g. COMPLETED / THINKING / IDLE). */
   readonly status: string;
+  /** Whether the engine reports the run as over, so no turn can follow. */
+  readonly finished: boolean;
+  /** Whether the agent is working right now, so more turns are on their way. False for a parked (IDLE) run. */
+  readonly working: boolean;
+  /** Changes whenever the engine reports new progress on the run; see {@link agentRunRevision}. */
+  readonly revision: string;
   /** The owning process-instance key. */
   readonly processInstanceKey: string;
   /** The BPMN element id (AI-agent task) that owns the instance, when reported. */
@@ -206,6 +212,56 @@ function turnText(r: AgentHistoryRecord): string {
   return texts.join("\n");
 }
 
+/** Whether the engine reports a run as over. A history read whose instance is finished is final. */
+export function agentRunFinished(i: AgentInstanceReport | undefined): boolean {
+  return i !== undefined && (i.status === "COMPLETED" || (i.completionDate !== undefined && i.completionDate !== ""));
+}
+
+/** The statuses of an agent at work. Any other status, known or not, means no turn is being produced. */
+const WORKING_STATUSES: ReadonlySet<string> = new Set(["INITIALIZING", "TOOL_DISCOVERY", "THINKING", "TOOL_CALLING"]);
+
+/** What the engine reported about a run's progress. Two reads that agree on it saw the same turns. */
+export function agentRunRevision(i: AgentInstanceReport | undefined): string {
+  const m = i?.metrics;
+  return JSON.stringify([
+    i?.status,
+    i?.lastUpdatedDate,
+    i?.completionDate,
+    m?.inputTokens,
+    m?.outputTokens,
+    m?.modelCalls,
+    m?.toolCalls,
+  ]);
+}
+
+/** The open run and what its last history read reported. */
+export interface OpenHistory {
+  readonly agentInstanceKey: string | undefined;
+  /** The read reported the run as finished. */
+  readonly final: boolean;
+  /** The {@link agentRunRevision} the read reported. */
+  readonly revision: string | undefined;
+  /** The caller knows the run's job ended, even if the list still reports the agent at work. */
+  readonly jobEnded?: boolean;
+}
+
+/**
+ * Whether the OPEN run's history must be read again. It does not matter who opened the run.
+ *
+ * - Read as finished: never, no turn can follow.
+ * - Finished, or too old for the bounded list: yes, until a read reports it finished.
+ * - At work: no, so its turns are not redrawn under the reader, unless its job is known to have ended.
+ * - Parked: a successful job leaves its run IDLE until the process ends, and a later job may resume it.
+ *   So it is never final, but it is read again only when the list reports progress the read did not see.
+ */
+export function openHistoryOutdated(sessions: readonly AgentSessionView[], open: OpenHistory): boolean {
+  if (open.agentInstanceKey === undefined || open.final) return false;
+  const listed = sessions.find((s) => s.agentInstanceKey === open.agentInstanceKey);
+  if (listed === undefined || listed.finished) return true;
+  if (listed.working) return open.jobEnded === true;
+  return listed.revision !== open.revision;
+}
+
 /** Project one engine {@link AgentInstanceReport} onto a renderable {@link AgentSessionView}. */
 export function agentSessionView(i: AgentInstanceReport): AgentSessionView {
   const metrics = instanceMetrics(i);
@@ -214,6 +270,9 @@ export function agentSessionView(i: AgentInstanceReport): AgentSessionView {
     agentInstanceKey: i.agentInstanceKey,
     label: instanceLabel(i),
     status: i.status,
+    finished: agentRunFinished(i),
+    working: !agentRunFinished(i) && WORKING_STATUSES.has(i.status),
+    revision: agentRunRevision(i),
     processInstanceKey: i.processInstanceKey,
     ...(i.elementId !== undefined && i.elementId !== "" ? { elementId: i.elementId } : {}),
     ...(metrics !== undefined ? { metrics } : {}),

@@ -280,7 +280,7 @@ export function needsLiveDeliveryPrompt(humanLabels: Record<string, string> | un
  *  if it were whole — the caller falls back).
  *
  *  The decoded text is REDACTED ({@link redactFreeText}) before it is returned: the escalation prompt
- *  embeds agent-controlled `summary`/`question`/`error`/`transcriptUrl` (the compiler's report
+ *  embeds agent-controlled `summary`/`question`/`error` (the compiler's report
  *  sentence), and the caller persists the result as the operator-facing `user_tasks.question`. An
  *  agent report can carry a token-bearing URL or a credential copied into its report, so this path
  *  redacts exactly like the static `human_labels` instruction (which `buildHumanLabels` runs through

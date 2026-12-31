@@ -9,12 +9,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test } from "node:test";
 import type { AppApi } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { type TestApp } from "@nanobpm/urban-testkit";
 import { bootPreMigrated, testTmpDir } from "#test-boot";
-import type { AgentHistoryReader } from "../app/agentic/agent-history.ts";
+import { AGENT_INSTANCES_MAX_ELEMENT_KEYS, type AgentHistoryReader, workerElementInstanceKeys } from "../app/agentic/agent-history.ts";
+import { AgenticCorrelationStore } from "../app/agentic/correlation-store.ts";
+import { currentRelayService, type RelayService, setCurrentRelayService } from "../app/agentic/families/relay.family.ts";
 import { agentHistoryView, agentSessionsView } from "../app/agentic/cockpit/agent-history-view.ts";
 import { noopLog } from "../test/log.ts";
 import type { AgentHistory, AgentInstanceList } from "../nano-generated/api-io.d.ts";
@@ -130,6 +133,66 @@ test("a completed external agent job reads back per turn, with metrics, keyed by
     );
     assertEquals(view.instance?.metrics, "150 in \u00b7 25 out \u00b7 2 calls \u00b7 1 tools");
   });
+});
+
+test("listAgentInstances: `instance` returns only the runs that worker's attributed jobs own (#755)", async () => {
+  const db = new DatabaseSync(":memory:");
+  const store = new AgenticCorrelationStore({
+    exec: (sql) => db.exec(sql),
+    run: (sql, params = []) => db.prepare(sql).run(...(params as SQLInputValue[])) as { changes: number; lastInsertRowid: number | bigint },
+    all: <T,>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as SQLInputValue[])) as T[],
+  });
+  const prev = currentRelayService();
+  try {
+    await withApp(async (app) => {
+      setCurrentRelayService({ correlationStore: store } as unknown as RelayService);
+      app.mockWorker("pr.issue-labelling-collect").completeWith({ candidateCount: 1, candidates: ["{}"], agentSlaTimeout: "PT1H" });
+      await app.engine.createInstance({ processDefinitionId: "issue-labelling" });
+      await app.engine.createInstance({ processDefinitionId: "issue-labelling" });
+      await app.settle();
+      const jobs = app.engine.leaseJobs("senior:issue-labelling", 10);
+      assertEquals(jobs.length, 2);
+      const runs = jobs.map((job, i) => {
+        const { elementInstanceKey, jobKey, jobLeaseToken } = job;
+        store.record({
+          jobKey,
+          stream: `worker-${i}/${jobKey}`,
+          instance: `worker-${i}`,
+          completedAt: "2026-01-01T00:00:00Z",
+          elementInstanceKey,
+        });
+        const created = app.engine.createAgentInstance({
+          elementInstanceKey,
+          jobKey,
+          jobLeaseToken,
+          history: [
+            { historyItemId: `h${i}`, loopIteration: 1, role: "CONFIGURATION", producedAt: "2026-01-01T00:00:00Z", content: [], model: "m", provider: "p", systemPrompt: [{ contentType: "TEXT", text: "sys" }] },
+          ],
+        });
+        return String(created["agentInstanceKey"]);
+      });
+      const keysFor = async (query: Record<string, string>) => {
+        const res = await app.api.call<AgentInstanceList>("listAgentInstances", { query });
+        assertEquals(res.status, 200);
+        return res.body.items.map((i) => i.agentInstanceKey);
+      };
+      assertEquals(await keysFor({ instance: "worker-0" }), [runs[0]]);
+      assertEquals(await keysFor({ instance: "worker-1" }), [runs[1]]);
+      assertEquals(await keysFor({ instance: "never-seen" }), [], "an unknown worker reads as absence, never as the full list");
+      assertEquals((await keysFor({})).length, 2);
+    });
+  } finally {
+    setCurrentRelayService(prev);
+    db.close();
+  }
+});
+
+test("workerElementInstanceKeys: asks the store for a bounded list, and is empty without a store", () => {
+  const asked: unknown[] = [];
+  const store = { elementInstanceKeysByInstance: (...args: [string, number]) => (asked.push(args), ["a"]) };
+  assertEquals(workerElementInstanceKeys(store, "w"), ["a"]);
+  assertEquals(asked, [["w", AGENT_INSTANCES_MAX_ELEMENT_KEYS]]);
+  assertEquals(workerElementInstanceKeys(undefined, "w"), []);
 });
 
 // Shared-secret guard regression coverage. Both endpoints implement the same optional guard the other

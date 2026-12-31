@@ -129,8 +129,7 @@ function listViolation(doc: OpenApiDoc, op: OperationInfo): string | null {
   // Fail closed: a list op with no 2xx response schema declares neither items nor page.totalItems.
   if (schemas.length === 0) return `list:${op.operationId}`;
   for (const schema of schemas) {
-    // A polymorphic (`oneOf`) response — e.g. listAgenticTranscripts' `?stream=` single-resource
-    // read form — conforms when one of its variants is the list envelope.
+    // A polymorphic (`oneOf`) response conforms when one of its variants is the list envelope.
     const s = resolve(doc, schema, new Set());
     const variants = s && Array.isArray(s.oneOf) ? s.oneOf : [schema];
     if (!variants.some((v) => isListEnvelope(doc, v))) return `list:${op.operationId}`;

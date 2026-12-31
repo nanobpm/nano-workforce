@@ -5,8 +5,7 @@
 // turns + per-turn / instance metrics, sourced from engine `searchAgentInstanceHistory`) into host
 // elements. This is the CONSUMER render surface of the durable-agent-transcript work: the HISTORICAL
 // transcript is a STRUCTURED conversation (roles / text / tool calls / metrics) read from engine truth,
-// keyed by `agentInstanceKey` — NOT the ANSI terminal replay of a relay stream (`./transcript-render.ts`),
-// which stays the LIVE overlay only.
+// keyed by `agentInstanceKey`. The relay stream is the LIVE overlay only.
 //
 // Like the relay renderer it builds against the structural {@link ElementLike} / {@link DocumentLike}
 // subset (reused from the package) rather than the global `document`, so the real DOM satisfies it at
@@ -24,6 +23,16 @@ export interface RenderAgentSessionsOptions {
   readonly title?: string;
   /** Empty-state copy. */
   readonly emptyText?: string;
+}
+
+/**
+ * The panel's title + empty copy: one worker's "Job history" when `instance` names a worker, else every
+ * run's "Past sessions". Shared by the typed boot layer and `pages/cockpit/mount.js`.
+ */
+export function agentHistoryPanelText(instance: string | undefined): { readonly title: string; readonly emptyText: string } {
+  return instance === undefined
+    ? { title: "Past sessions", emptyText: "No agent runs recorded yet." }
+    : { title: "Job history", emptyText: "No agent runs recorded for this worker yet." };
 }
 
 export interface AgentSessionsDom {
@@ -77,14 +86,14 @@ export function renderAgentSessions(
   root.setAttribute("data-session-count", String(view.count));
 
   const header = el(doc, "header", "cockpit-agent-header");
-  header.appendChild(el(doc, "h2", "cockpit-agent-title", options.title ?? "Agent history"));
+  header.appendChild(el(doc, "h2", "cockpit-agent-title", options.title ?? agentHistoryPanelText(undefined).title));
   const summary = el(doc, "span", "cockpit-agent-summary", String(view.count));
   summary.setAttribute("data-summary", "agent-history");
   header.appendChild(summary);
   root.appendChild(header);
 
   if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-agent-empty", options.emptyText ?? "No agent runs recorded yet.");
+    const empty = el(doc, "div", "cockpit-agent-empty", options.emptyText ?? agentHistoryPanelText(undefined).emptyText);
     empty.setAttribute("data-empty", "true");
     root.appendChild(empty);
     host.appendChild(root);

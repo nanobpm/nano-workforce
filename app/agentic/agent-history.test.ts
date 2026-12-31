@@ -399,3 +399,24 @@ test("#1560 review: a history read stops at its page bound and stays visibly par
   assert.equal(reads, AGENT_HISTORY_VIEW_MAX_PAGES);
   assert.ok((out.page?.totalItems ?? 0) > out.items.length);
 });
+
+test("readAgentHistory: a run reported completed always comes with its last turns, even if it completes mid-read", async () => {
+  let completed = false;
+  const reader: AgentHistoryReader = {
+    searchAgentInstancesPage: async () => ({ items: [], page: {} }),
+    searchAgentInstanceHistoryPage: async () => {
+      const items = [record({ historyItemKey: "h-0" }), ...(completed ? [record({ historyItemKey: "h-last" })] : [])];
+      completed = true; // the run ends right after this page was read
+      return { items, page: { totalItems: items.length } };
+    },
+    getAgentInstance: async (agentInstanceKey) => {
+      const status = await new Promise<string>((r) => setImmediate(() => r(completed ? "COMPLETED" : "THINKING")));
+      return instance({ agentInstanceKey, status });
+    },
+  };
+  const first = await readAgentHistory(reader, "ai-1");
+  assert.equal(first.instance?.status, "THINKING", "the summary is not newer than the turns");
+  const second = await readAgentHistory(reader, "ai-1");
+  assert.equal(second.instance?.status, "COMPLETED");
+  assert.deepEqual(second.items.map((i) => i.historyItemKey), ["h-0", "h-last"]);
+});
