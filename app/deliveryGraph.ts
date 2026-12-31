@@ -811,11 +811,16 @@ const DIRECT_SUBJECT = /([A-Za-z][\w-]*)\s+(?:(?:also|then|\w+ly)\s+)*$/i;
 const SUBJECT_CONNECTIVE = /^(?:and|or|but|then|also|it|this|that|which|who|\w+ly)$/i;
 /** Where the clause holding a closer's subject starts (`… issue #12 so | Escape closes it`). */
 const SUBJECT_BOUNDARY =
-  /[.;:,!?()]\s|\n\s*(?:\n|[-*]\s)|\b(?:so|and|or|but|then|when|while|because|if|until|once|where)\s/i;
+  /[.;:,!?]\s|[()[\]—–"]|\s-+\s|\n\s*(?:\n|[-*]\s)|\b(?:so|and|or|but|then|when|while|because|if|until|once|where)\s/i;
+/** A complete aside inside a subject (`a PR (against main)`); an unclosed one starts a clause of its own. */
+const BALANCED_ASIDE = /\([^()]*\)|\[[^[\]]*\]|"[^"\n]*"/g;
 /** Splits a subject at its prepositions. `with` attaches a new noun that can be the closer itself (`a
  * modal with a button that closes it`); any other one only modifies the noun before it (`a PR against main`). */
 const SUBJECT_PREPOSITION = /\b(with|from|against|into|onto|on|to|in|at|of|per|via|through|under|for)\s/i;
-const isPlural = (word: string): boolean => /[^s]s$/i.test(word);
+/** Singular nouns that merely end in `s`: `the canvas`, `focus`, `the axis`. */
+const SINGULAR_S = /(?:ss|canvas|alias|atlas|bias|gas|lens|chaos|news|series|(?<!men|pu)us|[sx]is)$/i;
+const SINGULAR_DETERMINER = /^(?:an?|each|every|this|another|one)\s/i;
+const isPlural = (word: string): boolean => /s$/i.test(word) && !SINGULAR_S.test(word);
 
 interface IssueRefSpan {
   key: string;
@@ -834,7 +839,7 @@ function issueRefSpans(text: string): IssueRefSpan[] {
 /** Whether the subject ending `text` (`open a PR against main`, `… so Escape`) is something that can close
  * an issue. Only the subject's own words count, never the rest of the sentence. */
 function subjectDelivers(text: string): boolean {
-  const parts = (text.split(SUBJECT_BOUNDARY).at(-1) ?? "").split(SUBJECT_PREPOSITION);
+  const parts = (text.replace(BALANCED_ASIDE, " ").split(SUBJECT_BOUNDARY).at(-1) ?? "").split(SUBJECT_PREPOSITION);
   for (let i = parts.length - 1; i >= 0; i -= 2) {
     if (CLOSER_NOUN.test(parts[i])) return true;
     // `a PR with a test that closes it`: the test is not the closer, so look at what it modifies.
@@ -875,7 +880,7 @@ function pronounMeansIssue(prompt: string, start: number, end: number, ref: Issu
   const before = prompt.slice(Math.max(0, start - ANTECEDENT_WINDOW), start);
   const thirdPerson = /^(?:closes|fixes|resolves)\b/i.test(phrase);
   const closer = RELATIVE_SUBJECT.exec(before) ?? (thirdPerson ? DIRECT_SUBJECT.exec(before) : null);
-  if (closer && !SUBJECT_CONNECTIVE.test(closer[1]) && !(thirdPerson && isPlural(closer[1]))) {
+  if (closer && !SUBJECT_CONNECTIVE.test(closer[1])) {
     if (!subjectDelivers(before.slice(0, closer.index + closer[1].length))) return false;
   }
   const plural = /\bthem\b/i.test(phrase);
@@ -884,22 +889,22 @@ function pronounMeansIssue(prompt: string, start: number, end: number, ref: Issu
     if (NP_PREPOSITION.test(between.slice(Math.max(0, m.index - 40), m.index))) continue;
     const noun = m[1].replace(NP_STOP, "").trim();
     if (DELIVERY_NOUN.test(noun)) continue;
-    if (isPlural(noun.split(/\s+/).at(-1) ?? "") === plural) return false;
+    const nounIsPlural = !SINGULAR_DETERMINER.test(m[0]) && isPlural(noun.split(/\s+/).at(-1) ?? "");
+    if (nounIsPlural === plural) return false;
   }
   return true;
 }
 
-/** The object of a prohibition: `any closing keywords`. Not `a closing keyword parser`. */
-const CLOSING_KEYWORD =
-  /\b(?:issue-)?closing[\s-]+(?:keyword|reference)s?\b(?![\s-]+(?:parsers?|regex(?:es)?|patterns?|checks?|checkers?|detect\w*|validat\w*|grammar|logic|support|handling|lists?|rules?|lint\w*|scann?\w*|match\w*)\b)/gi;
+const CLOSING_KEYWORD = /\b(?:issue-)?closing[\s-]+(?:keyword|reference)s?\b/gi;
 /** Test material and code under change, as opposed to the PR the agent itself opens. */
 const FIXTURE_SRC = String.raw`(?:(?:unit|e2e)-)?(?:tests?|fixtures?|cases?|examples?|samples?|mocks?|stubs?|scenarios?|snapshots?|specs?|assert\w*|rules?|checks?|validators?|parsers?|lint\w*)`;
 const FIXTURE = new RegExp(String.raw`\b${FIXTURE_SRC}\b`, "i");
-/** `… in the fixture`: the instruction is about test material after all. */
-const FIXTURE_AFTER = new RegExp(
-  String.raw`^\s+(?:in|for|on|to|from)\s+(?:(?:the|an?|any|each|every|all|your|its|these|those)\s+)?(?:[\w-]+\s+){0,2}?${FIXTURE_SRC}\b`,
-  "i",
-);
+/** The agent's own PR, or a part of it: `your PR`, `the commit messages`. */
+const PR_PART_SRC = "(?:pr|pull request|branch|commit|body|description|title|message)";
+const OWN_PR_SRC = `(?:(?:the|your|this|its|an?|one|each|every|all|any) )?(?:(?:draft|new|single|separate|small|final|resulting) )?${PR_PART_SRC}s?(?:['’]s)?(?: ${PR_PART_SRC}s?)?`;
+const OWN_PR_LIST_SRC = `${OWN_PR_SRC}(?:(?:,| and| or|, and|, or) ${OWN_PR_SRC})*`;
+const PART_OF_SRC = `["'${"`"}]?(?:part of|refs?|references?) ${ISSUE_REF_SRC}["'${"`"}]?`;
+const OUTPUT_VERB_SRC = "(?:open|create|submit|raise|write|publish|push|merge|make|keep|leave|use|prepare|send)";
 /** Issue #2086: the closed grammar of instructions not to use a closing keyword, matched against a WHOLE
  * clause up to the keyword. It lists what IS an instruction about the agent's own PR; every other sentence
  * (a statement of fact, a fixture, a double negative) leaves the close active, so an unknown shape fails
@@ -909,14 +914,10 @@ const KEYWORD_PROHIBITION = (() => {
   const use = "(?:use|write|include|add|put|contain|carry|have)";
   const using = "(?:(?:using|writing|including|adding) )?";
   const adverbs = "(?:(?:please|also|then|always|still|just|instead) )*";
-  const part = "(?:pr|pull request|branch|commit|body|description|title|message)";
-  const own = `(?:(?:the|your|this|its|an?|one|each|every|all|any) )?(?:(?:draft|new|single|separate|small|final|resulting) )?${part}s?(?:['’]s)?(?: ${part}s?)?`;
-  const subject = `(?:you|it|${own}(?:(?:,| and| or|, and|, or) ${own})*)`;
-  const partOf = `["'${"`"}]?(?:part of|refs?|references?) ${ISSUE_REF_SRC}["'${"`"}]?`;
-  const output = "(?:open|create|submit|raise|write|publish|push|merge|make|keep|leave|use|prepare|send)";
+  const subject = `(?:you|it|${OWN_PR_LIST_SRC})`;
   // A prepositional phrase after the PR in `open the PR against main without …` (so not `a PR list`): no
   // word may start another clause or noun that the `without` could belong to instead.
-  const tail = String.raw`(?:(?=,? (?:against|to|for|in|on|from|into|as|with|using|titled)\b)(?:,? (?!(?:and|or|but|then|that|which|who|whose|when|if|not|never|prs|commits|bodies|descriptions|titles|messages|pull requests|${FIXTURE_SRC})\b)(?!an? ${part}\b)[^\s,]+){1,10})?`;
+  const tail = String.raw`(?:(?=,? (?:against|to|for|in|on|from|into|as|with|using|titled)\b)(?:,? (?!(?:and|or|but|then|that|which|who|whose|when|if|not|never|prs|commits|bodies|descriptions|titles|messages|pull requests|${FIXTURE_SRC})\b)(?!an? ${PR_PART_SRC}\b)[^\s,]+){1,10})?`;
   const forms = [
     `(?:you )?(?:do not|don['’]t|never|must not|mustn['’]t|should not|shouldn['’]t)(?: ever)? ${use} ${any}`,
     `(?:you )?${use} no ${any}`,
@@ -925,13 +926,12 @@ const KEYWORD_PROHIBITION = (() => {
     `${subject} (?:must|should|shall|will|needs? to|ha(?:s|ve) to)(?: (?:not|never) ${use}| ${use} no| (?:avoid|omit)(?: (?:using|writing|including|adding))?| be without) ${any}`,
     `${subject} (?:mustn|shouldn|shan|can|won)['’]t ${use} ${any}`,
     `(?:ensure|make (?:sure|certain)|be sure|verify|check|confirm) (?:that )?${subject} (?:(?:does not|do not|doesn['’]t|don['’]t|never) ${use}s?|(?:uses?|writes?|includes?|contains?|carr(?:y|ies)|has|have) no|omits?|avoids?) ${any}`,
-    `(?:${output}(?: (?:and|or) ${output})? (?:${own}|it|them|${partOf})|${partOf})${tail},? (?:without|with no) ${using}${any}`,
+    `(?:${OUTPUT_VERB_SRC}(?: (?:and|or) ${OUTPUT_VERB_SRC})? (?:${OWN_PR_SRC}|it|them|${PART_OF_SRC})|${PART_OF_SRC})${tail},? (?:without|with no) ${using}${any}`,
   ];
   return new RegExp(`^${adverbs}(?:for (?:issues? )?${ISSUE_REF_SRC},? )?(?:${forms.join("|")})$`, "i");
 })();
 /** `Part of #12, no closing keyword`: verbless, so it needs a non-blocking reference or a sentence of its own. */
 const BARE_PROHIBITION = /^no (?:(?:github|issue) ){0,2}$/i;
-const BARE_PROHIBITION_END = /^\s*(?:$|[.;,)!\n]|(?:in|for|on)\s)/i;
 const PART_OF_REFERENCE = new RegExp(String.raw`\b(?:part of|refs?) ${ISSUE_REF_SRC}`, "i");
 const SENTENCE_BREAK = /[.;!?][)"'`]*\s|\n\s*(?:\n|[-*+]\s|\d+[.)]\s)|(?:^|\n)#{1,6}\s[^\n]*\n/;
 const CLAUSE_START = /^|[,:(] ?|\b(?:and|but|then|so) /gi;
@@ -945,20 +945,77 @@ const SCOPE_AFTER = new RegExp(
 );
 const SCOPE_BEFORE = new RegExp(String.raw`\bfor\s+(?:issues?\s+)?(${ISSUE_REF_LIST_SRC})(?![\s\S]*\bfor\s+(?:issues?\s+)?${ISSUE_REF_SRC})`, "i");
 
+/** What may follow the keyword up to the end of the sentence: where the instruction applies, then nothing,
+ * a further instruction or a reason. Anything else can change what is forbidden (`… as the fixture title`,
+ * `… requirement`, `… unless it is done`), so it leaves the close active. */
+const PROHIBITION_END = (() => {
+  const task = "(?:(?:the|this|that|its|either|any) )?(?:(?:parent|tracking|whole|umbrella) )?(?:issue|slice|task|epic)";
+  const where = `(?: anywhere)?(?: (?:in|on|for|from|to|against|into|with) (?:${OWN_PR_LIST_SRC}|${task}|main|(?:issues? )?${ISSUE_REF_LIST_SRC}))*`;
+  const verb =
+    "(?:add|update|run|open|leave|keep|make|reference|refer|link|mention|note|state|include|implement|request|push|commit|do not|don['’]t|never)";
+  const reason = `(?:because|since|as (?:this|it|that|other|more)|so (?:that )?(?:it|${task}|${ISSUE_REF_SRC}) (?:stays?|remains?|is not|isn['’]t|does not|doesn['’]t))`;
+  return new RegExp(
+    String.raw`^["'${"`"}]?\)?(?: \((?:(?:closes?|fix(?:es)?|resolves?)(?:, |/| or |, or )?)+\))?(?: at all| here| yet)?${where}["'${"`"}]?\)?(?:$|,? (?:and|then|and then) ${verb}\b|,? ${reason}\b)`,
+    "i",
+  );
+})();
+/** What may introduce an instruction from outside its clause (`PR body: …`, `Open a PR (…`, `In the PR, …`).
+ * Any other context may be describing test material or UI copy. */
+const OWN_CONTEXT = (() => {
+  const label =
+    "(?:note|important|reminder|remember|(?:do not|don['’]t) forget|scope|constraints?|delivery|deliverables?|requirements?|instructions?|output|git|github|for now)";
+  const piece = "(?:part|half|one criterion|(?:criteri(?:on|a)|slice|step|phase|item)s? [\\w.-]+)";
+  return new RegExp(
+    `^(?:(?:please|also|then|finally) )*(?:${label}|(?:(?:in|on|for|when (?:you )?open(?:ing)?|${OUTPUT_VERB_SRC}) )?${OWN_PR_LIST_SRC}(?: (?:against|to|into) main)?|for (?:this|the|your) (?:issue|slice|task)|for (?:issues? )?${ISSUE_REF_LIST_SRC}|${PART_OF_SRC}|(?:implement|deliver|complete|do|build) (?:only )?${piece} of ${ISSUE_REF_SRC})$`,
+    "i",
+  );
+})();
+/** An adjunct in front of an instruction: `In the test fixture, use no …`, `When the modal opens, …`. */
+const FRONTED_ADJUNCT =
+  /(?:^|[:(,] ?|\b(?:and|but|then|so) )((?:in|for|on|when|while|if|unless|inside|within|during|as|under|at)\b(?:(?!, )[^:(])*)(?=, )/gi;
+const DOUBLE_NEGATIVE_OK = /\bnot forget\b|n['’]t forget\b/i;
+
+/** Where the last parenthesis still open at the end of `text` starts, or -1. */
+function openParenIn(text: string): number {
+  let depth = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (text[i] === ")") depth++;
+    else if (text[i] === "(" && depth-- === 0) return i;
+  }
+  return -1;
+}
+
+/** Whether `context`, the text before a colon or an open parenthesis, speaks of the agent's own PR. */
+function isOwnContext(context: string): boolean {
+  if (FIXTURE.test(context) || NEGATOR.test(context.replace(DOUBLE_NEGATIVE_OK, ""))) return false;
+  return [...context.matchAll(CLAUSE_START)].some((m) => OWN_CONTEXT.test(context.slice(m.index + m[0].length).trim()));
+}
+
+/** Whether everything that encloses or introduces the clause starting after `prior` is an own context. */
+function introducedByOwnContext(prior: string): boolean {
+  // An open quotation is text the agent writes somewhere, not an instruction to it.
+  if ((prior.match(/["“”]/g)?.length ?? 0) % 2 === 1 || (prior.match(/`/g)?.length ?? 0) % 2 === 1) return false;
+  for (const m of prior.matchAll(/: /g)) if (!isOwnContext(prior.slice(0, m.index))) return false;
+  for (let paren = openParenIn(prior); paren >= 0; paren = openParenIn(prior.slice(0, paren))) {
+    if (!isOwnContext(prior.slice(0, paren))) return false;
+  }
+  // `Add a fixture, the PR must have …`: a comma alone does not start a new instruction.
+  if (/, ?$/.test(prior) && FIXTURE.test(prior)) return false;
+  return [...prior.matchAll(FRONTED_ADJUNCT)].every((m) => OWN_CONTEXT.test(m[1].trim()));
+}
+
 /** Whether `sentence`, which runs up to the words `closing keyword`, ends in a clause that forbids one.
- * `after` is the text following those words. */
+ * `after` is the rest of the sentence following those words. */
 function endsInKeywordProhibition(sentence: string, after: string): boolean {
-  if (FIXTURE_AFTER.test(after)) return false;
+  if (!PROHIBITION_END.test(after) || FIXTURE.test(after)) return false;
   for (const m of sentence.matchAll(CLAUSE_START)) {
     const start = m.index + m[0].length;
     const prior = sentence.slice(0, start);
     const clause = sentence.slice(start);
-    // `Add a test: the PR must have no …` states what the test covers; `Do not say: use no …` is no instruction.
-    const heading = prior.slice(0, Math.max(0, prior.lastIndexOf(": ")));
-    if (OPEN_RELATIVE.test(prior) || FIXTURE.test(heading) || NEGATOR.test(heading.replace(/\bnot forget\b|n['’]t forget\b/i, ""))) continue;
+    if (OPEN_RELATIVE.test(prior) || !introducedByOwnContext(prior)) continue;
     if (BARE_PROHIBITION.test(clause)) {
       const stated = prior.trim() === "" || (PART_OF_REFERENCE.test(prior) && !FIXTURE.test(prior) && !NEGATOR.test(prior));
-      if (stated && BARE_PROHIBITION_END.test(after)) return true;
+      if (stated) return true;
       continue;
     }
     if (!KEYWORD_PROHIBITION.test(clause)) continue;
@@ -977,13 +1034,19 @@ function closingKeywordForbidden(prompt: string): Set<string> | "all" {
   for (const m of prompt.matchAll(CLOSING_KEYWORD)) {
     const from = Math.max(0, m.index - 600);
     // A cut-off sentence has no known start, so the marker keeps its first words from reading as one.
-    const text = (from > 0 ? "… " : "") + prompt.slice(from, m.index);
-    const sentence = (text.split(SENTENCE_BREAK).at(-1) ?? "")
+    const window = (from > 0 ? "… " : "") + prompt.slice(from, m.index);
+    const raw = window.split(SENTENCE_BREAK).at(-1) ?? "";
+    // `Add a fixture (a body. Use no …)`: the enclosing sentence is out of view, so its context is unknown.
+    if (openParenIn(window.slice(0, window.length - raw.length)) >= 0) continue;
+    const sentence = raw
       .replace(/\*+/g, "")
       .replace(/\s+/g, " ")
       .replace(/^ ?(?:[-+] )?/, "");
     const end = m.index + m[0].length;
-    const after = prompt.slice(end, end + 300);
+    const after = (prompt.slice(end, end + 300).split(SENTENCE_BREAK)[0] ?? "")
+      .replace(/\*+/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/[\s.;!?]+$/, "");
     if (!endsInKeywordProhibition(sentence, after)) continue;
     const scope = SCOPE_AFTER.exec(after) ?? SCOPE_BEFORE.exec(sentence);
     if (!scope) return "all";
