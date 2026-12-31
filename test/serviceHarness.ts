@@ -267,11 +267,11 @@ export function incidentFetch(
       // PR #1839 review: a delivery run's ACTIVE `wait-probe` children (their incidents live there).
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         filter?: { parentProcessInstanceKey?: string; processDefinitionId?: string; state?: string };
-        page?: { from?: number; limit?: number };
+        page?: { after?: string; limit?: number };
       };
       const f = body.filter ?? {};
-      // Honour the `page: { from, limit }` contract so a pagination regression is observable.
-      const from = body.page?.from ?? 0;
+      // Honour the `page: { after, limit }` cursor contract so a pagination regression is observable.
+      const from = Number(body.page?.after ?? 0);
       const limit = body.page?.limit ?? 100;
       // Issue #1814: and its ACTIVE `agent-work-sla` children (an agent node's SLA-check incidents).
       const byDefinition: Record<string, Record<string, string[]>> = { "wait-probe": waitProbeChildren, "agent-work-sla": agentWorkSlaChildren, "converge-cell": convergeCellChildren };
@@ -283,7 +283,7 @@ export function incidentFetch(
               .map((k) => ({ processInstanceKey: k }))
           : [];
       return Promise.resolve(
-        new Response(JSON.stringify({ items }), { status: 200, headers: { "content-type": "application/json" } }),
+        new Response(JSON.stringify({ items, page: { endCursor: String(from + items.length) } }), { status: 200, headers: { "content-type": "application/json" } }),
       );
     }
     if (!u.endsWith("/incidents/search")) {

@@ -40,13 +40,13 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
-import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem, incidentReadStart, mirrorRunIncident, noteIncidentResolved, oldestActiveIncident } from "../app/activationPasses.ts";
+import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem, mirrorRunIncident, noteIncidentResolved, oldestActiveIncident, sweepIncidents } from "../app/activationPasses.ts";
 import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { operatorSubjectOf, recordOperatorAction, requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
-import { type IncidentRunKind, incidentsByRun, locateActiveIncidents } from "../app/runIncidents.ts";
+import { incidentsByRun } from "../app/runIncidents.ts";
 import { queuedSection } from "../app/serialTx.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -191,9 +191,9 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
   // record row is the one `resolveTrackedInstance` matched on the tracking VIEW — re-read it off
   // the base table by the SAME instance key, then update by the table's primary key.
   // A run's OTHER incidents are still active: its mirror moves on to the oldest of those, if any.
-  const cleared = inRun?.run
-    ? await mirrorRunIncident(app.data, ownerKey, inRun.run.kind, inRun.run.incidents, inRun.readStart).then(() => true)
-    : await clearMirroredIncident(app.data, record.table, ownerKey);
+  const cleared = inRun
+    ? await mirrorRunIncident(app.data, ownerKey).then(() => true)
+    : await clearMirroredIncident(app.data, record.table, ownerKey, incidentKey);
   if (!cleared) {
     app.log.warn("retryIncident: resolved but the mirrored row could not be cleared (the next poll reconciles)", {
       processInstanceKey,
@@ -210,34 +210,25 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
 interface RunIncidentRead {
   /** The feature/epic run instance the incident belongs to, when one was found. */
   ownerKey?: string;
-  /** Taken before the engine was read (see `incidentReadStart`). */
-  readStart: number;
   /** As in `fetchActiveIncident`: `null` when there is none, `undefined` when the engine could not say. */
   active: IncidentSearchItem | null | undefined;
-  /** That run's active incidents, `active` included. Set whenever `active` is an incident. */
-  run?: { kind: IncidentRunKind; incidents: IncidentSearchItem[] };
 }
 
 /** The OLDEST ACTIVE incident at or below `processInstanceKey` within a feature or epic run, from the
  *  same sweep the poller mirrors (issue #2085). An incomplete sweep could name a newer incident than the
  *  one shown, or miss the run's others, so nothing is retried from it. */
 async function readRunIncident(data: DataLayer, processInstanceKey: string): Promise<RunIncidentRead> {
-  const readStart = incidentReadStart();
-  const { located, complete } = await locateActiveIncidents(ENGINE_BASE, engineRequestHeaders);
-  if (!complete) return { readStart, active: undefined };
-  const at = (key: string) => located.filter((l) => l.lineage.includes(key));
-  // One queued section: both lookups see the same committed runs.
-  return queuedSection(async () => {
-    const below = await incidentsByRun(data, at(processInstanceKey));
-    // The run's own key names that run; a child's key has exactly one nearest run.
-    const ownerKey = below.has(processInstanceKey) ? processInstanceKey : [...below.keys()][0];
-    if (ownerKey === undefined) return { readStart, active: null };
-    const run = (await incidentsByRun(data, at(ownerKey))).get(ownerKey);
-    return { readStart, ownerKey, active: oldestActiveIncident(below.get(ownerKey)?.incidents), run };
-  });
+  const { located, complete } = await sweepIncidents(ENGINE_BASE, engineRequestHeaders);
+  if (!complete) return { active: undefined };
+  const below = await queuedSection(() => incidentsByRun(data, located.filter((l) => l.lineage.includes(processInstanceKey))));
+  // The run's own key names that run; a child's key has exactly one nearest run.
+  const ownerKey = below.has(processInstanceKey) ? processInstanceKey : [...below.keys()][0];
+  if (ownerKey === undefined) return { active: null };
+  return { ownerKey, active: oldestActiveIncident(below.get(ownerKey)?.incidents) };
 }
 
-/** Null the four mirrored incident columns of the tracked record owning `processInstanceKey`. (A
+/** Null the four mirrored incident columns of the tracked record owning `processInstanceKey`, unless a poll
+ *  has meanwhile mirrored another incident than the resolved one, which is then still active. (A
  *  feature or epic run mirrors in `run_incidents` instead, see `mirrorRunIncident`.)
  *  Only the incident-watched aggregates carry the columns (PRs since #94/#931, delivery-graph runs
  *  since #931); any other tracked table has no mirror to clear and is a no-op. Returns false when
@@ -246,6 +237,7 @@ async function clearMirroredIncident(
   data: DataLayer,
   table: string,
   processInstanceKey: string,
+  resolvedKey: string,
 ): Promise<boolean> {
   const pkField = incidentMirrorPrimaryKeyFor(table);
   if (!pkField) return true; // not an incident-watched aggregate — nothing to clear
@@ -254,6 +246,7 @@ async function clearMirroredIncident(
     const rows = await data.table<Record<string, unknown>>(table, pkField).find({ process_key: processInstanceKey });
     const row = rows[0];
     if (!row) return false;
+    if (row.incident_key != null && String(row.incident_key) !== String(resolvedKey)) return true;
     const pk = row[pkField];
     if (typeof pk !== "string" && typeof pk !== "number") return false;
     await data.table(table, pkField).update(pk, { ...INCIDENT_CLEARED, updated_at: new Date().toISOString() });

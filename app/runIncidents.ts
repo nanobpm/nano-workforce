@@ -39,16 +39,42 @@ const PAGE = 100;
 const MAX_PAGES = 100;
 const MAX_DEPTH = 64;
 
-async function search(base: string, headers: EngineHeaderSource, path: string, body: unknown): Promise<unknown[] | null> {
+interface SearchPage {
+  items: unknown[];
+  endCursor: string | null;
+}
+
+async function search(base: string, headers: EngineHeaderSource, path: string, body: unknown): Promise<SearchPage | null> {
   try {
     const res = await fetch(`${base}/${path}/search`, { method: "POST", headers: await resolveEngineHeaders(headers), body: JSON.stringify(body) });
     if (!res.ok) return null;
     const parsed: unknown = await res.json();
-    return parsed !== null && typeof parsed === "object" && "items" in parsed && Array.isArray(parsed.items) ? parsed.items : null;
+    if (parsed === null || typeof parsed !== "object" || !("items" in parsed) || !Array.isArray(parsed.items)) return null;
+    const page: unknown = "page" in parsed ? parsed.page : undefined;
+    const cursor: unknown = page !== null && typeof page === "object" && "endCursor" in page ? page.endCursor : undefined;
+    return { items: parsed.items, endCursor: typeof cursor === "string" && cursor !== "" ? cursor : null };
   } catch (err) {
     console.error(`[poller] ${path} search: ${err}`);
     return null;
   }
+}
+
+/** Every item of an engine search. `complete` is false when the list was not read to its end. Read by
+ * cursor: an item that leaves the list between two pages would shift an offset past another one. */
+export async function searchToEnd(base: string, headers: EngineHeaderSource, path: string, filter: unknown): Promise<{ items: unknown[]; complete: boolean }> {
+  const items: unknown[] = [];
+  let after: string | null = null;
+  for (let n = 0; n < MAX_PAGES; n++) {
+    const page = await search(base, headers, path, { filter, page: { ...(after === null ? {} : { after }), limit: PAGE } });
+    if (page === null) return { items, complete: false };
+    items.push(...page.items);
+    if (page.items.length < PAGE) return { items, complete: true };
+    // A full page that names no next one does not prove the list ended.
+    if (page.endCursor === null || page.endCursor === after) break;
+    after = page.endCursor;
+  }
+  console.error(`[poller] ${path} search: could not read the list to its end`);
+  return { items, complete: false };
 }
 
 const keyOf = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
@@ -78,26 +104,15 @@ function readParent(raw: object): string | null {
  * failed, a row was unreadable, an instance was missing from its reply, or a guard was hit: a caller
  * must not conclude from it that an incident is gone, nor which incident of a run is the oldest. */
 export async function locateActiveIncidents(base: string, headers: EngineHeaderSource): Promise<{ located: LocatedIncident[]; complete: boolean }> {
-  let complete = true;
+  const read = await searchToEnd(base, headers, "incidents", { state: "ACTIVE" });
+  let complete = read.complete;
   const incidents = new Map<string, { incident: IncidentSearchItem; instance: string }>();
-  for (let page = 0; ; page++) {
-    if (page === MAX_PAGES) {
+  for (const raw of read.items) {
+    const row = readIncident(raw);
+    if (row === null) {
       complete = false;
-      break;
-    }
-    const items = await search(base, headers, "incidents", { filter: { state: "ACTIVE" }, page: { from: page * PAGE, limit: PAGE } });
-    if (items === null) {
-      complete = false;
-      break;
-    }
-    for (const raw of items) {
-      const read = readIncident(raw);
-      if (read === null) {
-        complete = false;
-        console.error("[poller] incidents search: unreadable incident row; keeping the last-known run incidents");
-      } else if (read !== "inactive") incidents.set(read.incident.incidentKey, read);
-    }
-    if (items.length < PAGE) break;
+      console.error("[poller] incidents search: unreadable incident row; keeping the last-known run incidents");
+    } else if (row !== "inactive") incidents.set(row.incident.incidentKey, row);
   }
 
   // Resolve callers level by level, one batched read per level. Only an instance the engine reports as
@@ -114,13 +129,13 @@ export async function locateActiveIncidents(base: string, headers: EngineHeaderS
     for (const k of level) asked.add(k);
     for (let i = 0; i < level.length; i += PAGE) {
       const keys = level.slice(i, i + PAGE);
-      const items = await search(base, headers, "process-instances", { filter: { processInstanceKey: { $in: keys } }, page: { from: 0, limit: PAGE } });
-      if (items === null) {
+      const page = await search(base, headers, "process-instances", { filter: { processInstanceKey: { $in: keys } }, page: { from: 0, limit: PAGE } });
+      if (page === null) {
         complete = false;
         continue;
       }
       const unanswered = new Set(keys);
-      for (const raw of items) {
+      for (const raw of page.items) {
         if (raw === null || typeof raw !== "object") continue;
         const child = keyOf("processInstanceKey" in raw ? raw.processInstanceKey : undefined);
         const parent = readParent(raw);

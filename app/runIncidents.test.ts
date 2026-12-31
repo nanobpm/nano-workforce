@@ -45,6 +45,20 @@ function installEngineRest(route: Route): () => void {
   };
 }
 
+/** Pages like the engine: a cursor names the last row served, so the next page starts after it even when
+ * rows have left the list meanwhile; an offset counts the rows still there. */
+function pager() {
+  const order: string[] = [];
+  return (rows: any[], page: { from?: number; after?: string; limit?: number } = {}) => {
+    const id = (row: any) => String(row?.incidentKey ?? row?.processInstanceKey);
+    for (const row of rows) if (!order.includes(id(row))) order.push(id(row));
+    const limit = page.limit ?? 100;
+    const left = page.after === undefined ? rows.slice(page.from ?? 0) : rows.filter((row) => order.indexOf(id(row)) > order.indexOf(String(page.after)));
+    const items = left.slice(0, limit);
+    return { items, page: { endCursor: items.length > 0 ? id(items.at(-1)) : null } };
+  };
+}
+
 /** The REST surface of the app's own embedded engine. `failedJobs` maps an instance to its failed job. */
 function bridge(app: TestApp, failedJobs: ReadonlyMap<string, string>): Route {
   return async (path, body, method) => {
@@ -173,12 +187,12 @@ test("epic runs: oldest incident wins, an incomplete sweep keeps the mirror, res
     let incidents = [...noise, inc("late", "901", "05"), inc("early", "902", "03")];
     let fail: "incidents" | "process-instances" | null = null;
     const mutations: string[] = [];
+    const paged = pager();
     const restore = installEngineRest((path, body) => {
       if (fail && path.startsWith(fail)) return { status: 503 };
-      const { from = 0, limit = 100 } = body.page ?? {};
       if (path === "incidents/search") {
         const own = body.filter.processInstanceKey;
-        return { body: { items: incidents.filter((i) => !own || i.processInstanceKey === own).slice(from, from + limit) } };
+        return { body: paged(incidents.filter((i) => !own || i.processInstanceKey === own), body.page) };
       }
       if (path === "process-instances/search") {
         const keys: string[] = body.filter.processInstanceKey?.$in ?? [];
@@ -225,6 +239,14 @@ interface StubEngine {
   onSearch?: () => void;
   /** Holds an incident search's reply back after it was read. */
   holdReply?: () => Promise<void>;
+  /** Runs after the engine resolved an incident, before it answers. */
+  onResolved?: () => Promise<void>;
+  /** The active children of any instance, by process id. */
+  children?: (processDefinitionId: string) => unknown[];
+  /** Incident pages name no next page. */
+  dropCursor?: boolean;
+  /** Runs after each page of children was read. */
+  onChildren?: () => void;
 }
 
 /** Run `action` while another handler's transaction (which first ran `write`) is open, then roll it back. */
@@ -268,15 +290,20 @@ async function withEpic(body: (h: {
       failPage: null,
     };
     const resolved: string[] = [];
+    const paged = pager();
     const restore = installEngineRest(async (path, req) => {
-      const { from = 0, limit = 100 } = req.page ?? {};
       if (path === "incidents/search") engine.onSearch?.();
       if (path === "incidents/search") {
-        const items = engine.incidents.slice(from, from + limit);
+        const reply = paged(engine.incidents, req.page);
         await engine.holdReply?.();
-        return engine.failPage === from / limit ? { status: 503 } : { body: { items } };
+        return engine.failPage === (req.page?.after ? 1 : 0) ? { status: 503 } : { body: engine.dropCursor ? { items: reply.items } : reply };
       }
       if (path === "process-instances/search") {
+        if (req.filter.parentProcessInstanceKey) {
+          const reply = paged(engine.children?.(req.filter.processDefinitionId) ?? [], req.page);
+          engine.onChildren?.();
+          return { body: reply };
+        }
         const keys: string[] = req.filter.processInstanceKey?.$in ?? [];
         return { body: { items: engine.instances.filter((i: any) => keys.includes(String(i?.processInstanceKey))) } };
       }
@@ -284,6 +311,7 @@ async function withEpic(body: (h: {
       if (key) {
         resolved.push(key);
         engine.incidents = engine.incidents.filter((i: any) => i?.incidentKey !== key);
+        await engine.onResolved?.();
       }
       return { status: 204 };
     });
@@ -515,6 +543,99 @@ test("a poll that read an incident before it was retried does not show it again"
       assert.equal(await shown(), "A", key);
     });
   }
+});
+
+// PR #2094 review: the retried job fails again, and a poll mirrors that before the retry gets its answer.
+test("a retry never clears an incident a poll mirrored while it was resolving another", async () => {
+  for (const [key, nth] of [["100", 0], ["200", 1], ["900", 2], ["901", 2]] as const) {
+    for (const complete of nth === 2 ? [true, false] : [true]) {
+      await withEpic(async ({ app, engine, resolved, mirrored, retry }) => {
+        seedOwnRows(app);
+        const shown = async () => [...(await ownIncidents(app)), (await mirrored())[0] ?? null][nth];
+        engine.incidents = [INC_A];
+        await poll(app);
+        assert.equal(await shown(), "A", key);
+        engine.onResolved = async () => {
+          engine.onResolved = undefined;
+          // An incomplete sweep adds only to a run that shows nothing.
+          if (!complete) await runIncidents(app.db).delete("900");
+          engine.incidents = complete ? [INC_B] : [INC_B, { ...INC_B, processInstanceKey: undefined }];
+          await poll(app);
+          // An incomplete sweep that left A out does not prove A gone.
+          assert.equal(await shown(), complete ? "B" : "A", key);
+        };
+        const reply = await retry(key);
+        assert.equal(reply.body.incidentKey, "A", `${key}: ${JSON.stringify(reply)}`);
+        assert.deepEqual([resolved, await shown()], [["A"], "B"], `${key}, ${complete ? "complete" : "incomplete"} poll`);
+      });
+    }
+  }
+});
+
+test("a poll that read no incident before a retry read some does not clear them", async () => {
+  await withEpic(async ({ app, engine, mirrored, retry }) => {
+    engine.incidents = [];
+    engine.holdReply = async () => {
+      engine.holdReply = undefined;
+      engine.incidents = [INC_A, INC_B];
+      assert.equal((await retry("900")).body.incidentKey, "A");
+      assert.deepEqual(await mirrored(), ["B"]);
+    };
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["B"]);
+  });
+});
+
+test("an item that leaves the list between two pages hides no incident", async () => {
+  // Incidents: one of the first page is resolved before the second is read.
+  await withEpic(async ({ app, engine, mirrored }) => {
+    const noise = Array.from({ length: 100 }, (_, i) => ({ ...INC_B, incidentKey: `n${i}`, processInstanceKey: "800" }));
+    engine.instances.push({ processInstanceKey: "800", parentProcessInstanceKey: null });
+    engine.incidents = [...noise, INC_A];
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+    engine.holdReply = async () => {
+      engine.holdReply = undefined;
+      engine.incidents = engine.incidents.slice(1);
+    };
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+  });
+  // A delivery run's children: one of the first page ends before the second is read.
+  await withEpic(async ({ app, engine }) => {
+    seedOwnRows(app);
+    app.db.source().db.run("DELETE FROM pull_requests", []);
+    let children = Array.from({ length: 101 }, (_, i) => ({ processInstanceKey: `c${i}` }));
+    engine.children = (id) => (id === "wait-probe" ? children : []);
+    const asked: string[] = [];
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const own = String(input).endsWith("/incidents/search") ? JSON.parse(String(init?.body)).filter.processInstanceKey : undefined;
+      if (own) asked.push(own);
+      return inner(input, init);
+    }) as typeof fetch;
+    engine.onChildren = () => {
+      engine.onChildren = undefined;
+      children = children.slice(1);
+    };
+    try {
+      await poll(app);
+    } finally {
+      globalThis.fetch = inner;
+    }
+    assert.ok(asked.includes("c100"), "the last child was read");
+  });
+});
+
+test("a full page without a next cursor is not the end of the list", async () => {
+  await withEpic(async ({ app, engine, mirrored }) => {
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+    engine.dropCursor = true;
+    engine.incidents = Array.from({ length: 100 }, (_, i) => ({ ...INC_B, incidentKey: `n${i}` }));
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+  });
 });
 
 test("a retry never picks its run from another handler's uncommitted rows", async () => {

@@ -24,7 +24,7 @@ import { ageWaitingJobs } from "./priorityPasses.ts";
 import { prs, prsTracking, type TrackedPullRequest } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
-import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
+import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, type LocatedIncident, locateActiveIncidents, runIncidents, searchToEnd } from "./runIncidents.ts";
 import { queuedSection, serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
@@ -618,32 +618,14 @@ export async function fetchActiveDeliveryIncident(
 ): Promise<IncidentSearchItem | null | undefined> {
   const own = await fetchActiveIncident(base, headers, processInstanceKey);
   if (own === undefined) return undefined;
-  // Page through EVERY active child (`page: { from, limit }`, stop on a short page) — a single page
-  // would miss a child incident beyond it and clear the mirror. Any failed page → unknown.
+  // Read EVERY active child: one missed would hide its incident and clear the mirror. Any failed page → unknown.
   const children: string[] = [];
-  const limit = 100;
   for (const processDefinitionId of DELIVERY_INCIDENT_CHILD_PROCESS_IDS) {
-    for (let from = 0; ; from += limit) {
-    let page: string[];
-    try {
-      const res = await fetch(`${base}/process-instances/search`, {
-        method: "POST",
-        headers: await resolveEngineHeaders(headers),
-        body: JSON.stringify({
-          filter: { parentProcessInstanceKey: processInstanceKey, processDefinitionId, state: "ACTIVE" },
-          page: { from, limit },
-        }),
-      });
-      if (!res.ok) return undefined;
-      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      const body = (await res.json()) as { items?: { processInstanceKey?: string | number | null }[] };
-      const items = body.items ?? [];
-      page = items.map((i) => (i.processInstanceKey == null ? "" : String(i.processInstanceKey))).filter((k) => k !== "");
-      children.push(...page);
-      if (items.length < limit) break;
-    } catch {
-      return undefined;
-    }
+    const read = await searchToEnd(base, headers, "process-instances", { parentProcessInstanceKey: processInstanceKey, processDefinitionId, state: "ACTIVE" });
+    if (!read.complete) return undefined;
+    for (const item of read.items) {
+      const key = item !== null && typeof item === "object" && "processInstanceKey" in item ? item.processInstanceKey : undefined;
+      if (key != null && key !== "") children.push(String(key));
     }
   }
   const found: IncidentSearchItem[] = own === null ? [] : [own];
@@ -698,55 +680,81 @@ export async function pollIncidentsImpl(
   await reconcileRunIncidents(data, base, headers);
 }
 
-/** When this process saw the engine confirm an incident's resolution, by incident key: a count of such
- * confirmations, which {@link incidentReadStart} stamps on a read. Grows only by one per operator retry. */
+/** Orders this process's engine reads and the resolutions it saw confirmed. */
+let incidentClock = 0;
+
+/** When the engine confirmed an incident's resolution, by incident key. Grows only by one per operator retry. */
 const incidentResolutions = new Map<string, number>();
-let resolutionCount = 0;
 
 /** Record that the engine confirmed `incidentKey` resolved. Call it before writing any mirror. */
 export function noteIncidentResolved(incidentKey: string): void {
-  incidentResolutions.set(incidentKey, ++resolutionCount);
+  incidentResolutions.set(incidentKey, ++incidentClock);
 }
 
-/** Take this BEFORE reading incidents off the engine and pass it to the mirror write that uses them. */
-export const incidentReadStart = (): number => resolutionCount;
+/** Take this BEFORE reading incidents off the engine, to tell later what was resolved since. */
+const incidentReadStart = (): number => ++incidentClock;
 
 /** Whether the incident was resolved after the read that reported it had started, so the read is out of
  * date about it. A read started later wins: if the engine still reports the incident, it is active. */
 const resolvedSince = (readStart: number, incident: IncidentSearchItem): boolean => (incidentResolutions.get(String(incident.incidentKey)) ?? 0) > readStart;
+
+/** What the engine-wide sweeps of this process found, by incident key, with the start of the newest sweep
+ * that reported each. Holds nothing older than the newest complete sweep. */
+const sweptIncidents = new Map<string, LocatedIncident & { seenAt: number }>();
+let newestCompleteSweep = 0;
+
+/** Sweep the engine's active incidents and merge them into {@link sweptIncidents}. The poll and the retry
+ * door overlap, and sweeps can finish in any order: the merge keeps the newest answer, so a mirror write
+ * that comes late still shows it. Returns this sweep's own result. */
+export async function sweepIncidents(base: string, headers: EngineHeaderSource): Promise<{ located: LocatedIncident[]; complete: boolean }> {
+  const readStart = incidentReadStart();
+  const sweep = await locateActiveIncidents(base, headers);
+  for (const { incident, lineage } of sweep.located) {
+    const key = String(incident.incidentKey);
+    const known = sweptIncidents.get(key);
+    if (known && known.seenAt > readStart) continue;
+    // Callers never change, but an incomplete sweep can have found fewer of them.
+    sweptIncidents.set(key, { incident, lineage: known && known.lineage.length > lineage.length ? known.lineage : lineage, seenAt: readStart });
+  }
+  if (sweep.complete) newestCompleteSweep = Math.max(newestCompleteSweep, readStart);
+  for (const [key, { seenAt }] of sweptIncidents) if (seenAt < newestCompleteSweep) sweptIncidents.delete(key);
+  return sweep;
+}
+
+/** The active incidents of every feature and epic run, by the newest sweeps and without those resolved since. */
+const currentRunIncidents = (data: DataLayer) => incidentsByRun(data, [...sweptIncidents.values()].filter((i) => !resolvedSince(i.seenAt, i.incident)));
 
 /** The feature/epic half of {@link pollIncidentsImpl} (issue #2085): mirror the oldest ACTIVE incident
  * of each run, on its own instance or any process it called, into `run_incidents`. An incomplete sweep
  * adds newly found incidents but never changes or clears a last-known one. The database half holds the
  * write queue, so no write joins (and is lost with) another handler's open transaction. */
 async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
-  const readStart = incidentReadStart();
-  const sweep = (await queuedSection(() => anyRunCanHoldIncident(data))) ? await locateActiveIncidents(base, headers) : null;
+  const sweep = (await queuedSection(() => anyRunCanHoldIncident(data))) ? await sweepIncidents(base, headers) : null;
   await queuedSection(async () => {
     // Nothing was asked of the engine: that says no incident is left only while there is still no such run.
     if (sweep === null && (await anyRunCanHoldIncident(data))) return;
-    const { located, complete } = sweep ?? { located: [], complete: true };
-    const found = await incidentsByRun(data, located);
+    const complete = sweep?.complete ?? true;
+    const found: Awaited<ReturnType<typeof incidentsByRun>> = sweep ? await currentRunIncidents(data) : new Map();
     const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
-    for (const [processKey, { kind, incidents }] of found) {
-      if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents, readStart);
+    for (const [processKey, run] of found) {
+      if (complete || !mirrored.has(processKey)) await writeRunIncident(data, processKey, run);
     }
     if (!complete) return;
-    for (const processKey of mirrored) if (!found.has(processKey)) await runIncidents(data).delete(processKey);
+    for (const processKey of mirrored) if (!found.has(processKey)) await writeRunIncident(data, processKey, undefined);
   });
 }
 
-/** Make a run's `run_incidents` row show the oldest of `incidents`, which must be ALL the run's active
- * ones as read since `readStart`; those resolved meanwhile are left out, and none left removes the row.
- * The one writer the poll and the retry door share; it holds the write queue. */
-export function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[], readStart: number): Promise<void> {
-  return queuedSection(() => writeRunIncident(data, processKey, kind, incidents.filter((i) => !resolvedSince(readStart, i))));
+/** After a complete {@link sweepIncidents}: make a run's `run_incidents` row show the oldest of the run's
+ * active incidents, or remove it when none is left. */
+export function mirrorRunIncident(data: DataLayer, processKey: string): Promise<void> {
+  return queuedSection(async () => writeRunIncident(data, processKey, (await currentRunIncidents(data)).get(processKey)));
 }
 
-async function writeRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
+/** The one writer the poll and the retry door share; the caller holds the write queue. */
+async function writeRunIncident(data: DataLayer, processKey: string, run: { kind: IncidentRunKind; incidents: IncidentSearchItem[] } | undefined): Promise<void> {
   const table = runIncidents(data);
-  const active = oldestActiveIncident(incidents);
-  if (!active?.incidentKey) {
+  const active = oldestActiveIncident(run?.incidents);
+  if (!run || !active?.incidentKey) {
     await table.delete(processKey);
     return;
   }
@@ -757,7 +765,7 @@ async function writeRunIncident(data: DataLayer, processKey: string, kind: Incid
   }
   await table.insert({
     process_key: processKey,
-    kind,
+    kind: run.kind,
     incident_key: active.incidentKey,
     incident_type: active.errorType ?? null,
     incident_message: active.errorMessage ?? null,
