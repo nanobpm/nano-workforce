@@ -26,7 +26,6 @@ async function runConvergence(opts: { round: number; maxRounds: number; capRevie
   const app = await bootPreMigrated(APP_ROOT, { env: { NANO_APP_DB_URL: `file:${join(dir, "app.db")}` } });
   try {
     const agentJobs: Record<string, number> = {};
-    let livenessAfterFixCi = 0;
     const count = (t: string) => (agentJobs[t] = (agentJobs[t] ?? 0) + 1);
     app.mockWorker("lock.acquire").completeWith({ lockGranted: true });
     app.mockWorker("lock.release").completeWith({});
@@ -34,7 +33,7 @@ async function runConvergence(opts: { round: number; maxRounds: number; capRevie
     app.mockWorker("pr.capture-head").completeWith({ roundEntryHead: HEAD });
     // The GitHub read behind the confirming liveness check after fix-ci sees the PR merged.
     app.mockWorker("pr.liveness-check")
-      .when((j) => j.elementId === "liveness-fixci-done" && ++livenessAfterFixCi > 0).completeWith({ prGone: "merged" })
+      .when((j) => j.elementId === "liveness-fixci-done").completeWith({ prGone: "merged" })
       .completeWith({ prGone: "" });
     app.mockWorker("pr.persist-round").completeWith({});
     app.mockWorker("pr.progress-check").completeWith(
@@ -43,7 +42,7 @@ async function runConvergence(opts: { round: number; maxRounds: number; capRevie
     app.mockWorker("senior:pr-review").when(() => count("senior:pr-review") > 0).completeWith(opts.reviewResult);
     app.mockWorker("senior:fix-ci").when(() => count("senior:fix-ci") > 0).completeWith(MERGED_NOOP);
     app.mockWorker("pr.persist-escalation").completeWith({});
-    const started = await app.engine.createInstance({
+    await app.engine.createInstance({
       processDefinitionId: "convergence-loop",
       awaitCompletion: false,
       variables: {
@@ -56,11 +55,10 @@ async function runConvergence(opts: { round: number; maxRounds: number; capRevie
     });
     await app.engine.drain();
     for (let i = 0; i < 3; i++) await app.engine.advanceTime(31 * 60_000);
-    const pik = String(started.processInstanceKey);
     const snap = app.engine.snapshot() as { takenSequenceFlows?: { from?: string; to?: string }[] };
     const flows = (snap.takenSequenceFlows ?? []).map((f) => `${f.from}>${f.to}`);
     const escalations = (await app.engine.openUserTasks()).length;
-    void pik;
+    const livenessAfterFixCi = flows.filter((f) => f === "liveness-fixci-done>gw-fixci-done-live").length;
     return { app, agentJobs, livenessAfterFixCi, flows, escalations };
   } finally {
     await app.stop?.();
