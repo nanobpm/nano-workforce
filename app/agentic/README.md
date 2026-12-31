@@ -63,8 +63,8 @@ The channel has three modes, selected by environment (see `main.ts`):
 ## Event-sourced transcripts (#251)
 
 The app no longer stores transcripts (#755): the relay carries the live stream, and settled runs are
-read from the engine's agent history. The `agentic_transcript_*` tables of migration 024 are neither
-read nor written; a later release drops them. The shared `@nanobpm/agentic/transcript` package
+read from the engine's agent history. Migration 315 dropped the
+`agentic_transcript_*` tables that migration 024 created (#2087). The shared `@nanobpm/agentic/transcript` package
 (imported directly — the local fork was retired in #620) supplies the live stream's grammar and
 derivation:
 
