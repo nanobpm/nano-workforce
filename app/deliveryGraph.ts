@@ -585,7 +585,7 @@ const NODE_ID_MAX_LENGTH = 128;
  * (AGENTS.md "derivation over duplication"): any syntax added only to `CLOSING_TARGET_PATTERN` was
  * silently unreachable through the prefilter and failed OPEN, and the review history repeatedly forced
  * the two regexes to be edited in lock-step. `closingTargets` already answers "is there an active,
- * non-negated close?" (it returns no target when there is none), so `isPartialScopeClose` derives that
+ * non-negated close?" (it returns no target when there is none), so `partialScopeClosePhrase` derives that
  * answer from the one grammar instead of gating it behind a divergent copy. */
 const ISSUE_REF_PATTERN =
   /(?:#[0-9]+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9]+|https?:\/\/[^\s)]*\/issues\/[0-9]+)/i;
@@ -633,7 +633,8 @@ function issueRefsIn(text: string): string[] {
  * identity keys (see `issueKey`). A numbered target (`closes #N`, `fixes owner/repo#N`, `resolves
  * <url>/.../issues/N`, or the `issue #N` / `GitHub issue #N` noun-phrase form) yields its key; a pronoun
  * target (`closes it` / `close the issue`) can't name an issue, so it is reported via `pronoun` and the
- * caller falls back to "the sole issue referenced". This is the SINGLE authoritative closing grammar —
+ * caller falls back to "the sole issue referenced". `it`/`them` counts only when it seems to refer to an
+ * issue (`pronounCloseReader`, a heuristic, issue #2086). This is the SINGLE authoritative closing grammar —
  * both "is there a close?" (detection) and "which issue?" (targeting) derive from it, with no separate
  * pre-filter to drift from (issue #858 round-16 review removed the duplicate `CLOSING_ACTION_PATTERN`).
  * It recognises the verb+object forms (`close/closes/closed`, `fix/fixes/fixed`,
@@ -777,9 +778,51 @@ export function closingIssueOf(prompt: string, defaultRepo: string | null | unde
   return closingIssuesOf(prompt, defaultRepo)[0] ?? null;
 }
 
-function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean } {
+/** Issue #2086: where one sentence of a prompt ends: a full stop, a blank line or a new list item. */
+const SENTENCE_BREAK = /[.!?]["')*_`]*\s+|\n\s*(?:\n|(?:[-*+]|\d+[.)])\s)/g;
+const CLOSING_SUBJECT_SRC = String.raw`\b(?:prs?|pull\s+requests?|commits?|branch(?:es)?)\b`;
+/** `close it` with nothing before it in its clause: an instruction. */
+const IMPERATIVE_CLOSE = /(?:^|[.,;:!?()*_"`\u2013\u2014]|\s-|\b(?:and|or|but|then|so))\s*(?:(?:also|please|finally|now)\s+)*$/i;
+/** `… a PR against main that | closes it`: a PR, commit or branch is the subject in the same clause. */
+const CLOSED_BY_SUBJECT = new RegExp(String.raw`${CLOSING_SUBJECT_SRC}(?:(?!\b(?:and|or|but|so)\b)[^,;:(])*(?<!\w)$`, "i");
+/** `it is closed | by the PR`. */
+const CLOSED_BY_AGENT = new RegExp(String.raw`^\s+by\s[^.,;:\n]{0,80}?${CLOSING_SUBJECT_SRC}`, "i");
+
+/** Issue #2086: whether each `it`/`them` close, asked in prompt order, refers to an issue: an issue
+ * reference is in the same sentence or the one directly before, and the close is an imperative or its
+ * subject is a PR, commit or branch. A HEURISTIC, wrong in both directions by design: a false match costs
+ * one planner revision, and the PR-time scope-classify gate catches a miss. Don't grow it per wording. */
+function pronounCloseReader(prompt: string): (start: number, end: number) => boolean {
+  const starts = [0, ...[...prompt.matchAll(SENTENCE_BREAK)].map((m) => m.index + m[0].length), prompt.length];
+  const namesIssue = (from: number): boolean => issueRefsIn(prompt.slice(starts[Math.max(0, from - 1)], starts[from + 1])).length > 0;
+  let i = 0;
+  let issueNearby = namesIssue(0);
+  return (start, end) => {
+    const previous = i;
+    while (i + 2 < starts.length && starts[i + 1] <= start) i++;
+    if (i !== previous) issueNearby = namesIssue(i);
+    if (!issueNearby) return false;
+    const phrase = prompt.slice(start, end);
+    if (/^(?:it|them)\b/i.test(phrase)) return CLOSED_BY_AGENT.test(prompt.slice(end, end + 120));
+    const before = prompt.slice(Math.max(starts[i], start - 240), start);
+    return CLOSED_BY_SUBJECT.test(before) || (/^(?:close|fix|resolve)\b/i.test(phrase) && IMPERATIVE_CLOSE.test(before));
+  };
+}
+
+interface ClosingTargets {
+  numbered: string[];
+  /** A close that names no issue (`closes it`, `close the issue`). */
+  pronoun: boolean;
+  /** The matched text per numbered target, and of the first unnumbered close, for the error message. */
+  phraseOf: Map<string, string>;
+  pronounPhrase: string | null;
+}
+
+function closingTargets(prompt: string): ClosingTargets {
   const numbered: string[] = [];
-  let pronoun = false;
+  const phraseOf = new Map<string, string>();
+  let pronounPhrase: string | null = null;
+  const pronounMeansIssue = pronounCloseReader(prompt);
   for (const m of prompt.matchAll(CLOSING_TARGET_PATTERN)) {
     // A directly-negated close (`do not close #12`) is not a close TARGET — skip it. The negation never
     // masks a sibling ACTIVE close: each match is judged on the text before its OWN verb. EXCEPTION: an
@@ -804,25 +847,33 @@ function closingTargets(prompt: string): { numbered: string[]; pronoun: boolean 
     const passiveRef = m[3];
     const activeKey = issueRefKey(activeRef);
     const passiveKey = issueRefKey(passiveRef);
-    if (activeKey) numbered.push(activeKey);
-    else if (passiveKey) numbered.push(passiveKey);
-    else pronoun = true;
+    const phrase = m[0].replace(/\s+/g, " ").trim();
+    const addNumbered = (key: string) => {
+      numbered.push(key);
+      if (!phraseOf.has(key)) phraseOf.set(key, phrase);
+    };
+    if (activeKey) addNumbered(activeKey);
+    else if (passiveKey) addNumbered(passiveKey);
+    else if (pronounPhrase === null) {
+      const isPronoun = /^(?:it|them)\b/i.test(activeRef ?? m[0]);
+      if (!isPronoun || pronounMeansIssue(m.index, m.index + m[0].length)) pronounPhrase = phrase;
+    }
     // A COORDINATED close names every target (`close #12 and #13`, `close #12, #13, and #14`). The
     // active arm captures only the FIRST; group 2 is the whole coordinated tail, re-scanned for every
     // extra numbered target so each closed issue needs its own acknowledgement (issue #858 round-11
     // review — `close #12 and #13` previously validated with only #12 acknowledged, a fail-open bypass).
     if (m[2] !== undefined && m[2] !== "") {
-      for (const key of issueRefsIn(m[2])) numbered.push(key);
+      for (const key of issueRefsIn(m[2])) addNumbered(key);
     }
     // The issue-first/passive arm's subject is coordinated the same way (`issues #12 and #13 are
     // closed`); group 4 is ITS whole coordinated tail, re-scanned identically so a passive close of
     // several issues checks every one (issue #858 round-18 review — `issues #12 and #13 are closed`
     // previously checked only the first subject, the same fail-open bypass one arm over).
     if (m[4] !== undefined && m[4] !== "") {
-      for (const key of issueRefsIn(m[4])) numbered.push(key);
+      for (const key of issueRefsIn(m[4])) addNumbered(key);
     }
   }
-  return { numbered, pronoun };
+  return { numbered, pronoun: pronounPhrase !== null, phraseOf, pronounPhrase };
 }
 
 /** A whole-scope phrase ATTRIBUTED to someone other than this brief ("…is handled BY siblings",
@@ -1006,7 +1057,7 @@ const SCOPE_NEGATED_AFTER_MARKER_DELIVERY =
  * brief it exists to catch. The contract (plan.md) tells the planner to anchor the acknowledgement
  * to the issue's whole scope, so a legitimate closer always has an anchored form available.
  *
- * These phrases are whole-scope LANGUAGE only; `isPartialScopeClose` decides, per closing target,
+ * These phrases are whole-scope LANGUAGE only; `partialScopeClosePhrase` decides, per closing target,
  * whether a phrase occurrence is actually TIED to the issue being closed (same clause / sole issue)
  * and not attributed to others — a phrase alone, anywhere in the prompt, is NOT sufficient. */
 const FULL_SCOPE_MARKERS: readonly string[] = [
@@ -1164,7 +1215,7 @@ function earliestNegatorEnd(prompt: string, start: number, end: number): number 
  * disqualifies), so capping it to this window silently drops a negator sitting more than `PREFIX_WINDOW`
  * chars before the marker — a fail-open regression (issue #858 round-12 adversarial review). That
  * consumer therefore tests the WHOLE before-marker text, with the earliest negator offset cached per
- * clause start (see `negatedPrefixEndByClause` / `earliestNegatorEnd` in `isPartialScopeClose`); it does
+ * clause start (see `negatedPrefixEndByClause` / `earliestNegatorEnd` in `partialScopeClosePhrase`); it does
  * NOT use this bounded window. */
 const PREFIX_WINDOW = 96;
 function clauseBeforeMarker(prompt: string, idx: number, b: number[]): string {
@@ -1387,7 +1438,7 @@ function heapPop(heap: Array<[number, number]>): void {
  * Returns the segment text AND its absolute (`prompt`-relative) `[absStart, absEnd)` bounds. The bounds
  * let the caller group occurrences that share a segment start: those segments are nested prefixes
  * (same start, growing end), so a "contains" disqualifier regex over them is MONOTONIC in the end offset
- * — the basis for the per-group memoisation in `isPartialScopeClose` (issue #858 round-12 review). */
+ * — the basis for the per-group memoisation in `partialScopeClosePhrase` (issue #858 round-12 review). */
 function deliveryAssertionAround(
   prompt: string,
   markerStart: number,
@@ -1660,22 +1711,23 @@ function anchoredIssueKey(prompt: string, start: number, end: number): string | 
 
 /** The ONE explanation of the partial-scope-close rule, shared by the delivery-graph validator and
  *  `pr.record-plan` (issue #1951) so the two enforcement points cannot drift. */
-export const PARTIAL_SCOPE_CLOSE_MESSAGE =
-  "`agent.prompt` closes an issue (`Closes/Fixes/Resolves #N`) but carries no full-scope " +
-              "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
-              "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
-              "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
-              "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
-              "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open.";
-
-/** Issue #1951: the canonical partial-scope-close predicate, exported so `pr.record-plan` enforces the
- *  SAME rule on planner tasks instead of re-implementing it. */
-export function promptClosesPartialScope(prompt: string): boolean {
-  return isPartialScopeClose(prompt);
+export function partialScopeCloseMessage(phrase: string): string {
+  return (
+    `\`agent.prompt\` closes an issue (matched ${JSON.stringify(phrase)}) but carries no full-scope ` +
+    "acknowledgement TIED to that issue — a brief scoped to PART of an issue must not be " +
+    "told to close it (issue #858). Anchor the acknowledgement to the SAME issue you close " +
+    "(e.g. \"delivers #N's full stated scope\" / \"every acceptance criterion of #N\"); a " +
+    "marker for a different issue, or one attributed to siblings, does not count. Otherwise " +
+    "reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave it open. If the matched " +
+    "phrase is not about an issue, reword it to name what it closes."
+  );
 }
 
-function isPartialScopeClose(prompt: string): boolean {
-  if (!ISSUE_REF_PATTERN.test(prompt)) return false;
+/** Issue #1951: the canonical partial-scope-close predicate, exported so `pr.record-plan` enforces the
+ *  SAME rule on planner tasks instead of re-implementing it. Returns the matched closing phrase, or null
+ *  when the prompt is fine. */
+export function partialScopeClosePhrase(prompt: string): string | null {
+  if (!ISSUE_REF_PATTERN.test(prompt)) return null;
 
   // The AUTHORITATIVE closing targets (negation-aware): a directly-negated close (`do not close #12`)
   // is not a target. If every close in the prompt is negated — or there is no closing LANGUAGE at all —
@@ -1683,8 +1735,8 @@ function isPartialScopeClose(prompt: string): boolean {
   // partial-scope-close (issue #858 round-7 review). `closingTargets` is the SINGLE source of the
   // closing grammar (`CLOSING_TARGET_PATTERN`); there is no separate pre-filter to drift from it
   // (issue #858 round-16 review removed the duplicate `CLOSING_ACTION_PATTERN`).
-  const { numbered, pronoun } = closingTargets(prompt);
-  if (numbered.length === 0 && !pronoun) return false;
+  const { numbered, phraseOf, pronounPhrase } = closingTargets(prompt);
+  if (numbered.length === 0 && pronounPhrase === null) return null;
 
   const distinct = new Set(issueRefsIn(prompt));
   const sole = distinct.size === 1 ? [...distinct][0] : null;
@@ -1847,16 +1899,16 @@ function isPartialScopeClose(prompt: string): boolean {
   }
 
   for (const n of numbered) {
-    if (!acknowledged.has(n)) return true;
+    if (!acknowledged.has(n)) return phraseOf.get(n) ?? n;
   }
-  // A pronoun close (or a closing verb with no resolvable numbered target) can't name its issue, so
-  // every referenced issue must be acknowledged for the close to be licensed.
-  if (pronoun || numbered.length === 0) {
+  // A pronoun close can't name its issue, so every referenced issue must be acknowledged for the close
+  // to be licensed.
+  if (pronounPhrase !== null) {
     for (const n of distinct) {
-      if (!acknowledged.has(n)) return true;
+      if (!acknowledged.has(n)) return pronounPhrase;
     }
   }
-  return false;
+  return null;
 }
 
 /** The graph's optional top-level `name` must match openapi's `DeliveryGraph.name` `maxLength: 255`.
@@ -2413,10 +2465,11 @@ export function validateDeliveryGraph(graph: unknown): DeliveryGraphError[] {
         // marker, it is the field-case defect (a brief scoped to PART of an issue told to close it).
         // Reject it path-qualified so the planner must either scope the brief to the issue's FULL
         // stated scope (and say so) or reference the issue non-blockingly (`Part of #N` / `Refs #N`).
-        if (kind === "agent" && typeof config.prompt === "string" && isPartialScopeClose(config.prompt)) {
+        const closePhrase = kind === "agent" && typeof config.prompt === "string" ? partialScopeClosePhrase(config.prompt) : null;
+        if (closePhrase !== null) {
           errors.push({
             path: `${path}.${configKey}.prompt`,
-            message: PARTIAL_SCOPE_CLOSE_MESSAGE,
+            message: partialScopeCloseMessage(closePhrase),
             code: "partial-scope-close",
           });
         }

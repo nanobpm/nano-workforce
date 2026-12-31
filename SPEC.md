@@ -317,7 +317,7 @@ Notes:
   records the deferred remainder only in prose (never a filed, tracked issue), so the
   parent reads as fully done. Two layers enforce this:
   - **Compile/lint-time (deterministic, lexical).** `validateDeliveryGraph`
-    (`app/deliveryGraph.ts`, `isPartialScopeClose`) rejects an `agent` node whose
+    (`app/deliveryGraph.ts`, `partialScopeClosePhrase`) rejects an `agent` node whose
     `prompt` pairs a GitHub closing keyword (`Closes/Fixes/Resolves #N`,
     `owner/repo#N`, or an issue URL) with NO full-scope acknowledgement **tied to
     that same issue** (`partial-scope-close`). The acknowledgement must assert THIS
@@ -329,7 +329,11 @@ Notes:
     `owner/beta#12`, and a bare `#12` are distinct, so an acknowledgement of one repo
     cannot licence closing a same-numbered issue in another. A part-scoped brief must
     instead reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave
-    it open.
+    it open. A pronoun (`closes it`) counts only when an issue reference is in the same
+    sentence or the one directly before, and the close is an imperative or its subject is a
+    PR, commit or branch (`Escape closes it` does not count). This is a heuristic that can
+    misread in both directions: a false rejection costs one planner revision, and
+    `scope-classify` below catches a miss (#2086). The error quotes the matched phrase.
   - **Convergence-time (semantic, `scope-classify`).** After the comment-gate passes,
     the `Scope classifier` (`resources/prompts/scope-classify.md`) reads each closed
     issue's stated scope and blocks (`scopeBlocked = true`, routing to a human) when
@@ -1385,6 +1389,11 @@ Start(issue) → plan → record-plan → implement (parallel MI) → record-res
   (`planning`) with its planner `note` as the `outcome` while parked — terminal
   status follows engine liveness via `pollTasklessPlanTermination`, never the
   empty-plan signal (#624).
+  A plan with a brief that closes an issue it only partly delivers (`partialScopeClosePhrase`,
+  §4) is **rejected** (`planRejected`): the validator's message, quoting the matched phrase, becomes
+  `planFindings` and one `plan_reviews` round, and `gw-plan-empty` routes to `gw-plan-review`. The
+  planner revises while rounds remain (`NANO_PLAN_REVIEW_ROUNDS`, shared with plan-review), then
+  `plan-review-decision` asks a human (#2086).
 - **`implement`** — service task, job type `senior:feature`, **parallel
   multi-instance** over `=tasks` (`inputElement="task"`,
   `outputCollection="results"`). Its base prompt is delivered via the `feature.md`

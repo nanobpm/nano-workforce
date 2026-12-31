@@ -12,8 +12,8 @@ the base branch. Leave independent tasks without dependencies.
 
 ## Revising after a rejected review
 
-If `variables.planFindings` is present, a reviewer **rejected your previous plan** with numbered
-defects (hidden dependencies, wrong `dependsOn` edges, coverage gaps, non-self-contained prompts,
+If `variables.planFindings` is present, a reviewer or the `record-plan` validator **rejected your
+previous plan** with numbered defects (a brief that closes an issue it only partly delivers, hidden dependencies, wrong `dependsOn` edges, coverage gaps, non-self-contained prompts,
 violated sequencing). Fix **every** point and re-emit the **full** plan; do not argue.
 
 ## Step 0 — an already-decomposed epic
@@ -73,8 +73,9 @@ result of several tasks is live, give the integration test to the task that comp
 **Closing keywords in briefs.** Instruct `Closes/Fixes/Resolves #N` only in a slice whose brief
 delivers #N's full stated scope, anchored to that issue ("delivers #N's full stated scope", "every
 acceptance criterion of #N"); a bare "fully" or "end-to-end", or scope attributed to siblings,
-does not count. The `record-plan` worker rejects a brief that closes an issue without that
-anchored acknowledgement (`promptClosesPartialScope`). A partial slice writes `Part of #N` in its
+does not count. The `record-plan` worker sends back a brief that closes an issue without that
+anchored acknowledgement, quoting the phrase it matched. A pronoun near an issue reference counts
+("implement part of #N and close it"), so name what you mean ("closes the panel", "fix the leak"). A partial slice writes `Part of #N` in its
 PR title, body and every commit body, and the slices together must cover #N's whole scope.
 
 <!-- closing-keywords:begin -->

@@ -24,10 +24,10 @@
 // in that case (the edges were invalid).
 import type { AppJobHandler } from "@nanobpm/urban";
 import { type CapabilityNeed, parseCapabilityNeeds } from "../../app/capabilityNeed.ts";
-import { PARTIAL_SCOPE_CLOSE_MESSAGE, promptClosesPartialScope } from "../../app/deliveryGraph.ts";
+import { partialScopeCloseMessage, partialScopeClosePhrase } from "../../app/deliveryGraph.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
-import { plans, planTaskDeps, planTaskNeeds, planTasks } from "../../app/plan.ts";
+import { planRoundsExhausted, plans, planTaskDeps, planTaskNeeds, planTasks, recordPlanRound } from "../../app/plan.ts";
 import { computeWaves, WaveError, type WaveTask } from "../../app/waves.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -56,6 +56,12 @@ interface Out extends Record<string, unknown> {
   // it (issue #625) reached a terminal verdict from an intermediate signal while the instance was
   // still live; escalating for operator attention resolves both.
   taskCount: number;
+  // Issue #2086: a plan whose briefs fail validation takes the plan-review verdict gateway: revise
+  // while rounds remain, else the human plan-review decision. `false` clears an earlier rejection.
+  planRejected: boolean;
+  planApproved?: boolean;
+  planEscalated?: boolean;
+  planFindings?: string;
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
@@ -85,12 +91,16 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   });
 
   // Issue #1951: plan.md's closing-keyword rule is ENFORCED here, through the canonical delivery-graph
-  // predicate (one implementation): a task brief that closes an issue without a full-scope
-  // acknowledgement tied to it fails the job closed (incident) instead of dispatching a slice that
-  // would silently close a broader parent on merge.
-  const partial = tasks.filter((t) => promptClosesPartialScope(t.prompt)).map((t) => t.id);
-  if (partial.length > 0) {
-    throw new Error(`pr.record-plan: invalid plan — task(s) ${partial.join(", ")}: ${PARTIAL_SCOPE_CLOSE_MESSAGE}`);
+  // predicate (one implementation): a brief that closes an issue without a full-scope acknowledgement
+  // tied to it is never dispatched unseen, since it would silently close a broader parent on merge.
+  const defects = tasks.flatMap((t) => {
+    const phrase = partialScopeClosePhrase(t.prompt);
+    return phrase === null ? [] : [`task ${t.id}: ${partialScopeCloseMessage(phrase)}`];
+  });
+  // An instance deployed before issue #2086 has no rejected edge and would send this plan on to review,
+  // so there it still fails closed.
+  if (defects.length > 0 && job.variables.planRejectionRouted !== true) {
+    throw new Error(`pr.record-plan: invalid plan — ${defects.join("; ")}`);
   }
 
   // Levelize the DAG. A malformed graph degrades to a single all-parallel wave (see header).
@@ -191,9 +201,25 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   }
   await plans(app.data).update(planKey, patch);
 
+  // The rejected tasks are recorded above like a review-rejected plan's, so a human who answers the
+  // escalation with "proceed" dispatches the plan they were shown, not an earlier round's rows.
+  if (defects.length > 0) {
+    const planFindings = `The plan validator rejected these task prompts:\n${defects.map((d, i) => `${i + 1}. ${d}`).join("\n")}`;
+    const { round, epoch } = await recordPlanRound(app.data, {
+      planKey,
+      epoch: job.variables.planReviewEpoch,
+      approved: false,
+      findings: planFindings,
+      jobKey: job.jobKey,
+    });
+    const planEscalated = planRoundsExhausted(round);
+    app.log.warn(`record-plan: ${planKey} rejected by the plan validator`, { epoch, round, planEscalated });
+    return { currentWave: 0, waveCount, taskCount: tasks.length, planRejected: true, planApproved: false, planEscalated, planFindings };
+  }
+
   // Kick off the wave loop at wave 0. `taskCount` lets the BPMN gateway (`gw-plan-empty`) route an
   // empty plan to the operator empty-plan escalation instead of the review loop (issues #623/#624).
-  return { currentWave: 0, waveCount, taskCount: tasks.length };
+  return { currentWave: 0, waveCount, taskCount: tasks.length, planRejected: false };
 };
 
 export default retryingGithubWorker(handler);
