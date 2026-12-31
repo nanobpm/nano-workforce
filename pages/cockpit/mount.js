@@ -25,7 +25,7 @@
 // test keeps byte-identical to its source.
 import { RelayChannelClient, TerminalSession } from "@nanobpm/agentic/cockpit";
 import { agentHistoryPanelText, renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
-import { agentHistoryView, agentSessionsView } from "./generated/agent-history-view.js";
+import { agentHistoryView, agentRunFinished, agentSessionsView, openHistoryOutdated } from "./generated/agent-history-view.js";
 import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 
 const DEFAULT_REFRESH_MS = 2000;
@@ -629,11 +629,10 @@ export function mountCockpit(host, opts = {}) {
   // content, so re-reading an unfinished one redraws only when something changed.
   let shownHistoryFinal = false;
   let shownHistoryContent;
-  // In-flight guard for an auto-triggered agent-history read, distinct from `shownAgentInstanceKey`.
-  // The focus auto-opens the newest run's history once; marking it `shown` only AFTER the read renders
-  // (in viewAgentHistory) means a failed/timed-out read leaves `shown` unset so a later poll retries —
-  // while this in-flight key still prevents a duplicate request stacking on the one outstanding (#834).
-  let autoHistoryKey;
+  // True while the newest detail read is in flight. A list refresh starts no detail read of its own then,
+  // so it never stacks a duplicate (#834) nor supersedes a run the operator just picked. A run is marked
+  // shown only AFTER its read renders, so a failed read leaves `shown` as it was and a later poll retries.
+  let detailReading = false;
   // The agent run a host link asked for (#1560); dropped on any focus change.
   let preferredAgentInstanceKey;
   // True once the operator picked a run under the current focus, so the focus never replaces it.
@@ -795,8 +794,8 @@ export function mountCockpit(host, opts = {}) {
   // any detail read still in flight.
   function resetAgentPanels() {
     detailToken++;
+    detailReading = false;
     shownAgentInstanceKey = undefined;
-    autoHistoryKey = undefined;
     preferredAgentInstanceKey = undefined;
     userPickedRun = false;
     agentRegion.replaceChildren();
@@ -846,7 +845,8 @@ export function mountCockpit(host, opts = {}) {
     }
     // The auto-followed live job finished — its correlation is gone but the terminal is still parked in
     // `live` mode on that stream. Close only THIS auto drill (never an operator's manual selection),
-    // then re-read the focused run's history: the detail opened while it ran lacks its last turns.
+    // then re-read the focused run's history: the detail opened while it ran lacks its last turns. A run
+    // the operator picked stays selected; the list refresh re-reads that one in place.
     if (autoDrillStream != null && mode === "live" && drill?.stream === autoDrillStream) {
       autoDrillStream = undefined;
       teardownTerminal();
@@ -854,8 +854,8 @@ export function mountCockpit(host, opts = {}) {
       if (!userPickedRun) {
         shownAgentInstanceKey = undefined;
         // A detail read started before the job ended would land without the last turns: supersede it.
-        autoHistoryKey = undefined;
         detailToken++;
+        detailReading = false;
       }
       void refreshAgentHistory();
     }
@@ -1060,20 +1060,19 @@ export function mountCockpit(host, opts = {}) {
       // Under a focus, open the newest run's history once so the linked agent is on screen. Fire it
       // WITHOUT awaiting: `focusTick` follows autoFocusTerminal right after this resolves, so a slow
       // (bounded) history-detail read must not stall the terminal from following the focused live job.
-      // Gate on the in-flight `autoHistoryKey`, NOT `shownAgentInstanceKey`: the run is marked shown
-      // only after its detail actually renders (viewAgentHistory), so a read that failed or timed out
-      // leaves `shown` unset and a later poll retries it — while `autoHistoryKey` still stops a second
-      // request stacking on the one already outstanding (#834).
       // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
       // older but still-retained run may be absent from it and must not fall back to an unrelated run.
-      // A shown history that is not final is read again on each refresh once no focused job is live: the
+      // The open run, whoever opened it, is read again on each refresh until its history is final: the
       // read right after a job ended can still return the server's shared copy from before the last turns.
-      const reread = shownAgentInstanceKey != null && !shownHistoryFinal && focusedLiveJobs().length === 0;
-      const target = reread ? shownAgentInstanceKey : chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
-      const wanted = reread || shownAgentInstanceKey == null;
-      if (!isHidden() && key != null && !userPickedRun && wanted && target != null && autoHistoryKey !== target) {
-        autoHistoryKey = target;
-        void viewAgentHistory(target);
+      // Under a focus, no live job left in the tree also means the run is over, even if the list lags.
+      if (isHidden() || detailReading) return;
+      const open = { agentInstanceKey: shownAgentInstanceKey, final: shownHistoryFinal };
+      const focusIdle = key != null && focusedLiveJobs().length === 0;
+      if (shownAgentInstanceKey != null) {
+        if (openHistoryOutdated(sessions.sessions, open) || (focusIdle && !shownHistoryFinal)) void viewAgentHistory(shownAgentInstanceKey);
+      } else if (key != null && !userPickedRun) {
+        const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
+        if (target != null) void viewAgentHistory(target);
       }
     } finally {
       agentRefreshing = false;
@@ -1107,16 +1106,16 @@ export function mountCockpit(host, opts = {}) {
     // focus changed or after a newer run was selected is dropped instead of overwriting the current view.
     const gen = focusGen;
     const token = ++detailToken;
+    detailReading = true;
     let report;
     try {
       report = await boundedJson(agentHistoryReadUrl(agentInstanceKey));
     } catch (err) {
       onError(err);
-      // The auto-open read failed: release the in-flight key so a later poll retries it (the run was
-      // never marked shown). A stale superseded read is left latched — a newer selection already
-      // replaced it.
-      if (gen === focusGen && token === detailToken && autoHistoryKey === agentInstanceKey) autoHistoryKey = undefined;
       return;
+    } finally {
+      // A superseded read leaves the latch to the newer one that replaced it.
+      if (token === detailToken) detailReading = false;
     }
     if (disposed || gen !== focusGen || token !== detailToken) return;
     try {
@@ -1126,15 +1125,12 @@ export function mountCockpit(host, opts = {}) {
       if (!reread || content !== shownHistoryContent) renderAgentHistory(agentDetailRegion, doc, agentHistoryView(report));
       shownAgentInstanceKey = agentInstanceKey;
       shownHistoryContent = content;
-      shownHistoryFinal = report.instance?.completionDate != null || report.instance?.status === "COMPLETED";
+      shownHistoryFinal = agentRunFinished(report.instance);
       // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
       // the list refresh is what starts it, so the two would chase each other without a pause.
       if (!reread) void refreshAgentHistory();
     } catch (err) {
       onError(err);
-    } finally {
-      // The auto-open read settled: release the in-flight key (no-op for a manual or superseded read).
-      if (gen === focusGen && autoHistoryKey === agentInstanceKey) autoHistoryKey = undefined;
     }
   }
 

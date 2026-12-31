@@ -107,6 +107,20 @@ function turnText(r) {
     }
     return texts.join("\n");
 }
+/** Whether the engine reports a run as over. A history read whose instance is finished is final. */
+export function agentRunFinished(i) {
+    return i !== undefined && (i.status === "COMPLETED" || (i.completionDate !== undefined && i.completionDate !== ""));
+}
+/**
+ * Whether the OPEN run's history must be read again: what was read is not final, and the list no longer
+ * reports the run as still going (it finished, or is too old for the bounded list). It does not matter
+ * who opened the run. A running one is left alone, so its turns are not redrawn under the reader.
+ */
+export function openHistoryOutdated(sessions, open) {
+    if (open.agentInstanceKey === undefined || open.final)
+        return false;
+    return sessions.find((s) => s.agentInstanceKey === open.agentInstanceKey)?.finished !== false;
+}
 /** Project one engine {@link AgentInstanceReport} onto a renderable {@link AgentSessionView}. */
 export function agentSessionView(i) {
     const metrics = instanceMetrics(i);
@@ -115,6 +129,7 @@ export function agentSessionView(i) {
         agentInstanceKey: i.agentInstanceKey,
         label: instanceLabel(i),
         status: i.status,
+        finished: agentRunFinished(i),
         processInstanceKey: i.processInstanceKey,
         ...(i.elementId !== undefined && i.elementId !== "" ? { elementId: i.elementId } : {}),
         ...(metrics !== undefined ? { metrics } : {}),

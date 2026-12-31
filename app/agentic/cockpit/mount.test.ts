@@ -868,3 +868,115 @@ test("a stale history read right after the focused job ended is read again until
     restore();
   }
 });
+
+/** A cockpit whose one run finishes when the test says so; `held` keeps the matching history reads pending. */
+function finishingRunStub(state: { correlations: unknown[]; status: string; listed: string; text: string; held?: string; release?: () => void }) {
+  return (url: string): Promise<unknown> => {
+    const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
+    if (url.includes("/supply")) return ok({ leaves: [], workers: [], correlations: state.correlations });
+    const key = /\/agent-instances\/([^/?]+)\/history/.exec(url)?.[1];
+    if (key !== undefined) {
+      const items = [{ ...FOCUS_HISTORY.items[0], agentInstanceKey: key, content: [{ contentType: "TEXT", text: `${key}: ${state.text}` }] }];
+      const res = ok({ ...FOCUS_HISTORY, agentInstanceKey: key, instance: { ...FOCUS_INSTANCE, agentInstanceKey: key, status: state.status }, items });
+      if (key !== state.held) return res;
+      return new Promise((resolve) => {
+        state.release = () => resolve(res);
+      });
+    }
+    const run = { ...FOCUS_INSTANCE, status: state.listed };
+    const items = [run, { ...run, agentInstanceKey: "ai-8", creationDate: "2023-01-01T00:00:00Z" }];
+    return ok({ items, page: { totalItems: items.length } });
+  };
+}
+
+function clickRun(key: string): void {
+  const button = document.querySelector(`.cockpit-agent-select[data-agent-instance-key="${key}"]`) as unknown as { click(): void } | null;
+  assert(button != null, `run ${key} is listed`);
+  button?.click();
+}
+
+const LIVE_JOB = { jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" };
+for (const [name, hash, after] of [
+  // Each view learns that the run is over in its own way.
+  ["a focused run whose live job ended", `#/cockpit/process/${PI_ROOT}`, { correlations: [], listed: "THINKING" }],
+  ["a focused run that finished while a sibling job is live", `#/cockpit/process/${PI_ROOT}`, { correlations: [LIVE_JOB], listed: "COMPLETED" }],
+  ["a run on the main page", "#/cockpit", { correlations: [], listed: "COMPLETED" }],
+  ["a run on a worker's page", "#/cockpit/worker/wk-a", { correlations: [], listed: "COMPLETED" }],
+] as const) {
+  test(`${name}, opened by hand while it ran, is read again until its history is final`, async () => {
+    const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "still running" };
+    const seen: string[] = [];
+    const base = finishingRunStub(state);
+    const restore = installEnv((url) => {
+      if (url.includes("/history")) seen.push(url);
+      return base(url);
+    });
+    (globalThis as { location: { hash: string } }).location.hash = hash;
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+      const poll = async () => {
+        mock.timers.tick(1000);
+        await handle.refresh();
+        await settle();
+      };
+      const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+      try {
+        await settle();
+        clickRun("ai-8");
+        await settle();
+        assert(shown().includes("ai-8: still running"));
+        const whileRunning = seen.length;
+        await poll();
+        assertEquals(seen.length, whileRunning, "a running run is not re-read");
+
+        Object.assign(state, after);
+        await poll();
+        assert(shown().includes("ai-8: still running"), "the server still shares the copy from before the last turns");
+        Object.assign(state, { status: "COMPLETED", text: "the final turn" });
+        await poll();
+        assert(shown().includes("ai-8: the final turn"), "the picked run, not the newest one, shows its last turns");
+        const settled = seen.length;
+        await poll();
+        assertEquals(seen.length, settled, "a final history is not read again");
+      } finally {
+        mock.timers.reset();
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("re-reading the open run never replaces a newer selection that is still loading", async () => {
+  const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "a turn" };
+  const restore = installEnv(finishingRunStub(state));
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+    const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+    try {
+      await settle();
+      clickRun("ai-7");
+      await settle();
+      state.held = "ai-8";
+      clickRun("ai-8");
+      Object.assign(state, { correlations: [], listed: "COMPLETED" });
+      mock.timers.tick(1000);
+      await handle.refresh();
+      await settle();
+      state.release?.();
+      await settle();
+      assert(shown().includes("ai-8: a turn"), "the newer selection rendered");
+    } finally {
+      mock.timers.reset();
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});

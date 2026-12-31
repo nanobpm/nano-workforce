@@ -33,7 +33,9 @@ import {
   type AgentHistoryReport,
   type AgentInstanceListReport,
   agentHistoryView,
+  agentRunFinished,
   agentSessionsView,
+  openHistoryOutdated,
 } from "./agent-history-view.ts";
 import type { CockpitRoute } from "./cockpit-route.ts";
 import { renderSupply } from "./supply-render.ts";
@@ -173,6 +175,12 @@ class SupplyCockpit implements SupplyCockpitHandle {
   #agentRefreshPending = false;
   // The agent instance whose settled history is currently rendered in the detail region, if any.
   #shownAgentInstanceKey: string | undefined;
+  // Whether the shown history is final (its run had finished before its turns were read), and its
+  // content, so re-reading an unfinished one redraws only when something changed.
+  #shownHistoryFinal = false;
+  #shownHistoryContent: string | undefined;
+  // True while the newest detail read is in flight: a list refresh then starts none of its own.
+  #detailReading = false;
   // Identifies the newest detail selection. A newer selection or a route change bumps it, so a slower
   // read for the previous one is dropped instead of rendering over it.
   #detailToken = 0;
@@ -362,6 +370,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
     this.#route = route;
     if (this.#routeInstance() !== previous) {
       this.#detailToken++;
+      this.#detailReading = false;
       this.#shownAgentInstanceKey = undefined;
       this.#agentRegion?.replaceChildren();
       this.#agentDetailRegion?.replaceChildren();
@@ -407,11 +416,16 @@ class SupplyCockpit implements SupplyCockpitHandle {
         return;
       }
       try {
-        renderAgentSessions(this.#agentRegion, this.#env.doc, agentSessionsView(report), {
+        const view = agentSessionsView(report);
+        renderAgentSessions(this.#agentRegion, this.#env.doc, view, {
           onSelect: (agentInstanceKey) => void this.viewAgentHistory(agentInstanceKey),
           ...(this.#shownAgentInstanceKey !== undefined ? { activeInstanceKey: this.#shownAgentInstanceKey } : {}),
           ...agentHistoryPanelText(instance),
         });
+        // The open run finished after its history was read: read it again until that history is final.
+        const shown = this.#shownAgentInstanceKey;
+        const outdated = openHistoryOutdated(view.sessions, { agentInstanceKey: shown, final: this.#shownHistoryFinal });
+        if (shown !== undefined && outdated && !this.#detailReading) void this.viewAgentHistory(shown);
       } catch (err) {
         this.#env.onError?.(err);
       }
@@ -435,6 +449,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
     const fetchAgentHistory = this.#env.fetchAgentHistory;
     if (fetchAgentHistory === undefined || this.#agentDetailRegion === undefined) return;
     const token = ++this.#detailToken;
+    this.#detailReading = true;
     let report: AgentHistoryReport;
     try {
       report = await this.#bounded(() => fetchAgentHistory(agentInstanceKey), "agent-history");
@@ -442,13 +457,23 @@ class SupplyCockpit implements SupplyCockpitHandle {
       if (this.#disposed) return;
       this.#env.onError?.(err);
       return;
+    } finally {
+      if (token === this.#detailToken) this.#detailReading = false;
     }
     if (this.#disposed || token !== this.#detailToken) return;
     try {
+      const reread = this.#shownAgentInstanceKey === agentInstanceKey;
+      const content = JSON.stringify([report.items, report.page, report.instance]);
+      // An unchanged re-read keeps the DOM, and with it the turns the operator expanded.
+      if (!reread || content !== this.#shownHistoryContent) {
+        renderAgentHistory(this.#agentDetailRegion, this.#env.doc, agentHistoryView(report));
+      }
       this.#shownAgentInstanceKey = agentInstanceKey;
-      renderAgentHistory(this.#agentDetailRegion, this.#env.doc, agentHistoryView(report));
-      // Re-render the list so the just-selected run shows as active (best-effort).
-      void this.#refreshAgentHistory();
+      this.#shownHistoryContent = content;
+      this.#shownHistoryFinal = agentRunFinished(report.instance);
+      // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
+      // the list refresh is what starts it, so the two would chase each other without a pause.
+      if (!reread) void this.#refreshAgentHistory();
     } catch (err) {
       this.#env.onError?.(err);
     }

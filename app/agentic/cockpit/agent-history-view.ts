@@ -37,6 +37,8 @@ export interface AgentSessionView {
   readonly label: string;
   /** The engine lifecycle status (a bare string, e.g. COMPLETED / THINKING / IDLE). */
   readonly status: string;
+  /** Whether the engine reports the run as over, so no turn can follow. */
+  readonly finished: boolean;
   /** The owning process-instance key. */
   readonly processInstanceKey: string;
   /** The BPMN element id (AI-agent task) that owns the instance, when reported. */
@@ -206,6 +208,24 @@ function turnText(r: AgentHistoryRecord): string {
   return texts.join("\n");
 }
 
+/** Whether the engine reports a run as over. A history read whose instance is finished is final. */
+export function agentRunFinished(i: AgentInstanceReport | undefined): boolean {
+  return i !== undefined && (i.status === "COMPLETED" || (i.completionDate !== undefined && i.completionDate !== ""));
+}
+
+/**
+ * Whether the OPEN run's history must be read again: what was read is not final, and the list no longer
+ * reports the run as still going (it finished, or is too old for the bounded list). It does not matter
+ * who opened the run. A running one is left alone, so its turns are not redrawn under the reader.
+ */
+export function openHistoryOutdated(
+  sessions: readonly AgentSessionView[],
+  open: { readonly agentInstanceKey: string | undefined; readonly final: boolean },
+): boolean {
+  if (open.agentInstanceKey === undefined || open.final) return false;
+  return sessions.find((s) => s.agentInstanceKey === open.agentInstanceKey)?.finished !== false;
+}
+
 /** Project one engine {@link AgentInstanceReport} onto a renderable {@link AgentSessionView}. */
 export function agentSessionView(i: AgentInstanceReport): AgentSessionView {
   const metrics = instanceMetrics(i);
@@ -214,6 +234,7 @@ export function agentSessionView(i: AgentInstanceReport): AgentSessionView {
     agentInstanceKey: i.agentInstanceKey,
     label: instanceLabel(i),
     status: i.status,
+    finished: agentRunFinished(i),
     processInstanceKey: i.processInstanceKey,
     ...(i.elementId !== undefined && i.elementId !== "" ? { elementId: i.elementId } : {}),
     ...(metrics !== undefined ? { metrics } : {}),

@@ -347,3 +347,57 @@ test("a slower read of an earlier selection never replaces a newer one", async (
   await slow;
   assert.equal(cockpit.currentAgentInstanceKey, "ai-new");
 });
+
+test("an open run that finishes is read again until its history is final, without superseding a newer selection", async () => {
+  const r = rig();
+  let listed = "THINKING";
+  let served = { status: "THINKING", text: "still running" };
+  let hold = false;
+  let release: (() => void) | undefined;
+  const reads: string[] = [];
+  const run = (agentInstanceKey: string, status: string) => ({ agentInstanceKey, status, processInstanceKey: "pi-1" });
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    fetchAgentInstances: () => Promise.resolve({ page: { totalItems: 2 }, items: [run("ai-a", listed), run("ai-b", listed)] }),
+    fetchAgentHistory: (key) => {
+      reads.push(key);
+      const items = history.items.map((i) => ({ ...i, agentInstanceKey: key, content: [{ contentType: "TEXT", text: served.text }] }));
+      const report: AgentHistoryReport = { ...history, agentInstanceKey: key, instance: run(key, served.status), items };
+      if (!hold) return Promise.resolve(report);
+      return new Promise((resolve) => {
+        release = () => resolve(report);
+      });
+    },
+  });
+  const poll = async () => {
+    await cockpit.refresh();
+    await flush();
+  };
+  const turn = () => r.host.byClass("cockpit-agent-turn-text")[0];
+  await poll();
+  await cockpit.viewAgentHistory("ai-a");
+  await poll();
+  assert.deepEqual(reads, ["ai-a"], "a running run is not re-read");
+
+  listed = "COMPLETED";
+  const stale = turn();
+  await poll();
+  assert.deepEqual(reads, ["ai-a", "ai-a"], "one re-read per list refresh");
+  assert.equal(turn(), stale, "an unchanged re-read keeps the rendered turns");
+
+  hold = true;
+  const picking = cockpit.viewAgentHistory("ai-b");
+  await poll();
+  assert.deepEqual(reads, ["ai-a", "ai-a", "ai-b"], "no re-read while a newer selection loads");
+  hold = false;
+  served = { status: "COMPLETED", text: "the final turn" };
+  release?.();
+  await picking;
+  await flush();
+  assert.equal(cockpit.currentAgentInstanceKey, "ai-b");
+  assert.equal(turn()?.text(), "the final turn");
+  const settled = reads.length;
+  await poll();
+  assert.equal(reads.length, settled, "a final history is not read again");
+  assert.deepEqual(r.errors, []);
+});
