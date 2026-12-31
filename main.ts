@@ -111,6 +111,8 @@ const engine = gateStarts(withCompleteFailureClassifier(
   log: host.log,
   // Track every job worker so the transport they ACTUALLY selected (rest/falcon) is logged and
   // reported on /app/api/version — a REST fallback must be visible.
+    // Both oca-js transports send `retryBackOff`; `decrementRetriesOnFail` bounds it off REST (#2084).
+    retryBackOff: true,
     createClient: meteredEngineClientFactory({ restAddress: engineAddress.restAddress, transport: requestedTransport }, trackWorkerTransports),
   }),
   host.log,

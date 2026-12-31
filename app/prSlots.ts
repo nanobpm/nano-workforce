@@ -248,28 +248,31 @@ export interface SlotResult {
 
 /** Ask for a slot. Idempotent: a re-check keeps the start's place, a granted start stays granted. A new
  *  run instance under the same key asks afresh, and a replaced one gets nothing. With an unreadable policy a
- *  new start goes ahead and a held one stays held. */
-export async function acquirePrSlot(data: DataLayer, readLimit: LimitReader, input: { repo: string; runKey: string; want: number; processKey: string | null; now?: Date }): Promise<SlotResult> {
+ *  new start goes ahead and a held one stays held. `processKey` may be a lookup: without a limit it is never
+ *  run (issue #2084), and the poller drops any rows left from when there was one. */
+export async function acquirePrSlot(data: DataLayer, readLimit: LimitReader, input: { repo: string; runKey: string; want: number; processKey: string | null | (() => Promise<string>); now?: Date }): Promise<SlotResult> {
   const repo = normaliseRepo(input.repo);
   const now = input.now ?? new Date();
   const ts = now.toISOString();
   const read = await readLimit(input.repo);
+  if (read !== null && read.limit === undefined) return { granted: true, count: null };
+  const processKey = typeof input.processKey === "function" ? await input.processKey() : input.processKey;
   return await serialTx(data.open(), async (q) => {
-    // No limit applies: go, and forget only this instance's own request.
-    if (input.want < 1 || (read !== null && read.limit === undefined)) {
-      await q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ? AND process_key IS ?`, [repo, input.runKey, input.processKey]);
+    // Nothing to open: go, and forget only this instance's own request.
+    if (input.want < 1) {
+      await q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ? AND process_key IS ?`, [repo, input.runKey, processKey]);
       return { granted: true, count: null };
     }
     // Checked in here, because the run may have been replaced while the policy was read.
-    if (!ownsRun(await ownerRun(q, input.runKey), input.processKey)) return { granted: false, count: 0 };
+    if (!ownsRun(await ownerRun(q, input.runKey), processKey)) return { granted: false, count: 0 };
     const mine = (await rowsIn(q, repo)).find((r) => r.run_key === input.runKey);
-    const current = mine !== undefined && mine.process_key === input.processKey;
+    const current = mine !== undefined && mine.process_key === processKey;
     if (current && mine.state === "granted") return { granted: true, count: mine.granted };
     if (read?.limit === undefined) return current ? { granted: false, count: 0 } : { granted: true, count: null };
     if (current) await q.exec(`UPDATE pr_slots SET want = ? WHERE repo = ? AND run_key = ?`, [input.want, repo, input.runKey]);
     else {
       await q.exec(`DELETE FROM pr_slots WHERE repo = ? AND run_key = ?`, [repo, input.runKey]);
-      await q.exec(`INSERT INTO pr_slots (repo, run_key, state, want, process_key, requested_at, updated_at) VALUES (?, ?, 'held', ?, ?, ?, ?)`, [repo, input.runKey, input.want, input.processKey, ts, ts]);
+      await q.exec(`INSERT INTO pr_slots (repo, run_key, state, want, process_key, requested_at, updated_at) VALUES (?, ?, 'held', ?, ?, ?, ?)`, [repo, input.runKey, input.want, processKey, ts, ts]);
     }
     const { held, used } = await readUse(q, repo, now);
     // Only this start is granted here. An older one that also fits keeps its share; the poller wakes it.

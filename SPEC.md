@@ -1107,6 +1107,9 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   `queuedCiRuns` also holds starts on a long CI queue; an unreadable queue falls back to the PR limit. An
   unreadable policy lets new starts go and leaves held ones held. The poller (`pollPrSlots`) drops ended,
   blocked and replaced starts and wakes the next; the gate re-checks every minute. Work on open PRs never passes the gate.
+  A request is bound to the gate's caller, read from the engine's eventually consistent instance search: the job
+  waits a few seconds for its own instance to appear, then fails with a back-off (#2084; `pr.issue-claim` does the
+  same). Without a `prLimit` the start goes at once and the caller is not looked up.
 - **Draft until converged (#2051, opt-in)** — with `draftUntilConverged: true` in the merge
   protocol (`app/draftUntilConverged.ts`), `pr.progress-check` does not promote the first-push
   draft at the review park. The merge poller routes that draft (`routeConvergedDraft`): a human
