@@ -118,9 +118,12 @@ export async function probeLanded(
   readQueueCheck: QueueCheckReader | null = null,
 ): Promise<Out> {
   const v = await verdict(repo, prNumber, token, fetch, readComments, recordEviction, budget, ownWithdrawal, readQueueCheck);
-  const r = { ...v, landedQueueSeen: v.landedQueueSeen ?? v.landedVerdict === "queued" };
+  const prior = Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0;
+  // An earlier extension of this attempt (`arm-merge` resets the count) already saw the PR queued, so
+  // no later reading, a failed one included, can take that back.
+  const r = { ...v, landedQueueSeen: v.landedVerdict === "queued" || v.landedQueueSeen === true || prior > 0 };
   if (r.landedVerdict !== "queued") return { ...r, landedExtensions: 0 };
-  const n = (Number.isFinite(priorExtensions) && priorExtensions > 0 ? Math.floor(priorExtensions) : 0) + 1;
+  const n = prior + 1;
   if (n > MAX_LANDED_EXTENSIONS) {
     return {
       landedVerdict: "waiting",

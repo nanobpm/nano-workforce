@@ -331,3 +331,14 @@ test("landed-probe #2097: an unclassifiable status is quoted, and says whether t
   );
   assertEquals(unreadable.landedDetail, "the PR's comments could not be read; Mergify's merge-queue check could not be read");
 });
+
+test("landed-probe #2097: a PR an earlier extension saw queued stays seen, whatever this probe can read", async () => {
+  const unreadable: Parameters<typeof probe>[3] = async () => {
+    throw new Error("boom");
+  };
+  for (const [name, fetch] of [["unreadable PR", unreadable], ["no queue status", fake(base)]] as const) {
+    const later = await probe("a/b", 1, "", fetch, noComments, 1);
+    assertEquals([later.landedVerdict, later.landedQueueSeen, later.landedExtensions], ["waiting", true, 0], name);
+    assertEquals((await probe("a/b", 1, "", fetch, noComments, 0)).landedQueueSeen, false, name);
+  }
+});
