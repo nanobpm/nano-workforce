@@ -342,6 +342,7 @@ test("a sweep with an unreadable or missing row keeps the mirror and retries not
       "an incident without its instance": { incidents: [{ ...INC_A, processInstanceKey: undefined }, INC_B] },
       "an incident without its key": { incidents: [{ ...INC_A, incidentKey: null }, INC_B] },
       "an incident with an unreadable state": { incidents: [{ ...INC_A, state: 1 }, INC_B] },
+      "an incident with an unreadable time": { incidents: [{ ...INC_A, creationTime: 1 }, INC_B] },
       "a null incident row": { incidents: [null, INC_B] },
       "an instance the engine left out": { instances: without901 },
       "an instance with an unreadable caller": { instances: [...without901, { processInstanceKey: "901", parentProcessInstanceKey: {} }] },
@@ -360,6 +361,54 @@ test("a sweep with an unreadable or missing row keeps the mirror and retries not
     Object.assign(engine, whole, { incidents: [{ ...INC_A, state: "RESOLVED" }] });
     await poll(app);
     assert.deepEqual(await mirrored(), []);
+  });
+});
+
+// PR #2094 review: the oldest incident may be in what could not be read, so nothing is retried from the rest.
+test("a PR or delivery run with an incompletely read incident or child retries nothing", async () => {
+  await withEpic(async ({ app, resolved, retry }) => {
+    seedOwnRows(app);
+    const inner = globalThis.fetch;
+    let own: Record<string, unknown> = {};
+    let children: unknown[] = [];
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const filter = init?.body ? JSON.parse(String(init.body)).filter : undefined;
+      if (String(input).endsWith("/incidents/search") && filter?.processInstanceKey) return new Response(JSON.stringify(own[filter.processInstanceKey] ?? { items: [] }));
+      if (String(input).endsWith("/process-instances/search") && filter?.parentProcessInstanceKey) {
+        return new Response(JSON.stringify({ items: filter.processDefinitionId === "wait-probe" ? children : [] }));
+      }
+      return inner(input, init);
+    }) as typeof fetch;
+    try {
+      const delivery = String((await app.db.table<any>("delivery_graph_runs", "run_key").all())[0].process_key);
+      const pr = String((await app.db.table<any>("pull_requests", "pr_key").all())[0].process_key);
+      for (const child of [null, {}, { processInstanceKey: null }, { processInstanceKey: "" }, { processInstanceKey: {} }]) {
+        children = [child, { processInstanceKey: "902" }];
+        own = { "902": { items: [INC_B] } };
+        assert.equal((await retry(delivery)).status, 502, `child ${JSON.stringify(child)}`);
+      }
+      children = [];
+      const replies: Record<string, unknown> = {
+        "a null row": { items: [null, INC_B] },
+        "an unreadable state": { items: [{ ...INC_A, state: 1 }, INC_B] },
+        "an unreadable time": { items: [{ ...INC_A, creationTime: 1 }, INC_B] },
+        "no key": { items: [{ ...INC_A, incidentKey: null }, INC_B] },
+        "no list": {},
+        "a full page without a next cursor": { items: Array.from({ length: 100 }, (_, i) => ({ ...INC_B, incidentKey: `n${i}` })) },
+      };
+      for (const [name, reply] of Object.entries(replies)) {
+        own = { [delivery]: reply, [pr]: reply };
+        for (const key of [delivery, pr]) assert.equal((await retry(key)).status, 502, `${name}, ${key}`);
+      }
+      assert.deepEqual(resolved, []);
+      // Read whole, the oldest is retried.
+      children = [{ processInstanceKey: 901 }, { processInstanceKey: "902" }];
+      own = { "901": { items: [INC_A] }, "902": { items: [INC_B] } };
+      assert.equal((await retry(delivery)).status, 200);
+      assert.deepEqual(resolved, ["A"]);
+    } finally {
+      globalThis.fetch = inner;
+    }
   });
 });
 

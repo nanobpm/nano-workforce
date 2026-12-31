@@ -77,18 +77,23 @@ export async function searchToEnd(base: string, headers: EngineHeaderSource, pat
   return { items, complete: false };
 }
 
-const keyOf = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
+/** An engine key as a string, or `""` when it is missing or unreadable. */
+export const keyOf = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
 
 /** The incident row with string keys, `"inactive"` when the engine names another state, or null when the
- * row is unreadable: it may be an active incident, so the sweep that read it is incomplete. */
-function readIncident(raw: unknown): { incident: IncidentSearchItem & { incidentKey: string }; instance: string } | "inactive" | null {
+ * row is unreadable: it may be an active incident, so the read is incomplete. A row that names no instance
+ * is on `askedInstance`, when only that one was asked for. */
+function readIncident(raw: unknown, askedInstance: string): { incident: IncidentSearchItem & { incidentKey: string }; instance: string } | "inactive" | null {
   if (raw === null || typeof raw !== "object") return null;
   // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
   const row = raw as IncidentSearchItem;
   const state: unknown = row.state ?? "ACTIVE";
   if (typeof state !== "string") return null;
   if (state !== "ACTIVE") return "inactive";
-  const instance = keyOf(row.processInstanceKey);
+  // What orders the incidents: without it the oldest is unknown. (None at all is readable, and sorts last.)
+  const since: unknown = row.creationTime ?? "";
+  if (typeof since !== "string") return null;
+  const instance = keyOf(row.processInstanceKey ?? askedInstance);
   const incidentKey = keyOf(row.incidentKey);
   return instance && incidentKey ? { incident: { ...row, incidentKey }, instance } : null;
 }
@@ -100,20 +105,29 @@ function readParent(raw: object): string | null {
   return String(parent) === "-1" ? "" : String(parent);
 }
 
+/** The one reader of active incidents, engine-wide or of one instance. `complete` is false when the list was
+ * not read to its end or a row was unreadable: the oldest incident may be among what is missing. */
+export async function readActiveIncidents(base: string, headers: EngineHeaderSource, processInstanceKey?: string) {
+  const read = await searchToEnd(base, headers, "incidents", { ...(processInstanceKey === undefined ? {} : { processInstanceKey }), state: "ACTIVE" });
+  let complete = read.complete;
+  const incidents: { incident: IncidentSearchItem & { incidentKey: string }; instance: string }[] = [];
+  for (const raw of read.items) {
+    const row = readIncident(raw, processInstanceKey ?? "");
+    if (row === null) {
+      complete = false;
+      console.error("[poller] incidents search: unreadable incident row; keeping the last-known incidents");
+    } else if (row !== "inactive") incidents.push(row);
+  }
+  return { incidents, complete };
+}
+
 /** Every ACTIVE incident on the engine, each with its caller chain. `complete` is false when any read
  * failed, a row was unreadable, an instance was missing from its reply, or a guard was hit: a caller
  * must not conclude from it that an incident is gone, nor which incident of a run is the oldest. */
 export async function locateActiveIncidents(base: string, headers: EngineHeaderSource): Promise<{ located: LocatedIncident[]; complete: boolean }> {
-  const read = await searchToEnd(base, headers, "incidents", { state: "ACTIVE" });
+  const read = await readActiveIncidents(base, headers);
   let complete = read.complete;
-  const incidents = new Map<string, { incident: IncidentSearchItem; instance: string }>();
-  for (const raw of read.items) {
-    const row = readIncident(raw);
-    if (row === null) {
-      complete = false;
-      console.error("[poller] incidents search: unreadable incident row; keeping the last-known run incidents");
-    } else if (row !== "inactive") incidents.set(row.incident.incidentKey, row);
-  }
+  const incidents = new Map(read.incidents.map((row) => [row.incident.incidentKey, row]));
 
   // Resolve callers level by level, one batched read per level. Only an instance the engine reports as
   // a root ends its chain; one it leaves out has an unknown caller, so the result is incomplete.

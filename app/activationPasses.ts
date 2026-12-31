@@ -24,7 +24,7 @@ import { ageWaitingJobs } from "./priorityPasses.ts";
 import { prs, prsTracking, type TrackedPullRequest } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
-import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, type LocatedIncident, locateActiveIncidents, runIncidents, searchToEnd } from "./runIncidents.ts";
+import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, keyOf, type LocatedIncident, locateActiveIncidents, readActiveIncidents, runIncidents, searchToEnd } from "./runIncidents.ts";
 import { queuedSection, serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
@@ -568,30 +568,16 @@ export function oldestActiveIncident(items: IncidentSearchItem[] | undefined): I
 }
 
 /** Query the engine for the OLDEST ACTIVE incident on one process instance. Returns the incident,
- * `null` when the instance has no active incident, or `undefined` when the transport failed (the
- * caller keeps the last-known mirror and retries next pass — a failed query must never clear a real
- * incident nor invent one). */
+ * `null` when the instance has no active incident, or `undefined` when the read failed or was incomplete
+ * (the caller keeps the last-known mirror and retries next pass — such a read must never clear a real
+ * incident, nor name a newer one as the oldest). */
 export async function fetchActiveIncident(
   base: string,
   headers: EngineHeaderSource,
   processInstanceKey: string,
 ): Promise<IncidentSearchItem | null | undefined> {
-  try {
-    const res = await fetch(`${base}/incidents/search`, {
-      method: "POST",
-      headers: await resolveEngineHeaders(headers),
-      body: JSON.stringify({
-        filter: { processInstanceKey, state: "ACTIVE" },
-        page: { limit: 20 },
-      }),
-    });
-    if (!res.ok) return undefined; // engine unhappy → unknown, retry next pass
-    // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-    const body = (await res.json()) as { items?: IncidentSearchItem[] };
-    return oldestActiveIncident(body.items);
-  } catch {
-    return undefined;
-  }
+  const read = await readActiveIncidents(base, headers, processInstanceKey);
+  return read.complete ? oldestActiveIncident(read.incidents.map((r) => r.incident)) : undefined;
 }
 
 /** PR #1839 review: a delivery run's wait-node probe jobs run in CHILD `wait-probe` instances, so their
@@ -618,14 +604,16 @@ export async function fetchActiveDeliveryIncident(
 ): Promise<IncidentSearchItem | null | undefined> {
   const own = await fetchActiveIncident(base, headers, processInstanceKey);
   if (own === undefined) return undefined;
-  // Read EVERY active child: one missed would hide its incident and clear the mirror. Any failed page → unknown.
+  // Read EVERY active child: one missed would hide its incident and clear the mirror. Any failed page or unreadable row → unknown.
   const children: string[] = [];
   for (const processDefinitionId of DELIVERY_INCIDENT_CHILD_PROCESS_IDS) {
     const read = await searchToEnd(base, headers, "process-instances", { parentProcessInstanceKey: processInstanceKey, processDefinitionId, state: "ACTIVE" });
     if (!read.complete) return undefined;
     for (const item of read.items) {
-      const key = item !== null && typeof item === "object" && "processInstanceKey" in item ? item.processInstanceKey : undefined;
-      if (key != null && key !== "") children.push(String(key));
+      const key = keyOf(item !== null && typeof item === "object" && "processInstanceKey" in item ? item.processInstanceKey : undefined);
+      // An unreadable child may hold the oldest incident.
+      if (key === "") return undefined;
+      children.push(key);
     }
   }
   const found: IncidentSearchItem[] = own === null ? [] : [own];
