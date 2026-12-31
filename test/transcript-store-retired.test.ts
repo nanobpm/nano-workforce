@@ -1,6 +1,5 @@
 // #755 — the app neither reads nor writes the `agentic_transcript_*` tables, and the transcript-URL
-// scheme is gone. The tables (migration 024) still hold operators' data: only a later release may drop
-// them, once no supported node uses them. This guards the precondition for that drop.
+// scheme is gone. Migration 315 dropped the tables (#2087), so any use of them would fail at runtime.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";

@@ -11,9 +11,8 @@
 //
 // The relay is the LIVE overlay only. Past sessions and job history are read from the engine's
 // AgentInstance/AgentHistory (`../agent-history.ts`), so nothing here is persisted except the durable
-// worker attribution (`../correlation-store.ts`). The `agentic_transcript_*` tables of migration 024
-// are neither read nor written, and never swept: the rows an earlier release stored stay untouched
-// until a separate, maintainer-confirmed migration drops them (#755).
+// worker attribution (`../correlation-store.ts`). Migration 315 dropped the
+// `agentic_transcript_*` tables that migration 024 created (#2087).
 //
 // Invariants (ADR 0056): app-tier only, never the engine; the Camunda-8 job protocol (worker⇄engine)
 // is untouched — the agentic channel is the only new conversation; advisory semantics preserved (the

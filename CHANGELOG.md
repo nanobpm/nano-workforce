@@ -1,3 +1,9 @@
+## [0.366.2](https://github.com/nanobpm/nano-workforce/compare/v0.366.1...v0.366.2) (2026-12-31)
+
+### Code Refactoring
+
+* **agentic:** drop the retired agentic_transcript tables ([#2100](https://github.com/nanobpm/nano-workforce/issues/2100)) ([2299ed0](https://github.com/nanobpm/nano-workforce/commit/2299ed0568c8c7f6259a63700e4f07b800b85a57)), references [#755](https://github.com/nanobpm/nano-workforce/issues/755) [#2087](https://github.com/nanobpm/nano-workforce/issues/2087)
+
 ## [0.366.1](https://github.com/nanobpm/nano-workforce/compare/v0.366.0...v0.366.1) (2026-12-31)
 
 ### Bug Fixes
