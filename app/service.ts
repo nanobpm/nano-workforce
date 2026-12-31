@@ -18,6 +18,7 @@ import { pollDeferredRefresh } from "./deferredRefresh.ts";
 import { adoptSettleInstance, claimIssueSettle, ISSUE_DELIVERY_SETTLE_PROCESS_ID, installIssueSettle, listUnsettledMergedRuns, pollDeliveredIssueSettle, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "./deliveredIssue.ts";
 import { derivePlanDelivery, engineStagePlan, FEATURE_ACTIVE_STATUSES, PLAN_ACTIVE_STATUSES, PR_ACTIVE_STATUSES, pollDeliveryGraphPhase, pollDeliveryProposals, pollEpicPhase, pollFeatureDelivery, pollTasklessPlanTermination } from "./deliveryPasses.ts";
 import { fetchSubIssueKeys } from "./deliveryPrecheck.ts";
+import { settleEndedQueueEntries } from "./endedQueueEntries.ts";
 import { type EngineRest, engineHeaderSource } from "./engineAuth.ts";
 import { pollEscalationSteward, pollFrictionSweep, pollUserTasks } from "./escalationPasses.ts";
 import { featureEscalations, featureRuns, featureRunsTracking } from "./feature.ts";
@@ -287,6 +288,14 @@ async function pollOncePass(
       for (const key of healed) console.log(`[poller] ${key}: recorded merged but OPEN on GitHub -> merge retracted (#1222)`);
     } catch (err) {
       console.error(`[poller] false-merge heal: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // Issue #2099: a cancelled run's PR can still land or close, with no loop left to record it. Settle its
+    // queue entry so `pollRepoLocks` below can release the hold.
+    try {
+      const settled = await settleEndedQueueEntries(data, (repo, n) => lookupMissingPr(repo, n, token));
+      for (const key of settled) console.log(`[poller] ${key}: run ended and PR landed or closed -> queue entry settled (#2099)`);
+    } catch (err) {
+      console.error(`[poller] ended queue entries: ${err instanceof Error ? err.message : String(err)}`);
     }
     await withGithubStage("promotion", () => pollPromotion(data, engine, token));
     // #1279 review: a body refresh that exhausted its retries is retried here, independently of

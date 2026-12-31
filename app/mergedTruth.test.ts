@@ -190,6 +190,16 @@ test("#1222 review: throttled keys do not consume the per-pass cap (no starvatio
   assertEquals(seen, [2]);
 });
 
+test("#2099 review: due-again unreadable PRs never starve a later one past the per-pass cap", async () => {
+  const { data, raw } = freshData();
+  for (const n of [1, 2, 3]) seedFalselyMerged(raw, `o/r#${n}`);
+  const seen: number[] = [];
+  const opts = { lastChecked: new Map<string, number>(), recheckMs: 5000, retryMs: 1000, maxPerPass: 2 };
+  for (const nowMs of [10_000, 20_000, 30_000, 40_000]) await healFalseMerges(data, async (_r, n) => (seen.push(n), null), { ...opts, nowMs });
+  // Least recently checked first; PRs last read in the same pass keep key order.
+  assertEquals(seen, [1, 2, 3, 1, 2, 1, 3, 1]);
+});
+
 test("#1222: a real merge recorded concurrently with the GitHub read aborts the self-heal repair", async () => {
   const { data, raw } = freshData();
   seedFalselyMerged(raw, "o/r#1137", "converging");

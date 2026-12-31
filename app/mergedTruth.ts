@@ -19,6 +19,7 @@
 import type { DataLayer } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
 import type { PrState } from "./github.ts";
+import { dueLeastRecentlyChecked } from "./pollThrottle.ts";
 import { parsePr } from "./prParse.ts";
 import { serialTx } from "./serialTx.ts";
 
@@ -51,6 +52,12 @@ export async function recordMergeVerified(data: DataLayer, prKey: string, at: st
     // A concurrent confirmer won the race (PRIMARY KEY fence) — the verification exists either way.
     if (!isUniqueConstraintFence(err)) throw err;
   }
+}
+
+/** Has GitHub confirmed this PR merged ({@link recordMergeVerified})? A merge is final, so a verified PR
+ * can no longer sit in a landing queue, whatever its `merges` trail still shows (issue #2099). */
+export async function isMergeVerified(data: DataLayer, prKey: string): Promise<boolean> {
+  return (await data.table("pr_merge_verifications", "pr_key").find({ pr_key: prKey })).length > 0;
 }
 
 /** THE predicate: GitHub reports this PR as merged. `null` (unreadable) is never merged. */
@@ -176,7 +183,7 @@ export type PrLanding = "merged" | "open" | "closed" | "not_found" | null;
  * GitHub-confirmed merge is immutable, so it is recorded durably (`pr_merge_verifications`) and that PR
  * is never read again. Candidates are selected IN SQL excluding verified keys, so per-pass work is
  * bounded by the UNVERIFIED rows, not the whole merged history; throttled keys are skipped without
- * consuming the per-pass cap, so they never starve later candidates. `readState` MUST be deadline-bounded
+ * consuming the per-pass cap, and due keys go least recently checked first, so none starves a later one. `readState` MUST be deadline-bounded
  * (it is awaited by the poll loop); an unknown answer leaves the row alone. Returns the retracted keys. */
 export async function healFalseMerges(
   data: DataLayer,
@@ -200,11 +207,8 @@ export async function healFalseMerges(
   );
   const healed: string[] = [];
   let checked = 0;
-  for (const { pr_key } of rows) {
-    const key = String(pr_key);
+  for (const key of dueLeastRecentlyChecked(rows.map((r) => String(r.pr_key)), lastChecked, nowMs, recheckMs)) {
     if (checked >= maxPerPass) break;
-    const last = lastChecked.get(key);
-    if (last !== undefined && nowMs - last < recheckMs) continue;
     const parsed = parsePr(key);
     if (!parsed) continue;
     checked++;

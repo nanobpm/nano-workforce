@@ -10,7 +10,7 @@
 //     when it differs from the PR's newest row, so an identical re-park doesn't append a duplicate.
 import type { DataLayer } from "@nanobpm/urban";
 import { isUniqueConstraintFence } from "./dbFence.ts";
-import { recordMergeVerified } from "./mergedTruth.ts";
+import { isMergeVerified, recordMergeVerified } from "./mergedTruth.ts";
 
 export interface MergeAuditRow {
   pr_key: string;
@@ -227,7 +227,9 @@ export function queueEntryOutstanding(
  * entry): `true` armed, `false` verifiably not, `null` unknown. */
 export type NativeArmProbe = () => Promise<boolean | null>;
 
-/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger.
+/** Whether `prKey` may still sit in its external landing queue, per the `merges` ledger. A PR GitHub
+ * confirmed merged never does: `pr.mark-merged` records a queue landing as a verification, without a
+ * `merged` audit row (issue #2099).
  *
  * An EXPIRED native reservation (a crashed holder's lease) is never reclaimed on time alone (issue
  * #1140 operator decision): GitHub is asked first. Armed auto-merge or a merge-queue entry RENEWS the
@@ -241,6 +243,7 @@ export async function hasOutstandingQueueEntry(
 ): Promise<{ since?: string; generation: number } | null> {
   const merges = data.table("merges", "id");
   const rows = await merges.find({ pr_key: prKey });
+  if (outstandingQueueEntry(rows, nowMs, { reclaimExpired: false }) === null || (await isMergeVerified(data, prKey))) return null;
   const expired = rows.filter((r) => nativeReservationExpired(r, nowMs));
   if (expired.length === 0) return outstandingQueueEntry(rows, nowMs);
   const armed = probe ? await probe().catch(() => null) : null;

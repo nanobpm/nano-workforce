@@ -9,8 +9,13 @@ import { registerCanonicalProjections } from "@nanobpm/urban";
 import { memDataFor } from "../test/worldDb.ts";
 import { baseStatusFieldFor, engineBackedBindings, trackingTargetFor } from "./instanceTracking.ts";
 import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
+import { settleEndedQueueEntries } from "./endedQueueEntries.ts";
 import { FeatureStartRefusedError, startFeature } from "./feature.ts";
 import { submitPr } from "./prSubmit.ts";
+import { serialTx } from "./serialTx.ts";
+import { queuedPrKeys } from "./runLockLiveness.ts";
+import { healFalseMerges, type PrLanding, recordMergeVerified } from "./mergedTruth.ts";
+import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
 import { configureRepoLockWaitWarning, coalesceLockRows, implicitHolders, type RepoLockWaitWarning, releaseRepoLocksForProcess } from "./repoLockStore.ts";
 import {
   isLockFenced,
@@ -1715,3 +1720,202 @@ test("issue #1963: findTaggedInstances walks every instance page, reads one vari
   assert.ok(varQueries.every((q) => q.processInstanceKey !== undefined && !("value" in q)), "every variable read is keyed by instance and never filtered by value");
   assert.equal(await findTaggedInstances(make(true), { processDefinitionId: "merge-loop", startedAfterMs: null }, "prKey", "o/r#1"), undefined, "a non-advancing walk cannot prove absence");
 });
+
+// Issue #2099: a queue landing is recorded by `pr.mark-merged` (base row + merge verification) with no
+// `merged` row in `merges`, so the `queued` row read as outstanding forever and the merged run stayed a holder.
+function seedQueued(db: DatabaseSync, prKey: string, outcome = "queued") {
+  db.prepare(`INSERT INTO merges(pr_key,outcome,method,detail,at) VALUES(?,?,'queue','d',?)`).run(prKey, outcome, NOW);
+}
+function seedQueueLanded(db: DatabaseSync, prKey: string) {
+  seedPr(db, prKey, "merged");
+  db.prepare(`UPDATE pull_requests SET merged_at=? WHERE pr_key=?`).run(NOW, prKey);
+  seedQueued(db, prKey);
+}
+
+test("issue #2099: pr.mark-merged on a queue-landed PR releases its lock row and grants the exclusive waiter", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#50", "merging", "p50");
+  seedQueued(db, "o/r#50");
+  seedRun(db, "o/r#9", "running");
+  seedLock(db, "o/r", "o/r#50", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#9", "exclusive", "queued", "2");
+  const { engine, published } = fakeEngine();
+  const app = { data, engine, log: { info() {}, warn() {}, error() {} } };
+  const mark = makeMarkMerged(async () => true, {}, { closingIssues: async () => [] });
+  // biome-ignore lint/suspicious/noExplicitAny: minimal job/app doubles
+  await mark({ variables: { prKey: "o/r#50" } } as any, app as any);
+  assert.deepEqual(locks(db).map((l) => [l.run_key, l.state]), [["o/r#9", "held"]]);
+  assert.ok(published.some((m) => m.name === LOCK_GRANTED_MESSAGE && m.correlationKey === "o/r#9"));
+});
+
+test("issue #2099: the reconciler clears already leaked rows of queue-landed PRs, PR-keyed and feature-keyed", async () => {
+  const { data, db } = fresh();
+  for (const k of ["o/r#50", "o/r#51"]) seedQueueLanded(db, k);
+  seedRun(db, "o/r#5", "merged", "o/r#51");
+  seedLock(db, "o/r", "o/r#50", "shared", "held", "1");
+  seedLock(db, "o/r", "o/r#5", "shared", "held", "1");
+  const { engine } = fakeEngine();
+  // The landing is not verified against GitHub yet: kept.
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+  // The poller's existing verification pass confirms it; the next reconcile clears both.
+  await healFalseMerges(data, async () => "merged", { lastChecked: new Map() });
+  const released = (await reconcileRepoLocks(repoLockDeps(data, engine))).released.map((r) => r.runKey).sort();
+  assert.deepEqual(released, ["o/r#5", "o/r#50"]);
+});
+
+test("issue #2099: a queue-landed PR and its feature with no lock row are not implicit holders", async () => {
+  const { data, db } = fresh();
+  seedQueueLanded(db, "o/r#51");
+  seedRun(db, "o/r#5", "merged", "o/r#51");
+  assert.notDeepEqual(await implicitHolders(data, "o/r"), []);
+  await recordMergeVerified(data, "o/r#51", NOW);
+  assert.deepEqual(await implicitHolders(data, "o/r"), []);
+});
+
+test("issue #2099: startFeature re-runs an issue whose earlier PR landed through the queue", async () => {
+  const { data, db } = fresh();
+  seedQueueLanded(db, "o/r#88");
+  await recordMergeVerified(data, "o/r#88", NOW);
+  seedRun(db, "o/r#4", "merged", "o/r#88");
+  db.prepare(`UPDATE feature_runs SET process_key='9301' WHERE feature_key='o/r#4'`).run();
+  seedLock(db, "o/r", "o/r#4", "shared", "held", "1");
+  // An operator's release left the PR's own row as a tombstone (the reported state).
+  seedLock(db, "o/r", "o/r#88", "shared", "released", "1");
+  await withHermeticGithub(() => startFeature(data, restartEngine("9302"), RESTART_ISSUE, "main", false, false).then(() => {}));
+  const run = db.prepare(`SELECT process_key FROM feature_runs WHERE feature_key='o/r#4'`).get() as { process_key: string };
+  assert.equal(run.process_key, "9302");
+});
+
+test("issue #2099: a verified merge never releases a run whose loop is still active", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#50", "merging", "p50");
+  seedQueued(db, "o/r#50");
+  db.prepare(`INSERT INTO merges(pr_key,outcome,method,detail,at) VALUES('o/r#50','merged','queue','d',?)`).run(NOW);
+  await recordMergeVerified(data, "o/r#50", NOW);
+  seedLock(db, "o/r", "o/r#50", "shared", "held", "1");
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+});
+
+test("issue #2099: a cancelled run's queue entry is settled from GitHub: merged or closed releases, open or unknown keeps", async () => {
+  const { data, db } = fresh();
+  const landing = { 60: "merged", 61: "closed", 62: "open", 63: null } as const;
+  for (const n of [60, 61, 62, 63]) {
+    seedPr(db, `o/r#${n}`, "abandoned");
+    seedQueued(db, `o/r#${n}`);
+    seedLock(db, "o/r", `o/r#${n}`, "shared", "held", "1");
+  }
+  // An active loop owns its own entry: never read here.
+  seedPr(db, "o/r#64", "queued", "p64");
+  seedQueued(db, "o/r#64");
+  const reads: number[] = [];
+  const read = async (_repo: string, n: number) => {
+    reads.push(n);
+    return landing[n as keyof typeof landing];
+  };
+  const lastChecked = new Map<string, number>();
+  assert.deepEqual(await settleEndedQueueEntries(data, read, { lastChecked, nowMs: 1000 }), ["o/r#60", "o/r#61"]);
+  assert.deepEqual(reads, [60, 61, 62, 63]);
+  const { engine } = fakeEngine();
+  const released = (await reconcileRepoLocks(repoLockDeps(data, engine))).released.map((r) => r.runKey).sort();
+  assert.deepEqual(released, ["o/r#60", "o/r#61"]);
+  // Throttled: the unsettled ones are not re-read straight away, but are later.
+  await settleEndedQueueEntries(data, read, { lastChecked, nowMs: 2000 });
+  assert.equal(reads.length, 4);
+  await settleEndedQueueEntries(data, read, { lastChecked, nowMs: 1000 + 3600_000 });
+  assert.deepEqual(reads.slice(4), [62, 63]);
+});
+
+test("issue #2099: settling a closed PR never clears an enqueue recorded during the GitHub read", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#61", "abandoned");
+  seedQueued(db, "o/r#61");
+  seedLock(db, "o/r", "o/r#61", "shared", "held", "1");
+  await settleEndedQueueEntries(data, async () => (seedQueued(db, "o/r#61"), "closed"), { lastChecked: new Map() });
+  const { engine } = fakeEngine();
+  assert.deepEqual((await reconcileRepoLocks(repoLockDeps(data, engine))).released, []);
+});
+
+test("issue #2099: more candidates than the per-pass cap never starve a later PR", async () => {
+  const { data, db } = fresh();
+  for (const n of [70, 71, 72]) {
+    seedPr(db, `o/r#${n}`, "abandoned");
+    seedQueued(db, `o/r#${n}`);
+  }
+  const reads: number[] = [];
+  const read = async (_repo: string, n: number): Promise<PrLanding> => {
+    reads.push(n);
+    return n === 72 ? "merged" : "open";
+  };
+  const opts = { lastChecked: new Map<string, number>(), recheckMs: 1000, maxPerPass: 2 };
+  // Every pass runs after the recheck window, so the earlier, still-open PRs are due again each time.
+  assert.deepEqual(await settleEndedQueueEntries(data, read, { ...opts, nowMs: 10_000 }), []);
+  assert.deepEqual(await settleEndedQueueEntries(data, read, { ...opts, nowMs: 20_000 }), ["o/r#72"]);
+  await settleEndedQueueEntries(data, read, { ...opts, nowMs: 30_000 });
+  // Never-checked first, then least recently checked.
+  assert.deepEqual(reads, [70, 71, 72, 70, 71, 70]);
+});
+
+/** Another handler's transaction on the shared connection, suspended after `body` until `rollback()`. */
+function suspendedTx(data: DataLayer, body: () => void) {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const done = serialTx(data.open(), async () => {
+    body();
+    await gate;
+    throw new Error("rolled back");
+  }).catch(() => undefined);
+  return { rollback: () => (release(), done) };
+}
+const nextTick = () => new Promise<void>((r) => setImmediate(r));
+
+test("issue #2099: a rolled-back enqueue's reused id never lets a stale close clear the newer enqueue", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#61", "abandoned");
+  seedQueued(db, "o/r#61");
+  const maxId = () => (db.prepare(`SELECT MAX(id) AS id FROM merges`).get() as { id: number }).id;
+  let uncommitted = 0;
+  const other = suspendedTx(data, () => {
+    seedQueued(db, "o/r#61");
+    uncommitted = maxId();
+  });
+  await nextTick();
+  const settling = settleEndedQueueEntries(
+    data,
+    async () => {
+      await other.rollback();
+      seedQueued(db, "o/r#61");
+      assert.equal(maxId(), uncommitted, "the new enqueue reuses the rolled-back id");
+      return "closed";
+    },
+    { lastChecked: new Map() },
+  );
+  await nextTick();
+  await other.rollback();
+  await settling;
+  assert.deepEqual([...(await queuedPrKeys(data, ["o/r#61"]))], ["o/r#61"]);
+});
+
+for (const landing of ["merged", "closed"] as const) {
+  test(`issue #2099: settling a ${landing} PR is never rolled back with another handler's transaction`, async () => {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#61", "abandoned");
+    seedQueued(db, "o/r#61");
+    let other: ReturnType<typeof suspendedTx> | undefined;
+    const settling = settleEndedQueueEntries(
+      data,
+      async () => {
+        other = suspendedTx(data, () => {});
+        await nextTick();
+        return landing;
+      },
+      { lastChecked: new Map() },
+    );
+    while (other === undefined) await nextTick();
+    await nextTick();
+    await nextTick();
+    await other.rollback();
+    assert.deepEqual(await settling, ["o/r#61"]);
+    assert.deepEqual([...(await queuedPrKeys(data, ["o/r#61"]))], []);
+  });
+}
