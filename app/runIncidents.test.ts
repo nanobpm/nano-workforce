@@ -215,3 +215,101 @@ test("epic runs: oldest incident wins, an incomplete sweep keeps the mirror, res
     }
   });
 });
+
+/** A tracked epic run (instance 900, which called 901 and 902) against a stubbed engine the body reshapes. */
+async function withEpic(body: (h: {
+  app: TestApp;
+  engine: { incidents: unknown[]; instances: unknown[]; failPage: number | null };
+  resolved: string[];
+  mirrored: () => Promise<string[]>;
+  retry: (key: string) => Promise<{ status: number; body: any }>;
+}) => Promise<void>): Promise<void> {
+  await withApp(async (app) => {
+    app.db.source().db.run(
+      "INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('owner/repo#9','owner/repo',9,'https://github.com/owner/repo/issues/9','dispatched','900','2026-01-01','2026-01-01')",
+      [],
+    );
+    const engine: { incidents: unknown[]; instances: unknown[]; failPage: number | null } = {
+      incidents: [INC_A, INC_B],
+      instances: [{ processInstanceKey: "900", parentProcessInstanceKey: null }, { processInstanceKey: "901", parentProcessInstanceKey: "900" }, { processInstanceKey: "902", parentProcessInstanceKey: "900" }],
+      failPage: null,
+    };
+    const resolved: string[] = [];
+    const restore = installEngineRest((path, req) => {
+      const { from = 0, limit = 100 } = req.page ?? {};
+      if (path === "incidents/search") return engine.failPage === from / limit ? { status: 503 } : { body: { items: engine.incidents.slice(from, from + limit) } };
+      if (path === "process-instances/search") {
+        const keys: string[] = req.filter.processInstanceKey.$in;
+        return { body: { items: engine.instances.filter((i: any) => keys.includes(String(i?.processInstanceKey))) } };
+      }
+      const key = /^incidents\/([^/]+)\/resolution$/.exec(path)?.[1];
+      if (key) {
+        resolved.push(key);
+        engine.incidents = engine.incidents.filter((i: any) => i?.incidentKey !== key);
+      }
+      return { status: 204 };
+    });
+    try {
+      await body({
+        app,
+        engine,
+        resolved,
+        mirrored: async () => (await runIncidents(app.db).all()).map((r) => r.incident_key),
+        retry: (key) => call(app, "retryIncident", { body: { processInstanceKey: key } }),
+      });
+    } finally {
+      restore();
+    }
+  });
+}
+const INC_A = { incidentKey: "A", processInstanceKey: "901", state: "ACTIVE", creationTime: "2026-02-01" };
+const INC_B = { incidentKey: "B", processInstanceKey: "902", state: "ACTIVE", creationTime: "2026-02-02" };
+
+// PR #2094 review: anything the engine left out or garbled is unknown, never proof an incident is gone.
+test("a sweep with an unreadable or missing row keeps the mirror and retries nothing", async () => {
+  await withEpic(async ({ app, engine, resolved, mirrored, retry }) => {
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+    const whole = { ...engine };
+    const without901 = whole.instances.filter((i: any) => i.processInstanceKey !== "901");
+    const cases: Record<string, Partial<typeof engine>> = {
+      "an incident without its instance": { incidents: [{ ...INC_A, processInstanceKey: undefined }, INC_B] },
+      "an incident without its key": { incidents: [{ ...INC_A, incidentKey: null }, INC_B] },
+      "an incident with an unreadable state": { incidents: [{ ...INC_A, state: 1 }, INC_B] },
+      "a null incident row": { incidents: [null, INC_B] },
+      "an instance the engine left out": { instances: without901 },
+      "an instance with an unreadable caller": { instances: [...without901, { processInstanceKey: "901", parentProcessInstanceKey: {} }] },
+      "a failed later page": { incidents: [INC_B, ...Array.from({ length: 99 }, (_, i) => ({ ...INC_B, incidentKey: `n${i}` })), INC_A], failPage: 1 },
+    };
+    for (const [name, change] of Object.entries(cases)) {
+      Object.assign(engine, whole, change);
+      await poll(app);
+      assert.deepEqual(await mirrored(), ["A"], name);
+      assert.equal((await retry("900")).status, 502, name);
+      assert.equal((await retry("902")).status, 502, name);
+      assert.deepEqual(resolved, [], name);
+      assert.deepEqual(await mirrored(), ["A"], name);
+    }
+    // An incident the engine reports in another state IS gone.
+    Object.assign(engine, whole, { incidents: [{ ...INC_A, state: "RESOLVED" }] });
+    await poll(app);
+    assert.deepEqual(await mirrored(), []);
+  });
+});
+
+test("retrying one of a run's incidents leaves the run showing the oldest one still active", async () => {
+  // By the sibling's key: the shown incident A stays.
+  await withEpic(async ({ app, resolved, mirrored, retry }) => {
+    await poll(app);
+    assert.equal((await retry("902")).body.incidentKey, "B");
+    assert.deepEqual([resolved, await mirrored()], [["B"], ["A"]]);
+    assert.equal((await retry("901")).status, 200);
+    assert.deepEqual([resolved, await mirrored()], [["B", "A"], []]);
+  });
+  // By the run's key: A goes, B is still active and takes its place.
+  await withEpic(async ({ app, resolved, mirrored, retry }) => {
+    await poll(app);
+    assert.equal((await retry("900")).body.incidentKey, "A");
+    assert.deepEqual([resolved, await mirrored()], [["A"], ["B"]]);
+  });
+});

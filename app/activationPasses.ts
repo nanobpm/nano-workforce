@@ -23,7 +23,7 @@ import { ageWaitingJobs } from "./priorityPasses.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
-import { anyRunCanHoldIncident, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
+import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
 import { serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
@@ -703,28 +703,37 @@ export async function pollIncidentsImpl(
 async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
   const { located, complete } = (await anyRunCanHoldIncident(data)) ? await locateActiveIncidents(base, headers) : { located: [], complete: true };
   const found = await incidentsByRun(data, located);
-  const table = runIncidents(data);
-  const mirrored = new Map((await table.all()).map((r) => [r.process_key, r]));
+  const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
   for (const [processKey, { kind, incidents }] of found) {
-    const active = oldestActiveIncident(incidents);
-    if (!active?.incidentKey) continue;
-    const row = mirrored.get(processKey);
-    if (!row) {
-      await table.insert({
-        process_key: processKey,
-        kind,
-        incident_key: active.incidentKey,
-        incident_type: active.errorType ?? null,
-        incident_message: active.errorMessage ?? null,
-        incident_since: active.creationTime ?? null,
-        updated_at: now(),
-      });
-    } else if (complete) {
-      await writeIncidentMirror(row, active, ({ incident_key, ...patch }) => table.update(processKey, { ...patch, incident_key: incident_key ?? row.incident_key }));
-    }
+    if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents);
   }
   if (!complete) return;
-  for (const processKey of mirrored.keys()) if (!found.has(processKey)) await table.delete(processKey);
+  for (const processKey of mirrored) if (!found.has(processKey)) await runIncidents(data).delete(processKey);
+}
+
+/** Make a run's `run_incidents` row show the oldest of `incidents`, which must be ALL the run's active
+ * ones; none removes the row. The one writer the poll and the retry door share. */
+export async function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
+  const table = runIncidents(data);
+  const active = oldestActiveIncident(incidents);
+  if (!active?.incidentKey) {
+    await table.delete(processKey);
+    return;
+  }
+  const row = await table.get(processKey);
+  if (row) {
+    await writeIncidentMirror(row, active, ({ incident_key, ...patch }) => table.update(processKey, { ...patch, incident_key: incident_key ?? row.incident_key }));
+    return;
+  }
+  await table.insert({
+    process_key: processKey,
+    kind,
+    incident_key: active.incidentKey,
+    incident_type: active.errorType ?? null,
+    incident_message: active.errorMessage ?? null,
+    incident_since: active.creationTime ?? null,
+    updated_at: now(),
+  });
 }
 
 /** The PR half of {@link pollIncidentsImpl}: mirror the oldest ACTIVE incident of each live PR

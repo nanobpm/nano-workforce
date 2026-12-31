@@ -8021,7 +8021,7 @@ paths:
               $ref: "#/components/schemas/RetryIncidentIntent"
       responses:
         "200":
-          description: The incident was resolved (the failed job was given a retry first) and the record row's incident mirror cleared — the `/status` row leaves `incident` immediately.
+          description: The incident was resolved (the failed job was given a retry first) and the record row's incident mirror cleared — the `/status` row leaves `incident` immediately, unless a feature or epic run has another ACTIVE incident, which it then shows.
           content:
             application/json:
               schema:

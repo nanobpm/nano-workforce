@@ -53,8 +53,30 @@ async function search(base: string, headers: EngineHeaderSource, path: string, b
 
 const keyOf = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? String(v) : "");
 
+/** The incident row with string keys, `"inactive"` when the engine names another state, or null when the
+ * row is unreadable: it may be an active incident, so the sweep that read it is incomplete. */
+function readIncident(raw: unknown): { incident: IncidentSearchItem & { incidentKey: string }; instance: string } | "inactive" | null {
+  if (raw === null || typeof raw !== "object") return null;
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const row = raw as IncidentSearchItem;
+  const state: unknown = row.state ?? "ACTIVE";
+  if (typeof state !== "string") return null;
+  if (state !== "ACTIVE") return "inactive";
+  const instance = keyOf(row.processInstanceKey);
+  const incidentKey = keyOf(row.incidentKey);
+  return instance && incidentKey ? { incident: { ...row, incidentKey }, instance } : null;
+}
+
+/** The caller an instance row names: `""` for a root (no parent, or the engine's `-1`), null when unreadable. */
+function readParent(raw: object): string | null {
+  const parent = "parentProcessInstanceKey" in raw ? (raw.parentProcessInstanceKey ?? "") : "";
+  if (typeof parent !== "string" && typeof parent !== "number") return null;
+  return String(parent) === "-1" ? "" : String(parent);
+}
+
 /** Every ACTIVE incident on the engine, each with its caller chain. `complete` is false when any read
- * failed or a guard was hit: a caller must not conclude from it that an incident is gone. */
+ * failed, a row was unreadable, an instance was missing from its reply, or a guard was hit: a caller
+ * must not conclude from it that an incident is gone, nor which incident of a run is the oldest. */
 export async function locateActiveIncidents(base: string, headers: EngineHeaderSource): Promise<{ located: LocatedIncident[]; complete: boolean }> {
   let complete = true;
   const incidents = new Map<string, { incident: IncidentSearchItem; instance: string }>();
@@ -69,17 +91,17 @@ export async function locateActiveIncidents(base: string, headers: EngineHeaderS
       break;
     }
     for (const raw of items) {
-      // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
-      const incident = raw as IncidentSearchItem;
-      const instance = keyOf(incident.processInstanceKey);
-      const key = keyOf(incident.incidentKey);
-      if (key && instance && (incident.state ?? "ACTIVE") === "ACTIVE") incidents.set(key, { incident, instance });
+      const read = readIncident(raw);
+      if (read === null) {
+        complete = false;
+        console.error("[poller] incidents search: unreadable incident row; keeping the last-known run incidents");
+      } else if (read !== "inactive") incidents.set(read.incident.incidentKey, read);
     }
     if (items.length < PAGE) break;
   }
 
-  // Resolve callers level by level, one batched read per level. An instance the engine answers without
-  // ends its chain there; only a FAILED read makes the result incomplete.
+  // Resolve callers level by level, one batched read per level. Only an instance the engine reports as
+  // a root ends its chain; one it leaves out has an unknown caller, so the result is incomplete.
   const parents = new Map<string, string>();
   const asked = new Set<string>();
   let level = [...new Set([...incidents.values()].map((i) => i.instance))];
@@ -97,13 +119,18 @@ export async function locateActiveIncidents(base: string, headers: EngineHeaderS
         complete = false;
         continue;
       }
+      const unanswered = new Set(keys);
       for (const raw of items) {
         if (raw === null || typeof raw !== "object") continue;
         const child = keyOf("processInstanceKey" in raw ? raw.processInstanceKey : undefined);
-        const parent = keyOf("parentProcessInstanceKey" in raw ? raw.parentProcessInstanceKey : undefined);
-        if (!asked.has(child) || !parent) continue;
+        const parent = readParent(raw);
+        if (parent === null || !unanswered.delete(child) || !parent) continue;
         parents.set(child, parent);
         if (!asked.has(parent)) next.add(parent);
+      }
+      if (unanswered.size > 0) {
+        complete = false;
+        console.error(`[poller] process-instances search: no readable row for ${[...unanswered].join(", ")}; keeping the last-known run incidents`);
       }
     }
     level = [...next];
