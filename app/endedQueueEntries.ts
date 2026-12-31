@@ -11,6 +11,7 @@ import { type PrLanding, recordMergeVerified } from "./mergedTruth.ts";
 import { dueLeastRecentlyChecked } from "./pollThrottle.ts";
 import { parsePr } from "./prParse.ts";
 import { queuedPrKeys } from "./runLockLiveness.ts";
+import { serialSection } from "./serialTx.ts";
 
 /** Per-process throttle for {@link settleEndedQueueEntries}. */
 const settleLastChecked = new Map<string, number>();
@@ -18,7 +19,10 @@ const settleLastChecked = new Map<string, number>();
 /** Settle ended runs' outstanding queue entries. PRs recorded `merged` are left to `healFalseMerges`,
  *  which verifies them. Each PR is read at most once per `recheckMs`, and at most `maxPerPass` per pass,
  *  least recently read first, so PRs that stay open never starve a later one.
- *  `readState` must be deadline-bounded: the poll loop awaits it. Returns the settled PR keys. */
+ *  Every database step runs in its own `serialSection`, so it reads only committed rows (a rolled-back
+ *  enqueue's id can be reused) and its writes never roll back with another handler's transaction.
+ *  `readState` runs outside them and must be deadline-bounded: the poll loop awaits it. Returns the
+ *  settled PR keys. */
 export async function settleEndedQueueEntries(
   data: DataLayer,
   readState: (repo: string, number: number) => Promise<PrLanding>,
@@ -30,13 +34,15 @@ export async function settleEndedQueueEntries(
   const maxPerPass = opts.maxPerPass ?? 10;
   const view = trackingTargetFor("pull_requests");
   const notEnded = [...activeStatusesFor("pull_requests"), "merged"];
-  const ended = await data.open().query<{ pr_key: string }>(
-    `SELECT p."pr_key" FROM "${view.view}" p WHERE p."${view.statusColumn}" NOT IN (${notEnded.map(() => "?").join(",")})
-       AND EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = p."pr_key" AND m."outcome" IN ('queued','enqueue-posted'))
-     ORDER BY p."pr_key"`,
-    notEnded,
-  );
-  const outstanding = await queuedPrKeys(data, ended.map((r) => r.pr_key), nowMs);
+  const outstanding = await serialSection(async () => {
+    const ended = await data.open().query<{ pr_key: string }>(
+      `SELECT p."pr_key" FROM "${view.view}" p WHERE p."${view.statusColumn}" NOT IN (${notEnded.map(() => "?").join(",")})
+         AND EXISTS (SELECT 1 FROM "merges" m WHERE m."pr_key" = p."pr_key" AND m."outcome" IN ('queued','enqueue-posted'))
+       ORDER BY p."pr_key"`,
+      notEnded,
+    );
+    return queuedPrKeys(data, ended.map((r) => r.pr_key), nowMs);
+  });
   const settled: string[] = [];
   let checked = 0;
   for (const prKey of dueLeastRecentlyChecked(outstanding, lastChecked, nowMs, recheckMs)) {
@@ -46,12 +52,14 @@ export async function settleEndedQueueEntries(
     checked++;
     lastChecked.set(prKey, nowMs);
     // Read BEFORE GitHub, so a re-enqueue racing the read is never cleared (issue #1246).
-    const entry = outstandingQueueEntry(await data.table("merges", "id").find({ pr_key: prKey }), nowMs, { reclaimExpired: false });
+    const rows = await serialSection(() => data.table("merges", "id").find({ pr_key: prKey }));
+    const entry = outstandingQueueEntry(rows, nowMs, { reclaimExpired: false });
     if (entry === null) continue;
     const state = await readState(pr.repo, pr.number).catch(() => null);
     const at = new Date(nowMs).toISOString();
-    if (state === "merged") await recordMergeVerified(data, prKey, at);
-    else if (state === "closed") await recordDequeued(data, prKey, "PR closed unmerged after its run ended", at, entry.generation);
+    if (state === "merged") await serialSection(() => recordMergeVerified(data, prKey, at));
+    else if (state === "closed")
+      await serialSection(() => recordDequeued(data, prKey, "PR closed unmerged after its run ended", at, entry.generation));
     else continue;
     lastChecked.delete(prKey);
     settled.push(prKey);

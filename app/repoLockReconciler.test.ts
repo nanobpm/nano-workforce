@@ -12,6 +12,8 @@ import { pullRequestTrackingReadModel } from "./prTrackingReadModel.ts";
 import { settleEndedQueueEntries } from "./endedQueueEntries.ts";
 import { FeatureStartRefusedError, startFeature } from "./feature.ts";
 import { submitPr } from "./prSubmit.ts";
+import { serialTx } from "./serialTx.ts";
+import { queuedPrKeys } from "./runLockLiveness.ts";
 import { healFalseMerges, type PrLanding, recordMergeVerified } from "./mergedTruth.ts";
 import { makeHandler as makeMarkMerged } from "../workers/mark-merged/worker.ts";
 import { configureRepoLockWaitWarning, coalesceLockRows, implicitHolders, type RepoLockWaitWarning, releaseRepoLocksForProcess } from "./repoLockStore.ts";
@@ -1853,3 +1855,67 @@ test("issue #2099: more candidates than the per-pass cap never starve a later PR
   // Never-checked first, then least recently checked.
   assert.deepEqual(reads, [70, 71, 72, 70, 71, 70]);
 });
+
+/** Another handler's transaction on the shared connection, suspended after `body` until `rollback()`. */
+function suspendedTx(data: DataLayer, body: () => void) {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  const done = serialTx(data.open(), async () => {
+    body();
+    await gate;
+    throw new Error("rolled back");
+  }).catch(() => undefined);
+  return { rollback: () => (release(), done) };
+}
+const nextTick = () => new Promise<void>((r) => setImmediate(r));
+
+test("issue #2099: a rolled-back enqueue's reused id never lets a stale close clear the newer enqueue", async () => {
+  const { data, db } = fresh();
+  seedPr(db, "o/r#61", "abandoned");
+  seedQueued(db, "o/r#61");
+  const maxId = () => (db.prepare(`SELECT MAX(id) AS id FROM merges`).get() as { id: number }).id;
+  let uncommitted = 0;
+  const other = suspendedTx(data, () => {
+    seedQueued(db, "o/r#61");
+    uncommitted = maxId();
+  });
+  await nextTick();
+  const settling = settleEndedQueueEntries(
+    data,
+    async () => {
+      await other.rollback();
+      seedQueued(db, "o/r#61");
+      assert.equal(maxId(), uncommitted, "the new enqueue reuses the rolled-back id");
+      return "closed";
+    },
+    { lastChecked: new Map() },
+  );
+  await nextTick();
+  await other.rollback();
+  await settling;
+  assert.deepEqual([...(await queuedPrKeys(data, ["o/r#61"]))], ["o/r#61"]);
+});
+
+for (const landing of ["merged", "closed"] as const) {
+  test(`issue #2099: settling a ${landing} PR is never rolled back with another handler's transaction`, async () => {
+    const { data, db } = fresh();
+    seedPr(db, "o/r#61", "abandoned");
+    seedQueued(db, "o/r#61");
+    let other: ReturnType<typeof suspendedTx> | undefined;
+    const settling = settleEndedQueueEntries(
+      data,
+      async () => {
+        other = suspendedTx(data, () => {});
+        await nextTick();
+        return landing;
+      },
+      { lastChecked: new Map() },
+    );
+    while (other === undefined) await nextTick();
+    await nextTick();
+    await nextTick();
+    await other.rollback();
+    assert.deepEqual(await settling, ["o/r#61"]);
+    assert.deepEqual([...(await queuedPrKeys(data, ["o/r#61"]))], []);
+  });
+}
