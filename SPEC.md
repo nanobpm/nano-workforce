@@ -329,14 +329,11 @@ Notes:
     `owner/beta#12`, and a bare `#12` are distinct, so an acknowledgement of one repo
     cannot licence closing a same-numbered issue in another. A part-scoped brief must
     instead reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave
-    it open. A pronoun (`closes it`) counts only when an issue reference is its nearby
-    antecedent and the closer is not some other thing (`Escape closes it`). An instruction
-    to use no closing keyword cancels an unnumbered close; one that names issues (`no
-    closing keyword for #13`) cancels it only for those (#2086). Only a clause that is
-    itself such an instruction about the agent's PR counts (`KEYWORD_PROHIBITION`), and
-    what introduces, encloses and follows it must be recognised too (`OWN_CONTEXT`,
-    `PROHIBITION_END`); a fixture, a statement of fact, a double negative or an
-    unrecognised wording leaves the close active. The error quotes the matched phrase.
+    it open. A pronoun (`closes it`) counts only when an issue reference is in the same
+    sentence or the one directly before, and the close is an imperative or its subject is a
+    PR, commit or branch (`Escape closes it` does not count). This is a heuristic that can
+    misread in both directions: a false rejection costs one planner revision, and
+    `scope-classify` below catches a miss (#2086). The error quotes the matched phrase.
   - **Convergence-time (semantic, `scope-classify`).** After the comment-gate passes,
     the `Scope classifier` (`resources/prompts/scope-classify.md`) reads each closed
     issue's stated scope and blocks (`scopeBlocked = true`, routing to a human) when

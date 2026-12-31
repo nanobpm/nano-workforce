@@ -633,9 +633,8 @@ function issueRefsIn(text: string): string[] {
  * identity keys (see `issueKey`). A numbered target (`closes #N`, `fixes owner/repo#N`, `resolves
  * <url>/.../issues/N`, or the `issue #N` / `GitHub issue #N` noun-phrase form) yields its key; a pronoun
  * target (`closes it` / `close the issue`) can't name an issue, so it is reported via `pronoun` and the
- * caller falls back to "the sole issue referenced". `it`/`them` counts only when an issue reference is its
- * nearby antecedent (`pronounMeansIssue`), and no unnumbered close counts in a prompt that forbids closing
- * keywords (`closingKeywordForbidden`, issue #2086). This is the SINGLE authoritative closing grammar —
+ * caller falls back to "the sole issue referenced". `it`/`them` counts only when it seems to refer to an
+ * issue (`pronounCloseReader`, a heuristic, issue #2086). This is the SINGLE authoritative closing grammar —
  * both "is there a close?" (detection) and "which issue?" (targeting) derive from it, with no separate
  * pre-filter to drift from (issue #858 round-16 review removed the duplicate `CLOSING_ACTION_PATTERN`).
  * It recognises the verb+object forms (`close/closes/closed`, `fix/fixes/fixed`,
@@ -754,10 +753,10 @@ function issueRefKey(ref: string | undefined): string | null {
  * pronoun close (`… #12 and close it`) resolves to the prompt's sole referenced issue. Empty when the
  * prompt closes no numbered issue, or a bare `#N` has no repository to resolve against. */
 export function closingIssuesOf(prompt: string, defaultRepo: string | null | undefined): { repo: string; number: number }[] {
-  const { numbered, pronoun, forbidden } = closingTargets(prompt);
+  const { numbered, pronoun } = closingTargets(prompt);
   // A pronoun close names no issue itself: resolve it against the SOLE issue the prompt references — the
   // same resolution the full-scope validator licenses it under (PR #1792 review).
-  const distinct = [...new Set(issueRefsIn(prompt))].filter((key) => !forbidden.has(key));
+  const distinct = [...new Set(issueRefsIn(prompt))];
   const keys = numbered.length > 0 ? numbered : pronoun && distinct.length === 1 ? distinct : [];
   const out: { repo: string; number: number }[] = [];
   const seen = new Set<string>();
@@ -779,405 +778,35 @@ export function closingIssueOf(prompt: string, defaultRepo: string | null | unde
   return closingIssuesOf(prompt, defaultRepo)[0] ?? null;
 }
 
-/** How far back (characters) a pronoun close may look for the issue it refers to. */
-const ANTECEDENT_WINDOW = 240;
-const UI_NOUN_SRC =
-  "previews?|panels?|buttons?|modals?|dialogs?|drawers?|menus?|popovers?|pop-?ups?|tooltips?|banners?|toasts?|cards?|tabs?|pages?|views?|screens?|lists?|rows?|pickers?|widgets?|overlays?|sidebars?";
-/** A delivery noun followed by one of these only modifies it: `a PR preview`, `the issue details panel`. */
-const NOT_UI_MODIFIER = String.raw`(?!(?:[\s-]+[\w-]+)?[\s-]+(?:${UI_NOUN_SRC})\b)`;
-/** What can close an issue: the closer in `open a PR that closes it`. */
-const CLOSER_NOUN_SRC =
-  "prs?|pull[\\s-]+requests?|branch(?:es)?|commits?|changes?|patch|merg(?:e|ing)|slices?|parts?|portion|work|tasks?|descriptions?|body";
-const CLOSER_NOUN = new RegExp(String.raw`\b(?:${CLOSER_NOUN_SRC})\b${NOT_UI_MODIFIER}`, "i");
-/** What else can close an issue as the subject of the verb: whoever does the work, or finishing it. */
-const DELIVERER = new RegExp(
-  String.raw`\b(?:you|we|i|agents?|implement(?:er|ation|ing)s?|authors?|maintainers?|fix(?:es)?|solution|refactor(?:ing)?|migration|rewrite|deliver(?:y|ing|ables?)|merged|land(?:ing|ed)|ship(?:ping|ped)|complet(?:ing|ion)|finishing|criteri(?:on|a))\b${NOT_UI_MODIFIER}`,
-  "i",
-);
-/** Delivery vocabulary: nouns that sit between an issue and its pronoun close without being a competing
- * referent (`#12 and open a PR that closes it`, `another slice owns #12; implement part and close it`). */
-const DELIVERY_NOUN = new RegExp(
-  String.raw`\b(?:${CLOSER_NOUN_SRC}|issues?|tickets?|epic|scope|half|remainder|rest|criteri(?:on|a)|checkbox(?:es)?|tests?|docs)\b${NOT_UI_MODIFIER}`,
-  "i",
-);
-/** A noun phrase led by a determiner. The phrase is captured in a lookahead, so phrases overlap and every
- * determiner is visited (`a test and a modal`). Prepositional objects are filtered by `NP_PREPOSITION`. */
-const DETERMINED_NP = /\b(?:an?|the|any|each|every|this|its|another|one)\s+(?=((?:[\w`'"/-]+[ \t]*\n?[ \t]*){1,4}))/gi;
-const NP_STOP = /\s(?:and|or|but|then|that|which|who|is|are|was|to|of|for|in|on|at|with|by|from|so|when|if|after|before)\b[\s\S]*$/i;
-/** A noun governed by one of these is a modifier (`#12 in the parser and close it`), not what a later
- * pronoun picks up. `with` is absent on purpose (`a panel with a back button that closes it`), and so is
- * the object of a search (`look for a leak and fix it`). */
-const NP_PREPOSITION =
-  /(?:\b(?:from|than|except|excluding|including|omitting|without|not|minus|against|into|onto|on|to|in|at|of|per|via|through|under|after|before)|(?<!\b(?:look|looks|looking|search|searching|check|hunt)\s)\bfor|\bby\s+\w+ing)\s+$/i;
-/** `this`, `each`, `another`, `one` standing alone as a pronoun rather than leading a noun phrase: a verb
- * follows (`this is covered`, `this works`), or nothing but an adverb or a state (`get this done`). */
-const PRONOUN_USE = (() => {
-  const adverb = String.raw`(?:also|still|now|first|again|too|\w+ly)`;
-  const aux =
-    "(?:is|was|has|had|does|did|will|would|can|could|should|shall|must|may|might|cannot|(?:is|was|has|had|does|did|would|could|should|must)n['’]t|won['’]t|can['’]t)";
-  const state = String.raw`(?:\w+ed|\w+ing|done|ready|right|green|complete|pass|work|compile|build|run)`;
-  return new RegExp(
-    String.raw`^(?:${adverb}\s+)*(?:${aux}\b|(?:and|or|but|then|when|if|after|before|so|to|in|on|for|with|from|by|at)\b|(?:${adverb}|${state})$|(?!\w*(?:ss|us|is)\b)\w+s\b(?!\s+(?:${UI_NOUN_SRC})\b))`,
-    "i",
-  );
-})();
-const PRONOUN_DETERMINER = /^(?:this|each|another|one)\s/i;
-const AUXILIARY_SRC =
-  "(?:will|would|shall|should|can|could|must|may|might|do|does|did|has|have|had|(?:needs?|has|have|had|ought|(?:is|are) (?:going|supposed|expected|meant)) to)";
-const VERB_ADVERB_SRC = String.raw`(?:also|then|always|both|\w+ly)`;
-/** The subject of a relative clause governing the verb: `a button that closes it`. */
-const RELATIVE_SUBJECT = new RegExp(
-  String.raw`([A-Za-z#][\w-]*)\s+(?:that|which|who)\s+(?:(?:${AUXILIARY_SRC}|${VERB_ADVERB_SRC})\s+)*$`,
-  "i",
-);
-/** The word directly before a finite verb: `Escape closes it`, `Escape closed it`, `Escape has closed it`. */
-const DIRECT_SUBJECT = new RegExp(String.raw`([A-Za-z][\w-]*)\s+(?:(?:${AUXILIARY_SRC}|${VERB_ADVERB_SRC})\s+)*$`, "i");
-/** A bare `close it` is an instruction unless an auxiliary (`Escape should close it`) or a causative (`let
- * Escape close it`) gives it a subject. */
-const AUXILIARY_SUBJECT = new RegExp(
-  String.raw`([A-Za-z][\w-]*)\s+(?:${VERB_ADVERB_SRC}\s+)*${AUXILIARY_SRC}\s+(?:(?:${AUXILIARY_SRC}|${VERB_ADVERB_SRC})\s+)*$`,
-  "i",
-);
-const CAUSATIVE_SUBJECT = /(?<=\b(?:let|lets|make|makes|have)\s+(?:[\w-]+\s+){0,2})([A-Za-z][\w-]*)\s+$/i;
-const SUBJECT_CONNECTIVE = new RegExp(
-  String.raw`^(?:and|or|but|then|also|so|it|this|that|these|those|which|who|please|to|let|make|have|${AUXILIARY_SRC}|\w+ly)$`,
-  "i",
-);
-/** An aside between a subject and its verb: `the PR once merged closes it`, `the PR when it lands …`. */
-const INTERPOSED_CONDITION =
-  /\s(?:once|when|after|if|as soon as)\s+(?:(?:it|they)\s+(?:(?:is|are|has|have)\s+)?\w+|merged|landed|approved|done|complete)$/i;
-/** Who a passive close is done by: `it is closed by Escape`. */
-const PASSIVE_AGENT = /^\s+by\s+([^\n]{1,120})/i;
-/** Where the clause holding a closer's subject starts (`… issue #12 so | Escape closes it`). */
-const SUBJECT_BOUNDARY =
-  /[.;:,!?]\s|[()[\]—–"]|\s-+\s|\n\s*(?:\n|[-*]\s)|\b(?:so|and|or|but|then|when|while|because|if|until|once|where)\s/i;
-/** A complete aside inside a subject (`a PR (against main)`); an unclosed one starts a clause of its own. */
-const BALANCED_ASIDE = /\([^()]*\)|\[[^[\]]*\]|"[^"\n]*"/g;
-/** Splits a subject at its prepositions. `with` attaches a new noun that can be the closer itself (`a
- * modal with a button that closes it`); any other one only modifies the noun before it (`a PR against main`). */
-const SUBJECT_PREPOSITION = /\b(with|from|against|into|onto|on|to|in|at|of|per|via|through|under|for)\s/i;
-/** Singular nouns that merely end in `s`: `the canvas`, `focus`, `the axis`. */
-const SINGULAR_S = /(?:ss|canvas|alias|atlas|bias|gas|lens|chaos|news|series|(?<!men|pu)us|[sx]is)$/i;
-const SINGULAR_DETERMINER = /^(?:an?|each|every|this|another|one)\s/i;
-const isPlural = (word: string): boolean => /s$/i.test(word) && !SINGULAR_S.test(word);
+/** Issue #2086: where one sentence of a prompt ends: a full stop, a blank line or a new list item. */
+const SENTENCE_BREAK = /[.!?]["')*_`]*\s+|\n\s*(?:\n|(?:[-*+]|\d+[.)])\s)/g;
+const CLOSING_SUBJECT_SRC = String.raw`\b(?:prs?|pull\s+requests?|commits?|branch(?:es)?)\b`;
+/** `close it` with nothing before it in its clause: an instruction. */
+const IMPERATIVE_CLOSE = /(?:^|[.,;:!?()*_"`\u2013\u2014]|\s-|\b(?:and|or|but|then|so))\s*(?:(?:also|please|finally|now)\s+)*$/i;
+/** `… a PR against main that | closes it`: a PR, commit or branch is the subject in the same clause. */
+const CLOSED_BY_SUBJECT = new RegExp(String.raw`${CLOSING_SUBJECT_SRC}(?:(?!\b(?:and|or|but|so)\b)[^,;:(])*(?<!\w)$`, "i");
+/** `it is closed | by the PR`. */
+const CLOSED_BY_AGENT = new RegExp(String.raw`^\s+by\s[^.,;:\n]{0,80}?${CLOSING_SUBJECT_SRC}`, "i");
 
-interface IssueRefSpan {
-  key: string;
-  start: number;
-  end: number;
-}
-function issueRefSpans(text: string): IssueRefSpan[] {
-  const out: IssueRefSpan[] = [];
-  for (const m of text.matchAll(ISSUE_REF_TOKEN)) {
-    const key = issueRefKey(m[0]);
-    if (key) out.push({ key, start: m.index, end: m.index + m[0].replace(URL_TRAILING_PUNCT, "").length });
-  }
-  return out;
-}
-
-/** Whether the subject ending `text` (`open a PR against main`, `… so Escape`) is something that can close
- * an issue. Only the subject's own words count, never the rest of the sentence. */
-function subjectDelivers(text: string): boolean {
-  const parts = (text.replace(BALANCED_ASIDE, " ").replace(INTERPOSED_CONDITION, "").split(SUBJECT_BOUNDARY).at(-1) ?? "").split(SUBJECT_PREPOSITION);
-  for (let i = parts.length - 1; i >= 0; i -= 2) {
-    if (CLOSER_NOUN.test(parts[i]) || DELIVERER.test(parts[i])) return true;
-    // `a PR with a test that closes it`: the test is not the closer, so look at what it modifies.
-    if (parts[i - 1]?.toLowerCase() === "with" && !DELIVERY_NOUN.test(parts[i])) return false;
-  }
-  return false;
-}
-
-/** Issue references joined by commas or coordinators (`#12, #13 and #14`). A URL swallows its own comma. */
-const ISSUE_REF_LIST_SRC = String.raw`${ISSUE_REF_SRC}(?:(?:\s*(?:,|&|\+|\b(?:and|or|nor)\b)|(?<=,)(?=\s))+\s*(?:issues?\s+)?${ISSUE_REF_SRC})*`;
-/** References right after a pronoun name its issues: `close it (#12)`. */
-const REFS_AFTER_PRONOUN = new RegExp(String.raw`^\s*[(\[:—–-]+\s*(?:issues?\s+)?(${ISSUE_REF_LIST_SRC})`, "i");
-const REF_COORDINATOR = /^[\s,&+]*(?:(?:and|or|as\s+well\s+as|along\s+with|plus)\s+)?(?:issues?\s+)?$/i;
-
-/** The issues an unnumbered close can refer to. `refs` are the references before it, `named` the ones right
- * after it. `them` reaches every reference in the window; anything else the nearest one and those
- * coordinated with it. */
-function unnumberedTargets(prompt: string, start: number, plural: boolean, refs: IssueRefSpan[], named: string[]): string[] {
-  if (named.length > 0) return named;
-  const out: string[] = [];
-  for (let i = refs.length - 1; i >= 0; i--) {
-    const next = refs[i + 1];
-    const joined = next !== undefined && REF_COORDINATOR.test(prompt.slice(refs[i].end, next.start));
-    if (next !== undefined && !joined && !(plural && start - refs[i].end <= ANTECEDENT_WINDOW)) break;
-    out.push(refs[i].key);
-  }
-  return out;
-}
-
-/** Issue #2086: whether an `it`/`them` close at `[start,end)` refers to an ISSUE, i.e. an issue reference
- * is its nearby antecedent. `ref` is the last issue reference before the pronoun close. Not the issue when
- * the reference is out of `ANTECEDENT_WINDOW`, when the closer is some other thing (`a button that closes
- * it`, `Escape closes it`), or when a nearer noun competes (`#12: find the leak and fix it`). Lexical, so
- * an ambiguous nearer noun reads as the referent; the PR-time scope-classify gate backstops that. */
-function pronounMeansIssue(prompt: string, start: number, end: number, ref: IssueRefSpan | null): boolean {
-  if (!ref || start - ref.end > ANTECEDENT_WINDOW) return false;
-  const phrase = prompt.slice(start, end);
-  const before = prompt.slice(Math.max(0, start - ANTECEDENT_WINDOW), start);
-  const finite = /^(?:closes|fixes|resolves|closed|fixed|resolved)\b/i.test(phrase);
-  const passive = /^(?:it|them)\b/i.test(phrase);
-  const agent = passive ? PASSIVE_AGENT.exec(prompt.slice(end, end + 200)) : null;
-  if (agent && !subjectDelivers(agent[1].split(SUBJECT_BOUNDARY)[0].replace(/[.;:,!?]+$/, ""))) return false;
-  const subject = finite ? DIRECT_SUBJECT.exec(before) : (AUXILIARY_SUBJECT.exec(before) ?? CAUSATIVE_SUBJECT.exec(before));
-  const closer = passive ? null : (RELATIVE_SUBJECT.exec(before) ?? subject);
-  let subjectEnd = -1;
-  if (closer && !SUBJECT_CONNECTIVE.test(closer[1])) {
-    const length = closer.index + closer[1].length;
-    if (!subjectDelivers(before.slice(0, length))) return false;
-    subjectEnd = start - before.length + length - ref.end;
-  }
-  const plural = /\bthem\b/i.test(phrase);
-  const between = prompt.slice(ref.end, start);
-  for (const m of between.matchAll(DETERMINED_NP)) {
-    if (NP_PREPOSITION.test(between.slice(Math.max(0, m.index - 40), m.index))) continue;
-    const noun = m[1].replace(NP_STOP, "").trim();
-    // The closer itself (`the agent must close it`) is not what it closes.
-    if (m.index < subjectEnd && !/[.;:,!?()]\s/.test(between.slice(m.index, subjectEnd)) && !NP_STOP.test(between.slice(m.index, subjectEnd))) continue;
-    if (PRONOUN_DETERMINER.test(m[0]) && PRONOUN_USE.test(noun)) continue;
-    if (DELIVERY_NOUN.test(noun)) continue;
-    const nounIsPlural = !SINGULAR_DETERMINER.test(m[0]) && isPlural(noun.split(/\s+/).at(-1) ?? "");
-    if (nounIsPlural === plural) return false;
-  }
-  return true;
-}
-
-const CLOSING_KEYWORD = /\b(?:issue-)?closing[\s-]+(?:keyword|reference)s?\b/gi;
-/** Test material and code under change, as opposed to the PR the agent itself opens. */
-const FIXTURE_SRC = String.raw`(?:(?:unit|e2e)-)?(?:tests?|fixtures?|cases?|examples?|samples?|mocks?|stubs?|scenarios?|snapshots?|specs?|assert\w*|rules?|checks?|validators?|parsers?|lint\w*)`;
-const FIXTURE = new RegExp(String.raw`\b${FIXTURE_SRC}\b`, "i");
-/** The agent's own PR, or a part of it: `your PR`, `the commit messages`. */
-const PR_PART_SRC = "(?:pr|pull request|branch|commit|body|description|title|message)";
-const OWN_PR_SRC = `(?:(?:the|your|this|its|an?|one|each|every|all|any) )?(?:(?:draft|new|single|separate|small|final|resulting) )?${PR_PART_SRC}s?(?:['’]s)?(?: ${PR_PART_SRC}s?)?`;
-const OWN_PR_LIST_SRC = `${OWN_PR_SRC}(?:(?:,| and| or|, and|, or) ${OWN_PR_SRC})*`;
-const PART_OF_SRC = `["'${"`"}]?(?:part of|refs?|references?) ${ISSUE_REF_SRC}["'${"`"}]?`;
-const OUTPUT_VERB_SRC = "(?:open|create|submit|raise|write|publish|push|merge|make|keep|leave|use|prepare|send)";
-/** Issue #2086: the closed grammar of instructions not to use a closing keyword, matched against a WHOLE
- * clause up to the keyword. It lists what IS an instruction about the agent's own PR; every other sentence
- * (a statement of fact, a fixture, a double negative) leaves the close active, so an unknown shape fails
- * closed. Extend it with a new alternative, never with an exception to a broader one. */
-const KEYWORD_PROHIBITION = (() => {
-  const any = `(?:(?:any|an?|the|github|issue) ){0,3}`;
-  const use = "(?:use|write|include|add|put|contain|carry|have)";
-  const using = "(?:(?:using|writing|including|adding) )?";
-  const adverbs = "(?:(?:please|also|then|always|still|just|instead) )*";
-  const subject = `(?:you|it|${OWN_PR_LIST_SRC})`;
-  // A prepositional phrase after the PR in `open the PR against main without …` (so not `a PR list`): no
-  // word may start another clause or noun that the `without` could belong to instead.
-  const tail = String.raw`(?:(?=,? (?:against|to|for|in|on|from|into|as|with|using|titled)\b)(?:,? (?!(?:and|or|but|then|that|which|who|whose|when|if|not|never|prs|commits|bodies|descriptions|titles|messages|pull requests|${FIXTURE_SRC})\b)(?!an? ${PR_PART_SRC}\b)[^\s,]+){1,10})?`;
-  const forms = [
-    `(?:you )?(?:do not|don['’]t|never|must not|mustn['’]t|should not|shouldn['’]t)(?: ever)? ${use} ${any}`,
-    `(?:you )?${use} no ${any}`,
-    `(?:avoid|omit) ${using}${any}`,
-    `(?:be (?:careful|sure)|take care|make sure|remember) (?:not|never) to ${use} ${any}`,
-    `${subject} (?:must|should|shall|will|needs? to|ha(?:s|ve) to)(?: (?:not|never) ${use}| ${use} no| (?:avoid|omit)(?: (?:using|writing|including|adding))?| be without) ${any}`,
-    `${subject} (?:mustn|shouldn|shan|can|won)['’]t ${use} ${any}`,
-    `(?:ensure|make (?:sure|certain)|be sure|verify|check|confirm) (?:that )?${subject} (?:(?:does not|do not|doesn['’]t|don['’]t|never) ${use}s?|(?:uses?|writes?|includes?|contains?|carr(?:y|ies)|has|have) no|omits?|avoids?) ${any}`,
-    `(?:${OUTPUT_VERB_SRC}(?: (?:and|or) ${OUTPUT_VERB_SRC})? (?:${OWN_PR_SRC}|it|them|${PART_OF_SRC})|${PART_OF_SRC})${tail},? (?:without|with no) ${using}${any}`,
-  ];
-  return new RegExp(`^${adverbs}(?:for (?:issues? )?${ISSUE_REF_SRC},? )?(?:${forms.join("|")})$`, "i");
-})();
-/** `Part of #12, no closing keyword`: verbless, so it needs a non-blocking reference or a sentence of its own. */
-const BARE_PROHIBITION = /^no (?:(?:github|issue) ){0,2}$/i;
-const PART_OF_REFERENCE = new RegExp(String.raw`\b(?:part of|refs?) ${ISSUE_REF_SRC}`, "i");
-const SENTENCE_BREAK = /[.;!?][)"'`]*\s|\n\s*(?:\n|[-*+]\s|\d+[.)]\s)|(?:^|\n)#{1,6}\s[^\n]*\n/;
-const CLAUSE_START = /^|[,:(] ?|\b(?:and|but|then|so) /gi;
-const NEGATOR = /\b(?:not|never|cannot|nor|neither)\b|n['’]t\b/i;
-/** A relative clause still open where a conjoined one starts: `flag PRs that say X and | use no …`. */
-const OPEN_RELATIVE = /\b(?:that|which|who|whose)\b[^,:]*\b(?:and|but|then|so) $/i;
-/** The issues an instruction is limited to, after it (`… for #11`) or before it (`For #11, use …`). */
-const SCOPE_AFTER = new RegExp(
-  String.raw`^\s+(?:for|on|against|to|in|with)\s(?:(?!\b(?:and|but|then)\b|[.;,]\s)[\s\S]){0,80}?(?<![\w./-])(${ISSUE_REF_LIST_SRC})`,
-  "i",
-);
-const SCOPE_BEFORE = new RegExp(String.raw`\bfor\s+(?:issues?\s+)?(${ISSUE_REF_LIST_SRC})(?![\s\S]*\bfor\s+(?:issues?\s+)?${ISSUE_REF_SRC})`, "i");
-
-/** What may follow the keyword up to the end of the sentence: where the instruction applies, then nothing,
- * a further instruction or a reason. Anything else can change what is forbidden (`… as the fixture title`,
- * `… requirement`, `… unless it is done`), so it leaves the close active. */
-const PROHIBITION_END = (() => {
-  const task = "(?:(?:the|this|that|its|either|any) )?(?:(?:parent|tracking|whole|umbrella) )?(?:issue|slice|task|epic)";
-  const where = `(?: anywhere)?(?: (?:in|on|for|from|to|against|into|with) (?:${OWN_PR_LIST_SRC}|${task}|main|(?:issues? )?${ISSUE_REF_LIST_SRC}))*`;
-  const verb =
-    "(?:add|update|run|open|leave|keep|make|reference|refer|link|mention|note|state|include|implement|request|push|commit|do not|don['’]t|never)";
-  const reason = `(?:because|since|as (?:this|it|that|other|more)|so (?:that )?(?:it|${task}|${ISSUE_REF_SRC}) (?:stays?|remains?|is not|isn['’]t|does not|doesn['’]t))`;
-  return new RegExp(
-    String.raw`^["'${"`"}]?\)?(?: \((?:(?:closes?|fix(?:es)?|resolves?)(?:, |/| or |, or )?)+\))?(?: at all| here| yet)?${where}["'${"`"}]?\)?(?:$|,? (?:and|then|and then) ${verb}\b|,? ${reason}\b)`,
-    "i",
-  );
-})();
-/** What may introduce an instruction from outside its clause (`PR body: …`, `Open a PR (…`, `In the PR, …`).
- * Any other context may be describing test material or UI copy. */
-const OWN_CONTEXT = (() => {
-  const label =
-    "(?:note|important|reminder|remember|(?:do not|don['’]t) forget|scope|constraints?|delivery|deliverables?|requirements?|instructions?|output|git|github|for now)";
-  const piece = "(?:part|half|one criterion|(?:criteri(?:on|a)|slice|step|phase|item)s? [\\w.-]+)";
-  return new RegExp(
-    `^(?:(?:please|also|then|finally) )*(?:${label}|(?:(?:in|on|for|when (?:you )?open(?:ing)?|${OUTPUT_VERB_SRC}) )?${OWN_PR_LIST_SRC}(?: (?:against|to|into) main)?|for (?:this|the|your) (?:issue|slice|task)|for (?:issues? )?${ISSUE_REF_LIST_SRC}|${PART_OF_SRC}|(?:implement|deliver|complete|do|build) (?:only )?${piece} of ${ISSUE_REF_SRC})$`,
-    "i",
-  );
-})();
-/** An adjunct in front of an instruction: `In the test fixture, use no …`, `When the modal opens, …`. */
-const FRONTED_ADJUNCT =
-  /(?:^|[:(,] ?|\b(?:and|but|then|so) )((?:in|for|on|when|while|if|unless|inside|within|during|as|under|at)\b(?:(?!, )[^:(])*)(?=, )/gi;
-const DOUBLE_NEGATIVE_OK = /\bnot forget\b|n['’]t forget\b/i;
-
-/** Where the last parenthesis still open at the end of `text` starts, or -1. */
-function openParenIn(text: string): number {
-  let depth = 0;
-  for (let i = text.length - 1; i >= 0; i--) {
-    if (text[i] === ")") depth++;
-    else if (text[i] === "(" && depth-- === 0) return i;
-  }
-  return -1;
-}
-
-interface Enclosure {
-  start: number;
-  /** Infinity when it is never closed, so what follows an unbalanced opener stays inside (fails closed). */
-  end: number;
-  quote: boolean;
-}
-
-/** How far (characters) a quotation looks past an ambiguous `s'` for its closing mark. */
-const POSSESSIVE_WINDOW = 2000;
-/** Where the quotation opened by the mark at `start` ends. An apostrophe inside a word never closes one, and
- * a plural possessive (`the users' PR`) only when no mark in the next `POSSESSIVE_WINDOW` characters can. */
-function quotationEnd(text: string, start: number): number {
-  const close = { "“": "”", "‘": "’" }[text[start]] ?? text[start];
-  let depth = 1;
-  let possessive = Number.POSITIVE_INFINITY;
-  for (let i = start + 1; i < text.length && i < possessive + POSSESSIVE_WINDOW; i++) {
-    if (text[i] !== close && text[i] !== text[start]) continue;
-    const beforeWord = /\w/.test(text[i + 1] ?? "");
-    if (beforeWord) {
-      if (!/\w/.test(text[i - 1])) depth++;
-      continue;
-    }
-    if (text[i] !== close) continue;
-    if (/['’]/.test(close) && depth === 1 && /^s.\s+\w/i.test(text.slice(i - 1, i + 20))) {
-      possessive = Math.min(possessive, i);
-      continue;
-    }
-    if (--depth === 0) return i;
-  }
-  return possessive;
-}
-
-/** Every quotation, code span or fence, and parenthesis in `text`, over the WHOLE prompt: a sentence break
- * inside one does not end it. Marks inside a quotation are its text. */
-function enclosuresIn(text: string): Enclosure[] {
-  const out: Enclosure[] = [];
-  const parens: Enclosure[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === "(") {
-      const paren = { start: i, end: Number.POSITIVE_INFINITY, quote: false };
-      parens.push(paren);
-      out.push(paren);
-    } else if (c === ")") {
-      const paren = parens.pop();
-      if (paren) paren.end = i;
-    } else if (c === "`" || text.startsWith("~~~", i)) {
-      let run = i;
-      while (text[run] === c) run++;
-      const fence = text.slice(i, run);
-      let end = text.indexOf(fence, run);
-      // A code span closes at a run of exactly the same length.
-      while (end >= 0 && text[end + fence.length] === c) {
-        while (text[end] === c) end++;
-        end = text.indexOf(fence, end);
-      }
-      out.push({ start: i, end: end < 0 ? Number.POSITIVE_INFINITY : end, quote: true });
-      if (end < 0) break;
-      i = end + fence.length - 1;
-    } else if (/["'“‘]/.test(c) && !/\w/.test(text[i - 1] ?? "") && /\S/.test(text[i + 1] ?? "")) {
-      const end = quotationEnd(text, i);
-      out.push({ start: i, end, quote: true });
-      if (end === Number.POSITIVE_INFINITY) break;
-      i = end;
-    }
-  }
-  return out;
-}
-
-/** Whether the paragraph holding `index` is a Markdown block quote. */
-function inBlockQuote(text: string, index: number): boolean {
-  return /^[ \t]*>/m.test(text.slice(0, index).split(/\n[ \t]*\n/).at(-1) ?? "");
-}
-
-/** Whether `context`, the text before a colon or an open parenthesis, speaks of the agent's own PR. */
-function isOwnContext(context: string): boolean {
-  if (FIXTURE.test(context) || NEGATOR.test(context.replace(DOUBLE_NEGATIVE_OK, ""))) return false;
-  return [...context.matchAll(CLAUSE_START)].some((m) => OWN_CONTEXT.test(context.slice(m.index + m[0].length).trim()));
-}
-
-/** Whether everything that encloses or introduces the clause starting after `prior` is an own context. */
-function introducedByOwnContext(prior: string): boolean {
-  for (const m of prior.matchAll(/: /g)) if (!isOwnContext(prior.slice(0, m.index))) return false;
-  for (let paren = openParenIn(prior); paren >= 0; paren = openParenIn(prior.slice(0, paren))) {
-    if (!isOwnContext(prior.slice(0, paren))) return false;
-  }
-  // `Add a fixture, the PR must have …`: a comma alone does not start a new instruction.
-  if (/, ?$/.test(prior) && FIXTURE.test(prior)) return false;
-  return [...prior.matchAll(FRONTED_ADJUNCT)].every((m) => OWN_CONTEXT.test(m[1].trim()));
-}
-
-/** Whether `sentence`, which runs up to the words `closing keyword`, ends in a clause that forbids one.
- * `after` is the rest of the sentence following those words. */
-function endsInKeywordProhibition(sentence: string, after: string): boolean {
-  if (!PROHIBITION_END.test(after) || FIXTURE.test(after)) return false;
-  for (const m of sentence.matchAll(CLAUSE_START)) {
-    const start = m.index + m[0].length;
-    const prior = sentence.slice(0, start);
-    const clause = sentence.slice(start);
-    if (OPEN_RELATIVE.test(prior) || !introducedByOwnContext(prior)) continue;
-    if (BARE_PROHIBITION.test(clause)) {
-      const stated = prior.trim() === "" || (PART_OF_REFERENCE.test(prior) && !FIXTURE.test(prior) && !NEGATOR.test(prior));
-      if (stated) return true;
-      continue;
-    }
-    if (!KEYWORD_PROHIBITION.test(clause)) continue;
-    // `Never open the PR and merge it without …` REQUIRES a keyword. Whether an earlier negator reaches a
-    // conjoined `without` is ambiguous, so it always counts as reaching it.
-    if (/\b(?:without|with no) (?:\w+ )*$/i.test(clause) && NEGATOR.test(prior)) continue;
-    return true;
-  }
-  return false;
-}
-
-/** The issues the prompt tells the agent not to use a closing keyword for (issue #2086), or `"all"` when an
- * instruction names none. */
-function closingKeywordForbidden(prompt: string): Set<string> | "all" {
-  const out = new Set<string>();
-  const enclosures = enclosuresIn(prompt);
-  for (const m of prompt.matchAll(CLOSING_KEYWORD)) {
-    // Quoted text is something the agent writes or reads, not an instruction to it.
-    if (enclosures.some((e) => e.quote && e.start < m.index && e.end > m.index) || inBlockQuote(prompt, m.index)) continue;
-    const from = Math.max(0, m.index - 600);
-    // A cut-off sentence has no known start, so the marker keeps its first words from reading as one.
-    const window = (from > 0 ? "… " : "") + prompt.slice(from, m.index);
-    const raw = window.split(SENTENCE_BREAK).at(-1) ?? "";
-    // `Add a fixture (a body. Use no …)`: the enclosing sentence is out of view, so its context is unknown.
-    const sentenceStart = m.index - raw.length;
-    if (enclosures.some((e) => !e.quote && e.start < sentenceStart && e.end >= sentenceStart)) continue;
-    const sentence = raw
-      .replace(/\*+/g, "")
-      .replace(/\s+/g, " ")
-      .replace(/^ ?(?:[-+] )?/, "");
-    const end = m.index + m[0].length;
-    const after = (prompt.slice(end, end + 300).split(SENTENCE_BREAK)[0] ?? "")
-      .replace(/\*+/g, "")
-      .replace(/\s+/g, " ")
-      .replace(/[\s.;!?]+$/, "");
-    if (!endsInKeywordProhibition(sentence, after)) continue;
-    const scope = SCOPE_AFTER.exec(after) ?? SCOPE_BEFORE.exec(sentence);
-    if (!scope) return "all";
-    for (const key of issueRefsIn(scope[1])) out.add(key);
-  }
-  return out;
+/** Issue #2086: whether each `it`/`them` close, asked in prompt order, refers to an issue: an issue
+ * reference is in the same sentence or the one directly before, and the close is an imperative or its
+ * subject is a PR, commit or branch. A HEURISTIC, wrong in both directions by design: a false match costs
+ * one planner revision, and the PR-time scope-classify gate catches a miss. Don't grow it per wording. */
+function pronounCloseReader(prompt: string): (start: number, end: number) => boolean {
+  const starts = [0, ...[...prompt.matchAll(SENTENCE_BREAK)].map((m) => m.index + m[0].length), prompt.length];
+  const namesIssue = (from: number): boolean => issueRefsIn(prompt.slice(starts[Math.max(0, from - 1)], starts[from + 1])).length > 0;
+  let i = 0;
+  let issueNearby = namesIssue(0);
+  return (start, end) => {
+    const previous = i;
+    while (i + 2 < starts.length && starts[i + 1] <= start) i++;
+    if (i !== previous) issueNearby = namesIssue(i);
+    if (!issueNearby) return false;
+    const phrase = prompt.slice(start, end);
+    if (/^(?:it|them)\b/i.test(phrase)) return CLOSED_BY_AGENT.test(prompt.slice(end, end + 120));
+    const before = prompt.slice(Math.max(starts[i], start - 240), start);
+    return CLOSED_BY_SUBJECT.test(before) || (/^(?:close|fix|resolve)\b/i.test(phrase) && IMPERATIVE_CLOSE.test(before));
+  };
 }
 
 interface ClosingTargets {
@@ -1187,17 +816,13 @@ interface ClosingTargets {
   /** The matched text per numbered target, and of the first unnumbered close, for the error message. */
   phraseOf: Map<string, string>;
   pronounPhrase: string | null;
-  /** Issues the prompt forbids a closing keyword for: an unnumbered close does not reach them. */
-  forbidden: ReadonlySet<string>;
 }
 
 function closingTargets(prompt: string): ClosingTargets {
   const numbered: string[] = [];
   const phraseOf = new Map<string, string>();
   let pronounPhrase: string | null = null;
-  const refs = issueRefSpans(prompt);
-  let nextRef = 0;
-  const forbids = closingKeywordForbidden(prompt);
+  const pronounMeansIssue = pronounCloseReader(prompt);
   for (const m of prompt.matchAll(CLOSING_TARGET_PATTERN)) {
     // A directly-negated close (`do not close #12`) is not a close TARGET — skip it. The negation never
     // masks a sibling ACTIVE close: each match is judged on the text before its OWN verb. EXCEPTION: an
@@ -1229,22 +854,9 @@ function closingTargets(prompt: string): ClosingTargets {
     };
     if (activeKey) addNumbered(activeKey);
     else if (passiveKey) addNumbered(passiveKey);
-    else if (pronounPhrase === null && forbids !== "all") {
-      // Matches ascend, so the last reference before each one is found in a single sweep.
-      while (nextRef < refs.length && refs[nextRef].end <= m.index) nextRef++;
-      const ref = nextRef > 0 ? refs[nextRef - 1] : null;
-      const unnamed = activeRef === undefined && passiveRef === undefined ? m[0] : (activeRef ?? "");
-      const isPronoun = /^(?:it|them)\b/i.test(unnamed);
-      // The verb is a word of its own (`prefix it` is not `fix it`).
-      const wholeVerb = !/\w/.test(prompt[m.index - 1] ?? "");
-      const end = m.index + m[0].length;
-      const named = issueRefsIn(REFS_AFTER_PRONOUN.exec(prompt.slice(end, end + 300))?.[1] ?? "");
-      const isClose = wholeVerb && (!isPronoun || named.length > 0 || pronounMeansIssue(prompt, m.index, end, ref));
-      if (isClose) {
-        const targets = unnumberedTargets(prompt, m.index, /\bthem\b/i.test(unnamed), refs.slice(0, nextRef), named);
-        // Closed unless EVERY issue it can refer to is forbidden; one forbidden issue never hides another.
-        if (targets.length === 0 || targets.some((key) => !forbids.has(key))) pronounPhrase = phrase;
-      }
+    else if (pronounPhrase === null) {
+      const isPronoun = /^(?:it|them)\b/i.test(activeRef ?? m[0]);
+      if (!isPronoun || pronounMeansIssue(m.index, m.index + m[0].length)) pronounPhrase = phrase;
     }
     // A COORDINATED close names every target (`close #12 and #13`, `close #12, #13, and #14`). The
     // active arm captures only the FIRST; group 2 is the whole coordinated tail, re-scanned for every
@@ -1261,7 +873,7 @@ function closingTargets(prompt: string): ClosingTargets {
       for (const key of issueRefsIn(m[4])) addNumbered(key);
     }
   }
-  return { numbered, pronoun: pronounPhrase !== null, phraseOf, pronounPhrase, forbidden: forbids === "all" ? new Set() : forbids };
+  return { numbered, pronoun: pronounPhrase !== null, phraseOf, pronounPhrase };
 }
 
 /** A whole-scope phrase ATTRIBUTED to someone other than this brief ("…is handled BY siblings",
@@ -2123,7 +1735,7 @@ export function partialScopeClosePhrase(prompt: string): string | null {
   // partial-scope-close (issue #858 round-7 review). `closingTargets` is the SINGLE source of the
   // closing grammar (`CLOSING_TARGET_PATTERN`); there is no separate pre-filter to drift from it
   // (issue #858 round-16 review removed the duplicate `CLOSING_ACTION_PATTERN`).
-  const { numbered, phraseOf, pronounPhrase, forbidden } = closingTargets(prompt);
+  const { numbered, phraseOf, pronounPhrase } = closingTargets(prompt);
   if (numbered.length === 0 && pronounPhrase === null) return null;
 
   const distinct = new Set(issueRefsIn(prompt));
@@ -2290,10 +1902,10 @@ export function partialScopeClosePhrase(prompt: string): string | null {
     if (!acknowledged.has(n)) return phraseOf.get(n) ?? n;
   }
   // A pronoun close can't name its issue, so every referenced issue must be acknowledged for the close
-  // to be licensed, except one the prompt forbids closing.
+  // to be licensed.
   if (pronounPhrase !== null) {
     for (const n of distinct) {
-      if (!forbidden.has(n) && !acknowledged.has(n)) return pronounPhrase;
+      if (!acknowledged.has(n)) return pronounPhrase;
     }
   }
   return null;
