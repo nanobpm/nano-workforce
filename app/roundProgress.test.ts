@@ -1574,6 +1574,25 @@ test("progress-check: a CLOSED read refreshed to MERGED takes the merged exit (#
   }
 });
 
+// PR #2101 review: a confirming re-read that throws fails open like the first read; it never fails the job.
+test("progress-check: a CLOSED read whose confirming re-read throws fails open (#2101)", async () => {
+  let n = 0;
+  readPrStateForTest = async () => {
+    if (n++ > 0) throw new Error("down");
+    return prStateFixture({ state: "closed" });
+  };
+  try {
+    const handler = await makeUnderTest(async () => "sha-2");
+    const { app, updates } = fakeApp({ last_round_head: "sha-1" });
+    const out = await handler({ processInstanceKey: "pik", variables: { prKey: "o/r#1", status: "addressed", repo: "o/r", prNumber: 1, round: 3, roundEntryHead: "sha-1" } } as any, app as any);
+    assertEquals(n, 2);
+    assertEquals(out.prGone, "");
+    assertEquals(updates.some((u) => u.patch.status === "abandoned"), false);
+  } finally {
+    readPrStateForTest = undefined;
+  }
+});
+
 test("progress-check: an OPEN PR always emits cleared route flags (no stale ciRed/prGone) (#988)", async () => {
   await withPrState(prStateFixture({}), async () => {
     const handler = await makeUnderTest(async () => "sha-2");
@@ -1620,7 +1639,8 @@ test("convergence-loop BPMN: gw-progress ends on prGone and gw-husk routes ciRed
   assertStringIncludes(xml, 'sourceRef="gw-husk" targetRef="liveness-fixci"');
   assertStringIncludes(xml, 'sourceRef="gw-fixci-live" targetRef="converge-fix-ci"');
   assertStringIncludes(xml, "=ciRed = true");
-  assertStringIncludes(xml, 'sourceRef="converge-fix-ci-settle" targetRef="gw-guard"');
+  assertStringIncludes(xml, 'sourceRef="converge-fix-ci-settle" targetRef="gw-fixci-result"');
+  assertStringIncludes(xml, 'sourceRef="gw-fixci-result" targetRef="gw-guard"'); // #2096: a merged-PR no-op leaves first
   assert(/id="converge-fix-ci"[\s\S]*?type="senior:fix-ci"/.test(xml), "converge-fix-ci is a senior:fix-ci agent task");
 });
 

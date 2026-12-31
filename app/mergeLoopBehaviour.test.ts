@@ -2941,3 +2941,32 @@ for (const { agent, ready } of [
     });
   }
 }
+
+// Issue #2096: a fix-ci / rebase agent whose PR merged (head branch gone) completes as a no-op
+// (`status: null`, `prGone: "merged"`). The loop re-arms without an escalation and ends at mark-merged
+// once the poller's next signal reaches the liveness gate — no second agent round.
+const MERGED_NOOP = { status: null, prGone: "merged", summary: "PR already merged: https://example.test/pr/1", question: null, dependsOn: null, pushed: false };
+
+for (const [agent, signal] of [
+  ["senior:fix-ci", { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" }],
+  ["senior:rebase", { mergeState: "conflict", failingChecks: 0, failingChecksList: "" }],
+] as const) {
+  test(`#2096: ${agent} given the merged-PR no-op ends merged with no further round and no escalation`, async () => {
+    let agentRounds = 0;
+    const escalations: unknown[] = [];
+    const engine = await boot({
+      responses: {
+        [agent]: () => (agentRounds++, MERGED_NOOP),
+        "pr.liveness-check": [{ prGone: "" }, { prGone: "merged" }],
+        "pr.persist-escalation": (job) => (escalations.push(job.variables), { escalated: true }),
+      },
+    });
+    await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+    await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { ...signal } });
+    assertEquals(agentRounds, 1);
+    await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: { ...signal } });
+    assertThatInstance(engine, byProcessId("merge-loop")).hasCompleted().hasNoIncident().hasCompletedElements("mark-merged");
+    assertEquals(agentRounds, 1, "no further agent round");
+    assertEquals(escalations.length, 0, "no escalation");
+  });
+}

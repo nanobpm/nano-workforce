@@ -12,8 +12,10 @@
 // the gateway right after it routes to `EndPrGone` (the same terminal #988 uses) so the loop ends
 // WITHOUT dispatching an agent for a branch that may no longer exist. The durable record mirrors the
 // outcome exactly as progress-check does: merged → `status = merged`, closed → the canonical
-// `abandonClosedPr` audit. An unreadable state fails OPEN (`prGone = ""`) — a transport hiccup must
-// never end a live loop.
+// `abandonClosedPr` audit. An unreadable state publishes `prGone = "unknown"`: a transport hiccup must
+// never end a live loop, so the pre-dispatch gates treat it as open (their default arm). The gate that
+// confirms an agent's merged report tells it apart from a confirmed open PR (`""`) and parks on the
+// bounded review wait, where the poller reconciles the PR (issue #2096).
 //
 // The merge loop runs the same gate before its `senior:fix-ci` / `senior:rebase` cells (issue #2089).
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
@@ -90,9 +92,13 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // its results reach the process scope — re-publish the per-round envelope capture-head rebuilt.
     const envelope = agentTaskVarsFromJson(job.variables.roundAgentTask);
     if (!ghRepo || typeof ghNumber !== "number") return { prGone: "", ...envelope };
-    const state = await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber).catch(() => null);
-    let liveness = classifyPrLiveness(state);
-    if (liveness !== "merged" && liveness !== "closed") return { prGone: "", ...envelope };
+    // The ONE read both the first look and the confirmation use: a failed read is `unknown`, never a throw
+    // (PR #2101 review), so an unreadable GitHub cannot fail the job past the bounded review wait.
+    const readLiveness = async () =>
+      classifyPrLiveness(await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber).catch(() => null));
+    let liveness = await readLiveness();
+    if (liveness === "unknown") return { prGone: "unknown", ...envelope };
+    if (liveness === "open") return { prGone: "", ...envelope };
     // The confirming re-read's verdict is KEPT (PR #1864 review): a CLOSED snapshot refreshed to MERGED
     // takes the merged exit, never the nonterminal fall-through.
     let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
@@ -100,21 +106,21 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // possibly for a replacement run that started before the reopen landed). It is not gone: ending the
     // loop here would abandon the run the poller is about to reopen the PR for. Fail open; the poller's
     // intent reconciliation reopens (or escalates) it.
-    // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: a lookup
-    // error propagates (job retried), and a PR reopened since the first read is not gone.
+    // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: an intent
+    // lookup error propagates (job retried), an unreadable re-read is `unknown`, and a PR reopened since the first read is not gone.
     // The gate's verdict is AUTHORITATIVE (PR #1864 review): a false result ends nothing even when the
     // confirming read itself was CLOSED (e.g. a close intent recorded during that read).
     let closedGone = false;
     if (liveness === "closed") {
       closedGone = await closedPrIsGone(app.data, prKey, async () => {
-        refreshed = classifyPrLiveness(await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber));
+        refreshed = await readLiveness();
         return refreshed === "closed";
       }, String(job.processInstanceKey));
       if (!closedGone && refreshed === "merged") liveness = "merged";
     }
     if (liveness === "closed" && !closedGone) {
       app.log.info("closed PR has an nwf close intent or is no longer closed — not ending the loop (#1782)", { prKey });
-      return { prGone: "", ...envelope };
+      return { prGone: refreshed === "unknown" ? "unknown" : "", ...envelope };
     }
     app.log.info(`PR ${liveness} before agent dispatch — ending the loop (#1023)`, { prKey });
     // A persistence failure PROPAGATES (job fails → retried / incident) rather than ending the loop
