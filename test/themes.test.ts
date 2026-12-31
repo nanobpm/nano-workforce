@@ -20,14 +20,50 @@ test("the theme registry offers classic (default), soft, cartoon and slate", asy
   assert.equal(DEFAULT_THEME, "classic");
 });
 
-test("Slate provides matching surface, text and accent tokens in both appearances", () => {
+/** Declarations of the first rule with exactly this selector, whitespace-normalised. */
+function declarations(source: string, selector: string): string {
+  const rule = [...source.matchAll(/([^{};]+)\{([^{}]*)\}/g)].find((m) =>
+    m[1].split(",").some((s) => s.trim() === selector),
+  );
+  assert.ok(rule, `no rule for ${selector}`);
+  return rule[2].replace(/\s+/g, " ").trim();
+}
+
+const OS_SCHEME = /@media \(prefers-color-scheme: (light|dark)\) \{((?:[^{}]*\{[^{}]*\})*)\s*\}/g;
+
+test("no theme pins one palette when data-appearance is unset (standalone pages follow the OS)", () => {
+  assert.doesNotMatch(
+    css.replace(OS_SCHEME, ""),
+    /:not\(\[data-appearance\]\)/,
+    "a no-attribute fallback must sit in a prefers-color-scheme query",
+  );
+});
+
+test("Slate resolves every token from the active colour scheme: the OS's, unless data-appearance is set", () => {
+  const slate = ':root[data-nwf-theme="slate"]';
+  const palette = declarations(css, slate);
+  assert.match(palette, /color-scheme: light dark;/);
+  for (const token of ["app", "panel", "text", "accent", "on-accent"]) {
+    assert.ok(palette.includes(`--nano-${token}:`), token);
+  }
+  for (const m of palette.matchAll(/(--nano-[a-z0-9-]+):\s*([^;]+);/g)) {
+    assert.match(m[2], /^light-dark\(#[0-9a-f]{6}, #[0-9a-f]{6}\) !important$/, m[1]);
+  }
   for (const mode of ["light", "dark"]) {
-    const selector = `[data-nwf-theme="slate"][data-appearance="${mode}"]`;
-    const block = css.split(selector)[1]?.split("}")[0];
-    assert.ok(block, selector);
-    for (const token of ["app", "panel", "text", "accent", "on-accent"]) {
-      assert.ok(block.includes(`--nano-${token}:`), `${mode}: ${token}`);
-    }
+    assert.equal(declarations(css, `${slate}[data-appearance="${mode}"]`), `color-scheme: ${mode};`);
+  }
+});
+
+test("Soft's OS-scheme fallback matches its explicit data-appearance rules", () => {
+  const soft = ':root[data-nwf-theme="soft"]';
+  const byScheme = new Map([...css.matchAll(OS_SCHEME)].map((m) => [m[1], m[2]]));
+  const explicit = css.replace(OS_SCHEME, "");
+  for (const mode of ["light", "dark"]) {
+    assert.equal(
+      declarations(byScheme.get(mode) ?? "", `${soft}:not([data-appearance])`),
+      declarations(explicit, `${soft}[data-appearance="${mode}"]`),
+      mode,
+    );
   }
 });
 
