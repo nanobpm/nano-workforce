@@ -332,8 +332,10 @@ Notes:
     it open. A pronoun (`closes it`) counts only when an issue reference is its nearby
     antecedent and the closer is not some other thing (`Escape closes it`). An instruction
     to use no closing keyword cancels an unnumbered close; one that names issues (`no
-    closing keyword for #13`) cancels it only for those (#2086). The error quotes the
-    matched phrase.
+    closing keyword for #13`) cancels it only for those (#2086). Only a clause that is
+    itself such an instruction about the agent's PR counts (`KEYWORD_PROHIBITION`); a
+    fixture, a statement of fact, a double negative or an unrecognised wording leaves the
+    close active. The error quotes the matched phrase.
   - **Convergence-time (semantic, `scope-classify`).** After the comment-gate passes,
     the `Scope classifier` (`resources/prompts/scope-classify.md`) reads each closed
     issue's stated scope and blocks (`scopeBlocked = true`, routing to a human) when
