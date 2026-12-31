@@ -1,3 +1,13 @@
+## [0.367.0](https://github.com/nanobpm/nano-workforce/compare/v0.366.3...v0.367.0) (2026-12-31)
+
+### Features
+
+* **ui:** add Slate, a compact look that follows light and dark mode ([#2104](https://github.com/nanobpm/nano-workforce/issues/2104)) ([bc8ce34](https://github.com/nanobpm/nano-workforce/commit/bc8ce34ed586b34e2a82d3bb059619ee27daa3ee))
+
+### Bug Fixes
+
+* release repo locks of PRs that landed through the merge queue ([#2102](https://github.com/nanobpm/nano-workforce/issues/2102)) ([92f42f0](https://github.com/nanobpm/nano-workforce/commit/92f42f033fbb22adb51611a432c088a45bd9116f)), references [#2099](https://github.com/nanobpm/nano-workforce/issues/2099)
+
 ## [0.366.3](https://github.com/nanobpm/nano-workforce/compare/v0.366.2...v0.366.3) (2026-12-31)
 
 ### Bug Fixes
