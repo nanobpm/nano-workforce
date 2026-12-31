@@ -217,10 +217,40 @@ test("epic runs: oldest incident wins, an incomplete sweep keeps the mirror, res
   });
 });
 
+interface StubEngine {
+  incidents: unknown[];
+  instances: unknown[];
+  failPage: number | null;
+  /** Runs while an incident search is in flight. */
+  onSearch?: () => void;
+}
+
+/** Run `action` while another handler's transaction (which first ran `write`) is open, then roll it back. */
+async function duringRollback<T>(app: TestApp, action: () => Promise<T>, write?: string): Promise<T> {
+  let opened = () => {};
+  let rollback = () => {};
+  const isOpen = new Promise<void>((r) => { opened = r; });
+  const held = new Promise<void>((r) => { rollback = r; });
+  const tx = serialTx(app.db.open(), async (q) => {
+    if (write) await q.exec(write);
+    opened();
+    await held;
+    throw new Error("rolled back");
+  });
+  const failed = assert.rejects(tx, /rolled back/);
+  await isOpen;
+  const acting = action();
+  // Long enough for an unqueued read or write to land inside the open transaction.
+  await Promise.race([acting, new Promise((r) => setTimeout(r, 200))]);
+  rollback();
+  await failed;
+  return acting;
+}
+
 /** A tracked epic run (instance 900, which called 901 and 902) against a stubbed engine the body reshapes. */
 async function withEpic(body: (h: {
   app: TestApp;
-  engine: { incidents: unknown[]; instances: unknown[]; failPage: number | null };
+  engine: StubEngine;
   resolved: string[];
   mirrored: () => Promise<string[]>;
   retry: (key: string) => Promise<{ status: number; body: any }>;
@@ -230,7 +260,7 @@ async function withEpic(body: (h: {
       "INSERT INTO plans (plan_key, repo, issue_number, issue_url, status, process_key, created_at, updated_at) VALUES ('owner/repo#9','owner/repo',9,'https://github.com/owner/repo/issues/9','dispatched','900','2026-01-01','2026-01-01')",
       [],
     );
-    const engine: { incidents: unknown[]; instances: unknown[]; failPage: number | null } = {
+    const engine: StubEngine = {
       incidents: [INC_A, INC_B],
       instances: [{ processInstanceKey: "900", parentProcessInstanceKey: null }, { processInstanceKey: "901", parentProcessInstanceKey: "900" }, { processInstanceKey: "902", parentProcessInstanceKey: "900" }],
       failPage: null,
@@ -238,9 +268,10 @@ async function withEpic(body: (h: {
     const resolved: string[] = [];
     const restore = installEngineRest((path, req) => {
       const { from = 0, limit = 100 } = req.page ?? {};
+      if (path === "incidents/search") engine.onSearch?.();
       if (path === "incidents/search") return engine.failPage === from / limit ? { status: 503 } : { body: { items: engine.incidents.slice(from, from + limit) } };
       if (path === "process-instances/search") {
-        const keys: string[] = req.filter.processInstanceKey.$in;
+        const keys: string[] = req.filter.processInstanceKey?.$in ?? [];
         return { body: { items: engine.instances.filter((i: any) => keys.includes(String(i?.processInstanceKey))) } };
       }
       const key = /^incidents\/([^/]+)\/resolution$/.exec(path)?.[1];
@@ -365,39 +396,109 @@ test("incident mirror writes never join another handler's transaction", async ()
     const INC_P = { incidentKey: "P", processInstanceKey: "100", state: "ACTIVE", creationTime: "2026-02-03" };
     engine.instances.push({ processInstanceKey: "100", parentProcessInstanceKey: null });
     const prIncident = async () => (await app.db.table<{ pr_key: string; incident_key: string | null }>("pull_requests", "pr_key").get("owner/repo#1"))?.incident_key;
-    /** Run `action` while another handler's transaction is open, then roll that transaction back. */
-    const duringRollback = async <T>(action: () => Promise<T>): Promise<T> => {
-      let opened = () => {};
-      let rollback = () => {};
-      const isOpen = new Promise<void>((r) => { opened = r; });
-      const held = new Promise<void>((r) => { rollback = r; });
-      const tx = serialTx(app.db.open(), async () => {
-        opened();
-        await held;
-        throw new Error("rolled back");
-      });
-      const failed = assert.rejects(tx, /rolled back/);
-      await isOpen;
-      const acting = action();
-      // Long enough for an unqueued write to land inside the open transaction.
-      await Promise.race([acting, new Promise((r) => setTimeout(r, 200))]);
-      rollback();
-      await failed;
-      return acting;
-    };
     // The stub ignores the instance filter, so serve one owner's incidents at a time.
-    await duringRollback(() => poll(app));
+    await duringRollback(app, () => poll(app));
     assert.deepEqual(await mirrored(), ["A"], "the poll's run mirror");
-    assert.equal((await duringRollback(() => retry("900"))).status, 200);
+    assert.equal((await duringRollback(app, () => retry("900"))).status, 200);
     assert.deepEqual(await mirrored(), ["B"], "the retry's run mirror");
     engine.incidents = [];
-    await duringRollback(() => poll(app));
+    await duringRollback(app, () => poll(app));
     assert.deepEqual(await mirrored(), [], "the poll's clearing");
 
     engine.incidents = [INC_P];
-    await duringRollback(() => poll(app));
+    await duringRollback(app, () => poll(app));
     assert.equal(await prIncident(), "P", "the poll's PR mirror");
-    assert.equal((await duringRollback(() => retry("100"))).status, 200);
+    assert.equal((await duringRollback(app, () => retry("100"))).status, 200);
     assert.equal(await prIncident(), null, "the retry's PR mirror");
   });
 });
+
+// PR #2094 review: a poll must not clear an incident on a run status that is later rolled back.
+test("an uncommitted run status never clears an incident mirror", async () => {
+  await withEpic(async ({ app, engine, mirrored }) => {
+    seedOwnRows(app);
+    engine.incidents = [INC_A];
+    await poll(app);
+    assert.deepEqual(await mirrored(), ["A"]);
+    // The only run that can hold an incident, seen without its instance.
+    await duringRollback(app, () => poll(app), "UPDATE plans SET process_key = NULL");
+    assert.deepEqual(await mirrored(), ["A"], "run");
+    assert.deepEqual(await ownIncidents(app), ["A", "A"]);
+    await duringRollback(app, () => poll(app), "UPDATE pull_requests SET status = 'abandoned'");
+    await duringRollback(app, () => poll(app), "UPDATE delivery_graph_runs SET status = 'failed'");
+    assert.deepEqual(await ownIncidents(app), ["A", "A"], "PR and delivery run");
+  });
+});
+
+test("an incident read for a PR or delivery run that changed meanwhile is not written to it", async () => {
+  await withEpic(async ({ app, engine }) => {
+    seedOwnRows(app);
+    const sql = app.db.source().db;
+    engine.incidents = [INC_A];
+    // Relaunched while the engine answered: the incident belongs to the previous instance.
+    engine.onSearch = () => {
+      sql.run("UPDATE pull_requests SET process_key = process_key || '1'", []);
+      sql.run("UPDATE delivery_graph_runs SET process_key = process_key || '1'", []);
+    };
+    await poll(app);
+    assert.deepEqual(await ownIncidents(app), [null, null], "relaunched");
+    engine.onSearch = undefined;
+    await poll(app);
+    assert.deepEqual(await ownIncidents(app), ["A", "A"]);
+    // Ended while the engine answered (with another incident): cleared, not updated.
+    engine.incidents = [INC_B];
+    engine.onSearch = () => {
+      sql.run("UPDATE pull_requests SET status = 'merged'", []);
+      sql.run("UPDATE delivery_graph_runs SET status = 'done'", []);
+    };
+    await poll(app);
+    assert.deepEqual(await ownIncidents(app), [null, null], "ended");
+  });
+});
+
+// PR #2094 review: `abandoned` is also the outcome of a run whose PR was closed; its instance can live on.
+for (const kind of ["feature", "epic"] as const) {
+  test(`a live ${kind} run whose outcome is abandoned still shows its incident; a terminated one does not`, async () => {
+    await withEpic(async ({ app, engine, mirrored }) => {
+      const sql = app.db.source().db;
+      const key = kind === "epic" ? "owner/repo#9" : "owner/repo#7";
+      if (kind === "feature") {
+        sql.run("DELETE FROM plans", []);
+        sql.run(
+          "INSERT INTO feature_runs (feature_key, repo, issue_number, issue_url, base_branch, status, process_key, created_at, updated_at) VALUES ('owner/repo#7','owner/repo',7,'https://github.com/owner/repo/issues/7','main','abandoned','900','2026-01-01','2026-01-01')",
+          [],
+        );
+      } else sql.run("UPDATE plans SET status = 'abandoned'", []);
+      const shown = async () => [
+        (await call(app, "getRun", { query: { key } })).body.incident?.key ?? null,
+        (await call(app, "listActivePrs", { query: { status: "incident" } })).body.items.map((i: any) => i.incident.key),
+        (await call(app, "listIncidents")).body.items.map((i: any) => i.incidentKey),
+      ];
+      engine.incidents = [INC_A];
+      await poll(app);
+      assert.deepEqual([await mirrored(), await shown()], [["A"], ["A", ["A"], ["A"]]]);
+
+      sql.run(kind === "epic" ? "UPDATE plans SET status = 'dispatched'" : "UPDATE feature_runs SET status = 'running'", []);
+      sql.run("INSERT OR REPLACE INTO _urban_instance_state (process_instance_key, state, waiting_on_human, updated_at) VALUES ('900', 'TERMINATED', 0, 't')", []);
+      assert.deepEqual(await shown(), [null, [], []]);
+      engine.onSearch = () => assert.fail("no run can hold an incident, so the engine is not asked");
+      await poll(app);
+      assert.deepEqual(await mirrored(), []);
+    });
+  });
+}
+
+/** A live PR and a live delivery run, which mirror incidents on their own rows. */
+function seedOwnRows(app: TestApp): void {
+  const sql = app.db.source().db;
+  sql.run(
+    "INSERT INTO pull_requests (pr_key, repo, number, url, status, process_key, created_at, updated_at) VALUES ('owner/repo#1','owner/repo',1,'https://github.com/owner/repo/pull/1','converging','100','2026-01-01','2026-01-01')",
+    [],
+  );
+  sql.run("INSERT INTO delivery_graph_runs (run_key, title, digest, status, process_key, created_at, updated_at) VALUES ('g1','g','d','running','200','2026-01-01','2026-01-01')", []);
+}
+
+const ownIncidents = async (app: TestApp) => [
+  (await app.db.table<{ incident_key: string | null }>("pull_requests", "pr_key").all())[0]?.incident_key,
+  (await app.db.table<{ incident_key: string | null }>("delivery_graph_runs", "run_key").all())[0]?.incident_key,
+];

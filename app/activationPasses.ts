@@ -11,7 +11,7 @@ import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
-import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus } from "./deliveryGraphRun.ts";
+import { DELIVERY_GRAPH_TERMINAL_STATUSES, deliveryGraphRuns, deliveryGraphRunsTracking, effectiveDeliveryRunStatus, type TrackedDeliveryGraphRun } from "./deliveryGraphRun.ts";
 import { type EngineHeaderSource, type EngineRest, engineHeaderSource, resolveEngineHeaders } from "./engineAuth.ts";
 import { searchDescendantInstanceKeys } from "./escalationPasses.ts";
 import { featureRunsTracking, projectFeatureLease } from "./feature.ts";
@@ -20,7 +20,7 @@ import { markActivationJobsGone, pruneJobActivationEvents, recordJobActivationOb
 import type { JobSearchItem } from "./mergeStage.ts";
 import { recordPipeline } from "./pipeline.ts";
 import { ageWaitingJobs } from "./priorityPasses.ts";
-import { prs, prsTracking } from "./prSubmit.ts";
+import { prs, prsTracking, type TrackedPullRequest } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
 import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
@@ -702,8 +702,11 @@ export async function pollIncidentsImpl(
  * adds newly found incidents but never changes or clears a last-known one. The database half holds the
  * write queue, so no write joins (and is lost with) another handler's open transaction. */
 async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
-  const { located, complete } = (await anyRunCanHoldIncident(data)) ? await locateActiveIncidents(base, headers) : { located: [], complete: true };
+  const sweep = (await queuedSection(() => anyRunCanHoldIncident(data))) ? await locateActiveIncidents(base, headers) : null;
   await queuedSection(async () => {
+    // Nothing was asked of the engine: that says no incident is left only while there is still no such run.
+    if (sweep === null && (await anyRunCanHoldIncident(data))) return;
+    const { located, complete } = sweep ?? { located: [], complete: true };
     const found = await incidentsByRun(data, located);
     const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
     for (const [processKey, { kind, incidents }] of found) {
@@ -751,7 +754,12 @@ async function reconcilePrIncidents(
   headers: EngineHeaderSource,
   finish?: IncidentPrFinisher,
 ) {
-  const all = await prsTracking(data).all();
+  const mirrored: IncidentMirrored<TrackedPullRequest> = {
+    current: (pr) => prsTracking(data).get(pr.pr_key),
+    live: (pr) => !!pr.process_key && !TERMINAL_STATUSES.includes(pr.derived_status),
+    update: (pr, patch) => prs(data).update(pr.pr_key, patch),
+  };
+  const all = await queuedSection(() => prsTracking(data).all());
   for (const pr of all) {
     // No live instance to inspect (never created, mid-transition, or terminal — the run has
     // finished or was given up, so its instance is gone) → make sure no stale incident lingers on
@@ -760,13 +768,13 @@ async function reconcilePrIncidents(
     // `abandoned` on `derived_status`, so a base read would keep reconciling incidents against a dead
     // instance. Reuses the canonical `TERMINAL_STATUSES` so incident logic can't drift from the rest
     // of the status machine. Writes stay on the base `prs`.
-    if (!pr.process_key || TERMINAL_STATUSES.includes(pr.derived_status)) {
+    if (!pr.process_key || !mirrored.live(pr)) {
       if (finish && hasPendingTerminalFinalization(pr)) {
         await retryPendingTerminalFinalization(data, finish.engine, pr, finish.token).catch((err) => {
           console.error(`[poller] incidents ${pr.pr_key}: finish pending retirement failed: ${err}`);
         });
       }
-      await clearIncidentMirror(pr, (patch) => prs(data).update(pr.pr_key, patch));
+      await reconcileIncidentMirror(mirrored, pr, undefined);
       continue;
     }
 
@@ -789,12 +797,12 @@ async function reconcilePrIncidents(
         return null;
       });
       if (retired === true) {
-        await clearIncidentMirror(pr, (patch) => prs(data).update(pr.pr_key, patch));
+        await reconcileIncidentMirror(mirrored, pr, undefined);
         continue;
       }
     }
 
-    await writeIncidentMirror(pr, active, (patch) => prs(data).update(pr.pr_key, patch));
+    await reconcileIncidentMirror(mirrored, pr, active);
   }
 }
 
@@ -814,10 +822,15 @@ async function reconcileDeliveryIncidents(
   headers: EngineHeaderSource,
 ) {
   const terminal: readonly string[] = DELIVERY_GRAPH_TERMINAL_STATUSES;
-  const all = await deliveryGraphRunsTracking(data).all();
+  const mirrored: IncidentMirrored<TrackedDeliveryGraphRun> = {
+    current: (run) => deliveryGraphRunsTracking(data).get(run.run_key),
+    live: (run) => !!run.process_key && !terminal.includes(effectiveDeliveryRunStatus(run)),
+    update: (run, patch) => deliveryGraphRuns(data).update(run.run_key, patch),
+  };
+  const all = await queuedSection(() => deliveryGraphRunsTracking(data).all());
   for (const run of all) {
-    if (!run.process_key || terminal.includes(effectiveDeliveryRunStatus(run))) {
-      await clearIncidentMirror(run, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
+    if (!run.process_key || !mirrored.live(run)) {
+      await reconcileIncidentMirror(mirrored, run, undefined);
       continue;
     }
 
@@ -830,44 +843,63 @@ async function reconcileDeliveryIncidents(
     }
     if (active === undefined) continue;
 
-    await writeIncidentMirror(run, active, (patch) => deliveryGraphRuns(data).update(run.run_key, patch));
+    await reconcileIncidentMirror(mirrored, run, active);
   }
 }
 
-/** Null all four incident columns when any is set (a terminal / instance-less record must not keep
- * a stale mirror). Shared by both reconcile halves so the clearing shape can never drift. Holds the
- * write queue, so the write never joins another handler's open transaction. */
-async function clearIncidentMirror(
-  row: IncidentMirror,
-  update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
-) {
-  if (row.incident_key || row.incident_type || row.incident_message || row.incident_since) {
-    await queuedSection(() => update({ incident_key: null, incident_type: null, incident_message: null, incident_since: null, updated_at: now() }));
-  }
+/** An aggregate that carries the four incident columns on its own row. */
+interface IncidentMirrored<R> {
+  /** The row as it is now. */
+  current: (row: R) => Promise<R | undefined>;
+  /** Whether the row has an instance that can hold an incident. */
+  live: (row: R) => boolean;
+  update: (row: R, patch: IncidentMirror & { updated_at: string }) => Promise<unknown>;
 }
 
-/** Write the mirrored incident onto the row — or clear it when `active` is null — updating (and
- * bumping `updated_at`) only on an actual change so a steady state doesn't churn the grid. Holds the
- * write queue, like {@link clearIncidentMirror}. */
-async function writeIncidentMirror(
-  row: IncidentMirror,
-  active: IncidentSearchItem | null,
-  update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
+/** Bring one row's incident mirror up to date with `active`, what the engine reported for the instance on
+ * `seen` (`undefined`: it was not asked, or its answer no longer applies). `seen` can be stale by the time
+ * the engine has answered, so everything is decided again on the row as committed, holding the write queue:
+ * a row whose run has ended is cleared, a live one is only written from its own instance's report. */
+async function reconcileIncidentMirror<R extends IncidentMirror & { process_key?: string | null }>(
+  mirrored: IncidentMirrored<R>,
+  seen: R,
+  active: IncidentSearchItem | null | undefined,
 ) {
+  if (!incidentMirrorPatch(seen, active ?? null)) return; // nothing to change
+  await queuedSection(async () => {
+    const row = await mirrored.current(seen);
+    if (!row) return;
+    const live = mirrored.live(row);
+    if (live && (active === undefined || String(row.process_key) !== String(seen.process_key))) return;
+    await writeIncidentMirror(row, live ? (active ?? null) : null, (patch) => mirrored.update(row, patch));
+  });
+}
+
+/** The incident columns that make `row` show `active` (null: no incident), or null when it already does. */
+function incidentMirrorPatch(row: IncidentMirror, active: IncidentSearchItem | null): IncidentMirror | null {
   const next: IncidentMirror = {
     incident_key: active?.incidentKey ?? null,
     incident_type: active?.errorType ?? null,
     incident_message: active?.errorMessage ?? null,
     incident_since: active?.creationTime ?? null,
   };
-  if (
-    next.incident_key !== (row.incident_key ?? null) ||
-    next.incident_type !== (row.incident_type ?? null) ||
-    next.incident_message !== (row.incident_message ?? null) ||
-    next.incident_since !== (row.incident_since ?? null)
-  ) {
-    await queuedSection(() => update({ ...next, updated_at: now() }));
-  }
+  const same =
+    next.incident_key === (row.incident_key ?? null) &&
+    next.incident_type === (row.incident_type ?? null) &&
+    next.incident_message === (row.incident_message ?? null) &&
+    next.incident_since === (row.incident_since ?? null);
+  return same ? null : next;
+}
+
+/** Make the row show `active`, updating (and bumping `updated_at`) only on an actual change so a steady
+ * state doesn't churn the grid. The caller holds the write queue and read `row` while holding it. */
+async function writeIncidentMirror(
+  row: IncidentMirror,
+  active: IncidentSearchItem | null,
+  update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
+) {
+  const next = incidentMirrorPatch(row, active);
+  if (next) await update({ ...next, updated_at: now() });
 }
 
 /** The `wave-merged` message name (`resources/processes/plan-fanout.bpmn`): the `wait-wave-merged`

@@ -147,9 +147,9 @@ export async function locateActiveIncidents(base: string, headers: EngineHeaderS
 /** The feature or epic run whose CURRENT instance is `processKey`, or null. */
 async function runAt(data: DataLayer, processKey: string) {
   const feature = await featureRunsTracking(data).findOne({ process_key: processKey });
-  if (feature) return { kind: "feature" as const, runKey: feature.feature_key, title: feature.title ?? null, derivedStatus: feature.derived_status };
+  if (feature) return { kind: "feature" as const, runKey: feature.feature_key, title: feature.title ?? null, ended: ended(feature) };
   const plan = await plansTracking(data).findOne({ process_key: processKey });
-  if (plan) return { kind: "epic" as const, runKey: plan.plan_key, title: plan.title ?? null, derivedStatus: plan.derived_status };
+  if (plan) return { kind: "epic" as const, runKey: plan.plan_key, title: plan.title ?? null, ended: ended(plan) };
   return null;
 }
 
@@ -177,19 +177,22 @@ export async function incidentsByRun(
   return out;
 }
 
-/** A terminated instance can hold no incident; its mirror row only waits for the next poll to go. */
-const ended = (derivedStatus: string): boolean => derivedStatus === RUN_TERMINAL_STATUS.outOfBandTerminate;
+/** Whether the run's instance is known to be terminated, so it can hold no incident; its mirror row only
+ * waits for the next poll to go. `abandoned` proves that only when the tracking view derived it from the
+ * engine: stored on the row it is an outcome (the run's PR was closed), and the instance may still be live. */
+const ended = (run: { status: string; derived_status: string }): boolean =>
+  run.derived_status === RUN_TERMINAL_STATUS.outOfBandTerminate && run.status !== RUN_TERMINAL_STATUS.outOfBandTerminate;
 
 /** Whether any feature or epic run has an instance that could hold an incident; if none has, the engine
  * need not be asked. A run that recorded its outcome still counts, because its instance may not have ended. */
 export async function anyRunCanHoldIncident(data: DataLayer): Promise<boolean> {
-  const can = (r: { process_key?: string | null; derived_status: string }) => !!r.process_key && !ended(r.derived_status);
+  const can = (r: { process_key?: string | null; status: string; derived_status: string }) => !!r.process_key && !ended(r);
   return (await featureRunsTracking(data).all()).some(can) || (await plansTracking(data).all()).some(can);
 }
 
 /** The mirrored incident of one run, for the single-run lookup. */
-export async function runIncidentFor(data: DataLayer, run: { process_key?: string | null; derived_status: string }): Promise<StatusIncident | null> {
-  if (!run.process_key || ended(run.derived_status)) return null;
+export async function runIncidentFor(data: DataLayer, run: { process_key?: string | null; status: string; derived_status: string }): Promise<StatusIncident | null> {
+  if (!run.process_key || ended(run)) return null;
   const row = await runIncidents(data).get(run.process_key);
   return row ? statusIncidentFor(row) : null;
 }
@@ -213,7 +216,7 @@ export async function incidentRuns(data: DataLayer): Promise<IncidentRun[]> {
   for (const row of await runIncidents(data).all()) {
     const run = await runAt(data, row.process_key);
     const incident = statusIncidentFor(row);
-    if (!run || !incident || ended(run.derivedStatus)) continue;
+    if (!run || !incident || run.ended) continue;
     const tasks = await userTasks(data).find({ subject_type: run.kind === "epic" ? "plan" : "feature", subject_key: run.runKey });
     const newest = tasks.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
     out.push({
