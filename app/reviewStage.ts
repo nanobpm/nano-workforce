@@ -635,6 +635,8 @@ export async function retireTerminalReviewWait(
   parkedOn: ParkedOn = "review-wait",
   reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) =>
     reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
+  /** Re-checked after every GitHub read, just before the cancel; `false` leaves the run alone (#2089). */
+  stillParked: () => Promise<boolean> = async () => true,
 ): Promise<boolean | null> {
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
@@ -674,6 +676,7 @@ export async function retireTerminalReviewWait(
     // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
     if (!gone) return null;
   }
+  if (!(await stillParked())) return null;
   if (pr.process_key != null) {
     const key = String(pr.process_key);
     const reason = `${PARKED_TEXT[parkedOn].reason}${RETIRE_REASON_MARK}${liveness} out-of-band`;
@@ -705,7 +708,7 @@ export async function retireTerminalReviewWait(
   }
   if (liveness === "merged") {
     const ts = now();
-    await prs(data).update(pr.pr_key, { status: "merged", merged_at: ts, updated_at: ts });
+    await prs(data).update(pr.pr_key, { status: "merged", merged_at: pr.merged_at ?? ts, updated_at: ts });
     // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
     // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
     await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");

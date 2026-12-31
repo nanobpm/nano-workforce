@@ -749,25 +749,37 @@ async function reconcilePrIncidents(
   }
 }
 
+/** The instances with an agent job waiting for a worker and none leased; empty when the queue is unreadable. */
+async function instancesWithOnlyQueuedAgentJobs(engine: EngineClient): Promise<Set<string>> {
+  const queued = new Set<string>();
+  const leased = new Set<string>();
+  for (const j of (await readLiveJobs(engine)) ?? []) {
+    if (j.processInstanceKey && isAgentJobType(j.type ?? "")) (j.worker ? leased : queued).add(String(j.processInstanceKey));
+  }
+  for (const key of leased) queued.delete(key);
+  return queued;
+}
+
 /** Ends every PR loop whose agent job is still QUEUED although its PR has merged or closed (issue #2089).
  * GitHub deletes the head branch on merge, so a worker leasing such a job (fix-ci, rebase, pr-review, …)
  * cannot provision and fails it into an incident. Cancelling the instance takes the job off the queue.
  * Uses the ONE terminal-PR retirement. A LEASED job is left alone: its agent may be finishing, and
- * {@link pollIncidents} retires the loop if it could not provision. An unreadable queue or PR ends nothing. */
+ * {@link pollIncidents} retires the loop if it could not provision. The queue is read again just before the
+ * cancel, because a worker can lease the job during the PR reads. An unreadable queue or PR ends nothing.
+ * A terminal ROW is not skipped: another pass may have settled it without cancelling its instance (the wave
+ * gate's `abandonClosedPr`), and the queued job proves the instance is live. */
 export async function pollQueuedJobsOfFinishedPrs(
   data: DataLayer,
   engine: EngineClient,
   token: string,
 ): Promise<void> {
-  const queued = new Set<string>();
-  for (const j of (await readLiveJobs(engine)) ?? []) {
-    if (!j.worker && j.processInstanceKey && isAgentJobType(j.type ?? "")) queued.add(String(j.processInstanceKey));
-  }
+  const queued = await instancesWithOnlyQueuedAgentJobs(engine);
   if (queued.size === 0) return;
   for (const pr of await prsTracking(data).all()) {
-    if (!pr.process_key || !queued.has(String(pr.process_key)) || TERMINAL_STATUSES.includes(pr.derived_status)) continue;
+    const key = String(pr.process_key ?? "");
+    if (!queued.has(key)) continue;
     try {
-      await retireTerminalReviewWait(data, engine, pr, token, "queued-job");
+      await retireTerminalReviewWait(data, engine, pr, token, "queued-job", undefined, async () => (await instancesWithOnlyQueuedAgentJobs(engine)).has(key));
     } catch (err) {
       console.error(`[poller] ${pr.pr_key}: retire finished PR with a queued agent job failed: ${err}`);
     }

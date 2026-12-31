@@ -929,7 +929,8 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     unreadable → dispatch.
   - The poller's `pollQueuedJobsOfFinishedPrs` pass covers a PR that merges or closes while the job is
     queued, in either loop. It ends the run through `retireTerminalReviewWait`, which cancels the
-    instance and its job. A leased job is left alone; if it fails to provision, the incident pass
+    instance and its job, even when the PR row is already terminal. A leased job is left alone (the lease
+    is read again just before the cancel); if it fails to provision, the incident pass
     retires the run (#1023).
 - **CI auto-fix** — a `blocked` verdict means a **required check failed**
   (`classifyMergeability`). Rather than escalate immediately, the stage dispatches a
