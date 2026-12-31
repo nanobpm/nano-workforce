@@ -1,15 +1,14 @@
 // The cockpit STRUCTURED transcript view — derived from the one ORDERED DISPLAY projection (#566, #757).
 //
-// Beside the byte-level replay (`transcript-render.ts` feeds stored chunks through the live terminal
-// renderer for pixel-faithful playback), the cockpit shows a STRUCTURED view of a captured session. That
-// view is a DERIVATION of the one typed event log — it re-parses nothing. It folds the stored chunks
+// The cockpit shows a STRUCTURED view of a live relay stream. That view is a DERIVATION of the one typed
+// event log — it re-parses nothing. It folds the stream's chunks
 // through the single {@link parseTranscriptEvent} parser and the canonical ORDERED DISPLAY projection
 // ({@link createDisplayProjection}, agentic #566): the projection coalesces transport-fragmented message
 // deltas ("I", "not", "ice I am act", …) back into ONE growing block per logical message, and interleaves
 // text blocks, tool cards and permission prompts in strict chronological (offset) order. So a split word
 // reconstructs into exactly that word in one coherent block — never one bordered card per delta — and a
-// tool call issued mid-message renders between the text before and after it (issue #757). The raw log,
-// its offsets and byte-faithful replay are untouched; the drift-guard test enforces this module never
+// tool call issued mid-message renders between the text before and after it (issue #757). The raw log
+// and its offsets are untouched; the drift-guard test enforces this module never
 // parses chunks itself.
 //
 // INCREMENTAL, not rebuild-on-every-chunk. {@link createIncrementalTranscript} keeps the display
@@ -17,7 +16,7 @@
 // block's node in place (append a new node, or patch an existing one) instead of rebuilding the whole
 // transcript tree. That is what lets the browser adapter (`pages/cockpit/mount.js`) preserve the
 // operator's selection, expansion and scroll position and auto-follow only at the tail. {@link
-// renderDerivedTranscript} is the pure batch convenience over the same fold — historical replay renders
+// renderDerivedTranscript} is the pure batch convenience over the same fold — a whole page renders
 // IDENTICALLY to the final live rendering because both drive the one incremental renderer.
 //
 // Framework-free and DOM-agnostic, like the sibling cockpit views: it draws into the injected {@link
@@ -40,7 +39,15 @@ import {
   utf8ByteLength,
 } from "@nanobpm/agentic/transcript";
 import { createDisplayProjection } from "../transcript-display.ts";
-import type { TranscriptDataReport } from "./transcript-render.ts";
+
+/** One page of a stream's chunks, in the shape the relay delivers them. */
+export interface TranscriptDataReport {
+  readonly stream: string;
+  readonly from: number;
+  readonly gap: boolean;
+  readonly nextOffset: number;
+  readonly entries: readonly { readonly offset: number; readonly chunk: string }[];
+}
 
 /**
  * Derive the structured (event-fold) view of a fetched transcript page — the flat message/tool/permission
@@ -68,7 +75,7 @@ export interface DerivedTranscriptDom {
 /**
  * Options for {@link renderDerivedTranscript}. This is the SHARED SEAM the wave-2 escalation bridge
  * attaches its handler to: an escalate-policy permission prompt's Allow/Deny buttons invoke
- * {@link onPermissionResolve} on click (mirroring how `transcript-render.ts` wires `onReplay`). The
+ * {@link onPermissionResolve} on click. The
  * render itself only *invokes* the callback — the relay round-trip that actually releases the blocked
  * agent lives in the bridge, not here. Optional/defaulted so the 3-arg call sites keep working.
  */

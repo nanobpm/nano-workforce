@@ -17,15 +17,14 @@
 // It renders the SUPPLY worker list ONLY — NOT the packaged demand×supply matrix / missing-agent reds
 // / diversity-SLO light (deferred to enrolment epic #152).
 //
-// The transcript is RENDERED, not dumped (#660): both the live drill and the past-session replay feed
-// their `nwfTranscriptEvent` chunks through `renderDerivedTranscript` — the SAME parse→derive→render
-// path the typed core uses — so the operator sees readable message turns + tool/diff/permission cards
+// The transcript is RENDERED, not dumped (#660): the live drill feeds its `nwfTranscriptEvent` chunks
+// through the SAME parse→derive→render path the typed core uses — so the operator sees readable message turns + tool/diff/permission cards
 // instead of raw event JSON. That renderer is NOT re-copied here (the drift that caused #660): it is
 // imported from `./generated/transcript-derive.js`, a build-step emit of the ONE typed core
 // (`app/agentic/cockpit/transcript-derive.ts` + `app/agentic/transcript-events.ts`) that a drift-guard
 // test keeps byte-identical to its source.
 import { RelayChannelClient, TerminalSession } from "@nanobpm/agentic/cockpit";
-import { renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
+import { agentHistoryPanelText, renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
 import { agentHistoryView, agentSessionsView } from "./generated/agent-history-view.js";
 import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 
@@ -383,105 +382,6 @@ function renderWorkerDetail(host, doc, view, onBack, onDrill) {
   host.appendChild(root);
 }
 
-// ── past-sessions projection + render (mirrors app/agentic/cockpit/transcript-view.ts + -render.ts) ──
-
-function humanBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function humanDuration(ms) {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.round(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.round(m / 60);
-  if (h < 48) return `${h}h`;
-  return `${Math.round(h / 24)}d`;
-}
-
-function sessionLabel(t) {
-  const parts = [];
-  if (t.processDefinitionId != null) parts.push(t.processDefinitionId);
-  if (t.elementId != null) parts.push(t.elementId);
-  if (t.processInstanceKey != null) parts.push(`inst ${t.processInstanceKey}`);
-  if (t.planKey != null) parts.push(t.planKey);
-  if (parts.length > 0) return parts.join(" \u00b7 ");
-  if (t.jobKey != null) return `job ${t.jobKey}`;
-  return t.stream;
-}
-
-function transcriptsView(report) {
-  const sessions = (report.items ?? [])
-    .map((t) => ({
-      stream: t.stream,
-      label: sessionLabel(t),
-      jobKey: t.jobKey,
-      status: t.status,
-      lifecycle: t.lifecycle,
-      size: humanBytes(t.byteLength),
-      byteLength: t.byteLength,
-      capturedAt: t.completedAt ?? t.createdAt,
-    }))
-    .sort((a, b) => {
-      const byTime = String(b.capturedAt).localeCompare(String(a.capturedAt));
-      return byTime !== 0 ? byTime : a.stream.localeCompare(b.stream);
-    });
-  return { sessions, count: sessions.length, retention: humanDuration(report.retentionMs) };
-}
-
-function sessionRow(doc, session, onReplay, activeStream) {
-  const row = el(doc, "tr", "cockpit-past-session");
-  row.setAttribute("data-stream", session.stream);
-  row.setAttribute("data-status", session.status);
-  if (session.jobKey != null) row.setAttribute("data-job-key", session.jobKey);
-  if (activeStream === session.stream) row.setAttribute("data-active", "true");
-  const nameCell = el(doc, "td", "cockpit-td cockpit-past-name");
-  const button = el(doc, "button", "cockpit-past-replay", session.label);
-  button.setAttribute("type", "button");
-  button.setAttribute("data-stream", session.stream);
-  if (onReplay) button.addEventListener("click", () => onReplay(session.stream));
-  nameCell.appendChild(button);
-  row.appendChild(nameCell);
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-past-status", session.status));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-past-size", session.size));
-  row.appendChild(el(doc, "td", "cockpit-td cockpit-past-captured", session.capturedAt));
-  return row;
-}
-
-function renderTranscripts(host, doc, view, onReplay, activeStream, title = "Past sessions", emptyText = "No captured sessions yet.") {
-  host.replaceChildren();
-  const root = el(doc, "div", "cockpit-past");
-  root.setAttribute("data-session-count", String(view.count));
-  const header = el(doc, "header", "cockpit-past-header");
-  header.appendChild(el(doc, "h2", "cockpit-past-title", title));
-  const summary = el(doc, "span", "cockpit-past-summary", view.retention != null ? `${view.count} \u00b7 kept ${view.retention}` : `${view.count}`);
-  summary.setAttribute("data-summary", "past");
-  header.appendChild(summary);
-  root.appendChild(header);
-  if (view.count === 0) {
-    const empty = el(doc, "div", "cockpit-past-empty", emptyText);
-    empty.setAttribute("data-empty", "true");
-    root.appendChild(empty);
-    host.appendChild(root);
-    return;
-  }
-  const table = el(doc, "table", "cockpit-past-table");
-  const thead = el(doc, "thead", "cockpit-past-thead");
-  const head = el(doc, "tr", "cockpit-past-head");
-  for (const label of ["session", "status", "size", "captured"]) head.appendChild(el(doc, "th", "cockpit-th", label));
-  thead.appendChild(head);
-  table.appendChild(thead);
-  const tbody = el(doc, "tbody", "cockpit-past-tbody");
-  for (const session of view.sessions) tbody.appendChild(sessionRow(doc, session, onReplay, activeStream));
-  table.appendChild(tbody);
-  root.appendChild(table);
-  host.appendChild(root);
-}
-
 // ── transcript rendering (#660, #757) ───────────────────────────────────────────────────────────
 //
 // An INCREMENTAL rendered-transcript sink over `host`: it feeds each relay `{offset, chunk}` into the
@@ -504,7 +404,7 @@ function transcriptSink(host, stream, opts = {}) {
   const raf = win && typeof win.requestAnimationFrame === "function" ? win.requestAnimationFrame.bind(win) : undefined;
   const caf = win && typeof win.cancelAnimationFrame === "function" ? win.cancelAnimationFrame.bind(win) : undefined;
 
-  let renderer = createIncrementalTranscript(host, doc, stream, opts);
+  const renderer = createIncrementalTranscript(host, doc, stream, opts);
   const pending = []; // buffered {offset, chunk} awaiting the next flush
   let gapPending = false; // a retention gap to open before the next flush's chunks
   let frame = 0; // scheduled animation-frame handle (0 = none)
@@ -553,18 +453,6 @@ function transcriptSink(host, stream, opts = {}) {
     add: (offset, chunk) => {
       pending.push({ offset, chunk });
       schedule();
-    },
-    /** Render a whole fetched transcript page in one pass (static replay) — rebuild from a fresh projection. */
-    replace: (data) => {
-      if (frame !== 0 && caf) caf(frame);
-      frame = 0;
-      pending.length = 0;
-      gapPending = false;
-      renderer = createIncrementalTranscript(host, doc, data.stream ?? stream, opts);
-      if (data.gap) renderer.noteGap();
-      const entries = [...(data.entries ?? [])].sort((a, b) => a.offset - b.offset);
-      for (const entry of entries) renderer.applyChunk(entry);
-      followTail();
     },
     /** Tear down the scheduler when the terminal region is claimed by another session (or disposed). */
     dispose: () => {
@@ -620,18 +508,11 @@ function relaySocketFactory(url) {
  * @param {number} [opts.agentHistoryMaxMs] — cap on the stretched agent-history interval (default 120000).
  * @param {number} [opts.staleAfterMs] — a worker is rendered "stale" once its last heartbeat is at
  *   least this many ms old (default 15000).
- * @param {number} [opts.pastFetchTimeoutMs] — upper bound (ms) on a single bounded engine JSON fetch:
- *   both a past-sessions transcripts fetch AND (via `boundedJson`) an engine agent-history fetch are
- *   aborted past this so a hung endpoint can't wedge the past or agent-history panel (default 15000).
- * @param {string} [opts.transcriptsUrl] — the captured-session list endpoint backing the always-on
- *   "past sessions" history + replay (default
- *   `new URL("../app/api/agentic/transcripts", import.meta.url).href`, module-anchored so it
- *   resolves to the app root `<appMount>/app/api/agentic/transcripts`, not the `/cockpit/` shell
- *   base). The per-session replay read uses the proxy-safe `?stream=` query form on this same URL
- *   (#744 — never a `/…/<id>` path segment, which a decoding gateway splits on encoded slashes).
+ * @param {number} [opts.pastFetchTimeoutMs] — upper bound (ms) on a single engine history fetch, which
+ *   is aborted past this so a hung endpoint can't wedge the history panel (default 15000).
  * @param {string} [opts.agentInstancesUrl] — the engine-native SETTLED agent-history list endpoint
  *   (default `new URL("../app/api/agentic/agent-instances", import.meta.url).href`, module-anchored
- *   like the others). Selecting a run reads `…/agent-instances/{agentInstanceKey}/history` off this
+ *   like the others). A worker's detail page adds `?instance=` to list only its jobs. Selecting a run reads `…/agent-instances/{agentInstanceKey}/history` off this
  *   same base (issue #745/#747). Keyed by agentInstanceKey — the engine read seam, not a relay stream.
  * @returns a handle with `.dispose()`.
  */
@@ -655,7 +536,6 @@ export function mountCockpit(host, opts = {}) {
   // the right endpoint on all three surfaces regardless of the document base — the console never
   // injects window.__NANO_APP_VIEW__, so this default is what actually runs there too.
   const reportUrl = opts.reportUrl ?? new URL("../app/api/agentic/supply", import.meta.url).href;
-  const transcriptsUrl = opts.transcriptsUrl ?? new URL("../app/api/agentic/transcripts", import.meta.url).href;
   const agentInstancesUrl = opts.agentInstancesUrl ?? new URL("../app/api/agentic/agent-instances", import.meta.url).href;
   const hookSecret = opts.hookSecret;
   const relayUrl = opts.relayUrl ?? defaultRelayUrl(opts.relayToken, opts.relayCapability);
@@ -674,9 +554,8 @@ export function mountCockpit(host, opts = {}) {
     );
   }
   const staleAfterMs = opts.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
-  // Upper bound on a single "past sessions" transcripts fetch. refreshPast() is single-flight, so a
-  // fetch that HANGS (never settles) would otherwise leave `pastRefreshing` stuck true forever and
-  // permanently disable the past panel; a bounded (aborting) fetch clears the flag so the next poll retries.
+  // Upper bound on a single engine history fetch. The list refresh is single-flight, so a fetch that
+  // HANGS would otherwise wedge the panel forever; an aborting fetch lets the next poll retry.
   const pastFetchTimeoutMs = opts.pastFetchTimeoutMs ?? DEFAULT_PAST_FETCH_TIMEOUT_MS;
   if (!isPosInt(pastFetchTimeoutMs)) {
     throw new RangeError(
@@ -693,17 +572,14 @@ export function mountCockpit(host, opts = {}) {
   };
 
   // Stable skeleton: a volatile supply-list region the poll re-renders, then the PERSISTENT terminal
-  // region a refresh never touches (so a drilled-in/replayed transcript survives a list refresh), then
-  // the volatile "past sessions" region. Ordered so the rendered transcript sits DIRECTLY BENEATH the
-  // "Workers — supply" table (#660), with past-sessions relocated below it. The terminal panel title
-  // distinguishes live vs replayed.
+  // region a refresh never touches (so a drilled-in transcript survives a list refresh), then the
+  // volatile engine history. Ordered so the rendered transcript sits DIRECTLY BENEATH the
+  // "Workers — supply" table (#660).
   host.replaceChildren();
   const shell = el(doc, "div", "cockpit-shell");
   const listRegion = el(doc, "div", "cockpit-supply-region");
-  const pastRegion = el(doc, "div", "cockpit-past-region");
   // The engine-native SETTLED agent-history panel (issue #745): a list region + a detail region,
-  // sourced from the engine read model and keyed by agentInstanceKey (distinct from the relay
-  // past-sessions overlay above).
+  // sourced from the engine read model and keyed by agentInstanceKey.
   const agentRegion = el(doc, "div", "cockpit-agent-region");
   const agentDetailRegion = el(doc, "div", "cockpit-agent-detail-region");
   const terminalPanel = el(doc, "section", "cockpit-terminal");
@@ -725,7 +601,6 @@ export function mountCockpit(host, opts = {}) {
   shell.appendChild(focusBanner);
   shell.appendChild(listRegion);
   shell.appendChild(terminalPanel);
-  shell.appendChild(pastRegion);
   shell.appendChild(agentRegion);
   shell.appendChild(agentDetailRegion);
   host.appendChild(shell);
@@ -736,19 +611,11 @@ export function mountCockpit(host, opts = {}) {
   let generation = 0;
   let drill; // { stream, client }
   let terminal; // the current rendered-transcript sink
-  let mode; // "live" | "replay" | undefined
-  let shownStream;
+  let mode; // "live" | undefined
   let route = parseCockpitRoute(location.hash);
   let view;
-  // Bumped by every drillInto()/replayInto()/dispose() that claims the terminal region, so a slow
-  // replay fetch that resolves after a newer selection drops its result instead of clobbering it.
-  let opToken = 0;
-  // True while a refreshPast() fetch is outstanding, so the supply poll never stacks past-fetches
-  // against a slow/hung transcripts endpoint.
-  let pastRefreshing = false;
-  let pastRefreshPending = false;
-  // Single-flight latch for the engine agent-history list refresh (mirrors pastRefreshing), and the
-  // agent instance whose settled history is currently shown in the detail region.
+  // Single-flight latch for the engine agent-history list refresh, and the agent instance whose
+  // settled history is currently shown in the detail region.
   let agentRefreshing = false;
   // When the periodic (supply-tick-driven) agent-history refresh is next due, and the current delay
   // (#1368). 0 = due now; reset on focus change / tab becoming visible.
@@ -765,42 +632,34 @@ export function mountCockpit(host, opts = {}) {
   let autoHistoryKey;
   // The agent run a host link asked for (#1560); dropped on any focus change.
   let preferredAgentInstanceKey;
+  // True once the operator picked a run under the current focus, so the focus never replaces it.
+  let userPickedRun = false;
   // Process focus (#833). `focusKey` is the linked process instance; `focusKeys` grows to every
   // process instance in its tree that hosts one of its agents (a call-activity CHILD runs the agent
   // job, so its correlation carries the child key). While `focusAuto` holds, the terminal follows the
-  // focus (live drill if a job is running, else the newest captured transcript); any operator
+  // focus (live drill while a job is running; its settled turns are in the history panel); any operator
   // selection clears it so the cockpit never yanks the panel away from what they chose.
   let lastReport;
   let focusKey;
   let focusKeys = new Set();
   let focusAuto = false;
-  // The per-tree transcript-scan lock, scoped to the focus generation that holds it rather than a
-  // shared boolean: a stale scan from a superseded focus must NOT block the new focus's scan, and its
-  // late settle must NOT release the new focus's lock (review #834). `undefined` = free.
-  let focusReplayGen;
   // Bumped by every setFocus(); captured before each focus-scoped async read (agent-instances list,
-  // per-tree transcript scan, history detail) so a response that resolves after the focus changed —
+  // history detail) so a response that resolves after the focus changed —
   // including an A→B→A flip where the key matches again — is dropped instead of mutating the new
   // focus's `focusKeys`, terminal, or agent detail (review #834).
   let focusGen = 0;
   // The stream of a live drill the FOCUS auto-selected (vs. one the operator picked). When that job
-  // finishes (its correlation drops out) the auto drill is torn down so the focus can fall back to the
-  // newest capture; a manually chosen stream is never auto-closed.
+  // finishes (its correlation drops out) the auto drill is torn down and the focused run's settled
+  // history is re-read; a manually chosen stream is never auto-closed.
   let autoDrillStream;
-  // Rate-limit the per-tree transcript scan: a fan-out focus with many children and no captures would
-  // otherwise re-scan every child on every supply poll. Scan at most once per focusScanMinMs.
-  const focusScanMinMs = staleAfterMs;
-  let focusScanAt = 0;
   // Monotonic token for the agent-history DETAIL read, so a slow response for a previously selected
   // run can't overwrite a newer selection within the same focus.
   let detailToken = 0;
 
-  function setMode(next, stream) {
+  function setMode(next) {
     mode = next;
-    shownStream = stream;
     terminalPanel.setAttribute("data-terminal-mode", next ?? "idle");
     if (next === "live") terminalTitle.textContent = "Worker terminal — live";
-    else if (next === "replay") terminalTitle.textContent = "Worker terminal — replay (past session)";
     else terminalTitle.textContent = "Worker terminal";
     // Any mode change replaces what's behind the panel, so the prior "waiting" note is stale — clear
     // it. A live drill re-arms it once its fresh terminal is mounted.
@@ -843,7 +702,7 @@ export function mountCockpit(host, opts = {}) {
     if (location.hash === hash) {
       route = { kind: "worker", instance };
       renderRoute();
-      void refreshPast(instance);
+      void refreshAgentHistory();
       return;
     }
     location.hash = hash;
@@ -853,13 +712,15 @@ export function mountCockpit(host, opts = {}) {
     if (location.hash === "#/cockpit") {
       route = { kind: "main" };
       renderRoute();
-      void refreshPast();
+      void refreshAgentHistory();
       return;
     }
     location.hash = "#/cockpit";
   }
 
   function onHashChange() {
+    const previousInstance = routeInstance();
+    const previousGen = focusGen;
     route = parseCockpitRoute(location.hash);
     if (route.kind === "process") {
       if (route.processInstanceKey !== focusKey) setFocus(route.processInstanceKey);
@@ -873,7 +734,8 @@ export function mountCockpit(host, opts = {}) {
     } catch (err) {
       onError(err);
     }
-    void refreshPast(routeInstance());
+    // The worker page lists that worker's runs. A focus change above already started its own refresh.
+    if (focusGen === previousGen && routeInstance() !== previousInstance) void refreshAgentHistory();
   }
 
   window.addEventListener("hashchange", onHashChange);
@@ -882,12 +744,6 @@ export function mountCockpit(host, opts = {}) {
     focusAuto = false;
     autoDrillStream = undefined;
     drillInto(stream);
-  }
-
-  function userReplay(stream) {
-    focusAuto = false;
-    autoDrillStream = undefined;
-    return replayInto(stream);
   }
 
   function renderFocus() {
@@ -935,26 +791,25 @@ export function mountCockpit(host, opts = {}) {
     focusKeys = new Set(key == null ? [] : [key]);
     focusAuto = key != null;
     autoDrillStream = undefined;
-    focusScanAt = 0;
     shownAgentInstanceKey = undefined;
     autoHistoryKey = undefined;
     preferredAgentInstanceKey = undefined;
+    userPickedRun = false;
     // Clear the agent-history LIST alongside the detail: leaving the old focus's list up until the new
     // focus's reads land would let a click on a stale row start a detail read under the new focus's
     // generation, surfacing A's history beneath B's banner (review #834).
     agentRegion.replaceChildren();
     agentDetailRegion.replaceChildren();
     teardownTerminal();
-    setMode(undefined, undefined);
+    setMode(undefined);
     renderFocus();
     void focusTick();
   }
 
-  // Follow the focus: drill into a live job of any process in the focused tree; otherwise replay
-  // the newest captured transcript of that tree (only while the terminal is idle).
-  async function autoFocusTerminal() {
+  // Follow the focus: drill into a live job of any process in the focused tree. With none running
+  // the terminal is idle and the tree's settled turns are in the agent-history panel.
+  function autoFocusTerminal() {
     if (!focusAuto || disposed) return;
-    const gen = focusGen;
     // A job matches on its own process instance OR its call-hierarchy root (#948): the grid link names
     // the root run, while the agent often runs in a callActivity child the engine has no AgentInstance
     // for yet — the server-resolved `rootProcessInstanceKey` is then the only link back to the focus.
@@ -964,9 +819,8 @@ export function mountCockpit(host, opts = {}) {
     const matching = (lastReport?.correlations ?? []).filter(
       (c) => inFocus(c) && typeof c.stream === "string" && c.stream !== "",
     );
-    // Fold EVERY matching job's child into the focused tree — not just the one drilled into — so the
-    // past-session fallback finds each capture once they complete (captures are listed per process
-    // instance); parallel children finishing before the next poll must all stay discoverable.
+    // Remember EVERY matching job's process, not just the one drilled into, so a later job of a
+    // parallel child still matches the focus.
     for (const c of matching) if (c.processInstanceKey != null) focusKeys.add(c.processInstanceKey);
     const live = matching[0];
     if (live) {
@@ -975,51 +829,29 @@ export function mountCockpit(host, opts = {}) {
       return;
     }
     // The auto-followed live job finished — its correlation is gone but the terminal is still parked in
-    // `live` mode on that stream. Close only THIS auto drill (never an operator's manual selection) so
-    // the focus can fall back to the newest capture below.
+    // `live` mode on that stream. Close only THIS auto drill (never an operator's manual selection),
+    // then re-read the focused run's history: the detail opened while it ran lacks its last turns.
     if (autoDrillStream != null && mode === "live" && drill?.stream === autoDrillStream) {
       autoDrillStream = undefined;
       teardownTerminal();
-      setMode(undefined, undefined);
-    }
-    if (mode != null) return;
-    // A scan already running for THIS focus generation blocks a duplicate; a lock still held by a
-    // superseded focus (gen mismatch) must NOT block this focus's scan (review #834).
-    if (focusReplayGen === gen) return;
-    // Throttle the per-tree transcript scan (a focus with many children and no captures would otherwise
-    // re-scan every child every poll). The first scan after a focus change runs immediately (focusScanAt=0).
-    if (Date.now() - focusScanAt < focusScanMinMs) return;
-    focusScanAt = Date.now();
-    focusReplayGen = gen;
-    try {
-      const transcripts = [];
-      for (const key of focusKeys) {
-        const url = new URL(transcriptsUrl, location.href);
-        url.searchParams.set("processInstanceKey", key);
-        const report = await boundedJson(url.href);
-        if (gen !== focusGen || disposed) return;
-        transcripts.push(...(report.items ?? []));
+      setMode(undefined);
+      if (!userPickedRun) {
+        shownAgentInstanceKey = undefined;
+        // A detail read started before the job ended would land without the last turns: supersede it.
+        autoHistoryKey = undefined;
+        detailToken++;
       }
-      const newest = transcriptsView({ items: transcripts, page: { totalItems: transcripts.length } }).sessions[0];
-      if (newest && gen === focusGen && focusAuto && mode == null && !disposed) await replayInto(newest.stream);
-    } catch (err) {
-      onError(err);
-    } finally {
-      // Only release the lock if THIS scan still owns it: a newer focus may have claimed it while we
-      // awaited, and clearing it then would let a duplicate scan stack under the new focus.
-      if (focusReplayGen === gen) focusReplayGen = undefined;
+      void refreshAgentHistory();
     }
   }
 
   async function focusTick() {
     await refreshAgentHistory();
-    await autoFocusTerminal();
+    autoFocusTerminal();
   }
 
   function drillInto(stream) {
     if (disposed || (mode === "live" && drill?.stream === stream)) return;
-    // Claim the terminal region: bump the op token so an in-flight replay drops its stale result.
-    opToken++;
     teardownTerminal();
     try {
       terminalHost.replaceChildren();
@@ -1061,149 +893,18 @@ export function mountCockpit(host, opts = {}) {
       session = new TerminalSession({ stream, sink: { write: () => {} }, send: (message) => client.sendRelay(message) });
       client.open();
       drill = { stream, client };
-      setMode("live", stream);
+      setMode("live");
       // Arm the note as "connecting" (after setMode, which clears it) BEFORE the socket opens. It only
       // becomes "waiting for live output" when the subscribe is ACKed (onRelay above) and clears on the
       // first byte, so a dead socket reads as "connecting", never a falsely-"connected" quiet stream (#600).
       setNote("Connecting…", "connecting");
     } catch (err) {
       // The new terminal failed to build after the prior one was torn down: reset the region to idle
-      // (and drop any partially-built terminal) so the UI never shows a stale "live"/"replay"
-      // indicator with nothing behind it — symmetric with replayInto(), which clears mode up-front.
+      // (and drop any partially-built terminal) so the UI never shows a stale "live"
+      // indicator with nothing behind it.
       teardownTerminal();
-      setMode(undefined, undefined);
+      setMode(undefined);
       onError(err);
-    }
-  }
-
-  async function replayInto(stream) {
-    if (disposed) return;
-    // Claim the terminal region under a fresh op token, captured for the post-fetch re-check below.
-    const token = ++opToken;
-    // Drop any live drill + prior terminal before fetching so replay never overlaps a live stream.
-    teardownTerminal();
-    setMode(undefined, undefined);
-    let data;
-    try {
-      // Bound the fetch: a transcript endpoint that never responds would otherwise leave replay() pending
-      // forever with an in-flight request and the terminal wedged out of live mode. Abort after
-      // pastFetchTimeoutMs so the fetch always settles (here, rejects) and this catch leaves mode idle.
-      const controller = new AbortController();
-      const abortTimer = setTimeout(() => controller.abort(), pastFetchTimeoutMs);
-      abortTimer.unref?.();
-      let res;
-      try {
-        // Proxy-safe read URL (#744): the stream id rides the QUERY (?stream=), never a path segment.
-        res = await fetch(transcriptReadUrl(stream), { headers: jsonHeaders(), signal: controller.signal });
-      } finally {
-        clearTimeout(abortTimer);
-      }
-      if (!res.ok) throw new Error(`transcript fetch failed: ${res.status}`);
-      data = await res.json();
-    } catch (err) {
-      onError(err);
-      return;
-    }
-    // A newer drill/replay (or dispose) claimed the terminal while this fetch was outstanding — drop
-    // the stale result rather than overwrite the newer selection with an out-of-date replay.
-    if (disposed || token !== opToken) return;
-    try {
-      terminalHost.replaceChildren();
-      // Render the fetched past-session transcript through the SAME derive+render path as the live
-      // drill (#660): the stored `nwfTranscriptEvent` chunks become message turns + tool/diff/permission
-      // cards, never a raw JSON dump.
-      const rendered = transcriptSink(terminalHost, stream);
-      terminal = rendered;
-      rendered.replace(data);
-      setMode("replay", stream);
-      void refreshPast(routeInstance());
-    } catch (err) {
-      onError(err);
-    }
-  }
-
-  function transcriptsListUrl(instance) {
-    if (instance == null) return transcriptsUrl;
-    const url = new URL(transcriptsUrl, location.href);
-    url.searchParams.set("instance", instance);
-    return url.href;
-  }
-
-  // The proxy-safe single-stream READ URL (#744) — the browser twin of `transcriptReadUrlFor` in
-  // app/agentic/transcript-url.ts (mount.js cannot import the server module; keep the two in
-  // lockstep). The stream id rides a QUERY value, never a path segment: the console gateway peels
-  // one percent-encoding layer before the app routes, so an encoded slash (%2F) in a PATH segment
-  // arrives as a real / and splits a slash-bearing worker-instance id (`34:<instance>/<jobKey>`)
-  // into an extra segment — the app matches no route and answers 404, which left the past-session
-  // replay silently empty behind the proxy. A / inside a query value is never a separator.
-  //
-  // Mirrors the server SSOT's optional `from` offset (`transcriptReadUrlFor(endpoint, stream, from?)`):
-  // omitted -> no `from` param (read from the start); a numeric offset appends `&from=<n>` so a
-  // resume-from-offset replay can fetch from a non-zero position and the two twins stay structurally
-  // in lockstep.
-  function transcriptReadUrl(stream, from) {
-    const url = new URL(transcriptsUrl, location.href);
-    url.searchParams.set("stream", stream);
-    if (from !== undefined) url.searchParams.set("from", String(from));
-    return url.href;
-  }
-
-  async function refreshPast(instance = routeInstance()) {
-    // Single-flight: while one past-fetch is outstanding (including a hung one), skip starting another
-    // so the supply poll can't stack pending fetches against a slow/unresponsive transcripts endpoint.
-    if (pastRefreshing) {
-      pastRefreshPending = true;
-      return;
-    }
-    pastRefreshing = true;
-    // This idle start fetches the current route's transcripts, so it consumes any request queued
-    // behind an earlier run that settled while hidden (#1368) — otherwise it would fetch twice.
-    pastRefreshPending = false;
-    try {
-      let report;
-      try {
-        // Bound the fetch: refreshPast() is single-flight, so a transcripts endpoint that never responds
-        // would otherwise wedge `pastRefreshing` true forever. Abort after pastFetchTimeoutMs so the fetch
-        // always settles (here, rejects), the finally clears the flag, and the next poll can retry.
-        const controller = new AbortController();
-        const abortTimer = setTimeout(() => controller.abort(), pastFetchTimeoutMs);
-        abortTimer.unref?.();
-        let res;
-        try {
-          res = await fetch(transcriptsListUrl(instance), { headers: jsonHeaders(), signal: controller.signal });
-        } finally {
-          clearTimeout(abortTimer);
-        }
-        if (!res.ok) throw new Error(`transcripts fetch failed: ${res.status}`);
-        report = await res.json();
-      } catch (err) {
-        onError(err);
-        return;
-      }
-      if (disposed) return;
-      if (routeInstance() !== instance) {
-        pastRefreshPending = true;
-        return;
-      }
-      try {
-        renderTranscripts(
-          pastRegion,
-          doc,
-          transcriptsView(report),
-          userReplay,
-          mode === "replay" ? shownStream : undefined,
-          instance == null ? "Past sessions" : "Job history",
-          instance == null ? "No captured sessions yet." : "No captured sessions for this worker yet.",
-        );
-      } catch (err) {
-        onError(err);
-      }
-    } finally {
-      pastRefreshing = false;
-      if (pastRefreshPending && !disposed && !isHidden()) {
-        pastRefreshPending = false;
-        void refreshPast(routeInstance());
-      }
     }
   }
 
@@ -1240,9 +941,7 @@ export function mountCockpit(host, opts = {}) {
     } catch (err) {
       onError(err);
     }
-    // Fire-and-forget: a hung transcripts endpoint must never stall the supply poll's next tick.
-    void refreshPast(routeInstance());
-    // Same discipline for the engine agent-history list (issue #745): single-flight + bounded. Under a
+    // Fire-and-forget: a hung engine read must never stall the supply poll's next tick. Under a
     // process focus (#833) the list is focus-filtered and the terminal follows the focus. The list
     // itself runs on its own slower, adaptive clock (#1368); the terminal follow runs every tick.
     if (Date.now() >= agentHistoryDueAt) void focusTick();
@@ -1250,9 +949,8 @@ export function mountCockpit(host, opts = {}) {
   }
 
   // The engine-native SETTLED agent-history endpoints (issue #745/#747), anchored module-relatively
-  // like the other API URLs. The per-instance history rides a PATH segment — an engine agent-instance
-  // key is a plain (slash-free) key, so unlike the slash-bearing relay stream id (#744) it is
-  // proxy-safe as a path segment; encode it defensively all the same.
+  // like the other API URLs. The per-instance history rides a PATH segment: an engine agent-instance
+  // key is slash-free, so it is proxy-safe there (#744). Encode it defensively all the same.
   function agentHistoryReadUrl(agentInstanceKey) {
     const base = new URL(agentInstancesUrl, location.href);
     base.pathname = `${base.pathname.replace(/\/$/, "")}/${encodeURIComponent(agentInstanceKey)}/history`;
@@ -1260,8 +958,7 @@ export function mountCockpit(host, opts = {}) {
   }
 
   // Shared bounded-fetch helper for the engine JSON read endpoints (agent-instances list +
-  // per-instance agent-history). Reuses `pastFetchTimeoutMs` as the abort bound — the same discipline
-  // as the past-sessions fetches — so a hung engine read endpoint can't wedge the agent-history panel.
+  // per-instance agent-history), aborted after `pastFetchTimeoutMs` so a hung engine read endpoint can't wedge the agent-history panel.
   async function boundedJson(url) {
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(), pastFetchTimeoutMs);
@@ -1294,9 +991,17 @@ export function mountCockpit(host, opts = {}) {
     return { items: instances, page: { totalItems: instances.length } };
   }
 
+  // One worker's runs on its detail page, else every run.
+  function agentInstancesListUrl(instance) {
+    if (instance == null) return agentInstancesUrl;
+    const url = new URL(agentInstancesUrl, location.href);
+    url.searchParams.set("instance", instance);
+    return url.href;
+  }
+
   async function refreshAgentHistory() {
-    // Single-flight (mirrors refreshPast): a slow/hung engine read endpoint never stacks fetches nor
-    // gates the supply poll. The list is engine-global (settled AgentInstances), so it is not route-filtered.
+    // Single-flight: a slow/hung engine read endpoint never stacks fetches nor gates the supply poll.
+    // A process focus selects its tree's runs; otherwise the worker route selects that worker's.
     if (agentRefreshing) {
       agentRefreshPending = true;
       return;
@@ -1313,18 +1018,25 @@ export function mountCockpit(host, opts = {}) {
       let report;
       const key = focusKey;
       const gen = focusGen;
+      const instance = key == null ? routeInstance() : undefined;
       try {
-        report = key == null ? await boundedJson(agentInstancesUrl) : await focusedAgentInstances(key, gen);
+        report = key == null ? await boundedJson(agentInstancesListUrl(instance)) : await focusedAgentInstances(key, gen);
       } catch (err) {
         failed = true;
         onError(err);
         return;
       }
       if (disposed || gen !== focusGen) return;
+      // The operator navigated while this read was in flight: its navigation queued a fresh one.
+      if (key == null && routeInstance() !== instance) return;
       let sessions;
       try {
         sessions = agentSessionsView(report);
-        renderAgentSessions(agentRegion, doc, sessions, { onSelect: viewAgentHistory, activeInstanceKey: shownAgentInstanceKey ?? undefined });
+        renderAgentSessions(agentRegion, doc, sessions, {
+          onSelect: userViewAgentHistory,
+          activeInstanceKey: shownAgentInstanceKey ?? undefined,
+          ...agentHistoryPanelText(instance),
+        });
       } catch (err) {
         onError(err);
         return;
@@ -1339,7 +1051,7 @@ export function mountCockpit(host, opts = {}) {
       // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
       // older but still-retained run may be absent from it and must not fall back to an unrelated run.
       const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
-      if (!isHidden() && key != null && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
+      if (!isHidden() && key != null && !userPickedRun && shownAgentInstanceKey == null && target != null && autoHistoryKey !== target) {
         autoHistoryKey = target;
         void viewAgentHistory(target);
       }
@@ -1364,6 +1076,11 @@ export function mountCockpit(host, opts = {}) {
     }
   }
 
+  function userViewAgentHistory(agentInstanceKey) {
+    userPickedRun = true;
+    return viewAgentHistory(agentInstanceKey);
+  }
+
   async function viewAgentHistory(agentInstanceKey) {
     if (disposed) return;
     // Capture the focus generation and a fresh selection token; a response that resolves after the
@@ -1378,7 +1095,7 @@ export function mountCockpit(host, opts = {}) {
       // The auto-open read failed: release the in-flight key so a later poll retries it (the run was
       // never marked shown). A stale superseded read is left latched — a newer selection already
       // replaced it.
-      if (gen === focusGen && autoHistoryKey === agentInstanceKey) autoHistoryKey = undefined;
+      if (gen === focusGen && token === detailToken && autoHistoryKey === agentInstanceKey) autoHistoryKey = undefined;
       return;
     }
     if (disposed || gen !== focusGen || token !== detailToken) return;
@@ -1423,10 +1140,9 @@ export function mountCockpit(host, opts = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    opToken++;
     stop();
     teardownTerminal();
-    setMode(undefined, undefined);
+    setMode(undefined);
     window.removeEventListener("hashchange", onHashChange);
     doc.removeEventListener("visibilitychange", onVisibilityChange);
   }
@@ -1464,7 +1180,7 @@ export function mountCockpit(host, opts = {}) {
   renderFocus();
 
   start();
-  return { start, stop, dispose, refresh, drill: userDrill, replay: userReplay, viewAgentHistory, focus: setFocus };
+  return { start, stop, dispose, refresh, drill: userDrill, viewAgentHistory: userViewAgentHistory, focus: setFocus };
 }
 
 /**
@@ -1482,7 +1198,7 @@ export function mountCockpit(host, opts = {}) {
  */
 function defaultRelayUrl(token, capability) {
   // Anchor the relay endpoint to THIS MODULE's url (import.meta.url), NOT location.host — exactly as
-  // the HTTP endpoints (reportUrl/transcriptsUrl) are (#279/#467). mount.js is ALWAYS served at
+  // the HTTP endpoints (reportUrl/agentInstancesUrl) are (#279/#467). mount.js is ALWAYS served at
   // `<appMount>/cockpit/mount.js`, so `../agentic` resolves to `<appMount>/agentic` on every surface,
   // then swap the scheme http→ws / https→wss:
   //   • standalone / local App-View: `ws://<app-origin>/agentic` — byte-identical to the old behaviour.

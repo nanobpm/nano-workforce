@@ -1599,7 +1599,7 @@ escalation user task** (`delivery-human-task__<el>__esc`, and the agent-only
   event (never a scriptTask) resets the node-local scratch — the decision, the captured
   `value`/`escalationNote`, and (for an agent) the **full declared result set**
   (`AGENT_RESULT_LOCAL_VARS` — the self-reported `status`/`summary`/… **and** every other
-  node-local result field such as `transcriptUrl`, `agentCheckpoint`, and the PR aliases)
+  node-local result field such as `agentCheckpoint` and the PR aliases)
   — or, **for a connector**, its fixed result metadata (`CONNECTOR_RESULT_LOCAL_VARS` —
   `connectorOutcome`/`connectorDedupeKey`/`connectorDetail`) — plus the previous attempt's
   emits — and appends the operator's `escalationNote` to the agent
@@ -1617,13 +1617,8 @@ All retry/reset targets are **node-local** (declared on the subProcess by
 `ioMappingLines`), so a node's result vars never leak to the root and two parallel nodes
 declaring the same emit never cross-publish — with a few deliberate publish-onward
 exceptions, all written under node-unique or intentionally-shared names rather than the
-raw result var. The **outward data** exceptions: each declared emit is republished to the
-root as `<el>_<fact>` (node-unique, so siblings never collide), and an agent's
-`transcriptUrl` is propagated back to the root under the shared `transcriptUrl` name so
-Nano Explorer can render the run→transcript link (app/deliveryGraphCompiler.ts:1872-1877).
-That one shared name means parallel agents can overwrite the root `transcriptUrl` —
-acceptable, since it is a display-only correlation link, not a result a downstream node
-binds. In addition, the per-node **control signals** `<el>_contractMet` (the agent
+raw result var. The **outward data** exception: each declared emit is republished to the
+root as `<el>_<fact>` (node-unique, so siblings never collide). In addition, the per-node **control signals** `<el>_contractMet` (the agent
 contract-gate's proceed flag) and `<el>_retryRequested` (the per-escalation retry gate's
 route flag) are **also root-scoped** — their gateways live outside the node's subProcess
 and so cannot read node scope, and the `<el>_`-prefixed, node-unique names can never

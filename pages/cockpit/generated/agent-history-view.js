@@ -13,9 +13,9 @@
 // half of the durable-agent-transcript work: settled history now derives from engine truth, keyed by
 // AGENT-INSTANCE / PROCESS / ELEMENT-INSTANCE keys — never the slash-bearing `job:<jobKey>` relay
 // stream id (so the #744 gateway-proxy bug class is moot for historical reads). The token-granular
-// relay (`./transcript-view.ts`) stays the LIVE overlay only.
+// relay stays the LIVE overlay only.
 //
-// Like its relay sibling `./transcript-view.ts` and `./supply-view.ts`, it is framework-free and
+// Like its sibling `./supply-view.ts`, it is framework-free and
 // side-effect-free: the same report always yields the same view, so it renders identically embedded
 // (App View) and standalone, and is unit-testable on Node with no browser.
 import { effectiveCores, parseBashToolResources, summariseToolResources, } from "./tool-resources.js";

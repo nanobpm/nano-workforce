@@ -4,6 +4,15 @@
 // renders the agentic transcript from ONE source of truth (#660). Regenerate with:
 //   node --experimental-strip-types scripts/build-cockpit-browser.ts
 
+/**
+ * The panel's title + empty copy: one worker's "Job history" when `instance` names a worker, else every
+ * run's "Past sessions". Shared by the typed boot layer and `pages/cockpit/mount.js`.
+ */
+export function agentHistoryPanelText(instance) {
+    return instance === undefined
+        ? { title: "Past sessions", emptyText: "No agent runs recorded yet." }
+        : { title: "Job history", emptyText: "No agent runs recorded for this worker yet." };
+}
 function el(doc, tag, className, text) {
     const node = doc.createElement(tag);
     if (className !== undefined)
@@ -41,13 +50,13 @@ export function renderAgentSessions(host, doc, view, options = {}) {
     const root = el(doc, "div", "cockpit-agent-history");
     root.setAttribute("data-session-count", String(view.count));
     const header = el(doc, "header", "cockpit-agent-header");
-    header.appendChild(el(doc, "h2", "cockpit-agent-title", options.title ?? "Agent history"));
+    header.appendChild(el(doc, "h2", "cockpit-agent-title", options.title ?? agentHistoryPanelText(undefined).title));
     const summary = el(doc, "span", "cockpit-agent-summary", String(view.count));
     summary.setAttribute("data-summary", "agent-history");
     header.appendChild(summary);
     root.appendChild(header);
     if (view.count === 0) {
-        const empty = el(doc, "div", "cockpit-agent-empty", options.emptyText ?? "No agent runs recorded yet.");
+        const empty = el(doc, "div", "cockpit-agent-empty", options.emptyText ?? agentHistoryPanelText(undefined).emptyText);
         empty.setAttribute("data-empty", "true");
         root.appendChild(empty);
         host.appendChild(root);

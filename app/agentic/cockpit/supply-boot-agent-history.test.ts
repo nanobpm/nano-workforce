@@ -1,7 +1,7 @@
 // Unit tests for the SUPPLY cockpit boot layer's engine-native AGENT-HISTORY panel (issue #745/#747).
 //
 // The testable heart of the consumer half: the cockpit renders a settled agent-history list (sourced
-// from engine searchAgentInstances) beside the live supply + relay past-sessions panels; selecting a
+// from engine searchAgentInstances) beside the live supply list; selecting a
 // run renders its ordered conversation turns + metrics (sourced from engine searchAgentInstanceHistory)
 // keyed by agentInstanceKey — never a relay stream id. No browser, no engine, no socket.
 import assert from "node:assert/strict";
@@ -16,7 +16,8 @@ import type { SupplyReport } from "./supply-view.ts";
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-const supply: SupplyReport = { count: 0, workers: [], leaves: [] };
+const worker = { instance: "wk-a", identity: "leaf-1", stream: "wk-a", family: "senior", host: "h1", jobKeys: [], live: true, staleMs: 0 };
+const supply: SupplyReport = { count: 1, workers: [worker], leaves: [{ token: "senior", workers: [worker] }] };
 
 const instances: AgentInstanceListReport = {
   page: { totalItems: 2 },
@@ -141,4 +142,151 @@ test("fetchAgentInstances without fetchAgentHistory fails loudly (matched-pair g
     () => bootSupplyCockpit({ ...r.env, fetchAgentInstances: () => Promise.resolve(instances) }),
     /fetchAgentInstances and fetchAgentHistory must be provided together/,
   );
+});
+
+/** Hand-driven timers. Only clearTimer drops a handle, so one that survives a settled wait is a leak. */
+function manualTimers() {
+  const timers = new Map<number, () => void>();
+  let nextId = 0;
+  return {
+    timers,
+    env: {
+      setTimer: (run: () => void) => {
+        timers.set(nextId, run);
+        return nextId++;
+      },
+      clearTimer: (handle: unknown) => {
+        timers.delete(handle as number);
+      },
+      pastFetchTimeoutMs: 5000,
+    },
+  };
+}
+
+const title = (r: Rig) => r.host.byClass("cockpit-agent-region")[0]?.text() ?? "";
+
+test("the main page lists every run as past sessions; a worker's page lists only its runs as job history", async () => {
+  const r = rig();
+  const askedFor: Array<string | undefined> = [];
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    fetchAgentInstances: (instance) => {
+      askedFor.push(instance);
+      return Promise.resolve(instances);
+    },
+  });
+  await cockpit.refresh();
+  await flush();
+  assert.match(title(r), /Past sessions/);
+
+  cockpit.openWorker("wk-a");
+  await flush();
+  assert.equal(r.host.byData("worker-detail", "wk-a").length, 1, "worker detail header rendered");
+  assert.match(title(r), /Job history/);
+
+  cockpit.back();
+  await flush();
+  assert.match(title(r), /Past sessions/);
+  assert.deepEqual(askedFor, [undefined, "wk-a", undefined]);
+});
+
+test("a list read that lands after navigating to a worker is dropped, and the worker's runs are read", async () => {
+  const r = rig();
+  let releaseGlobal: ((v: AgentInstanceListReport) => void) | undefined;
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    fetchAgentInstances: (instance) =>
+      instance === undefined
+        ? new Promise((resolve) => {
+            releaseGlobal = resolve;
+          })
+        : Promise.resolve({ page: { totalItems: 1 }, items: instances.items.slice(0, 1) }),
+  });
+  await cockpit.refresh();
+  cockpit.openWorker("wk-a");
+  releaseGlobal?.(instances);
+  await flush();
+  assert.match(title(r), /Job history/);
+  assert.equal(r.host.byClass("cockpit-agent-session").length, 1, "only the worker's run is listed");
+});
+
+test("a hung list read never stalls the supply poll, and its timeout lets the next poll recover", async () => {
+  const r = rig();
+  const t = manualTimers();
+  let calls = 0;
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    ...t.env,
+    fetchAgentInstances: () => (++calls === 1 ? new Promise<AgentInstanceListReport>(() => {}) : Promise.resolve(instances)),
+  });
+  await cockpit.refresh();
+  assert.equal(r.host.byData("worker", "wk-a").length, 1, "the live list rendered despite the hang");
+  await cockpit.refresh();
+  assert.equal(calls, 1, "single-flight: no stacked read");
+
+  for (const fire of [...t.timers.values()]) fire();
+  await flush();
+  await flush();
+  assert.equal(r.errors.length, 1, "the timeout is surfaced");
+  assert.equal(t.timers.size, 0, "no timer handle leaks");
+  await cockpit.refresh();
+  await flush();
+  assert.equal(r.host.byClass("cockpit-agent-session").length, 2, "the panel recovered");
+  cockpit.dispose();
+});
+
+test("a history read that throws synchronously surfaces the error and leaks no timer", async () => {
+  const r = rig();
+  const t = manualTimers();
+  const boom = new Error("threw synchronously");
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    ...t.env,
+    fetchAgentHistory: () => {
+      throw boom;
+    },
+  });
+  await cockpit.viewAgentHistory("ai-old");
+  assert.deepEqual(r.errors, [boom]);
+  assert.equal(t.timers.size, 0);
+  assert.equal(cockpit.currentAgentInstanceKey, undefined);
+});
+
+test("supply, list and history failures after dispose are not surfaced to the torn-down cockpit", async () => {
+  const r = rig();
+  const t = manualTimers();
+  let rejectSupply: ((err: unknown) => void) | undefined;
+  let supplyCalls = 0;
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    ...t.env,
+    fetchSupply: () =>
+      ++supplyCalls === 1
+        ? Promise.resolve(supply)
+        : new Promise((_resolve, reject) => {
+            rejectSupply = reject;
+          }),
+    fetchAgentInstances: () => new Promise(() => {}),
+    fetchAgentHistory: () => new Promise(() => {}),
+  });
+  await cockpit.refresh(); // leaves the list read hanging
+  const viewing = cockpit.viewAgentHistory("ai-old");
+  const refreshing = cockpit.refresh();
+  assert.equal(t.timers.size, 2, "both history reads are bounded");
+  cockpit.dispose();
+  rejectSupply?.(new Error("supply died after teardown"));
+  for (const fire of [...t.timers.values()]) fire();
+  await Promise.all([viewing, refreshing]);
+  await flush();
+  assert.deepEqual(r.errors, []);
+});
+
+test("clicking a worker name opens its detail page", async () => {
+  const r = rig();
+  const cockpit = bootSupplyCockpit(r.env);
+  await cockpit.refresh();
+  r.host.byClass("cockpit-worker")[0]?.dispatch("click");
+  await flush();
+  assert.deepEqual(cockpit.currentRoute, { kind: "worker", instance: "wk-a" });
+  assert.equal(r.host.byData("worker-detail", "wk-a").length, 1);
 });

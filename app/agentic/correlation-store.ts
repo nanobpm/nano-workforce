@@ -2,15 +2,12 @@
 //
 // The in-memory {@link ./correlation.ts | CorrelationRegistry} is the live join, but it is RELEASED
 // on job end / worker disconnect (`releaseJob` / `releaseInstance`) and is empty after a restart. So a
-// COMPLETED (past) session — the exact case the cockpit "past sessions" / worker-history view reads —
-// loses which worker ran it (instance / identity / host) and its process-instance / plan context: the
-// live registry no longer holds the row, and the package-mirrored transcript store
-// (`db/migrations/024_agentic_transcript.sql`, byte-for-byte guarded) carries no correlation columns.
+// COMPLETED (past) job — the exact case the cockpit worker "Job history" reads — loses which worker ran
+// it (instance / identity / host) and its process-instance / plan context.
 //
-// This app-side table closes that gap WITHOUT touching the mirrored transcript schema (exactly the
-// shape #232 called for): at job-completion time the relay slice records the attribution here, keyed
-// by jobKey, so the transcript read path can recover a past session's worker + context after the
-// worker has exited. Advisory / read-only (ADR 0056) — it NEVER gates a BPMN sequence flow.
+// This app-side table closes that gap (#232): the relay slice records the attribution here, keyed by
+// jobKey, so `listAgentInstances?instance=` can select a worker's engine agent runs after the worker has
+// exited. Advisory / read-only (ADR 0056) — it NEVER gates a BPMN sequence flow.
 //
 // Single source of truth: {@link AGENTIC_CORRELATION_SCHEMA_SQL} is the canonical DDL, applied
 // idempotently on store construction (so unit tests over an in-memory DB have the table). Its

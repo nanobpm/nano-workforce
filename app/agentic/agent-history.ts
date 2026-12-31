@@ -73,6 +73,28 @@ export interface AgentInstanceQuery {
   readonly rootProcessInstanceKey?: string;
   readonly status?: string;
   readonly elementId?: string;
+  /** Element-instance keys: an agent run matches when it belongs to ANY of them. An empty list matches nothing. */
+  readonly elementInstanceKeys?: readonly string[];
+}
+
+/** The most element-instance keys one agent-instances search names (newest first). */
+export const AGENT_INSTANCES_MAX_ELEMENT_KEYS = 200;
+
+/**
+ * The element-instance keys of the jobs a worker instance ran, newest first, distinct and bounded: the
+ * join from a worker (which the engine does not record) to its engine agent runs. A row whose engine
+ * placement never resolved has no key and is left out, because it can't be tied to one run.
+ */
+export function workerElementInstanceKeys(
+  store: { byInstance(instance: string): readonly { readonly elementInstanceKey?: string }[] } | undefined,
+  instance: string,
+): string[] {
+  const keys = new Set<string>();
+  for (const row of store?.byInstance(instance) ?? []) {
+    if (present(row.elementInstanceKey)) keys.add(row.elementInstanceKey);
+    if (keys.size >= AGENT_INSTANCES_MAX_ELEMENT_KEYS) break;
+  }
+  return [...keys];
 }
 
 /** The selectors {@link readAgentHistory} understands beyond the required `agentInstanceKey`. */
@@ -170,11 +192,14 @@ export async function listAgentInstances(
   reader: AgentHistoryReader,
   query: AgentInstanceQuery = {},
 ): Promise<WireAgentInstanceList> {
+  // Nothing to match: skip the engine read rather than send an empty `$in`.
+  if (query.elementInstanceKeys?.length === 0) return { generatedAt: new Date().toISOString(), ...listEnvelope([]) };
   const filter: AgentInstanceFilter = {
     ...(present(query.processInstanceKey) ? { processInstanceKey: query.processInstanceKey } : {}),
     ...(present(query.rootProcessInstanceKey) ? { rootProcessInstanceKey: query.rootProcessInstanceKey } : {}),
     ...(present(query.status) ? { status: query.status } : {}),
     ...(present(query.elementId) ? { elementId: query.elementId } : {}),
+    ...(query.elementInstanceKeys !== undefined ? { elementInstanceKeys: [{ $in: [...query.elementInstanceKeys] }] } : {}),
   };
   // Bounded + sorted server-side (#1368): never rely on the engine's default page size.
   const { items: summaries } = await reader.searchAgentInstancesPage({
@@ -237,7 +262,7 @@ export function cachedAgentInstanceLister(
 ): (reader: AgentHistoryReader, query?: AgentInstanceQuery) => Promise<WireAgentInstanceList> {
   const shared = sharedReads<WireAgentInstanceList>(ttlMs, clock);
   return (reader, query = {}) =>
-    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId]), () =>
+    shared(reader, JSON.stringify([query.processInstanceKey, query.rootProcessInstanceKey, query.status, query.elementId, query.elementInstanceKeys]), () =>
       listAgentInstances(reader, query),
     );
 }

@@ -72,7 +72,7 @@ function workerRow(doc: DocumentLike, worker: SupplyWorkerView, options: RenderS
   // `stream` is its bare instance id, which no producer writes to, so drilling it would open a
   // permanently blank "live" terminal (the H6 blank-terminal defect). Suppress the affordance
   // entirely when there is nothing live to stream; the operator can still open the worker's detail
-  // page (and its captured past sessions) via the name button.
+  // page (and its job history) via the name button.
   if (worker.drillable) {
     const drill = el(doc, "button", "cockpit-worker-drill", "terminal");
     drill.setAttribute("type", "button");

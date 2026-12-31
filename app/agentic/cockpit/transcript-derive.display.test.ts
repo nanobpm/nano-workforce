@@ -16,8 +16,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
 import { FakeDocument, FakeElement } from "../../../test/agentic-cockpit-doubles.ts";
 import { type TranscriptEvent, encodeTranscriptEvent } from "@nanobpm/agentic/transcript";
-import { createIncrementalTranscript, renderDerivedTranscript } from "./transcript-derive.ts";
-import type { TranscriptDataReport } from "./transcript-render.ts";
+import { createIncrementalTranscript, renderDerivedTranscript, type TranscriptDataReport } from "./transcript-derive.ts";
 
 const doc = new FakeDocument();
 

@@ -60,12 +60,12 @@ test("no local module re-defines the transcript-event marker literal (no second 
 });
 
 test("no transcript consumer re-parses raw chunks — the log is folded only through the one parser", () => {
-  // The cockpit + read projections must fold through the single parser (in agentic), never JSON.parse a
-  // chunk themselves. Scan the transcript-facing consumers and assert none contains a raw JSON.parse.
+  // The cockpit must fold through the single parser (in agentic), never JSON.parse a chunk itself.
+  // Scan the transcript-derive modules and assert none contains a raw JSON.parse.
   const consumers = sourceFiles(AGENTIC_DIR).filter((path) =>
-    /transcript-(read|render|view|derive|fork)\.ts$/.test(path),
+    /transcript-derive[^/]*\.ts$/.test(path) && !path.endsWith(".test.ts"),
   );
-  assert(consumers.length >= 3, "expected to scan several transcript consumers");
+  assert(consumers.length >= 1, "expected to scan the transcript consumers");
   for (const path of consumers) {
     const src = readFileSync(path, "utf8");
     assert(!src.includes("JSON.parse"), `${path} must derive through parseTranscriptEvent, not re-parse the log itself`);
