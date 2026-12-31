@@ -100,6 +100,8 @@
           <nano:extend name="planKey" type="string" />
           <nano:reference name="tasks" ref="RecordPlanTask" list="true" />
           <nano:extend name="note" type="string" optional="true" />
+          <nano:extend name="planReviewEpoch" type="integer" optional="true" />
+          <nano:extend name="planRejectionRouted" type="boolean" optional="true" />
         </nano:shape>
         <nano:shape id="RecordWaveTaskRef" name="Record wave — task ref">
           <nano:extend name="id" type="string" optional="true" />
@@ -654,6 +656,9 @@
     <bpmn:serviceTask id="record-plan" name="Record plan &#38; levelize">
       <bpmn:extensionElements>
         <zeebe:taskDefinition type="pr.record-plan" />
+        <zeebe:ioMapping>
+          <zeebe:input source="=true" target="planRejectionRouted" />
+        </zeebe:ioMapping>
         <zeebe:properties>
           <zeebe:property name="io.nanobpm.dataEnvelope.in" value="RecordPlanIn" />
         </zeebe:properties>
@@ -664,6 +669,7 @@
     <bpmn:exclusiveGateway id="gw-plan-empty" name="plan has tasks?" default="f_toReviewPlan">
       <bpmn:incoming>f_toPlanEmptyGw</bpmn:incoming>
       <bpmn:outgoing>f_plan_empty</bpmn:outgoing>
+      <bpmn:outgoing>f_plan_rejected</bpmn:outgoing>
       <bpmn:outgoing>f_toReviewPlan</bpmn:outgoing>
     </bpmn:exclusiveGateway>
     <bpmn:userTask id="empty-plan-escalation" name="Empty plan — operator attention (human)">
@@ -721,6 +727,7 @@
     </bpmn:serviceTask>
     <bpmn:exclusiveGateway id="gw-plan-review" name="plan approved?" default="f_plan_revise">
       <bpmn:incoming>f_toGwPlanReview</bpmn:incoming>
+      <bpmn:incoming>f_plan_rejected</bpmn:incoming>
       <bpmn:outgoing>f_plan_proceed</bpmn:outgoing>
       <bpmn:outgoing>f_plan_escalate</bpmn:outgoing>
       <bpmn:outgoing>f_plan_revise</bpmn:outgoing>
@@ -1157,6 +1164,9 @@
     <bpmn:sequenceFlow id="f_plan_empty" name="no tasks" sourceRef="gw-plan-empty" targetRef="empty-plan-escalation">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=taskCount = 0</bpmn:conditionExpression>
     </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_plan_rejected" name="invalid brief" sourceRef="gw-plan-empty" targetRef="gw-plan-review">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=planRejected = true</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
     <bpmn:sequenceFlow id="f_toGwEmptyAnswer" sourceRef="empty-plan-escalation" targetRef="gw-empty-plan-answer" />
     <bpmn:sequenceFlow id="f_empty_accept" name="accept (no-op)" sourceRef="gw-empty-plan-answer" targetRef="lock-release-taskless">
       <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=planDirective = "accept"</bpmn:conditionExpression>
@@ -1354,7 +1364,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-plan-empty" bpmnElement="gw-plan-empty" isMarkerVisible="true">
         <dc:Bounds x="2477" y="615" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2474" y="710" width="57" height="28" />
+          <dc:Bounds x="2414" y="650" width="57" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_empty-plan-escalation" bpmnElement="empty-plan-escalation">
@@ -1390,7 +1400,7 @@
       <bpmndi:BPMNShape id="BPMNShape_gw-plan-answer" bpmnElement="gw-plan-answer" isMarkerVisible="true">
         <dc:Bounds x="3452" y="775" width="50" height="50" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3444" y="830" width="67" height="28" />
+          <dc:Bounds x="3424" y="830" width="67" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNShape>
       <bpmndi:BPMNShape id="BPMNShape_gw-pr-slot-needed" bpmnElement="gw-pr-slot-needed" isMarkerVisible="true">
@@ -1634,16 +1644,16 @@
         <di:waypoint x="1902" y="700" />
         <di:waypoint x="1902" y="680" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2379" y="678" width="46" height="14" />
+          <dc:Bounds x="2179" y="678" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_revise" bpmnElement="f_plan_revise">
-        <di:waypoint x="3102" y="615" />
-        <di:waypoint x="3102" y="580" />
-        <di:waypoint x="1902" y="580" />
-        <di:waypoint x="1902" y="600" />
+        <di:waypoint x="3102" y="665" />
+        <di:waypoint x="3102" y="720" />
+        <di:waypoint x="1902" y="720" />
+        <di:waypoint x="1902" y="680" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3107" y="591" width="46" height="14" />
+          <dc:Bounds x="2479" y="728" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_answer_revise" bpmnElement="f_plan_answer_revise">
@@ -1652,7 +1662,7 @@
         <di:waypoint x="1902" y="580" />
         <di:waypoint x="1902" y="600" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3267" y="558" width="46" height="14" />
+          <dc:Bounds x="2667" y="558" width="46" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toRecordTrialMerge" bpmnElement="f_toRecordTrialMerge">
@@ -1737,7 +1747,7 @@
         <di:waypoint x="3102" y="800" />
         <di:waypoint x="3252" y="800" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3107" y="726" width="67" height="14" />
+          <dc:Bounds x="3107" y="753" width="67" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_answer_proceed" bpmnElement="f_plan_answer_proceed">
@@ -1745,7 +1755,7 @@
         <di:waypoint x="3477" y="640" />
         <di:waypoint x="3602" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="3482" y="701" width="53" height="14" />
+          <dc:Bounds x="3419" y="701" width="53" height="14" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_prSlotAsk" bpmnElement="f_prSlotAsk">
@@ -1834,6 +1844,15 @@
         <di:waypoint x="3352" y="960" />
         <di:waypoint x="3459" y="960" />
       </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="BPMNEdge_f_plan_rejected" bpmnElement="f_plan_rejected">
+        <di:waypoint x="2502" y="665" />
+        <di:waypoint x="2502" y="700" />
+        <di:waypoint x="3102" y="700" />
+        <di:waypoint x="3102" y="665" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2976" y="667" width="53" height="28" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_toGwEmptyAnswer" bpmnElement="f_toGwEmptyAnswer">
         <di:waypoint x="2752" y="960" />
         <di:waypoint x="2877" y="960" />
@@ -1917,17 +1936,13 @@
       <bpmndi:BPMNEdge id="BPMNEdge_f_plan_sla" bpmnElement="f_plan_sla">
         <di:waypoint x="3302" y="858" />
         <di:waypoint x="3302" y="878" />
-        <di:waypoint x="3057" y="878" />
-        <di:waypoint x="3057" y="598" />
-        <di:waypoint x="2632" y="598" />
-        <di:waypoint x="2632" y="675" />
-        <di:waypoint x="2457" y="675" />
-        <di:waypoint x="2457" y="598" />
-        <di:waypoint x="1972" y="598" />
+        <di:waypoint x="3515" y="878" />
+        <di:waypoint x="3515" y="515" />
+        <di:waypoint x="1972" y="515" />
         <di:waypoint x="1972" y="640" />
         <di:waypoint x="1952" y="640" />
         <bpmndi:BPMNLabel>
-          <dc:Bounds x="2764" y="603" width="81" height="28" />
+          <dc:Bounds x="3520" y="683" width="81" height="28" />
         </bpmndi:BPMNLabel>
       </bpmndi:BPMNEdge>
       <bpmndi:BPMNEdge id="BPMNEdge_f_trial_sla" bpmnElement="f_trial_sla">

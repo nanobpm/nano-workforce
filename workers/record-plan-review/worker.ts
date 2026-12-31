@@ -28,8 +28,8 @@ import { captureFrictionFromJob } from "../../app/friction.ts";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import {
   MAX_PLAN_REVIEW_ROUNDS,
-  type PlanReview,
-  planReviews,
+  planRoundsExhausted,
+  recordPlanRound,
 } from "../../app/plan.ts";
 import type { WorkerInputs } from "../../nano-generated/worker-io.d.ts";
 
@@ -47,15 +47,6 @@ interface Out extends Record<string, unknown> {
 // missing verdict — means revise. Bounded by the round cap, so this can't loop forever.
 const isApproved = (v: unknown): boolean =>
   v === true || (typeof v === "string" && v.trim().toLowerCase() === "true");
-
-// The plan-review epoch is a durable process variable. `startPlan` seeds it to 0 when creating the
-// instance, and the `plan-review-decision` user task bumps it on each human answer. The 0-fallback
-// here is backwards compatibility for older instances created before the variable was seeded (where
-// it is null/absent): coerce anything unexpected to 0 so a round is always recorded under a valid epoch.
-const coerceEpoch = (v: unknown): number => {
-  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : Number.NaN;
-  return Number.isInteger(n) && n >= 0 ? n : 0;
-};
 
 export const str = (v: unknown): string => {
   if (typeof v === "string") return v;
@@ -75,33 +66,14 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   const planKey = job.variables.planKey;
   const approved = isApproved(job.variables.approved);
   const findings = str(job.variables.findings).trim();
-  const ts = new Date().toISOString();
-  const jobKey = job.jobKey;
 
-  const reviews = planReviews(app.data);
-  const epoch = coerceEpoch(job.variables.planReviewEpoch);
-
-  // Idempotency guard: deriving the epoch/round from count(plan_reviews) is not retry-safe on its
-  // own. A job retried after the insert (crash/timeout post-write) re-runs with the SAME jobKey —
-  // if this job already recorded a row, reuse it rather than appending a duplicate, which would
-  // inflate the count and reach the review-round cap early. Otherwise this is the first attempt:
-  // derive the 0-based next round from the append-only log for the current epoch and record it
-  // under this jobKey.
-  const recorded: PlanReview = (await reviews.findOne({ plan_key: planKey, job_key: jobKey })) ??
-    await (async () => {
-      const round = await reviews.count({ plan_key: planKey, epoch }); // 0-based: next round index
-      const row: PlanReview = {
-        plan_key: planKey,
-        epoch,
-        round,
-        approved: approved ? 1 : 0,
-        findings: findings || null,
-        created_at: ts,
-        job_key: jobKey,
-      };
-      await reviews.insert(row);
-      return row;
-    })();
+  const recorded = await recordPlanRound(app.data, {
+    planKey,
+    epoch: job.variables.planReviewEpoch,
+    approved,
+    findings,
+    jobKey: job.jobKey,
+  });
 
   const round = recorded.round;
   const recordedEpoch = recorded.epoch;
@@ -140,7 +112,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // Escalate once the per-epoch round cap is reached (issue #86): previously the fan-out PROCEEDED
   // regardless, dispatching an un-vetted plan. The round is 0-based, so `round + 1 >= cap` is the
   // last permitted round.
-  if (round + 1 >= MAX_PLAN_REVIEW_ROUNDS) {
+  if (planRoundsExhausted(round)) {
     app.log.warn(`record-plan-review: ${planKey} not approved after ${MAX_PLAN_REVIEW_ROUNDS} round(s)`, {
       epoch: recordedEpoch,
       round,

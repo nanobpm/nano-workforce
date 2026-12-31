@@ -1,3 +1,13 @@
+## [0.365.0](https://github.com/nanobpm/nano-workforce/compare/v0.364.1...v0.365.0) (2026-12-31)
+
+### Features
+
+* **cockpit:** read past sessions from engine history and retire the transcript store ([#2088](https://github.com/nanobpm/nano-workforce/issues/2088)) ([c806131](https://github.com/nanobpm/nano-workforce/commit/c806131adceee85efa24c7e35f02143a2f6902f0)), references [#755](https://github.com/nanobpm/nano-workforce/issues/755)
+
+### Bug Fixes
+
+* end queued agent jobs when their PR has already merged or closed ([#2092](https://github.com/nanobpm/nano-workforce/issues/2092)) ([51678ce](https://github.com/nanobpm/nano-workforce/commit/51678cee3c01fde6d5f8bf849bf33df3d1cd85be)), references [#2089](https://github.com/nanobpm/nano-workforce/issues/2089)
+
 ## [0.364.1](https://github.com/nanobpm/nano-workforce/compare/v0.364.0...v0.364.1) (2026-12-31)
 
 ### Bug Fixes

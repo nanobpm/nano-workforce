@@ -1733,7 +1733,7 @@ test("#858 round-16: the duplicate closing-language prefilter is gone (one canon
   // Finding (review 5407092970): a second `CLOSING_ACTION_PATTERN` prefilter duplicated the whole
   // active+passive closing grammar of `CLOSING_TARGET_PATTERN`, violating the one-canonical rule — any
   // syntax added only to the authoritative pattern was unreachable through the prefilter and failed
-  // OPEN. It was removed so `isPartialScopeClose` derives "is there an active close?" from the single
+  // OPEN. It was removed so `partialScopeClosePhrase` derives "is there an active close?" from the single
   // `closingTargets` grammar. Guard against the drift surface being reintroduced.
   const src = readFileSync(join(import.meta.dirname, "deliveryGraph.ts"), "utf8");
   assert(
