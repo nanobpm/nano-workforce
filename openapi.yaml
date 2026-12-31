@@ -651,7 +651,7 @@ components:
           nullable: true
         status:
           type: string
-          description: The effective (terminal-folded) workflow status; `incident`/`orphaned` overlays as in /status. A feature delegating to its convergence-loop PR (`converging`, or a mid-handoff `opened`) reads its PR's rolled-up status.
+          description: The effective (terminal-folded) workflow status; `incident`/`orphaned` overlays as in /status. A feature or epic run that recorded its outcome (`terminal` true) but is still parked on an engine incident reads `incident`. A feature delegating to its convergence-loop PR (`converging`, or a mid-handoff `opened`) reads its PR's rolled-up status.
         terminal:
           type: boolean
           description: "True once the run reached its kind's terminal outcome. Wait on this flag — never on `status` strings or stage order: a PR stage can legitimately move `waiting_merge` → `waiting_review`/`converging` during a merge-to-convergence handoff, and a mid-handoff feature `opened` is not terminal."

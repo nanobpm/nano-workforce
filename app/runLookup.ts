@@ -473,9 +473,10 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const readinessTimeout = typeof rawTimeout === "string" && rawTimeout.trim() !== "" ? rawTimeout : null;
     const dueAt = waitingOn && waitingOn.length > 0 ? await readinessDueAt(engine, feature.process_key) : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
-    // The run's own incident (issue #2085) parks the feature itself, so it wins over its child PR's.
+    // The run's own incident (issue #2085) parks the feature itself, so it wins over its child PR's — and over a
+    // recorded outcome: the run can still be parked after it (e.g. on `lock-release`), as `/status` shows.
     const ownIncident = await runIncidentFor(data, feature);
-    const topStatus = ownIncident && !terminal ? INCIDENT_STATUS : (rolledStatus ?? status);
+    const topStatus = ownIncident ? INCIDENT_STATUS : (rolledStatus ?? status);
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read
     // `Converging` beside a merged child), keeping the tracking VIEW's raw `abandoned` (∈ Done) rather
     // than the presentational `cancelled` promotion, so an operator cancel lands on the `Done` stage.
@@ -543,7 +544,8 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       key,
       kind: "epic",
       title: plan.title ?? null,
-      status: incident && !terminal ? INCIDENT_STATUS : planStatus,
+      // An incident wins over a recorded outcome too: `record-results` marks a plan `failed`, then parks on one.
+      status: incident ? INCIDENT_STATUS : planStatus,
       // Delivery-aware: a `done` epic whose slice PRs are still converging (or missing) is NOT
       // terminal — the ONE canonical acknowledgeable predicate over the read-time delivery signal.
       // A `failed`/`abandoned` epic is terminal outright — only `done` waits on delivery.

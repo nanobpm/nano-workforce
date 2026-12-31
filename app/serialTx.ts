@@ -75,3 +75,9 @@ export function serialSection<T>(fn: () => Promise<T>): Promise<T> {
   tail = run.catch(() => undefined);
   return run;
 }
+
+/** {@link serialSection}, except that a caller already inside one runs straight away instead of
+ *  deadlocking, so a helper that owns its queueing can also be composed into a larger section. */
+export function queuedSection<T>(fn: () => Promise<T>): Promise<T> {
+  return holdsSerialQueue() ? fn() : serialSection(fn);
+}

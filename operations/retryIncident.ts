@@ -47,6 +47,7 @@ import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { operatorSubjectOf, recordOperatorAction, requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
 import { type IncidentRunKind, incidentsByRun, locateActiveIncidents } from "../app/runIncidents.ts";
+import { queuedSection } from "../app/serialTx.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The engine REST base + auth the remedy calls run against, resolved ONCE at module load exactly as
@@ -87,18 +88,23 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
   // Resolve which tracked aggregate (PR / delivery run / …) this key belongs to BEFORE touching the
   // engine. A key that maps to NO tracked record, and is no process a feature/epic run called, is a
   // clean 404 no-op — we never retry an instance we don't track (mirrors cancelInstance, issue #705).
+  // A called process can be tracked in its own right (`prerequisite-wait` in `feature_prerequisites`), so
+  // every key is resolved to its run except a PR's or delivery run's, which mirror on their own row.
   let record = await resolveTrackedInstance(app.data, processInstanceKey);
   // The key of the tracked instance: the request's own, or the run's when the request names a child.
   let ownerKey = processInstanceKey;
   let inRun: RunIncidentRead | undefined;
-  if (!record || record.table === "feature_runs" || record.table === "plans") {
-    inRun = await readRunIncident(app.data, processInstanceKey);
-    if (!record) {
-      if (inRun.ownerKey) {
-        ownerKey = inRun.ownerKey;
+  if (!record || incidentMirrorPrimaryKeyFor(record.table) === null) {
+    const read = await readRunIncident(app.data, processInstanceKey);
+    if (read.active === undefined) {
+      return { status: 502, body: { ok: false, processInstanceKey, error: "engine incident search unavailable" } };
+    }
+    // No owning run: a tracked instance of its own (a triage run, …) is read directly below.
+    if (read.ownerKey !== undefined) {
+      inRun = read;
+      if (read.ownerKey !== processInstanceKey) {
+        ownerKey = read.ownerKey;
         record = await resolveTrackedInstance(app.data, ownerKey);
-      } else if (inRun.active === undefined) {
-        return { status: 502, body: { ok: false, processInstanceKey, error: "engine incident search unavailable" } };
       }
     }
   }
@@ -230,13 +236,16 @@ async function clearMirroredIncident(
 ): Promise<boolean> {
   const pkField = incidentMirrorPrimaryKeyFor(table);
   if (!pkField) return true; // not an incident-watched aggregate — nothing to clear
-  const rows = await data.table<Record<string, unknown>>(table, pkField).find({ process_key: processInstanceKey });
-  const row = rows[0];
-  if (!row) return false;
-  const pk = row[pkField];
-  if (typeof pk !== "string" && typeof pk !== "number") return false;
-  await data.table(table, pkField).update(pk, { ...INCIDENT_CLEARED, updated_at: new Date().toISOString() });
-  return true;
+  // Hold the write queue, so the clear never joins (and is lost with) another handler's open transaction.
+  return queuedSection(async () => {
+    const rows = await data.table<Record<string, unknown>>(table, pkField).find({ process_key: processInstanceKey });
+    const row = rows[0];
+    if (!row) return false;
+    const pk = row[pkField];
+    if (typeof pk !== "string" && typeof pk !== "number") return false;
+    await data.table(table, pkField).update(pk, { ...INCIDENT_CLEARED, updated_at: new Date().toISOString() });
+    return true;
+  });
 }
 
 /** The primary-key field of an incident-watched aggregate, or null for a tracked table that carries

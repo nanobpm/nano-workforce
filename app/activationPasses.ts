@@ -24,7 +24,7 @@ import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
 import { anyRunCanHoldIncident, type IncidentRunKind, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
-import { serialSync } from "./serialTx.ts";
+import { queuedSection, serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
 
@@ -699,21 +699,28 @@ export async function pollIncidentsImpl(
 
 /** The feature/epic half of {@link pollIncidentsImpl} (issue #2085): mirror the oldest ACTIVE incident
  * of each run, on its own instance or any process it called, into `run_incidents`. An incomplete sweep
- * adds newly found incidents but never changes or clears a last-known one. */
+ * adds newly found incidents but never changes or clears a last-known one. The database half holds the
+ * write queue, so no write joins (and is lost with) another handler's open transaction. */
 async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
   const { located, complete } = (await anyRunCanHoldIncident(data)) ? await locateActiveIncidents(base, headers) : { located: [], complete: true };
-  const found = await incidentsByRun(data, located);
-  const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
-  for (const [processKey, { kind, incidents }] of found) {
-    if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents);
-  }
-  if (!complete) return;
-  for (const processKey of mirrored) if (!found.has(processKey)) await runIncidents(data).delete(processKey);
+  await queuedSection(async () => {
+    const found = await incidentsByRun(data, located);
+    const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
+    for (const [processKey, { kind, incidents }] of found) {
+      if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents);
+    }
+    if (!complete) return;
+    for (const processKey of mirrored) if (!found.has(processKey)) await runIncidents(data).delete(processKey);
+  });
 }
 
 /** Make a run's `run_incidents` row show the oldest of `incidents`, which must be ALL the run's active
- * ones; none removes the row. The one writer the poll and the retry door share. */
-export async function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
+ * ones; none removes the row. The one writer the poll and the retry door share; it holds the write queue. */
+export function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
+  return queuedSection(() => writeRunIncident(data, processKey, kind, incidents));
+}
+
+async function writeRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
   const table = runIncidents(data);
   const active = oldestActiveIncident(incidents);
   if (!active?.incidentKey) {
@@ -828,18 +835,20 @@ async function reconcileDeliveryIncidents(
 }
 
 /** Null all four incident columns when any is set (a terminal / instance-less record must not keep
- * a stale mirror). Shared by both reconcile halves so the clearing shape can never drift. */
+ * a stale mirror). Shared by both reconcile halves so the clearing shape can never drift. Holds the
+ * write queue, so the write never joins another handler's open transaction. */
 async function clearIncidentMirror(
   row: IncidentMirror,
   update: (patch: IncidentMirror & { updated_at: string }) => Promise<unknown>,
 ) {
   if (row.incident_key || row.incident_type || row.incident_message || row.incident_since) {
-    await update({ incident_key: null, incident_type: null, incident_message: null, incident_since: null, updated_at: now() });
+    await queuedSection(() => update({ incident_key: null, incident_type: null, incident_message: null, incident_since: null, updated_at: now() }));
   }
 }
 
 /** Write the mirrored incident onto the row — or clear it when `active` is null — updating (and
- * bumping `updated_at`) only on an actual change so a steady state doesn't churn the grid. */
+ * bumping `updated_at`) only on an actual change so a steady state doesn't churn the grid. Holds the
+ * write queue, like {@link clearIncidentMirror}. */
 async function writeIncidentMirror(
   row: IncidentMirror,
   active: IncidentSearchItem | null,
@@ -857,7 +866,7 @@ async function writeIncidentMirror(
     next.incident_message !== (row.incident_message ?? null) ||
     next.incident_since !== (row.incident_since ?? null)
   ) {
-    await update({ ...next, updated_at: now() });
+    await queuedSection(() => update({ ...next, updated_at: now() }));
   }
 }
 
