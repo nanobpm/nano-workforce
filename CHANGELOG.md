@@ -1,3 +1,9 @@
+## [0.366.3](https://github.com/nanobpm/nano-workforce/compare/v0.366.2...v0.366.3) (2026-12-31)
+
+### Bug Fixes
+
+* **convergence-loop:** end as merged when converge-fix-ci returns the merged-PR no-op ([#2101](https://github.com/nanobpm/nano-workforce/issues/2101)) ([735c470](https://github.com/nanobpm/nano-workforce/commit/735c470a86e79f0fb1d4ed0b02b438a13277cba6)), references [#2096](https://github.com/nanobpm/nano-workforce/issues/2096)
+
 ## [0.366.2](https://github.com/nanobpm/nano-workforce/compare/v0.366.1...v0.366.2) (2026-12-31)
 
 ### Code Refactoring
