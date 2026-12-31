@@ -37,3 +37,17 @@ test("the liveness invariant covers every senior:* agent task in the convergence
     .sort();
   assertEquals(agents, ["adversarial-review", "assess-closer-look", "classify-scope", "converge-fix-ci", "review-round"]);
 });
+
+// Issue #2089: the merge loop's agent cells sit in sub-processes, so the gate guards each sub-process entry.
+test("every flow into a merge-loop agent sub-process comes from a PR-liveness gate", () => {
+  const merge = readFileSync("resources/processes/merge-loop.bpmn", "utf8").replace(/\s+/g, " ");
+  const cells = [...merge.matchAll(/<bpmn:subProcess\b[^>]*\bid="([^"]+)".*?<\/bpmn:subProcess>/g)].filter((m) => m[0].includes('type="senior:'));
+  assertEquals(cells.map((m) => m[1]).sort(), ["SP_cifix", "SP_rebase"]);
+  assertEquals([...merge.matchAll(/type="senior:/g)].length, cells.reduce((n, m) => n + [...m[0].matchAll(/type="senior:/g)].length, 0));
+  for (const [, cell] of cells) {
+    const inbound = [...merge.matchAll(new RegExp(`sourceRef="([^"]+)" targetRef="${cell}"`, "g"))].map((m) => m[1]);
+    assertEquals(inbound.length, 1, `${cell} must be entered only through its liveness gate`);
+    const feeder = new RegExp(`sourceRef="([^"]+)" targetRef="${inbound[0]}"`).exec(merge)?.[1];
+    assert(new RegExp(`<bpmn:serviceTask id="${feeder}"[^>]*> <bpmn:extensionElements> <zeebe:taskDefinition type="pr.liveness-check"`).test(merge));
+  }
+});

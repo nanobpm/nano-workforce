@@ -597,6 +597,27 @@ export const RETIRE_REASON_MARK = " retired: PR ";
 /** Base statuses a retirement finalizes a row to; a row still short of one has pending bookkeeping. */
 export const FINALIZED_BASE_STATUSES: readonly string[] = ["merged", "abandoned"];
 
+/** The parked states {@link retireTerminalReviewWait} retires a loop from. */
+export type ParkedOn = "review-wait" | "incident" | "queued-job";
+
+const PARKED_TEXT: Readonly<Record<ParkedOn, { reason: string; while: string; closed: string }>> = {
+  "review-wait": {
+    reason: "review wait",
+    while: "waiting for review",
+    closed: "PR was closed on GitHub while awaiting review — retiring the convergence loop",
+  },
+  incident: {
+    reason: "incident",
+    while: "on an incident",
+    closed: "PR was closed on GitHub while its loop was parked on an incident — retiring the convergence loop",
+  },
+  "queued-job": {
+    reason: "queued agent job",
+    while: "an agent job was queued",
+    closed: "PR was closed on GitHub while an agent job was queued — retiring the loop",
+  },
+};
+
 /** Review-wait out-of-band terminal check (issue #927). nano-bpm#1467 landed while its convergence
  * loop was parked at `wait-review`; the poller then kept re-requesting Copilot reviews on the MERGED
  * PR for six rounds and finally escalated a review timeout no human could act on. Before any
@@ -610,10 +631,12 @@ export async function retireTerminalReviewWait(
   engine: EngineClient,
   pr: PullRequest,
   token: string,
-  /** Which parked state is being retired — the review wait (#927) or an incident (#1023). */
-  parkedOn: "review-wait" | "incident" = "review-wait",
+  /** Which parked state is being retired — the review wait (#927), an incident (#1023) or a queued agent job (#2089). */
+  parkedOn: ParkedOn = "review-wait",
   reopen: EvidenceReopen = (r, n, closedSinceMs, closedEventId, stillOwns) =>
     reopenPullRequestWithRetry(r, n, { closedSinceMs, ...(closedEventId !== undefined ? { closedEventId } : {}), ...(stillOwns ? { stillOwns } : {}) }),
+  /** Re-checked after every GitHub read, just before the cancel; `false` leaves the run alone (#2089). */
+  stillParked: () => Promise<boolean> = async () => true,
 ): Promise<boolean | null> {
   const st = await fetchPrState(pr.repo, pr.number, token).catch(() => null);
   const liveness = classifyPrLiveness(st);
@@ -636,7 +659,7 @@ export async function retireTerminalReviewWait(
     const owner = intent !== null && kind === "reopen" ? await prsTracking(data).get(pr.pr_key) : null;
     const ownerLive = owner != null && !TERMINAL_STATUSES.includes(owner.derived_status);
     if (intent !== null && kind === "reopen" && ownerLive && (await reopenNwfClosed(data, intent, reopen, pr.repo, Number(pr.number), LIVE_OWNER))) {
-      console.log(`[poller] reopened nwf-closed PR while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> ${pr.pr_key}`);
+      console.log(`[poller] reopened nwf-closed PR while ${PARKED_TEXT[parkedOn].while} -> ${pr.pr_key}`);
       // Handled but unfinished (PR #1791 review): this pass read the PR CLOSED, so no review is consumed
       // or requested on it; the next pass sees it open.
       return null;
@@ -653,9 +676,10 @@ export async function retireTerminalReviewWait(
     // Not gone is NOT open (PR #1791 review): an intent may have appeared or the re-read failed — wait.
     if (!gone) return null;
   }
+  if (!(await stillParked())) return null;
   if (pr.process_key != null) {
     const key = String(pr.process_key);
-    const reason = `${parkedOn === "incident" ? "incident" : "review wait"}${RETIRE_REASON_MARK}${liveness} out-of-band`;
+    const reason = `${PARKED_TEXT[parkedOn].reason}${RETIRE_REASON_MARK}${liveness} out-of-band`;
     // Persist the finalization INTENT before cancelling (strict — a failed write aborts this pass with
     // the instance still live, so nothing is lost). If the cancel then lands but the row bookkeeping
     // below fails, the row reads derived-terminal and drops out of every live-row scan; this recorded
@@ -677,14 +701,14 @@ export async function retireTerminalReviewWait(
         confirmedTerminal = false;
       }
       if (!confirmedTerminal) {
-        console.error(`[poller] ${pr.pr_key}: retire review-wait instance ${key} failed, retrying next pass: ${err}`);
+        console.error(`[poller] ${pr.pr_key}: retire ${PARKED_TEXT[parkedOn].reason} instance ${key} failed, retrying next pass: ${err}`);
         return null;
       }
     }
   }
   if (liveness === "merged") {
     const ts = now();
-    await prs(data).update(pr.pr_key, { status: "merged", merged_at: ts, updated_at: ts });
+    await prs(data).update(pr.pr_key, { status: "merged", merged_at: pr.merged_at ?? ts, updated_at: ts });
     // The retired loop never reaches a lock-release task: free the PR run's repo lock (and any parent
     // hold retained for it) here, exactly as `pr.mark-merged` does (issue #1316 review).
     await releasePrRunLockBestEffort(data, engine, pr.pr_key, "retireTerminalReviewWait");
@@ -701,9 +725,7 @@ export async function retireTerminalReviewWait(
     const abandoned = await abandonClosedPr(
       data,
       pr.pr_key,
-      parkedOn === "incident"
-        ? "PR was closed on GitHub while its loop was parked on an incident — retiring the convergence loop"
-        : "PR was closed on GitHub while awaiting review — retiring the convergence loop",
+      PARKED_TEXT[parkedOn].closed,
       // An explicit `null` expectation for an ownerless sample (PR #1791 review): an owner enrolled since
       // the sample invalidates this stale retirement instead of being abandoned by it.
       { expectedOwner: pr.process_key == null ? null : String(pr.process_key) },
@@ -713,7 +735,7 @@ export async function retireTerminalReviewWait(
       return true;
     }
   }
-  console.log(`[poller] ${liveness} while ${parkedOn === "incident" ? "on an incident" : "waiting for review"} -> retired loop ${pr.pr_key}`);
+  console.log(`[poller] ${liveness} while ${PARKED_TEXT[parkedOn].while} -> retired loop ${pr.pr_key}`);
   return true;
 }
 
