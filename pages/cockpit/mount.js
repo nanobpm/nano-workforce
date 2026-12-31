@@ -25,7 +25,7 @@
 // test keeps byte-identical to its source.
 import { RelayChannelClient, TerminalSession } from "@nanobpm/agentic/cockpit";
 import { agentHistoryPanelText, renderAgentHistory, renderAgentSessions } from "./generated/agent-history-render.js";
-import { agentHistoryView, agentRunFinished, agentSessionsView, openHistoryOutdated } from "./generated/agent-history-view.js";
+import { agentHistoryView, agentRunFinished, agentRunRevision, agentSessionsView, openHistoryOutdated } from "./generated/agent-history-view.js";
 import { createIncrementalTranscript } from "./generated/transcript-derive.js";
 
 const DEFAULT_REFRESH_MS = 2000;
@@ -628,6 +628,7 @@ export function mountCockpit(host, opts = {}) {
   // Whether the shown history is final (its run had completed before its turns were read), and its
   // content, so re-reading an unfinished one redraws only when something changed.
   let shownHistoryFinal = false;
+  let shownHistoryRevision;
   let shownHistoryContent;
   // True while the newest detail read is in flight. A list refresh starts no detail read of its own then,
   // so it never stacks a duplicate (#834) nor supersedes a run the operator just picked. A run is marked
@@ -1062,14 +1063,18 @@ export function mountCockpit(host, opts = {}) {
       // (bounded) history-detail read must not stall the terminal from following the focused live job.
       // A route-named run is read DIRECTLY by key: the session list is bounded (newest 100), so an
       // older but still-retained run may be absent from it and must not fall back to an unrelated run.
-      // The open run, whoever opened it, is read again on each refresh until its history is final: the
-      // read right after a job ended can still return the server's shared copy from before the last turns.
-      // Under a focus, no live job left in the tree also means the run is over, even if the list lags.
+      // The open run, whoever opened it, is read again on each refresh until its history is up to date:
+      // the read right after a job ended can still return the server's shared copy from before the last
+      // turns. Under a focus, no live job left in the tree means the job is over, even if the list lags.
       if (isHidden() || detailReading) return;
-      const open = { agentInstanceKey: shownAgentInstanceKey, final: shownHistoryFinal };
-      const focusIdle = key != null && focusedLiveJobs().length === 0;
+      const open = {
+        agentInstanceKey: shownAgentInstanceKey,
+        final: shownHistoryFinal,
+        revision: shownHistoryRevision,
+        jobEnded: key != null && focusedLiveJobs().length === 0,
+      };
       if (shownAgentInstanceKey != null) {
-        if (openHistoryOutdated(sessions.sessions, open) || (focusIdle && !shownHistoryFinal)) void viewAgentHistory(shownAgentInstanceKey);
+        if (openHistoryOutdated(sessions.sessions, open)) void viewAgentHistory(shownAgentInstanceKey);
       } else if (key != null && !userPickedRun) {
         const target = chooseAgentHistoryTarget(preferredAgentInstanceKey, sessions.sessions);
         if (target != null) void viewAgentHistory(target);
@@ -1126,6 +1131,7 @@ export function mountCockpit(host, opts = {}) {
       shownAgentInstanceKey = agentInstanceKey;
       shownHistoryContent = content;
       shownHistoryFinal = agentRunFinished(report.instance);
+      shownHistoryRevision = agentRunRevision(report.instance);
       // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
       // the list refresh is what starts it, so the two would chase each other without a pause.
       if (!reread) void refreshAgentHistory();

@@ -401,3 +401,39 @@ test("an open run that finishes is read again until its history is final, withou
   assert.equal(reads.length, settled, "a final history is not read again");
   assert.deepEqual(r.errors, []);
 });
+
+test("an open run that parks is read again until its last turns show, and not while it stays parked", async () => {
+  const r = rig();
+  let listed = "THINKING";
+  let served = { status: "THINKING", text: "still running" };
+  const reads: string[] = [];
+  const run = (status: string) => ({ agentInstanceKey: "ai-a", status, processInstanceKey: "pi-1" });
+  const cockpit = bootSupplyCockpit({
+    ...r.env,
+    fetchAgentInstances: () => Promise.resolve({ page: { totalItems: 1 }, items: [run(listed)] }),
+    fetchAgentHistory: (key) => {
+      reads.push(key);
+      const items = history.items.map((i) => ({ ...i, agentInstanceKey: key, content: [{ contentType: "TEXT", text: served.text }] }));
+      return Promise.resolve({ ...history, agentInstanceKey: key, instance: run(served.status), items });
+    },
+  });
+  const poll = async () => {
+    await cockpit.refresh();
+    await flush();
+  };
+  await poll();
+  await cockpit.viewAgentHistory("ai-a");
+  await poll();
+  assert.equal(reads.length, 1, "a running run is not re-read");
+
+  // The job ended and the process waits on a human: the run goes IDLE, never COMPLETED.
+  listed = "IDLE";
+  await poll();
+  assert.equal(reads.length, 2);
+  served = { status: "IDLE", text: "the last turn" };
+  await poll();
+  assert.equal(r.host.byClass("cockpit-agent-turn-text")[0]?.text(), "the last turn");
+  await poll();
+  assert.equal(reads.length, 3, "a run that stays parked is not read again");
+  assert.deepEqual(r.errors, []);
+});

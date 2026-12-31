@@ -870,20 +870,20 @@ test("a stale history read right after the focused job ended is read again until
 });
 
 /** A cockpit whose one run finishes when the test says so; `held` keeps the matching history reads pending. */
-function finishingRunStub(state: { correlations: unknown[]; status: string; listed: string; text: string; held?: string; release?: () => void }) {
+function finishingRunStub(state: { correlations: unknown[]; status: string; listed: string; text: string; readAt?: string; listedAt?: string; held?: string; release?: () => void }) {
   return (url: string): Promise<unknown> => {
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
     if (url.includes("/supply")) return ok({ leaves: [], workers: [], correlations: state.correlations });
     const key = /\/agent-instances\/([^/?]+)\/history/.exec(url)?.[1];
     if (key !== undefined) {
       const items = [{ ...FOCUS_HISTORY.items[0], agentInstanceKey: key, content: [{ contentType: "TEXT", text: `${key}: ${state.text}` }] }];
-      const res = ok({ ...FOCUS_HISTORY, agentInstanceKey: key, instance: { ...FOCUS_INSTANCE, agentInstanceKey: key, status: state.status }, items });
+      const res = ok({ ...FOCUS_HISTORY, agentInstanceKey: key, instance: { ...FOCUS_INSTANCE, agentInstanceKey: key, status: state.status, lastUpdatedDate: state.readAt }, items });
       if (key !== state.held) return res;
       return new Promise((resolve) => {
         state.release = () => resolve(res);
       });
     }
-    const run = { ...FOCUS_INSTANCE, status: state.listed };
+    const run = { ...FOCUS_INSTANCE, status: state.listed, lastUpdatedDate: state.listedAt };
     const items = [run, { ...run, agentInstanceKey: "ai-8", creationDate: "2023-01-01T00:00:00Z" }];
     return ok({ items, page: { totalItems: items.length } });
   };
@@ -980,3 +980,61 @@ test("re-reading the open run never replaces a newer selection that is still loa
     restore();
   }
 });
+
+for (const [name, hash] of [
+  ["the main page", "#/cockpit"],
+  ["a worker's page", "#/cockpit/worker/wk-a"],
+  ["a focused process", `#/cockpit/process/${PI_ROOT}`],
+] as const) {
+  test(`a run opened on ${name} is read again each time it parks, and not while it stays parked`, async () => {
+    const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "still running" };
+    const seen: string[] = [];
+    const base = finishingRunStub(state);
+    const restore = installEnv((url) => {
+      if (url.includes("/history")) seen.push(url);
+      return base(url);
+    });
+    (globalThis as { location: { hash: string } }).location.hash = hash;
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+      const poll = async () => {
+        mock.timers.tick(1000);
+        await handle.refresh();
+        await settle();
+      };
+      const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+      try {
+        await settle();
+        clickRun("ai-8");
+        await settle();
+        for (const [turn, at] of [
+          ["the turn before the human task", "2024-03-01T00:00:00Z"],
+          ["the turn after the human task", "2024-03-02T00:00:00Z"],
+        ]) {
+          // The job ended and the process waits on a human: the run goes IDLE, never COMPLETED.
+          Object.assign(state, { correlations: [], listed: "IDLE", listedAt: at });
+          await poll();
+          assert(!shown().includes(turn), "the server still shares the copy from before the last turns");
+          Object.assign(state, { status: "IDLE", readAt: at, text: turn });
+          await poll();
+          assert(shown().includes(`ai-8: ${turn}`), "the parked run shows its last turns");
+          const parked = seen.length;
+          await poll();
+          await poll();
+          assertEquals(seen.length, parked, "a run that stays parked is not read again");
+          // The human answers and the same run resumes: what was read while it was parked was not final.
+          Object.assign(state, { correlations: [LIVE_JOB], listed: "THINKING" });
+          await poll();
+          assertEquals(seen.length, parked, "a resumed run is not read again while it works");
+        }
+      } finally {
+        mock.timers.reset();
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}

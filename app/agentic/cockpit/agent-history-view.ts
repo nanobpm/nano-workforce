@@ -39,6 +39,10 @@ export interface AgentSessionView {
   readonly status: string;
   /** Whether the engine reports the run as over, so no turn can follow. */
   readonly finished: boolean;
+  /** Whether the agent is working right now, so more turns are on their way. False for a parked (IDLE) run. */
+  readonly working: boolean;
+  /** Changes whenever the engine reports new progress on the run; see {@link agentRunRevision}. */
+  readonly revision: string;
   /** The owning process-instance key. */
   readonly processInstanceKey: string;
   /** The BPMN element id (AI-agent task) that owns the instance, when reported. */
@@ -213,17 +217,49 @@ export function agentRunFinished(i: AgentInstanceReport | undefined): boolean {
   return i !== undefined && (i.status === "COMPLETED" || (i.completionDate !== undefined && i.completionDate !== ""));
 }
 
+/** The statuses of an agent at work. Any other status, known or not, means no turn is being produced. */
+const WORKING_STATUSES: ReadonlySet<string> = new Set(["INITIALIZING", "TOOL_DISCOVERY", "THINKING", "TOOL_CALLING"]);
+
+/** What the engine reported about a run's progress. Two reads that agree on it saw the same turns. */
+export function agentRunRevision(i: AgentInstanceReport | undefined): string {
+  const m = i?.metrics;
+  return JSON.stringify([
+    i?.status,
+    i?.lastUpdatedDate,
+    i?.completionDate,
+    m?.inputTokens,
+    m?.outputTokens,
+    m?.modelCalls,
+    m?.toolCalls,
+  ]);
+}
+
+/** The open run and what its last history read reported. */
+export interface OpenHistory {
+  readonly agentInstanceKey: string | undefined;
+  /** The read reported the run as finished. */
+  readonly final: boolean;
+  /** The {@link agentRunRevision} the read reported. */
+  readonly revision: string | undefined;
+  /** The caller knows the run's job ended, even if the list still reports the agent at work. */
+  readonly jobEnded?: boolean;
+}
+
 /**
- * Whether the OPEN run's history must be read again: what was read is not final, and the list no longer
- * reports the run as still going (it finished, or is too old for the bounded list). It does not matter
- * who opened the run. A running one is left alone, so its turns are not redrawn under the reader.
+ * Whether the OPEN run's history must be read again. It does not matter who opened the run.
+ *
+ * - Read as finished: never, no turn can follow.
+ * - Finished, or too old for the bounded list: yes, until a read reports it finished.
+ * - At work: no, so its turns are not redrawn under the reader, unless its job is known to have ended.
+ * - Parked: a successful job leaves its run IDLE until the process ends, and a later job may resume it.
+ *   So it is never final, but it is read again only when the list reports progress the read did not see.
  */
-export function openHistoryOutdated(
-  sessions: readonly AgentSessionView[],
-  open: { readonly agentInstanceKey: string | undefined; readonly final: boolean },
-): boolean {
+export function openHistoryOutdated(sessions: readonly AgentSessionView[], open: OpenHistory): boolean {
   if (open.agentInstanceKey === undefined || open.final) return false;
-  return sessions.find((s) => s.agentInstanceKey === open.agentInstanceKey)?.finished !== false;
+  const listed = sessions.find((s) => s.agentInstanceKey === open.agentInstanceKey);
+  if (listed === undefined || listed.finished) return true;
+  if (listed.working) return open.jobEnded === true;
+  return listed.revision !== open.revision;
 }
 
 /** Project one engine {@link AgentInstanceReport} onto a renderable {@link AgentSessionView}. */
@@ -235,6 +271,8 @@ export function agentSessionView(i: AgentInstanceReport): AgentSessionView {
     label: instanceLabel(i),
     status: i.status,
     finished: agentRunFinished(i),
+    working: !agentRunFinished(i) && WORKING_STATUSES.has(i.status),
+    revision: agentRunRevision(i),
     processInstanceKey: i.processInstanceKey,
     ...(i.elementId !== undefined && i.elementId !== "" ? { elementId: i.elementId } : {}),
     ...(metrics !== undefined ? { metrics } : {}),

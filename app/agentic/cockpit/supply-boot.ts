@@ -34,6 +34,7 @@ import {
   type AgentInstanceListReport,
   agentHistoryView,
   agentRunFinished,
+  agentRunRevision,
   agentSessionsView,
   openHistoryOutdated,
 } from "./agent-history-view.ts";
@@ -178,6 +179,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
   // Whether the shown history is final (its run had finished before its turns were read), and its
   // content, so re-reading an unfinished one redraws only when something changed.
   #shownHistoryFinal = false;
+  #shownHistoryRevision: string | undefined;
   #shownHistoryContent: string | undefined;
   // True while the newest detail read is in flight: a list refresh then starts none of its own.
   #detailReading = false;
@@ -422,9 +424,13 @@ class SupplyCockpit implements SupplyCockpitHandle {
           ...(this.#shownAgentInstanceKey !== undefined ? { activeInstanceKey: this.#shownAgentInstanceKey } : {}),
           ...agentHistoryPanelText(instance),
         });
-        // The open run finished after its history was read: read it again until that history is final.
+        // The open run finished or parked after its history was read: read it again until that is up to date.
         const shown = this.#shownAgentInstanceKey;
-        const outdated = openHistoryOutdated(view.sessions, { agentInstanceKey: shown, final: this.#shownHistoryFinal });
+        const outdated = openHistoryOutdated(view.sessions, {
+          agentInstanceKey: shown,
+          final: this.#shownHistoryFinal,
+          revision: this.#shownHistoryRevision,
+        });
         if (shown !== undefined && outdated && !this.#detailReading) void this.viewAgentHistory(shown);
       } catch (err) {
         this.#env.onError?.(err);
@@ -471,6 +477,7 @@ class SupplyCockpit implements SupplyCockpitHandle {
       this.#shownAgentInstanceKey = agentInstanceKey;
       this.#shownHistoryContent = content;
       this.#shownHistoryFinal = agentRunFinished(report.instance);
+      this.#shownHistoryRevision = agentRunRevision(report.instance);
       // Re-render the list so a newly selected run shows as active (best-effort). A re-read must not:
       // the list refresh is what starts it, so the two would chase each other without a pause.
       if (!reread) void this.#refreshAgentHistory();
