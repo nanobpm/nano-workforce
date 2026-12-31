@@ -27,7 +27,7 @@
 //     `wait-merge-answer` user task and the answer reconciles then re-arms.
 // Plus the terminate semantics the refactor had to preserve: `MergeAbandoned`
 // terminates the whole instance (it stays at the root, not inside a sub-process).
-import { after, test } from "node:test";
+import { afterEach, test } from "node:test";
 import type { PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL } from "./mergeProtocol.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
@@ -250,8 +250,9 @@ async function mergeAnswerTaskKey(engine: WasmEngineClient): Promise<string> {
   assert(row, "expected an open wait-merge-answer user task");
   return row.userTaskKey;
 }
-after(async () => {
-  await Promise.all(engines.map((e) => e.close()));
+// Close each test's engines as it ends: ~170 engines held open until the end of the file slow every later test.
+afterEach(async () => {
+  await Promise.all(engines.splice(0).map((e) => e.close()));
 });
 
 // ---------------------------------------------------------------------------

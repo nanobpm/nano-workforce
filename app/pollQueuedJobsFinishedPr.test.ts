@@ -3,7 +3,7 @@
 // The poller must take the queued job off the queue by ending the PR loop through the canonical
 // terminal-PR retirement. A one-task process stands in for each loop on the real WASM engine: the pass
 // reads only the job queue and the PR row.
-import { after, test } from "node:test";
+import { afterEach, test } from "node:test";
 import { emptySearchPageInfo } from "@nanobpm/urban";
 import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
 import { assertEquals } from "#test-assert";
@@ -29,8 +29,8 @@ const model = (jobType: string) => `<?xml version="1.0" encoding="UTF-8"?>
 </bpmn:definitions>`;
 
 const engines: WasmEngineClient[] = [];
-after(async () => {
-  await Promise.all(engines.map((e) => e.close()));
+afterEach(async () => {
+  await Promise.all(engines.splice(0).map((e) => e.close()));
 });
 
 async function run(jobType: string, prState: { merged: boolean; state: string } | null, opts: { leased?: boolean; unreadableQueue?: boolean; status?: string; duringPrRead?: "lease" | "queue-unreadable"; mergedAt?: string } = {}) {
