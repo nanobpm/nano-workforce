@@ -34,6 +34,7 @@ function memApp(rows: any[], userTaskRows: any[] = [], deliveryRows: any[] = [])
         },
       };
     }
+    if (name === "run_incidents") return { all: async () => [] };
     if (name === "merges") {
       return {
         async find() {
@@ -790,7 +791,7 @@ test("filters /status by each parameter and reports the filtered totalItems (iss
 test("rejects unknown /status filter values with 400 (issue #1060)", async () => {
   const app = filterFixture();
   for (const query of [
-    { kind: ["feature"] },
+    { kind: ["bogus"] },
     { status: ["bogus"] },
     { repo: ["not-a-repo"] },
     { hasEscalation: "maybe" },

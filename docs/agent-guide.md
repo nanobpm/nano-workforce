@@ -35,10 +35,12 @@ checkout, then the release-baked `build-info.json` an npm install ships), so the
 everyone polls answers "is the fix live?" in one call.
 
 `/status` lists every in-flight PR and delivery-graph run as ONE Camunda-shaped list,
-`items` (with `page.totalItems`); each row has a `kind` of `"pr"` or `"delivery"`. (The
+`items` (with `page.totalItems`); each row has a `kind` of `"pr"` or `"delivery"`. A follow-up parked
+behind a parent PR is `"parked"`. A feature or epic run appears (`"feature"` / `"epic"`) only while
+it is parked on an engine incident; use `/run?key=` to look one up at any time. (The
 legacy `prs`/`deliveries` arrays and `count` were removed in the breaking release after v0.212.0 — #972.)
 
-**Filter server-side, not with `jq`** (#1060): `/status?kind=pr|delivery&repo=o/r&key=o/r%23N&status=escalated&hasEscalation=true&updatedSince=<ISO>`;
+**Filter server-side, not with `jq`** (#1060): `/status?kind=pr|delivery|parked|feature|epic&repo=o/r&key=o/r%23N&status=escalated&hasEscalation=true&updatedSince=<ISO>`;
 `/escalations?kind=feature|epic|plan|pr|delivery|agent&repo=o/r&key=o/r%23N`. Filters AND together,
 repeated values OR (URL-encode `#` in `key` as `%23`), `page.totalItems` is the filtered count, an unknown value is a `400`.
 
@@ -607,7 +609,10 @@ curl -sS -X POST __ENGINE__/variables/search -H "$H" -d "{\"filter\":{\"processI
 ```
 
 An active incident is mirrored onto the PR row, so a PR showing an incident in the UI is
-parked on an engine fault. The engine base comes from `NANOBPMN_BASE_URL` or
+parked on an engine fault. A feature or epic run's incident is mirrored too, including one on a
+process it called (`pr-slot-gate`, `implement-cell`, …), where the incident's own
+`processInstanceKey` is the child's. `/incidents`, `/status` and `/run?key=` show it under the run,
+and `retryIncident` takes the run's key or the child's. The engine base comes from `NANOBPMN_BASE_URL` or
 `CAMUNDA_REST_ADDRESS`.
 
 Have a `processInstanceKey` but not the PR? Use `/status | jq '.items[] | select(.processInstanceKey == "<PK>")'`.

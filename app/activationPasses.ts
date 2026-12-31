@@ -23,6 +23,7 @@ import { ageWaitingJobs } from "./priorityPasses.ts";
 import { prs, prsTracking } from "./prSubmit.ts";
 import { hasPendingTerminalFinalization, retryPendingTerminalFinalization } from "./prTermination.ts";
 import { retireTerminalReviewWait } from "./reviewStage.ts";
+import { anyRunCanHoldIncident, incidentsByRun, locateActiveIncidents, runIncidents } from "./runIncidents.ts";
 import { serialSync } from "./serialTx.ts";
 import { AGENT_JOB_TYPES_BY_STATUS, now } from "./serviceConfig.ts";
 
@@ -536,6 +537,8 @@ export interface IncidentSearchItem {
   errorMessage?: string | null;
   state?: string;
   creationTime?: string | null;
+  /** The instance it sits on; a called process's incident carries the CHILD's key. */
+  processInstanceKey?: string | number | null;
   /** The job the incident sits on (a `JOB_NO_RETRIES` incident parks until that job carries
    * retries again) — the handle the `retryIncident` action bumps. */
   jobKey?: string;
@@ -680,7 +683,7 @@ export async function pollIncidents(
 }
 
 /** Testable core of {@link pollIncidents}: given the normalised `base` URL and prepared auth
- * `headers`, reconcile every incident-watched record row (PRs and delivery-graph runs) against the
+ * `headers`, reconcile every incident-watched record (PRs, delivery-graph, feature and epic runs) against the
  * engine's active incidents. Split out so tests can exercise the reconciliation with a stubbed
  * `fetch` without re-deriving transport wiring. */
 export async function pollIncidentsImpl(
@@ -691,6 +694,37 @@ export async function pollIncidentsImpl(
 ) {
   await reconcilePrIncidents(data, base, headers, finish);
   await reconcileDeliveryIncidents(data, base, headers);
+  await reconcileRunIncidents(data, base, headers);
+}
+
+/** The feature/epic half of {@link pollIncidentsImpl} (issue #2085): mirror the oldest ACTIVE incident
+ * of each run, on its own instance or any process it called, into `run_incidents`. An incomplete sweep
+ * adds newly found incidents but never changes or clears a last-known one. */
+async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
+  const { located, complete } = (await anyRunCanHoldIncident(data)) ? await locateActiveIncidents(base, headers) : { located: [], complete: true };
+  const found = await incidentsByRun(data, located);
+  const table = runIncidents(data);
+  const mirrored = new Map((await table.all()).map((r) => [r.process_key, r]));
+  for (const [processKey, { kind, incidents }] of found) {
+    const active = oldestActiveIncident(incidents);
+    if (!active?.incidentKey) continue;
+    const row = mirrored.get(processKey);
+    if (!row) {
+      await table.insert({
+        process_key: processKey,
+        kind,
+        incident_key: active.incidentKey,
+        incident_type: active.errorType ?? null,
+        incident_message: active.errorMessage ?? null,
+        incident_since: active.creationTime ?? null,
+        updated_at: now(),
+      });
+    } else if (complete) {
+      await writeIncidentMirror(row, active, ({ incident_key, ...patch }) => table.update(processKey, { ...patch, incident_key: incident_key ?? row.incident_key }));
+    }
+  }
+  if (!complete) return;
+  for (const processKey of mirrored.keys()) if (!found.has(processKey)) await table.delete(processKey);
 }
 
 /** The PR half of {@link pollIncidentsImpl}: mirror the oldest ACTIVE incident of each live PR

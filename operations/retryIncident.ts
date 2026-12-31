@@ -9,7 +9,9 @@
 //
 //   1. Resolve the tracked record owning `processInstanceKey` (the SAME `resolveTrackedInstance`
 //      the cancel door uses, issue #705) — a key no tracked record owns is a clean 404 no-op; we
-//      never retry an instance we don't track.
+//      never retry an instance we don't track. A process CALLED by a feature or epic run counts as
+//      that run's (issue #2085): its key retries the incident below it, the run's own key the run's
+//      oldest incident wherever in its tree it sits.
 //   2. Read the instance's OLDEST ACTIVE incident off the engine (`fetchActiveIncident`, the SAME
 //      reader the poller's `pollIncidents` pass mirrors from, so the door and the mirror can never
 //      disagree about WHICH incident is being retried). No active incident → 409 (nothing to
@@ -37,12 +39,13 @@
 // the projected MCP tool surface (`x-mcp`, see app/mcpExclusions.test.ts).
 
 import type { DataLayer } from "@nanobpm/urban";
-import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem } from "../app/activationPasses.ts";
+import { fetchActiveDeliveryIncident, fetchActiveIncident, type IncidentSearchItem, oldestActiveIncident } from "../app/activationPasses.ts";
 import { declaredAgentOf } from "../app/declaredAgent.ts";
 import { engineHeaders } from "../app/engineAuth.ts";
 import { resolveEngineAddress } from "../app/enginePreflight.ts";
 import { operatorSubjectOf, recordOperatorAction, requireOperator } from "../app/identity.ts";
 import { resolveTrackedInstance } from "../app/instanceTracking.ts";
+import { incidentsByRun, locateActiveIncidents, runIncidents } from "../app/runIncidents.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 // The engine REST base + auth the remedy calls run against, resolved ONCE at module load exactly as
@@ -81,9 +84,23 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
   }
 
   // Resolve which tracked aggregate (PR / delivery run / …) this key belongs to BEFORE touching the
-  // engine. A key that maps to NO tracked record is a clean 404 no-op — we never retry an instance
-  // we don't track (mirrors cancelInstance, issue #705).
-  const record = await resolveTrackedInstance(app.data, processInstanceKey);
+  // engine. A key that maps to NO tracked record, and is no process a feature/epic run called, is a
+  // clean 404 no-op — we never retry an instance we don't track (mirrors cancelInstance, issue #705).
+  let record = await resolveTrackedInstance(app.data, processInstanceKey);
+  // The key of the tracked instance: the request's own, or the run's when the request names a child.
+  let ownerKey = processInstanceKey;
+  let inRun: RunIncidentRead | undefined;
+  if (!record || record.table === "feature_runs" || record.table === "plans") {
+    inRun = await readRunIncident(app.data, processInstanceKey);
+    if (!record) {
+      if (inRun.ownerKey) {
+        ownerKey = inRun.ownerKey;
+        record = await resolveTrackedInstance(app.data, ownerKey);
+      } else if (inRun.active === undefined) {
+        return { status: 502, body: { ok: false, processInstanceKey, error: "engine incident search unavailable" } };
+      }
+    }
+  }
   if (!record) {
     app.log.warn("retryIncident: no tracked record for processInstanceKey — no-op", { processInstanceKey });
     return {
@@ -99,7 +116,7 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
   try {
     // PR #1839 review: a delivery run's wait-probe incidents live on its child instances — read them too.
     const read = record.table === "delivery_graph_runs" ? fetchActiveDeliveryIncident : fetchActiveIncident;
-    active = await read(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
+    active = inRun ? inRun.active : await read(ENGINE_BASE, await engineRequestHeaders(), processInstanceKey);
   } catch (err) {
     app.log.warn("retryIncident: incident search failed", { processInstanceKey, error: String(err) });
     return { status: 502, body: { ok: false, processInstanceKey, error: `incident search failed: ${String(err)}` } };
@@ -159,7 +176,7 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
   // if the engine still reports an active incident, so this can never paper over a real one. The
   // record row is the one `resolveTrackedInstance` matched on the tracking VIEW — re-read it off
   // the base table by the SAME instance key, then update by the table's primary key.
-  const cleared = await clearMirroredIncident(app.data, record.table, processInstanceKey);
+  const cleared = await clearMirroredIncident(app.data, record.table, ownerKey);
   if (!cleared) {
     app.log.warn("retryIncident: resolved but the mirrored row could not be cleared (the next poll reconciles)", {
       processInstanceKey,
@@ -169,11 +186,32 @@ export default defineOperation("retryIncident", async ({ body, caller, req }, ap
 
   app.log.info("retryIncident: incident resolved and job retried", { processInstanceKey, incidentKey, jobKey });
   // Issue #2024: who retried, and the agent the request declared.
-  await recordOperatorAction(app.data, { command: "incident-retry", subject: operatorSubjectOf(record.table, record.row, processInstanceKey), caller, declaredAgent: declaredAgentOf(req, app.log) });
+  await recordOperatorAction(app.data, { command: "incident-retry", subject: operatorSubjectOf(record.table, record.row, ownerKey), caller, declaredAgent: declaredAgentOf(req, app.log) });
   return { status: 200, body: { ok: true, processInstanceKey, incidentKey, jobKey } };
 });
 
-/** Clear the four mirrored incident columns off the tracked record owning `processInstanceKey`.
+interface RunIncidentRead {
+  /** The feature/epic run instance the incident belongs to, when one was found. */
+  ownerKey?: string;
+  /** As in `fetchActiveIncident`: `null` when there is none, `undefined` when the engine could not say. */
+  active: IncidentSearchItem | null | undefined;
+}
+
+/** The OLDEST ACTIVE incident at or below `processInstanceKey` within a feature or epic run, from the
+ *  same sweep the poller mirrors (issue #2085). */
+async function readRunIncident(data: DataLayer, processInstanceKey: string): Promise<RunIncidentRead> {
+  const { located, complete } = await locateActiveIncidents(ENGINE_BASE, engineRequestHeaders);
+  const below = located.filter((l) => l.lineage.includes(processInstanceKey));
+  const runs = await incidentsByRun(data, below);
+  // The run's own key names that run; a child's key has exactly one nearest run.
+  const ownerKey = runs.has(processInstanceKey) ? processInstanceKey : [...runs.keys()][0];
+  const active = oldestActiveIncident(ownerKey === undefined ? undefined : runs.get(ownerKey)?.incidents);
+  if (active) return { ownerKey, active };
+  return { active: complete ? null : undefined };
+}
+
+/** Clear the incident mirror of the tracked record owning `processInstanceKey`: its row in
+ *  `run_incidents` for a feature or epic run (issue #2085), else the four mirrored columns.
  *  Only the incident-watched aggregates carry the columns (PRs since #94/#931, delivery-graph runs
  *  since #931); any other tracked table has no mirror to clear and is a no-op. Returns false when
  *  the row could not be found/updated (the next poll reconciles regardless). */
@@ -182,6 +220,10 @@ async function clearMirroredIncident(
   table: string,
   processInstanceKey: string,
 ): Promise<boolean> {
+  if (table === "feature_runs" || table === "plans") {
+    await runIncidents(data).delete(processInstanceKey);
+    return true;
+  }
   const pkField = incidentMirrorPrimaryKeyFor(table);
   if (!pkField) return true; // not an incident-watched aggregate — nothing to clear
   const rows = await data.table<Record<string, unknown>>(table, pkField).find({ process_key: processInstanceKey });
@@ -194,7 +236,7 @@ async function clearMirroredIncident(
 }
 
 /** The primary-key field of an incident-watched aggregate, or null for a tracked table that carries
- *  no incident mirror (plans, feature_runs, plan_conformance, delivery_units — nothing to clear
+ *  no incident columns (plan_conformance, delivery_units — nothing to clear
  *  there). Keyed off the SAME table name `resolveTrackedInstance` resolved, so the write can never
  *  drift from the tracked aggregate's identity column. */
 function incidentMirrorPrimaryKeyFor(table: string): string | null {

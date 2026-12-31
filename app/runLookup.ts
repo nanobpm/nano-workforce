@@ -21,10 +21,11 @@ import { isFeatureDismissableTerminal } from "./featureReadModel.ts";
 import { PLAN_TERMINAL_STATUSES, plansTracking, planTasks } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { type ActiveDelivery, type ActivePr, ORPHANED_PR_STATUS, projectDeliveryRows, projectPrRows } from "./prProjection.ts";
-import { prsTracking, type StatusIncident, type TrackedPullRequest } from "./prSubmit.ts";
+import { INCIDENT_STATUS, prsTracking, type StatusIncident, type TrackedPullRequest } from "./prSubmit.ts";
 import { PR_TERMINAL_STATUSES } from "./pullRequestReadModel.ts";
 import { msToIsoDuration } from "./readiness.ts";
 import { isoDurationToMs } from "./reviewWait.ts";
+import { runIncidentFor } from "./runIncidents.ts";
 import { effectiveTerminalStatus, RUN_TERMINAL_STATUS, readRunCancellation } from "./runTerminal.ts";
 import { deriveStage } from "./stage.ts";
 import { type OpenEscalation, toOpenEscalation, type UserTaskRow, userTasks } from "./userTasks.ts";
@@ -472,7 +473,9 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     const readinessTimeout = typeof rawTimeout === "string" && rawTimeout.trim() !== "" ? rawTimeout : null;
     const dueAt = waitingOn && waitingOn.length > 0 ? await readinessDueAt(engine, feature.process_key) : null;
     const { children, child, delegating, terminalBasis, rolledStatus, terminal } = await featureRollup(data, engine, feature);
-    const topStatus = rolledStatus ?? status;
+    // The run's own incident (issue #2085) parks the feature itself, so it wins over its child PR's.
+    const ownIncident = await runIncidentFor(data, feature);
+    const topStatus = ownIncident && !terminal ? INCIDENT_STATUS : (rolledStatus ?? status);
     // Stage derives from the SAME rolled-up basis as `terminal` (a lagging feature row must not read
     // `Converging` beside a merged child), keeping the tracking VIEW's raw `abandoned` (∈ Done) rather
     // than the presentational `cancelled` promotion, so an operator cancel lands on the `Done` stage.
@@ -516,7 +519,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       openEscalation: openEsc ?? child?.openEscalation ?? null,
       // A delegating feature's blocking incident lives on its child PR's loop: propagate it (the
       // child view already nulls it once terminal).
-      incident: delegating ? (child?.incident ?? null) : null,
+      incident: ownIncident ?? (delegating ? (child?.incident ?? null) : null),
       acknowledgedAt: feature.acknowledged_at ?? null,
       createdAt: feature.created_at,
       updatedAt: feature.updated_at,
@@ -534,15 +537,17 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
     // `blockedOn` gate: surface it while the epic is live and parked on it.
     const gated = planLive(plan) && (plan.wait_gate === "waiting" || plan.wait_gate === "escalated");
     const gateLabel = plan.wait_gate_label ?? plan.wait_gate;
+    const terminal = await epicTerminal(data, plan);
+    const incident = await runIncidentFor(data, plan);
     return withChildKeys({
       key,
       kind: "epic",
       title: plan.title ?? null,
-      status: planStatus,
+      status: incident && !terminal ? INCIDENT_STATUS : planStatus,
       // Delivery-aware: a `done` epic whose slice PRs are still converging (or missing) is NOT
       // terminal — the ONE canonical acknowledgeable predicate over the read-time delivery signal.
       // A `failed`/`abandoned` epic is terminal outright — only `done` waits on delivery.
-      terminal: await epicTerminal(data, plan),
+      terminal,
       stage: gated ? gateLabel : (plan.epic_phase ?? planStatus),
       settings: {
         ...emptySettings(),
@@ -559,7 +564,7 @@ export async function lookupRun(data: DataLayer, engine: Engine | undefined, key
       leaseUntil: null,
       prUrl: null,
       openEscalation: newestEscalation(await subjectTasks(data, "plan", key)),
-      incident: null,
+      incident,
       acknowledgedAt: plan.acknowledged_at ?? null,
       createdAt: plan.created_at,
       updatedAt: plan.updated_at,

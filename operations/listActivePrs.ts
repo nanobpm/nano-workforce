@@ -17,6 +17,7 @@ import { applyStatusFilter, parseStatusFilter, repoOfKey, type StatusFilter } fr
 import { runPriorities } from "../app/priority.ts";
 import { activeDeliveries, activePrs } from "../app/prProjection.ts";
 import { heldPrSlots } from "../app/prSlots.ts";
+import { type IncidentRun, incidentRuns } from "../app/runIncidents.ts";
 import { buildVersionInfo, envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
@@ -41,7 +42,7 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
   // make any future regression attributable from the logs instead of rediscovered by hand. Debug
   // level: /status is a hot polling endpoint, so this must not spam info.
   const t0 = Date.now();
-  const [prs, deliveries] = await Promise.all([activePrs(app.data, app.engine), activeDeliveries(app.data)]);
+  const [prs, deliveries, incidented] = await Promise.all([activePrs(app.data, app.engine), activeDeliveries(app.data), incidentRuns(app.data)]);
   const readMs = Date.now() - t0;
   // The running app's identity, derived from the SAME app/version.ts getter /version uses (never
   // re-read), so the endpoint everyone polls answers "is the fix live?" in one call (issue #925).
@@ -66,6 +67,7 @@ export default defineOperation("listActivePrs", async ({ req, query }, app) => {
     { version, gitSha },
     parsed.filter,
     readParkedPrerequisites(app.data).map((p) => ({ ...p, priority: priorityOf(p.subjectKey) })),
+    incidented.map((r) => ({ ...r, priority: priorityOf(r.runKey) })),
   );
   // Issue #1291: how well batch dispatch predicted the files each issue touched.
   // Issue #1831: the friction sweep's lag (now − watermark), so a backlogged sweep is visible.
@@ -86,8 +88,9 @@ async function heldStarts(data: AppApi["data"]) {
 const STATUS_SLOW_MS = 5_000;
 
 /** The /status body: the Camunda `{ items, page }` list — ONE list over every kind, discriminated by
- *  `kind` (`pr` | `delivery` | `parked`; docs/api-conventions.md), each row keyed by `processInstanceKey`.
- *  Parked follow-ups (issue #1384) are `kind: parked` items, so filters and `page.totalItems` cover them. */
+ *  `kind` (`pr` | `delivery` | `parked` | `feature` | `epic`; docs/api-conventions.md), each row keyed by `processInstanceKey`.
+ *  Parked follow-ups (issue #1384) are `kind: parked` items, so filters and `page.totalItems` cover them.
+ *  A feature or epic run is listed only while parked on an engine incident (issue #2085). */
 type Filterable = { processKey: string | null; status: string; updatedAt: string; openEscalation: unknown };
 
 export function activePrsBody<P extends Filterable, D extends Filterable, V>(
@@ -96,6 +99,7 @@ export function activePrsBody<P extends Filterable, D extends Filterable, V>(
   version: V,
   filter?: StatusFilter,
   parked: readonly ParkedFeature[] = [],
+  incidented: readonly IncidentRun[] = [],
 ) {
   const prRows = prs.map(withProcessInstanceKey);
   const deliveryRows = deliveries.map(withProcessInstanceKey);
@@ -103,6 +107,7 @@ export function activePrsBody<P extends Filterable, D extends Filterable, V>(
     ...prRows.map((r) => ({ kind: "pr" as const, ...r })),
     ...deliveryRows.map((r) => ({ kind: "delivery" as const, ...r })),
     ...parked.map(parkedItem),
+    ...incidented,
   ];
   // `page.totalItems` reflects the FILTERED count (issue #1060).
   return { ...listEnvelope(filter ? applyStatusFilter(items, filter) : items), version };

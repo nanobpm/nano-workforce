@@ -32,7 +32,7 @@ export const STATUS_FILTER_VALUES: readonly string[] = [
 ];
 
 /** The `/status` row kinds. */
-export const STATUS_KIND_VALUES = ["pr", "delivery", "parked"] as const;
+export const STATUS_KIND_VALUES = ["pr", "delivery", "parked", "feature", "epic"] as const;
 
 /** The `/escalations` subject kinds (`subjectType`), derived from the canonical `USER_TASK_SUBJECT_TYPES`;
  *  `epic` is accepted as the alias of `plan`. */
