@@ -56,6 +56,13 @@ const NOT_THE_ISSUE: Record<string, string> = {
   "a plural noun": "Part of #12: collect the stale sockets and close them.",
   "a searched-for noun": "For #12, look for a race and fix it.",
   "another closer": "Part of #12. Escape closes it.",
+  "a second noun after a delivery noun": "Part of #12. Add a test and a modal, then close it.",
+  "a button on a PR preview": "Part of #12. Add a PR preview with a button that closes it.",
+  "a delivery noun used as a modifier": "Part of #12. Add an issue details panel, then close it.",
+  "another closer after the word issue": "Implement the modal for issue #12 so Escape closes it.",
+  "another closer after a colon": "Part of #12: Escape closes it.",
+  "a relative clause on the thing built for the issue": "Implement the modal for issue #12 that closes it.",
+  "undetermined closers": "Part of issue #12 with buttons that close it.",
   "another verb": "Part of #12; prefix it with the scope.",
 };
 for (const [name, prompt] of Object.entries(NOT_THE_ISSUE)) {
@@ -69,6 +76,10 @@ const THE_ISSUE: Record<string, string> = {
   "Implement part of #12 and close it.": "close it",
   "Implement #12 and open a PR that closes it.": "closes it",
   "Implement criterion 1 of #12 and open a PR against main that closes it.": "closes it",
+  "Implement part of #12 and open a PR with a test that closes it.": "closes it",
+  "Implement part of #12 and open a PR for the parser that closes it.": "closes it",
+  "Implement part of #12 so the PR against main closes it.": "closes it",
+  "Implement part of #12. Merging the PR closes it.": "closes it",
   "Implement part of #12 in the parser and close it.": "close it",
   "Implement part of\n#12 and\nclose\nit.": "close it",
   "Implement one criterion of #12. Add tests. Then close it.": "close it",
@@ -91,6 +102,11 @@ test("#2086 an instruction not to use a closing keyword outweighs a pronoun matc
     "Do not use a closing keyword.",
     "Don't write any closing keywords.",
     "Open the PR without a closing keyword for #12.",
+    "Do not edit README and use no closing keyword.",
+    "Do not edit README and open the PR without a closing keyword.",
+    "Be careful not to use a closing keyword.",
+    "Make sure the PR does not contain a closing keyword.",
+    "For #12, use no closing keyword.",
   ]) {
     const prompt = `Implement part of #12 and close it. ${instruction}`;
     assertEquals(partialScopeClosePhrase(prompt), null, instruction);
@@ -99,9 +115,41 @@ test("#2086 an instruction not to use a closing keyword outweighs a pronoun matc
   for (const instruction of [
     "Do not forget to use a closing keyword.",
     "Never open the PR without a closing keyword.",
+    "Never open and merge the PR without a closing keyword.",
+    "Never open the PR\nwithout a closing keyword.",
+    "Never open https://github.com/o/r/pull/5 without a closing keyword.",
+    "Remember that 'Part of' is not a closing keyword.",
+    "'Part of' isn't a closing keyword.",
+    "'Part of' is no closing keyword.",
+    "'Part of' does not use a closing keyword.",
     "Use no closing keyword for o/r#99.",
+    "Use no closing keyword in the PR for o/r#99.",
+    "For o/r#99, use no closing keyword.",
   ]) {
     assertEquals(partialScopeClosePhrase(`Implement part of #12 and close it. ${instruction}`), "close it", instruction);
   }
   assertEquals(partialScopeClosePhrase("Implement part of #12. Use no closing keyword. Closes #12."), "Closes #12", "a numbered close still counts");
+});
+
+test("#2086 a scoped prohibition covers only the issues it names, for every issue a pronoun close reaches", () => {
+  const both = "Implement criterion 1 of #12 and #13 and close them.";
+  const apart = "Implement criterion 1 of #12 and criterion 2 of #13 and close them.";
+  for (const prompt of [both, apart]) {
+    for (const [forbidden, open] of [["#13", 12], ["#12", 13]] as const) {
+      const scoped = `${prompt} Use no closing keyword for ${forbidden}.`;
+      assertEquals(partialScopeClosePhrase(scoped), "close them", scoped);
+      assertEquals(closingIssuesOf(scoped, "o/r"), [{ repo: "o/r", number: open }], scoped);
+    }
+    assertEquals(partialScopeClosePhrase(`${prompt} Use no closing keyword for #12 or #13.`), null, prompt);
+  }
+  assertEquals(partialScopeClosePhrase("Implement criterion 1 of #12 and #13 and close it. Use no closing keyword for #13."), "close it");
+  const following = "Implement one criterion, then close it (#12). Use no closing keyword for #12.";
+  assertEquals(partialScopeClosePhrase(following), null);
+  assertEquals(closingIssuesOf(following, "o/r"), []);
+  assertEquals(partialScopeClosePhrase("Part of #11. Then close it (#12). Use no closing keyword for #11."), "close it");
+  assertEquals(
+    partialScopeClosePhrase("Deliver the full scope of #12. Part of #13. Close them. Use no closing keyword for #13."),
+    null,
+    "the forbidden issue needs no acknowledgement",
+  );
 });

@@ -330,8 +330,10 @@ Notes:
     cannot licence closing a same-numbered issue in another. A part-scoped brief must
     instead reference the issue non-blockingly (`Part of #N` / `Refs #N`) and leave
     it open. A pronoun (`closes it`) counts only when an issue reference is its nearby
-    antecedent, and never in a prompt that says to use no closing keyword (#2086). The
-    error quotes the matched phrase.
+    antecedent and the closer is not some other thing (`Escape closes it`). An instruction
+    to use no closing keyword cancels an unnumbered close; one that names issues (`no
+    closing keyword for #13`) cancels it only for those (#2086). The error quotes the
+    matched phrase.
   - **Convergence-time (semantic, `scope-classify`).** After the comment-gate passes,
     the `Scope classifier` (`resources/prompts/scope-classify.md`) reads each closed
     issue's stated scope and blocks (`scopeBlocked = true`, routing to a human) when
