@@ -53,6 +53,12 @@ export async function recordMergeVerified(data: DataLayer, prKey: string, at: st
   }
 }
 
+/** Has GitHub confirmed this PR merged ({@link recordMergeVerified})? A merge is final, so a verified PR
+ * can no longer sit in a landing queue, whatever its `merges` trail still shows (issue #2099). */
+export async function isMergeVerified(data: DataLayer, prKey: string): Promise<boolean> {
+  return (await data.table("pr_merge_verifications", "pr_key").find({ pr_key: prKey })).length > 0;
+}
+
 /** THE predicate: GitHub reports this PR as merged. `null` (unreadable) is never merged. */
 export function isMergedOnGitHub(st: Pick<PrState, "merged"> | null | undefined): boolean {
   return st?.merged === true;

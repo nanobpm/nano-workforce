@@ -30,6 +30,7 @@ function realDeps() {
       return db.prepare(sql).all(...params.map((p) => (p ?? null) as SQLInputValue));
     },
   };
+  db.exec(`CREATE TABLE pr_merge_verifications (pr_key TEXT PRIMARY KEY, verified_at TEXT NOT NULL)`);
   const data = {
     open: () => ({ ...q, tx: async (fn: (t: typeof q) => Promise<unknown>) => fn(q) }),
     table: (name: string) => ({

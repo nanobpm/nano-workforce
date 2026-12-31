@@ -62,7 +62,9 @@ export function prLockLiveness(pr: PrLivenessRow, queued: boolean): RunLiveness 
 
 /** The PR keys among `prKeys` with an outstanding landing-queue entry (the `merges` ledger read
  *  {@link outstandingQueueEntry} applies, with no native-arm probe). Batched: a cheap SQL pre-filter
- *  (a queue attempt newer than the last landing) picks candidates, verified exactly in JS. */
+ *  (a queue attempt newer than the last landing) picks candidates, verified exactly in JS.
+ *  A PR GitHub confirmed merged (`pr_merge_verifications`) is never queued: a queue landing is recorded
+ *  there by `pr.mark-merged`, with no `merged` row in `merges` (issue #2099). */
 export async function queuedPrKeys(data: DataLayer, prKeys: readonly string[], nowMs: number = Date.now()): Promise<Set<string>> {
   const out = new Set<string>();
   const db = data.open();
@@ -71,7 +73,7 @@ export async function queuedPrKeys(data: DataLayer, prKeys: readonly string[], n
     const chunk = keys.slice(i, i + 500);
     const ph = chunk.map(() => "?").join(",");
     const candidates = await db.query<{ pr_key: string }>(
-      `SELECT "pr_key" FROM "merges" WHERE "pr_key" IN (${ph}) GROUP BY "pr_key"
+      `SELECT "pr_key" FROM "merges" WHERE "pr_key" IN (${ph}) AND "pr_key" NOT IN (SELECT "pr_key" FROM "pr_merge_verifications") GROUP BY "pr_key"
          HAVING MAX(CASE WHEN "outcome" IN ('queued','enqueue-posted') THEN "id" END) > COALESCE(MAX(CASE WHEN "outcome" = 'merged' THEN "id" END), -1)`,
       chunk,
     );

@@ -205,7 +205,10 @@ ahead; an exclusive request is granted when it is first in the queue and nothing
 - **Reconciler (restart safety).** A poller pass (`pollRepoLocks`, `app/repoLockReconciler.ts`)
   tombstones any live row whose run has reached a terminal state in the read model (a run it does
   not know is left alone) and re-runs the grant rule, so an exclusive request is granted on the pass
-  after the last holder ends, even if a `lock-granted` publish was lost.
+  after the last holder ends, even if a `lock-granted` publish was lost. A run whose PR is still in the
+  merge queue keeps its hold, even when the run was cancelled. The hold ends once GitHub confirms the PR
+  merged (`pr_merge_verifications`) or closed; for a cancelled run the poller asks GitHub
+  (`settleEndedQueueEntries`, `app/endedQueueEntries.ts`).
 - **Inspect and override.** `nwf lock status [repo]` (`GET /app/api/locks?repo=owner/repo`) lists,
   per repo, the holders (`implicit: true` for legacy runs), the FIFO queue (`position`, `since`, and
   `waitingFor` — the runs it drains behind), and `exclusivePending`/`draining`, summarised as e.g.

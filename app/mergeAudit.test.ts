@@ -3,6 +3,7 @@ import test from "node:test";
 import type { DataLayer } from "@nanobpm/urban";
 import { assertEquals } from "#test-assert";
 import { DEPENDENCY_WITHDRAWAL_PREFIX, DEQUEUED_OUTCOME, dequeuedGeneration, hasOutstandingQueueEntry, NATIVE_RESERVATION_TTL_MS, outstandingQueueEntry, queueEntryOutstanding, queueObservationGeneration, recordDequeued, recordMergedOnce, recordUnlessRepeat, unpublishedDependencyWithdrawal } from "./mergeAudit.ts";
+import { recordMergeVerified } from "./mergedTruth.ts";
 import { reviewWaitReason } from "./reviewWait.ts";
 
 type Row = Record<string, unknown>;
@@ -32,8 +33,14 @@ function fakeData(rows: Row[] = []): { data: DataLayer; rows: Row[] } {
       return i >= 0 ? 1 : 0;
     },
   };
+  const verified: Row[] = [];
+  const verifications = {
+    find: async (q: Row) => verified.filter((r) => match(r, q)),
+    findOne: async (q: Row) => verified.find((r) => match(r, q)) ?? null,
+    insert: async (r: Row) => verified.push(r),
+  };
   // biome-ignore lint/suspicious/noExplicitAny: minimal DataLayer test double
-  const data: any = { table: () => table };
+  const data: any = { table: (name: string) => (name === "pr_merge_verifications" ? verifications : table) };
   return { data, rows };
 }
 
@@ -243,4 +250,16 @@ test("unpublishedDependencyWithdrawal: a withdrawal scoped to an older generatio
   assertEquals(unpublishedDependencyWithdrawal(rows), false);
   // Scoped to the newest generation, it still replays.
   assertEquals(unpublishedDependencyWithdrawal([rows[0], rows[1], { ...rows[2], detail: `${DEPENDENCY_WITHDRAWAL_PREFIX}o/r#9 open (removed) [gen 2]` }]), true);
+});
+
+test("issue #2099: a verified merge clears the queue entry even with no `merged` audit row, without asking GitHub", async () => {
+  const at = "2026-12-17T10:00:00.000Z";
+  const { data } = fakeData([{ id: 1, pr_key: "o/r#1", outcome: "enqueue-posted", at, detail: "native merge attempt reviewed-head:abc" }]);
+  let asked = 0;
+  const probe = async () => (asked++, null);
+  const later = Date.parse(at) + 2 * NATIVE_RESERVATION_TTL_MS;
+  assertEquals((await hasOutstandingQueueEntry(data, "o/r#1", probe, later)) !== null, true);
+  await recordMergeVerified(data, "o/r#1", at);
+  assertEquals(await hasOutstandingQueueEntry(data, "o/r#1", probe, later), null);
+  assertEquals(asked, 1);
 });
