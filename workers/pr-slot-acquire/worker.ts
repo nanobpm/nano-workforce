@@ -16,7 +16,8 @@ type In = WorkerInputs["pr-slot.acquire"];
 const handler: AppJobHandler<In> = async (job, app) => {
   const { repo, prSlotKey } = job.variables;
   if (!repo || !prSlotKey) throw new Error("pr-slot.acquire: repo and prSlotKey are required — the pr-slot-gate dataEnvelope has regressed");
-  const processKey = await ancestorInstanceOf(String(job.processInstanceKey), 1, engineParentOf(app.engine), "pr-slot.acquire");
+  // Looked up only when a limit may apply: an unlimited start must not depend on it (issue #2084).
+  const processKey = () => ancestorInstanceOf(String(job.processInstanceKey), 1, engineParentOf(app.engine), "pr-slot.acquire");
   const owner = slotOwner(prSlotKey);
   const want =
     owner.table !== "plans" ? 1 : (await planTasks(app.data).find({ plan_key: owner.key })).filter((t) => (t.wave ?? 0) === (job.variables.currentWave ?? 0) && t.status === "pending").length;

@@ -5,7 +5,7 @@
 // escalation (take over / wait / cancel) before any agent work. Re-run by the escalation's wait loop and
 // its take-over arm (`claimTakeover = true`). `issueClaimedByUs` records that THIS run added the
 // assignment, so a release removes only an assignment nwf added.
-import type { AppJobHandler } from "@nanobpm/urban";
+import { type AppJobHandler, RetryLaterError } from "@nanobpm/urban";
 import { retryingGithubWorker } from "../../app/githubTransient.ts";
 import { type ClaimIo, type ClaimLedger, claimIssue, claimPr, formatHolders, githubClaimIo } from "../../app/issueClaim.ts";
 import { dbClaimLedger } from "../../app/issueClaimStore.ts";
@@ -121,16 +121,17 @@ async function runPrClaim(io: ClaimIo, repo: string, vars: In, ledger?: ClaimLed
   return { claimOutcome: r.outcome, claimHolders: formatHolders(r.holders), issueClaimedByUs: r.claimedByUs, claimTakeover: false, claimBlocker: r.blocker ?? "" };
 }
 
-/** Reads an instance's immediate parent (the claim gate's caller); `null` when it cannot be resolved. */
-export type ParentInstanceOf = (processInstanceKey: string) => Promise<string | null>;
+/** Reads an instance's immediate parent (the claim gate's caller): `null` when the instance has none,
+ *  `undefined` when the instance itself is not visible in the engine's search yet. */
+export type ParentInstanceOf = (processInstanceKey: string) => Promise<string | null | undefined>;
 
 /** The instance a claim job acts for: its own, or — for a claim-gate job — its CALLER's (`claimCallerDepth`
  *  levels up, default 1). A gate job whose caller cannot be resolved FAILS (the engine retries it), never
  *  acquires unfenced (PR #1792 review). */
-export async function claimInstanceOf(job: { processInstanceKey?: unknown; variables: In }, parentOf: ParentInstanceOf | undefined): Promise<string> {
+export async function claimInstanceOf(job: { processInstanceKey?: unknown; variables: In }, parentOf: ParentInstanceOf | undefined, sleep?: Sleep): Promise<string> {
   const own = String(job.processInstanceKey);
   if (job.variables.claimForCaller !== true) return own;
-  return await ancestorInstanceOf(own, callerDepthOf(job.variables.claimCallerDepth, 1), parentOf, "pr.issue-claim");
+  return await ancestorInstanceOf(own, callerDepthOf(job.variables.claimCallerDepth, 1), parentOf, "pr.issue-claim", sleep);
 }
 
 /** A positive integer `claimCallerDepth`, else `fallback`. */
@@ -139,13 +140,49 @@ export function callerDepthOf(raw: unknown, fallback: number): number {
   return raw != null && Number.isInteger(n) && n >= 0 && n <= 8 ? n : fallback;
 }
 
-/** The instance `depth` parents above `own` (0 = `own`). Throws when an ancestor cannot be resolved, so
- *  the engine retries the job rather than acting for the wrong instance. */
-export async function ancestorInstanceOf(own: string, depth: number, parentOf: ParentInstanceOf | undefined, jobType: string): Promise<string> {
+type Sleep = (ms: number) => Promise<void>;
+
+/** Waits between lookups of an instance the search does not show yet (issue #2084): the search is
+ *  eventually consistent, so a gate's job can run before its own instance is visible. One budget for the
+ *  whole walk (7.75 s), well inside the job lock. */
+export const INSTANCE_VISIBLE_DELAYS_MS: readonly number[] = [250, 500, 1_000, 2_000, 4_000];
+/** Back-off before a job that could not resolve its caller runs again. */
+export const CALLER_RETRY_BACKOFF_MS = 10_000;
+/** How long such a job may keep retrying without spending its retries. */
+const CALLER_RETRY_MAX_TOTAL_MS = 10 * 60_000;
+
+/** The instance `depth` parents above `own` (0 = `own`). Waits, bounded, for an instance that is not
+ *  visible yet. Throws when an ancestor cannot be resolved, so the engine retries the job after a back-off
+ *  rather than acting for the wrong instance. */
+export async function ancestorInstanceOf(
+  own: string,
+  depth: number,
+  parentOf: ParentInstanceOf | undefined,
+  jobType: string,
+  sleep: Sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<string> {
+  const delays = INSTANCE_VISIBLE_DELAYS_MS.values();
   let at = own;
   for (let i = 0; i < depth; i++) {
-    const parent = parentOf ? await parentOf(at) : null;
-    if (!parent) throw new Error(`${jobType}: cannot resolve the caller of instance ${at}; retrying`);
+    let parent = parentOf ? await parentOf(at) : null;
+    while (parentOf && parent === undefined) {
+      const { value: delay } = delays.next();
+      if (delay === undefined) {
+        throw new RetryLaterError(`${jobType}: cannot resolve the caller of instance ${at}: it is not visible in the engine's search yet; retrying`, {
+          backoffMs: CALLER_RETRY_BACKOFF_MS,
+          maxTotalMs: CALLER_RETRY_MAX_TOTAL_MS,
+        });
+      }
+      await sleep(delay);
+      parent = await parentOf(at);
+    }
+    // Waiting doesn't give a visible instance a parent, so this spends the job's retries.
+    if (!parent) {
+      throw new RetryLaterError(`${jobType}: cannot resolve the caller of instance ${at}: it has no parent instance`, {
+        backoffMs: CALLER_RETRY_BACKOFF_MS,
+        consumeRetry: true,
+      });
+    }
     at = parent;
   }
   return at;
@@ -169,7 +206,7 @@ export function engineParentOf(engine: { searchProcessInstances(q: { processInst
   if (!engine) return undefined;
   return async (key) => {
     const [row] = await engine.searchProcessInstances({ processInstanceKeys: [key] });
-    return row?.parentProcessInstanceKey ?? null;
+    return row ? (row.parentProcessInstanceKey ?? null) : undefined;
   };
 }
 
