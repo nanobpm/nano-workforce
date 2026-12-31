@@ -567,6 +567,36 @@ export function positiveIntEnv(name: string, fallback: number): number {
  * #86). A human `revise` answer starts a fresh epoch, so the next plan gets a full new budget. */
 export const MAX_PLAN_REVIEW_ROUNDS = positiveIntEnv("NANO_PLAN_REVIEW_ROUNDS", 3);
 
+/** Record one rejected-or-approved plan round and return it. The round is derived from the append-only
+ * `plan_reviews` log of `epoch`, and a job retried after its insert reuses the row it wrote (same
+ * `jobKey`), so a retry never burns budget. Shared by the adversarial review (`pr.record-plan-review`)
+ * and the brief validator (`pr.record-plan`, issue #2086), so both draw on ONE bounded budget. */
+export async function recordPlanRound(
+  data: DataLayer,
+  verdict: { planKey: string; epoch: unknown; approved: boolean; findings: string; jobKey: string },
+): Promise<PlanReview> {
+  const reviews = planReviews(data);
+  const prior = await reviews.findOne({ plan_key: verdict.planKey, job_key: verdict.jobKey });
+  if (prior) return prior;
+  // `startPlan` seeds the epoch to 0; anything unexpected (an older instance without it) counts as 0.
+  const n = typeof verdict.epoch === "number" ? verdict.epoch : typeof verdict.epoch === "string" ? Number(verdict.epoch) : Number.NaN;
+  const epoch = Number.isInteger(n) && n >= 0 ? n : 0;
+  const row: PlanReview = {
+    plan_key: verdict.planKey,
+    epoch,
+    round: await reviews.count({ plan_key: verdict.planKey, epoch }), // 0-based: next round index
+    approved: verdict.approved ? 1 : 0,
+    findings: verdict.findings || null,
+    created_at: new Date().toISOString(),
+    job_key: verdict.jobKey,
+  };
+  await reviews.insert(row);
+  return row;
+}
+
+/** Whether a rejected `round` (0-based) was the last one its epoch allows. */
+export const planRoundsExhausted = (round: number): boolean => round + 1 >= MAX_PLAN_REVIEW_ROUNDS;
+
 /** The current review epoch is a durable process variable (`planReviewEpoch`) bumped by the
  * `plan-review-decision` user task each time a human answers a plan-review escalation. It is read
  * back by `record-plan-review` to reset the round budget — there is no derived counter here. */

@@ -7,6 +7,7 @@
 // dispatched with tasks").
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
+import { MAX_PLAN_REVIEW_ROUNDS } from "../../app/plan.ts";
 import handler from "./worker.ts";
 
 interface Row extends Record<string, unknown> {
@@ -18,6 +19,7 @@ function fakeApp() {
   const planTasks: Row[] = [];
   const planTaskDeps: Row[] = [];
   const planTaskNeeds: Row[] = [];
+  const planReviews: Row[] = [];
   const plans: Row[] = [{ plan_key: "owner/repo#137" }];
   let nextId = 1;
   const app = {
@@ -30,13 +32,15 @@ function fakeApp() {
           ? planTaskDeps
           : name === "plan_task_needs"
           ? planTaskNeeds
+          : name === "plan_reviews"
+          ? planReviews
           : plans;
+        const matching = (q: Record<string, unknown>) => store.filter((r) => Object.entries(q).every(([f, v]) => r[f] === v));
         return {
           get: (k: unknown) => Promise.resolve(store.find((r) => r[key] === k)),
-          find: (q: Record<string, unknown>) =>
-            Promise.resolve(
-              store.filter((r) => Object.entries(q).every(([f, v]) => r[f] === v)),
-            ),
+          find: (q: Record<string, unknown>) => Promise.resolve(matching(q)),
+          findOne: (q: Record<string, unknown>) => Promise.resolve(matching(q)[0]),
+          count: (q: Record<string, unknown>) => Promise.resolve(matching(q).length),
           insert: (row: Row) => {
             store.push({ ...row, id: row.id ?? nextId++ });
             return Promise.resolve();
@@ -56,7 +60,7 @@ function fakeApp() {
       },
     },
   } as any;
-  return { app, plans, planTasks, planTaskNeeds };
+  return { app, plans, planTasks, planTaskNeeds, planReviews };
 }
 
 test("record-plan dispatches a taskful plan and levelizes its tasks (wave progress is now VIEW-derived)", async () => {
@@ -134,8 +138,8 @@ test("record-plan persists per-task capability needs into plan_task_needs (issue
 });
 
 // Issue #1951: plan.md's closing-keyword rule is enforced at record time via the canonical
-// delivery-graph predicate — a partial brief told to close its issue fails the job closed.
-test("record-plan rejects a task that closes an issue without a full-scope acknowledgement", async () => {
+// delivery-graph predicate. An instance whose model has no rejected edge still fails the job closed.
+test("record-plan fails closed on a partial-scope close when the model cannot route a rejection", async () => {
   const { app, planTasks } = fakeApp();
   let err = "";
   try {
@@ -146,7 +150,7 @@ test("record-plan rejects a task that closes an issue without a full-scope ackno
   } catch (e) {
     err = String(e);
   }
-  assertEquals(/task\(s\) a: .*closes an issue/.test(err), true);
+  assertEquals(/task a: .*closes an issue \(matched "Closes #12"\)/.test(err), true);
   assertEquals(planTasks.length, 0);
 });
 
@@ -165,4 +169,43 @@ test("record-plan accepts a full-scope close and a non-closing partial slice", a
     app,
   );
   assertEquals(plans[0].status, "dispatched");
+});
+
+// Issue #2086: a rejected plan goes back to the planner with the message, for a bounded number of rounds.
+const rejectedJob = (jobKey: string, planReviewEpoch = 0) =>
+  ({
+    jobKey,
+    variables: {
+      planKey: "owner/repo#137",
+      planReviewEpoch,
+      planRejectionRouted: true,
+      tasks: [{ id: "ok", prompt: "Part of #12." }, { id: "a", prompt: "Implement part of #12 and close it." }],
+    },
+  }) as any;
+
+test("record-plan returns a rejected plan to the planner, quoting the matched phrase", async () => {
+  const { app, planReviews, planTasks } = fakeApp();
+  const out = (await handler(rejectedJob("j1"), app)) as any;
+  assertEquals([out.planRejected, out.planApproved, out.planEscalated], [true, false, false]);
+  assertEquals(/1\. task a: .*matched "close it"/.test(out.planFindings), true, out.planFindings);
+  assertEquals(planReviews.map((r) => [r.round, r.approved, r.findings]), [[0, 0, out.planFindings]]);
+  assertEquals(planTasks.map((t) => t.task_id), ["ok", "a"], "a human override dispatches the plan it was shown");
+});
+
+test("record-plan escalates when the round budget is spent, and a retried job spends no extra round", async () => {
+  const { app, planReviews } = fakeApp();
+  for (let i = 0; i < MAX_PLAN_REVIEW_ROUNDS; i++) {
+    const first = (await handler(rejectedJob(`j${i}`), app)) as any;
+    const retried = (await handler(rejectedJob(`j${i}`), app)) as any;
+    assertEquals(retried, first);
+    assertEquals(first.planEscalated, i === MAX_PLAN_REVIEW_ROUNDS - 1);
+  }
+  assertEquals(planReviews.length, MAX_PLAN_REVIEW_ROUNDS);
+  assertEquals(((await handler(rejectedJob("next", 1), app)) as any).planEscalated, false, "a human answer opens a fresh budget");
+});
+
+test("record-plan clears an earlier rejection when the revised plan is valid", async () => {
+  const { app } = fakeApp();
+  const out = await handler({ variables: { planKey: "owner/repo#137", planRejectionRouted: true, tasks: [{ id: "a", prompt: "Part of #12." }] } } as any, app);
+  assertEquals((out as any).planRejected, false);
 });
