@@ -1,0 +1,126 @@
+// Regression for issue #2089: a PR merged while its `senior:fix-ci` job was still queued. GitHub deleted
+// the head branch, so the worker that later leased the job could not provision and raised an incident.
+// The poller must take the queued job off the queue by ending the PR loop through the canonical
+// terminal-PR retirement. A one-task process stands in for each loop on the real WASM engine: the pass
+// reads only the job queue and the PR row.
+import { after, test } from "node:test";
+import { createWasmEngineClient, type WasmEngineClient } from "@nanobpm/urban-testkit";
+import { assertEquals } from "#test-assert";
+import { memOpen, memTable } from "../test/serviceHarness.ts";
+import { withTrackingViews } from "../test/trackingViews.ts";
+import { pollQueuedJobsOfFinishedPrs } from "./activationPasses.ts";
+
+const REPO = "owner/repo";
+const NUMBER = 2089;
+
+const model = (jobType: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d" targetNamespace="t">
+  <bpmn:process id="loop" isExecutable="true">
+    <bpmn:startEvent id="s"><bpmn:outgoing>a</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="agent">
+      <bpmn:extensionElements><zeebe:taskDefinition type="${jobType}" /></bpmn:extensionElements>
+      <bpmn:incoming>a</bpmn:incoming><bpmn:outgoing>b</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="e"><bpmn:incoming>b</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="a" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="b" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>`;
+
+const engines: WasmEngineClient[] = [];
+after(async () => {
+  await Promise.all(engines.map((e) => e.close()));
+});
+
+async function run(jobType: string, prState: { merged: boolean; state: string } | null, opts: { leased?: boolean; unreadableQueue?: boolean } = {}) {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "loop.bpmn", content: model(jobType), contentType: "text/xml" }]);
+  const { processInstanceKey } = await engine.createInstance({ processDefinitionId: "loop", awaitCompletion: false, variables: {} });
+  if (opts.leased) assertEquals(engine.leaseJobs(jobType).length, 1);
+  if (opts.unreadableQueue) engine.searchJobsPage = () => Promise.reject(new Error("engine unavailable"));
+  const row: any = { pr_key: `${REPO}#${NUMBER}`, repo: REPO, number: NUMBER, status: "merging", process_key: String(processInstanceKey), updated_at: "t0" };
+  const stores: Record<string, { rows: any[]; key: string }> = {
+    pull_requests: { rows: [row], key: "pr_key" },
+    merges: { rows: [], key: "id" },
+    plan_tasks: { rows: [], key: "id" },
+  };
+  const data = {
+    table: withTrackingViews((name: string, key = "") => {
+      stores[name] ??= { rows: [], key };
+      return memTable(stores[name].rows, stores[name].key);
+    }),
+    open: () => memOpen(stores),
+  } as any;
+  const prevFetch = globalThis.fetch;
+  const prevMode = process.env["NANO_PR_GITHUB_TRANSPORT"];
+  process.env["NANO_PR_GITHUB_TRANSPORT"] = "token";
+  let prReads = 0;
+  globalThis.fetch = ((url: string | URL | Request) => {
+    if (!String(url).endsWith(`/pulls/${NUMBER}`)) return Promise.resolve(new Response("{}", { status: 404 }));
+    prReads++;
+    const body = prState ? { ...prState, merged_at: prState.merged ? "2026-12-30T00:00:00Z" : null, mergeable_state: "clean", head: { sha: "abc" } } : {};
+    return Promise.resolve(new Response(JSON.stringify(body), { status: prState ? 200 : 502 }));
+  }) as typeof fetch;
+  try {
+    await pollQueuedJobsOfFinishedPrs(data, engine, "t");
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode !== undefined) process.env["NANO_PR_GITHUB_TRANSPORT"] = prevMode;
+    else delete process.env["NANO_PR_GITHUB_TRANSPORT"];
+  }
+  return {
+    row,
+    prReads,
+    merges: stores.merges.rows,
+    /** What a worker polling the queue after the pass would receive. */
+    leasable: engine.leaseJobs(jobType).length,
+    incidents: (await engine.searchIncidents({})).length,
+  };
+}
+
+for (const jobType of ["senior:fix-ci", "senior:rebase", "senior:pr-review"]) {
+  test(`#2089: merging the PR while ${jobType} is queued takes the job off the queue and leaves no incident`, async () => {
+    const r = await run(jobType, { merged: true, state: "closed" });
+    assertEquals(r.leasable, 0);
+    assertEquals(r.incidents, 0);
+    assertEquals(r.row.status, "merged");
+  });
+}
+
+test("#2089: closing the PR unmerged while fix-ci is queued cancels the job and abandons the PR", async () => {
+  const r = await run("senior:fix-ci", { merged: false, state: "closed" });
+  assertEquals(r.leasable, 0);
+  assertEquals(r.incidents, 0);
+  assertEquals(r.merges.some((m) => m.outcome === "abandoned" && m.method === "pr-closed"), true);
+});
+
+test("#2089: an OPEN PR's queued job stays queued", async () => {
+  const r = await run("senior:fix-ci", { merged: false, state: "open" });
+  assertEquals(r.leasable, 1);
+  assertEquals(r.row.status, "merging");
+});
+
+test("#2089: an unreadable PR state cancels nothing", async () => {
+  const r = await run("senior:fix-ci", null);
+  assertEquals(r.leasable, 1);
+  assertEquals(r.row.status, "merging");
+});
+
+test("#2089: an unreadable job queue cancels nothing", async () => {
+  const r = await run("senior:fix-ci", { merged: true, state: "closed" }, { unreadableQueue: true });
+  assertEquals(r.leasable, 1);
+  assertEquals(r.row.status, "merging");
+});
+
+test("#2089: a job a worker already leased is left to finish, and costs no PR read", async () => {
+  const r = await run("senior:fix-ci", { merged: true, state: "closed" }, { leased: true });
+  assertEquals(r.row.status, "merging");
+  assertEquals(r.prReads, 0);
+});
+
+test("#2089: a queued non-agent job (e.g. mark-merged) is not a reason to end the loop", async () => {
+  const r = await run("pr.mark-merged", { merged: true, state: "closed" });
+  assertEquals(r.leasable, 1);
+  assertEquals(r.row.status, "merging");
+});

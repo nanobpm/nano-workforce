@@ -8,6 +8,7 @@ import type { ScanOutcome } from "./activationCollector.ts";
 import { AGENT_SLA_JOB_TYPES, agentJobAttempts, deliveryNodeActivationJobType, pruneAgentActivationLedger, recordAgentJobAttempt, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
+import { readLiveJobs } from "./agentSlaEscalation.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
@@ -745,6 +746,31 @@ async function reconcilePrIncidents(
     }
 
     await writeIncidentMirror(pr, active, (patch) => prs(data).update(pr.pr_key, patch));
+  }
+}
+
+/** Ends every PR loop whose agent job is still QUEUED although its PR has merged or closed (issue #2089).
+ * GitHub deletes the head branch on merge, so a worker leasing such a job (fix-ci, rebase, pr-review, …)
+ * cannot provision and fails it into an incident. Cancelling the instance takes the job off the queue.
+ * Uses the ONE terminal-PR retirement. A LEASED job is left alone: its agent may be finishing, and
+ * {@link pollIncidents} retires the loop if it could not provision. An unreadable queue or PR ends nothing. */
+export async function pollQueuedJobsOfFinishedPrs(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+): Promise<void> {
+  const queued = new Set<string>();
+  for (const j of (await readLiveJobs(engine)) ?? []) {
+    if (!j.worker && j.processInstanceKey && isAgentJobType(j.type ?? "")) queued.add(String(j.processInstanceKey));
+  }
+  if (queued.size === 0) return;
+  for (const pr of await prsTracking(data).all()) {
+    if (!pr.process_key || !queued.has(String(pr.process_key)) || TERMINAL_STATUSES.includes(pr.derived_status)) continue;
+    try {
+      await retireTerminalReviewWait(data, engine, pr, token, "queued-job");
+    } catch (err) {
+      console.error(`[poller] ${pr.pr_key}: retire finished PR with a queued agent job failed: ${err}`);
+    }
   }
 }
 
