@@ -1,3 +1,9 @@
+## [0.366.1](https://github.com/nanobpm/nano-workforce/compare/v0.366.0...v0.366.1) (2026-12-31)
+
+### Bug Fixes
+
+* keep waiting while Mergify is testing a queued PR ([#2098](https://github.com/nanobpm/nano-workforce/issues/2098)) ([efdda2e](https://github.com/nanobpm/nano-workforce/commit/efdda2e390bbda0558113ee8db5ef2b145587367))
+
 ## [0.366.0](https://github.com/nanobpm/nano-workforce/compare/v0.365.1...v0.366.0) (2026-12-31)
 
 ### Features
