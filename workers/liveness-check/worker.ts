@@ -92,8 +92,11 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // its results reach the process scope — re-publish the per-round envelope capture-head rebuilt.
     const envelope = agentTaskVarsFromJson(job.variables.roundAgentTask);
     if (!ghRepo || typeof ghNumber !== "number") return { prGone: "", ...envelope };
-    const state = await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber).catch(() => null);
-    let liveness = classifyPrLiveness(state);
+    // The ONE read both the first look and the confirmation use: a failed read is `unknown`, never a throw
+    // (PR #2101 review), so an unreadable GitHub cannot fail the job past the bounded review wait.
+    const readLiveness = async () =>
+      classifyPrLiveness(await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber).catch(() => null));
+    let liveness = await readLiveness();
     if (liveness === "unknown") return { prGone: "unknown", ...envelope };
     if (liveness === "open") return { prGone: "", ...envelope };
     // The confirming re-read's verdict is KEPT (PR #1864 review): a CLOSED snapshot refreshed to MERGED
@@ -103,14 +106,14 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // possibly for a replacement run that started before the reopen landed). It is not gone: ending the
     // loop here would abandon the run the poller is about to reopen the PR for. Fail open; the poller's
     // intent reconciliation reopens (or escalates) it.
-    // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: a lookup
-    // error propagates (job retried), and a PR reopened since the first read is not gone.
+    // Only a SUCCESSFUL empty intent read plus a fresh CLOSED re-read authorises ending the loop: an intent
+    // lookup error propagates (job retried), an unreadable re-read is `unknown`, and a PR reopened since the first read is not gone.
     // The gate's verdict is AUTHORITATIVE (PR #1864 review): a false result ends nothing even when the
     // confirming read itself was CLOSED (e.g. a close intent recorded during that read).
     let closedGone = false;
     if (liveness === "closed") {
       closedGone = await closedPrIsGone(app.data, prKey, async () => {
-        refreshed = classifyPrLiveness(await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber));
+        refreshed = await readLiveness();
         return refreshed === "closed";
       }, String(job.processInstanceKey));
       if (!closedGone && refreshed === "merged") liveness = "merged";

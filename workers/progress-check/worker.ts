@@ -663,11 +663,12 @@ export function makeHandler(deps: {
     // close+reopen nudge (an intent present), or a PR reopened since the read, must not end the run and
     // block its recovery. An intent-read failure propagates (job retried), never abandons.
     // The confirming re-read's verdict is KEPT (PR #1864 review): CLOSED refreshed to MERGED ends as merged.
+    // An unreadable re-read fails OPEN like the first read (PR #2101 review), never failing the job.
     let refreshed: ReturnType<typeof classifyPrLiveness> | null = null;
     const closedGone =
       readLiveness === "closed" &&
       (await closedPrIsGone(app.data, prKey, async () => {
-        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber).catch(() => null));
         return refreshed === "closed";
       }, String(job.processInstanceKey)));
     const liveness = readLiveness !== "closed" || closedGone ? readLiveness : refreshed === "merged" ? "merged" : "open";

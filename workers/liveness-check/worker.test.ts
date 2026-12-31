@@ -75,6 +75,23 @@ test("liveness-check: a CLOSED read whose confirming re-read is unreadable publi
   assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)).prGone, "unknown");
 });
 
+// PR #2101 review: the confirming read is normalised like the first one, so a throw never fails the job.
+test("liveness-check: a CLOSED read whose confirming re-read THROWS publishes prGone=unknown and abandons nothing", async () => {
+  const rows = [{ pr_key: "o/r#1", process_key: "PI-1", status: "converging" }];
+  const { app, updates } = fakeApp(rows);
+  let reads = 0;
+  const handler = makeHandler({
+    readPrState: async () => {
+      if (reads++ > 0) throw new Error("down");
+      return st({ merged: false, state: "closed" });
+    },
+  });
+  assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)).prGone, "unknown");
+  assert.equal(reads, 2);
+  assert.equal(rows[0].status, "converging");
+  assert.equal(updates.length, 0);
+});
+
 test("liveness-check: a superseded run still ends its own loop but never writes the new run's row", async () => {
   const rows = [{ pr_key: "o/r#1", process_key: "PI-NEW", status: "converging" }];
   const { app, updates } = fakeApp(rows);
