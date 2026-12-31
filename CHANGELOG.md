@@ -1,3 +1,9 @@
+## [0.366.0](https://github.com/nanobpm/nano-workforce/compare/v0.365.1...v0.366.0) (2026-12-31)
+
+### Features
+
+* **incidents:** show and retry engine incidents of feature and epic runs ([#2094](https://github.com/nanobpm/nano-workforce/issues/2094)) ([e927323](https://github.com/nanobpm/nano-workforce/commit/e927323aa8f849316b3094bb5d83d2e4d3a8280f))
+
 ## [0.365.1](https://github.com/nanobpm/nano-workforce/compare/v0.365.0...v0.365.1) (2026-12-31)
 
 ### Bug Fixes
