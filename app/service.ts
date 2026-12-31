@@ -10,7 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { pollIncidents, pollJobActivation } from "./activationPasses.ts";
+import { pollIncidents, pollJobActivation, pollQueuedJobsOfFinishedPrs } from "./activationPasses.ts";
 import { AGENT_SLA_TIMEOUT } from "./agentSla.ts";
 import { defaultFollowUpStarter, pollAutoAcceptFollowUps } from "./autoAccept.ts";
 import { currentBatchGithub, pollFootprintActuals, recoverUnlinkedBatches } from "./batchDispatch.ts";
@@ -266,6 +266,8 @@ async function pollOncePass(
     await prefetchPrSnapshots(trackedPrRefs(data), token);
     await withGithubStage("reviews", () => pollReviews(data, engine, token));
     await withGithubStage("merges", () => pollMerges(data, engine, token, engineRest, { forkCiApproved: forkCiApprovedKeys(forkApproved) }));
+    // Issue #2089: a merged/closed PR's queued fix-ci / rebase / pr-review job must never reach a worker.
+    await withGithubStage("finished-pr-jobs", () => pollQueuedJobsOfFinishedPrs(data, engine, token));
     await withGithubStage("merge-protocol-diagnostics", () =>
       refreshMergeProtocolDiagnostics(
         trackedPrRefs(data).map((r) => r.repo),

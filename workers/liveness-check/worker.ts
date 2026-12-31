@@ -14,6 +14,8 @@
 // outcome exactly as progress-check does: merged → `status = merged`, closed → the canonical
 // `abandonClosedPr` audit. An unreadable state fails OPEN (`prGone = ""`) — a transport hiccup must
 // never end a live loop.
+//
+// The merge loop runs the same gate before its `senior:fix-ci` / `senior:rebase` cells (issue #2089).
 import type { AppApi, AppJobHandler } from "@nanobpm/urban";
 import { closedPrIsGone } from "../../app/closeIntent.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -30,12 +32,9 @@ type Out = WorkerOutputs["pr.liveness-check"];
 
 export type PrStateReader = (repo: string, prNumber: number) => Promise<PrState | null>;
 
-const defaultReadPrState: PrStateReader = (repo, prNumber) =>
-  fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "");
-
-/** The CLOSED confirmation re-read bypasses the snapshot cache (PR #1791 review), so it cannot reuse the
- * initial read's snapshot. An injected reader is used as-is. */
-const confirmReadPrState: PrStateReader = (repo, prNumber) =>
+/** Every read bypasses the snapshot cache: the poller that routed a red PR here may have cached it OPEN just
+ * before it merged (issue #2089), and the CLOSED confirmation must not reuse the first read's snapshot. */
+const freshReadPrState: PrStateReader = (repo, prNumber) =>
   fetchPrState(repo, prNumber, process.env.GITHUB_TOKEN ?? "", { fresh: true });
 
 /** Mirror a terminal liveness verdict onto the PR row — fenced on instance ownership so a straggler
@@ -91,7 +90,7 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     // its results reach the process scope — re-publish the per-round envelope capture-head rebuilt.
     const envelope = agentTaskVarsFromJson(job.variables.roundAgentTask);
     if (!ghRepo || typeof ghNumber !== "number") return { prGone: "", ...envelope };
-    const state = await (deps.readPrState ?? defaultReadPrState)(ghRepo, ghNumber).catch(() => null);
+    const state = await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber).catch(() => null);
     let liveness = classifyPrLiveness(state);
     if (liveness !== "merged" && liveness !== "closed") return { prGone: "", ...envelope };
     // The confirming re-read's verdict is KEPT (PR #1864 review): a CLOSED snapshot refreshed to MERGED
@@ -108,7 +107,7 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
     let closedGone = false;
     if (liveness === "closed") {
       closedGone = await closedPrIsGone(app.data, prKey, async () => {
-        refreshed = classifyPrLiveness(await (deps.readPrState ?? confirmReadPrState)(ghRepo, ghNumber));
+        refreshed = classifyPrLiveness(await (deps.readPrState ?? freshReadPrState)(ghRepo, ghNumber));
         return refreshed === "closed";
       }, String(job.processInstanceKey));
       if (!closedGone && refreshed === "merged") liveness = "merged";
@@ -117,7 +116,7 @@ export function makeHandler(deps: { readPrState?: PrStateReader } = {}): AppJobH
       app.log.info("closed PR has an nwf close intent or is no longer closed — not ending the loop (#1782)", { prKey });
       return { prGone: "", ...envelope };
     }
-    app.log.info(`PR ${liveness} before agent dispatch — ending the convergence loop (#1023)`, { prKey });
+    app.log.info(`PR ${liveness} before agent dispatch — ending the loop (#1023)`, { prKey });
     // A persistence failure PROPAGATES (job fails → retried / incident) rather than ending the loop
     // with a stale `converging` row no later pass would repair. Fail-open applies only to an
     // unreadable GitHub state above.

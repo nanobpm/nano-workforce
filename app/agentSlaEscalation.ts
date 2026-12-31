@@ -499,6 +499,7 @@ export async function deliveryNodeQueueWaitCheck(
 /** The live-job facts the capacity observation needs (a slice of the engine's job row). */
 export interface LiveAgentJob {
   type?: string;
+  processInstanceKey?: string;
   worker?: string;
 }
 

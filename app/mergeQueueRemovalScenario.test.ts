@@ -137,7 +137,7 @@ async function bootMergeLoop(): Promise<{ engine: WasmEngineClient; merges: () =
     "pr.rebase-failure": () => ({ rebaseFailureAction: "escalate", rebaseFailureQuestion: null }),
     "pr.agent-sla-check": () => ({ agentSlaExpired: false, agentSlaReason: "" }),
   };
-  for (const t of ["pr.arm-merge", "pr.mark-merged", "pr.record-dependency", "pr.answer-escalation", "pr.reconverge", "pr.merge-stall-probe", "senior:fix-ci", "senior:rebase", ...Object.keys(responses)]) {
+  for (const t of ["pr.arm-merge", "pr.mark-merged", "pr.record-dependency", "pr.answer-escalation", "pr.reconverge", "pr.merge-stall-probe", "pr.liveness-check", "senior:fix-ci", "senior:rebase", ...Object.keys(responses)]) {
     await engine.registerWorker(t, (job) => responses[t]?.((job as { variables?: Record<string, unknown> }).variables ?? {}) ?? {});
   }
   await engine.createInstance({
