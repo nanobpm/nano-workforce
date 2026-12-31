@@ -6480,6 +6480,36 @@ function queueFailureReader(token: string): QueueFailureReader {
   };
 }
 
+/** Mergify's queue check run on commit `sha` (issue #2097), found by the canonical {@link isMergifyQueueCheck}
+ *  name match across every page. A run still in progress wins over a completed one. Null without a transport
+ *  or when there is none; throws when the read fails or the list is too long to read whole. */
+export async function fetchMergifyQueueCheck(repo: string, sha: string, token: string): Promise<{ status: string; title: string } | null> {
+  const site = "github.fetch-mergify-queue-check";
+  if (!(await useGh()) && !token) return null;
+  const runs = await collectGithubPages(async (page) => {
+    const path = `repos/${repo}/commits/${sha}/check-runs?per_page=100&page=${page}`;
+    let body: string;
+    if (await useGh()) body = await runGh(["api", path], { site, timeoutMs: 30_000 });
+    else {
+      const r = await githubFetch(`https://api.github.com/${path}`, {
+        site,
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!r.ok) throw await githubHttpErrorFrom(r);
+      body = await r.text();
+    }
+    const parsed: unknown = JSON.parse(body);
+    return typeof parsed === "object" && parsed !== null && "check_runs" in parsed ? parsed.check_runs : null;
+  });
+  if (runs === null) throw new Error(`the check runs of ${repo}@${sha} could not be read whole`);
+  // biome-ignore lint/plugin: runtime/framework contract boundary for external data shape
+  const queue = (runs as { name?: string; status?: string; app?: { slug?: string } | null; output?: { title?: string | null } | null }[])
+    .filter((c) => c.app?.slug === "mergify" && isMergifyQueueCheck(c.name ?? ""));
+  const run = queue.find((c) => c.status !== "completed") ?? queue[0];
+  return run?.status === undefined ? null : { status: run.status, title: run.output?.title ?? "" };
+}
+
 /** How many workflow runs are queued in the repo (issue #2052). Null without a transport; throws when the read fails. */
 export async function fetchQueuedCiRuns(repo: string, token: string): Promise<number | null> {
   const path = `repos/${repo}/actions/runs?status=queued&per_page=1`;

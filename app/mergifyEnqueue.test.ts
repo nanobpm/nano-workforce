@@ -1,6 +1,7 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { assertEquals } from "../test/assert.ts";
-import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply, mergifyQueueState } from "./mergifyEnqueue.ts";
+import { awaitMergifyEnqueue, classifyMergifyEnqueue, classifyMergifyReply, mergifyCheckSighting, mergifyCommentSighting, mergifyQueueState } from "./mergifyEnqueue.ts";
 import type { IssueComment } from "./issuePrLink.ts";
 
 const posted = "2026-12-05T06:27:47Z";
@@ -184,4 +185,47 @@ test("awaitMergifyEnqueue aborts a comment read that overruns the bound (issue #
   assertEquals(v.kind, "unconfirmed");
   // The abandoned read is cancelled, never left running behind the caller's lock release.
   assertEquals(seen?.aborted, true);
+});
+
+// Issue #2097: the real status comments of four PRs at the moment each was escalated as "not queued".
+const queuedFixture = (pr: number) => readFileSync(new URL(`../test/fixtures/mergify/queued-${pr}.md`, import.meta.url), "utf8");
+for (const [pr, headline] of [[4985, "Testing"], [5026, "Testing"], [5027, "Bisecting to identify the failing pull request"], [5029, "Testing"]] as const) {
+  test(`mergifyQueueState #2097: PR ${pr}'s "${headline}" status is queued, and its headline is readable`, () => {
+    const older = c("mergify[bot]", "Queue requested — [the merge queue status](https://github.com/o/r/pull/1#issuecomment-20) continues in another comment.", "2026-12-30T19:00:00Z", 10);
+    const s = mergifyQueueState([older, c("mergify[bot]", queuedFixture(pr), "2026-12-30T20:11:18Z", 20)]);
+    assertEquals(s.kind, "queued");
+    assertEquals(s.kind === "queued" && s.detail.startsWith(`### ${headline}`), true);
+  });
+}
+
+const payload = (over: Record<string, unknown>, headline: string) =>
+  `<!---\nDO NOT EDIT\n-*- Mergify Payload -*-\n${JSON.stringify({ version: 1, queued_at: "2026-12-30T20:11:17+00:00", ...over })}\n-*- Mergify Payload End -*-\n-->\n\n### <picture><img alt="failed"></picture> ${headline}`;
+
+test("classifyMergifyReply #2097: every in-queue state is confirmed, whatever its name or headline", () => {
+  for (const [state, headline] of [
+    ["bisecting", "Bisecting to identify the failing pull request"],
+    ["checking", "Checks aborted · will be requeued automatically"],
+    ["checking", "Passed · merging"],
+    ["a_state_added_later", "Something failed elsewhere"],
+  ] as const) {
+    assertEquals(classifyMergifyReply(payload({ state }, headline)), "confirmed", `${state}: ${headline}`);
+  }
+  // A PR that left the queue never reads as queued, even under an unknown state.
+  assertEquals(classifyMergifyReply(payload({ state: "a_state_added_later", left_at: "2026-12-30T22:00:00+00:00" }, "Gone")), null);
+  assertEquals(classifyMergifyReply(payload({ state: "a_state_added_later", queued_at: null }, "Not in yet")), null);
+  assertEquals(classifyMergifyReply(payload({ state: "dequeued" }, "Left the queue")), "rejected");
+});
+
+test("mergify sightings #2097: say what Mergify reported and whether it shows an enqueue", () => {
+  const odd = c("mergify[bot]", payload({ state: "odd", left_at: "2026-12-30T22:00:00+00:00" }, "Gone"), "2026-12-30T20:00:00Z", 1);
+  const refused = c("mergify[bot]", "## Command not allowed", "2026-12-30T21:00:00Z", 2);
+  const offer = c("mergify[bot]", "Tick the box to record a queue request for this pull request", "2026-12-30T21:00:00Z", 3);
+  assertEquals(mergifyCommentSighting([]), null);
+  assertEquals(mergifyCommentSighting([refused, odd]), { detail: "Mergify's comment (state `odd`) reads: ### Gone", queueSeen: true });
+  assertEquals(mergifyCommentSighting([refused])?.queueSeen, false);
+  assertEquals(mergifyCommentSighting([offer])?.queueSeen, false);
+  assertEquals(mergifyCheckSighting({ status: "in_progress", title: "Running merge queue checks" }).queueSeen, true);
+  assertEquals(mergifyCheckSighting({ status: "completed", title: "Dequeued — checks failed" }).queueSeen, true);
+  assertEquals(mergifyCheckSighting({ status: "completed", title: "Merge queue is ready" }).queueSeen, false);
+  assertEquals(mergifyCheckSighting({ status: "completed", title: "Waiting for queue conditions to match" }).queueSeen, false);
 });

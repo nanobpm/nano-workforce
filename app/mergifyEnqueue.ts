@@ -30,7 +30,9 @@ export function isMergifyBot(login: string): boolean {
 // successful enqueue would read as `rejected`). Classify from (1) the structured queue `"state"`
 // when present, else (2) only the command-result headline (the first line of prose).
 const REJECTED_STATES = /^(dequeued|cancel+ed|failed|error)$/i;
-const CONFIRMED_STATES = /^(queued|waiting.*|merged|running|checks.*|pending)$/i;
+// `checking` (testing a batch) and `bisecting` (a split batch) are what Mergify reports for most of a
+// PR's time in the queue (issue #2097).
+const CONFIRMED_STATES = /^(queued|waiting.*|merged|running|check.*|bisecting|pending)$/i;
 const REJECTED = /🛑|cancel+ed|\bfailed\b|not allowed|\berror\b|has been dequeued|left the queue/i;
 const CONFIRMED = /queue requested|\bqueued\b|waiting for|merged|entered the queue/i;
 // Headlines that mean "still in the queue" even though they contain a REJECTED word (issue #1216):
@@ -38,11 +40,40 @@ const CONFIRMED = /queue requested|\bqueued\b|waiting for|merged|entered the que
 // for the failed checks of #A" (other PRs' failures — this PR is still queued). Tested FIRST.
 const STILL_QUEUED = /already running|waiting for the failed checks/i;
 
-/** The command-result headline: the first non-quoted prose line (comments stripped). */
+const PAYLOAD = /-\*- Mergify Payload -\*-\s*([\s\S]*?)\s*-\*- Mergify Payload End -\*-/;
+const HTML_TAG = /<\/?[a-z][^>]*>/gi;
+
+export function parseObject(text: string | undefined): Map<string, unknown> | null {
+  if (text === undefined) return null;
+  try {
+    return asMap(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+
+export function asMap(v: unknown): Map<string, unknown> | null {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? new Map(Object.entries(v)) : null;
+}
+
+/** Pure: the JSON payload Mergify embeds in its queue status comment, or null when absent or malformed. */
+export function mergifyPayload(body: string): Map<string, unknown> | null {
+  return parseObject(PAYLOAD.exec(body)?.[1]);
+}
+
+/** Pure (issue #2097): the payload says the PR entered the queue and has not left it. Holds whatever name
+ *  Mergify gives the state, so a state added later still reads as queued. */
+function inQueuePayload(body: string): boolean {
+  const p = mergifyPayload(body);
+  return typeof p?.get("queued_at") === "string" && (p.get("left_at") ?? null) === null && (p.get("dequeue_reason") ?? null) === null;
+}
+
+/** The command-result headline: the first non-quoted prose line (comments and markup stripped). */
 function headlineOf(body: string): string {
   return (
     body
       .replace(/<!--[\s\S]*?-->/g, "\n")
+      .replace(HTML_TAG, "")
       .split("\n")
       // A `>`-quoted line is Mergify echoing the command (e.g. "> `queue`"), never the result.
       .filter((l) => !/^\s*>/.test(l))
@@ -56,7 +87,7 @@ export function classifyMergifyReply(body: string): "confirmed" | "rejected" | n
   const state = /"state"\s*:\s*"([^"]*)"/i.exec(body)?.[1];
   if (state !== undefined) {
     if (REJECTED_STATES.test(state)) return "rejected";
-    if (CONFIRMED_STATES.test(state)) return "confirmed";
+    if (CONFIRMED_STATES.test(state) || inQueuePayload(body)) return "confirmed";
   }
   const headline = headlineOf(body);
   if (STILL_QUEUED.test(headline)) return "confirmed";
@@ -161,7 +192,47 @@ export function mergifyQueueState(comments: readonly IssueComment[], since?: str
 }
 
 function excerpt(body: string): string {
-  return body.replace(/<!--[\s\S]*?-->/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+  return body.replace(/<!--[\s\S]*?-->/g, " ").replace(HTML_TAG, "").replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/** What Mergify was last seen saying about a PR whose queue state could not be classified. */
+export interface MergifySighting {
+  detail: string;
+  /** It shows that the PR was put in the queue (a refused command or a queue offer does not). */
+  queueSeen: boolean;
+}
+
+/** Pure (issue #2097): Mergify's most telling comment when {@link mergifyQueueState} is `unknown`: the
+ *  newest one about the PR's place in the queue, else its newest comment of any kind. */
+export function mergifyCommentSighting(comments: readonly IssueComment[]): MergifySighting | null {
+  const seen = activeMergifyReports(comments)
+    .sort((a, b) => lastTouched(b) - lastTouched(a) || b.id - a.id)
+    .map((c): MergifySighting => {
+      const state = mergifyPayload(c.body)?.get("state");
+      const queueSeen = typeof state === "string" || (classifyMergifyReply(c.body) !== null && !isCommandRefusal(c.body));
+      return { detail: `Mergify's comment ${typeof state === "string" ? `(state \`${state}\`) ` : ""}reads: ${excerpt(c.body)}`, queueSeen };
+    });
+  return seen.find((s) => s.queueSeen) ?? seen[0] ?? null;
+}
+
+/** Mergify's own queue check run on a PR head. */
+export interface MergifyQueueCheck {
+  status: string;
+  title: string;
+}
+
+/** Pure (issue #2097): Mergify keeps its queue check run in progress for as long as the PR is queued. */
+export function isQueuedCheck(check: MergifyQueueCheck): boolean {
+  return check.status !== "completed";
+}
+
+/** Pure: what the queue check run says. A completed run that only states the queue conditions (met or
+ *  not) belongs to a PR nobody has queued. */
+export function mergifyCheckSighting(check: MergifyQueueCheck): MergifySighting {
+  return {
+    detail: `Mergify's merge-queue check is \`${check.status}\`: ${check.title === "" ? "(no title)" : check.title}`,
+    queueSeen: isQueuedCheck(check) || (check.title !== "" && !/queue is ready|queue conditions/i.test(check.title)),
+  };
 }
 
 /** Pure: Mergify's verdict on an enqueue command posted at `postedAt` (ISO). Only Mergify comments
