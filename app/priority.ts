@@ -3,7 +3,7 @@
 // validation at every door, the aging rule and the per-run store.
 import type { DataLayer } from "@nanobpm/urban";
 import { priorityLabelRank } from "./batchSchedule.ts";
-import { holdsSerialQueue, serialSection } from "./serialTx.ts";
+import { queuedSection } from "./serialTx.ts";
 
 export const MIN_PRIORITY = -1;
 export const MAX_PRIORITY = 2;
@@ -67,13 +67,11 @@ const table = (data: DataLayer) => data.table<RunPriorityRow>("run_priorities", 
 
 const SOURCES: readonly PrioritySource[] = ["explicit", "label", "default", "inherited", "operator"];
 
-/** Every access to the store holds the shared SQLite queue, so it never joins (and rolls back with) another
- * handler's open transaction. A caller that already holds the queue runs straight away. */
-const queued = <T>(fn: () => Promise<T>): Promise<T> => (holdsSerialQueue() ? fn() : serialSection(fn));
-
+// Every access to the store holds the shared SQLite queue, so it never joins (and rolls back with) another
+// handler's open transaction.
 export async function recordRunPriority(data: DataLayer, subjectKey: string, p: RunPriority): Promise<void> {
   const row = { priority: p.priority, source: p.source, updated_at: new Date().toISOString() };
-  await queued(async () => {
+  await queuedSection(async () => {
     const t = table(data);
     if (await t.get(subjectKey)) await t.update(subjectKey, row);
     else await t.insert({ subject_key: subjectKey, ...row });
@@ -82,7 +80,7 @@ export async function recordRunPriority(data: DataLayer, subjectKey: string, p: 
 
 export async function getRunPriority(data: DataLayer, subjectKey: string | null | undefined): Promise<RunPriority | null> {
   if (!subjectKey) return null;
-  const row = await queued(() => table(data).get(subjectKey));
+  const row = await queuedSection(() => table(data).get(subjectKey));
   return row ? { priority: row.priority, source: SOURCES.find((s) => s === row.source) ?? "explicit" } : null;
 }
 
@@ -134,7 +132,7 @@ export function runStartsStamp(): number {
 
 /** Every stored priority in one read, for the status list. */
 export async function runPriorities(data: DataLayer | undefined): Promise<(subjectKey: string) => number> {
-  const rows = data ? await queued(() => data.open().query<RunPriorityRow>("SELECT * FROM run_priorities")) : [];
+  const rows = data ? await queuedSection(() => data.open().query<RunPriorityRow>("SELECT * FROM run_priorities")) : [];
   const byKey = new Map(rows.map((r) => [r.subject_key, r.priority]));
   return (key) => byKey.get(key) ?? DEFAULT_PRIORITY;
 }

@@ -397,6 +397,65 @@ components:
           type: object
           nullable: true
           description: Always null for a parked follow-up.
+    IncidentRun:
+      type: object
+      additionalProperties: false
+      description: >-
+        A feature or epic run parked on an ACTIVE engine incident (issue 2085), on its own instance or
+        on a process it called. Listed only while the incident is active.
+      required: [kind, runKey, repo, title, status, processInstanceKey, openEscalation, updatedAt, incident]
+      properties:
+        kind:
+          type: string
+          enum: [feature, epic]
+        runKey:
+          type: string
+          description: The feature or epic run key (owner/repo#N).
+        repo:
+          type: string
+          nullable: true
+        title:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [incident]
+        priority: { type: integer, description: "The run's priority (#2053)." }
+        processInstanceKey:
+          type: string
+          description: The run's own engine instance; pass it to `retryIncident`.
+        openEscalation:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [userTaskKey, kind, summary]
+          properties:
+            userTaskKey:
+              type: string
+            kind:
+              type: string
+            summary:
+              type: string
+              nullable: true
+        updatedAt:
+          type: string
+          description: When the incident was last mirrored (ISO-8601).
+        incident:
+          type: object
+          additionalProperties: false
+          required: [key, type, message, since]
+          properties:
+            key:
+              type: string
+            type:
+              type: string
+              nullable: true
+            message:
+              type: string
+              nullable: true
+            since:
+              type: string
+              nullable: true
     BatchRunSummary:
       type: object
       required: [runId, repo, name, status, planOnly, maxParallel, processInstanceKey, digest, reviewUrl, error, createdAt, updatedAt]
@@ -471,7 +530,8 @@ components:
               - $ref: "#/components/schemas/ActivePr"
               - $ref: "#/components/schemas/ActiveDelivery"
               - $ref: "#/components/schemas/ParkedFollowUp"
-            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`)."
+              - $ref: "#/components/schemas/IncidentRun"
+            description: "One row per in-flight PR (`kind: pr`), then per in-flight delivery-graph run (`kind: delivery`), then per follow-up parked behind an unmerged parent PR (`kind: parked`), then per feature or epic run parked on an engine incident (`kind: feature` / `kind: epic`; such runs are listed only while the incident is active)."
         page:
           $ref: "#/components/schemas/ListPage"
         heldStarts:
@@ -591,7 +651,7 @@ components:
           nullable: true
         status:
           type: string
-          description: The effective (terminal-folded) workflow status; `incident`/`orphaned` overlays as in /status. A feature delegating to its convergence-loop PR (`converging`, or a mid-handoff `opened`) reads its PR's rolled-up status.
+          description: The effective (terminal-folded) workflow status; `incident`/`orphaned` overlays as in /status. A feature or epic run that recorded its outcome (`terminal` true) but is still parked on an engine incident reads `incident`. A feature delegating to its convergence-loop PR (`converging`, or a mid-handoff `opened`) reads its PR's rolled-up status.
         terminal:
           type: boolean
           description: "True once the run reached its kind's terminal outcome. Wait on this flag — never on `status` strings or stage order: a PR stage can legitimately move `waiting_merge` → `waiting_review`/`converging` during a merge-to-convergence handoff, and a mid-handoff feature `opened` is not terminal."
@@ -1219,10 +1279,10 @@ components:
       properties:
         kind:
           type: string
-          enum: [pr, delivery]
+          enum: [pr, delivery, feature, epic]
         subjectKey:
           type: string
-          description: The PR key (owner/repo#N) or delivery-graph run key.
+          description: The PR key (owner/repo#N), delivery-graph run key, or the feature or epic run key (owner/repo#N).
         processInstanceKey:
           type: string
           nullable: true
@@ -7157,7 +7217,7 @@ components:
       properties:
         processInstanceKey:
           type: string
-          description: The engine process-instance key of the incident-parked run to retry (the `processInstanceKey` surfaced by `listActivePrs`/the Convergence page). Must be a string — engine keys are 64-bit and a numeric value risks silent JS precision loss.
+          description: The engine process-instance key of the incident-parked run to retry (the `processInstanceKey` surfaced by `listActivePrs`/`listIncidents`/the Convergence page), or of a process a feature or epic run called. Must be a string — engine keys are 64-bit and a numeric value risks silent JS precision loss.
     RetryIncidentResult:
       type: object
       additionalProperties: false
@@ -7221,7 +7281,7 @@ paths:
             type: array
             items:
               type: string
-              enum: [pr, delivery, parked]
+              enum: [pr, delivery, parked, feature, epic]
           description: "Only rows of this kind (repeatable; OR within, AND with other filters)."
         - name: repo
           in: query
@@ -7240,7 +7300,7 @@ paths:
             type: array
             items:
               type: string
-          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery run's runKey, or a parked follow-up's subjectKey (repeatable)."
+          description: "Only the row with this key — a PR's prKey (owner/repo#N), a delivery, feature or epic run's runKey, or a parked follow-up's subjectKey (repeatable)."
         - name: status
           in: query
           required: false
@@ -7772,7 +7832,7 @@ paths:
               $ref: "#/components/schemas/RetryIncidentIntent"
       responses:
         "200":
-          description: The incident was resolved (the failed job was given a retry first) and the record row's incident mirror cleared — the `/status` row leaves `incident` immediately.
+          description: The incident was resolved (the failed job was given a retry first) and the record row's incident mirror cleared — the `/status` row leaves `incident` immediately, unless a feature or epic run has another ACTIVE incident, which it then shows.
           content:
             application/json:
               schema:
@@ -7784,7 +7844,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorBody"
         "404":
-          description: No tracked record owns the key (a clean no-op — the engine is never touched).
+          description: No tracked record owns the key, directly or through a feature or epic run that called it (a clean no-op — nothing in the engine is changed).
           content:
             application/json:
               schema:
@@ -7979,8 +8039,9 @@ paths:
       summary: List every tracked run parked on an ACTIVE engine incident, oldest first.
       description: >-
         Sibling of `/escalations` for technical liveness faults (issue #931). Read-only projection
-        over the incident mirror the poller writes onto PR and delivery-graph rows (the same source
-        as the `/status` `incident` overlay). Each entry carries the operator remedy: POST
+        over the incident mirror the poller keeps for PR, delivery-graph, feature and epic runs (the
+        same source as the `/status` `incident` overlay). A feature or epic run's incident may sit on
+        a process it called; it is listed under the run. Each entry carries the operator remedy: POST
         `retry.path` (the `retryIncident` action) with `retry.body`.
       security:
         - hookSecret: []

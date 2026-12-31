@@ -1,23 +1,24 @@
 // GET /app/api/incidents → operationId `listIncidents` (issue #931). The sibling of `/escalations`
-// for TECHNICAL liveness faults: every tracked run (PR convergence/merge loop, delivery-graph run)
+// for TECHNICAL liveness faults: every tracked run (PR loop, delivery-graph, feature or epic run)
 // whose engine instance is parked on an ACTIVE incident, with the `processInstanceKey` the operator
 // remedy `retryIncident` (POST /actions/incident/retry) takes.
 //
 // Read-only projection over the ONE incident mirror the poller's `pollIncidents` pass writes onto
-// the record rows (`incident_key/type/message/since`) — NOT a second engine query, so it can never
+// the record rows (`run_incidents` for feature and epic runs, issue #2085) — NOT a second engine query, so it can never
 // disagree with the `/status` rows' `incident` overlay. Oldest incident first (longest-dead first).
 //
 // The optional shared-secret guard stays HERE (mirrors `listEscalations`).
 
 import type { DataLayer } from "@nanobpm/urban";
 import { listEnvelope, } from "../app/apiShape.ts";
+import { type IncidentRunKind, incidentRuns } from "../app/runIncidents.ts";
 import { envVar } from "../app/version.ts";
 import { defineOperation } from "../nano-generated/operations.ts";
 
 const SECRET = envVar("NANO_PR_WEBHOOK_SECRET") ?? "";
 
 export interface IncidentView {
-  kind: "pr" | "delivery";
+  kind: "pr" | "delivery" | IncidentRunKind;
   subjectKey: string;
   processInstanceKey: string | null;
   incidentKey: string;
@@ -64,6 +65,11 @@ export async function activeIncidents(data: DataLayer): Promise<IncidentView[]> 
   const runRows = await data.table<MirrorRow & { run_key: string }>("delivery_graph_runs", "run_key").all();
   for (const r of runRows) {
     const v = toView("delivery", r.run_key, r);
+    if (v) out.push(v);
+  }
+  for (const r of await incidentRuns(data)) {
+    const { key, type, message, since } = r.incident;
+    const v = toView(r.kind, r.runKey, { process_key: r.processInstanceKey, incident_key: key, incident_type: type, incident_message: message, incident_since: since });
     if (v) out.push(v);
   }
   return out.sort((a, b) => (a.since ?? "\uffff").localeCompare(b.since ?? "\uffff"));

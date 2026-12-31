@@ -265,13 +265,13 @@ test("every list operation declares x-cli table columns that resolve against its
 	assert(problems.length === 0, problems.join("; "));
 });
 
-test("listActivePrs table columns identify every row kind (pr, delivery, parked)", () => {
+test("listActivePrs table columns identify every row kind (pr, delivery, parked, feature/epic)", () => {
 	const spec: ListSpec = parseSpec(readFileSync(SPEC_PATH, "utf8"));
 	const op = ops().find((o) => o.operationId === "listActivePrs");
 	const columns = new Set((op?.cli?.table?.columns ?? []).map((c) => c.path));
 	const IDENTIFIERS = ["prKey", "runKey", "subjectKey", "processInstanceKey"];
 	const variants = spec.components?.schemas?.ActivePrList?.properties?.items?.items?.oneOf ?? [];
-	assert(variants.length === 3, `expected 3 item variants, found ${variants.length}`);
+	assert(variants.length === 4, `expected 4 item variants, found ${variants.length}`);
 	const problems: string[] = [];
 	for (const v of variants) {
 		const name = v.$ref?.split("/").pop() ?? "";

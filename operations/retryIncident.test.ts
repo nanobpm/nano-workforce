@@ -160,7 +160,7 @@ test("a missing/non-string processInstanceKey → 400 and never touches the engi
   assertEquals(calls.length, 0, "no engine call without a valid key");
 });
 
-test("a key no tracked record owns → 404 and never touches the engine", async () => {
+test("a key no tracked record owns → 404 and changes nothing in the engine", async () => {
   const calls: EngineCall[] = [];
   const prevFetch = globalThis.fetch;
   globalThis.fetch = engineFetch({}, calls) as typeof fetch;
@@ -172,7 +172,7 @@ test("a key no tracked record owns → 404 and never touches the engine", async 
   } finally {
     globalThis.fetch = prevFetch;
   }
-  assertEquals(calls.length, 0, "an untracked key never reaches the engine");
+  assertEquals(calls.filter((c) => !c.url.endsWith("/search")).length, 0, "an untracked key is only looked up, never acted on");
 });
 
 test("an instance with no ACTIVE incident → 409 (nothing to retry), no mutation", async () => {
