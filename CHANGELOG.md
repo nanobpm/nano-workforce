@@ -1,3 +1,9 @@
+## [0.364.0](https://github.com/nanobpm/nano-workforce/compare/v0.363.0...v0.364.0) (2026-12-31)
+
+### Features
+
+* give runs a priority that orders agent jobs and held starts ([#2079](https://github.com/nanobpm/nano-workforce/issues/2079)) ([eecdb5f](https://github.com/nanobpm/nano-workforce/commit/eecdb5f68fb4a1bbe37c01cde07a6c9aff0db6ee))
+
 ## [0.363.0](https://github.com/nanobpm/nano-workforce/compare/v0.362.1...v0.363.0) (2026-12-30)
 
 ### Features
