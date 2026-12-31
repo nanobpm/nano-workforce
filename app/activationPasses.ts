@@ -3,7 +3,7 @@
 // Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
-import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type DataLayer, type EngineClient, paginate } from "@nanobpm/urban";
 import type { ScanOutcome } from "./activationCollector.ts";
 import { AGENT_SLA_JOB_TYPES, agentJobAttempts, deliveryNodeActivationJobType, pruneAgentActivationLedger, recordAgentJobAttempt, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
@@ -703,6 +703,8 @@ async function reconcilePrIncidents(
   finish?: IncidentPrFinisher,
 ) {
   const all = await prsTracking(data).all();
+  const settledKeys = new Set(all.filter((pr) => pr.process_key && TERMINAL_STATUSES.includes(pr.derived_status)).map((pr) => String(pr.process_key)));
+  const strandedAgentJobs = finish ? await instancesWithFailedAgentJobs(finish.engine, settledKeys) : new Set<string>();
   for (const pr of all) {
     // No live instance to inspect (never created, mid-transition, or terminal — the run has
     // finished or was given up, so its instance is gone) → make sure no stale incident lingers on
@@ -715,6 +717,13 @@ async function reconcilePrIncidents(
       if (finish && hasPendingTerminalFinalization(pr)) {
         await retryPendingTerminalFinalization(data, finish.engine, pr, finish.token).catch((err) => {
           console.error(`[poller] incidents ${pr.pr_key}: finish pending retirement failed: ${err}`);
+        });
+      }
+      // Issue #2089: a terminal ROW does not prove its instance is gone (the wave gate's `abandonClosedPr`
+      // settles the row only). An agent job that failed into an incident there is retired like any other.
+      if (finish && pr.process_key && strandedAgentJobs.has(String(pr.process_key))) {
+        await retireTerminalReviewWait(data, finish.engine, pr, finish.token, "incident").catch((err) => {
+          console.error(`[poller] incidents ${pr.pr_key}: retire settled PR with a live instance failed: ${err}`);
         });
       }
       await clearIncidentMirror(pr, (patch) => prs(data).update(pr.pr_key, patch));
@@ -747,6 +756,23 @@ async function reconcilePrIncidents(
 
     await writeIncidentMirror(pr, active, (patch) => prs(data).update(pr.pr_key, patch));
   }
+}
+
+/** Which of `instances` are parked on an ACTIVE incident of an agent job. One engine-wide incident read, so
+ * the many settled PR rows cost no query each. An unreadable engine finds none: the next pass retries. */
+async function instancesWithFailedAgentJobs(engine: EngineClient, instances: ReadonlySet<string>): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (instances.size === 0) return found;
+  try {
+    for await (const inc of paginate((page) => engine.searchIncidentsPage({ filter: { state: "ACTIVE" }, page }))) {
+      if (!inc.jobKey || !instances.has(inc.processInstanceKey) || found.has(inc.processInstanceKey)) continue;
+      const jobs = await engine.searchJobs({ jobKey: inc.jobKey });
+      if (jobs.some((j) => isAgentJobType(j.type))) found.add(inc.processInstanceKey);
+    }
+  } catch (err) {
+    console.error(`[poller] incidents: read failed agent jobs: ${err}`);
+  }
+  return found;
 }
 
 /** The instances with an agent job waiting for a worker and none leased; empty when the queue is unreadable. */

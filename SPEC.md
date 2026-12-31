@@ -931,7 +931,7 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
     queued, in either loop. It ends the run through `retireTerminalReviewWait`, which cancels the
     instance and its job, even when the PR row is already terminal. A leased job is left alone (the lease
     is read again just before the cancel); if it fails to provision, the incident pass
-    retires the run (#1023).
+    retires the run (#1023), also when the PR row is already terminal.
 - **CI auto-fix** — a `blocked` verdict means a **required check failed**
   (`classifyMergeability`). Rather than escalate immediately, the stage dispatches a
   `senior:fix-ci` agent (base prompt via the `fix-ci.md` linked resource; the failing
