@@ -3,11 +3,12 @@
 // Extracted from app/service.ts (issue #1473): one canonical home per poller pass/area, so
 // unrelated changes no longer overlap on a single file. `app/service.ts` keeps only `pollOnce`.
 
-import type { DataLayer, EngineClient } from "@nanobpm/urban";
+import { type DataLayer, type EngineClient, paginate } from "@nanobpm/urban";
 import type { ScanOutcome } from "./activationCollector.ts";
 import { AGENT_SLA_JOB_TYPES, agentJobAttempts, deliveryNodeActivationJobType, pruneAgentActivationLedger, recordAgentJobAttempt, recordAgentJobObservation } from "./agentActivationLedger.ts";
 import { currentClaimRegistry } from "./agentic/claim-registry.ts";
 import { currentPresenceRegistry } from "./agentic/families/presence.family.ts";
+import { readLiveJobs } from "./agentSlaEscalation.ts";
 import { type CapacityJob, deriveCapacityState, isAgentJobType, recordCapacitySamples, rollupCapacity } from "./capacity.ts";
 import { TERMINAL_STATUSES } from "./delivery.ts";
 import { AGENT_WORK_SLA_PROCESS_ID, CONVERGE_CELL_PROCESS_ID, DELIVERY_CONNECTOR_PROCESS_ID, DELIVERY_GRAPH_PROCESS_ID, isDeliveryHostDelegateJobType, WAIT_PROBE_PROCESS_ID } from "./deliveryGraphCompiler.ts";
@@ -697,11 +698,29 @@ export async function pollIncidentsImpl(
   await reconcileRunIncidents(data, base, headers);
 }
 
+/** When this process saw the engine confirm an incident's resolution, by incident key: a count of such
+ * confirmations, which {@link incidentReadStart} stamps on a read. Grows only by one per operator retry. */
+const incidentResolutions = new Map<string, number>();
+let resolutionCount = 0;
+
+/** Record that the engine confirmed `incidentKey` resolved. Call it before writing any mirror. */
+export function noteIncidentResolved(incidentKey: string): void {
+  incidentResolutions.set(incidentKey, ++resolutionCount);
+}
+
+/** Take this BEFORE reading incidents off the engine and pass it to the mirror write that uses them. */
+export const incidentReadStart = (): number => resolutionCount;
+
+/** Whether the incident was resolved after the read that reported it had started, so the read is out of
+ * date about it. A read started later wins: if the engine still reports the incident, it is active. */
+const resolvedSince = (readStart: number, incident: IncidentSearchItem): boolean => (incidentResolutions.get(String(incident.incidentKey)) ?? 0) > readStart;
+
 /** The feature/epic half of {@link pollIncidentsImpl} (issue #2085): mirror the oldest ACTIVE incident
  * of each run, on its own instance or any process it called, into `run_incidents`. An incomplete sweep
  * adds newly found incidents but never changes or clears a last-known one. The database half holds the
  * write queue, so no write joins (and is lost with) another handler's open transaction. */
 async function reconcileRunIncidents(data: DataLayer, base: string, headers: EngineHeaderSource) {
+  const readStart = incidentReadStart();
   const sweep = (await queuedSection(() => anyRunCanHoldIncident(data))) ? await locateActiveIncidents(base, headers) : null;
   await queuedSection(async () => {
     // Nothing was asked of the engine: that says no incident is left only while there is still no such run.
@@ -710,7 +729,7 @@ async function reconcileRunIncidents(data: DataLayer, base: string, headers: Eng
     const found = await incidentsByRun(data, located);
     const mirrored = new Set((await runIncidents(data).all()).map((r) => r.process_key));
     for (const [processKey, { kind, incidents }] of found) {
-      if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents);
+      if (complete || !mirrored.has(processKey)) await mirrorRunIncident(data, processKey, kind, incidents, readStart);
     }
     if (!complete) return;
     for (const processKey of mirrored) if (!found.has(processKey)) await runIncidents(data).delete(processKey);
@@ -718,9 +737,10 @@ async function reconcileRunIncidents(data: DataLayer, base: string, headers: Eng
 }
 
 /** Make a run's `run_incidents` row show the oldest of `incidents`, which must be ALL the run's active
- * ones; none removes the row. The one writer the poll and the retry door share; it holds the write queue. */
-export function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
-  return queuedSection(() => writeRunIncident(data, processKey, kind, incidents));
+ * ones as read since `readStart`; those resolved meanwhile are left out, and none left removes the row.
+ * The one writer the poll and the retry door share; it holds the write queue. */
+export function mirrorRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[], readStart: number): Promise<void> {
+  return queuedSection(() => writeRunIncident(data, processKey, kind, incidents.filter((i) => !resolvedSince(readStart, i))));
 }
 
 async function writeRunIncident(data: DataLayer, processKey: string, kind: IncidentRunKind, incidents: IncidentSearchItem[]): Promise<void> {
@@ -760,6 +780,8 @@ async function reconcilePrIncidents(
     update: (pr, patch) => prs(data).update(pr.pr_key, patch),
   };
   const all = await queuedSection(() => prsTracking(data).all());
+  const settledKeys = new Set(all.filter((pr) => pr.process_key && TERMINAL_STATUSES.includes(pr.derived_status)).map((pr) => String(pr.process_key)));
+  const strandedAgentJobs = finish ? await instancesWithFailedAgentJobs(finish.engine, settledKeys) : new Set<string>();
   for (const pr of all) {
     // No live instance to inspect (never created, mid-transition, or terminal — the run has
     // finished or was given up, so its instance is gone) → make sure no stale incident lingers on
@@ -774,11 +796,19 @@ async function reconcilePrIncidents(
           console.error(`[poller] incidents ${pr.pr_key}: finish pending retirement failed: ${err}`);
         });
       }
+      // Issue #2089: a terminal ROW does not prove its instance is gone (the wave gate's `abandonClosedPr`
+      // settles the row only). An agent job that failed into an incident there is retired like any other.
+      if (finish && pr.process_key && strandedAgentJobs.has(String(pr.process_key))) {
+        await retireTerminalReviewWait(data, finish.engine, pr, finish.token, "incident").catch((err) => {
+          console.error(`[poller] incidents ${pr.pr_key}: retire settled PR with a live instance failed: ${err}`);
+        });
+      }
       await reconcileIncidentMirror(mirrored, pr, undefined);
       continue;
     }
 
     let active: IncidentSearchItem | null | undefined;
+    const readStart = incidentReadStart();
     try {
       active = await fetchActiveIncident(base, headers, pr.process_key);
     } catch (err) {
@@ -802,7 +832,61 @@ async function reconcilePrIncidents(
       }
     }
 
-    await reconcileIncidentMirror(mirrored, pr, active);
+    await reconcileIncidentMirror(mirrored, pr, active, readStart);
+  }
+}
+
+/** Which of `instances` are parked on an ACTIVE incident of an agent job. One engine-wide incident read, so
+ * the many settled PR rows cost no query each. An unreadable engine finds none: the next pass retries. */
+async function instancesWithFailedAgentJobs(engine: EngineClient, instances: ReadonlySet<string>): Promise<Set<string>> {
+  const found = new Set<string>();
+  if (instances.size === 0) return found;
+  try {
+    for await (const inc of paginate((page) => engine.searchIncidentsPage({ filter: { state: "ACTIVE" }, page }))) {
+      if (!inc.jobKey || !instances.has(inc.processInstanceKey) || found.has(inc.processInstanceKey)) continue;
+      const jobs = await engine.searchJobs({ jobKey: inc.jobKey });
+      if (jobs.some((j) => isAgentJobType(j.type))) found.add(inc.processInstanceKey);
+    }
+  } catch (err) {
+    console.error(`[poller] incidents: read failed agent jobs: ${err}`);
+  }
+  return found;
+}
+
+/** The instances with an agent job waiting for a worker and none leased; empty when the queue is unreadable. */
+async function instancesWithOnlyQueuedAgentJobs(engine: EngineClient): Promise<Set<string>> {
+  const queued = new Set<string>();
+  const leased = new Set<string>();
+  for (const j of (await readLiveJobs(engine)) ?? []) {
+    if (j.processInstanceKey && isAgentJobType(j.type ?? "")) (j.worker ? leased : queued).add(String(j.processInstanceKey));
+  }
+  for (const key of leased) queued.delete(key);
+  return queued;
+}
+
+/** Ends every PR loop whose agent job is still QUEUED although its PR has merged or closed (issue #2089).
+ * GitHub deletes the head branch on merge, so a worker leasing such a job (fix-ci, rebase, pr-review, …)
+ * cannot provision and fails it into an incident. Cancelling the instance takes the job off the queue.
+ * Uses the ONE terminal-PR retirement. A LEASED job is left alone: its agent may be finishing, and
+ * {@link pollIncidents} retires the loop if it could not provision. The queue is read again just before the
+ * cancel, because a worker can lease the job during the PR reads. An unreadable queue or PR ends nothing.
+ * A terminal ROW is not skipped: another pass may have settled it without cancelling its instance (the wave
+ * gate's `abandonClosedPr`), and the queued job proves the instance is live. */
+export async function pollQueuedJobsOfFinishedPrs(
+  data: DataLayer,
+  engine: EngineClient,
+  token: string,
+): Promise<void> {
+  const queued = await instancesWithOnlyQueuedAgentJobs(engine);
+  if (queued.size === 0) return;
+  for (const pr of await prsTracking(data).all()) {
+    const key = String(pr.process_key ?? "");
+    if (!queued.has(key)) continue;
+    try {
+      await retireTerminalReviewWait(data, engine, pr, token, "queued-job", undefined, async () => (await instancesWithOnlyQueuedAgentJobs(engine)).has(key));
+    } catch (err) {
+      console.error(`[poller] ${pr.pr_key}: retire finished PR with a queued agent job failed: ${err}`);
+    }
   }
 }
 
@@ -835,6 +919,7 @@ async function reconcileDeliveryIncidents(
     }
 
     let active: IncidentSearchItem | null | undefined;
+    const readStart = incidentReadStart();
     try {
       active = await fetchActiveDeliveryIncident(base, headers, run.process_key);
     } catch (err) {
@@ -843,7 +928,7 @@ async function reconcileDeliveryIncidents(
     }
     if (active === undefined) continue;
 
-    await reconcileIncidentMirror(mirrored, run, active);
+    await reconcileIncidentMirror(mirrored, run, active, readStart);
   }
 }
 
@@ -856,17 +941,22 @@ interface IncidentMirrored<R> {
   update: (row: R, patch: IncidentMirror & { updated_at: string }) => Promise<unknown>;
 }
 
-/** Bring one row's incident mirror up to date with `active`, what the engine reported for the instance on
+/** Bring one row's incident mirror up to date with `reported`, what the engine reported for the instance on
  * `seen` (`undefined`: it was not asked, or its answer no longer applies). `seen` can be stale by the time
  * the engine has answered, so everything is decided again on the row as committed, holding the write queue:
- * a row whose run has ended is cleared, a live one is only written from its own instance's report. */
+ * a row whose run has ended is cleared, a live one is only written from its own instance's report, and not
+ * with an incident resolved since `readStart`. */
 async function reconcileIncidentMirror<R extends IncidentMirror & { process_key?: string | null }>(
   mirrored: IncidentMirrored<R>,
   seen: R,
-  active: IncidentSearchItem | null | undefined,
+  reported: IncidentSearchItem | null | undefined,
+  readStart = incidentReadStart(),
 ) {
-  if (!incidentMirrorPatch(seen, active ?? null)) return; // nothing to change
+  // Only a row that shows nothing and has nothing to show is settled by `seen`: one that already shows the
+  // reported incident can have ended meanwhile.
+  if (!reported && !incidentMirrorPatch(seen, null)) return;
   await queuedSection(async () => {
+    const active = reported && resolvedSince(readStart, reported) ? undefined : reported;
     const row = await mirrored.current(seen);
     if (!row) return;
     const live = mirrored.live(row);

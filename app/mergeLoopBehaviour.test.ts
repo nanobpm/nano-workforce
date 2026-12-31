@@ -27,7 +27,7 @@
 //     `wait-merge-answer` user task and the answer reconciles then re-arms.
 // Plus the terminate semantics the refactor had to preserve: `MergeAbandoned`
 // terminates the whole instance (it stays at the root, not inside a sub-process).
-import { after, test } from "node:test";
+import { afterEach, test } from "node:test";
 import type { PrState } from "./github.ts";
 import { DEFAULT_MERGE_PROTOCOL } from "./mergeProtocol.ts";
 import { makeHandler as makeStallProbe } from "../workers/merge-stall-probe/worker.ts";
@@ -74,6 +74,7 @@ const ALL_JOB_TYPES = [
   "pr.reconverge",
   "pr.rebase-failure",
   "pr.agent-sla-check",
+  "pr.liveness-check",
 ] as const;
 
 const DEFAULT_RESPONSES: Record<string, Responder> = {
@@ -93,6 +94,7 @@ const DEFAULT_RESPONSES: Record<string, Responder> = {
   "pr.rebase-failure": { rebaseFailureAction: "escalate", rebaseFailureQuestion: null },
   // The work-SLA check reports "within budget" unless a test says otherwise.
   "pr.agent-sla-check": { agentSlaExpired: false, agentSlaReason: "" },
+  "pr.liveness-check": { prGone: "" },
 };
 
 /** A `pr.agent-sla-check` responder that reports the work SLA expired for `jobType` only, recording each check it saw. */
@@ -248,8 +250,9 @@ async function mergeAnswerTaskKey(engine: WasmEngineClient): Promise<string> {
   assert(row, "expected an open wait-merge-answer user task");
   return row.userTaskKey;
 }
-after(async () => {
-  await Promise.all(engines.map((e) => e.close()));
+// Close each test's engines as it ends: ~170 engines held open until the end of the file slow every later test.
+afterEach(async () => {
+  await Promise.all(engines.splice(0).map((e) => e.close()));
 });
 
 // ---------------------------------------------------------------------------
@@ -2886,3 +2889,37 @@ test("#899: a failed dead-end replay escalates with the dead-end question", asyn
   await assertThatUserTask(engine, { instance: byProcessId("merge-loop"), elementId: "wait-merge-answer" }).isCreated();
   assertStringIncludes(String(escalation(engine).question ?? ""), "Dead-end base: 'feat/x' replay failed.");
 });
+
+// ---------------------------------------------------------------------------
+// Finished PR before an agent dispatch (#2089)
+// ---------------------------------------------------------------------------
+
+for (const { agent, ready } of [
+  { agent: "senior:fix-ci", ready: { mergeState: "blocked", failingChecks: 1, failingChecksList: "build" } },
+  { agent: "senior:rebase", ready: { mergeState: "conflict" } },
+]) {
+  for (const { prGone, end } of [
+    { prGone: "merged", end: "mark-merged" },
+    { prGone: "closed", end: "MergeAbandoned" },
+  ]) {
+    test(`a PR already ${prGone} ends the loop without dispatching ${agent} (#2089)`, async () => {
+      let dispatched = 0;
+      const engine = await boot({
+        responses: {
+          "pr.liveness-check": { prGone },
+          [agent]: () => {
+            dispatched++;
+            return { status: "fixed" };
+          },
+        },
+      });
+      await engine.publishMessage({ name: "deps-cleared", correlationKey: "pr-1" });
+      await engine.publishMessage({ name: "merge-ready", correlationKey: "pr-1", variables: ready });
+      assertEquals(dispatched, 0);
+      assertEquals((await engine.searchJobs({})).filter((j) => j.type === agent).length, 0);
+      assertEquals((await engine.searchIncidents({})).length, 0);
+      assert(completedElementIds(engine).has(end), `expected ${end} to complete`);
+      assertEquals((engine.snapshot() as { instances?: { state?: string }[] }).instances?.some((i) => /active/i.test(String(i.state))) ?? false, false);
+    });
+  }
+}

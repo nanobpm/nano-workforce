@@ -223,6 +223,8 @@ interface StubEngine {
   failPage: number | null;
   /** Runs while an incident search is in flight. */
   onSearch?: () => void;
+  /** Holds an incident search's reply back after it was read. */
+  holdReply?: () => Promise<void>;
 }
 
 /** Run `action` while another handler's transaction (which first ran `write`) is open, then roll it back. */
@@ -266,10 +268,14 @@ async function withEpic(body: (h: {
       failPage: null,
     };
     const resolved: string[] = [];
-    const restore = installEngineRest((path, req) => {
+    const restore = installEngineRest(async (path, req) => {
       const { from = 0, limit = 100 } = req.page ?? {};
       if (path === "incidents/search") engine.onSearch?.();
-      if (path === "incidents/search") return engine.failPage === from / limit ? { status: 503 } : { body: { items: engine.incidents.slice(from, from + limit) } };
+      if (path === "incidents/search") {
+        const items = engine.incidents.slice(from, from + limit);
+        await engine.holdReply?.();
+        return engine.failPage === from / limit ? { status: 503 } : { body: { items } };
+      }
       if (path === "process-instances/search") {
         const keys: string[] = req.filter.processInstanceKey?.$in ?? [];
         return { body: { items: engine.instances.filter((i: any) => keys.includes(String(i?.processInstanceKey))) } };
@@ -453,6 +459,79 @@ test("an incident read for a PR or delivery run that changed meanwhile is not wr
     };
     await poll(app);
     assert.deepEqual(await ownIncidents(app), [null, null], "ended");
+  });
+});
+
+test("a PR or delivery run that ended while the engine reported its shown incident again is cleared", async () => {
+  await withEpic(async ({ app, engine }) => {
+    seedOwnRows(app);
+    engine.incidents = [INC_A];
+    await poll(app);
+    assert.deepEqual(await ownIncidents(app), ["A", "A"]);
+    engine.onSearch = () => {
+      app.db.source().db.run("UPDATE pull_requests SET status = 'merged'", []);
+      app.db.source().db.run("UPDATE delivery_graph_runs SET status = 'done'", []);
+    };
+    await poll(app);
+    assert.deepEqual(await ownIncidents(app), [null, null]);
+  });
+});
+
+// PR #2094 review: an incident list read before a resolution must not bring the resolved incident back.
+test("concurrent retries of two incidents of a run leave neither shown", async () => {
+  await withEpic(async ({ app, engine, resolved, mirrored, retry }) => {
+    await poll(app);
+    let waiting = 0;
+    let release = () => {};
+    const bothRead = new Promise<void>((r) => { release = r; });
+    engine.holdReply = async () => {
+      if (++waiting === 2) release();
+      await bothRead;
+    };
+    const replies = await Promise.all([retry("901"), retry("902")]);
+    assert.deepEqual(replies.map((r) => r.status), [200, 200]);
+    assert.deepEqual([[...resolved].sort(), await mirrored()], [["A", "B"], []]);
+  });
+});
+
+test("a poll that read an incident before it was retried does not show it again", async () => {
+  // [instance to retry, which search of the poll reads its incidents]
+  for (const [key, nth] of [["100", 1], ["200", 2], ["900", 3]] as const) {
+    await withEpic(async ({ app, engine, mirrored, retry }) => {
+      seedOwnRows(app);
+      engine.incidents = [INC_A];
+      const shown = async () => [...(await ownIncidents(app)), (await mirrored())[0] ?? null][nth - 1];
+      let search = 0;
+      engine.holdReply = async () => {
+        if (++search !== nth) return;
+        engine.holdReply = undefined;
+        assert.equal((await retry(key)).status, 200);
+      };
+      await poll(app);
+      assert.equal(await shown(), null, key);
+      // The engine reporting it in a later read is the truth again.
+      engine.incidents = [INC_A];
+      await poll(app);
+      assert.equal(await shown(), "A", key);
+    });
+  }
+});
+
+test("a retry never picks its run from another handler's uncommitted rows", async () => {
+  // The request's own key: its record vanishes inside the open transaction.
+  await withEpic(async ({ app, engine, retry }) => {
+    seedOwnRows(app);
+    engine.incidents = [INC_A];
+    await poll(app);
+    assert.equal((await duringRollback(app, () => retry("100"), "UPDATE pull_requests SET process_key = NULL")).status, 200);
+    assert.equal((await ownIncidents(app))[0], null);
+  });
+  // A child's key: the run moves onto the child inside the open transaction.
+  await withEpic(async ({ app, resolved, mirrored, retry }) => {
+    await poll(app);
+    assert.equal((await duringRollback(app, () => retry("901"), "UPDATE plans SET process_key = '901'")).status, 200);
+    assert.deepEqual([resolved, await mirrored()], [["A"], ["B"]]);
+    assert.deepEqual((await runIncidents(app.db).all()).map((r) => r.process_key), ["900"]);
   });
 });
 
