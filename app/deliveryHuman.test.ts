@@ -536,7 +536,7 @@ test("decodeLivePrompt: decodes the engine's JSON-encoded string; null for missi
 });
 
 test("decodeLivePrompt: redacts an embedded credential before the prompt is persisted as user_tasks.question (issue #863 review)", () => {
-  // The compiler embeds agent-controlled summary/question/error/transcriptUrl into the escalation
+  // The compiler embeds agent-controlled summary/question/error into the escalation
   // prompt; an agent report can carry a token-bearing URL or credential. The static human_labels path
   // is redacted via redactFreeText (issue #778) — the live-prompt path must redact the same way.
   const withUserinfo = decodeLivePrompt({ value: JSON.stringify("Agent report: failed pushing to https://user:secret-token@github.com/org/repo.git — see log.") });

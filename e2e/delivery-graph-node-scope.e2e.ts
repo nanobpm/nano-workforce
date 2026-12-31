@@ -2,8 +2,8 @@
 // live instance 171774: three escalations whose prompts carried no usable information.
 //
 //   • NODE-LOCAL REPORT: parallel agent nodes keep their result (`status`/`summary`/`pr`/…) in their own
-//     subProcess scope. A blocked node's contract escalation shows ITS OWN report (summary, question,
-//     transcript) — not whichever sibling finished last — and the shared root holds no `pr`/`status`
+//     subProcess scope. A blocked node's contract escalation shows ITS OWN report (summary and
+//     question) — not whichever sibling finished last — and the shared root holds no `pr`/`status`
 //     a sibling's `<el>_pr` output could bind (171774: a timed-out node would have bound a sibling's PR).
 //   • RETRY-NODE: completing a service-node escalation with `decision: "retry"` re-runs the node's job,
 //     passing the operator's `note` to the agent as guidance; the previous attempt's stale `blocked`
@@ -97,7 +97,6 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
       status: "blocked",
       summary: "workspace clone not provisioned: repository unset",
       question: "Which repository should I clone?",
-      transcriptUrl: "http://localhost:3000/app/api/agentic/transcripts/w/42",
     }));
 
     const run = await runDeliveryGraph(app.engine, TWO_CHAINS, { repoless: true });
@@ -121,7 +120,6 @@ describe("delivery-graph node scope — node-local agent reports, retry-node, pr
     assert.match(prompt, /Reported status=blocked/);
     assert.match(prompt, /Agent report: workspace clone not provisioned: repository unset/);
     assert.match(prompt, /Agent question: Which repository should I clone\?/);
-    assert.match(prompt, /Transcript: http:\/\/localhost:3000\/app\/api\/agentic\/transcripts\/w\/42/);
     assert.match(prompt, /Retry this step/, "the prompt names how to resolve it");
     assert.doesNotMatch(prompt, /opened PR 1/, "a sibling's report never leaks into this node's escalation");
 

@@ -1,9 +1,9 @@
-// #660 — the DEPLOYED browser adapter (pages/cockpit/mount.js) renders the transcript for BOTH a live
-// drill and a past-session replay, and NEVER surfaces a raw `nwfTranscriptEvent` chunk verbatim.
+// #660 — the DEPLOYED browser adapter (pages/cockpit/mount.js) renders the transcript for a live
+// drill, and NEVER surfaces a raw `nwfTranscriptEvent` chunk verbatim.
 //
 // This drives mount.js end-to-end on Node against a real (linkedom) DOM, a stub relay WebSocket, and a
-// stub `fetch`, so it exercises the actual live-drill sink wiring and the replay fetch→render path — the
-// two seams that used to write relay chunks straight to xterm. It also asserts the rendered transcript
+// stub `fetch`, so it exercises the actual live-drill sink wiring, which used to write relay chunks
+// straight to xterm. It also asserts the rendered transcript
 // region sits directly beneath the Workers — supply table.
 import { mock, test } from "node:test";
 import { assert, assertEquals } from "#test-assert";
@@ -70,23 +70,19 @@ function installEnv(fetchImpl: (url: string) => Promise<unknown>): () => void {
 
 const SUPPLY = { leaves: [], correlations: [] };
 
-/** A fetch stub answering the supply poll, the past-sessions list, and a single-stream replay. The
- * replay READ is matched by its `stream` query param — the proxy-safe form (#744) the deployed
- * client builds; a slash-bearing id must never appear as a path segment. */
-function fetchStub(replay?: unknown) {
+/** A fetch stub answering the supply poll and an empty engine history list. */
+function fetchStub() {
   return (url: string): Promise<unknown> => {
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
     if (url.includes("/supply")) return ok(SUPPLY);
-    if (replay !== undefined && /[?&]stream=/.test(url)) return ok(replay);
     if (url.includes("/agent-instances")) return ok({ items: [], page: { totalItems: 0 } });
-    if (url.includes("/transcripts")) return ok({ sessions: [] });
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   };
 }
 
 const OPTS = {
   reportUrl: "http://app.test/app/api/agentic/supply",
-  transcriptsUrl: "http://app.test/app/api/agentic/transcripts",
+  agentInstancesUrl: "http://app.test/app/api/agentic/agent-instances",
   relayUrl: "ws://app.test/agentic",
   refreshMs: 1_000_000, // effectively disable the self-scheduling poll; we dispose() at the end.
 };
@@ -102,7 +98,6 @@ test("the rendered transcript region sits directly beneath the Workers — suppl
       "cockpit-focus",
       "cockpit-supply-region",
       "cockpit-terminal",
-      "cockpit-past-region",
       "cockpit-agent-region",
       "cockpit-agent-detail-region",
     ]);
@@ -135,7 +130,6 @@ test("#802: mount.js renders a stale-harness badge for a stale worker and none f
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
     if (url.includes("/supply")) return ok(report);
     if (url.includes("/agent-instances")) return ok({ items: [], page: { totalItems: 0 } });
-    if (url.includes("/transcripts")) return ok({ sessions: [] });
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   });
   try {
@@ -191,87 +185,6 @@ test("live drill renders the transcript — a nwfTranscriptEvent chunk is never 
   }
 });
 
-test("replay renders a past session's transcript — never a raw nwfTranscriptEvent dump", async () => {
-  const replay = {
-    stream: "job:past",
-    from: 0,
-    gap: false,
-    nextOffset: 3,
-    entries: [
-      { offset: 0, chunk: envChunk("message", { role: "user", text: "kick off" }) },
-      { offset: 1, chunk: envChunk("tool-call", { name: "grep", callId: "c1" }) },
-      { offset: 2, chunk: envChunk("tool-result", { callId: "c1", ok: true, content: "match" }) },
-    ],
-  };
-  const restore = installEnv(fetchStub(replay));
-  try {
-    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
-    const handle = mountCockpit(document.getElementById("root"), OPTS);
-    await handle.replay("job:past");
-
-    const host = document.querySelector('[data-terminal="host"]');
-    assert(host?.querySelector(".cockpit-transcript-derived") != null, "the derived transcript is rendered on replay");
-    assert((host?.textContent ?? "").includes("kick off"), "the message text is rendered");
-    assert(host?.querySelector('[data-tool="grep"]') != null, "the tool card is rendered");
-    assert(!(host?.textContent ?? "").includes(TRANSCRIPT_EVENT_MARKER), "the raw nwfTranscriptEvent marker is never shown");
-    assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-    handle.dispose();
-  } finally {
-    restore();
-  }
-});
-
-// #744 — the deployed cockpit's replay READ must be proxy-safe: the stream id rides the QUERY
-// (`?stream=`), never a path segment. A worker-instance stream id contains a real `/`
-// (`<len>:<instance>/<jobKey>`); the console gateway decodes an encoded %2F in a PATH segment back
-// to `/` before the app routes, splitting the id into an extra segment → 404 {"error":"no such
-// operation"} → replayInto's fetch throws → the terminal region renders empty ("nothing").
-test("#744: replay fetches the proxy-safe ?stream= query form — a slash-bearing id never lands in a path segment", async () => {
-  const stream = "25:worker-a-copilot-3d6ee882/13859";
-  const replay = {
-    stream,
-    from: 0,
-    gap: false,
-    nextOffset: 1,
-    entries: [{ offset: 0, chunk: envChunk("message", { role: "user", text: "past session bytes" }) }],
-  };
-  const urls: string[] = [];
-  const stub = fetchStub(replay);
-  const restore = installEnv((url) => {
-    urls.push(url);
-    return stub(url);
-  });
-  try {
-    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
-    const handle = mountCockpit(document.getElementById("root"), OPTS);
-    // Dispose in a finally: mountCockpit auto-starts a poll whose next-tick timer (refreshMs) is a
-    // live handle — a mid-test assertion failure that skipped dispose would hold the event loop
-    // open and hang the whole test runner.
-    try {
-      await handle.replay(stream);
-
-      // The auto-started supply poll and the past-sessions list also hit the wire; the READ fetch is
-      // the only one carrying the stream id (in either URL form — that's what's under test).
-      const readUrl = urls.find((u) => u.includes(encodeURIComponent(stream)) || u.includes(stream));
-      assert(readUrl !== undefined, `the replay fetched a transcript read URL for the stream (saw: ${urls.join(", ")})`);
-      const parsed = new URL(readUrl);
-      // The pathname STAYS the collection route: no %-encoded (or raw) slash-bearing id segment the
-      // gateway peel could split — this is the structural fix for the whole failure class, not just
-      // this one stream shape.
-      assertEquals(parsed.pathname, "/app/api/agentic/transcripts");
-      assertEquals(parsed.searchParams.get("stream"), stream, "the slash-bearing id round-trips intact as a query value");
-      // And the fetched bytes still render through the derive path.
-      const host = document.querySelector('[data-terminal="host"]');
-      assert((host?.textContent ?? "").includes("past session bytes"), "the past session rendered");
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-    } finally {
-      handle.dispose();
-    }
-  } finally {
-    restore();
-  }
-});
-
 // Engine-native SETTLED agent-history panel (issue #745/#747): the browser twin renders the run list
 // from /agent-instances and a selected run's turns from /agent-instances/{key}/history, keyed by the
 // agent-instance key — never a relay stream id. mount.js has no byte-drift guard, so this behaviour
@@ -317,7 +230,6 @@ test("agent-history panel renders the engine run list and a selected run's turns
       return ok(history);
     }
     if (url.includes("/agent-instances")) return ok(instances);
-    if (url.includes("/transcripts")) return ok({ sessions: [] });
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   });
   try {
@@ -387,7 +299,6 @@ test("agent-history tool call with an empty-string elementId renders no empty ()
     if (url.includes("/supply")) return ok(SUPPLY);
     if (/\/agent-instances\/[^/]+\/history/.test(url)) return ok(history);
     if (url.includes("/agent-instances")) return ok(instances);
-    if (url.includes("/transcripts")) return ok({ sessions: [] });
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   });
   try {
@@ -438,7 +349,7 @@ const FOCUS_HISTORY = {
   ],
 };
 
-function focusStub(opts: { correlations: unknown[]; transcripts?: unknown[]; replay?: unknown; seen?: string[] }) {
+function focusStub(opts: { correlations: unknown[]; seen?: string[] }) {
   return (url: string): Promise<unknown> => {
     opts.seen?.push(url);
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
@@ -447,11 +358,6 @@ function focusStub(opts: { correlations: unknown[]; transcripts?: unknown[]; rep
     if (url.includes("/agent-instances")) {
       const root = url.includes(`rootProcessInstanceKey=${PI_ROOT}`);
       return ok(root ? { items: [FOCUS_INSTANCE], page: { totalItems: 1 } } : { items: [], page: { totalItems: 0 } });
-    }
-    if (/[?&]stream=/.test(url)) return ok(opts.replay);
-    if (url.includes("/transcripts")) {
-      const mine = (opts.transcripts ?? []).filter((t) => url.includes(`processInstanceKey=${(t as { processInstanceKey: string }).processInstanceKey}`));
-      return ok({ items: mine, page: { totalItems: mine.length } });
     }
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   };
@@ -510,37 +416,30 @@ test("#948: the focus live-drills a job in a child the engine has no AgentInstan
   }
 });
 
-test("#948: every live child sharing the focused root is remembered, so parallel completions all replay", async () => {
-  // Two unlisted callActivity children run under the focused root; both finish before the next poll.
-  // The replay scan must still query the SECOND child (not just the one that was drilled into).
-  const seen: string[] = [];
-  const correlations: unknown[] = [
-    { jobKey: "ja", stream: "wk-a/ja", processInstanceKey: "pi-child-a", rootProcessInstanceKey: PI_ROOT },
-    { jobKey: "jb", stream: "wk-b/jb", processInstanceKey: "pi-child-b", rootProcessInstanceKey: PI_ROOT },
-  ];
-  const replay = {
-    stream: "wk-b/jb",
-    from: 0,
-    gap: false,
-    nextOffset: 1,
-    entries: [{ offset: 0, chunk: envChunk("message", { role: "assistant", text: "child b finished" }) }],
+test("#948: every live child sharing the focused root is remembered, so a later job of the second is followed", async () => {
+  // Two unlisted callActivity children run under the focused root. The focus drills into the first; the
+  // second's later job carries only its own process instance and must still match.
+  const state = {
+    correlations: [
+      { jobKey: "ja", stream: "wk-a/ja", processInstanceKey: "pi-child-a", rootProcessInstanceKey: PI_ROOT },
+      { jobKey: "jb", stream: "wk-b/jb", processInstanceKey: "pi-child-b", rootProcessInstanceKey: PI_ROOT },
+    ] as unknown[],
   };
-  const transcripts = [
-    { stream: "wk-b/jb", lifecycle: "ephemeral", status: "completed", createdAt: "2024-01-02T00:00:00Z", nextOffset: 1, byteLength: 10, chunkCount: 1, processInstanceKey: "pi-child-b" },
-  ];
-  const restore = installEnv(focusStub({ correlations, transcripts, replay, seen }));
+  const restore = installEnv(mutableFocusStub(state));
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
   try {
     const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
-    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, refreshMs: 5 });
+    const handle = mountCockpit(document.getElementById("root"), OPTS);
     try {
       await settle();
+      state.correlations = [];
+      await handle.refresh();
+      await settle();
+      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "idle");
+      state.correlations = [{ jobKey: "jc", stream: "wk-b/jc", processInstanceKey: "pi-child-b" }];
+      await handle.refresh();
+      await settle();
       assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "live");
-      correlations.length = 0; // both children complete before the next poll
-      for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 10));
-      assert(seen.some((u) => u.includes("processInstanceKey=pi-child-b")), "the second child's captures are scanned");
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-      assert((document.querySelector('[data-terminal="host"]')?.textContent ?? "").includes("child b finished"));
     } finally {
       handle.dispose();
     }
@@ -549,26 +448,18 @@ test("#948: every live child sharing the focused root is remembered, so parallel
   }
 });
 
-test("#833: with no live job, the process focus replays the newest captured transcript of that process", async () => {
-  const replay = {
-    stream: "wk-a/j9",
-    from: 0,
-    gap: false,
-    nextOffset: 1,
-    entries: [{ offset: 0, chunk: envChunk("message", { role: "assistant", text: "finished earlier" }) }],
-  };
-  const transcripts = [
-    { stream: "wk-a/j9", lifecycle: "ephemeral", status: "completed", createdAt: "2024-01-01T00:00:00Z", nextOffset: 1, byteLength: 10, chunkCount: 1, processInstanceKey: "pi-child" },
-  ];
-  const restore = installEnv(focusStub({ correlations: [], transcripts, replay }));
+test("#833: with no live job, the terminal is idle and the focused run's engine history is shown", async () => {
+  const seen: string[] = [];
+  const restore = installEnv(focusStub({ correlations: [], seen }));
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
   try {
     const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
     const handle = mountCockpit(document.getElementById("root"), OPTS);
     try {
       await settle();
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-      assert((document.querySelector('[data-terminal="host"]')?.textContent ?? "").includes("finished earlier"));
+      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "idle");
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("working on the focused process"));
+      assert(!seen.some((u) => u.includes("/transcripts")), "the retired transcript endpoints are never called");
     } finally {
       handle.dispose();
     }
@@ -613,38 +504,28 @@ test("#833: no focus route → no focus banner", async () => {
   }
 });
 
-// #834 review — a MUTABLE fetch stub: the supply correlations and per-tree transcripts can change
-// between polls, so a test can model a focused live job finishing and its session becoming a capture.
-function mutableFocusStub(state: { correlations: unknown[]; transcripts: unknown[]; replay?: unknown; roots?: string[] }) {
+// #834 review — a MUTABLE fetch stub: the supply correlations and engine history can change
+// between polls, so a test can model a focused live job finishing.
+function mutableFocusStub(state: { correlations: unknown[]; roots?: string[]; historyText?: string }) {
   return (url: string): Promise<unknown> => {
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
     if (url.includes("/supply")) return ok({ leaves: [], workers: [], correlations: state.correlations });
-    if (/\/agent-instances\/[^/?]+\/history/.test(url)) return ok(FOCUS_HISTORY);
+    if (/\/agent-instances\/[^/?]+\/history/.test(url)) {
+      const text = state.historyText ?? "working on the focused process";
+      return ok({ ...FOCUS_HISTORY, items: [{ ...FOCUS_HISTORY.items[0], content: [{ contentType: "TEXT", text }] }] });
+    }
     if (url.includes("/agent-instances")) {
       const root = (state.roots ?? [PI_ROOT]).some((r) => url.includes(`rootProcessInstanceKey=${r}`));
       return ok(root ? { items: [FOCUS_INSTANCE], page: { totalItems: 1 } } : { items: [], page: { totalItems: 0 } });
-    }
-    if (/[?&]stream=/.test(url)) return ok(state.replay);
-    if (url.includes("/transcripts")) {
-      const mine = state.transcripts.filter((t) => url.includes(`processInstanceKey=${(t as { processInstanceKey: string }).processInstanceKey}`));
-      return ok({ items: mine, page: { totalItems: mine.length } });
     }
     return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
   };
 }
 
-test("#834: when the auto-followed live job finishes, the focus falls back to the newest capture", async () => {
-  const replay = {
-    stream: "wk-a/j1",
-    from: 0,
-    gap: false,
-    nextOffset: 1,
-    entries: [{ offset: 0, chunk: envChunk("message", { role: "assistant", text: "captured after finish" }) }],
-  };
+test("#834: when the auto-followed live job finishes, the focused run's history is re-read with its last turns", async () => {
   const state = {
     correlations: [{ jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" }] as unknown[],
-    transcripts: [] as unknown[],
-    replay,
+    historyText: "still running",
   };
   const restore = installEnv(mutableFocusStub(state));
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
@@ -654,15 +535,48 @@ test("#834: when the auto-followed live job finishes, the focus falls back to th
     try {
       await settle();
       assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "live");
-      // The followed job finishes: its live correlation drops out and its session becomes a capture.
       state.correlations = [];
-      state.transcripts = [
-        { stream: "wk-a/j1", lifecycle: "ephemeral", status: "completed", createdAt: "2024-01-01T00:00:00Z", nextOffset: 1, byteLength: 10, chunkCount: 1, processInstanceKey: "pi-child" },
-      ];
+      state.historyText = "the final turn";
       await handle.refresh();
       await settle();
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-      assert((document.querySelector('[data-terminal="host"]')?.textContent ?? "").includes("captured after finish"), "the newest capture replays after the live job ends");
+      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "idle");
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("the final turn"));
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("a history read started before the followed job ended never lands over the re-read", async () => {
+  const state = {
+    correlations: [{ jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" }] as unknown[],
+    historyText: "still running",
+  };
+  const base = mutableFocusStub(state);
+  let releaseStale: (() => void) | undefined;
+  const restore = installEnv((url) => {
+    const res = base(url);
+    if (releaseStale !== undefined || !url.includes("/history")) return res;
+    return new Promise((resolve) => {
+      releaseStale = () => resolve(res);
+    });
+  });
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    const handle = mountCockpit(document.getElementById("root"), OPTS);
+    try {
+      await settle();
+      state.correlations = [];
+      state.historyText = "the final turn";
+      await handle.refresh();
+      await settle();
+      releaseStale?.();
+      await settle();
+      const shown = document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+      assert(shown.includes("the final turn"), `the re-read is shown (saw: ${shown})`);
     } finally {
       handle.dispose();
     }
@@ -674,8 +588,6 @@ test("#834: when the auto-followed live job finishes, the focus falls back to th
 test("#834: changing the focused process resets the terminal — it never keeps showing the old process's live stream", async () => {
   const state = {
     correlations: [{ jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" }] as unknown[],
-    transcripts: [] as unknown[],
-    replay: undefined as unknown,
   };
   const restore = installEnv(mutableFocusStub(state));
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
@@ -685,8 +597,8 @@ test("#834: changing the focused process resets the terminal — it never keeps 
     try {
       await settle();
       assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "live");
-      // Focus a DIFFERENT process with no live job and no capture: the terminal must reset to idle,
-      // not keep replaying process A's live stream.
+      // Focus a DIFFERENT process with no live job: the terminal must reset to idle,
+      // not keep showing process A's live stream.
       handle.focus("pi-other");
       await settle();
       assert((document.querySelector(".cockpit-focus")?.textContent ?? "").includes("pi-other"), "the banner names the new focus");
@@ -728,7 +640,7 @@ test("#834: a failed auto-opened history read is retried on a later poll", async
   // The history read fails on the FIRST attempt (ok:false → boundedJson throws), then succeeds. The
   // focus must not latch the run as shown on the failed read: a later poll re-fires it and lands the detail.
   let historyCalls = 0;
-  const state = { correlations: [] as unknown[], transcripts: [] as unknown[], replay: undefined as unknown };
+  const state = { correlations: [] as unknown[] };
   const base = mutableFocusStub(state);
   const restore = installEnv((url: string) => {
     if (/\/agent-instances\/[^/?]+\/history/.test(url)) {
@@ -798,7 +710,7 @@ test("#834: 'Show all' clears the focus route from the URL so a refresh does not
 });
 
 test("#834: switching the focused process clears the old focus's agent-history list immediately", async () => {
-  const state = { correlations: [] as unknown[], transcripts: [] as unknown[], replay: undefined as unknown };
+  const state = { correlations: [] as unknown[] };
   const restore = installEnv(mutableFocusStub(state));
   (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
   try {
@@ -819,54 +731,310 @@ test("#834: switching the focused process clears the old focus's agent-history l
   }
 });
 
-test("#834: a superseded focus's in-flight transcript scan does not block the new focus's scan", async () => {
-  // Park focus A's per-tree transcript scan on a never-settling fetch, then switch to B. With a shared
-  // scan lock, B would skip its scan until A's request settled (up to the 15s timeout); the lock must be
-  // scoped to the focus generation so B scans immediately and replays its own capture (#834).
-  let releaseA: () => void = () => {};
-  const aParked = new Promise<void>((r) => {
-    releaseA = r;
-  });
-  const bReplay = {
-    stream: "wk-b/j9",
-    from: 0,
-    gap: false,
-    nextOffset: 1,
-    entries: [{ offset: 0, chunk: envChunk("message", { role: "assistant", text: "B capture replays" }) }],
-  };
-  const state = { correlations: [] as unknown[], transcripts: [] as unknown[], replay: bReplay, roots: [] as string[] };
-  const base = mutableFocusStub(state);
-  const restore = installEnv(async (url: string) => {
-    if (url.includes("/transcripts") && url.includes(`processInstanceKey=${PI_ROOT}`)) {
-      await aParked; // focus A's scan hangs here until released
-      return { ok: true, status: 200, json: async () => ({ items: [], page: { totalItems: 0 } }) };
-    }
-    return base(url);
-  });
-  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+test("a worker's page lists that worker's engine runs as its job history; the main page lists every run", async () => {
+  const seen: string[] = [];
+  const restore = installEnv(focusStub({ correlations: [], seen }));
   try {
     const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
     const handle = mountCockpit(document.getElementById("root"), OPTS);
+    const loc = (globalThis as { location: { hash: string } }).location;
+    const win = (globalThis as { window: { Event: new (t: string) => unknown; dispatchEvent: (e: unknown) => void } }).window;
+    const listReads = () => seen.filter((u) => u.includes("/agent-instances")).map((u) => new URL(u).searchParams.get("instance"));
+    const panel = () => document.querySelector(".cockpit-agent-region")?.textContent ?? "";
     try {
       await settle();
-      // A is focused; its transcript scan is parked awaiting `aParked` and holds the scan lock.
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "idle");
-      // Switch to B, which HAS a capture: its scan must run despite A's lock still being held.
-      state.transcripts = [
-        { stream: "wk-b/j9", lifecycle: "ephemeral", status: "completed", createdAt: "2024-01-01T00:00:00Z", nextOffset: 1, byteLength: 10, chunkCount: 1, processInstanceKey: "pi-bee" },
-      ];
-      handle.focus("pi-bee");
+      assert(panel().includes("Past sessions"), panel());
+      loc.hash = "#/cockpit/worker/wk%2Fa";
+      win.dispatchEvent(new win.Event("hashchange"));
       await settle();
-      assertEquals(document.querySelector(".cockpit-terminal")?.getAttribute("data-terminal-mode"), "replay");
-      assert(
-        (document.querySelector('[data-terminal="host"]')?.textContent ?? "").includes("B capture replays"),
-        "the new focus replayed its capture even though the superseded focus's scan is still in flight",
-      );
+      assert(panel().includes("Job history"), panel());
+      loc.hash = "#/cockpit";
+      win.dispatchEvent(new win.Event("hashchange"));
+      await settle();
+      assert(panel().includes("Past sessions"), panel());
+      assertEquals(listReads(), [null, "wk/a", null]);
     } finally {
-      releaseA();
       handle.dispose();
     }
   } finally {
     restore();
   }
 });
+
+/** Set the cockpit's own hash and fire the hashchange a real navigation would. */
+function navigate(hash: string): void {
+  (globalThis as { location: { hash: string } }).location.hash = hash;
+  const win = (globalThis as { window: { Event: new (t: string) => unknown; dispatchEvent: (e: unknown) => void } }).window;
+  win.dispatchEvent(new win.Event("hashchange"));
+}
+
+for (const [name, to] of [
+  ["another worker", "#/cockpit/worker/wk-b"],
+  ["the main page", "#/cockpit"],
+] as const) {
+  test(`leaving a worker's page for ${name} drops its run list, open conversation and in-flight detail read`, async () => {
+    const base = focusStub({ correlations: [] });
+    let holdHistory = false;
+    let release: (() => void) | undefined;
+    const restore = installEnv((url) => {
+      const res = base(url);
+      if (holdHistory && url.includes("/history")) {
+        return new Promise((resolve) => {
+          release = () => resolve(res);
+        });
+      }
+      return res;
+    });
+    (globalThis as { location: { hash: string } }).location.hash = "#/cockpit/worker/wk-a";
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      const handle = mountCockpit(document.getElementById("root"), OPTS);
+      const detail = () => document.querySelector(".cockpit-agent-detail-region");
+      try {
+        await settle();
+        await handle.viewAgentHistory("ai-7");
+        await settle();
+        assertEquals(detail()?.childElementCount, 1, "worker A's conversation is open");
+        holdHistory = true;
+        void handle.viewAgentHistory("ai-7");
+        navigate(to);
+        assertEquals(detail()?.childElementCount, 0, "the conversation is gone at once");
+        assertEquals(document.querySelector(".cockpit-agent-region")?.childElementCount, 0, "so is the run list");
+        await settle();
+        release?.();
+        await settle();
+        assertEquals(detail()?.childElementCount, 0, "worker A's late read never renders on the new page");
+      } finally {
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("a stale history read right after the focused job ended is read again until the run is final", async () => {
+  const state = { correlations: [{ jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" }] as unknown[] };
+  const base = mutableFocusStub(state);
+  let served = { text: "still running", instance: FOCUS_INSTANCE as Record<string, unknown> };
+  let reads = 0;
+  const restore = installEnv((url) => {
+    if (!url.includes("/history")) return base(url);
+    reads++;
+    const items = [{ ...FOCUS_HISTORY.items[0], content: [{ contentType: "TEXT", text: served.text }] }];
+    const body = { ...FOCUS_HISTORY, generatedAt: `read-${reads}`, instance: served.instance, items };
+    return Promise.resolve({ ok: true, status: 200, json: async () => body });
+  });
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+    const poll = async () => {
+      mock.timers.tick(1000);
+      await handle.refresh();
+      await settle();
+    };
+    const turn = () => document.querySelector(".cockpit-agent-turn");
+    try {
+      await settle();
+      assertEquals(reads, 1);
+      await poll();
+      assertEquals(reads, 1, "a run whose job is still live is not re-read: the terminal shows it");
+
+      // The job ends, but the server still answers from the copy it shared before the last turns.
+      state.correlations = [];
+      await poll();
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("still running"));
+      const stale = turn();
+      const afterEnd = reads;
+      await settle();
+      assertEquals(reads, afterEnd, "re-reads follow the list refresh, they never chase each other");
+      await poll();
+      assertEquals(reads, afterEnd + 1, "one re-read per list refresh");
+      assert(turn() === stale, "an unchanged re-read keeps the rendered turns");
+
+      served = { text: "the final turn", instance: { ...FOCUS_INSTANCE, status: "COMPLETED", completionDate: "2024-01-01T01:00:00Z" } };
+      await poll();
+      assert((document.querySelector(".cockpit-agent-transcript")?.textContent ?? "").includes("the final turn"));
+      const settled = reads;
+      await poll();
+      assertEquals(reads, settled, "a final history is not read again");
+    } finally {
+      mock.timers.reset();
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});
+
+/** A cockpit whose one run finishes when the test says so; `held` keeps the matching history reads pending. */
+function finishingRunStub(state: { correlations: unknown[]; status: string; listed: string; text: string; readAt?: string; listedAt?: string; held?: string; release?: () => void }) {
+  return (url: string): Promise<unknown> => {
+    const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body });
+    if (url.includes("/supply")) return ok({ leaves: [], workers: [], correlations: state.correlations });
+    const key = /\/agent-instances\/([^/?]+)\/history/.exec(url)?.[1];
+    if (key !== undefined) {
+      const items = [{ ...FOCUS_HISTORY.items[0], agentInstanceKey: key, content: [{ contentType: "TEXT", text: `${key}: ${state.text}` }] }];
+      const res = ok({ ...FOCUS_HISTORY, agentInstanceKey: key, instance: { ...FOCUS_INSTANCE, agentInstanceKey: key, status: state.status, lastUpdatedDate: state.readAt }, items });
+      if (key !== state.held) return res;
+      return new Promise((resolve) => {
+        state.release = () => resolve(res);
+      });
+    }
+    const run = { ...FOCUS_INSTANCE, status: state.listed, lastUpdatedDate: state.listedAt };
+    const items = [run, { ...run, agentInstanceKey: "ai-8", creationDate: "2023-01-01T00:00:00Z" }];
+    return ok({ items, page: { totalItems: items.length } });
+  };
+}
+
+function clickRun(key: string): void {
+  const button = document.querySelector(`.cockpit-agent-select[data-agent-instance-key="${key}"]`) as unknown as { click(): void } | null;
+  assert(button != null, `run ${key} is listed`);
+  button?.click();
+}
+
+const LIVE_JOB = { jobKey: "j1", stream: "wk-a/j1", processInstanceKey: "pi-child" };
+for (const [name, hash, after] of [
+  // Each view learns that the run is over in its own way.
+  ["a focused run whose live job ended", `#/cockpit/process/${PI_ROOT}`, { correlations: [], listed: "THINKING" }],
+  ["a focused run that finished while a sibling job is live", `#/cockpit/process/${PI_ROOT}`, { correlations: [LIVE_JOB], listed: "COMPLETED" }],
+  ["a run on the main page", "#/cockpit", { correlations: [], listed: "COMPLETED" }],
+  ["a run on a worker's page", "#/cockpit/worker/wk-a", { correlations: [], listed: "COMPLETED" }],
+] as const) {
+  test(`${name}, opened by hand while it ran, is read again until its history is final`, async () => {
+    const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "still running" };
+    const seen: string[] = [];
+    const base = finishingRunStub(state);
+    const restore = installEnv((url) => {
+      if (url.includes("/history")) seen.push(url);
+      return base(url);
+    });
+    (globalThis as { location: { hash: string } }).location.hash = hash;
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+      const poll = async () => {
+        mock.timers.tick(1000);
+        await handle.refresh();
+        await settle();
+      };
+      const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+      try {
+        await settle();
+        clickRun("ai-8");
+        await settle();
+        assert(shown().includes("ai-8: still running"));
+        const whileRunning = seen.length;
+        await poll();
+        assertEquals(seen.length, whileRunning, "a running run is not re-read");
+
+        Object.assign(state, after);
+        await poll();
+        assert(shown().includes("ai-8: still running"), "the server still shares the copy from before the last turns");
+        Object.assign(state, { status: "COMPLETED", text: "the final turn" });
+        await poll();
+        assert(shown().includes("ai-8: the final turn"), "the picked run, not the newest one, shows its last turns");
+        const settled = seen.length;
+        await poll();
+        assertEquals(seen.length, settled, "a final history is not read again");
+      } finally {
+        mock.timers.reset();
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}
+
+test("re-reading the open run never replaces a newer selection that is still loading", async () => {
+  const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "a turn" };
+  const restore = installEnv(finishingRunStub(state));
+  (globalThis as { location: { hash: string } }).location.hash = `#/cockpit/process/${PI_ROOT}`;
+  try {
+    const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+    const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+    try {
+      await settle();
+      clickRun("ai-7");
+      await settle();
+      state.held = "ai-8";
+      clickRun("ai-8");
+      Object.assign(state, { correlations: [], listed: "COMPLETED" });
+      mock.timers.tick(1000);
+      await handle.refresh();
+      await settle();
+      state.release?.();
+      await settle();
+      assert(shown().includes("ai-8: a turn"), "the newer selection rendered");
+    } finally {
+      mock.timers.reset();
+      handle.dispose();
+    }
+  } finally {
+    restore();
+  }
+});
+
+for (const [name, hash] of [
+  ["the main page", "#/cockpit"],
+  ["a worker's page", "#/cockpit/worker/wk-a"],
+  ["a focused process", `#/cockpit/process/${PI_ROOT}`],
+] as const) {
+  test(`a run opened on ${name} is read again each time it parks, and not while it stays parked`, async () => {
+    const state: Parameters<typeof finishingRunStub>[0] = { correlations: [LIVE_JOB], status: "THINKING", listed: "THINKING", text: "still running" };
+    const seen: string[] = [];
+    const base = finishingRunStub(state);
+    const restore = installEnv((url) => {
+      if (url.includes("/history")) seen.push(url);
+      return base(url);
+    });
+    (globalThis as { location: { hash: string } }).location.hash = hash;
+    try {
+      const { mountCockpit } = await import("../../../pages/cockpit/mount.js");
+      mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      const handle = mountCockpit(document.getElementById("root"), { ...OPTS, agentHistoryRefreshMs: 1000, agentHistoryMaxMs: 1000 });
+      const poll = async () => {
+        mock.timers.tick(1000);
+        await handle.refresh();
+        await settle();
+      };
+      const shown = () => document.querySelector(".cockpit-agent-transcript")?.textContent ?? "";
+      try {
+        await settle();
+        clickRun("ai-8");
+        await settle();
+        for (const [turn, at] of [
+          ["the turn before the human task", "2024-03-01T00:00:00Z"],
+          ["the turn after the human task", "2024-03-02T00:00:00Z"],
+        ]) {
+          // The job ended and the process waits on a human: the run goes IDLE, never COMPLETED.
+          Object.assign(state, { correlations: [], listed: "IDLE", listedAt: at });
+          await poll();
+          assert(!shown().includes(turn), "the server still shares the copy from before the last turns");
+          Object.assign(state, { status: "IDLE", readAt: at, text: turn });
+          await poll();
+          assert(shown().includes(`ai-8: ${turn}`), "the parked run shows its last turns");
+          const parked = seen.length;
+          await poll();
+          await poll();
+          assertEquals(seen.length, parked, "a run that stays parked is not read again");
+          // The human answers and the same run resumes: what was read while it was parked was not final.
+          Object.assign(state, { correlations: [LIVE_JOB], listed: "THINKING" });
+          await poll();
+          assertEquals(seen.length, parked, "a resumed run is not read again while it works");
+        }
+      } finally {
+        mock.timers.reset();
+        handle.dispose();
+      }
+    } finally {
+      restore();
+    }
+  });
+}

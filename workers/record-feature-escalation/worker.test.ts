@@ -111,8 +111,8 @@ test("blank-question escalated: synthesises an ACCURATE reported-status reason, 
   assertEquals(app.stores.feature_escalations[0].question, out.question);
 });
 
-test("escalated with a question + summary + transcript: preserves ALL context, not just the question (#865 review)", async () => {
-  // The #865-review defect: an `escalated` result carrying a question, summary, and transcript persisted
+test("escalated with a question + summary: preserves ALL context, not just the question (#865 review)", async () => {
+  // The #865-review defect: an `escalated` result carrying a question and summary persisted
   // ONLY the question, leaving pollUserTasks without the supporting decision context.
   const rows = [{ feature_key: "owner/repo#9", status: "running" }];
   const app = fakeApp(rows);
@@ -124,14 +124,12 @@ test("escalated with a question + summary + transcript: preserves ALL context, n
         status: "escalated",
         question: "Should I target the epic base or main?",
         summary: "drafted the migration but the base is ambiguous",
-        transcriptUrl: "http://engine.example.com:3000/t?stream=job%3A777",
       },
     } as never,
     app,
   );
   assertEquals(out.question.startsWith("Should I target the epic base or main?"), true);
   assertEquals(out.question.includes('The agent\'s own summary: "drafted the migration but the base is ambiguous".'), true);
-  assertEquals(out.question.includes("Transcript: http://engine.example.com:3000/t?stream=job%3A777"), true);
   assertEquals(rows[0].status, "escalated");
   assertEquals(app.stores.feature_escalations[0].question, out.question);
 });
@@ -164,7 +162,7 @@ test("a retried job (same jobKey) reuses its audit row, never duplicating", asyn
 
 test("claimed-completion (off-vocabulary status) with no question: accurate reason, not the false no-result text (issue #865)", async () => {
   // The #865 defect reproduction: the agent reported `status: "completed"` with a summary but no PR.
-  // The synthesised reason must name the reported status + fold in the summary and transcript link —
+  // The synthesised reason must name the reported status + fold in the summary —
   // never the false "no status was reported" diagnosis.
   const rows = [{ feature_key: "owner/repo#41", status: "running" }];
   const app = fakeApp(rows);
@@ -175,7 +173,6 @@ test("claimed-completion (off-vocabulary status) with no question: accurate reas
         subjectKey: "owner/repo#41",
         status: "completed",
         summary: "implemented src/pin.rs and supporting changes",
-        transcriptUrl: "http://engine.example.com:3000/t?stream=job%3A215572",
       },
     } as never,
     app,
@@ -183,7 +180,6 @@ test("claimed-completion (off-vocabulary status) with no question: accurate reas
   assertEquals(out.question.includes('reported status "completed"'), true);
   assertEquals(out.question.includes("without a machine-readable result"), false);
   assertEquals(out.question.includes('The agent\'s own summary: "implemented src/pin.rs and supporting changes".'), true);
-  assertEquals(out.question.includes("Transcript: http://engine.example.com:3000/t?stream=job%3A215572"), true);
   assertEquals(rows[0].status, "escalated");
   assertEquals(app.stores.feature_escalations[0].question, out.question);
 });

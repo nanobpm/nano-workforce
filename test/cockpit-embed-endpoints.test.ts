@@ -1,5 +1,5 @@
 // Regression guard for issues #279 and #467: the cockpit renders empty when its default supply /
-// transcript endpoints don't resolve to the app's `/app/api/agentic/…` root.
+// history endpoints don't resolve to the app's `/app/api/agentic/…` root.
 //
 // The cockpit shell (embed.html / standalone.html) — and therefore mount.js — is served ONE DIRECTORY
 // DEEP under `/cockpit/` on every surface:
@@ -46,7 +46,7 @@ const STUDIO_MOUNT = "http://studio-host:8080/console/app-view/Workforce/cockpit
 
 for (const [name, endpoint] of [
   ["reportUrl", "app/api/agentic/supply"],
-  ["transcriptsUrl", "app/api/agentic/transcripts"],
+  ["agentInstancesUrl", "app/api/agentic/agent-instances"],
 ] as const) {
   test(`#467: default ${name} is module-anchored (relative to import.meta.url, not the document base)`, () => {
     const spec = defaultSpec(name);
@@ -82,12 +82,12 @@ for (const [name, endpoint] of [
   });
 }
 
-test("#279: embed.html forwards BOTH reportUrl and transcriptsUrl from the injected config", () => {
+test("#279: embed.html forwards BOTH reportUrl and agentInstancesUrl from the injected config", () => {
   // embed.html previously forwarded only reportUrl, so even if the console injected endpoint config
-  // the transcripts panel kept its default. Both must be forwarded.
+  // the history panel kept its default. Both must be forwarded.
   assert(
-    /transcriptsUrl:\s*cfg\.transcriptsUrl/.test(EMBED_HTML),
-    "embed.html must forward transcriptsUrl: cfg.transcriptsUrl so the injected config reaches the past-sessions panel (#279)",
+    /agentInstancesUrl:\s*cfg\.agentInstancesUrl/.test(EMBED_HTML),
+    "embed.html must forward agentInstancesUrl: cfg.agentInstancesUrl so the injected config reaches the past-sessions panel (#279)",
   );
   assert(
     /reportUrl:\s*cfg\.reportUrl/.test(EMBED_HTML),
@@ -100,7 +100,7 @@ test("#279: embed.html forwards BOTH reportUrl and transcriptsUrl from the injec
 // has no `/agentic` route (404) and whose app-view proxy refuses WS upgrades (501, ADR 0057 §3), so
 // the live terminal was permanently dead behind the console. The fix anchors it to import.meta.url
 // exactly like the HTTP endpoints, `../agentic` off `<appMount>/cockpit/mount.js`, then swaps the
-// scheme http→ws / https→wss. Unlike reportUrl/transcriptsUrl (inlined `.href`) it is BUILT from
+// scheme http→ws / https→wss. Unlike reportUrl/agentInstancesUrl (inlined `.href`) it is BUILT from
 // `new URL("<spec>", import.meta.url)` so the scheme can be swapped, so it is matched separately.
 
 // Pull the module-relative relay spec out of `new URL("<spec>", import.meta.url);` in defaultRelayUrl()

@@ -5,7 +5,7 @@ import type {
   AgentHistory as AgentHistoryReport,
   AgentInstanceList as AgentInstanceListReport,
 } from "../../../nano-generated/api-io.d.ts";
-import { agentHistoryView, agentSessionsView } from "./agent-history-view.ts";
+import { agentHistoryView, agentRunRevision, agentSessionsView, openHistoryOutdated } from "./agent-history-view.ts";
 
 const list = (items: AgentInstanceListReport["items"]): AgentInstanceListReport => ({
   items,
@@ -217,4 +217,42 @@ test("partial/filtered histories with no Bash results keep scope warnings withou
     assert.equal(v.compute?.summary, "partial history \u00b7 filtered history");
   }
   assert.equal(agentHistoryView(hist([])).compute, undefined);
+});
+
+test("openHistoryOutdated re-reads the open run only when its history may lack turns", () => {
+  const run = (status: string, extra: Partial<AgentInstanceListReport["items"][number]> = {}) => ({
+    agentInstanceKey: "ai-1",
+    status,
+    processInstanceKey: "pi-1",
+    lastUpdatedDate: "2024-01-01T00:00:00Z",
+    ...extra,
+  });
+  const outdated = (
+    listed: AgentInstanceListReport["items"][number] | undefined,
+    read: AgentInstanceListReport["items"][number],
+    jobEnded = false,
+  ) =>
+    openHistoryOutdated(agentSessionsView(list(listed === undefined ? [] : [listed])).sessions, {
+      agentInstanceKey: "ai-1",
+      final: read.status === "COMPLETED",
+      revision: agentRunRevision(read),
+      jobEnded,
+    });
+  const metrics = { inputTokens: 1, outputTokens: 1, modelCalls: 1, toolCalls: 0 };
+  for (const working of ["INITIALIZING", "TOOL_DISCOVERY", "THINKING", "TOOL_CALLING"]) {
+    assert.equal(outdated(run(working), run("IDLE")), false, `${working}: turns are still coming`);
+    assert.equal(outdated(run(working), run("THINKING"), true), true, `${working}: the list lags behind the ended job`);
+    // A status the cockpit does not know must not leave the history stale either.
+    for (const parked of ["IDLE", "UNKNOWN", "SOME_NEW_STATUS"]) {
+      assert.equal(outdated(run(parked), run(working)), true, `${working} -> ${parked}`);
+    }
+  }
+  for (const jobEnded of [false, true]) {
+    assert.equal(outdated(run("IDLE"), run("IDLE"), jobEnded), false, "still parked where it was read");
+    assert.equal(outdated(run("IDLE", { lastUpdatedDate: "2024-01-02T00:00:00Z" }), run("IDLE"), jobEnded), true, "resumed and parked again");
+    assert.equal(outdated(run("IDLE", { metrics }), run("IDLE"), jobEnded), true, "new metrics");
+    assert.equal(outdated(run("COMPLETED"), run("IDLE"), jobEnded), true, "the process ended");
+    assert.equal(outdated(undefined, run("IDLE"), jobEnded), true, "no longer in the bounded list");
+    assert.equal(outdated(run("IDLE"), run("COMPLETED"), jobEnded), false, "a final history");
+  }
 });

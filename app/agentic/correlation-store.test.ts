@@ -1,5 +1,5 @@
 // Unit tests for the durable worker-attribution store (app/agentic/correlation-store.ts, #485).
-//   - drift guard: migrations 078 + 086 reproduce AGENTIC_CORRELATION_SCHEMA_SQL's effective schema;
+//   - drift guard: migrations 078 + 086 + 314 reproduce AGENTIC_CORRELATION_SCHEMA_SQL's effective schema;
 //   - record/get/byStream round-trips, including the optional (nullable) engine-context columns;
 //   - byElementInstance read axis (#544) and its per-occupancy uniqueness;
 //   - upsert semantics (re-recording a jobKey is last-write-wins).
@@ -58,14 +58,17 @@ function effectiveSchema(db: DatabaseSync): string {
   return `COLUMNS\n${columns}\nINDEXES\n${indexes}`;
 }
 
-test("drift guard: migrations 078 + 086 reproduce AGENTIC_CORRELATION_SCHEMA_SQL's effective schema", async () => {
+test("drift guard: migrations 078 + 086 + 314 reproduce AGENTIC_CORRELATION_SCHEMA_SQL's effective schema", async () => {
   const migrationsDir = join(HERE, "..", "..", "db", "migrations");
   const base = await readFile(join(migrationsDir, "078_agentic_correlation.sql"), "utf8");
   const expand = await readFile(join(migrationsDir, "086_agentic_correlation_element_instance.sql"), "utf8");
 
+  const placed = await readFile(join(migrationsDir, "314_agentic_correlation_instance_placed.sql"), "utf8");
+
   const migrated = new DatabaseSync(":memory:");
   migrated.exec(base);
   migrated.exec(expand);
+  migrated.exec(placed);
 
   const canonical = new DatabaseSync(":memory:");
   canonical.exec(AGENTIC_CORRELATION_SCHEMA_SQL);
@@ -73,7 +76,7 @@ test("drift guard: migrations 078 + 086 reproduce AGENTIC_CORRELATION_SCHEMA_SQL
   assertEquals(
     effectiveSchema(migrated),
     effectiveSchema(canonical),
-    "migrations 078 + 086 drifted from AGENTIC_CORRELATION_SCHEMA_SQL",
+    "migrations 078 + 086 + 314 drifted from AGENTIC_CORRELATION_SCHEMA_SQL",
   );
   // The #544 column and its index are present in both paths.
   assert(effectiveSchema(canonical).includes("element_instance_key"), "canonical DDL has element_instance_key");
@@ -211,4 +214,44 @@ test("get is undefined for an unknown jobKey and byStream undefined for a non-jo
   assertEquals(store.get("nope"), undefined);
   assertEquals(store.byStream("worker-A"), undefined);
   assertEquals(store.get(""), undefined);
+});
+
+test("elementInstanceKeysByInstance: this worker's placed keys, distinct, newest first, bounded", () => {
+  const store = new AgenticCorrelationStore(memoryDb());
+  const add = (jobKey: string, minute: number, elementInstanceKey?: string, instance = "worker-A") =>
+    store.record({
+      jobKey,
+      stream: st(jobKey),
+      instance,
+      completedAt: `2026-08-23T00:0${minute}:00.000Z`,
+      ...(elementInstanceKey !== undefined ? { elementInstanceKey } : {}),
+    });
+  add("j1", 1, "ei-retried");
+  add("j2", 2, "ei-b");
+  add("j3", 3, "ei-retried"); // a retry of the same occupancy: listed once, at its newest completion
+  add("j4", 4); // placement never resolved
+  add("j5", 5, "");
+  add("j6", 6, "ei-b", "worker-B"); // another worker's newer run of the same occupancy must not hide it
+  add("j7", 2, "ei-tie"); // same completion time as j2: the job key breaks the tie
+  assertEquals(store.elementInstanceKeysByInstance("worker-A", 10), ["ei-retried", "ei-tie", "ei-b"]);
+  assertEquals(store.elementInstanceKeysByInstance("worker-A", 2), ["ei-retried", "ei-tie"]);
+  assertEquals(store.elementInstanceKeysByInstance("worker-B", 10), ["ei-b"]);
+  assertEquals(store.elementInstanceKeysByInstance("nobody", 10), []);
+  assertEquals(store.elementInstanceKeysByInstance("", 10), []);
+});
+
+test("elementInstanceKeysByInstance walks its index in order instead of loading and sorting the worker's history", () => {
+  const raw = memoryDb();
+  let plan: string[] = [];
+  const store = new AgenticCorrelationStore({
+    ...raw,
+    all: <T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] => {
+      plan = raw.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, params).map((r) => r.detail);
+      return raw.all<T>(sql, params);
+    },
+  });
+  store.elementInstanceKeysByInstance("worker-A", 200);
+  assert(plan.some((d) => d.includes("ix_agentic_correlation_instance_placed (instance=?")), plan.join("; "));
+  assert(plan.some((d) => d.includes("ix_agentic_correlation_element_instance (element_instance_key=?")), plan.join("; "));
+  assert(!plan.some((d) => d.includes("TEMP B-TREE") || d.startsWith("SCAN")), plan.join("; "));
 });

@@ -16,7 +16,6 @@
 // SQL — matching app/plan.ts and app/service.ts.
 
 import type { DataLayer, EngineClient } from "@nanobpm/urban";
-import { TRANSCRIPT_URL_BASE_VAR, transcriptUrlBaseFor } from "./agentic/transcript-url.ts";
 import { agentSlaForJobType, resolveAgentSla } from "./agentSla.ts";
 import {
   type AutoResolveEscalationsSource,
@@ -1408,11 +1407,6 @@ async function startFeatureSerialized(
     probePollEvery: readinessProbes ? (readiness.probePollEvery ?? null) : null,
     gateKey: readinessProbes ? `feature-readiness:${parsed.planKey}` : null,
     resolvedArtifacts: null,
-    // Stage 0 transcript correlation (#543): the transcript-endpoint base the `implement-task` agent
-    // worker appends its jobKey-scoped stream to, to emit a `transcriptUrl` output variable that
-    // links this feature run to its agent transcript in Nano Explorer (feature.bpmn `implement-task`
-    // ioMapping). Read down into the job via `=transcriptUrlBase`.
-    [TRANSCRIPT_URL_BASE_VAR]: transcriptUrlBaseFor(),
     // Host-git provisioning (c8ctl, issue #684): deliver the repository envelope so the
     // `senior:feature` implementation agent gets an ISOLATED throwaway clone instead of inheriting
     // the worker's launch dir (which, with several copilot workers on one host, means concurrent

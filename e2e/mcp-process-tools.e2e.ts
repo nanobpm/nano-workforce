@@ -263,11 +263,7 @@ describe("MCP process tools — message-started runs (issue #976)", () => {
       assert.equal(byName.get("featureKey"), JSON.stringify("owner/repo#1"));
       assert.equal(byName.get("baseBranch"), JSON.stringify("main"));
       assert.equal(byName.get("claimIssue"), JSON.stringify(true), "a single-issue run claims its issue");
-      const transcriptBase = byName.get("transcriptUrlBase");
-      assert.ok(
-        typeof transcriptBase === "string" && JSON.parse(transcriptBase) !== "",
-        "transcriptUrlBase seeded",
-      );
+      assert.equal(byName.has("transcriptUrlBase"), false, "the retired transcript-URL scheme seeds nothing");
     });
   });
 

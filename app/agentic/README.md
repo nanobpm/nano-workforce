@@ -62,9 +62,11 @@ The channel has three modes, selected by environment (see `main.ts`):
 
 ## Event-sourced transcripts (#251)
 
-The H3 transcript store (`db/migrations/024_agentic_transcript.sql`) is already **append-only and
-offset-keyed** — the log half of dsh's event-sourced-session pattern. The shared `@nanobpm/agentic/transcript` package (imported directly — the local fork was retired in #620) adds the
-derivation half:
+The app no longer stores transcripts (#755): the relay carries the live stream, and settled runs are
+read from the engine's agent history. The `agentic_transcript_*` tables of migration 024 are neither
+read nor written; a later release drops them. The shared `@nanobpm/agentic/transcript` package
+(imported directly — the local fork was retired in #620) supplies the live stream's grammar and
+derivation:
 
 - **Typed, merge-extensible event vocabulary** — `parseTranscriptEvent` is the **one** parser that
   classifies each stored chunk into a typed `TranscriptEvent` (`message` / `tool-call` / `tool-result`
@@ -76,9 +78,6 @@ derivation half:
   view in `cockpit/transcript-derive.ts`, and any future search / token-accounting / export consumer)
   is a **derivation** of the single log: "the log IS the state". `transcript-grammar.drift.test.ts`
   asserts exactly one parser (no consumer re-parses raw bytes).
-- **Replay-by-reseed / fork** — `transcript-fork.ts` seeds a **new** stream from an existing log up to
-  a chosen offset, so an exited session can be branched and replayed independently, offset-parity
-  preserved. Byte-replay and resume-from-offset (`transcript-read.ts`) are untouched.
 
 ## Job-ownership claims & authoritative reconnect resync (#713, #893)
 
