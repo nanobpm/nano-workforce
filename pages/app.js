@@ -14,6 +14,7 @@ export const THEMES = Object.freeze([
   { id: "classic", label: "Classic" },
   { id: "soft", label: "Soft", font: "Nunito:wght@400;600;700" },
   { id: "cartoon", label: "Cartoon", font: "Fredoka:wght@400;500;600;700" },
+  { id: "slate", label: "Slate" },
 ]);
 
 export const DEFAULT_THEME = "classic";

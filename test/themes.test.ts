@@ -11,13 +11,24 @@ async function themes() {
   return await import("../pages/app.js");
 }
 
-test("#840: the theme registry offers classic (default), soft and cartoon", async () => {
+test("the theme registry offers classic (default), soft, cartoon and slate", async () => {
   const { THEMES, DEFAULT_THEME } = await themes();
   assert.deepEqual(
     THEMES.map((t: { id: string }) => t.id),
-    ["classic", "soft", "cartoon"],
+    ["classic", "soft", "cartoon", "slate"],
   );
   assert.equal(DEFAULT_THEME, "classic");
+});
+
+test("Slate provides matching surface, text and accent tokens in both appearances", () => {
+  for (const mode of ["light", "dark"]) {
+    const selector = `[data-nwf-theme="slate"][data-appearance="${mode}"]`;
+    const block = css.split(selector)[1]?.split("}")[0];
+    assert.ok(block, selector);
+    for (const token of ["app", "panel", "text", "accent", "on-accent"]) {
+      assert.ok(block.includes(`--nano-${token}:`), `${mode}: ${token}`);
+    }
+  }
 });
 
 test("#840: every non-default theme in the registry has rules in app.css (no phantom theme)", async () => {

@@ -19,6 +19,49 @@
 }
 .nwf-theme-picker select { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 
+/* ══ SLATE — fine rules, aligned figures and a cool teal accent ══ */
+:root[data-nwf-theme="slate"]:not([data-appearance]),
+:root[data-nwf-theme="slate"][data-appearance="light"] {
+  color-scheme: light;
+  --nano-app: #f3f6f8 !important; --nano-panel: #ffffff !important; --nano-raised: #ffffff !important;
+  --nano-inset: #edf2f5 !important; --nano-hover: #e2f3f1 !important;
+  --nano-edge: #dce4e9 !important; --nano-edge-strong: #a2b3bf !important;
+  --nano-text: #172735 !important; --nano-text-muted: #455c6d !important; --nano-text-faint: #586e7d !important;
+  --nano-accent: #006e68 !important; --nano-accent-strong: #005751 !important; --nano-on-accent: #ffffff !important;
+}
+:root[data-nwf-theme="slate"][data-appearance="dark"] {
+  color-scheme: dark;
+  --nano-app: #0e151d !important; --nano-panel: #151f29 !important; --nano-raised: #1e2b37 !important;
+  --nano-inset: #101922 !important; --nano-hover: #203738 !important;
+  --nano-edge: #2a3947 !important; --nano-edge-strong: #546a7c !important;
+  --nano-text: #e7eef4 !important; --nano-text-muted: #b1c2d1 !important; --nano-text-faint: #93a8bc !important;
+  --nano-accent: #62d6c4 !important; --nano-accent-strong: #92e8dc !important; --nano-on-accent: #092925 !important;
+}
+:root[data-nwf-theme="slate"] body {
+  font-family: system-ui, sans-serif; font-variant-numeric: tabular-nums;
+}
+:root[data-nwf-theme="slate"] .pc-heading { letter-spacing: -.025em; font-weight: 650; }
+:root[data-nwf-theme="slate"] .pc-card { margin: .6rem 0; padding: .75rem .9rem; border-radius: 8px; }
+:root[data-nwf-theme="slate"] .pc-card h2 { margin-bottom: .5rem; letter-spacing: -.015em; }
+:root[data-nwf-theme="slate"] .pc-bar { gap: .35rem; margin-bottom: .75rem; padding-bottom: .5rem; }
+:root[data-nwf-theme="slate"] :is(.pc-btn, .pc-tab, .pc-nav-link, .pc-input, .pc-select, .nwf-theme-picker) {
+  border-radius: 5px;
+}
+:root[data-nwf-theme="slate"] :is(.pc-nav-link, .pc-tab).active {
+  color: var(--nano-accent-strong); background: var(--nano-hover); font-weight: 600;
+  box-shadow: inset 0 -2px var(--nano-accent);
+}
+:root[data-nwf-theme="slate"] table.pc-grid th {
+  font-size: .75rem; letter-spacing: .035em; background: var(--nano-inset);
+}
+/* Keep the runtime's roomy touch targets and mobile card layout. */
+@media (min-width: 800px) and (pointer: fine) {
+  :root[data-nwf-theme="slate"] :is(.pc-btn, .pc-tab, .pc-nav-link) {
+    padding: .3rem .65rem; font-size: .875rem;
+  }
+  :root[data-nwf-theme="slate"] table.pc-grid :is(th, td) { padding: .3rem .5rem; }
+}
+
 /* ══ SOFT — rounded, airy, gentle shadows; keeps light/dark ══════════════ */
 :root[data-nwf-theme="soft"] {
   --nwf-radius: 14px;
