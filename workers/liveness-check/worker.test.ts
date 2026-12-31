@@ -57,15 +57,22 @@ test("liveness-check: an OPEN PR publishes an empty prGone (dispatch proceeds)",
   assert.equal(updates.length, 0);
 });
 
-test("liveness-check: an unreadable/throwing state fails OPEN (never ends a live loop)", async () => {
+test("liveness-check: an unreadable/throwing state publishes prGone=unknown, distinct from OPEN (never ends a live loop)", async () => {
   const { app } = fakeApp([]);
-  assert.deepEqual(await makeHandler({ readPrState: async () => null })(job({ prKey: "o/r#1" }), app), { prGone: "" });
+  assert.deepEqual(await makeHandler({ readPrState: async () => null })(job({ prKey: "o/r#1" }), app), { prGone: "unknown" });
   const throwing = makeHandler({
     readPrState: async () => {
       throw new Error("down");
     },
   });
-  assert.deepEqual(await throwing(job({ prKey: "o/r#1" }), app), { prGone: "" });
+  assert.deepEqual(await throwing(job({ prKey: "o/r#1" }), app), { prGone: "unknown" });
+});
+
+test("liveness-check: a CLOSED read whose confirming re-read is unreadable publishes prGone=unknown", async () => {
+  const { app } = fakeApp([{ pr_key: "o/r#1", process_key: "PI-1", status: "converging" }]);
+  const reads = [st({ merged: false, state: "closed" }), null];
+  const handler = makeHandler({ readPrState: async () => reads.shift() ?? null });
+  assert.equal((await handler(job({ prKey: "o/r#1", repo: "o/r", prNumber: 1 }), app)).prGone, "unknown");
 });
 
 test("liveness-check: a superseded run still ends its own loop but never writes the new run's row", async () => {

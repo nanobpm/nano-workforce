@@ -930,7 +930,10 @@ start ─► wait: deps merged ─► arm merge ─► wait: mergeable ─┬─
   for it can never provision. Two guards keep such a job from raising an incident:
   - `pr.liveness-check` runs before every `senior:fix-ci` / `senior:rebase` dispatch, as it does before
     every convergence-loop agent (#1023): merged → `mark-merged`, closed → `MergeAbandoned`, open or
-    unreadable → dispatch.
+    unreadable (`prGone = "unknown"`) → dispatch. In the convergence loop the same task also confirms a
+    `converge-fix-ci` result that reports the PR merged (#2096): merged or closed ends the run, a
+    confirmed open PR continues to the round-cap guard, and an unreadable PR parks on the bounded review
+    wait, where the poller retires the run once it can read the merge.
   - The poller's `pollQueuedJobsOfFinishedPrs` pass covers a PR that merges or closes while the job is
     queued, in either loop. It ends the run through `retireTerminalReviewWait`, which cancels the
     instance and its job, even when the PR row is already terminal. A leased job is left alone (the lease
