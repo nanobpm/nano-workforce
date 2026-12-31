@@ -151,6 +151,7 @@ export function createAuthenticatedEngineClient(opts: EngineClientOptions): { cl
       env: sdkEnv(opts.env ?? process.env),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
     }),
+    resolveEngineTransport(opts.transport) === "rest",
   );
   const auth: EngineAuth = {
     strategy,
@@ -208,16 +209,23 @@ export function gatewayOnlyFetch(
  *  job's remaining retries (the nano-sdk contract). oca-js's `job.fail` sends the body verbatim, and
  *  the REST API treats an omitted `retries` as 0 — a transient handler failure would raise an
  *  incident at once instead of being redelivered. Restore the decrement on every worker's jobs: an
- *  explicit `retries` (e.g. urban's `0` for a BPMN error) is kept as-is. */
-export function decrementRetriesOnFail<C extends { createJobWorker: SdkClient["createJobWorker"] }>(client: C): C {
+ *  explicit `retries` (e.g. urban's `0` for a BPMN error) is kept as-is.
+ *
+ *  A retry-later failure carries `retryBackOff` and the job's undiminished retries (issue #2084). Unless
+ *  the transport is REST (`keepRetries`), it spends a retry too: were the back-off dropped on the way, the
+ *  job would otherwise run again at once, without end. */
+export function decrementRetriesOnFail<C extends { createJobWorker: SdkClient["createJobWorker"] }>(client: C, keepRetries = false): C {
   const original = client.createJobWorker.bind(client);
   const wrapped: SdkClient["createJobWorker"] = (config) =>
     original({
       ...config,
       jobHandler: (job) => {
         const fail = job.fail.bind(job);
-        job.fail = (reason) =>
-          fail(reason.retries === undefined ? { ...reason, retries: Math.max(0, (job.retries ?? 1) - 1) } : reason);
+        job.fail = (reason) => {
+          const spent = Math.max(0, (job.retries ?? 1) - 1);
+          if (reason.retries === undefined) return fail({ ...reason, retries: spent });
+          return fail(reason.retryBackOff && !keepRetries ? { ...reason, retries: Math.min(reason.retries, spent) } : reason);
+        };
         return config.jobHandler(job);
       },
     });

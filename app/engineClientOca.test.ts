@@ -8,7 +8,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CamundaClient } from "@camunda8/orchestration-cluster-api";
-import { BpmnError, createNanoSdkEngineClient } from "@nanobpm/urban";
+import { BpmnError, createNanoSdkEngineClient, RetryLaterError } from "@nanobpm/urban";
 import { assert, assertEquals } from "#test-assert";
 import { createAuthenticatedEngineClient, engineClientConfig, gatewayOnlyFetch, isNanoSdkClient, meteredEngineClientFactory, resolveEngineTransport, SDK_AUTH_KEYS } from "./engineAuth.ts";
 import {
@@ -319,6 +319,31 @@ test("urban's job adapter over the real oca-js client: completion variables, fai
     await engine.close();
     stub.close();
   }
+});
+
+test("a retry-later failure carries its back-off; off REST it spends a retry too (issue #2084)", async () => {
+  for (const [transport, retries] of [["rest", 3], ["auto", 2]] as const) {
+    const stub = await restJobStub(["adapter-later"]);
+    const engine = await createNanoSdkEngineClient({
+      restAddress: stub.rest,
+      retryBackOff: true,
+      createClient: meteredEngineClientFactory({ restAddress: stub.rest, transport, env: {} }),
+    });
+    try {
+      await engine.registerWorker("adapter-later", () => {
+        throw new RetryLaterError("not visible yet", { backoffMs: 10_000 });
+      });
+      const deadline = Date.now() + 10_000;
+      while (stub.calls.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      const failure = stub.calls[0]?.body as { retries?: number; retryBackOff?: number } | undefined;
+      assertEquals([failure?.retryBackOff, failure?.retries], [10_000, retries], transport);
+    } finally {
+      await engine.close();
+      stub.close();
+    }
+  }
+  // The flag is only effective when the boot path sets it.
+  assert(/retryBackOff: true/.test(readFileSync(join(ROOT, "main.ts"), "utf8")));
 });
 
 test("the boot client factory runs over urban's measuring fetch: a paged search reports responseBytes (#1536)", async () => {
