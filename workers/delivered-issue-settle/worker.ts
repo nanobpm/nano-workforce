@@ -2,12 +2,13 @@
 //
 // Entered after the scope classifier judged the delivery, and again after an operator answered the
 // `issue-open-after-delivery` escalation. An operator answer wins; otherwise a classifier "complete"
-// closes the issue with an evidence comment linking the PRs. Anything else records the escalation
+// closes the issue with an evidence comment linking the PRs, and so does a remainder whose every item has a
+// verified follow-up issue (#2111). Anything else records the escalation
 // question on the run and reports `issueSettled = false`, parking the run on the human task.
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import type { DeferredObserverDb } from "../../app/deferredFollowUp.ts";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, ledgerFollowUpRefs, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, parseRemainingItems, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs, uncoveredItemsNote, verifyRemainingItems } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -23,6 +24,8 @@ export interface SettleDeps {
   /** Issue #2028: the app DB whose Deferred row a close (or an observed-closed read) marks closed (absent in pure unit tests). */
   deferredDb?: DeferredObserverDb;
   recordQuestion: (question: string) => Promise<void>;
+  /** The follow-up issues the run's ledger recorded for the delivered PRs (none when absent). */
+  ledgerFollowUps?: (prUrls: readonly string[]) => readonly string[];
   /** Does the originating run incarnation still own the feature? A re-dispatched successor owns the
    *  remaining scope, so an automated (classifier) close is skipped once it lost ownership. */
   stillOwns: () => Promise<boolean>;
@@ -34,18 +37,18 @@ export interface SettleDeps {
 /** The settle step over injected seams (unit-testable). */
 export async function runDeliveredIssueSettle(
   deps: SettleDeps,
-  v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueOpenResolution?: string | null; issueOpenNote?: string | null },
+  v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueRemainingItems?: unknown; issueOpenResolution?: string | null; issueOpenNote?: string | null },
 ): Promise<Out> {
   const serialize = deps.serialize ?? (<T>(fn: () => Promise<T>) => fn());
   // The permanent-failure fallback runs INSIDE the same lock as the ownership check and the writes:
   // released first, a queued `startFeature` could re-seed the feature and this stale settlement would
   // then raise a human task it no longer owns.
   return serialize(async () => {
-    const action = decideSettle({ complete: v.issueDeliveryComplete, resolution: v.issueOpenResolution, note: v.issueOpenNote });
+    const action = decideSettle({ complete: v.issueDeliveryComplete, remainingItems: parseRemainingItems(v.issueRemainingItems), resolution: v.issueOpenResolution, note: v.issueOpenNote });
     // The ownership check runs OUTSIDE the failure fallback (a database error propagates and retries the
     // job, never becomes a human task), but inside the lock. Only an AUTOMATED settlement is fenced: an
     // operator's answer is a human decision on the issue itself. A superseded incarnation does nothing.
-    if (action.kind === "escalate" || (action.kind === "close" && action.by === "classifier")) {
+    if (action.kind === "escalate" || action.kind === "follow-ups" || (action.kind === "close" && action.by === "classifier")) {
       if (!(await deps.stillOwns())) return { issueSettled: true };
     }
     try {
@@ -80,9 +83,20 @@ async function settleUnderLock(deps: SettleDeps, v: Parameters<typeof runDeliver
     case "remaining":
       await noteRemainingScope(deps.rest, v.repo, v.issueNumber, prUrls, action.note, deps.deferredDb);
       return { issueSettled: true };
-    case "escalate":
-      await deps.recordQuestion(issueOpenAfterDeliveryQuestion(`${v.repo}#${v.issueNumber}`, prUrls));
+    case "follow-ups":
+    case "escalate": {
+      const issueKey = `${v.repo}#${v.issueNumber}`;
+      const { covered, uncovered } = await verifyRemainingItems(deps.rest, issueKey, prUrls, parseRemainingItems(v.issueRemainingItems), deps.ledgerFollowUps?.(prUrls) ?? []);
+      // `escalate` also covers an operator's "keep open" without a note: ask again, never close over it.
+      const allTracked = action.kind === "follow-ups" && uncovered.length === 0;
+      const stale = allTracked && (await deliveryPredatesReopen(deps.rest, v.repo, v.issueNumber, prUrls));
+      if (allTracked && !stale) {
+        await closeDeliveredIssue(deps.rest, v.repo, v.issueNumber, prUrls, v.issueDeliveryReason ?? null, "classifier", deps.deferredDb, covered);
+        return { issueSettled: true };
+      }
+      await deps.recordQuestion(`${issueOpenAfterDeliveryQuestion(issueKey, prUrls)}${stale ? " (It was reopened after this delivery merged.)" : ""}${uncoveredItemsNote(uncovered)}`);
       return { issueSettled: false };
+    }
   }
 }
 
@@ -119,7 +133,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
   // DB-only ownership check (incl. the claim match) inside the process-wide queue: never reads uncommitted state.
   const stillOwns = () => settleRunStillOwnsQueued(app.data, target.featureKey, target.runProcessKey, settleInstanceKey, settleClaim);
   const out = await runDeliveredIssueSettle(
-    { rest, deferredDb: app.data.source().db, recordQuestion, stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
+    { rest, deferredDb: app.data.source().db, recordQuestion, ledgerFollowUps: (prUrls) => ledgerFollowUpRefs(app.data.source().db, prUrls), stillOwns, serialize: (fn) => withFeatureLaunchLock(target.featureKey.toLowerCase(), fn) },
     { ...job.variables, repo: target.repo, issueNumber: target.issueNumber, deliveredPrs: target.deliveredPrs },
   );
   // Settled: the instance ends, so retire it from the per-poll user-task scan (the ledger row stays).

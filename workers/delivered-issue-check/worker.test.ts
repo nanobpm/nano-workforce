@@ -14,11 +14,12 @@ test("check worker: merged PR + open issue → issueOpenAfterDelivery with the P
   assert.deepEqual(await runDeliveredIssueCheck(rest("open", true), { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), {
     issueOpenAfterDelivery: true,
     deliveredPrs: "https://github.com/o/r/pull/9",
+    recordedFollowUps: "",
   });
 });
 
 test("check worker: closed issue or missing inputs → nothing to settle", async () => {
-  const no = { issueOpenAfterDelivery: false, deliveredPrs: "" };
+  const no = { issueOpenAfterDelivery: false, deliveredPrs: "", recordedFollowUps: "" };
   assert.deepEqual(await runDeliveredIssueCheck(rest("closed", true), { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), no);
   assert.deepEqual(await runDeliveredIssueCheck(rest("open", true), { repo: "o/r", issueNumber: 7, prKey: null }), no);
 });

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:nano="https://nanobpm.io/schema/shapes/1.0" id="Definitions_nano_workforce_issue_delivery_settle" targetNamespace="http://nanobpm.io/nano-workforce">
   <bpmn:process id="issue-delivery-settle" name="Settle an issue left open after its feature run delivered" isExecutable="true">
-    <bpmn:documentation>Issue #1511. Started by the poller once a single-issue feature run reconciles to merged. If the issue is still open, the scope classifier judges whether the merged PRs delivered its full scope: complete closes the issue with an evidence comment; otherwise the run raises one operator escalation (close it, or name the remaining scope).</bpmn:documentation>
+    <bpmn:documentation>Issue #1511. Started by the poller once a single-issue feature run reconciles to merged. If the issue is still open, the scope classifier judges whether the merged PRs delivered its full scope: complete closes the issue with an evidence comment, and so does a remainder whose every item has a filed follow-up issue (#2111); otherwise the run raises one operator escalation naming the untracked items (close it, or name the remaining scope).</bpmn:documentation>
     <bpmn:extensionElements>
       <zeebe:jobPriorityDefinition priority="=if is defined(priority) and priority != null then priority else 0" />
       <nano:shapes>
@@ -27,16 +27,23 @@
         <nano:shape id="DeliveredIssueCheckOut" name="Delivered-issue check — output">
           <nano:extend name="issueOpenAfterDelivery" type="boolean" />
           <nano:extend name="deliveredPrs" type="string" />
+          <nano:extend name="recordedFollowUps" type="string" />
         </nano:shape>
         <nano:shape id="IssueDeliveryClassifyIn" name="Issue-delivery classifier — input">
           <nano:extend name="repo" type="string" />
           <nano:extend name="issue" type="string" />
           <nano:extend name="issueNumber" type="integer" />
           <nano:extend name="deliveredPrs" type="string" />
+          <nano:extend name="recordedFollowUps" type="string" optional="true" />
+        </nano:shape>
+        <nano:shape id="IssueRemainingItem" name="Undelivered item and the follow-up issue that carries it">
+          <nano:extend name="item" type="string" />
+          <nano:extend name="followUp" type="string" optional="true" />
         </nano:shape>
         <nano:shape id="IssueDeliveryClassifyOut" name="Issue-delivery classifier — output">
           <nano:extend name="issueDeliveryComplete" type="boolean" />
           <nano:extend name="issueDeliveryReason" type="string" optional="true" />
+          <nano:reference name="issueRemainingItems" ref="IssueRemainingItem" list="true" optional="true" />
         </nano:shape>
         <nano:shape id="DeliveredIssueSettleIn" name="Delivered-issue settle — input">
           <nano:extend name="featureKey" type="string" />
@@ -47,6 +54,7 @@
           <nano:extend name="deliveredPrs" type="string" optional="true" />
           <nano:extend name="issueDeliveryComplete" type="boolean" optional="true" />
           <nano:extend name="issueDeliveryReason" type="string" optional="true" />
+          <nano:reference name="issueRemainingItems" ref="IssueRemainingItem" list="true" optional="true" />
           <nano:extend name="issueOpenResolution" type="string" optional="true" />
           <nano:extend name="issueOpenNote" type="string" optional="true" />
         </nano:shape>
@@ -97,6 +105,7 @@
           <zeebe:output source="=null" target="issueOpenNote" />
           <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
           <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
+          <zeebe:output source="=if is defined(issueRemainingItems) then issueRemainingItems else null" target="issueRemainingItems" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
         </zeebe:ioMapping>
       </bpmn:extensionElements>

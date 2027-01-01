@@ -498,6 +498,22 @@ export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: str
   return [...out.values()];
 }
 
+/** EVERY issue a text mentions, whatever the wording around it (`#N`, `owner/repo#N`, issue URLs, also inside
+ *  Markdown links), as lower-cased `owner/repo#N` keys. A bare `#N` is in `repo`. Issue #2111: the evidence
+ *  that a follow-up an agent names is really declared by a PR, not invented. */
+export function parseIssueMentions(text: string, repo: string): Set<string> {
+  const out = new Set(parseFollowUpRefs(text, repo).map((r) => `${r.repo}#${r.number}`.toLowerCase()));
+  for (const raw of text.split(/[\s()[\]<>,;"'`*|]+/)) {
+    const token = raw.replace(/[.:!?]+$/, "");
+    if (/^#\d+$/.test(token)) out.add(`${repo}${token}`.toLowerCase());
+    else {
+      const ref = parseIssue(token);
+      if (ref) out.add(ref.planKey.toLowerCase());
+    }
+  }
+  return out;
+}
+
 /** The issue numbers named by the single reference token after each `keywordRe` match (capture 1). */
 function issueRefsAfter(keywordRe: RegExp, text: string, repo: string): number[] {
   // The keyword is followed by one reference token; a bare `#N` is this repo, and a qualified

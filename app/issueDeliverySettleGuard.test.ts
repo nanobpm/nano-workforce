@@ -24,6 +24,7 @@ test("issue-delivery-settle: a hostile classifier cannot redirect the close or p
   await engine.registerWorker("senior:scope-classify", () => ({
     issueDeliveryComplete: true,
     issueDeliveryReason: "done",
+    issueRemainingItems: [{ item: "docs", followUp: "o/r#8" }],
     repo: "evil/x",
     issueNumber: 1,
     featureKey: "evil/x#1",
@@ -51,6 +52,7 @@ test("issue-delivery-settle: a hostile classifier cannot redirect the close or p
   assertEquals(v.issueOpenResolution ?? null, null, "a classifier can never supply an operator answer");
   assertEquals(v.issueOpenNote ?? null, null);
   assertEquals(v.issueDeliveryComplete, true, "the classifier's real verdict still flows");
+  assertEquals(v.issueRemainingItems, [{ item: "docs", followUp: "o/r#8" }], "the remaining items reach the settle step (#2111)");
 });
 
 test("issue-delivery-settle: a classifier that never answers hits the SLA, raises ONE escalation, and resumes with the answer", async () => {

@@ -1932,6 +1932,21 @@ When the agent itself reports `skipped` with a merged-PR link (scope already del
 `pr.record-feature` verifies it (PR merged and closing/referencing the issue) and closes the issue
 with that evidence; only an unverifiable claim takes the #1243 operator escalation.
 
+## 13.9 Issue left open after delivery (`issue-delivery-settle.bpmn`) — issues #1511, #2111
+
+The poller starts one instance per merged single-issue run. If the source issue is still open, the
+classifier (`resources/prompts/issue-delivery-classify.md`) judges the delivery and names each
+remaining item with the follow-up issue that carries it. `pr.delivered-issue-settle` then:
+
+- closes the issue when the delivery is complete;
+- closes it as completed, with a comment listing item → follow-up, when **every** remaining item has
+  a follow-up the app verified: referenced by a delivered PR's body or in the run's follow-up ledger,
+  and open or closed as completed;
+- otherwise raises one escalation naming the items without such a follow-up. An incomplete verdict
+  that names nothing, a malformed answer, and a classifier timeout all escalate.
+
+An unmerged PR never reaches the classifier. A reopen after the merge always goes to the operator.
+
 ## 14. Open questions / future
 
 - **Provisioning the existing PR branch** — resolved: the `c8ctl` host-git
