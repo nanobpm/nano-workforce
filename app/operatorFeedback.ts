@@ -34,7 +34,7 @@
 import { isAckThread } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
-import { markdownRefText } from "./markdownRefs.ts";
+import { markdownRefText, trimChars } from "./markdownRefs.ts";
 
 /** The ONE agent-facing issue-read command: reads the body AND every comment. Plain `gh issue view`
  *  prints only a comment count, which is how operator comments were silently dropped (#985); and
@@ -480,27 +480,21 @@ const FOLLOW_UP_TRACKER = `(?<![^\\W_]_{0,3})(?:${FOLLOW_UP_TRACKER_KEYWORDS.map
 const FOLLOW_UP_TRACKER_RE = new RegExp(`${FOLLOW_UP_TRACKER}\\s*(\\S+)`, "gi");
 const FOLLOW_UP_LABEL_RE = new RegExp(FOLLOW_UP_TRACKER, "i");
 
+/** An `owner/repo` of plain name characters only (`parseIssue` lets any but a slash through). */
+const REPO_SLUG = /^[\w.-]+\/[\w.-]+$/;
+
 /** A PR text as plain reference tokens (`markdownRefText`): a link to an issue reads as its destination, keeping
  *  a tracker keyword from its label (`[Follow-up: x](url)`); a link to anything else is no reference.
  *  Emphasis markers stay: deleting one would join its neighbours (`#2*0` into `#20`), so `issueRefOf` trims them
- *  off a whole token instead. */
+ *  off a whole token instead. A destination is one opaque reference, written in its canonical form so that the
+ *  readers can neither trim it nor find a second reference in its query or fragment. */
 function unwrapMarkdownRefs(markdown: string): string {
   return markdownRefText(markdown, (href, label) => {
-    // The lexer reads the closing markers of an emphasised bare URL (`**https://…/20**`) as part of it.
-    const dest = href === label ? trimChars(href, "", "*_") : href;
-    if (!parseIssue(dest)) return null;
+    const ref = parseIssue(href);
+    if (!ref || !REPO_SLUG.test(ref.repo)) return null;
     const keyword = label.match(FOLLOW_UP_LABEL_RE);
-    return ` ${keyword ? `${keyword[0]} ` : ""}${dest} `;
+    return ` ${keyword ? `${keyword[0]} ` : ""}${ref.url} `;
   });
-}
-
-/** `s` without the characters of `start` at its front and of `end` at its back (a loop: `/[*_]+$/` is quadratic). */
-function trimChars(s: string, start: string, end: string): string {
-  let from = 0;
-  let to = s.length;
-  while (from < to && start.includes(s[from])) from++;
-  while (to > from && end.includes(s[to - 1])) to--;
-  return s.slice(from, to);
 }
 
 /** The issue a whole token names (`#N` in `repo`, `owner/repo#N`, an issue URL), or null. Emphasis markers and
@@ -509,7 +503,7 @@ function issueRefOf(raw: string, repo: string): { repo: string; number: number }
   const token = trimChars(raw, "*_", "*_.,;:!?)");
   if (/^#\d+$/.test(token)) return { repo, number: Number(token.slice(1)) };
   const ref = parseIssue(token);
-  return ref && /^[\w.-]+\/[\w.-]+$/.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
+  return ref && REPO_SLUG.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
 }
 
 /** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo

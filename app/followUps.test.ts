@@ -378,6 +378,44 @@ test("#2112 review: an emphasis delimiter never joins its neighbours into a refe
   for (const body of ["Follow*-up: #20", "Fol*low-up: #20", "my_follow-up: #20"]) assertEquals(parseFollowUpRefs(body, "o/r"), [], body);
 });
 
+test("#2112 review: an explicit link destination is one opaque reference, whatever its label, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  // [destination, references]: nothing is trimmed off an explicit destination or read out of its suffix.
+  const cases: Array<[string, string[]]> = [
+    [url, ["o/x#20"]],
+    [`${url}**`, []],
+    [`${url}_`, []],
+    [`${url}.`, []],
+    [`**${url}`, []],
+    ["o/x#20**", []],
+    ["**o/x#20", []],
+    ["https://github.com/_o/x/issues/20", ["_o/x#20"]],
+    ["https://github.com/o,o/x/issues/20", []],
+    [`${url}?q=**`, ["o/x#20"]],
+    [`${url}?q=,o/r#21`, ["o/x#20"]],
+    [`${url}?q=,#21`, ["o/x#20"]],
+    [`${url}#x,o/r#21`, ["o/x#20"]],
+    [`${url}/;o/r#21`, ["o/x#20"]],
+  ];
+  for (const [dest, want] of cases) {
+    const links = [`<a href="${dest}">${dest}</a>`, `<a href="${dest}">docs</a>`, `[${dest}](<${dest}>)`, `[docs](<${dest}>)`, `[${dest}][t]\n\n[t]: <${dest}>`];
+    if (dest.startsWith("https:")) links.push(`<${dest}>`);
+    for (const link of links) {
+      const tracked = `Follow-up: ${link}`;
+      for (const body of [tracked, ...(link.includes("\n") ? [] : [`Follow-up: **${link}**`]), ...(link.startsWith("<a") ? [`<div>\n${tracked}\n</div>`] : [])]) {
+        assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), want, body);
+        assertEquals([...parseIssueMentions(body, "o/r")], want, body);
+      }
+    }
+  }
+  // A bare URL ends where GFM ends it: before its trailing emphasis and punctuation.
+  for (const text of [`**${url}**`, `_${url}_`, `**${url}.**`, `***${url}***,`, `**${url}?q=,o/r#21**`]) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), ["o/x#20"], body);
+    assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], body);
+  }
+});
+
 test("#2112 review: reading references stays fast on malformed link floods", () => {
   for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`", "*", "_", "*.", "._"]) {
     const start = Date.now();

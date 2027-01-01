@@ -10,11 +10,27 @@ export const nl = (s: string): string => s.replace(/[^\n]/g, "");
 /** A token's child tokens, when its kind has any. */
 export const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
 
+/** `s` without the characters of `start` at its front and of `end` at its back (a loop: `/[*_]+$/` is quadratic). */
+export function trimChars(s: string, start: string, end: string): string {
+  let from = 0;
+  let to = s.length;
+  while (from < to && start.includes(s[from])) from++;
+  while (to > from && end.includes(s[to - 1])) to--;
+  return s.slice(from, to);
+}
+
 /** Lex `raw` as inline Markdown, with the document's reference definitions. */
 export function relexInline(raw: string, links: Links, options: MarkedOptions = { gfm: true }): MdToken[] {
   const lexer = new marked.Lexer(options);
   Object.assign(lexer.tokens.links, links);
   return lexer.inlineTokens(raw);
+}
+
+/** Where a link token points. An explicit destination is taken as written. A bare URL (its source is its whole
+ *  text) ends before trailing emphasis and punctuation, as GFM has it: the lexer leaves those in. */
+function linkDest(t: MdToken): string {
+  const href = t.type === "link" ? (t.href ?? "") : "";
+  return t.type === "link" && t.raw === t.text ? trimChars(href, "", "?!.,:*_~'\"") : href;
 }
 
 /** Stands in for dropped text. It is no reference, so it also ends a tracker line's reference list. */
@@ -135,7 +151,7 @@ export function markdownRefText(markdown: string, linkText: (dest: string, label
   const inline = (tokens: readonly MdToken[], out: RefText): void => {
     for (const t of tokens) {
       const children = kids(t);
-      if (t.type === "link") out.emit(`${link(t.href ?? "", t.text ?? "")}${nl(t.raw)}`, t.raw);
+      if (t.type === "link") out.emit(`${link(linkDest(t), t.text ?? "")}${nl(t.raw)}`, t.raw);
       else if (t.type === "image") out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
       else if (t.type === "del") {
         out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
