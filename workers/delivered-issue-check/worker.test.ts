@@ -14,11 +14,26 @@ test("check worker: merged PR + open issue → issueOpenAfterDelivery with the P
   assert.deepEqual(await runDeliveredIssueCheck(rest("open", true), { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), {
     issueOpenAfterDelivery: true,
     deliveredPrs: "https://github.com/o/r/pull/9",
+    recordedFollowUps: "",
+    "io.nanobpm.agentTask.task.repos": ["o/r"],
   });
 });
 
+test("#2112 review: the classifier's gh scope covers the repos of recorded and declared follow-ups, not every repo a PR mentions", async () => {
+  const body = "Follow-up: other/declared#3\nFollow-up: [release issue](https://github.com/linked/release/issues/22)\nAlso [docs](https://github.com/upstream/docs/issues/8).\nThe rest is in [this issue](https://github.com/o/prose/issues/4). Works around upstream/lib#5. See #6.";
+  const withBody: Rest = async (_m, path) => (path.includes("/pulls/") ? { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z", body } : { state: "open" });
+  const db = { run: () => {}, all: <T>(sql: string): T[] => (sql.includes("FROM followups") ? [{ issue_ref: "Else/Ledger#22" }, { issue_ref: "O/R#23" }] as T[] : []) };
+  const out = await runDeliveredIssueCheck(withBody, { repo: "o/r", issueNumber: 7, prKey: "o/code#9" }, db);
+  assert.deepEqual(out["io.nanobpm.agentTask.task.repos"], ["o/r", "o/code", "Else/Ledger", "other/declared", "linked/release", "o/prose"]);
+});
+
+test("#2112 review: an undecodable GitHub body is an unreadable response (retry)", async () => {
+  const broken: Rest = async () => JSON.parse('{"state":"op');
+  await assert.rejects(runDeliveredIssueCheck(broken, { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), DeliveredIssueUnreadableError);
+});
+
 test("check worker: closed issue or missing inputs → nothing to settle", async () => {
-  const no = { issueOpenAfterDelivery: false, deliveredPrs: "" };
+  const no = { issueOpenAfterDelivery: false, deliveredPrs: "", recordedFollowUps: "" };
   assert.deepEqual(await runDeliveredIssueCheck(rest("closed", true), { repo: "o/r", issueNumber: 7, prKey: "o/r#9" }), no);
   assert.deepEqual(await runDeliveredIssueCheck(rest("open", true), { repo: "o/r", issueNumber: 7, prKey: null }), no);
 });

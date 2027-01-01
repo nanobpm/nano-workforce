@@ -6,7 +6,7 @@
 // and the run escalates otherwise — instead of leaving every readiness gate on that issue wedged.
 import type { AppJobHandler } from "@nanobpm/urban";
 import type { DeferredObserverDb } from "../../app/deferredFollowUp.ts";
-import { checkDeliveredIssue, DeliveredIssueUnreadableError, markIssueSettleDone, recordIssueSettleInstance } from "../../app/deliveredIssue.ts";
+import { checkDeliveredIssue, DeliveredIssueUnreadableError, ledgerFollowUpRefs, markIssueSettleDone, readableRest, recordIssueSettleInstance, SETTLE_SCOPE_REPOS_VAR, settleScopeRepos } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { githubRest } from "../../app/github.ts";
 import { classifyGithubError, retryingGithubWorker } from "../../app/githubTransient.ts";
@@ -17,10 +17,18 @@ type Out = WorkerOutputs["pr.delivered-issue-check"];
 
 /** The check over an injected REST seam (unit-testable). */
 export async function runDeliveredIssueCheck(rest: Rest, v: { repo?: string | null; issueNumber?: number | null; prKey?: string | null }, deferredDb?: DeferredObserverDb): Promise<Out> {
-  const no: Out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
+  const no: Out = { issueOpenAfterDelivery: false, deliveredPrs: "", recordedFollowUps: "" };
   if (!v.repo || !v.issueNumber || !v.prKey) return no;
-  const r = await checkDeliveredIssue(rest, v.repo, v.issueNumber, [v.prKey], deferredDb);
-  return r.state === "open-after-delivery" ? { issueOpenAfterDelivery: true, deliveredPrs: r.prUrls.join("\n") } : no;
+  const r = await checkDeliveredIssue(readableRest(rest), v.repo, v.issueNumber, [v.prKey], deferredDb);
+  if (r.state !== "open-after-delivery") return no;
+  const recorded = deferredDb ? ledgerFollowUpRefs(deferredDb, r.prUrls) : [];
+  return {
+    issueOpenAfterDelivery: true,
+    deliveredPrs: r.prUrls.join("\n"),
+    recordedFollowUps: recorded.join("\n"),
+    // Widens the start-time scope: a follow-up in another repo is unreadable to the classifier otherwise.
+    [SETTLE_SCOPE_REPOS_VAR]: settleScopeRepos(v.repo, v.prKey, [...recorded, ...r.followUpRefs]),
+  };
 }
 
 /** The repos whose issue/PR APIs the check reads: the issue's repo and the delivered PR's repo. */
@@ -70,7 +78,7 @@ const handler: AppJobHandler<In, Out> = async (job, app) => {
     // settlement for good, since the settle row already excludes this incarnation from future polls.
     const failure = await settleReadFailure(rest, job.variables, err);
     app.log.warn("delivered-issue-check: permanent GitHub read failure — nothing to settle", { featureKey: job.variables.featureKey, detail: failure.detail });
-    out = { issueOpenAfterDelivery: false, deliveredPrs: "" };
+    out = { issueOpenAfterDelivery: false, deliveredPrs: "", recordedFollowUps: "" };
   }
   // Nothing to settle: the instance ends here, so retire it from the per-poll user-task scan.
   if (!out.issueOpenAfterDelivery) await markIssueSettleDone(app.data, instanceKey);

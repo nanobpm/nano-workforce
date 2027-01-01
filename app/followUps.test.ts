@@ -44,7 +44,7 @@ import { recordPriorRunPr } from "./followUpPolicy.ts";
 import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { snapshotPriorEpicMembership } from "./feature.ts";
 import { plans } from "./plan.ts";
-import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
+import { FOLLOW_UP_TRACKER_KEYWORDS, parseIssueMentions } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { openRolledBackTx } from "../test/rollbackTx.ts";
@@ -213,6 +213,303 @@ test("#1259 parseFollowUpRefs: Deferred-to / Tracked-in / Follow-up, bare and cr
     parseFollowUpRefs(text, "o/r").map((r) => `${r.repo}#${r.number}`),
     ["o/r#12", "other/repo#3", "o/r#14", "o/r#15", "o/r#16"],
   );
+});
+
+test("#2112 review: parseFollowUpRefs reads references written as Markdown links, autolinks or emphasised", () => {
+  const url = "https://github.com/other/release/issues/22";
+  const cases: Array<[string, string[]]> = [
+    [`Follow-up: [release issue](${url})`, ["other/release#22"]],
+    [`Follow-up: [a, b and [c]](${url} "the title"), [x](<https://github.com/o/r/issues/4>) and #5`, ["other/release#22", "o/r#4", "o/r#5"]],
+    // The destination is the reference, whatever the label says.
+    [`Tracked-in: [#9](${url}#issuecomment-1).`, ["other/release#22"]],
+    [`[Follow-up: release issue](${url})`, ["other/release#22"]],
+    [`Deferred-to: <${url}>`, ["other/release#22"]],
+    [`- **Follow-up:** [release](${url})`, ["other/release#22"]],
+    ["**Follow-up**: **#3**, _#4_", ["o/r#3", "o/r#4"]],
+    ["_Follow-up:_ #3", ["o/r#3"]],
+    ["**Follow-up:**o/x#3", ["o/x#3"]],
+    ["Follow-up: o/my__repo_#3, o/_x#4", ["o/my__repo_#3", "o/_x#4"]],
+    // Not a tracked issue: no issue destination, or a link outside a tracker line.
+    ["Follow-up: [#9](https://github.com/other/release/pull/9)", []],
+    ["Follow-up: [#9](https://example.com/other/release/issues/9)", []],
+    [`See [release issue](${url}).`, []],
+  ];
+  for (const [text, want] of cases) {
+    assertEquals(
+      parseFollowUpRefs(text, "o/r").map((r) => `${r.repo}#${r.number}`),
+      want,
+      text,
+    );
+  }
+});
+
+test("#2112 review: a link label, alt text or struck-out text never yields a reference, in either reader", () => {
+  const url = "https://github.com/other/release/issues/22";
+  const dest = ["other/release#22"];
+  // [text, tracker references after `Follow-up: `, mentions]
+  const cases: Array<[string, string[], string[]]> = [
+    [`[#20](${url})`, dest, dest],
+    [`[o/r#20](${url} "see #21")`, dest, dest],
+    [`[see [[#20]] now](${url})`, dest, dest],
+    [`[https://github.com/o/r/issues/20](${url})`, dest, dest],
+    [`[**#20**](${url})`, dest, dest],
+    [`[![#20](https://example.com/i.png)](${url})`, dest, dest],
+    [`<a href="${url}" title="#21">#20</a>`, dest, dest],
+    [`[#20][t]\n\n[t]: ${url} "#21"`, dest, dest],
+    [`[#20]\n\n[#20]: ${url}`, dest, dest],
+    // Destinations that are no issue: the label still does not count, nor does a page fragment.
+    ["[#20](https://example.com/x)", [], []],
+    ["[#20](https://example.com/a_(b_(c)))", [], []],
+    ["[#20](https://github.com/o/r/pull/20)", [], []],
+    ["[x](#20)", [], []],
+    ["[#20](/docs 'a ) #21')", [], []],
+    ["[#20][t]\n\n[t]: https://example.com/x", [], []],
+    ["![#20](https://example.com/i.png)", [], []],
+    ["<img alt=\"#20\" src=\"https://example.com/i.png\">", [], []],
+    ["<a href='https://example.com/x'>#20</a>", [], []],
+    ["~~#20~~", [], []],
+    // A raw HTML strike-out is one too, until its own closing tag.
+    ["<del>#20</del>", [], []],
+    ["<s>#20</s>", [], []],
+    ["<STRIKE class=\"x\">#20</STRIKE>", [], []],
+    [`<del><a href="${url}">docs</a></del>`, [], []],
+    [`<del><a href="${url}">docs</del> #20</a>`, [], []],
+    [`<del>[docs](${url}) ${url}</del>`, [], []],
+    ["<del>see\n\n#20</del>", [], []],
+    ["<del>see\n\n- #20\n\n| a |\n| --- |\n| #20 |\n\n<div>\n#20\n</div>\n\n</del>\n\n#21", [], ["o/r#21"]],
+    ["<del>x <del>y</del> #20</del> #21", [], ["o/r#21"]],
+    ["<del>x <s>y</del> #20</s> #21", [], ["o/r#21"]],
+    ["<del>x</s> #20</del> #21", [], ["o/r#21"]],
+    ["<del>see #20\n\n#21", [], []],
+    [`[<del>docs](${url}) #20`, dest, dest],
+    ["<del>~~x~~ #20</del> #21", [], ["o/r#21"]],
+    ["~~<del>x~~ #20</del> #21", [], ["o/r#21"]],
+    ["~~x</del> #20~~ #21", [], ["o/r#21"]],
+    ["<del>#20</del> #21", [], ["o/r#21"]],
+    ["#20</del>, #21", ["o/r#20", "o/r#21"], ["o/r#20", "o/r#21"]],
+    // Quoted tags neither open nor close one.
+    ["#20 `<del>` <!-- <del> --> #21", ["o/r#20"], ["o/r#20", "o/r#21"]],
+    ["<del>x `</del>` <!-- </del> --> #20</del> #21", [], ["o/r#21"]],
+    // An attribute's value is opaque: only the first real `href` is the destination.
+    [`<a href="https://example.com" title="see href='${url}'">docs</a>`, [], []],
+    [`<a title="see href='${url}' now" href="https://example.com">docs</a>`, [], []],
+    [`<a title='see href="${url}"' href='https://example.com'>docs</a>`, [], []],
+    [`<a title="see href=${url} now" href=https://example.com>docs</a>`, [], []],
+    [`<a title="see href='${url}'">docs</a>`, [], []],
+    [`<a data-href="${url}" href="https://example.com">docs</a>`, [], []],
+    [`<a href="https://example.com" href="${url}">docs</a>`, [], []],
+    ["<a href>#20</a>", [], []],
+    [`<a title="a > b" HREF = '${url}'>#20</a>`, dest, dest],
+    [`<a href=${url}>#20</a>`, dest, dest],
+    // Quoted in code or a comment, a label is still a label.
+    [`\`[#20](${url})\``, [], dest],
+    [`<!-- [#20](${url}) -->`, [], dest],
+    // Plain references, bracketed or beside a link, still count.
+    ["#20, [docs](https://example.com/x)", ["o/r#20"], ["o/r#20"]],
+    [`[x](${url}), #20.`, [...dest, "o/r#20"], [...dest, "o/r#20"]],
+    ["see [#20]", [], ["o/r#20"]],
+  ];
+  for (const [text, tracked, mentioned] of cases) {
+    for (const wrap of [(t: string) => t, (t: string) => `- ${t.replaceAll("\n", "\n  ")}`, (t: string) => `> ${t.replaceAll("\n", "\n> ")}`]) {
+      const body = wrap(`Follow-up: ${text}`);
+      assertEquals(
+        parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`),
+        tracked,
+        body,
+      );
+      assertEquals([...parseIssueMentions(body, "o/r")].sort(), [...mentioned].sort(), body);
+    }
+  }
+  // Table cells and raw HTML blocks are read by the same rule.
+  for (const body of [`| item | tracker |\n| --- | --- |\n| docs | [#20](${url}) |`, `<details><summary>x</summary>\n[#20](${url})\n</details>`]) {
+    assertEquals([...parseIssueMentions(body, "o/r")], dest, body);
+  }
+  // A raw HTML block reaches the browser as written, so a tag Markdown finds malformed is still a tag.
+  for (const [body, want] of [
+    [`<div>\n<a title="see #20 now"href="${url}">x</a>\n</div>`, dest],
+    [`<div>\n<a href="https://example.com"title="see ${url} now">x</a>\n</div>`, []],
+    ["<div title=\"see #20 now\"class=\"x\">y</div>", []],
+    ["<div title=\"see #20 now", []],
+    ["<div>\n1 < 2, see #20\n</div>", ["o/r#20"]],
+    // Only ASCII whitespace separates attributes, so these names merely contain `href`, `title` or `a`.
+    ...["\u00a0", "\u3000", "\ufeff", "\v"].flatMap((sp): Array<[string, string[]]> => [
+      [`<div>\n<a ${sp}href="${url}">docs</a>\n</div>`, []],
+      [`<div>\n<a href${sp}="${url}">docs</a>\n</div>`, []],
+      [`<div>\n<a${sp}title="#20" href="${url}">docs</a>\n</div>`, []],
+    ]),
+    [`<div>\n<a\t\f\nhref\n=\n"${url}">#20</a>\n</div>`, dest],
+    // A blank line ends the Markdown block, not the HTML link: its label runs to `</a>`, wherever that is.
+    ["<div>\n<a href=\"https://example.com\">\n\n#20\n\n</a>\n</div>", []],
+    [`<div>\n<a href="${url}">\n\n#20\n\n</a>\n</div>\n\n#21`, [...dest, "o/r#21"]],
+    ["<a href=\"https://example.com\">\n\n- #20\n\n> #21\n\n`#22`\n\n    #23\n\n| a |\n| --- |\n| #24 |\n\n</a>\n\n#25", ["o/r#25"]],
+    ["- <a href=\"https://example.com\">docs\n- #20</a>\n- #21", ["o/r#21"]],
+    ["see <a href=\"https://example.com\">docs\n\n#20", []],
+    ["~~see <a href=\"https://example.com\">docs~~ #20</a> #21", ["o/r#21"]],
+    [`<a href="https://example.com">\n\n#20\n\n<a href="${url}">\n\n#21\n\n</a>\n\n#22`, [...dest, "o/r#22"]],
+    // Quoted tags are text, so they neither open nor close a link.
+    ["`<a href=\"https://example.com\">`\n\n#20", ["o/r#20"]],
+    ["<a href=\"https://example.com\">\n\n`</a>` <!-- </a> --> #20\n\n</a>", []],
+    // A tag or comment a blank line cuts in two swallows what follows.
+    ["<div>\n<a title=\"\n\n#20\n\n\" href=\"https://example.com\">docs</a>\n</div>", []],
+    ["<a href=\"https://example.com\">\n<!--\n\n</a>\n\n-->\n\n#20\n\n</a>", []],
+  ] as const) {
+    assertEquals([...parseIssueMentions(body, "o/r")], [...want], body);
+  }
+  // A tracker keyword still reaches a destination whose label spans blocks.
+  for (const body of [`Follow-up: <a href="${url}">docs\n\n#20</a>`, `<a href="${url}">\n\nFollow-up: #20\n\n</a>`]) {
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), dest, body);
+  }
+});
+
+test("#2112 review: an emphasis delimiter never joins its neighbours into a reference, in either reader", () => {
+  // [text, references]: inside a token a `*` or `_` is part of it, so the token is no reference.
+  const cases: Array<[string, string[]]> = [
+    ["#2*0", []],
+    ["#2**0", []],
+    ["#2*0*", []],
+    ["#2_0", []],
+    ["#*20", []],
+    ["#_20", []],
+    ["#2*_0", []],
+    ["#2\\*0", []],
+    ["o/r*x#20", []],
+    ["o*/r#20", []],
+    ["o/r#2*0", []],
+    ["https://github.com/o/r/issues/2*0", []],
+    ["https:*//github.com/o/r/issues/20", []],
+    ["https://github.com/o/r/iss*ues/20", []],
+    // Around a token they are emphasis, in any nesting and beside punctuation.
+    ["*#20*", ["o/r#20"]],
+    ["**_#20_**", ["o/r#20"]],
+    ["_**o/x#20**_.", ["o/x#20"]],
+    ["**#20.**", ["o/r#20"]],
+    ["**https://github.com/o/x/issues/20**", ["o/x#20"]],
+    ["**[docs](https://github.com/o/x/issues/20)**, _[docs](https://github.com/o/x/issues/21)_ and *#22*", ["o/x#20", "o/x#21", "o/r#22"]],
+    ["_https://github.com/o/x/issues/20_", ["o/x#20"]],
+    ["[docs](https://github.com/o/x/issues/20**)", []],
+    ["***#20***, __#21__ and *#22*", ["o/r#20", "o/r#21", "o/r#22"]],
+  ];
+  for (const [text, want] of cases) {
+    for (const keyword of ["Follow-up:", "**Follow-up:**", "**Follow-up**:", "__Follow-up__:", "_Follow-up:_", "***Follow-up:***"]) {
+      const body = `${keyword} ${text}`;
+      assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), want, body);
+      assertEquals([...parseIssueMentions(body, "o/r")], want, body);
+    }
+  }
+  // Nor does it make a tracker keyword.
+  for (const body of ["Follow*-up: #20", "Fol*low-up: #20", "my_follow-up: #20"]) assertEquals(parseFollowUpRefs(body, "o/r"), [], body);
+});
+
+test("#2112 review: an explicit link destination is one opaque reference, whatever its label, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  // [destination, references]: nothing is trimmed off an explicit destination or read out of its suffix.
+  const cases: Array<[string, string[]]> = [
+    [url, ["o/x#20"]],
+    [`${url}**`, []],
+    [`${url}_`, []],
+    [`${url}.`, []],
+    [`**${url}`, []],
+    ["o/x#20**", []],
+    ["**o/x#20", []],
+    ["https://github.com/_o/x/issues/20", []],
+    // Without a scheme a destination is a path on the page's own site.
+    ["github.com/o/x/issues/20", []],
+    ["o/x#20", []],
+    ["https://github.com/o,o/x/issues/20", []],
+    [`${url}?q=**`, ["o/x#20"]],
+    [`${url}?q=,o/r#21`, ["o/x#20"]],
+    [`${url}?q=,#21`, ["o/x#20"]],
+    [`${url}#x,o/r#21`, ["o/x#20"]],
+    [`${url}/;o/r#21`, []],
+    // A browser resolves these to issue 21, or to no issue.
+    [`${url}/../21`, []],
+    [`${url}/%2e%2E/21`, []],
+    [`${url}/&#46;&#46;/21`, []],
+    [`${url}/x\\..\\..\\21`, []],
+  ];
+  for (const [dest, want] of cases) {
+    const links = [`<a href="${dest}">${dest}</a>`, `<a href="${dest}">docs</a>`, `[${dest}](<${dest}>)`, `[docs](<${dest}>)`, `[${dest}][t]\n\n[t]: <${dest}>`];
+    if (dest.startsWith("https:")) links.push(`<${dest}>`);
+    for (const link of links) {
+      const tracked = `Follow-up: ${link}`;
+      for (const body of [tracked, ...(link.includes("\n") ? [] : [`Follow-up: **${link}**`]), ...(link.startsWith("<a") ? [`<div>\n${tracked}\n</div>`] : [])]) {
+        assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), want, body);
+        assertEquals([...parseIssueMentions(body, "o/r")], want, body);
+      }
+    }
+  }
+  // A bare URL ends where GFM ends it: before its trailing emphasis and punctuation.
+  for (const text of [`**${url}**`, `_${url}_`, `**${url}.**`, `***${url}***,`, `**${url}?q=,o/r#21**`]) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), ["o/x#20"], body);
+    assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], body);
+  }
+});
+
+test("#2112 review: only ASCII whitespace or `<` ends a bare URL, and none else is trimmed off a destination, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  const unlinked: string[] = [];
+  for (const space of ["\u00a0", "\u1680", "\u2003", "\u2028", "\u202f", "\u3000", "\ufeff"]) {
+    const dest = `${url}${space}`;
+    unlinked.push(`${dest}/../21`, `**${dest}/../21**`, `www.github.com/o/x/issues/20${space}/../21`, `\`${dest}/../21\``, `<!-- ${dest}/../21 -->`, `<a name="x">${dest}/../21</a>`);
+    unlinked.push(dest, `${dest} and more`, `${dest}.`, `[docs](${dest})`, `[docs](${dest} "title")`, `[docs](<${dest}>)`, `[docs][t]\n\n[t]: ${dest}`, `[docs][t]\n\n[t]: <${dest}>`, `<${dest}>`, `<a href="${dest}">docs</a>`, `<a href=${dest}>docs</a>`, `[docs](${space}${url})`, `<a href="${space}${url}">docs</a>`);
+  }
+  for (const text of unlinked) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+    assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+  }
+  for (const text of [`${url} and more`, `${url}\tand more`, `${url}\nand more`, `${url}<br>more`, `${url} \u00a0/../21`, `[docs](${url})\u00a0and more`, `[docs]( ${url} )`, `<a href=" ${url} ">docs</a>`]) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), ["o/x#20"], JSON.stringify(body));
+    assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], JSON.stringify(body));
+  }
+  // The space after a closed link is text again, so it still separates the reference that follows.
+  for (const body of ["[docs](https://example.com/x)\u00a0o/x#20", "<https://example.com/x>\u00a0o/x#20"]) assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], body);
+  assertEquals([...parseIssueMentions(`${url}\ue000`, "o/r")], [], "a private-use character is no space");
+});
+
+test("#2112 review: a URL GitHub does not link names nothing, wherever it is cut, in either reader", () => {
+  const unlinked: string[] = [];
+  for (const url of ["github.com/o/x/issues/20", "GitHub.com/o/x/issues/20", "xhttps://github.com/o/x/issues/20"]) {
+    for (const rest of ["", ".", "?q=1", ...["\u00a0", "\u3000", ",", ";", "'", "|", "(", ")", "[", "`", "\"", "<b></b>", " "].map((cut) => `${cut}/../21`)]) unlinked.push(`${url}${rest}`);
+  }
+  for (const text of unlinked) {
+    for (const body of [text, `**${text}**`, `<!-- ${text} -->`, `<div>\n${text}\n</div>`, `    ${text}`].map((t) => `Follow-up: ${t}`)) {
+      assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+      assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+    }
+  }
+});
+
+test("#2112 review: a destination is validated as written, before any space in it is masked, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  for (const space of ["\u00a0", "\u3000", "\ufeff", "\u2028"]) {
+    for (const suffix of ["?q=1", "#x", "/", "?"]) {
+      const dest = `${url}${suffix}${space}`;
+      for (const link of [dest, `<a href="${dest}">docs</a>`, `<div>\n<a href='${dest}'>docs</a>\n</div>`, `[docs](<${dest}>)`, `[docs](${dest})`, `[docs][t]\n\n[t]: <${dest}>`]) {
+        const body = `Follow-up: ${link}`;
+        assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+        assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+      }
+    }
+  }
+  for (const space of ["", " ", "\t", "\n"]) {
+    for (const dots of [".", ".."]) {
+      const body = `Follow-up: <a href="${url}/${dots}${space}">docs</a>`;
+      assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+      assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+    }
+  }
+});
+
+test("#2112 review: reading references stays fast on malformed link floods", () => {
+  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`", "*", "_", "*.", "._", "https://a.b\u00a0", "https://a.b\u00a0 "]) {
+    const start = Date.now();
+    parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
+    parseIssueMentions(`${flood.repeat(Math.floor(64_000 / flood.length))}x`, "o/r");
+    assert(Date.now() - start < 2000, `${flood}: ${Date.now() - start}ms`);
+  }
 });
 
 test("#1259 the scope classifier reads the SAME tracker vocabulary the harvest parses", () => {

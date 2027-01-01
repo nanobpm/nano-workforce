@@ -1,7 +1,9 @@
 // The ONE issue-reference grammar (`owner/repo#N` or a canonical `/issues/` URL). A side-effect-free
 // leaf so light modules (e.g. app/operatorFeedback.ts) can reuse it without importing app/plan.ts.
 
-import { parsePr } from "./prParse.ts";
+import { githubRefUrl, parsePr } from "./prParse.ts";
+
+const ISSUE_URL = githubRefUrl("issues");
 
 export interface ParsedIssue {
   repo: string;
@@ -32,8 +34,8 @@ export function parseIssue(input: string): ParsedIssue | null {
   // `github.com` as a SUBSTRING — a spoofed host suffix (`notgithub.com`), a userinfo trick
   // (`github.com@evil.com`), or any prose-wrapped occurrence — and issue intake then operated on the
   // embedded `owner/repo`, a DIFFERENT target than the submitted value (#857 review). Supported URL
-  // suffixes (`?query`, `#fragment`) are preserved via the trailing group.
-  const m = s.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)(?:[/?#].*)?$/i);
+  // suffixes (`?query`, `#fragment`) still parse ({@link githubRefUrl}).
+  const m = input.match(ISSUE_URL);
   if (m) {
     const repo = `${m[1]}/${m[2]}`;
     const number = Number(m[3]);

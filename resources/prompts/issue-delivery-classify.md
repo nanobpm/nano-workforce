@@ -14,6 +14,7 @@ app acts on your verdict.
 | `issueNumber`  | the open issue's number                                   |
 | `issue`        | `owner/repo#N` handle of the issue                        |
 | `deliveredPrs` | newline-separated URLs of the run's merged PRs            |
+| `recordedFollowUps` | newline-separated `owner/repo#N` follow-ups the app already recorded for those PRs (may be empty) |
 
 ## How to judge
 
@@ -23,17 +24,35 @@ app acts on your verdict.
 3. **Complete** only when every stated requirement landed. A remainder the PRs defer (even to a
    tracked follow-up) is **not complete**. When unsure, answer **not complete**: a wrongly closed
    issue hides lost work; a wrongly open one costs an operator one answer.
+4. **Not complete → name every remaining item** in `issueRemainingItems`, one entry per separate
+   piece of work. Include each requirement that did not land, everything a PR lists as not done,
+   deferred or left to a follow-up, and everything it sets aside as "predates this PR" or "out of
+   scope" (a human decides whether to file those).
+5. For each item set `followUp` to the filed issue that carries **that item's** scope, as
+   `owner/repo#N`. Look in the PR bodies (`Follow-up:`, `Deferred-to:`, `Tracked-in:` or plain prose)
+   and in `recordedFollowUps`, and read the issue to confirm it covers the item. Otherwise use
+   `null` (also when you cannot read the issue): never guess, and never use the source issue, its parent epic or a PR.
 
 ## Output contract
 
 Result variables (returned as described in "How to return your result"):
 
 ```json
-{ "issueDeliveryComplete": true, "issueDeliveryReason": "One or two sentences citing what delivered each requirement (or what remains)." }
+{
+  "issueDeliveryComplete": false,
+  "issueDeliveryReason": "One or two sentences citing what delivered each requirement (or what remains).",
+  "issueRemainingItems": [
+    { "item": "Publish the npm release", "followUp": "owner/repo#45" },
+    { "item": "Backfill the dates missing from old snapshots", "followUp": null }
+  ]
+}
 ```
 
-`issueDeliveryComplete` is a boolean. On `true` the app closes the issue with a comment linking the
-PRs and your reason; on `false` it raises one escalation on the run.
+`issueDeliveryComplete` is a required boolean; without it the app escalates and never closes. On `true` the app closes the issue with a comment linking the
+PRs and your reason; use `[]` for `issueRemainingItems`. On `false` the app verifies each `followUp`
+(referenced by a delivered PR or recorded, and open or closed as completed). It closes the issue when
+every item has one; otherwise it raises one escalation naming the items that do not. If you judge the
+delivery incomplete but cannot name what remains, return `[]`: the app escalates.
 
 <!-- friction-notes:begin -->
 ## Friction notes (optional result field)

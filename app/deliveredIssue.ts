@@ -19,14 +19,16 @@ import type { DataLayer } from "@nanobpm/urban";
 import { type DeferredObserverDb, deferredClosedObserver, noteDeferredClosed } from "./deferredFollowUp.ts";
 import { deliveredInto, issueReopenedAt, type Rest } from "./deliveryPrecheck.ts";
 import { restMergeView } from "./github.ts";
-import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
+import { classifyGithubError, UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
 import { trackingTargetFor } from "./instanceTracking.ts";
 import { type DeliveryOwnerReaders, isLiveDeliveryOwner } from "./issueOwnership.ts";
 import { parseIssue } from "./issueParse.ts";
 import { isConfirmedMerged } from "./mergedTruth.ts";
+import { parseFollowUpRefs, parseIssueMentions } from "./operatorFeedback.ts";
 import type { Plan } from "./plan.ts";
 import { parsePr } from "./prParse.ts";
 import { handleOfIssueStateCommand } from "./readiness.ts";
+import { isResolvableRepo } from "./repoEnvelope.ts";
 import { serialSection } from "./serialTx.ts";
 
 /** The user-task element id (feature.bpmn) a run parks on when its issue is still open after every PR it
@@ -49,6 +51,8 @@ export interface DeliveredIssueCheck {
   readonly state: "none" | "open-after-delivery";
   /** Canonical URLs of the run's merged PRs (empty unless `open-after-delivery`). */
   readonly prUrls: readonly string[];
+  /** The follow-up issues the PR bodies name that the scope classifier may read ({@link followUpScopeRefs}). */
+  readonly followUpRefs: readonly string[];
 }
 
 /** Thrown when GitHub gave no readable answer (no transport / a non-object body). It is ALWAYS retryable:
@@ -61,6 +65,21 @@ export class DeliveredIssueUnreadableError extends Error {
   }
 }
 
+/** `rest` with a response body that does not decode (truncated or non-JSON: a `SyntaxError`) reported as
+ *  unreadable, so EVERY settlement call retries it. The generic classifier calls it permanent, which would
+ *  park the settlement on a human over a blip. A retried write is safe: the comment is deduplicated and a
+ *  close is re-read first. */
+export function readableRest(rest: Rest): Rest {
+  return async (method, path, body) => {
+    try {
+      return await rest(method, path, body);
+    } catch (err) {
+      if (err instanceof SyntaxError) throw new DeliveredIssueUnreadableError(`${method} ${path}`);
+      throw err;
+    }
+  };
+}
+
 /** The only issue/PR `state` values GitHub returns; anything else is an unreadable body. */
 const KNOWN_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
 
@@ -69,7 +88,7 @@ const KNOWN_STATES: ReadonlySet<string> = new Set(["open", "closed"]);
  *  — and an UNREADABLE response ({@link DeliveredIssueUnreadableError}) — propagate so the durable job
  *  retries instead of silently skipping the check. */
 export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber: number, prKeys: readonly (string | null | undefined)[], deferredDb?: DeferredObserverDb): Promise<DeliveredIssueCheck> {
-  const none: DeliveredIssueCheck = { state: "none", prUrls: [] };
+  const none: DeliveredIssueCheck = { state: "none", prUrls: [], followUpRefs: [] };
   const prs = prKeys.map((k) => parsePr(k)).filter((p) => p !== null);
   if (prs.length === 0 || prs.length !== prKeys.filter((k) => typeof k === "string" && k.trim() !== "").length) return none;
   const observedClosed = await deferredClosedObserver(deferredDb);
@@ -83,6 +102,7 @@ export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber:
     return none;
   }
   const urls: string[] = [];
+  const followUpRefs = new Set<string>();
   for (const pr of prs) {
     const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
     if (!pull || !KNOWN_STATES.has(str(pull.state))) throw new DeliveredIssueUnreadableError(pr.url);
@@ -92,8 +112,9 @@ export async function checkDeliveredIssue(rest: Rest, repo: string, issueNumber:
     if (view === null) throw new DeliveredIssueUnreadableError(`${pr.url} (contradictory merge signal)`);
     if (!isConfirmedMerged(view)) return none;
     urls.push(pr.url);
+    for (const ref of followUpScopeRefs(str(pull.body), pr.repo, repo)) followUpRefs.add(ref);
   }
-  return { state: "open-after-delivery", prUrls: urls };
+  return { state: "open-after-delivery", prUrls: urls, followUpRefs: [...followUpRefs] };
 }
 
 /** Split the newline-joined `deliveredPrs` process variable (message/variable payloads stay scalar). */
@@ -108,6 +129,125 @@ export function splitDeliveredPrs(v: unknown): string[] {
 export function issueOpenAfterDeliveryQuestion(issueKey: string, prUrls: readonly string[]): string {
   const prs = prUrls.length > 0 ? prUrls.join(", ") : "(none recorded)";
   return `Issue ${issueKey} is still open after its run delivered PRs ${prs}; close it or name the remaining scope.`;
+}
+
+// ── Remaining scope covered by filed follow-ups (issue #2111) ─────────────────────────────────────
+
+/** One piece of the issue's scope the merged PRs did not deliver, as the scope classifier named it. */
+export interface RemainingItem {
+  readonly item: string;
+  /** The follow-up issue the classifier says carries the item (`owner/repo#N` or URL), if any. */
+  readonly followUp: string | null;
+}
+/** A remaining item whose follow-up the app verified. */
+export interface CoveredItem {
+  readonly item: string;
+  readonly url: string;
+}
+/** A remaining item nothing (verifiably) tracks, and why. */
+export interface UncoveredItem {
+  readonly item: string;
+  readonly why: string;
+}
+
+const REMAINING_ITEM_MAX = 300;
+const UNREADABLE_ITEM = "(the classifier returned an unreadable item)";
+
+/** Parse the classifier's `issueRemainingItems`. Agent output is untrusted: anything malformed becomes an item
+ *  with no follow-up (so it escalates), never a dropped item that would let the issue close. */
+export function parseRemainingItems(v: unknown): RemainingItem[] {
+  if (v === null || v === undefined) return [];
+  if (!Array.isArray(v)) return [{ item: UNREADABLE_ITEM, followUp: null }];
+  return v.map((raw) => {
+    const r = rec(raw);
+    // One line, no HTML comments: the text goes into a list item and must not carry a hidden marker.
+    const text = (typeof raw === "string" ? raw : str(r?.item)).replace(/<!--|-->/g, "").replace(/\s+/g, " ").trim();
+    if (!text) return { item: UNREADABLE_ITEM, followUp: null };
+    // The follow-up stays as supplied: `parseIssue` validates it, and trimming first would turn a malformed URL valid.
+    return { item: text.length > REMAINING_ITEM_MAX ? `${text.slice(0, REMAINING_ITEM_MAX - 1)}…` : text, followUp: str(r?.followUp) || null };
+  });
+}
+
+/** Check every remaining item against GitHub. An item is covered only when its follow-up is a real issue other
+ *  than the source, is referenced by a delivered PR's body or recorded in the run's follow-up ledger
+ *  (`ledgerRefs`), and is open or closed as completed. Transient/unreadable reads throw (the job retries). */
+export async function verifyRemainingItems(
+  rest: Rest,
+  issueKey: string,
+  prUrls: readonly string[],
+  items: readonly RemainingItem[],
+  ledgerRefs: readonly string[],
+): Promise<{ covered: CoveredItem[]; uncovered: UncoveredItem[] }> {
+  const covered: CoveredItem[] = [];
+  const uncovered: UncoveredItem[] = [];
+  let declared: Set<string> | null = null;
+  for (const { item, followUp } of items) {
+    const ref = followUp ? parseIssue(followUp) : null;
+    if (!ref || ref.planKey.toLowerCase() === issueKey.toLowerCase()) {
+      uncovered.push({ item, why: "no follow-up issue" });
+      continue;
+    }
+    declared ??= new Set([...(await declaredIssueRefs(rest, prUrls)), ...ledgerRefs.map((r) => r.toLowerCase())]);
+    const why = declared.has(ref.planKey.toLowerCase())
+      ? await followUpProblem(rest, ref.repo, ref.number)
+      : "is not referenced by the delivered PRs or the run's follow-up ledger";
+    if (why) uncovered.push({ item, why: `${ref.planKey} ${why}` });
+    else covered.push({ item, url: ref.url });
+  }
+  return { covered, uncovered };
+}
+
+/** The issues a PR body names whose repos the scope classifier may read: every tracker reference
+ *  (`Follow-up:` …), plus a plain mention in a repo of the issue's or the PR's owner. A mention of a third
+ *  party's issue grants nothing, because broker scope also allows commenting there. */
+function followUpScopeRefs(body: string, prRepo: string, issueRepo: string): string[] {
+  const ownerOf = (ref: string): string => (ref.split("/")[0] ?? "").toLowerCase();
+  const owners = new Set([ownerOf(prRepo), ownerOf(issueRepo)]);
+  const tracked = parseFollowUpRefs(body, prRepo).map((r) => `${r.repo}#${r.number}`);
+  return [...tracked, ...[...parseIssueMentions(body, prRepo)].filter((ref) => owners.has(ownerOf(ref)))];
+}
+
+async function declaredIssueRefs(rest: Rest, prUrls: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const url of prUrls) {
+    const pr = parsePr(url);
+    if (!pr) continue;
+    const pull = rec(await rest("GET", `repos/${pr.repo}/pulls/${pr.number}`));
+    if (!pull || !KNOWN_STATES.has(str(pull.state))) throw new DeliveredIssueUnreadableError(pr.url);
+    for (const ref of parseIssueMentions(str(pull.body), pr.repo)) out.add(ref);
+  }
+  return out;
+}
+
+/** Why the follow-up cannot carry an item, or null when it can (open, or closed as completed). */
+async function followUpProblem(rest: Rest, repo: string, n: number): Promise<string | null> {
+  let issue: Record<string, unknown> | null;
+  try {
+    issue = rec(await rest("GET", `repos/${repo}/issues/${n}`));
+  } catch (err) {
+    const failure = classifyGithubError(err);
+    if (failure.transient) throw err;
+    return "could not be read";
+  }
+  if (!issue || !KNOWN_STATES.has(str(issue.state))) throw new DeliveredIssueUnreadableError(`${repo}#${n}`);
+  if (issue.pull_request) return "is a pull request, not an issue";
+  if (issue.state === "open" || issue.state_reason === "completed") return null;
+  return `was closed as ${str(issue.state_reason).replace(/_/g, " ") || "an unknown reason"}`;
+}
+
+/** The follow-ups harvested from the delivered PRs (the run's follow-up ledger, app/followUps.ts). */
+export function ledgerFollowUpRefs(db: { all<T>(sql: string, params?: unknown[]): T[] }, prUrls: readonly string[]): string[] {
+  const refs = prUrls.flatMap((url) => {
+    const pr = parsePr(url);
+    return pr ? db.all<{ issue_ref: string }>("SELECT issue_ref FROM followups WHERE lower(pr_key) = lower(?) ORDER BY issue_ref", [pr.prKey]) : [];
+  });
+  return [...new Set(refs.map((r) => r.issue_ref))];
+}
+
+/** The sentence naming the items with no usable follow-up, appended to the escalation ("" when none). */
+export function uncoveredItemsNote(uncovered: readonly UncoveredItem[]): string {
+  if (uncovered.length === 0) return "";
+  return `\n\nRemaining items without a filed follow-up (file one, or close the issue if it is not needed):\n${uncovered.map((u) => `- ${u.item} (${u.why})`).join("\n")}`;
 }
 
 /** Upper bound on comment pages scanned for a marker (100 per page), so a runaway thread cannot spin. */
@@ -134,13 +274,14 @@ async function postOnce(rest: Rest, repo: string, n: number, marker: string, bod
 }
 
 /** The close-with-evidence comment body. */
-export function deliveredIssueCloseBody(prUrls: readonly string[], reason: string | null, by: "classifier" | "operator"): string {
-  const who = by === "classifier" ? "the scope classifier judged the delivery complete" : "an operator confirmed the delivery is complete";
+export function deliveredIssueCloseBody(prUrls: readonly string[], reason: string | null, by: "classifier" | "operator", followUps: readonly CoveredItem[] = []): string {
+  const who = followUps.length > 0 ? "every remaining item has a filed follow-up" : by === "classifier" ? "the scope classifier judged the delivery complete" : "an operator confirmed the delivery is complete";
   return [
     DELIVERED_ISSUE_CLOSE_MARKER,
     `Closing as completed: every PR this issue's feature run opened has merged, and ${who}.`,
     "",
     ...prUrls.map((u) => `- ${u}`),
+    ...(followUps.length > 0 ? ["", "Remaining scope, tracked separately:", "", ...followUps.map((f) => `- ${f.item} → ${f.url}`)] : []),
     ...(reason?.trim() ? ["", reason.trim()] : []),
   ].join("\n");
 }
@@ -157,9 +298,10 @@ export async function closeDeliveredIssue(
   reason: string | null,
   by: "classifier" | "operator",
   deferredDb?: DeferredObserverDb,
+  followUps: readonly CoveredItem[] = [],
 ): Promise<void> {
   if (!(await isIssueStillOpen(rest, repo, n, deferredDb))) return;
-  const body = deliveredIssueCloseBody(prUrls, reason, by);
+  const body = deliveredIssueCloseBody(prUrls, reason, by, followUps);
   await postOnce(rest, repo, n, body, body);
   const closed = await rest("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "completed" });
   if (closed === null || closed === undefined) throw new DeliveredIssueUnreadableError(`closing ${repo}#${n}`);
@@ -221,10 +363,13 @@ export async function noteRemainingScope(rest: Rest, repo: string, n: number, pr
 }
 
 /** What the settle step does, decided purely from the classifier verdict and the operator's answer. An
- *  operator answer always wins over the classifier. */
-export type SettleAction = { kind: "close"; by: "classifier" | "operator" } | { kind: "remaining"; note: string } | { kind: "escalate" };
+ *  operator answer always wins over the classifier. `follow-ups` = the classifier named remaining items and no
+ *  operator answered yet: close only if every item has a verified follow-up (issue #2111). A "complete" verdict
+ *  that still names items contradicts itself, so it takes that path too. Both closes need a boolean verdict: a
+ *  result without one is malformed, so its item list may be partial and it escalates. */
+export type SettleAction = { kind: "close"; by: "classifier" | "operator" } | { kind: "remaining"; note: string } | { kind: "follow-ups" } | { kind: "escalate" };
 
-export function decideSettle(input: { complete?: unknown; resolution?: unknown; note?: unknown }): SettleAction {
+export function decideSettle(input: { complete?: unknown; remainingItems?: readonly RemainingItem[]; resolution?: unknown; note?: unknown }): SettleAction {
   const resolution = str(input.resolution).trim();
   if (resolution === "close") return { kind: "close", by: "operator" };
   if (resolution === "remaining") {
@@ -232,7 +377,8 @@ export function decideSettle(input: { complete?: unknown; resolution?: unknown; 
     // A "keep open" answer without naming the remaining scope is not an answer: ask again.
     return note ? { kind: "remaining", note } : { kind: "escalate" };
   }
-  if (input.complete === true) return { kind: "close", by: "classifier" };
+  if (!resolution && typeof input.complete === "boolean" && (input.remainingItems?.length ?? 0) > 0) return { kind: "follow-ups" };
+  if (input.complete === true && !input.remainingItems?.length) return { kind: "close", by: "classifier" };
   return { kind: "escalate" };
 }
 
@@ -709,12 +855,13 @@ export function settleEscalationQuestion(rows: readonly { id?: number | null; jo
 export const SETTLE_SCOPE_REPOS_VAR = "io.nanobpm.agentTask.task.repos";
 
 /** Issue #1511: the repos the scope classifier must read — the issue's repo plus the delivered PR's repo
- *  (a cross-repo delivery, e.g. issue `o/r#7` delivered by `o/code#101`). Deduplicated case-insensitively. */
-export function settleScopeRepos(repo: string, prKey: string | null | undefined): string[] {
+ *  (a cross-repo delivery, e.g. issue `o/r#7` delivered by `o/code#101`), and the repos of the follow-ups
+ *  (`owner/repo#N`) it must confirm (#2111). Deduplicated case-insensitively. */
+export function settleScopeRepos(repo: string, prKey: string | null | undefined, followUpRefs: readonly string[] = []): string[] {
   const out: string[] = [];
-  for (const r of [repo, (prKey ?? "").split("#")[0] ?? ""]) {
-    const t = r.trim();
-    if (t && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+  for (const r of [repo, prKey ?? "", ...followUpRefs]) {
+    const t = (r.split("#")[0] ?? "").trim();
+    if (isResolvableRepo(t) && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
   }
   return out;
 }

@@ -54,7 +54,7 @@ function fakeRest(routes: Record<string, unknown>): { rest: Rest; calls: string[
 
 test("check: open issue + every PR merged → open-after-delivery with the PR urls", async () => {
   const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
-  assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"] });
+  assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"], followUpRefs: [] });
 });
 
 test("check: closed issue, unmerged PR, or no PR → nothing to settle", async () => {
@@ -733,4 +733,16 @@ test("#1534 adopt: an interrupted start is found by its token even with >100 liv
   assert.equal(await adoptSettleInstance(engine, "tok-x"), "777");
   assert.equal(await adoptSettleInstance(engine, "tok-missing"), null, "a filtered empty answer proves absence");
   assert.equal(filters.length, 2, "one engine read per stale claim, independent of the number of settle instances");
+});
+
+test("#2111 ledgerFollowUpRefs reads only the delivered PRs' follow-ups, case-insensitively", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { ledgerFollowUpRefs } = await import("./deliveredIssue.ts");
+  const mem = new DatabaseSync(":memory:");
+  mem.exec("CREATE TABLE followups (pr_key TEXT, issue_ref TEXT); INSERT INTO followups VALUES ('O/R#9','o/r#20'),('o/r#10','o/r#21')");
+  // biome-ignore lint/suspicious/noExplicitAny: test-only row reader.
+  const db = { all: (sql: string, params: any[] = []): any[] => mem.prepare(sql).all(...params) };
+  const refs = ledgerFollowUpRefs(db, ["https://github.com/o/r/pull/9"]);
+  mem.close();
+  if (refs.join() !== "o/r#20") throw new Error(`unexpected refs: ${refs.join()}`);
 });

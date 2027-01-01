@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import { assertEquals } from "#test-assert";
 import { parseIssue } from "./plan.ts";
+import { parsePr } from "./prParse.ts";
 
 test("parseIssue: accepts an /issues/<n> URL", () => {
   assertEquals(parseIssue("https://github.com/o/r/issues/42"), {
@@ -84,4 +85,56 @@ test("parseIssue: REJECTS other non-/issues/ GitHub URLs (commit, blob, …) and
   assertEquals(parseIssue("https://github.com/o/r"), null);
   assertEquals(parseIssue(""), null);
   assertEquals(parseIssue("not a ref"), null);
+});
+
+test("#2112 review: a URL a browser would resolve to another issue or PR names nothing, in either grammar", () => {
+  const suffixes = ["/../21", "/..", "/.", "/./../21", "/x/../../21", "/%2e%2e/21", "/%2E%2e/21", "/.%2e/21", "/..%2f21", "\\..\\21", "/..\\21", "/x\\..\\..\\21", "/.\t./21", "/&#46;&#46;/21", "/&#x2e;./21", "/&period;&period;/21", "/../21?q=1", "/../21#x"];
+  for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
+    const urls = [
+      ...suffixes.map((s) => `https://github.com/o/r/${kind}/20${s}`),
+      `https://github.com/../r/${kind}/20`,
+      `https://github.com/o/../${kind}/20`,
+      `https://github.com/./r/${kind}/20`,
+      `https://github.com/o/%2e%2e/${kind}/20`,
+      `https://github.com/o?q/r/${kind}/20`,
+      `https://github.com/o/r#/${kind}/20`,
+      `https://github.com/o/x\\r/${kind}/20`,
+    ];
+    for (const url of urls) assertEquals(parse(url), null, url);
+    // Real sub-pages still parse, and dots after the path are no path segment.
+    for (const s of ["", "/", "/files", "/files/abc123..def456", "/commits/abc123", "?q=/../21", "#/../21", "/files?w=1#diff-1"]) {
+      assertEquals(parse(`https://github.com/o/my.repo-x_/${kind}/20${s}`)?.number, 20, s);
+    }
+    // Linear on a long path that fails only at its end.
+    const start = Date.now();
+    assertEquals(parse(`https://github.com/o/r/${kind}/20${"/a.".repeat(50_000)}/..`), null);
+    if (Date.now() - start > 1000) throw new Error("slow URL match");
+  }
+});
+
+test("#2112 review: a dot segment before trailing whitespace is still one", () => {
+  for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
+    const url = `https://github.com/o/r/${kind}/20`;
+    for (const end of ["", " ", "\t", "\n", "\v", "\f", "\r", " \r\n", "/", "?q", "#x"]) {
+      for (const dots of ["/.", "/..", "/files/..", "/files/."]) assertEquals(parse(`${url}${dots}${end}`), null, JSON.stringify(dots + end));
+      for (const plain of ["/files", "/.github", "/..x", "/..."]) assertEquals(parse(`${url}${plain}${end}`)?.number, 20, JSON.stringify(plain + end));
+    }
+  }
+});
+
+test("#2112 review: non-ASCII whitespace around an issue or PR URL is part of it, so the URL names nothing", () => {
+  for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
+    for (const suffix of ["", "/", "/files", "?q=1", "#x"]) {
+      const url = `https://github.com/o/r/${kind}/20${suffix}`;
+      for (const space of ["\u00a0", "\u3000", "\ufeff", "\u2028"]) {
+        for (const bad of [`${space}${url}`, `${url}${space}`, ` ${space}${url}`, `${url}${space} `]) assertEquals(parse(bad), null, JSON.stringify(bad));
+      }
+      assertEquals(parse(` \t\r\n${url}\n\f\v `)?.number, 20, url);
+    }
+    // The shorthand is no URL: its surrounding whitespace is still trimmed.
+    assertEquals(parse("\u00a0o/r#20\u00a0")?.repo, "o/r");
+    const start = Date.now();
+    assertEquals(parse(`https://github.com/o/r/${kind}/20?${" ".repeat(100_000)}\nx`), null);
+    if (Date.now() - start > 1000) throw new Error("slow URL match");
+  }
 });

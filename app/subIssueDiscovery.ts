@@ -9,11 +9,12 @@
 //
 // Dependency lines reuse the ONE issue-body dependency grammar (`parseIssueDependencies`,
 // app/featureReadiness.ts) and refs reuse the canonical issue grammar (`parseIssue`).
-import { marked, type Token } from "marked";
+import { marked } from "marked";
 import type { Rest } from "./deliveryPrecheck.ts";
 import { parseIssueDependencies } from "./featureReadiness.ts";
 import { UNREADABLE_GITHUB_RESPONSE } from "./githubTransient.ts";
 import { parseIssue } from "./issueParse.ts";
+import { kids, type Links, type MdToken, nl, relexInline } from "./markdownRefs.ts";
 
 /** One adopted sub-issue, in the `RecordPlanTask` shape the planner emits. */
 export interface AdoptedTask {
@@ -108,13 +109,6 @@ function stripLabels(text: string, defs: Map<string, string>): string {
   return out;
 }
 
-type MdToken = Token;
-type Links = ReturnType<typeof marked.lexer>["links"];
-/** Only the newlines of `s` (dropped source keeps its line boundaries). */
-const nl = (s: string): string => s.replace(/[^\n]/g, "");
-/** A token's child tokens, when its kind has any. */
-const kids = (t: MdToken): MdToken[] | undefined => ("tokens" in t && Array.isArray(t.tokens) ? t.tokens : undefined);
-
 /** The scannable text of a run of inline tokens: code spans, inline HTML (comments included) and
  * escaped `\#` contribute nothing; a resolved link contributes only its issue ref (if any); everything else
  * its raw source (recursing into emphasis), so an unresolved `[label]` is left for `stripLabels`. */
@@ -134,12 +128,6 @@ function inlineText(tokens: MdToken[] | undefined): string {
     else out += t.raw;
   }
   return out;
-}
-
-function relexInline(raw: string, links: Links): MdToken[] {
-  const lexer = new marked.Lexer({ gfm: true });
-  Object.assign(lexer.tokens.links, links);
-  return lexer.inlineTokens(raw);
 }
 
 /** An item's own block: inline text, or for an HTML block (an item that opens with `<!-- … -->`)

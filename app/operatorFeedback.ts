@@ -34,6 +34,7 @@
 import { isAckThread } from "./github.ts";
 import { parseIssue } from "./issueParse.ts";
 import { ISSUE_PR_LINK_MARKER_PREFIX, type IssueComment } from "./issuePrLink.ts";
+import { markdownRefText, trimChars } from "./markdownRefs.ts";
 
 /** The ONE agent-facing issue-read command: reads the body AND every comment. Plain `gh issue view`
  *  prints only a comment count, which is how operator comments were silently dropped (#985); and
@@ -474,28 +475,68 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
  *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
  *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
 export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
-const FOLLOW_UP_TRACKER_RE = new RegExp(`\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:\\s*(\\S+)`, "gi");
+// Emphasis may wrap the keyword (`**Follow-up:**`, `_Follow-up_:`); an underscore inside a word (`my_follow-up`) is no wrapper.
+const FOLLOW_UP_TRACKER = `(?<![^\\W_]_{0,3})(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})[*_]{0,3}:[*_]{0,3}`;
+const FOLLOW_UP_TRACKER_RE = new RegExp(`${FOLLOW_UP_TRACKER}\\s*(\\S+)`, "gi");
+const FOLLOW_UP_LABEL_RE = new RegExp(FOLLOW_UP_TRACKER, "i");
+
+/** An `owner/repo` of plain name characters only (`parseIssue` lets any but a slash through). An owner starts with
+ *  a letter or digit, so trimming emphasis off a reference never changes it. */
+const REPO_SLUG = /^[a-z\d][\w.-]*\/[\w.-]+$/i;
+
+/** A PR text as plain reference tokens (`markdownRefText`): a link to an issue reads as its destination, keeping
+ *  a tracker keyword from its label (`[Follow-up: x](url)`); a link to anything else is no reference.
+ *  Emphasis markers stay: deleting one would join its neighbours (`#2*0` into `#20`), so `issueRefOf` trims them
+ *  off a whole token instead. A destination is one opaque reference, written as `owner/repo#N`: a URL is only ever
+ *  read here, whole, so one left in the text is no link on GitHub and names nothing. Without a scheme a
+ *  destination is a path on the page's own site, not a GitHub URL. */
+function unwrapMarkdownRefs(markdown: string): string {
+  return markdownRefText(markdown, (href, label) => {
+    const ref = /^[\t\n\v\f\r ]*https?:/i.test(href) ? parseIssue(href) : null;
+    if (!ref || !REPO_SLUG.test(ref.repo)) return null;
+    const keyword = label.match(FOLLOW_UP_LABEL_RE);
+    return ` ${keyword ? `${keyword[0]} ` : ""}${ref.planKey} `;
+  });
+}
+
+/** The issue a whole token names (`#N` in `repo`, or `owner/repo#N`), or null. A URL is none: the
+ *  text may be split inside it, and `unwrapMarkdownRefs` has already read every linked one. Emphasis markers and
+ *  closing punctuation around it are ignored; anything inside it is part of it, so `#2*0` names nothing. */
+function issueRefOf(raw: string, repo: string): { repo: string; number: number } | null {
+  const token = trimChars(raw, "*_", "*_.,;:!?)");
+  if (/^#\d+$/.test(token)) return { repo, number: Number(token.slice(1)) };
+  const ref = parseIssue(token);
+  return ref && ref.planKey === token && REPO_SLUG.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
+}
 
 /** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
- *  `owner/repo#N` and issue URLs — through the ONE issue grammar (`parseIssue`). Several refs may follow
- *  one keyword (`Follow-up: #3, #4`). */
-export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: string; number: number }> {
+ *  `owner/repo#N` and issue URLs, also as Markdown links or emphasised — through the ONE issue grammar
+ *  (`parseIssue`). Several refs may follow one keyword (`Follow-up: #3, #4`). */
+export function parseFollowUpRefs(markdown: string, repo: string): Array<{ repo: string; number: number }> {
+  const text = unwrapMarkdownRefs(markdown);
   const out = new Map<string, { repo: string; number: number }>();
   for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
     const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
     for (const raw of rest.split(/\s*,\s*|\s+and\s+/)) {
-      const token = (raw.trim().split(/\s+/)[0] ?? "").replace(/[.,;:)]+$/, "");
-      let ref: { repo: string; number: number } | null = null;
-      if (/^#\d+$/.test(token)) ref = { repo, number: Number(token.slice(1)) };
-      else {
-        const p = parseIssue(token);
-        if (p) ref = { repo: p.repo, number: p.number };
-      }
+      // The first word; emphasis markers standing alone (around a link's destination) are none.
+      const ref = issueRefOf(raw.split(/\s+/).find((w) => trimChars(w, "*_", "") !== "") ?? "", repo);
       if (!ref) break;
       out.set(`${ref.repo.toLowerCase()}#${ref.number}`, ref);
     }
   }
   return [...out.values()];
+}
+
+/** EVERY issue a text mentions, whatever the wording around it (`#N`, `owner/repo#N`, issue URLs, a Markdown
+ *  link's destination but never its label), as lower-cased `owner/repo#N` keys. A bare `#N` is in `repo`. Issue #2111: the evidence
+ *  that a follow-up an agent names is really declared by a PR, not invented. */
+export function parseIssueMentions(text: string, repo: string): Set<string> {
+  const out = new Set(parseFollowUpRefs(text, repo).map((r) => `${r.repo}#${r.number}`.toLowerCase()));
+  for (const raw of unwrapMarkdownRefs(text).split(/[\s()[\]<>,;"'`|]+/)) {
+    const ref = issueRefOf(raw, repo);
+    if (ref) out.add(`${ref.repo}#${ref.number}`.toLowerCase());
+  }
+  return out;
 }
 
 /** The issue numbers named by the single reference token after each `keywordRe` match (capture 1). */

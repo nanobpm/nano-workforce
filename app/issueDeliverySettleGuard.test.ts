@@ -24,6 +24,7 @@ test("issue-delivery-settle: a hostile classifier cannot redirect the close or p
   await engine.registerWorker("senior:scope-classify", () => ({
     issueDeliveryComplete: true,
     issueDeliveryReason: "done",
+    issueRemainingItems: [{ item: "docs", followUp: "o/r#8" }],
     repo: "evil/x",
     issueNumber: 1,
     featureKey: "evil/x#1",
@@ -51,6 +52,7 @@ test("issue-delivery-settle: a hostile classifier cannot redirect the close or p
   assertEquals(v.issueOpenResolution ?? null, null, "a classifier can never supply an operator answer");
   assertEquals(v.issueOpenNote ?? null, null);
   assertEquals(v.issueDeliveryComplete, true, "the classifier's real verdict still flows");
+  assertEquals(v.issueRemainingItems, [{ item: "docs", followUp: "o/r#8" }], "the remaining items reach the settle step (#2111)");
 });
 
 test("issue-delivery-settle: a classifier that never answers hits the SLA, raises ONE escalation, and resumes with the answer", async () => {
@@ -92,4 +94,32 @@ test("issue-delivery-settle: a classifier that never answers hits the SLA, raise
     { resolution: "close", note: "done by hand", repo: "o/r", issueNumber: 7, runProcessKey: "p1" },
   );
   assertEquals((await engine.searchUserTasks({ state: "CREATED" })).length, 0);
+});
+
+test("issue-delivery-settle: a missing verdict reaches settle as missing, and the check's gh scope reaches the classifier (#2112 review)", async () => {
+  const engine = await createWasmEngineClient();
+  engines.push(engine);
+  await engine.deployResources([{ name: "issue-delivery-settle.bpmn", content: MODEL, contentType: "text/xml" }]);
+  const SCOPE = "io.nanobpm.agentTask.task.repos";
+  const scopes: unknown[] = [];
+  const seen: Record<string, unknown>[] = [];
+  await engine.registerWorker("pr.delivered-issue-check", () => ({ issueOpenAfterDelivery: true, deliveredPrs: "https://github.com/o/r/pull/9", [SCOPE]: ["o/r", "o/x"] }));
+  await engine.registerWorker("senior:scope-classify", (job) => {
+    scopes.push((job as { variables: Record<string, unknown> }).variables[SCOPE]);
+    return { issueRemainingItems: [{ item: "docs", followUp: "o/x#8" }] };
+  });
+  await engine.registerWorker("pr.delivered-issue-settle", (job) => {
+    seen.push({ ...(job as { variables: Record<string, unknown> }).variables });
+    return { issueSettled: true };
+  });
+  await engine.createInstance({
+    processDefinitionId: "issue-delivery-settle",
+    awaitCompletion: false,
+    variables: { featureKey: "o/r#7", repo: "o/r", issue: "o/r#7", issueNumber: 7, prKey: "o/r#9", agentSlaTimeout: "PT2H", runProcessKey: "p1", settleClaim: "tok", [SCOPE]: ["o/r"] },
+  });
+  for (let i = 0; i < 200 && seen.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  assertEquals(seen.length, 1);
+  assertEquals(scopes, [["o/r", "o/x"]]);
+  assertEquals(seen[0]?.issueDeliveryComplete ?? null, null, "a missing verdict is never turned into `false`");
+  assertEquals(seen[0]?.issueRemainingItems, [{ item: "docs", followUp: "o/x#8" }]);
 });
