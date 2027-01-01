@@ -6,6 +6,10 @@ import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import {
+  DEFAULT_FILE_WARN_MS,
+  slowFileWarnings,
+  escapeCommandData,
+  escapeCommandProperty,
   activeChildren,
   consoleDestinations,
   fileTag,
@@ -465,4 +469,27 @@ test("runFile forces the in-process GitHub client off even when the parent env e
     else process.env.NANO_PR_GITHUB_HTTP_CLIENT = prev;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("slowFileWarnings names only files over the threshold, slowest first, as annotations in CI (#2107)", () => {
+  const results = [
+    { file: "a.test.ts", ms: 1000 },
+    { file: "b.test.ts", ms: 61000 },
+    { file: "c.test.ts", ms: 200000 },
+    { file: "d.test.ts", ms: DEFAULT_FILE_WARN_MS },
+  ];
+  const local = slowFileWarnings(results, DEFAULT_FILE_WARN_MS, false);
+  assert.equal(local.length, 2, "only files strictly over the threshold warn");
+  assert.match(local[0] ?? "", /^WARNING c\.test\.ts took 200\.0s, over the 60s/);
+  assert.match(local[1] ?? "", /^WARNING b\.test\.ts took 61\.0s/);
+  const ci = slowFileWarnings(results, DEFAULT_FILE_WARN_MS, true);
+  assert.match(ci[0] ?? "", /^::warning file=c\.test\.ts,title=Slow test file::c\.test\.ts took 200\.0s/);
+  assert.deepEqual(slowFileWarnings(results, 300000, false), []);
+});
+
+test("slowFileWarnings escapes annotation properties and message so a comma in a path cannot split it (#2107)", () => {
+  const [w] = slowFileWarnings([{ file: "app/parser,legacy%:x.test.ts", ms: 200000 }], DEFAULT_FILE_WARN_MS, true);
+  assert.match(w ?? "", /^::warning file=app\/parser%2Clegacy%25%3Ax\.test\.ts,title=Slow test file::app\/parser,legacy%25:x\.test\.ts took/);
+  assert.equal(escapeCommandData("a%\r\nb"), "a%25%0D%0Ab");
+  assert.equal(escapeCommandProperty("a,b:c"), "a%2Cb%3Ac");
 });
