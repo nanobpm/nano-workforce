@@ -311,6 +311,16 @@ function discover(): string[] {
   );
 }
 
+/** GitHub Actions workflow-command escaping for a message (`data`) value. */
+export function escapeCommandData(v: string): string {
+  return v.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+
+/** GitHub Actions workflow-command escaping for a property value (also `:` and `,`, the property separators). */
+export function escapeCommandProperty(v: string): string {
+  return escapeCommandData(v).replace(/:/g, "%3A").replace(/,/g, "%2C");
+}
+
 /** Default slow-file warning threshold: a fifth of the per-file timeout (issue #2107). */
 export const DEFAULT_FILE_WARN_MS = 60000;
 
@@ -325,7 +335,7 @@ export function slowFileWarnings(results: readonly Pick<FileResult, "file" | "ms
     .sort((a, b) => b.ms - a.ms)
     .map((r) => {
       const msg = `${r.file} took ${(r.ms / 1000).toFixed(1)}s, over the ${(warnMs / 1000).toFixed(0)}s slow-file threshold (TEST_FILE_WARN_MS): split it or share its fixtures before it nears the per-file timeout`;
-      return githubActions ? `::warning file=${r.file},title=Slow test file::${msg}` : `WARNING ${msg}`;
+      return githubActions ? `::warning file=${escapeCommandProperty(r.file)},title=Slow test file::${escapeCommandData(msg)}` : `WARNING ${msg}`;
     });
 }
 

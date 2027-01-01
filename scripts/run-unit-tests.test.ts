@@ -8,6 +8,8 @@ import { test } from "node:test";
 import {
   DEFAULT_FILE_WARN_MS,
   slowFileWarnings,
+  escapeCommandData,
+  escapeCommandProperty,
   activeChildren,
   consoleDestinations,
   fileTag,
@@ -483,4 +485,11 @@ test("slowFileWarnings names only files over the threshold, slowest first, as an
   const ci = slowFileWarnings(results, DEFAULT_FILE_WARN_MS, true);
   assert.match(ci[0] ?? "", /^::warning file=c\.test\.ts,title=Slow test file::c\.test\.ts took 200\.0s/);
   assert.deepEqual(slowFileWarnings(results, 300000, false), []);
+});
+
+test("slowFileWarnings escapes annotation properties and message so a comma in a path cannot split it (#2107)", () => {
+  const [w] = slowFileWarnings([{ file: "app/parser,legacy%:x.test.ts", ms: 200000 }], DEFAULT_FILE_WARN_MS, true);
+  assert.match(w ?? "", /^::warning file=app\/parser%2Clegacy%25%3Ax\.test\.ts,title=Slow test file::app\/parser,legacy%25:x\.test\.ts took/);
+  assert.equal(escapeCommandData("a%\r\nb"), "a%25%0D%0Ab");
+  assert.equal(escapeCommandProperty("a,b:c"), "a%2Cb%3Ac");
 });
