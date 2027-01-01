@@ -163,7 +163,8 @@ export function parseRemainingItems(v: unknown): RemainingItem[] {
     // One line, no HTML comments: the text goes into a list item and must not carry a hidden marker.
     const text = (typeof raw === "string" ? raw : str(r?.item)).replace(/<!--|-->/g, "").replace(/\s+/g, " ").trim();
     if (!text) return { item: UNREADABLE_ITEM, followUp: null };
-    return { item: text.length > REMAINING_ITEM_MAX ? `${text.slice(0, REMAINING_ITEM_MAX - 1)}…` : text, followUp: str(r?.followUp).trim() || null };
+    // The follow-up stays as supplied: `parseIssue` validates it, and trimming first would turn a malformed URL valid.
+    return { item: text.length > REMAINING_ITEM_MAX ? `${text.slice(0, REMAINING_ITEM_MAX - 1)}…` : text, followUp: str(r?.followUp) || null };
   });
 }
 

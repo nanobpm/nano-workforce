@@ -337,6 +337,17 @@ test("#2112 review: a missing or non-boolean completion verdict never closes the
   }
 });
 
+test("#2112 review: the classifier's follow-up is validated as supplied, never trimmed into a valid URL first", async () => {
+  const url = "https://github.com/o/r/issues/20";
+  const settle = (followUp: string) => settleRemaining("Follow-up: #20", { "o/r#20": { state: "open" } }, { issueRemainingItems: [{ item: "x", followUp }] });
+  for (const followUp of ["\u00a0", "\u3000", "\ufeff", "\u2028"].flatMap((sp) => [`${url}${sp}`, `${url}?q=1${sp}`, `${sp}${url}`]).concat(" ")) {
+    const r = await settle(followUp);
+    assert.equal(r.closed, false, JSON.stringify(followUp));
+    assert.match(r.questions[0], /- x \(no follow-up issue\)$/, JSON.stringify(followUp));
+  }
+  for (const followUp of [` ${url}\n`, " o/r#20 "]) assert.equal((await settle(followUp)).closed, true, JSON.stringify(followUp));
+});
+
 test("#2112 review: an open issue named only by a link's label is not verified coverage", async () => {
   const issues = { "o/r#20": { state: "open" }, "other/release#22": { state: "open" } };
   for (const url of ["https://github.com/other/release/issues/22", "https://example.com/x"]) {
