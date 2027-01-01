@@ -344,6 +344,15 @@ test("#2112 review: an open issue named only by a link's label is not verified c
     assert.equal(r.closed, false, url);
     assert.match(r.questions[0], /o\/r#20 is not referenced by the delivered PRs/, url);
   }
+  // Issue #2112 review: the same when a blank line splits the link, or a no-break space makes `href` another name.
+  for (const body of [
+    "<div>\n<a href=\"https://example.com\">\n\n#20\n\n</a>\n</div>",
+    "<div>\n<a \u00a0href=\"https://github.com/o/r/issues/20\">docs</a>\n</div>",
+  ]) {
+    const r = await settleRemaining(body, issues, { issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] });
+    assert.equal(r.closed, false, body);
+    assert.match(r.questions[0], /o\/r#20 is not referenced by the delivered PRs/, body);
+  }
   const linked = await settleRemaining("Follow-up: [#20](https://github.com/other/release/issues/22)", issues, { issueRemainingItems: [{ item: "x", followUp: "other/release#22" }] });
   assert.equal(linked.closed, true);
 });

@@ -22,11 +22,12 @@ const DROPPED = " (link) ";
 
 /** Scan the HTML tag `src` opens with, the way a browser does: an attribute's value is opaque, so nothing quoted
  *  in it can pass for another attribute, and the first `href` wins. `end` is past its `>` (the end of `src` when
- *  the tag never closes, which hides the rest). Null when `src` does not open with a tag. */
-function scanTag(src: string): { name: string; href: string | null; end: number } | null {
-  const open = /^<(\/?[a-z][\w:-]*)(?=[\s/>]|$)/i.exec(src);
+ *  the tag never closes, which hides the rest). Null when `src` does not open with a tag. Only HTML's own ASCII
+ *  whitespace separates: to `\s` a no-break space would too, and turn part of a name into an `href`. */
+function scanTag(src: string): { name: string; href: string | null; end: number; closed: boolean } | null {
+  const open = /^<(\/?[a-z][^\t\n\f\r />]*)/i.exec(src);
   if (!open) return null;
-  const attribute = /[\s/]*(=?[^\s/>=]*)(?:\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*)))?/y;
+  const attribute = /[\t\n\f\r /]*(=?[^\t\n\f\r />=]*)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\t\n\f\r >]*)))?/y;
   let href: string | null = null;
   let end = open[0].length;
   while (end < src.length && src[end] !== ">") {
@@ -36,7 +37,7 @@ function scanTag(src: string): { name: string; href: string | null; end: number 
     if (href === null && m[1].toLowerCase() === "href") href = m[2] ?? m[3] ?? m[4] ?? "";
     end = attribute.lastIndex;
   }
-  return { name: open[1].toLowerCase(), href, end: Math.min(end + 1, src.length) };
+  return { name: open[1].toLowerCase(), href, end: Math.min(end + 1, src.length), closed: src[end] === ">" };
 }
 
 /** Leaves `*` and `_` as plain text: emphasis says nothing about a reference, and matching unbalanced
@@ -47,15 +48,73 @@ class NoEmphasisTokenizer extends marked.Tokenizer {
   }
 }
 
+const UNCLOSED_COMMENT = /^<!--(?!-?>|[\s\S]*?-->)/;
+
 /** For a raw HTML block, which reaches the browser as written: a tag Markdown finds malformed (no space between
- *  attributes, never closed) is still a tag there, not text. */
+ *  attributes, never closed) is still a tag there, not text, and so is a comment that never closes. */
 class HtmlBlockTokenizer extends NoEmphasisTokenizer {
   override tag(src: string): Tokens.Tag | undefined {
     const tag = super.tag(src);
-    const end = tag ? undefined : scanTag(src)?.end;
+    const end = tag ? undefined : UNCLOSED_COMMENT.test(src) ? src.length : scanTag(src)?.end;
     if (end === undefined) return tag;
     const raw = src.slice(0, end);
     return { type: "html", raw, text: raw, block: false, inLink: this.lexer.state.inLink, inRawBlock: this.lexer.state.inRawBlock };
+  }
+}
+
+/** The rendered text, written in document order. Markdown ends a block at a blank line but HTML does not, so an
+ *  open `<a href>` lives here, not in a block: all that follows is its label until `</a>`, the next `<a href>`
+ *  or the end of the document. */
+class RefText {
+  private readonly out: string[] = [];
+  private readonly link: (dest: string, label: string) => string;
+  private anchor: { href: string; label: string[]; slot: number } | null = null;
+  private struck = false;
+  private cut = false;
+
+  constructor(link: (dest: string, label: string) => string) {
+    this.link = link;
+  }
+
+  /** Write `text`, the rendering of the source `raw`. */
+  emit(text: string, raw = text): void {
+    if (this.struck || this.cut) return;
+    this.anchor?.label.push(raw);
+    this.out.push(this.anchor ? nl(raw) : text);
+  }
+
+  openAnchor(href: string): void {
+    this.closeAnchor();
+    if (this.cut) return;
+    // A struck-out link is no reference, but its label still runs on past the strike-out.
+    this.anchor = { href: this.struck ? "" : href, label: [], slot: this.out.length };
+    this.out.push("");
+  }
+
+  closeAnchor(): void {
+    if (this.anchor && !this.cut) this.settle();
+  }
+
+  /** Write nothing of what `walk` emits; the anchors it opens or closes still do. */
+  strike(walk: () => void): void {
+    this.struck = true;
+    walk();
+    this.struck = false;
+  }
+
+  /** An unclosed tag or comment: the browser reads on inside it, so nothing after it is known to be text. */
+  cutOff(): void {
+    this.cut = true;
+  }
+
+  finish(): string {
+    this.settle();
+    return this.out.join("");
+  }
+
+  private settle(): void {
+    if (this.anchor) this.out[this.anchor.slot] = this.link(this.anchor.href, this.anchor.label.join(""));
+    this.anchor = null;
   }
 }
 
@@ -65,47 +124,59 @@ class HtmlBlockTokenizer extends NoEmphasisTokenizer {
 export function markdownRefText(markdown: string, linkText: (dest: string, label: string) => string | null): string {
   const root = marked.lexer(markdown, { gfm: true, tokenizer: new NoEmphasisTokenizer() });
   const relex = (raw: string, tokenizer = new NoEmphasisTokenizer()): MdToken[] => relexInline(raw, root.links, { gfm: true, tokenizer });
-  const link = (dest: string, label: string, raw: string): string => `${linkText(dest, label) ?? DROPPED}${nl(raw)}`;
+  const link = (dest: string, label: string): string => linkText(dest, label) ?? DROPPED;
+  /** Code or a comment: its tags are text on the page, so its anchors end with it. */
+  const quoted = (raw: string): string => {
+    const text = new RefText(link);
+    inline(relex(raw), text);
+    return text.finish();
+  };
 
-  const inline = (tokens: readonly MdToken[]): string => {
-    let out = "";
-    for (let i = 0; i < tokens.length; i++) {
-      const t = tokens[i];
-      if (t.type === "link") out += link(t.href ?? "", t.text ?? "", t.raw);
-      else if (t.type === "image" || t.type === "del") out += `${DROPPED}${nl(t.raw)}`;
-      else if (t.type === "codespan") out += `\`${inline(relex(t.text ?? ""))}\``;
+  const inline = (tokens: readonly MdToken[], out: RefText): void => {
+    for (const t of tokens) {
+      const children = kids(t);
+      if (t.type === "link") out.emit(`${link(t.href ?? "", t.text ?? "")}${nl(t.raw)}`, t.raw);
+      else if (t.type === "image") out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
+      else if (t.type === "del") {
+        out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
+        out.strike(() => inline(children ?? [], out));
+      } else if (t.type === "codespan") out.emit(`\`${quoted(t.text ?? "")}\``, t.raw);
       else if (t.type === "html") {
         const comment = /^<!--([\s\S]*?)-->/.exec(t.raw);
         const tag = scanTag(t.raw);
-        if (comment) out += `<!--${inline(relex(comment[1]))}-->`;
-        else if (tag?.name === "a" && tag.href !== null) {
-          // An HTML link: everything up to its `</a>` (or the end, when unclosed) is its label.
-          const close = tokens.findIndex((c, j) => j > i && c.type === "html" && /^<\/a\s*>/i.test(c.raw));
-          const end = close < 0 ? tokens.length : close;
-          const label = tokens.slice(i + 1, end).map((c) => c.raw).join("");
-          out += link(tag.href, label, label);
-          i = end;
-        } else out += ` ${nl(t.raw)}`;
-      } else out += kids(t) ? inline(kids(t) ?? []) : t.raw;
+        if (comment) out.emit(`<!--${quoted(comment[1])}-->`, t.raw);
+        else if (tag ? !tag.closed : UNCLOSED_COMMENT.test(t.raw)) out.cutOff();
+        else if (tag?.name === "a" && tag.href !== null) out.openAnchor(tag.href);
+        else {
+          if (tag?.name === "/a") out.closeAnchor();
+          out.emit(` ${nl(t.raw)}`, t.raw);
+        }
+      } else if (children) inline(children, out);
+      else out.emit(t.raw);
     }
-    return out;
   };
 
-  const block = (tokens: readonly MdToken[]): string =>
-    tokens
-      .map((t): string => {
-        if (t.type === "list") return (t.items ?? []).map((item: MdToken) => block(kids(item) ?? [])).join("\n");
-        if (t.type === "blockquote") return block(kids(t) ?? []);
-        if (t.type === "table") {
-          return [t.header, ...t.rows].map((row: MdToken[]) => row.map((cell) => inline(kids(cell) ?? [])).join(" | ")).join("\n");
+  const block = (tokens: readonly MdToken[], out: RefText): void => {
+    for (const t of tokens) {
+      if (t.type === "list") for (const item of t.items ?? []) block(kids(item) ?? [], out);
+      else if (t.type === "blockquote") block(kids(t) ?? [], out);
+      else if (t.type === "table") {
+        for (const row of [t.header, ...t.rows]) {
+          for (const cell of row) {
+            inline(kids(cell) ?? [], out);
+            out.emit(" | ");
+          }
+          out.emit("\n");
         }
-        // A definition is invisible; the links that use it resolve to its destination.
-        if (t.type === "def" || t.type === "space") return "";
-        if (t.type === "code") return inline(relex(t.text ?? ""));
-        if (t.type === "html") return inline(relex(t.raw, new HtmlBlockTokenizer()));
-        return inline(kids(t) ?? [t]);
-      })
-      .join("\n");
+      } else if (t.type === "code") out.emit(quoted(t.text ?? ""), t.raw);
+      else if (t.type === "html") inline(relex(t.raw, new HtmlBlockTokenizer()), out);
+      // A definition is invisible; the links that use it resolve to its destination.
+      else if (t.type !== "def" && t.type !== "space") inline(kids(t) ?? [t], out);
+      out.emit("\n");
+    }
+  };
 
-  return block(root);
+  const text = new RefText(link);
+  block(root, text);
+  return text.finish();
 }

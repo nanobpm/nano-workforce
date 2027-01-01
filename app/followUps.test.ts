@@ -309,13 +309,38 @@ test("#2112 review: a link label, alt text or struck-out text never yields a ref
     ["<div title=\"see #20 now\"class=\"x\">y</div>", []],
     ["<div title=\"see #20 now", []],
     ["<div>\n1 < 2, see #20\n</div>", ["o/r#20"]],
+    // Only ASCII whitespace separates attributes, so these names merely contain `href`, `title` or `a`.
+    ...["\u00a0", "\u3000", "\ufeff", "\v"].flatMap((sp): Array<[string, string[]]> => [
+      [`<div>\n<a ${sp}href="${url}">docs</a>\n</div>`, []],
+      [`<div>\n<a href${sp}="${url}">docs</a>\n</div>`, []],
+      [`<div>\n<a${sp}title="#20" href="${url}">docs</a>\n</div>`, []],
+    ]),
+    [`<div>\n<a\t\f\nhref\n=\n"${url}">#20</a>\n</div>`, dest],
+    // A blank line ends the Markdown block, not the HTML link: its label runs to `</a>`, wherever that is.
+    ["<div>\n<a href=\"https://example.com\">\n\n#20\n\n</a>\n</div>", []],
+    [`<div>\n<a href="${url}">\n\n#20\n\n</a>\n</div>\n\n#21`, [...dest, "o/r#21"]],
+    ["<a href=\"https://example.com\">\n\n- #20\n\n> #21\n\n`#22`\n\n    #23\n\n| a |\n| --- |\n| #24 |\n\n</a>\n\n#25", ["o/r#25"]],
+    ["- <a href=\"https://example.com\">docs\n- #20</a>\n- #21", ["o/r#21"]],
+    ["see <a href=\"https://example.com\">docs\n\n#20", []],
+    ["~~see <a href=\"https://example.com\">docs~~ #20</a> #21", ["o/r#21"]],
+    [`<a href="https://example.com">\n\n#20\n\n<a href="${url}">\n\n#21\n\n</a>\n\n#22`, [...dest, "o/r#22"]],
+    // Quoted tags are text, so they neither open nor close a link.
+    ["`<a href=\"https://example.com\">`\n\n#20", ["o/r#20"]],
+    ["<a href=\"https://example.com\">\n\n`</a>` <!-- </a> --> #20\n\n</a>", []],
+    // A tag or comment a blank line cuts in two swallows what follows.
+    ["<div>\n<a title=\"\n\n#20\n\n\" href=\"https://example.com\">docs</a>\n</div>", []],
+    ["<a href=\"https://example.com\">\n<!--\n\n</a>\n\n-->\n\n#20\n\n</a>", []],
   ] as const) {
     assertEquals([...parseIssueMentions(body, "o/r")], [...want], body);
+  }
+  // A tracker keyword still reaches a destination whose label spans blocks.
+  for (const body of [`Follow-up: <a href="${url}">docs\n\n#20</a>`, `<a href="${url}">\n\nFollow-up: #20\n\n</a>`]) {
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), dest, body);
   }
 });
 
 test("#2112 review: reading references stays fast on malformed link floods", () => {
-  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "**a", "*a_", "<!--", "`"]) {
+  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`"]) {
     const start = Date.now();
     parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
     assert(Date.now() - start < 2000, `${flood}: ${Date.now() - start}ms`);
