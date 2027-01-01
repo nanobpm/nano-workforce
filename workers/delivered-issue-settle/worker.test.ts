@@ -368,6 +368,13 @@ test("#2112 review: an open issue named only by a link's label is not verified c
   assert.equal(linked.closed, true);
 });
 
+test("#2112 review: a follow-up named only in an HTML strike-out is not verified coverage", async () => {
+  const r = await settleRemaining("<del>Follow-up: #20</del>", { "o/r#20": { state: "open" } }, { issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] });
+  assert.equal(r.closed, false);
+  assert.equal(r.questions.length, 1);
+  assert.match(r.questions[0], /o\/r#20 is not referenced by the delivered PRs/);
+});
+
 test("#2112 review: a follow-up named only by a URL that runs on past a non-ASCII space is not verified coverage", async () => {
   const url = "https://github.com/o/r/issues/20";
   for (const link of [`${url}\u00a0/../21`, `${url}\u3000/../21`, `${url}\u00a0`, `[docs](${url}\u00a0)`, `<${url}\u00a0>`, `<a href="${url}\u00a0">docs</a>`, `<a href="${url}?q=1\u00a0">docs</a>`, `<a href="${url}/.. ">docs</a>`, "github.com/o/r/issues/20\u00a0/../21"]) {

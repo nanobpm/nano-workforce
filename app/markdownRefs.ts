@@ -78,14 +78,20 @@ class HtmlBlockTokenizer extends NoEmphasisTokenizer {
   }
 }
 
+/** The HTML tags that strike text out, as `~~` does. */
+const STRIKE_TAGS: ReadonlySet<string> = new Set(["del", "s", "strike"]);
+
 /** The rendered text, written in document order. Markdown ends a block at a blank line but HTML does not, so an
  *  open `<a href>` lives here, not in a block: all that follows is its label until `</a>`, the next `<a href>`
- *  or the end of the document. */
+ *  or the end of the document. So does an open HTML strike-out, which only its own closing tag ends. */
 class RefText {
   private readonly out: string[] = [];
   private readonly link: (dest: string, label: string) => string;
   private anchor: { href: string; label: string[]; slot: number } | null = null;
+  /** Inside a `~~` run. */
   private struck = false;
+  /** How many HTML strike-outs are open, per tag name (no entry when none is). */
+  private readonly strikes = new Map<string, number>();
   private cut = false;
 
   constructor(link: (dest: string, label: string) => string) {
@@ -95,6 +101,10 @@ class RefText {
   /** Write `text`, the rendering of the source `raw`. */
   emit(text: string, raw = text): void {
     if (this.struck || this.cut) return;
+    if (this.strikes.size > 0) {
+      this.out.push(nl(raw));
+      return;
+    }
     this.anchor?.label.push(raw);
     this.out.push(this.anchor ? nl(raw) : text);
   }
@@ -103,7 +113,7 @@ class RefText {
     this.closeAnchor();
     if (this.cut) return;
     // A struck-out link is no reference, but its label still runs on past the strike-out.
-    this.anchor = { href: this.struck ? "" : href, label: [], slot: this.out.length };
+    this.anchor = { href: this.struck || this.strikes.size > 0 ? "" : href, label: [], slot: this.out.length };
     this.out.push("");
   }
 
@@ -116,6 +126,16 @@ class RefText {
     this.struck = true;
     walk();
     this.struck = false;
+  }
+
+  /** Open or close the HTML strike-out that the tag `name` stands for; any other tag, or a stray closing one, is ignored. */
+  strikeTag(name: string): void {
+    const closes = name.startsWith("/");
+    const tag = closes ? name.slice(1) : name;
+    if (!STRIKE_TAGS.has(tag)) return;
+    const open = (this.strikes.get(tag) ?? 0) + (closes ? -1 : 1);
+    if (open > 0) this.strikes.set(tag, open);
+    else this.strikes.delete(tag);
   }
 
   /** An unclosed tag or comment: the browser reads on inside it, so nothing after it is known to be text. */
@@ -158,11 +178,22 @@ export function markdownRefText(markdown: string, linkText: (dest: string, label
     return text.finish();
   };
 
+  /** A link's label is not written, but a strike-out it opens or closes still runs on past the link. */
+  const labelStrikes = (tokens: readonly MdToken[], out: RefText): void => {
+    for (const t of tokens) {
+      const tag = t.type === "html" ? scanTag(t.raw) : null;
+      if (tag) out.strikeTag(tag.name);
+      else if (t.type !== "image") labelStrikes(kids(t) ?? [], out);
+    }
+  };
+
   const inline = (tokens: readonly MdToken[], out: RefText): void => {
     for (const t of tokens) {
       const children = kids(t);
-      if (t.type === "link") out.emit(`${link(linkDest(t), t.text ?? "")}${nl(t.raw)}`, t.raw);
-      else if (t.type === "image") out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
+      if (t.type === "link") {
+        out.emit(`${link(linkDest(t), t.text ?? "")}${nl(t.raw)}`, t.raw);
+        labelStrikes(children ?? [], out);
+      } else if (t.type === "image") out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
       else if (t.type === "del") {
         out.emit(`${DROPPED}${nl(t.raw)}`, t.raw);
         out.strike(() => inline(children ?? [], out));
@@ -175,7 +206,8 @@ export function markdownRefText(markdown: string, linkText: (dest: string, label
         else if (tag?.name === "a" && tag.href !== null) out.openAnchor(tag.href);
         else {
           if (tag?.name === "/a") out.closeAnchor();
-          out.emit(` ${nl(t.raw)}`, t.raw);
+          out.emit(`${tag && STRIKE_TAGS.has(tag.name) ? DROPPED : " "}${nl(t.raw)}`, t.raw);
+          if (tag) out.strikeTag(tag.name);
         }
       } else if (children) inline(children, out);
       else out.emit(t.raw);
