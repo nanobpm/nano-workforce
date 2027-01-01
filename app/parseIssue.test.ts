@@ -112,6 +112,16 @@ test("#2112 review: a URL a browser would resolve to another issue or PR names n
   }
 });
 
+test("#2112 review: a dot segment before trailing whitespace is still one", () => {
+  for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
+    const url = `https://github.com/o/r/${kind}/20`;
+    for (const end of ["", " ", "\t", "\n", "\v", "\f", "\r", " \r\n", "/", "?q", "#x"]) {
+      for (const dots of ["/.", "/..", "/files/..", "/files/."]) assertEquals(parse(`${url}${dots}${end}`), null, JSON.stringify(dots + end));
+      for (const plain of ["/files", "/.github", "/..x", "/..."]) assertEquals(parse(`${url}${plain}${end}`)?.number, 20, JSON.stringify(plain + end));
+    }
+  }
+});
+
 test("#2112 review: non-ASCII whitespace around an issue or PR URL is part of it, so the URL names nothing", () => {
   for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
     for (const suffix of ["", "/", "/files", "?q=1", "#x"]) {

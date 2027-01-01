@@ -480,30 +480,33 @@ const FOLLOW_UP_TRACKER = `(?<![^\\W_]_{0,3})(?:${FOLLOW_UP_TRACKER_KEYWORDS.map
 const FOLLOW_UP_TRACKER_RE = new RegExp(`${FOLLOW_UP_TRACKER}\\s*(\\S+)`, "gi");
 const FOLLOW_UP_LABEL_RE = new RegExp(FOLLOW_UP_TRACKER, "i");
 
-/** An `owner/repo` of plain name characters only (`parseIssue` lets any but a slash through). */
-const REPO_SLUG = /^[\w.-]+\/[\w.-]+$/;
+/** An `owner/repo` of plain name characters only (`parseIssue` lets any but a slash through). An owner starts with
+ *  a letter or digit, so trimming emphasis off a reference never changes it. */
+const REPO_SLUG = /^[a-z\d][\w.-]*\/[\w.-]+$/i;
 
 /** A PR text as plain reference tokens (`markdownRefText`): a link to an issue reads as its destination, keeping
  *  a tracker keyword from its label (`[Follow-up: x](url)`); a link to anything else is no reference.
  *  Emphasis markers stay: deleting one would join its neighbours (`#2*0` into `#20`), so `issueRefOf` trims them
- *  off a whole token instead. A destination is one opaque reference, written in its canonical form so that the
- *  readers can neither trim it nor find a second reference in its query or fragment. */
+ *  off a whole token instead. A destination is one opaque reference, written as `owner/repo#N`: a URL is only ever
+ *  read here, whole, so one left in the text is no link on GitHub and names nothing. Without a scheme a
+ *  destination is a path on the page's own site, not a GitHub URL. */
 function unwrapMarkdownRefs(markdown: string): string {
   return markdownRefText(markdown, (href, label) => {
-    const ref = parseIssue(href);
+    const ref = /^[\t\n\v\f\r ]*https?:/i.test(href) ? parseIssue(href) : null;
     if (!ref || !REPO_SLUG.test(ref.repo)) return null;
     const keyword = label.match(FOLLOW_UP_LABEL_RE);
-    return ` ${keyword ? `${keyword[0]} ` : ""}${ref.url} `;
+    return ` ${keyword ? `${keyword[0]} ` : ""}${ref.planKey} `;
   });
 }
 
-/** The issue a whole token names (`#N` in `repo`, `owner/repo#N`, an issue URL), or null. Emphasis markers and
+/** The issue a whole token names (`#N` in `repo`, or `owner/repo#N`), or null. A URL is none: the
+ *  text may be split inside it, and `unwrapMarkdownRefs` has already read every linked one. Emphasis markers and
  *  closing punctuation around it are ignored; anything inside it is part of it, so `#2*0` names nothing. */
 function issueRefOf(raw: string, repo: string): { repo: string; number: number } | null {
   const token = trimChars(raw, "*_", "*_.,;:!?)");
   if (/^#\d+$/.test(token)) return { repo, number: Number(token.slice(1)) };
   const ref = parseIssue(token);
-  return ref && REPO_SLUG.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
+  return ref && ref.planKey === token && REPO_SLUG.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
 }
 
 /** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo

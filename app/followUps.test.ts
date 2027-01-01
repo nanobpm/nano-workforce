@@ -389,7 +389,10 @@ test("#2112 review: an explicit link destination is one opaque reference, whatev
     [`**${url}`, []],
     ["o/x#20**", []],
     ["**o/x#20", []],
-    ["https://github.com/_o/x/issues/20", ["_o/x#20"]],
+    ["https://github.com/_o/x/issues/20", []],
+    // Without a scheme a destination is a path on the page's own site.
+    ["github.com/o/x/issues/20", []],
+    ["o/x#20", []],
     ["https://github.com/o,o/x/issues/20", []],
     [`${url}?q=**`, ["o/x#20"]],
     [`${url}?q=,o/r#21`, ["o/x#20"]],
@@ -442,6 +445,40 @@ test("#2112 review: only ASCII whitespace or `<` ends a bare URL, and none else 
   // The space after a closed link is text again, so it still separates the reference that follows.
   for (const body of ["[docs](https://example.com/x)\u00a0o/x#20", "<https://example.com/x>\u00a0o/x#20"]) assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], body);
   assertEquals([...parseIssueMentions(`${url}\ue000`, "o/r")], [], "a private-use character is no space");
+});
+
+test("#2112 review: a URL GitHub does not link names nothing, wherever it is cut, in either reader", () => {
+  const unlinked: string[] = [];
+  for (const url of ["github.com/o/x/issues/20", "GitHub.com/o/x/issues/20", "xhttps://github.com/o/x/issues/20"]) {
+    for (const rest of ["", ".", "?q=1", ...["\u00a0", "\u3000", ",", ";", "'", "|", "(", ")", "[", "`", "\"", "<b></b>", " "].map((cut) => `${cut}/../21`)]) unlinked.push(`${url}${rest}`);
+  }
+  for (const text of unlinked) {
+    for (const body of [text, `**${text}**`, `<!-- ${text} -->`, `<div>\n${text}\n</div>`, `    ${text}`].map((t) => `Follow-up: ${t}`)) {
+      assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+      assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+    }
+  }
+});
+
+test("#2112 review: a destination is validated as written, before any space in it is masked, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  for (const space of ["\u00a0", "\u3000", "\ufeff", "\u2028"]) {
+    for (const suffix of ["?q=1", "#x", "/", "?"]) {
+      const dest = `${url}${suffix}${space}`;
+      for (const link of [dest, `<a href="${dest}">docs</a>`, `<div>\n<a href='${dest}'>docs</a>\n</div>`, `[docs](<${dest}>)`, `[docs](${dest})`, `[docs][t]\n\n[t]: <${dest}>`]) {
+        const body = `Follow-up: ${link}`;
+        assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+        assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+      }
+    }
+  }
+  for (const space of ["", " ", "\t", "\n"]) {
+    for (const dots of [".", ".."]) {
+      const body = `Follow-up: <a href="${url}/${dots}${space}">docs</a>`;
+      assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+      assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+    }
+  }
 });
 
 test("#2112 review: reading references stays fast on malformed link floods", () => {

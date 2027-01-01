@@ -141,9 +141,8 @@ const URL_RUN = /(?:https?:\/\/|www\.)[^\t\n\v\f\r <]*/gi;
  *  tokenizer's `url()` would do the same but turns off the lexer's linear path. */
 const URL_SPACE = "\ue000";
 const maskUrlSpaces = (s: string): string => s.replaceAll(URL_SPACE, "\ue001").replace(URL_RUN, (url) => url.replace(/\s/g, URL_SPACE));
-/** Undo it in rendered text, where a run may have reached past its link (`[docs](url)<U+00A0>#21`); not in a URL
- *  still there, which the lexer left as text. */
-const unmaskUrlSpaces = (s: string): string => s.replace(new RegExp(`${URL_RUN.source}|${URL_SPACE}`, "gi"), (m) => (m === URL_SPACE ? "\u00a0" : m));
+/** Undo it, in a destination before it is judged and in the rendered text. */
+const unmaskUrlSpaces = (s: string): string => s.replaceAll(URL_SPACE, "\u00a0");
 
 /** Render `markdown` for a reference scan. `linkText` turns a link's destination and label into text. HTML tags
  *  go; images and struck-out text become a placeholder; code and comments stay, with the links quoted in
@@ -151,7 +150,7 @@ const unmaskUrlSpaces = (s: string): string => s.replace(new RegExp(`${URL_RUN.s
 export function markdownRefText(markdown: string, linkText: (dest: string, label: string) => string | null): string {
   const root = marked.lexer(maskUrlSpaces(markdown), { gfm: true, tokenizer: new NoEmphasisTokenizer() });
   const relex = (raw: string, tokenizer = new NoEmphasisTokenizer()): MdToken[] => relexInline(raw, root.links, { gfm: true, tokenizer });
-  const link = (dest: string, label: string): string => linkText(dest, label) ?? DROPPED;
+  const link = (dest: string, label: string): string => linkText(unmaskUrlSpaces(dest), unmaskUrlSpaces(label)) ?? DROPPED;
   /** Code or a comment: its tags are text on the page, so its anchors end with it. */
   const quoted = (raw: string): string => {
     const text = new RefText(link);

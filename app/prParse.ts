@@ -19,7 +19,7 @@ export interface ParsedPr {
 export function githubRefUrl(kind: "issues" | "pull"): RegExp {
   const space = "[\\t\\n\\v\\f\\r ]*";
   const name = "(?!\\.{1,2}/)([\\w.-]+)";
-  return new RegExp(`^${space}(?:https?://)?(?:www\\.)?github\\.com/${name}/${name}/${kind}/(\\d+)(?:/(?!\\.{1,2}(?:[/?#]|$))[\\w.-]*)*(?:[?#].*)?(?<!\\s)${space}$`, "i");
+  return new RegExp(`^${space}(?:https?://)?(?:www\\.)?github\\.com/${name}/${name}/${kind}/(\\d+)(?:/(?!\\.{1,2}(?![\\w.-]))[\\w.-]*)*(?:[?#].*)?(?<!\\s)${space}$`, "i");
 }
 const PR_URL = githubRefUrl("pull");
 
