@@ -111,3 +111,20 @@ test("#2112 review: a URL a browser would resolve to another issue or PR names n
     if (Date.now() - start > 1000) throw new Error("slow URL match");
   }
 });
+
+test("#2112 review: non-ASCII whitespace around an issue or PR URL is part of it, so the URL names nothing", () => {
+  for (const [kind, parse] of [["issues", parseIssue], ["pull", parsePr]] as const) {
+    for (const suffix of ["", "/", "/files", "?q=1", "#x"]) {
+      const url = `https://github.com/o/r/${kind}/20${suffix}`;
+      for (const space of ["\u00a0", "\u3000", "\ufeff", "\u2028"]) {
+        for (const bad of [`${space}${url}`, `${url}${space}`, ` ${space}${url}`, `${url}${space} `]) assertEquals(parse(bad), null, JSON.stringify(bad));
+      }
+      assertEquals(parse(` \t\r\n${url}\n\f\v `)?.number, 20, url);
+    }
+    // The shorthand is no URL: its surrounding whitespace is still trimmed.
+    assertEquals(parse("\u00a0o/r#20\u00a0")?.repo, "o/r");
+    const start = Date.now();
+    assertEquals(parse(`https://github.com/o/r/${kind}/20?${" ".repeat(100_000)}\nx`), null);
+    if (Date.now() - start > 1000) throw new Error("slow URL match");
+  }
+});

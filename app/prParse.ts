@@ -13,10 +13,13 @@ export interface ParsedPr {
 /** The ONE GitHub issue/PR URL shape: exact host, captures owner, repo and number, and may carry a deeper path,
  *  query or fragment. A browser rewrites a path before it requests it: `issues/20/../21` is issue 21, as are its
  *  `%2e%2e`, `\` and `&#46;` spellings. So the path holds plain name characters only and no `.` or `..` segment:
- *  a URL that could resolve to another number than the one written names nothing. */
+ *  a URL that could resolve to another number than the one written names nothing. ASCII whitespace around the URL
+ *  is ignored; any other (a no-break space) is part of it, so a URL that starts or ends with one names nothing:
+ *  match the input as it is, never after `trim()`, which strips both. */
 export function githubRefUrl(kind: "issues" | "pull"): RegExp {
+  const space = "[\\t\\n\\v\\f\\r ]*";
   const name = "(?!\\.{1,2}/)([\\w.-]+)";
-  return new RegExp(`^(?:https?://)?(?:www\\.)?github\\.com/${name}/${name}/${kind}/(\\d+)(?:/(?!\\.{1,2}(?:[/?#]|$))[\\w.-]*)*(?:[?#].*)?$`, "i");
+  return new RegExp(`^${space}(?:https?://)?(?:www\\.)?github\\.com/${name}/${name}/${kind}/(\\d+)(?:/(?!\\.{1,2}(?:[/?#]|$))[\\w.-]*)*(?:[?#].*)?(?<!\\s)${space}$`, "i");
 }
 const PR_URL = githubRefUrl("pull");
 
@@ -35,7 +38,7 @@ export function parsePr(input: unknown): ParsedPr | null {
   // than the submitted value) or time out (#857). Supported URL suffixes (`/files`, `?query`,
   // `#fragment`) are preserved via the trailing group. This is the ONE PR-URL grammar; every
   // downstream (`parsePrTarget`/`parsePlanKey` in readiness.ts, etc.) inherits the anchoring.
-  let m = s.match(PR_URL);
+  let m = input.match(PR_URL);
   if (m) {
     const repo = `${m[1]}/${m[2]}`;
     const number = Number(m[3]);

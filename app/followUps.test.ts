@@ -421,8 +421,31 @@ test("#2112 review: an explicit link destination is one opaque reference, whatev
   }
 });
 
+test("#2112 review: only ASCII whitespace or `<` ends a bare URL, and none else is trimmed off a destination, in either reader", () => {
+  const url = "https://github.com/o/x/issues/20";
+  const unlinked: string[] = [];
+  for (const space of ["\u00a0", "\u1680", "\u2003", "\u2028", "\u202f", "\u3000", "\ufeff"]) {
+    const dest = `${url}${space}`;
+    unlinked.push(`${dest}/../21`, `**${dest}/../21**`, `www.github.com/o/x/issues/20${space}/../21`, `\`${dest}/../21\``, `<!-- ${dest}/../21 -->`, `<a name="x">${dest}/../21</a>`);
+    unlinked.push(dest, `${dest} and more`, `${dest}.`, `[docs](${dest})`, `[docs](${dest} "title")`, `[docs](<${dest}>)`, `[docs][t]\n\n[t]: ${dest}`, `[docs][t]\n\n[t]: <${dest}>`, `<${dest}>`, `<a href="${dest}">docs</a>`, `<a href=${dest}>docs</a>`, `[docs](${space}${url})`, `<a href="${space}${url}">docs</a>`);
+  }
+  for (const text of unlinked) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r"), [], JSON.stringify(body));
+    assertEquals([...parseIssueMentions(body, "o/r")], [], JSON.stringify(body));
+  }
+  for (const text of [`${url} and more`, `${url}\tand more`, `${url}\nand more`, `${url}<br>more`, `${url} \u00a0/../21`, `[docs](${url})\u00a0and more`, `[docs]( ${url} )`, `<a href=" ${url} ">docs</a>`]) {
+    const body = `Follow-up: ${text}`;
+    assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), ["o/x#20"], JSON.stringify(body));
+    assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], JSON.stringify(body));
+  }
+  // The space after a closed link is text again, so it still separates the reference that follows.
+  for (const body of ["[docs](https://example.com/x)\u00a0o/x#20", "<https://example.com/x>\u00a0o/x#20"]) assertEquals([...parseIssueMentions(body, "o/r")], ["o/x#20"], body);
+  assertEquals([...parseIssueMentions(`${url}\ue000`, "o/r")], [], "a private-use character is no space");
+});
+
 test("#2112 review: reading references stays fast on malformed link floods", () => {
-  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`", "*", "_", "*.", "._"]) {
+  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`", "*", "_", "*.", "._", "https://a.b\u00a0", "https://a.b\u00a0 "]) {
     const start = Date.now();
     parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
     parseIssueMentions(`${flood.repeat(Math.floor(64_000 / flood.length))}x`, "o/r");

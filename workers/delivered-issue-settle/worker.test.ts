@@ -357,6 +357,15 @@ test("#2112 review: an open issue named only by a link's label is not verified c
   assert.equal(linked.closed, true);
 });
 
+test("#2112 review: a follow-up named only by a URL that runs on past a non-ASCII space is not verified coverage", async () => {
+  const url = "https://github.com/o/r/issues/20";
+  for (const link of [`${url}\u00a0/../21`, `${url}\u3000/../21`, `${url}\u00a0`, `[docs](${url}\u00a0)`, `<${url}\u00a0>`, `<a href="${url}\u00a0">docs</a>`]) {
+    const r = await settleRemaining(`Follow-up: ${link}`, { "o/r#20": { state: "open" } }, { issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] });
+    assert.equal(r.closed, false, JSON.stringify(link));
+    assert.match(r.questions[0], /o\/r#20 is not referenced by the delivered PRs/, JSON.stringify(link));
+  }
+});
+
 test("#2112 review: an undecodable GitHub body on ANY settle call retries, never parks on a human", async () => {
   const answer = (method: string, p: string): unknown => {
     if (method !== "GET") return { id: 1 };

@@ -35,7 +35,7 @@ export function parseIssue(input: string): ParsedIssue | null {
   // (`github.com@evil.com`), or any prose-wrapped occurrence — and issue intake then operated on the
   // embedded `owner/repo`, a DIFFERENT target than the submitted value (#857 review). Supported URL
   // suffixes (`?query`, `#fragment`) still parse ({@link githubRefUrl}).
-  const m = s.match(ISSUE_URL);
+  const m = input.match(ISSUE_URL);
   if (m) {
     const repo = `${m[1]}/${m[2]}`;
     const number = Number(m[3]);
