@@ -339,10 +339,50 @@ test("#2112 review: a link label, alt text or struck-out text never yields a ref
   }
 });
 
+test("#2112 review: an emphasis delimiter never joins its neighbours into a reference, in either reader", () => {
+  // [text, references]: inside a token a `*` or `_` is part of it, so the token is no reference.
+  const cases: Array<[string, string[]]> = [
+    ["#2*0", []],
+    ["#2**0", []],
+    ["#2*0*", []],
+    ["#2_0", []],
+    ["#*20", []],
+    ["#_20", []],
+    ["#2*_0", []],
+    ["#2\\*0", []],
+    ["o/r*x#20", []],
+    ["o*/r#20", []],
+    ["o/r#2*0", []],
+    ["https://github.com/o/r/issues/2*0", []],
+    ["https:*//github.com/o/r/issues/20", []],
+    ["https://github.com/o/r/iss*ues/20", []],
+    // Around a token they are emphasis, in any nesting and beside punctuation.
+    ["*#20*", ["o/r#20"]],
+    ["**_#20_**", ["o/r#20"]],
+    ["_**o/x#20**_.", ["o/x#20"]],
+    ["**#20.**", ["o/r#20"]],
+    ["**https://github.com/o/x/issues/20**", ["o/x#20"]],
+    ["**[docs](https://github.com/o/x/issues/20)**, _[docs](https://github.com/o/x/issues/21)_ and *#22*", ["o/x#20", "o/x#21", "o/r#22"]],
+    ["_https://github.com/o/x/issues/20_", ["o/x#20"]],
+    ["[docs](https://github.com/o/x/issues/20**)", []],
+    ["***#20***, __#21__ and *#22*", ["o/r#20", "o/r#21", "o/r#22"]],
+  ];
+  for (const [text, want] of cases) {
+    for (const keyword of ["Follow-up:", "**Follow-up:**", "**Follow-up**:", "__Follow-up__:", "_Follow-up:_", "***Follow-up:***"]) {
+      const body = `${keyword} ${text}`;
+      assertEquals(parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`), want, body);
+      assertEquals([...parseIssueMentions(body, "o/r")], want, body);
+    }
+  }
+  // Nor does it make a tracker keyword.
+  for (const body of ["Follow*-up: #20", "Fol*low-up: #20", "my_follow-up: #20"]) assertEquals(parseFollowUpRefs(body, "o/r"), [], body);
+});
+
 test("#2112 review: reading references stays fast on malformed link floods", () => {
-  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`"]) {
+  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "<a href=x>\n\n", "<div>\n<!--\n\n", "**a", "*a_", "<!--", "`", "*", "_", "*.", "._"]) {
     const start = Date.now();
     parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
+    parseIssueMentions(`${flood.repeat(Math.floor(64_000 / flood.length))}x`, "o/r");
     assert(Date.now() - start < 2000, `${flood}: ${Date.now() - start}ms`);
   }
 });

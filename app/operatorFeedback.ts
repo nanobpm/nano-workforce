@@ -475,19 +475,41 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
  *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
  *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
 export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
-const FOLLOW_UP_TRACKER = `\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:`;
+// Emphasis may wrap the keyword (`**Follow-up:**`, `_Follow-up_:`); an underscore inside a word (`my_follow-up`) is no wrapper.
+const FOLLOW_UP_TRACKER = `(?<![^\\W_]_{0,3})(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})[*_]{0,3}:[*_]{0,3}`;
 const FOLLOW_UP_TRACKER_RE = new RegExp(`${FOLLOW_UP_TRACKER}\\s*(\\S+)`, "gi");
 const FOLLOW_UP_LABEL_RE = new RegExp(FOLLOW_UP_TRACKER, "i");
 
 /** A PR text as plain reference tokens (`markdownRefText`): a link to an issue reads as its destination, keeping
  *  a tracker keyword from its label (`[Follow-up: x](url)`); a link to anything else is no reference.
- *  Emphasis is dropped. */
+ *  Emphasis markers stay: deleting one would join its neighbours (`#2*0` into `#20`), so `issueRefOf` trims them
+ *  off a whole token instead. */
 function unwrapMarkdownRefs(markdown: string): string {
-  return markdownRefText(markdown, (dest, label) => {
+  return markdownRefText(markdown, (href, label) => {
+    // The lexer reads the closing markers of an emphasised bare URL (`**https://…/20**`) as part of it.
+    const dest = href === label ? trimChars(href, "", "*_") : href;
     if (!parseIssue(dest)) return null;
     const keyword = label.match(FOLLOW_UP_LABEL_RE);
     return ` ${keyword ? `${keyword[0]} ` : ""}${dest} `;
-  }).replace(/\*+|(?<![\w/.#-])_+|_+(?=[\s:,;)]|$)/g, "");
+  });
+}
+
+/** `s` without the characters of `start` at its front and of `end` at its back (a loop: `/[*_]+$/` is quadratic). */
+function trimChars(s: string, start: string, end: string): string {
+  let from = 0;
+  let to = s.length;
+  while (from < to && start.includes(s[from])) from++;
+  while (to > from && end.includes(s[to - 1])) to--;
+  return s.slice(from, to);
+}
+
+/** The issue a whole token names (`#N` in `repo`, `owner/repo#N`, an issue URL), or null. Emphasis markers and
+ *  closing punctuation around it are ignored; anything inside it is part of it, so `#2*0` names nothing. */
+function issueRefOf(raw: string, repo: string): { repo: string; number: number } | null {
+  const token = trimChars(raw, "*_", "*_.,;:!?)");
+  if (/^#\d+$/.test(token)) return { repo, number: Number(token.slice(1)) };
+  const ref = parseIssue(token);
+  return ref && /^[\w.-]+\/[\w.-]+$/.test(ref.repo) ? { repo: ref.repo, number: ref.number } : null;
 }
 
 /** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
@@ -499,13 +521,8 @@ export function parseFollowUpRefs(markdown: string, repo: string): Array<{ repo:
   for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
     const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
     for (const raw of rest.split(/\s*,\s*|\s+and\s+/)) {
-      const token = (raw.trim().split(/\s+/)[0] ?? "").replace(/[.,;:)]+$/, "");
-      let ref: { repo: string; number: number } | null = null;
-      if (/^#\d+$/.test(token)) ref = { repo, number: Number(token.slice(1)) };
-      else {
-        const p = parseIssue(token);
-        if (p) ref = { repo: p.repo, number: p.number };
-      }
+      // The first word; emphasis markers standing alone (around a link's destination) are none.
+      const ref = issueRefOf(raw.split(/\s+/).find((w) => trimChars(w, "*_", "") !== "") ?? "", repo);
       if (!ref) break;
       out.set(`${ref.repo.toLowerCase()}#${ref.number}`, ref);
     }
@@ -518,13 +535,9 @@ export function parseFollowUpRefs(markdown: string, repo: string): Array<{ repo:
  *  that a follow-up an agent names is really declared by a PR, not invented. */
 export function parseIssueMentions(text: string, repo: string): Set<string> {
   const out = new Set(parseFollowUpRefs(text, repo).map((r) => `${r.repo}#${r.number}`.toLowerCase()));
-  for (const raw of unwrapMarkdownRefs(text).split(/[\s()[\]<>,;"'`*|]+/)) {
-    const token = raw.replace(/[.:!?]+$/, "");
-    if (/^#\d+$/.test(token)) out.add(`${repo}${token}`.toLowerCase());
-    else {
-      const ref = parseIssue(token);
-      if (ref) out.add(ref.planKey.toLowerCase());
-    }
+  for (const raw of unwrapMarkdownRefs(text).split(/[\s()[\]<>,;"'`|]+/)) {
+    const ref = issueRefOf(raw, repo);
+    if (ref) out.add(`${ref.repo}#${ref.number}`.toLowerCase());
   }
   return out;
 }
