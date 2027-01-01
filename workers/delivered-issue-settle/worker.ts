@@ -8,7 +8,7 @@
 
 import type { AppJobHandler } from "@nanobpm/urban";
 import type { DeferredObserverDb } from "../../app/deferredFollowUp.ts";
-import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, ledgerFollowUpRefs, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, parseRemainingItems, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs, uncoveredItemsNote, verifyRemainingItems } from "../../app/deliveredIssue.ts";
+import { closeDeliveredIssue, DeliveredIssueUnreadableError, decideSettle, deliveryPredatesReopen, isIssueStillOpen, issueOpenAfterDeliveryQuestion, ledgerFollowUpRefs, lookupSettleTarget, markIssueSettleDone, noteRemainingScope, parseRemainingItems, readableRest, settleEscalationJobKey, settleRunStillOwnsQueued, splitDeliveredPrs, uncoveredItemsNote, verifyRemainingItems } from "../../app/deliveredIssue.ts";
 import type { Rest } from "../../app/deliveryPrecheck.ts";
 import { recordFeatureEscalation, withFeatureLaunchLock } from "../../app/feature.ts";
 import { captureFrictionFromJob } from "../../app/friction.ts";
@@ -36,9 +36,10 @@ export interface SettleDeps {
 
 /** The settle step over injected seams (unit-testable). */
 export async function runDeliveredIssueSettle(
-  deps: SettleDeps,
-  v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: boolean | null; issueDeliveryReason?: string | null; issueRemainingItems?: unknown; issueOpenResolution?: string | null; issueOpenNote?: string | null },
+  seams: SettleDeps,
+  v: { repo: string; issueNumber: number; deliveredPrs?: string | null; issueDeliveryComplete?: unknown; issueDeliveryReason?: string | null; issueRemainingItems?: unknown; issueOpenResolution?: string | null; issueOpenNote?: string | null },
 ): Promise<Out> {
+  const deps: SettleDeps = { ...seams, rest: readableRest(seams.rest) };
   const serialize = deps.serialize ?? (<T>(fn: () => Promise<T>) => fn());
   // The permanent-failure fallback runs INSIDE the same lock as the ownership check and the writes:
   // released first, a queued `startFeature` could re-seed the feature and this stale settlement would

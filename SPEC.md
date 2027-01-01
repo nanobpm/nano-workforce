@@ -1943,7 +1943,12 @@ remaining item with the follow-up issue that carries it. `pr.delivered-issue-set
   a follow-up the app verified: referenced by a delivered PR's body or in the run's follow-up ledger,
   and open or closed as completed;
 - otherwise raises one escalation naming the items without such a follow-up. An incomplete verdict
-  that names nothing, a malformed answer, and a classifier timeout all escalate.
+  that names nothing, a malformed answer (including one without a boolean verdict), and a classifier
+  timeout all escalate.
+
+The classifier's `gh` scope is the issue's and PR's repos plus those of the recorded follow-ups, of the
+ones the PR body declares with a tracker keyword, and of plain mentions under the same owners. Scope
+also allows commenting, so a mention of a third party's issue adds nothing.
 
 An unmerged PR never reaches the classifier. A reopen after the merge always goes to the operator.
 

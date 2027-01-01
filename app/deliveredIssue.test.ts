@@ -54,7 +54,7 @@ function fakeRest(routes: Record<string, unknown>): { rest: Rest; calls: string[
 
 test("check: open issue + every PR merged → open-after-delivery with the PR urls", async () => {
   const { rest } = fakeRest({ "GET repos/o/r/issues/7": { state: "open" }, "GET repos/o/r/pulls/9": { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z" } });
-  assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"] });
+  assert.deepEqual(await checkDeliveredIssue(rest, "o/r", 7, ["o/r#9"]), { state: "open-after-delivery", prUrls: ["https://github.com/o/r/pull/9"], followUpRefs: [] });
 });
 
 test("check: closed issue, unmerged PR, or no PR → nothing to settle", async () => {

@@ -31,7 +31,7 @@ app acts on your verdict.
 5. For each item set `followUp` to the filed issue that carries **that item's** scope, as
    `owner/repo#N`. Look in the PR bodies (`Follow-up:`, `Deferred-to:`, `Tracked-in:` or plain prose)
    and in `recordedFollowUps`, and read the issue to confirm it covers the item. Otherwise use
-   `null`: never guess, and never use the source issue, its parent epic or a PR.
+   `null` (also when you cannot read the issue): never guess, and never use the source issue, its parent epic or a PR.
 
 ## Output contract
 
@@ -48,7 +48,7 @@ Result variables (returned as described in "How to return your result"):
 }
 ```
 
-`issueDeliveryComplete` is a boolean. On `true` the app closes the issue with a comment linking the
+`issueDeliveryComplete` is a required boolean; without it the app escalates and never closes. On `true` the app closes the issue with a comment linking the
 PRs and your reason; use `[]` for `issueRemainingItems`. On `false` the app verifies each `followUp`
 (referenced by a delivered PR or recorded, and open or closed as completed). It closes the issue when
 every item has one; otherwise it raises one escalation naming the items that do not. If you judge the

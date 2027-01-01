@@ -327,3 +327,37 @@ test("#2111 tracked remainder never closes over a later reopen or an operator's 
 test("#2111 an unreadable follow-up read retries instead of escalating", async () => {
   await assert.rejects(settleRemaining("Follow-up: #20", { "o/r#20": null }, { issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] }), (e: unknown) => isRetryableSettleError(e));
 });
+
+test("#2112 review: a missing or non-boolean completion verdict never closes the issue, even when every named item is tracked", async () => {
+  for (const issueDeliveryComplete of [undefined, null, "false", "true", 0, {}]) {
+    const r = await settleRemaining("Follow-up: #20", { "o/r#20": { state: "open" } }, { issueDeliveryComplete, issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] });
+    assert.deepEqual(r.out, { issueSettled: false }, String(issueDeliveryComplete));
+    assert.equal(r.questions.length, 1, String(issueDeliveryComplete));
+    assert.ok(!r.calls.some((c) => !c.startsWith("GET")), String(issueDeliveryComplete));
+  }
+});
+
+test("#2112 review: an undecodable GitHub body on ANY settle call retries, never parks on a human", async () => {
+  const answer = (method: string, p: string): unknown => {
+    if (method !== "GET") return { id: 1 };
+    if (p === "repos/o/r/pulls/9") return { merged: true, state: "closed", merged_at: "2026-01-01T00:00:00Z", body: "Follow-up: #20" };
+    return /\/issues\/\d+$/.test(p) ? { state: "open" } : [];
+  };
+  for (const broken of ["GET repos/o/r/issues/7", "GET repos/o/r/pulls/9", "GET repos/o/r/issues/20", "GET repos/o/r/issues/7/timeline", "GET repos/o/r/issues/7/comments", "POST repos/o/r/issues/7/comments", "PATCH repos/o/r/issues/7"]) {
+    const questions: string[] = [];
+    let hit = false;
+    const rest: Rest = async (method, path) => {
+      const p = path.split("?")[0];
+      if (`${method} ${p}` !== broken) return answer(method, p);
+      hit = true;
+      return JSON.parse('{"state":"op');
+    };
+    const err = await runDeliveredIssueSettle(
+      { rest, recordQuestion: async (q) => void questions.push(q), stillOwns: async () => true },
+      { ...base, issueDeliveryComplete: false, issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] },
+    ).then(() => null, (e: unknown) => e);
+    assert.ok(hit, `${broken}: reached`);
+    assert.equal(isRetryableSettleError(err), true, `${broken}: ${String(err)}`);
+    assert.deepEqual(questions, [], broken);
+  }
+});

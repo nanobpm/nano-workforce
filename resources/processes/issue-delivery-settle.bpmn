@@ -28,6 +28,7 @@
           <nano:extend name="issueOpenAfterDelivery" type="boolean" />
           <nano:extend name="deliveredPrs" type="string" />
           <nano:extend name="recordedFollowUps" type="string" />
+          <nano:extend name="io.nanobpm.agentTask.task.repos" type="string" list="true" optional="true" />
         </nano:shape>
         <nano:shape id="IssueDeliveryClassifyIn" name="Issue-delivery classifier — input">
           <nano:extend name="repo" type="string" />
@@ -103,7 +104,7 @@
           <zeebe:input source="=null" target="friction" />
           <zeebe:output source="=null" target="issueOpenResolution" />
           <zeebe:output source="=null" target="issueOpenNote" />
-          <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete = true else false" target="issueDeliveryComplete" />
+          <zeebe:output source="=if is defined(issueDeliveryComplete) then issueDeliveryComplete else null" target="issueDeliveryComplete" />
           <zeebe:output source="=if is defined(issueDeliveryReason) then issueDeliveryReason else null" target="issueDeliveryReason" />
           <zeebe:output source="=if is defined(issueRemainingItems) then issueRemainingItems else null" target="issueRemainingItems" />
           <zeebe:output source="=if (is defined(friction)) then friction else null" target="friction" />
