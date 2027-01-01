@@ -10,7 +10,10 @@
  * Usage: node --experimental-strip-types scripts/run-unit-tests.ts [--node-test-flag ...] [file ...]
  *   Args starting with `--` (e.g. `--test-name-pattern=X`) are forwarded to every `node --test`
  *   child; the rest are files (none → discover every test file).
- *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min; the slowest file is ~2.5 min)
+ *   TEST_FILE_TIMEOUT_MS  per-file budget (default 300000 = 5 min)
+ *   TEST_FILE_WARN_MS     slow-file warning threshold (default 60000 = 1 min): a file over it is named in a
+ *                         warning (a GitHub Actions `::warning` annotation in CI) so it is split before it
+ *                         nears the timeout on a slower host (issue #2107). Advisory: timing never fails a run.
  *   TEST_CONCURRENCY      parallel files (default: available CPUs); `--test-concurrency=N` overrides it
  *   When a reporter writes to stdout, runner logs go to stderr; junit-on-stdout is merged into ONE document
  *   `--test-reporter-destination=out.xml` writes one report per file (`out.<file-tag>.xml`)
@@ -308,6 +311,24 @@ function discover(): string[] {
   );
 }
 
+/** Default slow-file warning threshold: a fifth of the per-file timeout (issue #2107). */
+export const DEFAULT_FILE_WARN_MS = 60000;
+
+/**
+ * Warning lines for every file slower than `warnMs`, slowest first (issue #2107). A passing file that
+ * creeps toward the per-file timeout on a fast host times out on a loaded worker host, so it is named
+ * early. In GitHub Actions each line is an `::warning` annotation so it shows on the run summary.
+ */
+export function slowFileWarnings(results: readonly Pick<FileResult, "file" | "ms">[], warnMs: number, githubActions: boolean): string[] {
+  return [...results]
+    .filter((r) => r.ms > warnMs)
+    .sort((a, b) => b.ms - a.ms)
+    .map((r) => {
+      const msg = `${r.file} took ${(r.ms / 1000).toFixed(1)}s, over the ${(warnMs / 1000).toFixed(0)}s slow-file threshold (TEST_FILE_WARN_MS): split it or share its fixtures before it nears the per-file timeout`;
+      return githubActions ? `::warning file=${r.file},title=Slow test file::${msg}` : `WARNING ${msg}`;
+    });
+}
+
 export interface FileResult {
   file: string;
   ms: number;
@@ -398,6 +419,7 @@ export function runFile(
 
 async function main(): Promise<void> {
   const fileTimeoutMs = positiveIntEnv("TEST_FILE_TIMEOUT_MS", process.env.TEST_FILE_TIMEOUT_MS, 300000);
+  const fileWarnMs = positiveIntEnv("TEST_FILE_WARN_MS", process.env.TEST_FILE_WARN_MS, DEFAULT_FILE_WARN_MS);
   const { flags, files: explicit } = splitArgs(process.argv.slice(2));
   const concurrency = resolveConcurrency(flags, process.env.TEST_CONCURRENCY, undefined, availableParallelism());
   resolveReporters(flags);
@@ -442,6 +464,8 @@ async function main(): Promise<void> {
   const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 10);
   log(`\n${results.length} files in ${((Date.now() - started) / 1000).toFixed(0)}s (concurrency ${concurrency}); slowest:\n`);
   for (const r of slowest) log(`  ${(r.ms / 1000).toFixed(1).padStart(6)}s  ${r.file}\n`);
+  const warnings = slowFileWarnings(results, fileWarnMs, process.env.GITHUB_ACTIONS === "true");
+  if (warnings.length > 0) log(`\n${warnings.join("\n")}\n`);
   if (files.length === 0 || results.length !== files.length) {
     log(`\nran ${results.length} of ${files.length} file(s) — refusing to pass\n`);
     process.exitCode = 1;
