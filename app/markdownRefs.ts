@@ -1,7 +1,7 @@
 // The Markdown a body is written in, reduced to the plain text an issue-reference scan may read
 // (issue #2111). The one rule: a link is its DESTINATION. Its label, title or alt text may name another
 // issue, so none of them ever counts. A real GFM lexer decides what is a link, never a regex.
-import { type MarkedOptions, marked, type Token } from "marked";
+import { type MarkedOptions, marked, type Token, type Tokens } from "marked";
 
 export type MdToken = Token;
 export type Links = ReturnType<typeof marked.lexer>["links"];
@@ -20,6 +20,25 @@ export function relexInline(raw: string, links: Links, options: MarkedOptions = 
 /** Stands in for dropped text. It is no reference, so it also ends a tracker line's reference list. */
 const DROPPED = " (link) ";
 
+/** Scan the HTML tag `src` opens with, the way a browser does: an attribute's value is opaque, so nothing quoted
+ *  in it can pass for another attribute, and the first `href` wins. `end` is past its `>` (the end of `src` when
+ *  the tag never closes, which hides the rest). Null when `src` does not open with a tag. */
+function scanTag(src: string): { name: string; href: string | null; end: number } | null {
+  const open = /^<(\/?[a-z][\w:-]*)(?=[\s/>]|$)/i.exec(src);
+  if (!open) return null;
+  const attribute = /[\s/]*(=?[^\s/>=]*)(?:\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s>]*)))?/y;
+  let href: string | null = null;
+  let end = open[0].length;
+  while (end < src.length && src[end] !== ">") {
+    attribute.lastIndex = end;
+    const m = attribute.exec(src);
+    if (!m || attribute.lastIndex === end) break;
+    if (href === null && m[1].toLowerCase() === "href") href = m[2] ?? m[3] ?? m[4] ?? "";
+    end = attribute.lastIndex;
+  }
+  return { name: open[1].toLowerCase(), href, end: Math.min(end + 1, src.length) };
+}
+
 /** Leaves `*` and `_` as plain text: emphasis says nothing about a reference, and matching unbalanced
  *  delimiters takes the lexer over a minute on a 64 KB body. */
 class NoEmphasisTokenizer extends marked.Tokenizer {
@@ -28,13 +47,24 @@ class NoEmphasisTokenizer extends marked.Tokenizer {
   }
 }
 
+/** For a raw HTML block, which reaches the browser as written: a tag Markdown finds malformed (no space between
+ *  attributes, never closed) is still a tag there, not text. */
+class HtmlBlockTokenizer extends NoEmphasisTokenizer {
+  override tag(src: string): Tokens.Tag | undefined {
+    const tag = super.tag(src);
+    const end = tag ? undefined : scanTag(src)?.end;
+    if (end === undefined) return tag;
+    const raw = src.slice(0, end);
+    return { type: "html", raw, text: raw, block: false, inLink: this.lexer.state.inLink, inRawBlock: this.lexer.state.inRawBlock };
+  }
+}
+
 /** Render `markdown` for a reference scan. `linkText` turns a link's destination and label into text. HTML tags
  *  go; images and struck-out text become a placeholder; code and comments stay, with the links quoted in
  *  them reduced by the same rule. Emphasis markers outside links stay as written. */
 export function markdownRefText(markdown: string, linkText: (dest: string, label: string) => string | null): string {
-  const options = (): MarkedOptions => ({ gfm: true, tokenizer: new NoEmphasisTokenizer() });
-  const root = marked.lexer(markdown, options());
-  const relex = (raw: string): MdToken[] => relexInline(raw, root.links, options());
+  const root = marked.lexer(markdown, { gfm: true, tokenizer: new NoEmphasisTokenizer() });
+  const relex = (raw: string, tokenizer = new NoEmphasisTokenizer()): MdToken[] => relexInline(raw, root.links, { gfm: true, tokenizer });
   const link = (dest: string, label: string, raw: string): string => `${linkText(dest, label) ?? DROPPED}${nl(raw)}`;
 
   const inline = (tokens: readonly MdToken[]): string => {
@@ -46,14 +76,14 @@ export function markdownRefText(markdown: string, linkText: (dest: string, label
       else if (t.type === "codespan") out += `\`${inline(relex(t.text ?? ""))}\``;
       else if (t.type === "html") {
         const comment = /^<!--([\s\S]*?)-->/.exec(t.raw);
-        const href = /^<a\s(?:[^>]*\s)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(t.raw);
+        const tag = scanTag(t.raw);
         if (comment) out += `<!--${inline(relex(comment[1]))}-->`;
-        else if (href) {
+        else if (tag?.name === "a" && tag.href !== null) {
           // An HTML link: everything up to its `</a>` (or the end, when unclosed) is its label.
           const close = tokens.findIndex((c, j) => j > i && c.type === "html" && /^<\/a\s*>/i.test(c.raw));
           const end = close < 0 ? tokens.length : close;
           const label = tokens.slice(i + 1, end).map((c) => c.raw).join("");
-          out += link(href[1] ?? href[2] ?? href[3] ?? "", label, label);
+          out += link(tag.href, label, label);
           i = end;
         } else out += ` ${nl(t.raw)}`;
       } else out += kids(t) ? inline(kids(t) ?? []) : t.raw;
@@ -72,7 +102,7 @@ export function markdownRefText(markdown: string, linkText: (dest: string, label
         // A definition is invisible; the links that use it resolve to its destination.
         if (t.type === "def" || t.type === "space") return "";
         if (t.type === "code") return inline(relex(t.text ?? ""));
-        if (t.type === "html") return inline(relex(t.raw));
+        if (t.type === "html") return inline(relex(t.raw, new HtmlBlockTokenizer()));
         return inline(kids(t) ?? [t]);
       })
       .join("\n");

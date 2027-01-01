@@ -268,6 +268,17 @@ test("#2112 review: a link label, alt text or struck-out text never yields a ref
     ["<img alt=\"#20\" src=\"https://example.com/i.png\">", [], []],
     ["<a href='https://example.com/x'>#20</a>", [], []],
     ["~~#20~~", [], []],
+    // An attribute's value is opaque: only the first real `href` is the destination.
+    [`<a href="https://example.com" title="see href='${url}'">docs</a>`, [], []],
+    [`<a title="see href='${url}' now" href="https://example.com">docs</a>`, [], []],
+    [`<a title='see href="${url}"' href='https://example.com'>docs</a>`, [], []],
+    [`<a title="see href=${url} now" href=https://example.com>docs</a>`, [], []],
+    [`<a title="see href='${url}'">docs</a>`, [], []],
+    [`<a data-href="${url}" href="https://example.com">docs</a>`, [], []],
+    [`<a href="https://example.com" href="${url}">docs</a>`, [], []],
+    ["<a href>#20</a>", [], []],
+    [`<a title="a > b" HREF = '${url}'>#20</a>`, dest, dest],
+    [`<a href=${url}>#20</a>`, dest, dest],
     // Quoted in code or a comment, a label is still a label.
     [`\`[#20](${url})\``, [], dest],
     [`<!-- [#20](${url}) -->`, [], dest],
@@ -291,10 +302,20 @@ test("#2112 review: a link label, alt text or struck-out text never yields a ref
   for (const body of [`| item | tracker |\n| --- | --- |\n| docs | [#20](${url}) |`, `<details><summary>x</summary>\n[#20](${url})\n</details>`]) {
     assertEquals([...parseIssueMentions(body, "o/r")], dest, body);
   }
+  // A raw HTML block reaches the browser as written, so a tag Markdown finds malformed is still a tag.
+  for (const [body, want] of [
+    [`<div>\n<a title="see #20 now"href="${url}">x</a>\n</div>`, dest],
+    [`<div>\n<a href="https://example.com"title="see ${url} now">x</a>\n</div>`, []],
+    ["<div title=\"see #20 now\"class=\"x\">y</div>", []],
+    ["<div title=\"see #20 now", []],
+    ["<div>\n1 < 2, see #20\n</div>", ["o/r#20"]],
+  ] as const) {
+    assertEquals([...parseIssueMentions(body, "o/r")], [...want], body);
+  }
 });
 
 test("#2112 review: reading references stays fast on malformed link floods", () => {
-  for (const flood of ["[", "[a](b", "<a href=x>", "**a", "*a_", "<!--", "`"]) {
+  for (const flood of ["[", "[a](b", "<a href=x>", "<a ", "<a b=\"", "\n<div>\n<a b", "**a", "*a_", "<!--", "`"]) {
     const start = Date.now();
     parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
     assert(Date.now() - start < 2000, `${flood}: ${Date.now() - start}ms`);
