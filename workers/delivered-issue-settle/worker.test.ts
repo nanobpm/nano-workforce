@@ -337,6 +337,17 @@ test("#2112 review: a missing or non-boolean completion verdict never closes the
   }
 });
 
+test("#2112 review: an open issue named only by a link's label is not verified coverage", async () => {
+  const issues = { "o/r#20": { state: "open" }, "other/release#22": { state: "open" } };
+  for (const url of ["https://github.com/other/release/issues/22", "https://example.com/x"]) {
+    const r = await settleRemaining(`Follow-up: [#20](${url})`, issues, { issueRemainingItems: [{ item: "x", followUp: "o/r#20" }] });
+    assert.equal(r.closed, false, url);
+    assert.match(r.questions[0], /o\/r#20 is not referenced by the delivered PRs/, url);
+  }
+  const linked = await settleRemaining("Follow-up: [#20](https://github.com/other/release/issues/22)", issues, { issueRemainingItems: [{ item: "x", followUp: "other/release#22" }] });
+  assert.equal(linked.closed, true);
+});
+
 test("#2112 review: an undecodable GitHub body on ANY settle call retries, never parks on a human", async () => {
   const answer = (method: string, p: string): unknown => {
     if (method !== "GET") return { id: 1 };

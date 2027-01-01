@@ -44,7 +44,7 @@ import { recordPriorRunPr } from "./followUpPolicy.ts";
 import { derivePlanDelivery } from "./deliveryPasses.ts";
 import { snapshotPriorEpicMembership } from "./feature.ts";
 import { plans } from "./plan.ts";
-import { FOLLOW_UP_TRACKER_KEYWORDS } from "./operatorFeedback.ts";
+import { FOLLOW_UP_TRACKER_KEYWORDS, parseIssueMentions } from "./operatorFeedback.ts";
 import { USER_TASK_KIND_LABELS } from "./userTasks.ts";
 import { parseMergeProtocol } from "./mergeProtocol.ts";
 import { openRolledBackTx } from "../test/rollbackTx.ts";
@@ -227,6 +227,7 @@ test("#2112 review: parseFollowUpRefs reads references written as Markdown links
     [`- **Follow-up:** [release](${url})`, ["other/release#22"]],
     ["**Follow-up**: **#3**, _#4_", ["o/r#3", "o/r#4"]],
     ["_Follow-up:_ #3", ["o/r#3"]],
+    ["**Follow-up:**o/x#3", ["o/x#3"]],
     ["Follow-up: o/my__repo_#3, o/_x#4", ["o/my__repo_#3", "o/_x#4"]],
     // Not a tracked issue: no issue destination, or a link outside a tracker line.
     ["Follow-up: [#9](https://github.com/other/release/pull/9)", []],
@@ -239,6 +240,64 @@ test("#2112 review: parseFollowUpRefs reads references written as Markdown links
       want,
       text,
     );
+  }
+});
+
+test("#2112 review: a link label, alt text or struck-out text never yields a reference, in either reader", () => {
+  const url = "https://github.com/other/release/issues/22";
+  const dest = ["other/release#22"];
+  // [text, tracker references after `Follow-up: `, mentions]
+  const cases: Array<[string, string[], string[]]> = [
+    [`[#20](${url})`, dest, dest],
+    [`[o/r#20](${url} "see #21")`, dest, dest],
+    [`[see [[#20]] now](${url})`, dest, dest],
+    [`[https://github.com/o/r/issues/20](${url})`, dest, dest],
+    [`[**#20**](${url})`, dest, dest],
+    [`[![#20](https://example.com/i.png)](${url})`, dest, dest],
+    [`<a href="${url}" title="#21">#20</a>`, dest, dest],
+    [`[#20][t]\n\n[t]: ${url} "#21"`, dest, dest],
+    [`[#20]\n\n[#20]: ${url}`, dest, dest],
+    // Destinations that are no issue: the label still does not count, nor does a page fragment.
+    ["[#20](https://example.com/x)", [], []],
+    ["[#20](https://example.com/a_(b_(c)))", [], []],
+    ["[#20](https://github.com/o/r/pull/20)", [], []],
+    ["[x](#20)", [], []],
+    ["[#20](/docs 'a ) #21')", [], []],
+    ["[#20][t]\n\n[t]: https://example.com/x", [], []],
+    ["![#20](https://example.com/i.png)", [], []],
+    ["<img alt=\"#20\" src=\"https://example.com/i.png\">", [], []],
+    ["<a href='https://example.com/x'>#20</a>", [], []],
+    ["~~#20~~", [], []],
+    // Quoted in code or a comment, a label is still a label.
+    [`\`[#20](${url})\``, [], dest],
+    [`<!-- [#20](${url}) -->`, [], dest],
+    // Plain references, bracketed or beside a link, still count.
+    ["#20, [docs](https://example.com/x)", ["o/r#20"], ["o/r#20"]],
+    [`[x](${url}), #20.`, [...dest, "o/r#20"], [...dest, "o/r#20"]],
+    ["see [#20]", [], ["o/r#20"]],
+  ];
+  for (const [text, tracked, mentioned] of cases) {
+    for (const wrap of [(t: string) => t, (t: string) => `- ${t.replaceAll("\n", "\n  ")}`, (t: string) => `> ${t.replaceAll("\n", "\n> ")}`]) {
+      const body = wrap(`Follow-up: ${text}`);
+      assertEquals(
+        parseFollowUpRefs(body, "o/r").map((r) => `${r.repo}#${r.number}`),
+        tracked,
+        body,
+      );
+      assertEquals([...parseIssueMentions(body, "o/r")].sort(), [...mentioned].sort(), body);
+    }
+  }
+  // Table cells and raw HTML blocks are read by the same rule.
+  for (const body of [`| item | tracker |\n| --- | --- |\n| docs | [#20](${url}) |`, `<details><summary>x</summary>\n[#20](${url})\n</details>`]) {
+    assertEquals([...parseIssueMentions(body, "o/r")], dest, body);
+  }
+});
+
+test("#2112 review: reading references stays fast on malformed link floods", () => {
+  for (const flood of ["[", "[a](b", "<a href=x>", "**a", "*a_", "<!--", "`"]) {
+    const start = Date.now();
+    parseIssueMentions(`Follow-up: #20 ${flood.repeat(Math.floor(64_000 / flood.length))}`, "o/r");
+    assert(Date.now() - start < 2000, `${flood}: ${Date.now() - start}ms`);
   }
 });
 
