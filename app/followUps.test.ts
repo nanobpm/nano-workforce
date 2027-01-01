@@ -215,6 +215,33 @@ test("#1259 parseFollowUpRefs: Deferred-to / Tracked-in / Follow-up, bare and cr
   );
 });
 
+test("#2112 review: parseFollowUpRefs reads references written as Markdown links, autolinks or emphasised", () => {
+  const url = "https://github.com/other/release/issues/22";
+  const cases: Array<[string, string[]]> = [
+    [`Follow-up: [release issue](${url})`, ["other/release#22"]],
+    [`Follow-up: [a, b and [c]](${url} "the title"), [x](<https://github.com/o/r/issues/4>) and #5`, ["other/release#22", "o/r#4", "o/r#5"]],
+    // The destination is the reference, whatever the label says.
+    [`Tracked-in: [#9](${url}#issuecomment-1).`, ["other/release#22"]],
+    [`[Follow-up: release issue](${url})`, ["other/release#22"]],
+    [`Deferred-to: <${url}>`, ["other/release#22"]],
+    [`- **Follow-up:** [release](${url})`, ["other/release#22"]],
+    ["**Follow-up**: **#3**, _#4_", ["o/r#3", "o/r#4"]],
+    ["_Follow-up:_ #3", ["o/r#3"]],
+    ["Follow-up: o/my__repo_#3, o/_x#4", ["o/my__repo_#3", "o/_x#4"]],
+    // Not a tracked issue: no issue destination, or a link outside a tracker line.
+    ["Follow-up: [#9](https://github.com/other/release/pull/9)", []],
+    ["Follow-up: [#9](https://example.com/other/release/issues/9)", []],
+    [`See [release issue](${url}).`, []],
+  ];
+  for (const [text, want] of cases) {
+    assertEquals(
+      parseFollowUpRefs(text, "o/r").map((r) => `${r.repo}#${r.number}`),
+      want,
+      text,
+    );
+  }
+});
+
 test("#1259 the scope classifier reads the SAME tracker vocabulary the harvest parses", () => {
   const prompt = readFileSync(join(APP_ROOT, "resources/prompts/scope-classify.md"), "utf8");
   const feature = readFileSync(join(APP_ROOT, "resources/prompts/feature.md"), "utf8");

@@ -474,12 +474,31 @@ export function parseLinkedIssueNumbers(text: string, repo: string): number[] {
  *  vocabulary the feature prompt requires, the scope classifier reads (resources/prompts/scope-classify.md)
  *  and the merge-time harvest parses (issue #1259, app/followUps.ts). */
 export const FOLLOW_UP_TRACKER_KEYWORDS = ["Deferred-to", "Tracked-in", "Follow-up"] as const;
-const FOLLOW_UP_TRACKER_RE = new RegExp(`\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:\\s*(\\S+)`, "gi");
+const FOLLOW_UP_TRACKER = `\\b(?:${FOLLOW_UP_TRACKER_KEYWORDS.map((k) => k.replace("-", "[-\\s]")).join("|")})\\b:`;
+const FOLLOW_UP_TRACKER_RE = new RegExp(`${FOLLOW_UP_TRACKER}\\s*(\\S+)`, "gi");
+const FOLLOW_UP_LABEL_RE = new RegExp(FOLLOW_UP_TRACKER, "i");
+/** An inline Markdown link: label (one level of nested brackets), destination, optional title. */
+const MARKDOWN_LINK_RE = /\[([^[\]]*(?:\[[^[\]]*\][^[\]]*)*)\]\(\s*<?([^\s<>()]+)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
+
+/** Strip the Markdown around a tracker line so its references read as plain tokens: an inline link to an issue
+ *  becomes its destination (never its label, which may name another issue), `<url>` becomes `url`, and
+ *  emphasis is dropped. A link to anything else stays as it is, so it is still rejected as a reference. */
+function unwrapMarkdownRefs(text: string): string {
+  return text
+    .replace(MARKDOWN_LINK_RE, (link: string, label: string, dest: string) => {
+      if (!parseIssue(dest)) return link;
+      const keyword = label.match(FOLLOW_UP_LABEL_RE);
+      return keyword ? `${keyword[0]} ${dest}` : dest;
+    })
+    .replace(/<(https?:\/\/[^\s<>]+)>/gi, "$1")
+    .replace(/\*+|(?<![\w/.#-])_+|_+(?=[\s:,;)]|$)/g, "");
+}
 
 /** Every issue a PR's text links as a deferred follow-up — bare `#N` (this repo), cross-repo
- *  `owner/repo#N` and issue URLs — through the ONE issue grammar (`parseIssue`). Several refs may follow
- *  one keyword (`Follow-up: #3, #4`). */
-export function parseFollowUpRefs(text: string, repo: string): Array<{ repo: string; number: number }> {
+ *  `owner/repo#N` and issue URLs, also as Markdown links or emphasised — through the ONE issue grammar
+ *  (`parseIssue`). Several refs may follow one keyword (`Follow-up: #3, #4`). */
+export function parseFollowUpRefs(markdown: string, repo: string): Array<{ repo: string; number: number }> {
+  const text = unwrapMarkdownRefs(markdown);
   const out = new Map<string, { repo: string; number: number }>();
   for (const m of text.matchAll(FOLLOW_UP_TRACKER_RE)) {
     const rest = text.slice((m.index ?? 0) + m[0].length - m[1].length).split(/\r?\n/)[0];
