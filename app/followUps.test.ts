@@ -395,7 +395,12 @@ test("#2112 review: an explicit link destination is one opaque reference, whatev
     [`${url}?q=,o/r#21`, ["o/x#20"]],
     [`${url}?q=,#21`, ["o/x#20"]],
     [`${url}#x,o/r#21`, ["o/x#20"]],
-    [`${url}/;o/r#21`, ["o/x#20"]],
+    [`${url}/;o/r#21`, []],
+    // A browser resolves these to issue 21, or to no issue.
+    [`${url}/../21`, []],
+    [`${url}/%2e%2E/21`, []],
+    [`${url}/&#46;&#46;/21`, []],
+    [`${url}/x\\..\\..\\21`, []],
   ];
   for (const [dest, want] of cases) {
     const links = [`<a href="${dest}">${dest}</a>`, `<a href="${dest}">docs</a>`, `[${dest}](<${dest}>)`, `[docs](<${dest}>)`, `[${dest}][t]\n\n[t]: <${dest}>`];
