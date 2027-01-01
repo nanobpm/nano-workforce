@@ -1,3 +1,9 @@
+## [0.368.0](https://github.com/nanobpm/nano-workforce/compare/v0.367.0...v0.368.0) (2027-01-01)
+
+### Features
+
+* close a partly delivered issue when follow-ups cover the rest ([#2112](https://github.com/nanobpm/nano-workforce/issues/2112)) ([6849359](https://github.com/nanobpm/nano-workforce/commit/6849359db143afab07d1f88c552e6b36f1597a69))
+
 ## [0.367.0](https://github.com/nanobpm/nano-workforce/compare/v0.366.3...v0.367.0) (2026-12-31)
 
 ### Features
